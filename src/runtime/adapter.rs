@@ -1,0 +1,113 @@
+//! Synthetic adapter. It produces in-memory candidates and never talks to an
+//! OS capture API. The runtime must not call [`FakeAdapter::acquire`] unless
+//! a lease has already been claimed.
+
+use crate::policy::identity::SourceIdentity;
+use zeroize::Zeroize;
+
+const SYNTHETIC: &[u8] = b"synthetic";
+
+pub struct Candidate {
+    pub identity: SourceIdentity,
+    bytes: Vec<u8>,
+}
+
+impl Candidate {
+    fn synthetic(identity: SourceIdentity) -> Self {
+        Self {
+            identity,
+            bytes: SYNTHETIC.to_vec(),
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Next {
+    #[default]
+    Immediate,
+    Hold,
+    Fail,
+}
+
+pub enum AcquireStart {
+    Delivered(Candidate),
+    Held,
+    Failed,
+}
+
+#[derive(Default)]
+pub struct FakeAdapter {
+    acquires: u64,
+    resolved: Option<SourceIdentity>,
+    next: Next,
+    held: Option<Candidate>,
+}
+
+impl FakeAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Identity the runtime must hand to `claim`. Setting this independently
+    /// of the admission request is what keeps that check from being a tautology
+    /// (`contracts/policy-authority.md` §3).
+    pub fn set_resolved(&mut self, identity: SourceIdentity) {
+        self.resolved = Some(identity);
+    }
+
+    pub fn resolved(&self) -> Option<&SourceIdentity> {
+        self.resolved.as_ref()
+    }
+
+    pub fn hold_next(&mut self) {
+        self.next = Next::Hold;
+    }
+
+    pub fn fail_next(&mut self) {
+        self.next = Next::Fail;
+    }
+
+    pub fn acquire_count(&self) -> u64 {
+        self.acquires
+    }
+
+    pub fn acquire(&mut self) -> AcquireStart {
+        self.acquires += 1;
+        let identity = match self.resolved.clone() {
+            Some(identity) => identity,
+            None => return AcquireStart::Failed,
+        };
+        let next = self.next;
+        self.next = Next::Immediate;
+        match next {
+            Next::Fail => AcquireStart::Failed,
+            Next::Hold => {
+                self.held = Some(Candidate::synthetic(identity));
+                AcquireStart::Held
+            }
+            Next::Immediate => AcquireStart::Delivered(Candidate::synthetic(identity)),
+        }
+    }
+
+    pub fn take_held(&mut self) -> Option<Candidate> {
+        self.held.take()
+    }
+
+    pub fn cancel_held(&mut self) -> bool {
+        self.held.take().is_some()
+    }
+}

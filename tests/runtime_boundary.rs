@@ -1,0 +1,123 @@
+//! B1: the fake adapter crosses the policy boundary and nowhere else.
+
+use fatfish_spikes::policy::admission::{DenyReason, Want};
+use fatfish_spikes::policy::identity::SourceIdentity;
+use fatfish_spikes::policy::ids::SourceId;
+use fatfish_spikes::policy::scripted::ScriptedGate;
+use fatfish_spikes::runtime::{CaptureOutcome, CaptureRuntime};
+
+fn source() -> SourceId {
+    SourceId::parse("00000000-0000-4000-8000-000000000043").unwrap()
+}
+
+fn notes(window: &str) -> SourceIdentity {
+    SourceIdentity::Native {
+        bundle_id: "com.fixture.notes".into(),
+        process_instance_id: "p1".into(),
+        window_token: window.into(),
+    }
+}
+
+fn ready(identity: SourceIdentity) -> CaptureRuntime {
+    let mut runtime = CaptureRuntime::new(ScriptedGate::admitting());
+    runtime.adapter_mut().set_resolved(identity);
+    runtime
+}
+
+#[test]
+fn a_fresh_gate_never_reaches_the_adapter() {
+    let identity = notes("w1");
+    let mut runtime = CaptureRuntime::new(ScriptedGate::closed());
+    runtime.adapter_mut().set_resolved(identity.clone());
+
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Denied(DenyReason::NoActivePolicy) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.accounts().denied, 1);
+    assert_eq!(runtime.accounts().admitted, 0);
+}
+
+#[test]
+fn a_denied_source_never_invokes_acquisition() {
+    let identity = notes("w1");
+    let mut runtime = CaptureRuntime::new(ScriptedGate::denying(DenyReason::ExplicitDeny));
+    runtime.adapter_mut().set_resolved(identity.clone());
+
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Denied(DenyReason::ExplicitDeny) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn synthetic_acquisition_delivers_in_memory() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(id) => assert_eq!(id, 0),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+    assert_eq!(runtime.sink().count(), 1);
+    assert_eq!(runtime.sink().retained()[0].bytes, b"synthetic");
+    assert_eq!(runtime.sink().retained()[0].source, source());
+}
+
+#[test]
+fn a_changed_identity_is_refused_before_acquisition() {
+    let admitted = notes("w1");
+    let neighbour = notes("w2");
+    let mut runtime = ready(neighbour);
+    match runtime.capture(&source(), &admitted, Want::Text) {
+        CaptureOutcome::Denied(DenyReason::SourceChanged) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.accounts().admitted, 1);
+}
+
+#[test]
+fn a_late_held_callback_is_discarded_after_pause() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    runtime.adapter_mut().hold_next();
+
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+    assert!(runtime.sink().is_empty());
+
+    let _paused = runtime.gate_mut().pause();
+    match runtime.complete_held() {
+        CaptureOutcome::Denied(DenyReason::Paused) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.accounts().discarded, 1);
+}
+
+#[test]
+fn an_expired_ticket_cannot_be_retained() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    runtime.adapter_mut().hold_next();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    runtime.gate_mut().set_now_ns(2_000_000_000);
+    match runtime.complete_held() {
+        CaptureOutcome::Denied(DenyReason::TicketExpired) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+}

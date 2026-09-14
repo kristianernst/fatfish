@@ -25,3 +25,4 @@ pub mod document;
 pub mod epoch;
 pub mod identity;
 pub mod ids;
+pub mod scripted;

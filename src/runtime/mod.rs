@@ -1,0 +1,152 @@
+//! Synthetic capture runtime (M1.1-B).
+//!
+//! The adapter reads only after a lease is claimed. Denied capture never
+//! reaches acquisition. Delivery is in-memory through [`sink::TestSink`].
+//! Pause-barrier conformance is the next stacked change.
+
+use crate::policy::admission::{Decision, DenyReason, Request, Ticket, Want};
+use crate::policy::identity::SourceIdentity;
+use crate::policy::ids::{GapReason, SourceId};
+use crate::policy::scripted::ScriptedGate;
+
+use self::adapter::{AcquireStart, Candidate, FakeAdapter};
+use self::sink::{Submission, TestSink};
+
+pub mod adapter;
+pub mod sink;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Accounts {
+    pub attempts: u64,
+    pub denied: u64,
+    pub admitted: u64,
+    pub acquired: u64,
+    pub discarded: u64,
+}
+
+#[derive(Debug)]
+pub enum CaptureOutcome {
+    Submitted(u64),
+    Held,
+    Denied(DenyReason),
+    Gap(GapReason),
+}
+
+pub struct CaptureRuntime {
+    gate: ScriptedGate,
+    adapter: FakeAdapter,
+    sink: TestSink,
+    held: Option<Ticket>,
+    accounts: Accounts,
+}
+
+impl CaptureRuntime {
+    pub fn new(gate: ScriptedGate) -> Self {
+        Self {
+            gate,
+            adapter: FakeAdapter::new(),
+            sink: TestSink::new(),
+            held: None,
+            accounts: Accounts::default(),
+        }
+    }
+
+    pub fn gate(&self) -> &ScriptedGate {
+        &self.gate
+    }
+
+    pub fn gate_mut(&mut self) -> &mut ScriptedGate {
+        &mut self.gate
+    }
+
+    pub fn adapter(&self) -> &FakeAdapter {
+        &self.adapter
+    }
+
+    pub fn adapter_mut(&mut self) -> &mut FakeAdapter {
+        &mut self.adapter
+    }
+
+    pub fn sink(&self) -> &TestSink {
+        &self.sink
+    }
+
+    pub fn accounts(&self) -> Accounts {
+        self.accounts
+    }
+
+    /// Admit, claim against the adapter's freshly resolved identity, then
+    /// acquire. A deny or a failed claim never calls the adapter.
+    pub fn capture(
+        &mut self,
+        source: &SourceId,
+        identity: &SourceIdentity,
+        want: Want,
+    ) -> CaptureOutcome {
+        self.accounts.attempts += 1;
+        let ticket = match self.gate.admit(&Request {
+            source,
+            identity,
+            want,
+        }) {
+            Decision::Deny(reason) => {
+                self.accounts.denied += 1;
+                return CaptureOutcome::Denied(reason);
+            }
+            Decision::Admit(ticket) => ticket,
+        };
+        self.accounts.admitted += 1;
+
+        let resolved = match self.adapter.resolved() {
+            Some(resolved) => resolved.clone(),
+            None => {
+                self.accounts.denied += 1;
+                return CaptureOutcome::Denied(DenyReason::InvalidIdentity);
+            }
+        };
+        if let Err(reason) = self.gate.claim(&ticket, &resolved) {
+            self.accounts.denied += 1;
+            return CaptureOutcome::Denied(reason);
+        }
+
+        match self.adapter.acquire() {
+            AcquireStart::Failed => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
+            AcquireStart::Held => {
+                self.held = Some(ticket);
+                CaptureOutcome::Held
+            }
+            AcquireStart::Delivered(candidate) => {
+                self.accounts.acquired += 1;
+                self.finish(ticket, candidate)
+            }
+        }
+    }
+
+    /// Complete a held acquisition. A stale ticket is discarded, not retained.
+    pub fn complete_held(&mut self) -> CaptureOutcome {
+        let ticket = match self.held.take() {
+            Some(ticket) => ticket,
+            None => return CaptureOutcome::Gap(GapReason::AdapterUnavailable),
+        };
+        let candidate = match self.adapter.take_held() {
+            Some(candidate) => candidate,
+            None => return CaptureOutcome::Gap(GapReason::AdapterUnavailable),
+        };
+        self.accounts.acquired += 1;
+        self.finish(ticket, candidate)
+    }
+
+    fn finish(&mut self, ticket: Ticket, candidate: Candidate) -> CaptureOutcome {
+        if let Err(reason) = self.gate.validate(&ticket, &candidate.identity) {
+            self.accounts.discarded += 1;
+            return CaptureOutcome::Denied(reason);
+        }
+        let id = self.sink.submit(Submission {
+            workspace: ticket.workspace().clone(),
+            source: ticket.source().clone(),
+            epochs: ticket.epochs(),
+            bytes: candidate.into_bytes(),
+        });
+        CaptureOutcome::Submitted(id)
+    }
+}
