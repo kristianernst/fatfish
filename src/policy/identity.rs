@@ -214,8 +214,13 @@ impl SourceIdentity {
     }
 }
 
+/// Counted in characters, because that is what the `maxLength` constraints in
+/// `observation.schema.json` count. Counting bytes would refuse a Danish or CJK
+/// path that the persisted envelope accepts, and a capture refused for a reason
+/// the boundary does not have is still a capture missed (§19.1 keeps those
+/// alphabets in the fixture set).
 fn bounded(value: &str, max: usize) -> bool {
-    !value.is_empty() && value.len() <= max
+    !value.is_empty() && value.chars().count() <= max
 }
 
 /// Rejects a path that can name something other than what it reads as. A `.` or

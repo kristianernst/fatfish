@@ -84,6 +84,9 @@ At most eight grants may authorize one read, because `authorization.grant_ids` c
 most eight. A read whose provenance cannot be recorded in full is refused at admission
 rather than discovered at the commit boundary, after the content has been acquired.
 
+Identity extents are counted in characters, which is what `observation.schema.json` counts.
+Counting bytes would refuse a Danish or CJK path the envelope would have carried.
+
 Identity validity is not only an extent check. A path containing a `.` or `..` segment, or
 an encoded separator, is refused before any rule sees it: `/atlas/../admin/tokens` is inside
 a grant for `/atlas` by string and inside `/admin` in fact, which would widen the grant and

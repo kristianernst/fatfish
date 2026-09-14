@@ -219,6 +219,16 @@ fn a_path_cannot_name_something_other_than_it_reads_as() {
         );
     }
 
+    // A path the envelope would carry is not refused for being multibyte: the
+    // schema counts characters, so this must too.
+    let danish = format!("/atlas/{}", "æøå".repeat(500));
+    assert!(danish.len() > 2048 && danish.chars().count() < 2048);
+    assert!(
+        browser("https://work.example.test", &danish, "doc-1")
+            .validate()
+            .is_ok()
+    );
+
     // Dots that are part of a name, not a segment, stay legal.
     for ordinary in ["/atlas/report.v2", "/atlas/..hidden", "/atlas/a..b"] {
         assert!(
