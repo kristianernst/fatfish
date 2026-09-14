@@ -1,0 +1,70 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: macos-14
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Timing start
+        run: echo "fmt_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: Timing end
+        if: always()
+        run: echo "fmt_end=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+
+  clippy:
+    name: clippy
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.91.1 --profile minimal --component clippy
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@9d47c6ad4b02e816ad7094893ecd55998680aa3d # v2.7.8
+        with:
+          shared-key: fatfish-clippy
+      - name: Timing start
+        run: echo "clippy_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Timing end
+        if: always()
+        run: echo "clippy_end=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: test
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@9d47c6ad4b02e816ad7094893ecd55998680aa3d # v2.7.8
+        with:
+          shared-key: fatfish-test
+      - name: Timing start
+        run: echo "test_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+      - name: cargo test
+        run: cargo test --locked
+      - name: Timing end
+        if: always()
+        run: echo "test_end=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
