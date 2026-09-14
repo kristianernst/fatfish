@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -275,8 +276,27 @@ impl StorageProbe {
             .filter_map(Value::as_str)
             .filter(|o| !options.iter().any(|v| v == o))
             .collect();
+        // cipher_provider names the crypto library the loader actually bound, but
+        // only once keying has created a codec context. Read it last: a library
+        // that is not SQLCipher may still export sqlite3_key and reject the call,
+        // and that must leave an unknown provider, not a failed inspection. The
+        // database is in memory and discarded; nothing reaches disk.
+        let keyed = api.key.is_some() && db.key(Self::random_key()?.as_slice()).is_ok();
+        let (provider, provider_version) = if keyed {
+            (
+                db.scalar("PRAGMA cipher_provider").unwrap_or_default(),
+                db.scalar("PRAGMA cipher_provider_version")
+                    .unwrap_or_default(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        let artifact = &pin["artifacts"][&platform];
         let pinned = hash.is_some()
-            && pin["artifact_sha256"].as_str() == hash.as_deref()
+            && artifact["sha256"].as_str() == hash.as_deref()
+            && artifact["crypto_provider"].as_str() == Some(provider.as_str())
+            && artifact["crypto_provider_version"].as_str() == Some(provider_version.as_str())
             && pin["sqlite_source_id"].as_str() == Some(source.as_str())
             && cipher.split_whitespace().next() == pin["candidate_version"].as_str();
         let encryption_present = !cipher.is_empty() && api.key.is_some();
@@ -286,11 +306,23 @@ impl StorageProbe {
             && number >= pin["sqlite_minimum_number"].as_u64().unwrap_or(u64::MAX) as u32;
         Ok(
             json!({"spike":"SP-03","kind":"runtime_manifest","status":if eligible {"ELIGIBLE_FOR_SYNTHETIC_TEST"} else {"BLOCKED"},
-            "artifact_sha256":hash,"cipher_version":cipher,"sqlite_version":sqlite,
+            "platform":platform,"artifact_sha256":hash,"cipher_version":cipher,
+            "crypto_provider":provider,"crypto_provider_version":provider_version,"sqlite_version":sqlite,
             "sqlite_source_id":source,"compile_options":options,"missing_compile_options":missing,
             "encryption_present":encryption_present,"build_pinned":pinned,"storage_test_eligible":eligible,
             "capture_enabled":false,"disk_database_opened":false}),
         )
+    }
+
+    /// Cipher round trip under a key that exists only for this process.
+    ///
+    /// It exercises the pinned library, not the key lifecycle: no OS key store
+    /// is involved, so it cannot stand in for the macOS Keychain gate.
+    pub fn exercise_ephemeral(library: &str, directory: &str) -> Result<Value, String> {
+        let key = Self::random_key()?;
+        let mut report = Self::exercise(library, directory, key.as_slice(), true)?;
+        report["key_source"] = json!("ephemeral_process_only_no_key_store");
+        Ok(report)
     }
 
     pub fn exercise(
@@ -363,6 +395,12 @@ impl StorageProbe {
         if before != Self::file_hash(&path)? {
             return Err("wrong_key_modified_fixture".into());
         }
+        let unkeyed = api.connection(&path, true)?;
+        let unkeyed_result = unkeyed.query("SELECT count(*) FROM sqlite_master");
+        drop(unkeyed);
+        if unkeyed_result != Err("sqlite_query_26".into()) {
+            return Err("missing_key_did_not_fail_with_notadb".into());
+        }
         let reopened = api.connection(&path, true)?;
         reopened.key(key)?;
         reopened.configure()?;
@@ -371,10 +409,19 @@ impl StorageProbe {
         }
         Self::scan_fixture_files(directory)?;
         Ok(json!({"spike":"SP-03","status":"SYNTHETIC_STORAGE_PASS",
-            "wrong_key":"SQLITE_NOTADB","correct_key_reopen":true,"fts5":true,
-            "database_unchanged_by_wrong_key":true,"fixture_files_canary_scan":"pass",
+            "wrong_key":"SQLITE_NOTADB","missing_key":"SQLITE_NOTADB",
+            "correct_key_reopen":true,"fts5":true,
+            "database_unchanged_by_wrong_key":true,"fixture_files_plaintext_scan":"pass",
             "physical_lock":"NOT_RUN","system_temp_scan":"NOT_RUN",
             "restart_mode":!create,"capture_enabled":false,"release_approved":false}))
+    }
+
+    fn random_key() -> Result<Zeroizing<[u8; 32]>, String> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        fs::File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(key.as_mut_slice()))
+            .map_err(|_| "os_randomness_unavailable")?;
+        Ok(key)
     }
 
     fn file_hash(path: &Path) -> Result<Vec<u8>, String> {
@@ -397,6 +444,10 @@ impl StorageProbe {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let path: PathBuf = directory.join(format!("synthetic-sp03.db{suffix}"));
             match fs::read(path) {
+                // An encrypted database never keeps SQLite's plaintext file header.
+                Ok(bytes) if suffix.is_empty() && bytes.starts_with(b"SQLite format 3\0") => {
+                    return Err("plaintext_sqlite_header_in_fixture".into());
+                }
                 Ok(bytes) if bytes.windows(CANARY.len()).any(|p| p == CANARY.as_bytes()) => {
                     return Err("plaintext_canary_in_fixture_files".into());
                 }

@@ -68,22 +68,31 @@ cargo run --locked -- sqlcipher-inspect /absolute/path/libsqlcipher.dylib
 cargo run --locked -- sqlcipher-inspect /usr/lib/libsqlite3.dylib
 ```
 
-Inspection loads only the explicit local library and opens an in-memory connection. It reports the artifact hash, cipher/SQLite version, SQLite source ID and compile options. A dylib in Apple's shared cache may have no standalone file/hash; it cannot pass the pin gate. The library is executable code and must come from the owner's trusted build, never captured content.
+Inspection loads only the explicit local library and opens an in-memory connection, keyed with throwaway OS randomness so the codec reports its provider. It reports the artifact hash, cipher/SQLite version, SQLite source ID, compile options and the runtime crypto provider and version. Nothing reaches disk. A dylib in Apple's shared cache may have no standalone file/hash; it cannot pass the pin gate. The library is executable code and must come from the owner's trusted build, never captured content.
 
-No SQLCipher artifact is installed here. [The build pin](../../native/sqlcipher-build.json) deliberately has null artifact hash/source ID. The candidate is Community 4.19.0 with CommonCrypto; no tested build is claimed. To run storage experiments, build that exact reviewed source, record its source commit/license/compiler/linkage, inspect it, fill the artifact hash and SQLite source ID in the pin, and rebuild the signed probe. All required compile options must match. The embedded SQLite must include the WAL-reset fix (the conservative gate requires >= 3.51.3). A hash/source/option/version mismatch stays blocked.
+[The build pin](../../native/sqlcipher-build.json) now fixes the source: SQLCipher Community 4.19.0, its commit, its tarball hash, the embedded SQLite source ID, and the required compile options. Artifact hashes are per platform, and each artifact entry also pins the crypto provider name and version that must be observed at runtime. `linux/x86_64` is recorded from the BRA-42 run, with OpenSSL linked statically so the artifact hash covers the provider; `macos/aarch64` is still null, so macOS stays blocked. `sh scripts/build-sqlcipher.sh` builds the pinned source with the platform crypto provider and prints the hash to record. A hash, provider, source, option or version mismatch stays blocked. See [the pin and its Linux evidence](sp-03-pin.md).
 
-Only after that gate passes:
+On a host with a recorded artifact, the platform-neutral round trip is:
+
+```sh
+cargo run --locked -- sqlcipher-exercise /absolute/path/library /absolute/new/fixture-directory
+```
+
+Its key is 32 bytes of OS randomness held in process memory only. That exercises the cipher, not the key lifecycle; the Keychain gate is unaffected.
+
+Only after the pin gate passes, with the Keychain-backed key on macOS:
 
 ```sh
 "$probe" storage-create /absolute/path/libsqlcipher.dylib /absolute/new/fixture-directory
 "$probe" storage-reopen /absolute/path/libsqlcipher.dylib /absolute/existing/fixture-directory
 ```
 
-The parent of the new directory must exist. Creation uses exclusive directory/file creation and restrictive modes; reopen never creates a missing file. This is one synthetic database with a fixed canary and FTS row, not the journal migration. The probe tests memory temp storage, secure-delete, FTS5, WAL, correct-key read, wrong-key `SQLITE_NOTADB`, unchanged database hash on wrong-key failure, and correct-key reopen. It scans only its own DB/WAL/SHM/journal for the synthetic marker. It does not scan unrelated filesystem content. Full temp-file monitoring, signing changes, crash/reboot and physical lock remain unrun gates. Any failure leaves the existing fixture intact; it never resets or falls back to plaintext. Exit 2 means blocked; exit 0 for a fixture result never marks a release gate passed.
+The parent of the new directory must exist. Creation uses exclusive directory/file creation and restrictive modes; reopen never creates a missing file. This is one synthetic database with a fixed canary and FTS row, not the journal migration. The probe tests memory temp storage, secure-delete, FTS5, WAL, correct-key read, wrong-key and missing-key `SQLITE_NOTADB`, unchanged database hash on wrong-key failure, and correct-key reopen. It scans only its own DB/WAL/SHM/journal, for the synthetic marker and for SQLite's plaintext file header. It does not scan unrelated filesystem content. Full temp-file monitoring, signing changes, crash/reboot and physical lock remain unrun gates. Any failure leaves the existing fixture intact; it never resets or falls back to plaintext. Exit 2 means blocked; exit 0 for a fixture result never marks a release gate passed.
 
 ## Evidence and decisions
 
 - [Findings and limitations](findings.md)
+- [SP-03 pin and Linux encryption evidence](sp-03-pin.md)
 - [OS and transition matrix](os-matrix.csv)
 - [Public/undocumented API inventory](api-inventory.md)
 - [Native window fixture matrix](window-fixtures.csv)
