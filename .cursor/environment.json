@@ -1,0 +1,4 @@
+{
+  "name": "fatfish",
+  "install": "cargo fetch --locked && cargo build --locked --all-targets"
+}
