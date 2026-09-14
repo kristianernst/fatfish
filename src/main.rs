@@ -21,9 +21,12 @@ impl Cli {
                     return Err("sqlcipher_build_not_verified".into());
                 }
             }
+            ["sqlcipher-exercise", library, directory] => {
+                Report::emit(StorageProbe::exercise_ephemeral(library, directory)?)
+            }
             [] | ["help"] | ["--help"] => {
                 println!(
-                    "FatFish M1.0 synthetic probes\n  cargo run -- fixtures\n  cargo run -- sqlcipher-inspect /absolute/library.dylib\n  scripts/build-probe.sh [signing identity]\nSee spikes/M1.0/README.md. There is no real-work recording command."
+                    "FatFish M1.0 synthetic probes\n  cargo run -- fixtures\n  cargo run -- sqlcipher-inspect /absolute/library\n  cargo run -- sqlcipher-exercise /absolute/library /absolute/new/fixture-directory\n  scripts/build-sqlcipher.sh\n  scripts/build-probe.sh [signing identity]\nSee spikes/M1.0/README.md. There is no real-work recording command."
                 );
             }
             _ => return Err("unknown_command".into()),

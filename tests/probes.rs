@@ -107,22 +107,22 @@ fn missing_library_cannot_create_or_reset_store() {
 }
 
 #[cfg(target_os = "macos")]
+const PLATFORM_SQLITE: &str = "/usr/lib/libsqlite3.dylib";
+#[cfg(target_os = "linux")]
+const PLATFORM_SQLITE: &str = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn platform_sqlite_is_rejected_before_any_disk_database() {
-    let report = StorageProbe::inspect("/usr/lib/libsqlite3.dylib").unwrap();
+    let report = StorageProbe::inspect(PLATFORM_SQLITE).unwrap();
     assert_eq!(report["encryption_present"], false);
     assert_eq!(report["storage_test_eligible"], false);
     let directory =
         std::env::temp_dir().join(format!("fatfish-plain-sqlite-{}", std::process::id()));
     assert!(!directory.exists());
     assert!(
-        StorageProbe::exercise(
-            "/usr/lib/libsqlite3.dylib",
-            directory.to_str().unwrap(),
-            &[1; 32],
-            true
-        )
-        .is_err()
+        StorageProbe::exercise(PLATFORM_SQLITE, directory.to_str().unwrap(), &[1; 32], true)
+            .is_err()
     );
     assert!(!directory.exists());
 }

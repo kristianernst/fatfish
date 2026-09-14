@@ -26,6 +26,10 @@ The portable fixtures demonstrate arithmetic and fail-closed validation only. Th
 
 ## SP-03 evidence and interpretation
 
+**Superseded in part.** BRA-42 pinned the SQLCipher source and closed the cipher-level
+checks on Linux. The Keychain, signing and physical-lock items below are unchanged. See
+[the pin and its evidence](sp-03-pin.md).
+
 The system dylib reports SQLite 3.54.0 and an empty `cipher_version`; its `TEMP_STORE=1`, `THREADSAFE=2` and lack of the required SQLCipher build options fail the gate. Apple's internal codec-related options do not establish a SQLCipher build. The probe inspects this library in memory, rejects it before reserving any directory/database, and tests that no fixture directory appears. The exact manifest is in [the evidence](evidence/sqlite-negative.jsonl).
 
 The Keychain read was scoped to the probe's dedicated service/account and used the Data Protection backend. OSStatus -25291 is the observed result, with no key data. It cannot establish the behavior of a configured certificate-backed app. No create, update, delete, login-keychain lock, system lock, logout or restart was performed by the worker.
