@@ -1,4 +1,4 @@
-# Agent instructions (FatFish)
+# Agent instructions (fatfish)
 
 Follow the coding philosophy in `.agents/skills/coding-philosophy/SKILL.md` (also `skills/coding-philosophy/SKILL.md` and `CLAUDE.md`).
 
@@ -7,6 +7,17 @@ Also:
 - Synthetic inputs and default-deny for M1 capture work. No unrestricted real-work recording.
 - Prefer Codex CLI computer use / Chrome / Accessibility for end-to-end proof. Package sticky learnings as repo skills.
 - Kristian owns merges. Do not merge unless he explicitly says so.
+
+## Codex orchestration
+- Use `fatfish` in new product text. Preserve archived filenames and checksummed handoff artifacts.
+- Coordinate streams with `.agents/skills/fatfish-overseer/SKILL.md`; give every worker `.agents/skills/autonomous-coding-worker/SKILL.md`.
+- Delegate bounded, independent work. Default worker: `gpt-6-astra`, reasoning `xhigh`. Use `max` for detailed implementation, difficult debugging, or deep review. Pass the choice explicitly when spawning; `.codex/config.toml` also records the defaults.
+- Check Fleet ownership and open PRs before dispatch. Each writer gets its own worktree and a concrete scope, success criteria, and proof commands. Reuse an existing worker before creating a replacement.
+- GitHub `kristianernst/fatfish` is the PR/CI source of truth. Inspect remotes: `origin` may be the Cursor mirror and may lag the `github` remote.
+- Run the changed flow and inspect its output before reporting success. Start with `.agents/skills/synthetic-feedback/SKILL.md`; native capture gates require separate evidence.
+- Codex is the only automated code reviewer. Dependabot may propose updates; it does not satisfy the review gate. Check CI and Codex findings against the current PR head. Never enable auto-merge.
+- Use `.agents/skills/oracle/SKILL.md` for deep uncertainty: a curated context package and ChatGPT with GPT-6 Astra and Pro reasoning, verified in the UI.
+- Make routine, reversible implementation decisions autonomously. Ask only when missing information materially changes scope or correctness, or an owner action is actually required.
 
 ## Report back (required)
 At the end of every meaningful turn, update the Linear Fatfish Fleet issue before stopping:
