@@ -252,9 +252,7 @@ impl StorageProbe {
         let api = SqlCipher::load(path)?;
         // System dyld-cache libraries may have no standalone file. They can be
         // inspected, but an absent artifact hash can never satisfy the build pin.
-        let hash = fs::read(path)
-            .ok()
-            .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        let hash = fs::read(path).ok().map(|bytes| Self::digest_hex(&bytes));
         let db = api.connection(Path::new(":memory:"), false)?;
         let cipher = db.scalar("PRAGMA cipher_version")?;
         let sqlite = db.scalar("SELECT sqlite_version()")?;
@@ -383,6 +381,18 @@ impl StorageProbe {
         Ok(Sha256::digest(fs::read(path).map_err(|_| "fixture_read_failed")?).to_vec())
     }
 
+    // sha2 0.11 Output is hybrid-array::Array, which has no LowerHex.
+    fn digest_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        Sha256::digest(bytes)
+            .iter()
+            .fold(String::with_capacity(64), |mut out, &b| {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+                out
+            })
+    }
+
     fn scan_fixture_files(directory: &Path) -> Result<(), String> {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let path: PathBuf = directory.join(format!("synthetic-sp03.db{suffix}"));
@@ -396,5 +406,18 @@ impl StorageProbe {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_hex_matches_empty_sha256_vector() {
+        assert_eq!(
+            StorageProbe::digest_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 }
