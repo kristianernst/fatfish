@@ -117,6 +117,10 @@ pub enum SourceIdentity {
     },
     Browser {
         profile_id: String,
+        /// Browser-supplied tab identity, from the sender metadata the extension
+        /// service worker reads, never from the page (§9.3). Without it two
+        /// same-origin tabs are one source.
+        tab_id: u32,
         origin: Origin,
         document_id: String,
         /// Path component only. Query, fragment and credentials are filtered
@@ -181,37 +185,42 @@ impl SourceIdentity {
         if ok { Ok(()) } else { Err(INVALID) }
     }
 
-    /// The part a `source_id` is enrolled against. A request presenting a known
-    /// `source_id` with a different enrollment key is an identity swap, not a
-    /// new generation of the same source.
-    pub fn enrollment_key(&self) -> String {
-        match self {
-            SourceIdentity::Native { bundle_id, .. } => format!("native:{bundle_id}"),
-            SourceIdentity::Browser {
-                profile_id, origin, ..
-            } => format!("browser:{profile_id}:{origin}"),
-            SourceIdentity::Editor {
-                workspace_root_id, ..
-            } => format!("editor:{workspace_root_id}"),
-        }
-    }
-
-    /// The volatile part. A change here is a source epoch change (§6.2), which
-    /// invalidates every ticket already issued for that source.
-    pub fn generation_key(&self) -> String {
-        match self {
-            SourceIdentity::Native {
-                process_instance_id,
-                window_token,
-                ..
-            } => format!("{process_instance_id}:{window_token}"),
-            SourceIdentity::Browser {
-                document_id, path, ..
-            } => format!("{document_id}:{path}"),
-            SourceIdentity::Editor { resource, .. } => match resource {
-                EditorResource::CanonicalFile(path) => path.clone(),
-                EditorResource::Unresolved => String::new(),
-            },
+    /// Whether both identities are the same enrolled source: the stable part
+    /// only, which is what a `source_id` is assigned against. A request
+    /// presenting a known `source_id` for which this is false is an identity
+    /// swap, not a new generation of the same source.
+    ///
+    /// Everything not compared here is volatile. A difference in any of it is a
+    /// new generation (§6.2), and generation comparison is equality of the whole
+    /// value: there is no key string for two identities to collide in.
+    pub fn same_enrollment(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                SourceIdentity::Native { bundle_id, .. },
+                SourceIdentity::Native {
+                    bundle_id: other, ..
+                },
+            ) => bundle_id == other,
+            (
+                SourceIdentity::Browser {
+                    profile_id, origin, ..
+                },
+                SourceIdentity::Browser {
+                    profile_id: other_profile,
+                    origin: other_origin,
+                    ..
+                },
+            ) => profile_id == other_profile && origin == other_origin,
+            (
+                SourceIdentity::Editor {
+                    workspace_root_id, ..
+                },
+                SourceIdentity::Editor {
+                    workspace_root_id: other,
+                    ..
+                },
+            ) => workspace_root_id == other,
+            _ => false,
         }
     }
 }

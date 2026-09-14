@@ -22,8 +22,11 @@ than guessing.
 
 **Lease** is short-lived permission for one bounded read of one source in one modality
 (§3.2). It is represented by a `Ticket`: an in-process capability with no serialization,
-no stored form and no bearer secret. A ticket cannot be minted outside `crate::policy`, and
-possessing one is not permission to read something adjacent.
+no stored form and no bearer secret. A ticket cannot be minted outside `crate::policy`, it
+cannot be copied, and it names the identity it was admitted for — in full, down to the
+process, window, document, tab and path. Possessing one is not permission to read something
+adjacent, and it is not permission to read the same thing twice: the authority spends the
+lease when the read begins, so a second acquisition needs a second admission.
 
 **Epoch** is a generation counter whose change invalidates outstanding work (§6.2). It does
 not describe what is permitted; it describes which permissions are still current.
@@ -37,15 +40,20 @@ A ticket authorizes one read and expires.
 | `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment, relevant permission change | one source |
 | `session_epoch` | any observed session transition, including apparent resume | authority-wide |
 
-Epochs are `u64` capped at 19 digits, which is what `observation.schema.json` can carry.
-`next()` returns `None` at the ceiling and the authority blocks: an authority that can no
-longer retire a generation must not keep issuing under it.
+Epochs are `u64` capped at `i64::MAX`. The journal stores all three in STRICT `INTEGER`
+columns, which are signed 64-bit, and `observation.schema.json` carries at most 19 digits;
+the smaller limit is the one that binds, because an epoch a live ticket cannot be committed
+under is worse than an exhausted one. `next()` returns `None` at the ceiling and the
+authority blocks: an authority that can no longer retire a generation must not keep issuing
+under it.
 
-A `source_id` binds to an *enrollment key* — the stable part of an identity. The volatile
-part is the *generation key*. A request that presents a known `source_id` with a different
-enrollment key is an identity swap and is denied. A request that presents a different
-generation key is the same source in a new generation: the source epoch moves, which
-invalidates every ticket already issued for it.
+A `source_id` is enrolled against the *stable* part of an identity: the bundle, or the
+browser profile and origin, or the editor root. Everything else — process, window, document,
+tab, path — is volatile. A request that presents a known `source_id` whose stable part
+differs is an identity swap and is denied. A request whose volatile part differs is the same
+source in a new generation: the source epoch moves, which invalidates every ticket already
+issued for it. Both comparisons are structural, over parsed values; no identity is flattened
+into a delimited string that another identity could collide with.
 
 ## 2. Admission
 
@@ -67,9 +75,10 @@ There is no metadata-only capability in M1.1. A request either yields an authori
 a deny that the runtime records as a coarse gap; a candidate with no approved representation
 is a gap, not an empty observation (§12.3).
 
-A ticket carries the workspace, the source, the authorizing grants, the epoch triple
-observed at admission, an `Allowance`, and an expiry. The `Allowance` is the modality plus
-the caps the runtime must enforce, and the retention class the writer turns into a date.
+A ticket carries a lease identity, the workspace, the source, the admitted source identity
+in full, the authorizing grants, the epoch triple observed at admission, an `Allowance`, and
+an expiry. The `Allowance` is the modality plus the caps the runtime must enforce, and the
+retention class the writer turns into a date.
 
 | Cap | Value | Source |
 |---|---|---|
@@ -82,13 +91,37 @@ the caps the runtime must enforce, and the retention class the writer turns into
 Queue depths and the 32 MiB aggregate candidate budget (§7.3) are the runtime's to enforce;
 overflow there is its own `queue_full` gap and never reaches admission.
 
-## 3. Revalidation
+## 3. Spending a lease, and rechecking it
 
-The epoch triple is checked at least three times for a capture that commits: at admission,
-after the read and projection, and inside the writer's commit transaction
-(`journal-handoff.md` §5). The middle check is the runtime's, and the authority exposes it
-as a validation of the ticket it issued; the check is equality of the live triple plus an
-unexpired ticket. There is no partial validity and no grace window.
+A read has two authority steps, and they are not the same step.
+
+**Claiming** is what starts the read. The runtime hands back the ticket together with the
+identity it is about to read, and the authority answers once: the identity must equal the
+admitted one, the epoch triple must still be live, the ticket must be unexpired, and the
+lease must not already have been spent. A second claim of the same lease is refused even
+though nothing about the policy has changed, which is what makes "one bounded read" a rule
+rather than a description.
+
+Identity equality is the part that does not follow from the epochs. A source epoch moves
+when the authority *observes* a change; between two observations, an adjacent window,
+document or tab of the same enrolled source would pass an epoch-and-expiry check. Comparing
+the identity closes that window, and it is also what §6.2 asks for when it puts the
+normalized source identity on the ticket.
+
+**Rechecking** is idempotent and answers "is this authorization still current?". It is the
+check after the read and projection, and the answer a late callback gets. Same test, minus
+the spend.
+
+For an automatic capture the writer performs the final epoch check inside the commit
+transaction (`journal-handoff.md` §5), and the acquisition lease is still the thing being
+checked. A reviewed image is different: review may take up to a minute (§10.3), so the
+two-second read lease is long gone by the time the owner saves, and by design — it is a
+live-read authority, and holding one open across a preview would be the wrong permission to
+keep alive. The acquisition lease is spent when the candidate is acquired and frozen; a save
+is checked against the frozen-candidate capability instead, together with current policy,
+session and source grant, but explicitly not against whether the source is still foreground.
+Defining and implementing that capability is §10.3 work in M1.5. What M1.1-A fixes is that
+nothing downstream should expect a read lease to survive a review.
 
 The authority never reads a journal value as an admission input. A stored `source_epoch` is
 a historical label. On restart, capture begins from a fresh admission cycle;
@@ -138,7 +171,7 @@ only the coarse class.
 
 | Coarse gap reason | Deny reasons that collapse into it |
 |---|---|
-| `policy_excluded` | `NoActivePolicy`, `CaptureDisabled`, `HardExcluded`, `PrivateBrowsing`, `AdapterRouting`, `AmbiguousWorkspace`, `ExplicitDeny`, `NoGrant`, `ModalityNotGranted`, `EpochChanged`, `EpochExhausted` |
+| `policy_excluded` | `NoActivePolicy`, `CaptureDisabled`, `HardExcluded`, `PrivateBrowsing`, `AdapterRouting`, `AmbiguousWorkspace`, `ExplicitDeny`, `NoGrant`, `ModalityNotGranted`, `EpochChanged`, `LeaseConsumed`, `EpochExhausted` |
 | `paused` | `Paused` |
 | `session_unverified` | `SessionUnverified` |
 | `permission_missing` | `PermissionMissing` |
@@ -153,8 +186,9 @@ path, and a rejection code never echoes the value it rejected (§18).
 ## 6. What this does not settle
 
 The enrollment flow that assigns a `source_id`, the policy editing and persistence path, the
-adapter registry of §8.4, scheduling and debouncing, the frozen-candidate review capability
-of §10.3, retention scheduling, deletion, and anything the journal writer owns. The
+adapter registry of §8.4, scheduling and debouncing, the shape and expiry of the
+frozen-candidate review capability of §10.3, retention scheduling, deletion, and anything
+the journal writer owns. The
 authority also does not evaluate content: rules that depend on actual text or pixels run
 after acquisition, inside the runtime's projection step, and cannot be promoted into an
 admission decision (§4.3).

@@ -12,7 +12,7 @@ use fatfish_spikes::policy::ids::{GrantId, SourceId, WorkspaceId};
 const JOURNAL_SQL: &str = include_str!("../contracts/001_journal.sql");
 const POLICY_EXAMPLE: &str = include_str!("../examples/policy.example.toml");
 
-const ALL_DENY_REASONS: [DenyReason; 19] = [
+const ALL_DENY_REASONS: [DenyReason; 20] = [
     DenyReason::NoActivePolicy,
     DenyReason::CaptureDisabled,
     DenyReason::Paused,
@@ -31,12 +31,18 @@ const ALL_DENY_REASONS: [DenyReason; 19] = [
     DenyReason::SourceChanged,
     DenyReason::EpochChanged,
     DenyReason::TicketExpired,
+    DenyReason::LeaseConsumed,
     DenyReason::EpochExhausted,
 ];
 
 fn browser(origin: &str, path: &str, document: &str) -> SourceIdentity {
+    tab(origin, path, document, 7)
+}
+
+fn tab(origin: &str, path: &str, document: &str, tab_id: u32) -> SourceIdentity {
     SourceIdentity::Browser {
         profile_id: "fixture-profile".into(),
+        tab_id,
         origin: Origin::parse(origin).unwrap(),
         document_id: document.into(),
         path: path.into(),
@@ -115,6 +121,7 @@ fn epochs_increase_and_stop_rather_than_wrap() {
 
     assert_eq!(SourceEpoch::MAX.get(), MAX_EPOCH);
     assert!(SourceEpoch::MAX.next().is_none(), "exhaustion must block");
+    assert_eq!(MAX_EPOCH, i64::MAX as u64, "the journal column is signed");
     assert_eq!(
         MAX_EPOCH.to_string().len(),
         19,
@@ -172,11 +179,37 @@ fn identity_validation_refuses_what_policy_cannot_compare() {
 fn navigation_changes_the_generation_but_not_the_enrollment() {
     let before = browser("https://work.example.test", "/atlas", "doc-1");
     let navigated = browser("https://work.example.test", "/atlas/report", "doc-2");
+    let neighbour = tab("https://work.example.test", "/atlas", "doc-1", 9);
     let other_origin = browser("https://other.example.test", "/atlas", "doc-1");
 
-    assert_eq!(before.enrollment_key(), navigated.enrollment_key());
-    assert_ne!(before.generation_key(), navigated.generation_key());
-    assert_ne!(before.enrollment_key(), other_origin.enrollment_key());
+    for same_source in [&navigated, &neighbour] {
+        assert!(before.same_enrollment(same_source));
+        assert_ne!(&before, same_source, "a new generation of the same source");
+    }
+    assert!(!before.same_enrollment(&other_origin));
+}
+
+#[test]
+fn no_two_identities_collapse_into_one_comparison() {
+    // Delimiter-joined keys would make these two the same source.
+    let split_one = SourceIdentity::Native {
+        bundle_id: "com.fixture.Notes".into(),
+        process_instance_id: "a:b".into(),
+        window_token: "c".into(),
+    };
+    let split_two = SourceIdentity::Native {
+        bundle_id: "com.fixture.Notes".into(),
+        process_instance_id: "a".into(),
+        window_token: "b:c".into(),
+    };
+    assert!(split_one.same_enrollment(&split_two));
+    assert_ne!(split_one, split_two, "distinct windows stay distinct");
+
+    let editor = SourceIdentity::Editor {
+        workspace_root_id: "atlas".into(),
+        resource: EditorResource::CanonicalFile("/atlas/src/main.rs".into()),
+    };
+    assert!(!editor.same_enrollment(&split_one), "kinds never match");
 }
 
 #[test]

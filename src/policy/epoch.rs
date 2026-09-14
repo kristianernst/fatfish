@@ -2,11 +2,12 @@
 //! tickets already issued, reads already in flight, and callbacks that have not
 //! arrived yet.
 
-/// Largest epoch the JSON boundary can carry. `observation.schema.json` matches
-/// epochs against `^(0|[1-9][0-9]{0,18})$`, so a twentieth digit could not be
-/// persisted, and an authority that cannot record the generation it admitted
-/// under must stop rather than reuse one.
-pub const MAX_EPOCH: u64 = 9_999_999_999_999_999_999;
+/// Largest epoch both boundaries can carry. `001_journal.sql` stores every epoch
+/// in a STRICT `INTEGER` column, which is signed 64-bit, and
+/// `observation.schema.json` matches at most 19 digits; `i64::MAX` is the
+/// smaller of the two and is 19 digits long. An authority that cannot record the
+/// generation it admitted under must stop rather than reuse one.
+pub const MAX_EPOCH: u64 = i64::MAX as u64;
 
 macro_rules! epoch {
     ($($(#[$attr:meta])* $name:ident),+ $(,)?) => {$(

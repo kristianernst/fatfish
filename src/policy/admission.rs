@@ -5,7 +5,9 @@
 //! A [`Ticket`] has no constructor anywhere in this change: nothing can mint one
 //! yet. The authority that evaluates §5.2 and issues it lands next, inside
 //! `crate::policy`, and stays the only issuer. A ticket is never deserialized,
-//! never reconstructed from a stored row, and never widened after issue.
+//! never reconstructed from a stored row, never copied, and never widened after
+//! issue. It names the identity it was admitted for, so a read can prove it
+//! concerns the resource that was authorized rather than an adjacent one.
 
 use super::epoch::Epochs;
 use super::identity::SourceIdentity;
@@ -26,7 +28,9 @@ pub const TICKET_TTL_NS: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageCaptureMode {
-    /// Owner-invoked, previewed, explicitly saved (§10.3).
+    /// Owner-invoked, previewed, explicitly saved (§10.3). The lease covers the
+    /// acquisition only. Review can take up to a minute, so what a save is
+    /// checked against is the frozen-candidate capability, not this lease.
     Reviewed,
     /// Rate-limited whole-window snapshots of a fully approved native window
     /// (§10.5). Never available for browsers or path-scoped editors.
@@ -87,13 +91,18 @@ impl Allowance {
     }
 }
 
-/// An in-process capability (§6.2). It is not serializable, not derivable from a
-/// stored row, and carries no bearer secret: validity is the live epoch triple
-/// plus expiry, checked by the authority that issued it.
-#[derive(Clone, Debug)]
+/// An in-process capability for one bounded read (§6.2). It is not
+/// serializable, not derivable from a stored row, and carries no bearer secret.
+///
+/// It is also not `Clone`. A lease authorizes one read of one identity, and the
+/// authority spends it when that read begins; copying it would make "one read"
+/// a description rather than a rule.
+#[derive(Debug)]
 pub struct Ticket {
+    lease: u64,
     workspace: WorkspaceId,
     source: SourceId,
+    identity: SourceIdentity,
     grants: Vec<GrantId>,
     epochs: Epochs,
     allowance: Allowance,
@@ -101,12 +110,26 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// Identifies this one lease for the whole of its life. The authority uses
+    /// it to tell a first read from a second one.
+    pub fn lease(&self) -> u64 {
+        self.lease
+    }
+
     pub fn workspace(&self) -> &WorkspaceId {
         &self.workspace
     }
 
     pub fn source(&self) -> &SourceId {
         &self.source
+    }
+
+    /// The identity this lease was admitted for, in full — process, window,
+    /// document, tab and path included, not just the enrolled source. A read
+    /// aimed at anything else is a different resource, whether or not the
+    /// authority has observed the change yet (§6.2).
+    pub fn identity(&self) -> &SourceIdentity {
+        &self.identity
     }
 
     /// Every grant that had to permit this read. The runtime copies these into
@@ -128,6 +151,10 @@ impl Ticket {
     }
 }
 
+/// A decision is matched and dropped where it is returned, so the size gap
+/// between a lease and a one-byte reason is not worth putting an authorization
+/// behind a pointer.
+#[expect(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Decision {
     Admit(Ticket),
@@ -180,6 +207,9 @@ pub enum DenyReason {
     EpochChanged,
     /// The ticket outlived [`TICKET_TTL_NS`].
     TicketExpired,
+    /// The lease already paid for its one read. A second acquisition needs a
+    /// second admission.
+    LeaseConsumed,
     /// Epoch space is exhausted, so outstanding work can no longer be
     /// invalidated. Blocking is the only safe answer.
     EpochExhausted,
@@ -210,6 +240,7 @@ impl DenyReason {
             | DenyReason::NoGrant
             | DenyReason::ModalityNotGranted
             | DenyReason::EpochChanged
+            | DenyReason::LeaseConsumed
             | DenyReason::EpochExhausted => GapReason::PolicyExcluded,
         }
     }
