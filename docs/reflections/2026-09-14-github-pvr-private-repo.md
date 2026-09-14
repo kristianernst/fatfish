@@ -1,4 +1,4 @@
-# GitHub private vulnerability reporting is public-repo-only
+# Collaborator-only vulnerability reporting while fatfish is private
 
 - Date: 2026-09-14
 - Session: `bc-5fc7a7dd-0bea-5e53-af1a-1d2f5cd47f69`
@@ -6,15 +6,14 @@
 - Area: SECURITY.md / GitHub repository settings
 
 ## What we hit
-`kristianernst/fatfish` is private. GitHub private vulnerability reporting and repository security advisories are public-repo features (private-repo advisories deprecated 2024-05-15). `PUT /repos/kristianernst/fatfish/private-vulnerability-reporting` returned 404 as `cursor[bot]` (no admin). GraphQL has no enable mutation; Repository only exposes `isSecurityPolicyEnabled` / `securityPolicyUrl`.
+`kristianernst/fatfish` is private. `PUT /repos/kristianernst/fatfish/private-vulnerability-reporting` returned 404 as `cursor[bot]` (no admin). GraphQL has no enable mutation. GitHub PVR / outsider advisory reports are public-repo features.
 
 ## Why it matters
-SECURITY.md can name the exact Advisories URL, but that form cannot accept outsider reports while the repo stays private. Enabling the setting is owner-only and only applies after the repo is public.
+Advertising `/security/advisories/new` as a public/private-researcher path is dishonest: people without repo access cannot use it, and PVR is not enabled.
 
 ## Options / tradeoffs
-- Keep the repo private: GitHub PVR is not a working inbound channel.
-- Make the repo public, then Settings → Security → Advanced Security → Private vulnerability reporting → Enable.
-- Do not invent a personal email (BRA-33 decision).
+- **Chosen:** collaborator-only reporting via Security → Advisories while the repo stays private. No personal email. Do not publicize the repo for this task.
+- Later optional: a monitored email, or publicize the repo and enable PVR.
 
 ## Recommended next step
-Kristian: if the GitHub channel should actually receive reports, publicize the repo (or accept that only people who can already see the private repo can open `/security/advisories/new`) and enable PVR. Otherwise pick a different monitored private path later.
+Keep SECURITY.md collaborator-only. Remaining non-collaborator channel is owner work, not this PR.

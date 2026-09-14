@@ -3,8 +3,12 @@
 fatfish is a private single-person work capturer. Treat capture data as sensitive.
 
 ## Reporting
-Report vulnerabilities privately via GitHub Security Advisories for `kristianernst/fatfish`:
+Who can report now: people who already have access to this private repository.
+
+How: open a private GitHub Security Advisory for `kristianernst/fatfish` (Security → Advisories):
 https://github.com/kristianernst/fatfish/security/advisories/new
+
+This is not an external disclosure channel. GitHub private vulnerability reporting for non-collaborators is unavailable while the repository remains private (PVR enable returned 404 / no admin for the agent token).
 
 Do not open public issues for vulnerabilities.
 
