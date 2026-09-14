@@ -14,7 +14,7 @@ In GitHub → Settings → Branches → rule for `main`, require these status ch
 - `test`
 - `probes` (from Synthetic M1.0 probes)
 
-Do not enable force-push to `main`. Assistants may merge only after the Codex review gate.
+Do not enable force-push to `main`. Kristian owns merges. Assistants may merge only after the Codex review gate passes and Kristian explicitly approves the merge.
 
 ## Build-time audits
 
