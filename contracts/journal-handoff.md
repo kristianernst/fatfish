@@ -19,10 +19,11 @@ must agree on before any of them is written. Storage layout stays in
 Every arrow below is in-process. There is no IPC, no disk-backed queue, and no second
 writer on this path.
 
-## 1. Submission envelope
+## 1. What a submission carries
 
 A submission is one observation plus at most one payload per modality. The runtime fills
-it; the writer validates it.
+it; the writer validates it. It is not the persisted envelope, and the two are kept apart
+deliberately.
 
 | Field | Filled by | Notes |
 |---|---|---|
@@ -31,19 +32,45 @@ it; the writer validates it.
 | `device_id`, `boot_id` | runtime | Device and boot identity. |
 | `policy_epoch`, `source_epoch`, `session_epoch` | policy authority | Epoch triple observed at admission. The writer rechecks it against live values inside the commit transaction. |
 | `wall_start_utc`, `wall_end_utc`, `monotonic_start_ns`, `monotonic_end_ns` | runtime | Two clock domains, both required; wall time alone cannot order events. |
-| `envelope_json` | runtime | Approved projection metadata, valid against `observation.schema.json`. |
+| `submitted_metadata` | runtime | The approved projection, minus every writer-allocated field. See below. |
 | payload handles | runtime | Per modality: `modality`, `encoding`, `projection_version`, `keyed_digest`, and the byte buffer. |
 | `retention_class` | policy authority | A class, not a date. The writer derives `expires_at_utc`, so retention authority stays in one place. |
-| `device_sequence` | **writer** | Allocated inside the commit transaction. A submission that carries one is rejected. |
+| `observation_id`, `device_sequence`, representation and payload identifiers | **writer** | Allocated or resolved by the writer. A submission carrying any of them is rejected. |
 
 Never crosses the boundary: the lease or ticket handle itself, rejected candidates, the
 database key, and any value that would let a later reader reconstruct capture authority.
 
+### Submitted metadata versus the persisted envelope
+
+`observation.schema.json` describes the **persisted** envelope, and it requires fields the
+runtime is not allowed to choose: `observation_id`, `device_sequence`, and each
+representation's `representation_id` and `payload_id`. Submitted metadata is the same
+structure with exactly those fields absent, and with `modality_status` stating what the
+runtime intended rather than what survived.
+
+The writer validates submitted metadata against the submit shape, admits each modality,
+and then constructs the persisted envelope itself. It allocates `observation_id` and the
+representation identifiers, allocates `device_sequence` inside the commit transaction,
+resolves each surviving payload to a `payload_id` by inserting or reusing it, and recomputes
+`modality_status` to match the representations it is actually storing. Only that constructed
+value is checked against `observation.schema.json`, and only it is written to
+`observations.envelope_json`.
+
+This is the rule `contracts/README.md` already states for browser intake, applied to every
+adapter: the core constructs the persisted envelope and never forwards a client's. A
+submission that supplies a writer-allocated field is rejected rather than trusted or
+silently overwritten, and `adapter.submission_id` in the submitted metadata must equal the
+submission's own `submission_id`.
+
+M1.2 owns the submit shape. Derive it from `observation.schema.json` by removing exactly the
+writer-allocated fields; do not maintain a second hand-written schema that can drift.
+
 ## 2. Accepted versus committed
 
-**Accepted** means the writer has taken ownership. It has checked shape, size bounds,
-scope references and the epoch triple as of that moment, and the runtime may release its
-buffers. Accepted is not durability, not visibility, and not a guarantee of commit.
+**Accepted** means the writer has taken ownership. It has checked the submission-level
+fields, scope references and the epoch triple as of that moment, admitted the modalities
+that passed their own limits, and the runtime may release its buffers. Accepted is not
+durability, not visibility, and not a guarantee of commit.
 
 **Committed** means one SQLCipher transaction succeeded: payloads inserted or reused,
 observation row created, links written, FTS updated, `device_sequence` allocated and
@@ -56,15 +83,16 @@ exactly the in-flight set.
 
 ## 3. Terminal outcomes
 
-Every submission reaches exactly one of these, and the writer reports it exactly once.
+While the writer process is alive, every submission reaches exactly one of these and the
+writer reports it exactly once.
 
 | Outcome | Meaning | Gap reason | Retryable |
 |---|---|---|---|
 | `committed` | Durable and visible to readers. | none | n/a |
-| `rejected_before_accept` | Shape, bounds, scope or epoch invalid at the boundary. Nothing stored; the runtime still owns its bytes. | `policy_excluded`, `source_changed` or `size_limit` | no |
+| `rejected_before_accept` | Shape, scope or epoch invalid at the boundary, a writer-allocated field supplied, or every modality dropped. Nothing stored; the runtime still owns its bytes. | `policy_excluded`, `source_changed` or `size_limit` | no |
 | `superseded` | `submission_id` already committed. The existing observation id is returned; no duplicate row. | none | n/a |
 | `revoked_in_flight` | Pause, revoke or an epoch change won the race after accept. No transaction is committed. | `paused`, `session_unverified` or `source_changed` | no |
-| `write_failed` | Storage-side failure: disk full, reserve breached, codec failure, schema block, crash during transaction. No partial record. | `storage_blocked` | yes, same `submission_id` |
+| `write_failed` | Storage-side failure the writer survives: disk full, reserve breached, schema or migration block. No partial record. | `storage_blocked` | yes, same `submission_id` |
 
 Overflow before a submission is ever built is the runtime's own `queue_full` gap and never
 reaches the writer.
@@ -72,6 +100,35 @@ reaches the writer.
 Only `write_failed` is retryable. Retrying a revoked submission would reinstate capture
 authority the policy layer has already withdrawn. Gap records carry coarse reasons only:
 no titles, URLs, text or paths, as `001_journal.sql` already requires.
+
+A process crash is outside the guarantee. If the writer dies between accept and commit,
+there is no outcome at all: §4 explains why nothing durable is left to recover from, so the
+adapter learns only that its acknowledgment never arrived. Attempt accounting must treat a
+missing outcome as its own case rather than as a broken invariant, and recovery is a fresh
+admission cycle, not a replay of the lost submission.
+
+### Partial modality
+
+Each modality in a submission is admitted independently, before the transaction opens. A
+payload that is over its byte limit, undecodable or missing is dropped and the submission
+continues with what is left.
+
+The submission-level outcome stays single. It is `committed` when at least one modality
+survives and `rejected_before_accept` when every modality fails. `representations` has
+`minItems: 1`, so an observation holding nothing cannot exist; all-failed has to be a
+rejection rather than an empty commit.
+
+A dropped modality is recorded in the observation's `modality_status`: `failed` when the
+payload itself was bad, `suppressed` when policy removed it. Only the surviving
+representations are stored. This is what spec §17 asks for when an image codec fails — drop
+the image, show the reason, let the text commit — so image codec failure is a dropped
+modality, not a `write_failed`.
+
+No coverage gap is written for a dropped modality. The observation exists and its
+`modality_status` carries the reason; gaps are for intervals with no observation at all.
+
+Dropping happens before the transaction opens, so the writer still never commits a partial
+record: the reduced modality set is decided first, then committed atomically.
 
 ## 4. In-flight payload ownership
 
@@ -86,8 +143,9 @@ Custody moves in one direction and is never shared.
    plaintext to disk.
 
 On any non-committed terminal outcome the writer zeroizes the bytes it owns before
-reporting. This covers buffers the writer allocated; copies made by the OS, the allocator
-or the crypto library are not claimed to be erased.
+reporting, and it zeroizes a dropped modality's bytes the same way even when the submission
+commits. This covers buffers the writer allocated; copies made by the OS, the allocator or
+the crypto library are not claimed to be erased.
 
 A crash between accept and commit loses the submission. That is intended: there is no
 plaintext spool to recover from. If the gap record was not written first, the loss leaves
