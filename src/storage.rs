@@ -255,18 +255,6 @@ impl StorageProbe {
         // inspected, but an absent artifact hash can never satisfy the build pin.
         let hash = fs::read(path).ok().map(|bytes| Self::digest_hex(&bytes));
         let db = api.connection(Path::new(":memory:"), false)?;
-        // cipher_provider reports the crypto library the loader actually bound,
-        // but only once keying has created a codec context. This database is in
-        // memory and immediately discarded; nothing reaches disk.
-        let (provider, provider_version) = if api.key.is_some() {
-            db.key(Self::random_key()?.as_slice())?;
-            (
-                db.scalar("PRAGMA cipher_provider")?,
-                db.scalar("PRAGMA cipher_provider_version")?,
-            )
-        } else {
-            (String::new(), String::new())
-        };
         let cipher = db.scalar("PRAGMA cipher_version")?;
         let sqlite = db.scalar("SELECT sqlite_version()")?;
         let source = db.scalar("SELECT sqlite_source_id()")?;
@@ -288,6 +276,21 @@ impl StorageProbe {
             .filter_map(Value::as_str)
             .filter(|o| !options.iter().any(|v| v == o))
             .collect();
+        // cipher_provider names the crypto library the loader actually bound, but
+        // only once keying has created a codec context. Read it last: a library
+        // that is not SQLCipher may still export sqlite3_key and reject the call,
+        // and that must leave an unknown provider, not a failed inspection. The
+        // database is in memory and discarded; nothing reaches disk.
+        let keyed = api.key.is_some() && db.key(Self::random_key()?.as_slice()).is_ok();
+        let (provider, provider_version) = if keyed {
+            (
+                db.scalar("PRAGMA cipher_provider").unwrap_or_default(),
+                db.scalar("PRAGMA cipher_provider_version")
+                    .unwrap_or_default(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         let artifact = &pin["artifacts"][&platform];
         let pinned = hash.is_some()
