@@ -14,6 +14,7 @@ Also:
 - Delegate bounded, independent work. Default worker: `gpt-6-astra`, reasoning `xhigh`. Use `max` for detailed implementation, difficult debugging, or deep review. Pass the choice explicitly when spawning; `.codex/config.toml` also records the defaults.
 - Check Fleet ownership and open PRs before dispatch. Each writer gets its own worktree and a concrete scope, success criteria, and proof commands. Reuse an existing worker before creating a replacement.
 - GitHub `kristianernst/fatfish` is the PR/CI source of truth. Inspect remotes: `origin` may be the Cursor mirror and may lag the `github` remote.
+- Use Graphite's `gt` CLI for branch/stack changes, commits, restacking, and PR submission or updates. Use raw git for inspection, staging, and primitives that `gt` does not cover.
 - If Graphite submission is unavailable because the repo is not synced, use the existing authenticated GitHub tools to push the owned branch and open/update its PR. Do not enroll the repository in another integration to unblock submission.
 - Run the changed flow and inspect its output before reporting success. Start with `.agents/skills/synthetic-feedback/SKILL.md`; native capture gates require separate evidence.
 - Codex is the only automated code reviewer. Dependabot may propose updates; it does not satisfy the review gate. Check CI and Codex findings against the current PR head. Never enable auto-merge.

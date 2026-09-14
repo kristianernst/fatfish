@@ -25,7 +25,7 @@ The [overseer skill](../../.agents/skills/fatfish-overseer/SKILL.md) checks exis
 
 Workers can run [the current synthetic feedback loop](../../.agents/skills/synthetic-feedback/SKILL.md) immediately. It checks the actual Rust probes, expected denials, and the native build on macOS. The full simulator remains tracked by [BRA-31](https://linear.app/brainf/issue/BRA-31/holding-agent-feedback-simulator-post-m10-basics). It should wrap the implemented capture path when that exists, with synthetic sources and deterministic replay/reset. Native permissions, capture isolation, and encryption still need their own proof.
 
-Codex is the only automated code reviewer, using the existing subscription-backed integration. Dependabot proposes dependency updates, which go through the same CI and Codex review as other PRs. The overseer reads review findings and checks the current commit before advancing Fleet. Kristian retains merge ownership. A green check on an older commit does not cover a new change.
+Graphite's `gt` CLI manages branches, commits, stacks, and PR submission or updates. Codex is the only automated code reviewer, using the existing subscription-backed integration. Dependabot proposes dependency updates, which go through the same CI and Codex review as other PRs. The overseer reads review findings and checks the current commit before advancing Fleet. Kristian retains merge ownership. A green check on an older commit does not cover a new change.
 
 ## Deep feedback
 
