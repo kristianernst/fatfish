@@ -36,7 +36,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.91.1 --profile minimal --component clippy
       - name: Cache cargo
-        uses: Swatinem/rust-cache@9d47c6ad4b02e816ad7094893ecd55998680aa3d # v2.7.8
+        uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
         with:
           shared-key: fatfish-clippy
       - name: Timing start
@@ -58,7 +58,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.91.1 --profile minimal
       - name: Cache cargo
-        uses: Swatinem/rust-cache@9d47c6ad4b02e816ad7094893ecd55998680aa3d # v2.7.8
+        uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
         with:
           shared-key: fatfish-test
       - name: Timing start
