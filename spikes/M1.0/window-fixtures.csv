@@ -1,0 +1,12 @@
+fixture,native_command,synthetic_oracle,physical_requirement,native_result,decision
+baseline,windows baseline,only green pixels at exact expected dimensions,GUI session and signed screen permission,BLOCKED,automatic and reviewed real-work capture unavailable
+occlusion,windows occlusion,magenta ordinary window never appears in green source,overlapping synthetic windows,BLOCKED,window_surface only if verified
+overlays,windows overlays,magenta floating panel never appears in green source,floating overlay plus later cross-process fixture,BLOCKED,cross-process and system overlays require additional evidence
+menus,windows menus,synthetic menu and magenta window never appear in green source,menu tracking active during acquisition,BLOCKED,menu timing must be confirmed by operator
+multiple_monitors,windows multiple-monitors,exact dimensions on second monitor,second physical monitor including negative origin,BLOCKED,no inferred multimonitor support
+scaling,windows scaling,exact width and height times actual scale,run at actual 1x and 2x plus changed display settings,BLOCKED,no simulated scale promoted to native pass
+mixed_display_overlap,manual synthetic window at display boundary,mixed or ambiguous geometry rejected,physical displays of differing scales,NOT_RUN,block
+source_A_B_A,windows aba,old generation rejected after explicit A to B to A injection,real source-switch timing requires separate operator trace,BLOCKED,synthetic injection does not prove native transition detection
+late_callback,session fixture test,reject callback after acknowledged block,synthetic thread barrier,SYNTHETIC_PASS,no native delivery guarantee
+unrelated_process_window,manual second instance synthetic occluder,foreign marker absent,second synthetic application instance,NOT_RUN,no claim from same-process occlusion
+minimize_replace_close,manual synthetic fixture controls,skip changed or missing selected source,controlled native window lifecycle,NOT_RUN,block

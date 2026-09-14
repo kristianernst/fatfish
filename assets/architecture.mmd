@@ -1,0 +1,9 @@
+flowchart LR
+  Native[Native text] --> Policy[Source leases and policy]
+  Browser[Browser extension and Rust relay] --> Policy
+  Images[Optional visual capture] --> Policy
+  Policy --> Projection[Approved bounded projections]
+  Projection --> Barrier[Epoch and commit barrier]
+  Barrier --> Store[(SQLCipher: text, PNG, FTS)]
+  Store --> Inspector[Native inspector]
+  Inspector -. pause or revoke .-> Policy

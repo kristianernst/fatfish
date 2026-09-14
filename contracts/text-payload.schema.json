@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:fatfish:m1:text-payload:1",
+  "title": "Approved text payload",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "encoding": {
+      "const": "UTF-8"
+    },
+    "stage": {
+      "const": "approved_projection"
+    },
+    "offset_unit": {
+      "const": "utf8_bytes"
+    },
+    "blocks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "block_id": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "order": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "heading",
+              "paragraph",
+              "code",
+              "label",
+              "message",
+              "draft",
+              "unknown"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 262144
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "visible_estimate",
+              "vertical_lines",
+              "window_text",
+              "unknown"
+            ]
+          }
+        },
+        "required": [
+          "block_id",
+          "order",
+          "role",
+          "text",
+          "visibility"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "encoding",
+    "stage",
+    "offset_unit",
+    "blocks"
+  ]
+}

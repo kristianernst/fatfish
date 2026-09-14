@@ -1,0 +1,26 @@
+Executable=/Users/kristianernst/tools/fatfish/target/native/FatFishProbe.app/Contents/MacOS/FatFishProbe
+Identifier=org.fatfish.m1.probe
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20500 size=3925 flags=0x10002(adhoc,runtime) hashes=116+3 location=embedded
+VersionPlatform=1
+VersionMin=917504
+VersionSDK=1705216
+Hash type=sha256 size=32
+CandidateCDHash sha256=b4cc8491e201592057d8a8d4ede7786aba9b6cd3
+CandidateCDHashFull sha256=b4cc8491e201592057d8a8d4ede7786aba9b6cd313b2fc67da5df5cc96f2aa4c
+Hash choices=sha256
+CMSDigest=b4cc8491e201592057d8a8d4ede7786aba9b6cd313b2fc67da5df5cc96f2aa4c
+CMSDigestType=2
+Executable Segment base=0
+Executable Segment limit=1114112
+Executable Segment flags=0x1
+Page size=16384
+CDHash=b4cc8491e201592057d8a8d4ede7786aba9b6cd3
+Signature=adhoc
+Info.plist entries=9
+TeamIdentifier=not set
+Runtime Version=26.5.0
+Sealed Resources version=2 rules=13 files=0
+Internal requirements count=0 size=12
+Total signatures=1
+Chosen signature=1

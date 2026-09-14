@@ -1,0 +1,68 @@
+{
+  "collected_date": "2026-09-14",
+  "scope": "M1.0 synthetic feasibility probes only",
+  "os": {
+    "product_version": "27.0",
+    "build": "26A428",
+    "architecture": "arm64"
+  },
+  "supported_os_builds": [],
+  "rust": {
+    "version": "1.91.1",
+    "commit": "ed61e7d7e",
+    "installed_toolchain_name": "stable-aarch64-apple-darwin",
+    "lockfile": "Cargo.lock",
+    "offline_build": true
+  },
+  "swift": {
+    "version": "6.3.2",
+    "build": "swiftlang-6.3.2.1.108 clang-2100.1.1.101",
+    "language_mode": "5",
+    "warnings_as_errors": true
+  },
+  "sdk": {
+    "version": "26.5",
+    "path": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+    "deployment_target": "arm64-apple-macosx14.0",
+    "availability_checks": true
+  },
+  "bundle": {
+    "identifier": "org.fatfish.m1.probe",
+    "version": "0.1.0",
+    "signature": "adhoc",
+    "hardened_runtime": true,
+    "team_identifier": null,
+    "valid_certificate_identities_available": 0,
+    "signature_verification": "PASS",
+    "executable_sha256": "1261abc8e92f8f55cebcd2e5b18b31c4e7a2c82cff996143843f68c2fe9b4743",
+    "notarization": "NOT_RUN",
+    "keychain_access_policy_validation": "BLOCKED",
+    "runtime_libraries": "native-libraries.txt"
+  },
+  "sqlcipher": {
+    "candidate_version": "4.19.0",
+    "installed_artifact": null,
+    "verified_artifact": null,
+    "build_pin": "native/sqlcipher-build.json",
+    "wrong_key_and_encrypted_wal": "NOT_RUN",
+    "negative_control": "sqlite-negative.jsonl"
+  },
+  "checks": {
+    "rust_fmt": "PASS",
+    "clippy_warnings_denied": "PASS",
+    "rust_tests": {
+      "passed": 8,
+      "failed": 0
+    },
+    "native_compile_warnings_denied": "PASS",
+    "native_capture": "BLOCKED",
+    "physical_session_transitions": "NOT_RUN",
+    "keychain_create_lock_restart": "NOT_RUN",
+    "dependency_licenses": "dependency-licenses.json",
+    "advisory_scan": "NOT_RUN: scanner unavailable and registry network restricted",
+    "secrets_scan": "see checks.md for scoped pattern scan only",
+    "github_ci": "NOT_RUN: publication blocked"
+  },
+  "capture_enabled": false,
+  "release_approved": false
+}
