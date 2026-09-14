@@ -12,7 +12,7 @@ use fatfish_spikes::policy::ids::{GrantId, SourceId, WorkspaceId};
 const JOURNAL_SQL: &str = include_str!("../contracts/001_journal.sql");
 const POLICY_EXAMPLE: &str = include_str!("../examples/policy.example.toml");
 
-const ALL_DENY_REASONS: [DenyReason; 20] = [
+const ALL_DENY_REASONS: [DenyReason; 21] = [
     DenyReason::NoActivePolicy,
     DenyReason::CaptureDisabled,
     DenyReason::Paused,
@@ -27,6 +27,7 @@ const ALL_DENY_REASONS: [DenyReason; 20] = [
     DenyReason::ExplicitDeny,
     DenyReason::NoGrant,
     DenyReason::ModalityNotGranted,
+    DenyReason::TooManyGrants,
     DenyReason::SourceRebound,
     DenyReason::SourceChanged,
     DenyReason::EpochChanged,
@@ -187,6 +188,46 @@ fn navigation_changes_the_generation_but_not_the_enrollment() {
         assert_ne!(&before, same_source, "a new generation of the same source");
     }
     assert!(!before.same_enrollment(&other_origin));
+}
+
+#[test]
+fn a_path_cannot_name_something_other_than_it_reads_as() {
+    // A grant for /atlas would otherwise cover /atlas/../admin/tokens, and a
+    // deny on /admin would not.
+    for escape in [
+        "/atlas/../admin/tokens",
+        "/atlas/%2e%2e/admin/tokens",
+        "/atlas/%2E%2E/admin/tokens",
+        "/atlas/./admin",
+        "/atlas/%2fadmin",
+        "/..",
+    ] {
+        assert!(
+            browser("https://work.example.test", escape, "doc-1")
+                .validate()
+                .is_err(),
+            "{escape:?}"
+        );
+        assert!(
+            SourceIdentity::Editor {
+                workspace_root_id: "atlas".into(),
+                resource: EditorResource::CanonicalFile(escape.into()),
+            }
+            .validate()
+            .is_err(),
+            "{escape:?}"
+        );
+    }
+
+    // Dots that are part of a name, not a segment, stay legal.
+    for ordinary in ["/atlas/report.v2", "/atlas/..hidden", "/atlas/a..b"] {
+        assert!(
+            browser("https://work.example.test", ordinary, "doc-1")
+                .validate()
+                .is_ok(),
+            "{ordinary:?}"
+        );
+    }
 }
 
 #[test]

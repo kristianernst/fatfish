@@ -26,6 +26,12 @@ pub const MAX_ENCODED_IMAGE_BYTES: usize = 4_194_304;
 /// than that is describing a state nobody asked about any more.
 pub const TICKET_TTL_NS: u64 = 2_000_000_000;
 
+/// How many grants may authorize one read. `observation.schema.json` caps
+/// `authorization.grant_ids` at eight, and a read whose provenance cannot be
+/// recorded is not a read that should happen: the alternative is discovering it
+/// at the commit boundary, after the content has already been acquired.
+pub const MAX_AUTHORIZING_GRANTS: usize = 8;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageCaptureMode {
     /// Owner-invoked, previewed, explicitly saved (§10.3). The lease covers the
@@ -43,15 +49,6 @@ pub enum ImageCaptureMode {
 pub enum Want {
     Text,
     Image(ImageCaptureMode),
-}
-
-impl Want {
-    pub fn modality(self) -> Modality {
-        match self {
-            Want::Text => Modality::Text,
-            Want::Image(_) => Modality::Image,
-        }
-    }
 }
 
 pub struct Request<'a> {
@@ -198,6 +195,9 @@ pub enum DenyReason {
     NoGrant,
     /// Grants matched, but not for this modality or capture mode (INV-07).
     ModalityNotGranted,
+    /// More grants matched than [`MAX_AUTHORIZING_GRANTS`], so the provenance of
+    /// the read could not be recorded in full.
+    TooManyGrants,
     /// This `source_id` is enrolled against a different identity.
     SourceRebound,
     /// The source epoch moved after the ticket was issued: navigation, window
@@ -239,6 +239,7 @@ impl DenyReason {
             | DenyReason::ExplicitDeny
             | DenyReason::NoGrant
             | DenyReason::ModalityNotGranted
+            | DenyReason::TooManyGrants
             | DenyReason::EpochChanged
             | DenyReason::LeaseConsumed
             | DenyReason::EpochExhausted => GapReason::PolicyExcluded,

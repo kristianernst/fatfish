@@ -36,8 +36,8 @@ A ticket authorizes one read and expires.
 
 | Epoch | Changes on | Scope |
 |---|---|---|
-| `policy_epoch` | pause, resume, grant or revoke, policy activation | authority-wide |
-| `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment, relevant permission change | one source |
+| `policy_epoch` | pause, resume, grant or revoke, policy activation, permission change | authority-wide |
+| `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment | one source |
 | `session_epoch` | any observed session transition, including apparent resume | authority-wide |
 
 Epochs are `u64` capped at `i64::MAX`. The journal stores all three in STRICT `INTEGER`
@@ -50,7 +50,7 @@ under it.
 A `source_id` is enrolled against the *stable* part of an identity: the bundle, or the
 browser profile and origin, or the editor root. Everything else — process, window, document,
 tab, path — is volatile. A request that presents a known `source_id` whose stable part
-differs is an identity swap and is denied. A request whose volatile part differs is the same
+differs is an identity swap: the request is denied and that source's generation is retired, once per attempt, because a runtime confused about which source it is reading should lose its outstanding reads rather than keep them. A request whose volatile part differs is the same
 source in a new generation: the source epoch moves, which invalidates every ticket already
 issued for it. Both comparisons are structural, over parsed values; no identity is flattened
 into a delimited string that another identity could collide with.
@@ -79,6 +79,15 @@ A ticket carries a lease identity, the workspace, the source, the admitted sourc
 in full, the authorizing grants, the epoch triple observed at admission, an `Allowance`, and
 an expiry. The `Allowance` is the modality plus the caps the runtime must enforce, and the
 retention class the writer turns into a date.
+
+At most eight grants may authorize one read, because `authorization.grant_ids` carries at
+most eight. A read whose provenance cannot be recorded in full is refused at admission
+rather than discovered at the commit boundary, after the content has been acquired.
+
+Identity validity is not only an extent check. A path containing a `.` or `..` segment, or
+an encoded separator, is refused before any rule sees it: `/atlas/../admin/tokens` is inside
+a grant for `/atlas` by string and inside `/admin` in fact, which would widen the grant and
+evade the deny at the same time (§5.1).
 
 | Cap | Value | Source |
 |---|---|---|
@@ -171,7 +180,7 @@ only the coarse class.
 
 | Coarse gap reason | Deny reasons that collapse into it |
 |---|---|
-| `policy_excluded` | `NoActivePolicy`, `CaptureDisabled`, `HardExcluded`, `PrivateBrowsing`, `AdapterRouting`, `AmbiguousWorkspace`, `ExplicitDeny`, `NoGrant`, `ModalityNotGranted`, `EpochChanged`, `LeaseConsumed`, `EpochExhausted` |
+| `policy_excluded` | `NoActivePolicy`, `CaptureDisabled`, `HardExcluded`, `PrivateBrowsing`, `AdapterRouting`, `AmbiguousWorkspace`, `ExplicitDeny`, `NoGrant`, `ModalityNotGranted`, `TooManyGrants`, `EpochChanged`, `LeaseConsumed`, `EpochExhausted` |
 | `paused` | `Paused` |
 | `session_unverified` | `SessionUnverified` |
 | `permission_missing` | `PermissionMissing` |

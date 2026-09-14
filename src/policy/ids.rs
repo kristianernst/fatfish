@@ -134,7 +134,6 @@ pub enum Modality {
 pub enum RetentionClass {
     Text,
     Image,
-    ObservationMetadata,
 }
 
 /// The coarse reasons `coverage_gaps.reason` accepts in

@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Scheme {
+enum Scheme {
     Http,
     Https,
 }
@@ -63,18 +63,6 @@ impl Origin {
             return Err(INVALID);
         }
         Ok(Self { scheme, host, port })
-    }
-
-    pub fn scheme(&self) -> Scheme {
-        self.scheme
-    }
-
-    pub fn host(&self) -> &str {
-        &self.host
-    }
-
-    pub fn port(&self) -> u16 {
-        self.port
     }
 }
 
@@ -168,6 +156,7 @@ impl SourceIdentity {
                     && bounded(path, 2048)
                     && path.starts_with('/')
                     && !path.contains(['?', '#'])
+                    && traversal_free(path)
             }
             SourceIdentity::Editor {
                 workspace_root_id,
@@ -176,7 +165,7 @@ impl SourceIdentity {
                 bounded(workspace_root_id, 100)
                     && match resource {
                         EditorResource::CanonicalFile(path) => {
-                            bounded(path, 2048) && path.starts_with('/') && !path.contains("/../")
+                            bounded(path, 2048) && path.starts_with('/') && traversal_free(path)
                         }
                         EditorResource::Unresolved => false,
                     }
@@ -227,4 +216,19 @@ impl SourceIdentity {
 
 fn bounded(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max
+}
+
+/// Rejects a path that can name something other than what it reads as. A `.` or
+/// `..` segment makes a prefix rule meaningless — `/atlas/../admin/tokens` is
+/// inside a grant for `/atlas` by string and inside `/admin` in fact — and an
+/// encoded separator hides a segment boundary from the same rule. Percent-encoded
+/// dots are decoded first, because `/atlas/%2e%2e/admin` opens the same page
+/// (§5.1 asks for boundary-aware path rules and explicit case handling).
+fn traversal_free(path: &str) -> bool {
+    let decoded = path.to_ascii_lowercase().replace("%2e", ".");
+    !decoded.contains("%2f")
+        && !decoded.contains("%5c")
+        && decoded
+            .split('/')
+            .all(|segment| segment != "." && segment != "..")
 }
