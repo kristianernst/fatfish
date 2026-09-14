@@ -47,6 +47,7 @@ When a default, modality, or permission rule changes, update the prose, contract
 
 ## Repo
 
+- [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
 - [License](LICENSE)
