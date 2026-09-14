@@ -37,7 +37,7 @@ A ticket authorizes one read and expires.
 | Epoch | Changes on | Scope |
 |---|---|---|
 | `policy_epoch` | pause, resume, grant or revoke, policy activation, permission change, entering any blocking state | authority-wide |
-| `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment, learning that this source is now excluded | one source |
+| `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment, learning that this source is now excluded or can no longer be identified | one source |
 | `session_epoch` | any observed session transition, including apparent resume | authority-wide |
 
 Epochs are `u64` capped at `i64::MAX`. The journal stores all three in STRICT `INTEGER`
@@ -71,6 +71,13 @@ them.
 A grant names a selector, a workspace, and what it permits. Both capabilities default to
 off: absent `text` is no text, absent `images` is no images. A deny names a selector and
 nothing else, because a deny that can be argued with is not a deny.
+
+Path rules compare case in the direction that denies more. A deny matches either spelling of
+a case-varying path, because a case-insensitive volume opens `/atlas/PRIVATE/secret` and
+`/atlas/private/secret` as one file and canonicalization does not correct case; a grant
+matches only the spelling the owner wrote. The authority cannot ask the volume which rule
+applies, and §5.2 says the most restrictive applicable result wins, so it applies the
+restrictive answer to each side rather than guessing one rule for both.
 
 The commented `[[grants]]` block in `examples/policy.example.toml` is an illustration from
 the original handoff and not this document's shape: it writes the source as flat
@@ -127,8 +134,9 @@ persistable observation.
 
 These refusals run before the source is bound, so they leave no epoch behind to move. A
 refusal of a source the authority already knows therefore retires that source's generation
-explicitly: finding out that a window has gone private, or that an editor moved to an
-excluded file, is a blocking transition for it, and §6.1 revokes leases on those.
+explicitly. Finding out that a window has gone private, that an editor moved to an excluded
+file, or that a buffer no longer has a resource anyone can name are all blocking transitions
+for that source, and §6.1 revokes leases on those.
 
 A ticket carries a lease identity, the workspace, the source, the admitted source identity
 in full, the authorizing grants, the epoch triple observed at admission, an `Allowance`, and

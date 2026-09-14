@@ -16,7 +16,7 @@ use super::identity::SourceIdentity;
 use super::ids::SourceId;
 
 /// OS permissions, as last observed. Both default to absent, which denies.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Permissions {
     pub accessibility: bool,
     pub screen_recording: bool,
@@ -125,7 +125,13 @@ impl<C: Clock> PolicyAuthority<C> {
 
     /// A permission change invalidates outstanding work authority-wide, which is
     /// stricter than the per-source rule in §6.2 and cheaper to reason about.
+    /// Re-observing the same permissions is not a change: a runtime that
+    /// refreshes its snapshot on a timer would otherwise revoke the read it is
+    /// in the middle of.
     pub fn set_permissions(&mut self, permissions: Permissions) {
+        if permissions == self.permissions {
+            return;
+        }
         self.permissions = permissions;
         self.bump_policy_epoch();
     }
@@ -265,17 +271,23 @@ impl<C: Clock> PolicyAuthority<C> {
         // Both answers are deny, but they are recorded under different coarse
         // reasons, and the coverage timeline is built out of those.
         //
-        // Learning that a source is excluded is also a blocking transition for
-        // that source: whatever was authorized under its old generation dies
-        // with it, even though this request never reaches the binding step.
-        if let Some(reason) = self.active_policy()?.preflight(request.identity).err() {
+        // Either answer is a blocking transition for that source: learning that
+        // it is excluded, or that it can no longer be identified, retires
+        // whatever was authorized under its old generation. Neither request
+        // reaches the binding step, so the retirement is explicit.
+        let before_binding = self
+            .active_policy()?
+            .preflight(request.identity)
+            .and_then(|()| {
+                request
+                    .identity
+                    .validate()
+                    .map_err(|_| DenyReason::InvalidIdentity)
+            });
+        if let Err(reason) = before_binding {
             self.source_changed(request.source);
             return Err(reason);
         }
-        request
-            .identity
-            .validate()
-            .map_err(|_| DenyReason::InvalidIdentity)?;
         let source_epoch = self.bind(request.source, request.identity)?;
         let policy = self.active_policy()?;
         if policy.denied(request.identity) {

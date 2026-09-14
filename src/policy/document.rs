@@ -213,7 +213,9 @@ impl CompiledPolicy {
     }
 
     pub(super) fn denied(&self, identity: &SourceIdentity) -> bool {
-        self.denies.iter().any(|rule| rule.matches(identity))
+        self.denies
+            .iter()
+            .any(|rule| rule.matches(identity, Case::Folded))
     }
 
     /// Every matching grant has to permit the read: the most restrictive
@@ -228,7 +230,7 @@ impl CompiledPolicy {
         let matching: Vec<&GrantSpec> = self
             .grants
             .iter()
-            .filter(|grant| grant.selector.matches(identity))
+            .filter(|grant| grant.selector.matches(identity, Case::Exact))
             .collect();
         let (first, rest) = matching.split_first().ok_or(DenyReason::NoGrant)?;
         if matching.len() > MAX_AUTHORIZING_GRANTS {
@@ -305,7 +307,7 @@ impl Selector {
         )
     }
 
-    fn matches(&self, identity: &SourceIdentity) -> bool {
+    fn matches(&self, identity: &SourceIdentity, case: Case) -> bool {
         match (self, identity) {
             (
                 Selector::NativeApp { bundle_id },
@@ -338,7 +340,7 @@ impl Selector {
                     path,
                     ..
                 },
-            ) => origin == actual && path_within(path_prefix, path),
+            ) => origin == actual && path_within(path_prefix, path, case),
             (
                 Selector::EditorRoot { workspace_root_id },
                 SourceIdentity::Editor {
@@ -355,14 +357,30 @@ impl Selector {
                     workspace_root_id: actual,
                     resource: EditorResource::CanonicalFile(path),
                 },
-            ) => workspace_root_id == actual && path_within(path_prefix, path),
+            ) => workspace_root_id == actual && path_within(path_prefix, path, case),
             _ => false,
         }
     }
 }
 
+/// Whether two spellings of a path are the same path. A deny has to cover both,
+/// because a case-insensitive volume opens `/atlas/PRIVATE/secret` and
+/// `/atlas/private/secret` as one file and canonicalization does not correct
+/// case (§5.1). A grant must not stretch to a spelling the owner did not write.
+/// The volume's own rule is not available to the authority, so the most
+/// restrictive applicable result wins in both directions (§5.2).
+#[derive(Clone, Copy)]
+enum Case {
+    Exact,
+    Folded,
+}
+
 /// Boundary-aware: `/a/b` covers `/a/b` and `/a/b/c`, never `/a/bc` (§5.1).
-fn path_within(prefix: &str, path: &str) -> bool {
+fn path_within(prefix: &str, path: &str, case: Case) -> bool {
+    let (prefix, path) = match case {
+        Case::Exact => (prefix.to_owned(), path.to_owned()),
+        Case::Folded => (prefix.to_lowercase(), path.to_lowercase()),
+    };
     let prefix = prefix.trim_end_matches('/');
     path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }

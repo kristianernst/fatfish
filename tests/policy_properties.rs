@@ -144,14 +144,14 @@ fn expected(scenario: &Scenario) -> Expect {
     if scenario
         .denies
         .iter()
-        .any(|rule| selects(rule, &scenario.identity))
+        .any(|rule| selects(rule, &scenario.identity, Case::Folded))
     {
         return Expect::Deny(DenyReason::ExplicitDeny);
     }
     let matching: Vec<&Grant> = scenario
         .grants
         .iter()
-        .filter(|grant| selects(&grant.selector, &scenario.identity))
+        .filter(|grant| selects(&grant.selector, &scenario.identity, Case::Exact))
         .collect();
     let Some(first) = matching.first() else {
         return Expect::Deny(DenyReason::NoGrant);
@@ -217,7 +217,7 @@ fn permits(grant: &Grant, want: Want, identity: &Id) -> bool {
     }
 }
 
-fn selects(selector: &Sel, identity: &Id) -> bool {
+fn selects(selector: &Sel, identity: &Id, case: Case) -> bool {
     match (selector, identity) {
         (Sel::NativeApp(bundle), Id::Native(actual, _)) => bundle == actual,
         (Sel::NativeWindow(bundle, window), Id::Native(actual, actual_window)) => {
@@ -225,21 +225,33 @@ fn selects(selector: &Sel, identity: &Id) -> bool {
         }
         (Sel::BrowserOrigin(origin), Id::Browser(actual, _, _, _)) => origin == actual,
         (Sel::BrowserPath(origin, prefix), Id::Browser(actual, path, _, _)) => {
-            origin == actual && under(prefix, path)
+            origin == actual && under(prefix, path, case)
         }
         (Sel::EditorRoot(root), Id::Editor(actual, _)) => root == actual,
         (Sel::EditorPath(root, prefix), Id::Editor(actual, path)) => {
-            root == actual && under(prefix, path)
+            root == actual && under(prefix, path, case)
         }
         _ => false,
     }
 }
 
 /// `/a/b` covers `/a/b` and `/a/b/c`, never `/a/bc`. A trailing slash names the
-/// same directory, so it is not a different rule.
-fn under(prefix: &str, path: &str) -> bool {
+/// same directory, so it is not a different rule. A deny covers both spellings
+/// of a case-varying path and a grant covers only the one written, because the
+/// volume's rule is unknown and the most restrictive result wins.
+fn under(prefix: &str, path: &str, case: Case) -> bool {
+    let (prefix, path) = match case {
+        Case::Exact => (prefix.to_owned(), path.to_owned()),
+        Case::Folded => (prefix.to_lowercase(), path.to_lowercase()),
+    };
     let prefix = prefix.trim_end_matches('/');
     path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Exact,
+    Folded,
 }
 
 /// The list is restated from contract §2 rather than read from the
@@ -1071,11 +1083,14 @@ fn epochs_only_move_forward_and_every_move_retires_the_lease() {
                     true
                 }
                 4 => {
+                    // Both permissions are granted at the top of every
+                    // iteration, so this is a change only when it withdraws one.
+                    let screen_recording = rng.flag();
                     authority.set_permissions(Permissions {
                         accessibility: true,
-                        screen_recording: rng.flag(),
+                        screen_recording,
                     });
-                    true
+                    !screen_recording
                 }
                 _ => {
                     // Storage is clear at the top of every iteration, so setting
@@ -1235,6 +1250,140 @@ fn blocking_storage_retires_outstanding_leases() {
         admit_page(&mut authority, &identity),
         Decision::Admit(_)
     ));
+}
+
+#[test]
+fn a_deny_covers_both_spellings_of_the_same_file() {
+    // On a case-insensitive volume /atlas/PRIVATE/secret and
+    // /atlas/private/secret are one file. The deny has to cover both; the grant
+    // must not stretch to a spelling the owner did not write.
+    let clock = ManualClock::new(0);
+    let policy = json!({
+        "schema_version": 1,
+        "capture_enabled": true,
+        "grants": [{
+            "id": "atlas",
+            "workspace_id": "personal",
+            "selector": {"kind": "editor_root", "workspace_root_id": "atlas"},
+            "text": true,
+        }],
+        "denies": [{
+            "kind": "editor_path",
+            "workspace_root_id": "atlas",
+            "path_prefix": "/atlas/private",
+        }],
+    })
+    .to_string();
+    let mut authority = ready(&policy, &clock);
+
+    for spelling in [
+        "/atlas/private/secret",
+        "/atlas/PRIVATE/secret",
+        "/atlas/Private/secret",
+    ] {
+        let identity = identity_of(&Id::Editor("atlas", spelling));
+        let decision = authority.admit(&Request {
+            source: &SourceId::parse(OTHER_SOURCE).unwrap(),
+            identity: &identity,
+            want: Want::Text,
+        });
+        assert!(
+            matches!(decision, Decision::Deny(DenyReason::ExplicitDeny)),
+            "{spelling}"
+        );
+    }
+
+    let allowed = identity_of(&Id::Editor("atlas", "/atlas/src/main.rs"));
+    assert!(matches!(
+        admit_page(&mut authority, &allowed),
+        Decision::Admit(_)
+    ));
+
+    // The other direction: a grant written for one spelling does not cover
+    // another, so an unwritten spelling is simply ungranted.
+    let scoped = json!({
+        "schema_version": 1,
+        "capture_enabled": true,
+        "grants": [{
+            "id": "atlas-src",
+            "workspace_id": "personal",
+            "selector": {"kind": "editor_path", "workspace_root_id": "atlas", "path_prefix": "/atlas/src"},
+            "text": true,
+        }],
+    })
+    .to_string();
+    let mut authority = ready(&scoped, &clock);
+    let shouted = identity_of(&Id::Editor("atlas", "/atlas/SRC/main.rs"));
+    assert!(matches!(
+        admit_page(&mut authority, &shouted),
+        Decision::Deny(DenyReason::NoGrant)
+    ));
+}
+
+#[test]
+fn a_source_that_can_no_longer_be_identified_loses_its_lease() {
+    let clock = ManualClock::new(0);
+    let policy = json!({
+        "schema_version": 1,
+        "capture_enabled": true,
+        "grants": [{
+            "id": "atlas",
+            "workspace_id": "personal",
+            "selector": {"kind": "editor_root", "workspace_root_id": "atlas"},
+            "text": true,
+        }],
+    })
+    .to_string();
+    let mut authority = ready(&policy, &clock);
+    let file = identity_of(&Id::Editor("atlas", "/atlas/src/main.rs"));
+    let ticket = ticket_for(&mut authority, &file);
+
+    // The buffer becomes untitled: no canonical resource, so no rule can be
+    // applied to it. The refusal happens before binding, so the generation has
+    // to be retired deliberately, exactly as for a source that turns out to be
+    // excluded.
+    let untitled = identity_of(&Id::Editor("atlas", UNRESOLVED));
+    assert!(matches!(
+        admit_page(&mut authority, &untitled),
+        Decision::Deny(DenyReason::InvalidIdentity)
+    ));
+    assert_eq!(
+        authority.validate(&ticket, &file),
+        Err(DenyReason::SourceChanged)
+    );
+}
+
+#[test]
+fn re_observing_the_same_permissions_is_not_a_change() {
+    let clock = ManualClock::new(0);
+    let mut authority = ready(&text_grant(WORK), &clock);
+    let identity = page("/atlas");
+    let ticket = ticket_for(&mut authority, &identity);
+
+    // A runtime that refreshes its snapshot on a timer must not revoke the read
+    // it is in the middle of.
+    let unchanged = Permissions {
+        accessibility: true,
+        screen_recording: true,
+    };
+    let epoch = authority.policy_epoch();
+    authority.set_permissions(unchanged);
+    authority.set_permissions(unchanged);
+    assert_eq!(authority.policy_epoch(), epoch);
+    assert_eq!(authority.claim(&ticket, &identity), Ok(()));
+
+    authority.set_permissions(Permissions {
+        accessibility: true,
+        screen_recording: false,
+    });
+    assert!(
+        authority.policy_epoch() > epoch,
+        "a real change still revokes"
+    );
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::EpochChanged)
+    );
 }
 
 #[test]
