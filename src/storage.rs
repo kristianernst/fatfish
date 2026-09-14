@@ -255,6 +255,18 @@ impl StorageProbe {
         // inspected, but an absent artifact hash can never satisfy the build pin.
         let hash = fs::read(path).ok().map(|bytes| Self::digest_hex(&bytes));
         let db = api.connection(Path::new(":memory:"), false)?;
+        // cipher_provider reports the crypto library the loader actually bound,
+        // but only once keying has created a codec context. This database is in
+        // memory and immediately discarded; nothing reaches disk.
+        let (provider, provider_version) = if api.key.is_some() {
+            db.key(Self::random_key()?.as_slice())?;
+            (
+                db.scalar("PRAGMA cipher_provider")?,
+                db.scalar("PRAGMA cipher_provider_version")?,
+            )
+        } else {
+            (String::new(), String::new())
+        };
         let cipher = db.scalar("PRAGMA cipher_version")?;
         let sqlite = db.scalar("SELECT sqlite_version()")?;
         let source = db.scalar("SELECT sqlite_source_id()")?;
@@ -277,8 +289,11 @@ impl StorageProbe {
             .filter(|o| !options.iter().any(|v| v == o))
             .collect();
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        let artifact = &pin["artifacts"][&platform];
         let pinned = hash.is_some()
-            && pin["artifacts"][&platform]["sha256"].as_str() == hash.as_deref()
+            && artifact["sha256"].as_str() == hash.as_deref()
+            && artifact["crypto_provider"].as_str() == Some(provider.as_str())
+            && artifact["crypto_provider_version"].as_str() == Some(provider_version.as_str())
             && pin["sqlite_source_id"].as_str() == Some(source.as_str())
             && cipher.split_whitespace().next() == pin["candidate_version"].as_str();
         let encryption_present = !cipher.is_empty() && api.key.is_some();
@@ -288,7 +303,8 @@ impl StorageProbe {
             && number >= pin["sqlite_minimum_number"].as_u64().unwrap_or(u64::MAX) as u32;
         Ok(
             json!({"spike":"SP-03","kind":"runtime_manifest","status":if eligible {"ELIGIBLE_FOR_SYNTHETIC_TEST"} else {"BLOCKED"},
-            "platform":platform,"artifact_sha256":hash,"cipher_version":cipher,"sqlite_version":sqlite,
+            "platform":platform,"artifact_sha256":hash,"cipher_version":cipher,
+            "crypto_provider":provider,"crypto_provider_version":provider_version,"sqlite_version":sqlite,
             "sqlite_source_id":source,"compile_options":options,"missing_compile_options":missing,
             "encryption_present":encryption_present,"build_pinned":pinned,"storage_test_eligible":eligible,
             "capture_enabled":false,"disk_database_opened":false}),
@@ -300,10 +316,7 @@ impl StorageProbe {
     /// It exercises the pinned library, not the key lifecycle: no OS key store
     /// is involved, so it cannot stand in for the macOS Keychain gate.
     pub fn exercise_ephemeral(library: &str, directory: &str) -> Result<Value, String> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        fs::File::open("/dev/urandom")
-            .and_then(|mut source| source.read_exact(key.as_mut_slice()))
-            .map_err(|_| "os_randomness_unavailable")?;
+        let key = Self::random_key()?;
         let mut report = Self::exercise(library, directory, key.as_slice(), true)?;
         report["key_source"] = json!("ephemeral_process_only_no_key_store");
         Ok(report)
@@ -398,6 +411,14 @@ impl StorageProbe {
             "database_unchanged_by_wrong_key":true,"fixture_files_plaintext_scan":"pass",
             "physical_lock":"NOT_RUN","system_temp_scan":"NOT_RUN",
             "restart_mode":!create,"capture_enabled":false,"release_approved":false}))
+    }
+
+    fn random_key() -> Result<Zeroizing<[u8; 32]>, String> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        fs::File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(key.as_mut_slice()))
+            .map_err(|_| "os_randomness_unavailable")?;
+        Ok(key)
     }
 
     fn file_hash(path: &Path) -> Result<Vec<u8>, String> {

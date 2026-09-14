@@ -24,7 +24,9 @@ case "$(uname -s)" in
     ;;
   Linux)
     crypto=-DSQLCIPHER_CRYPTO_OPENSSL
-    ldflags=-lcrypto
+    # Static, so the artifact hash covers the crypto provider. A dynamic
+    # libcrypto would let a different OpenSSL build pass the same pin.
+    ldflags=-l:libcrypto.a
     library=libsqlite3.so
     ;;
   *)
