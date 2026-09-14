@@ -192,7 +192,9 @@ acquisition and admission and invalidates outstanding authorization, in this ord
 3. The runtime drains: work not yet admitted is discarded; an admitted operation either
    completes or aborts, and either way is accounted for; an acquisition in progress is
    cancelled where cancellation exists and otherwise allowed to deliver into a discard.
-4. The writer reports `quiesced(paused_epoch)` (`journal-handoff.md` §5).
+4. The writer reports `quiesced(paused_epoch)` (`journal-handoff.md` §5). That is the epoch
+   after the bump; `quiesced` is defined at-or-below, so it covers everything admitted
+   before the pause.
 5. The persisted pause flag commits, and the pause is acknowledged.
 
 The linearization point is the acknowledgment, not the click (§6.3). A commit that completed
