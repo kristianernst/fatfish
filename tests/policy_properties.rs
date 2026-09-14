@@ -837,8 +837,12 @@ fn epochs_only_move_forward_and_every_move_retires_the_lease() {
                     true
                 }
                 _ => {
-                    authority.set_storage_blocked(rng.flag());
-                    false
+                    // Storage is clear at the top of every iteration, so setting
+                    // it is a transition into the blocking state exactly when the
+                    // flag is true.
+                    let blocked = rng.flag();
+                    authority.set_storage_blocked(blocked);
+                    blocked
                 }
             };
             let now = (
@@ -930,6 +934,66 @@ fn a_lease_does_not_reach_the_neighbouring_tab() {
         authority.validate(&ticket, &identity),
         Err(DenyReason::SourceChanged)
     );
+}
+
+#[test]
+fn a_source_that_turns_out_to_be_excluded_loses_its_lease() {
+    let clock = ManualClock::new(0);
+    let mut authority = ready(&text_grant(WORK), &clock);
+    let identity = page("/atlas");
+    let ticket = ticket_for(&mut authority, &identity);
+
+    // The same tab, now reported as a private window. The refusal happens
+    // before binding, so the generation has to be retired deliberately.
+    let private = SourceIdentity::Browser {
+        profile_id: "fixture-profile".to_owned(),
+        tab_id: TABS[0],
+        origin: Origin::parse(WORK).unwrap(),
+        document_id: "document-1".to_owned(),
+        path: "/atlas".to_owned(),
+        private_mode: true,
+    };
+    let decision = authority.admit(&Request {
+        source: &source(),
+        identity: &private,
+        want: Want::Text,
+    });
+    assert!(matches!(
+        decision,
+        Decision::Deny(DenyReason::PrivateBrowsing)
+    ));
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::SourceChanged),
+        "a callback from before the window went private cannot commit"
+    );
+}
+
+#[test]
+fn blocking_storage_retires_outstanding_leases() {
+    let clock = ManualClock::new(0);
+    let mut authority = ready(&text_grant(WORK), &clock);
+    let identity = page("/atlas");
+    let ticket = ticket_for(&mut authority, &identity);
+
+    authority.set_storage_blocked(true);
+    assert_eq!(authority.state(), CaptureState::StorageBlocked);
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::EpochChanged)
+    );
+
+    // Recovery does not bring the pre-block capture back.
+    authority.set_storage_blocked(false);
+    assert_eq!(authority.state(), CaptureState::Ready);
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::EpochChanged)
+    );
+    assert!(matches!(
+        admit_page(&mut authority, &identity),
+        Decision::Admit(_)
+    ));
 }
 
 #[test]

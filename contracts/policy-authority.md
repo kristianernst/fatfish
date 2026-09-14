@@ -36,8 +36,8 @@ A ticket authorizes one read and expires.
 
 | Epoch | Changes on | Scope |
 |---|---|---|
-| `policy_epoch` | pause, resume, grant or revoke, policy activation, permission change | authority-wide |
-| `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment | one source |
+| `policy_epoch` | pause, resume, grant or revoke, policy activation, permission change, entering any blocking state | authority-wide |
+| `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment, learning that this source is now excluded | one source |
 | `session_epoch` | any observed session transition, including apparent resume | authority-wide |
 
 Epochs are `u64` capped at `i64::MAX`. The journal stores all three in STRICT `INTEGER`
@@ -115,6 +115,11 @@ recognized browser is denied outright, and of the reference editor while the pol
 any path-scoped editor rule: installing a finer adapter must never widen what a coarser one
 can reach. A private browsing context is denied for the same reason it cannot be granted —
 there is no context in which it produces a persistable observation.
+
+These refusals run before the source is bound, so they leave no epoch behind to move. A
+refusal of a source the authority already knows therefore retires that source's generation
+explicitly: finding out that a window has gone private, or that an editor moved to an
+excluded file, is a blocking transition for it, and §6.1 revokes leases on those.
 
 A ticket carries a lease identity, the workspace, the source, the admitted source identity
 in full, the authorizing grants, the epoch triple observed at admission, an `Allowance`, and

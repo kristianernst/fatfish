@@ -130,9 +130,14 @@ impl<C: Clock> PolicyAuthority<C> {
         self.bump_policy_epoch();
     }
 
-    /// The writer cannot accept work. Outstanding leases stay valid: a read may
-    /// still complete and fail at the commit barrier instead.
+    /// The writer cannot accept work. Entering the blocked state revokes
+    /// outstanding leases (§6.1): a capture that started before the block must
+    /// not commit once storage recovers, and "the writer would have rejected it
+    /// anyway" is a property of the writer, not an authorization.
     pub fn set_storage_blocked(&mut self, blocked: bool) {
+        if blocked && !self.storage_blocked {
+            self.bump_policy_epoch();
+        }
         self.storage_blocked = blocked;
     }
 
@@ -260,7 +265,13 @@ impl<C: Clock> PolicyAuthority<C> {
             .identity
             .validate()
             .map_err(|_| DenyReason::InvalidIdentity)?;
-        self.active_policy()?.preflight(request.identity)?;
+        // Learning that a source is excluded is a blocking transition for that
+        // source: whatever was authorized under its old generation dies with it,
+        // even though this request never reaches the binding step.
+        if let Some(reason) = self.active_policy()?.preflight(request.identity).err() {
+            self.source_changed(request.source);
+            return Err(reason);
+        }
         let source_epoch = self.bind(request.source, request.identity)?;
         let policy = self.active_policy()?;
         if policy.denied(request.identity) {
