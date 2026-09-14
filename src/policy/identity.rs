@@ -219,7 +219,7 @@ impl SourceIdentity {
 /// path that the persisted envelope accepts, and a capture refused for a reason
 /// the boundary does not have is still a capture missed (§19.1 keeps those
 /// alphabets in the fixture set).
-fn bounded(value: &str, max: usize) -> bool {
+pub(super) fn bounded(value: &str, max: usize) -> bool {
     !value.is_empty() && value.chars().count() <= max
 }
 
