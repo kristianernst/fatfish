@@ -1,4 +1,4 @@
 {
   "name": "fatfish",
-  "install": "cargo fetch --locked && cargo build --locked --all-targets"
+  "install": "cargo fetch --locked && cargo build --locked --all-targets && npm install -g --prefix \"$(dirname \"$(dirname \"$(command -v npm)\")\")\" @withgraphite/graphite-cli@stable"
 }
