@@ -44,3 +44,9 @@ No Python runtime is proposed for the product. Document-generation and specifica
 ## Change discipline
 
 When a default, modality, or permission rule changes, update the prose, contracts, examples and acceptance matrix together. Treat performance numbers as targets until a measured release report replaces them. Do not weaken an invariant merely to increase apparent capture coverage.
+
+## Repo
+
+- [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
+- [License](LICENSE)
