@@ -7,8 +7,9 @@
 //! adapter, no source, no stored evidence.
 
 use fatfish_spikes::policy::admission::{
-    Allowance, Decision, DenyReason, ImageCaptureMode, MAX_ENCODED_IMAGE_BYTES, MAX_INPUT_PIXELS,
-    MAX_STRUCTURED_TEXT_BYTES, MAX_TEXT_UTF8_BYTES, Request, TICKET_TTL_NS, Ticket, Want,
+    Allowance, Decision, DenyReason, ImageCaptureMode, MAX_AUTHORIZING_GRANTS,
+    MAX_ENCODED_IMAGE_BYTES, MAX_INPUT_PIXELS, MAX_STRUCTURED_TEXT_BYTES, MAX_TEXT_UTF8_BYTES,
+    Request, TICKET_TTL_NS, Ticket, Want,
 };
 use fatfish_spikes::policy::authority::{CaptureState, Permissions, PolicyAuthority};
 use fatfish_spikes::policy::clock::{Clock, ManualClock};
@@ -26,10 +27,16 @@ const WINDOWS: [&str; 2] = ["window-1", "window-2"];
 const WORK: &str = "https://work.example.test";
 const LOOKALIKE: &str = "https://work.example.test.evil.test";
 const ORIGINS: [&str; 2] = [WORK, LOOKALIKE];
-const PAGES: [&str; 3] = ["/atlas", "/atlas/private", "/other"];
+const PAGES: [&str; 4] = ["/atlas", "/atlas/private", "/other", "/atlas/"];
+/// Identities may be malformed in ways a selector may not: a traversal segment,
+/// an unresolved editor resource, an empty window token.
+const IDENTITY_PAGES: [&str; 4] = ["/atlas", "/atlas/private", "/other", "/atlas/../admin"];
 const ROOTS: [&str; 2] = ["atlas", "ledger"];
 const PREFIXES: [&str; 3] = ["/atlas/src", "/atlas/.env", "/atlas"];
 const FILES: [&str; 3] = ["/atlas/src/main.rs", "/atlas/.env", "/atlas/notes.md"];
+/// Stands for an untitled buffer or a remote URI: no canonical path, so no rule
+/// can be applied to it.
+const UNRESOLVED: &str = "<unresolved>";
 const WORKSPACES: [&str; 2] = ["personal", "client"];
 const TABS: [u32; 2] = [7, 9];
 const WANTS: [Want; 3] = [
@@ -80,6 +87,9 @@ enum Id {
 struct Scenario {
     grants: Vec<Grant>,
     denies: Vec<Sel>,
+    /// Set where the identity is generated, not recomputed from the rules, so
+    /// the oracle does not have to reimplement `SourceIdentity::validate`.
+    identity_valid: bool,
     capture_enabled: bool,
     paused: bool,
     session_verified: bool,
@@ -127,6 +137,9 @@ fn expected(scenario: &Scenario) -> Expect {
     }
     if let Some(reason) = preflight(scenario) {
         return Expect::Deny(reason);
+    }
+    if !scenario.identity_valid {
+        return Expect::Deny(DenyReason::InvalidIdentity);
     }
     if scenario
         .denies
@@ -179,16 +192,13 @@ fn compiles(scenario: &Scenario) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Written from `contracts/policy-authority.md` §3: built-in exclusions, then
+/// routing, then private browsing, all before any rule is consulted and all
+/// independent of what the policy happens to contain.
 fn preflight(scenario: &Scenario) -> Option<DenyReason> {
-    let path_scoped = scenario
-        .denies
-        .iter()
-        .chain(scenario.grants.iter().map(|grant| &grant.selector))
-        .any(|selector| matches!(selector, Sel::EditorPath(..)));
     match &scenario.identity {
         Id::Native(bundle, _) if *bundle == LOGIN_WINDOW => Some(DenyReason::HardExcluded),
-        Id::Native(bundle, _) if *bundle == CHROME => Some(DenyReason::AdapterRouting),
-        Id::Native(bundle, _) if *bundle == VSCODE && path_scoped => {
+        Id::Native(bundle, _) if *bundle == CHROME || *bundle == VSCODE => {
             Some(DenyReason::AdapterRouting)
         }
         Id::Browser(_, _, true, _) => Some(DenyReason::PrivateBrowsing),
@@ -225,11 +235,18 @@ fn selects(selector: &Sel, identity: &Id) -> bool {
     }
 }
 
+/// `/a/b` covers `/a/b` and `/a/b/c`, never `/a/bc`. A trailing slash names the
+/// same directory, so it is not a different rule.
 fn under(prefix: &str, path: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
+/// The list is restated from contract §2 rather than read from the
+/// implementation, which is the point of having it here. Case-insensitive,
+/// because a case-insensitive volume opens both spellings.
 fn excluded(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
     path.rsplit('/')
         .next()
         .unwrap_or_default()
@@ -262,11 +279,16 @@ impl Rng {
     }
 }
 
+/// Selectors draw from the bundles a policy may legally name. `LOGIN_WINDOW`
+/// stays out: a grant naming it cannot compile, and 40% of the budget was going
+/// into that one refusal instead of into admission.
+const SELECTABLE_BUNDLES: [&str; 3] = [NOTES, CHROME, VSCODE];
+
 fn any_selector(rng: &mut Rng) -> Sel {
     match rng.below(6) {
-        0 => Sel::NativeApp(BUNDLES[rng.below(BUNDLES.len())]),
+        0 => Sel::NativeApp(SELECTABLE_BUNDLES[rng.below(SELECTABLE_BUNDLES.len())]),
         1 => Sel::NativeWindow(
-            BUNDLES[rng.below(BUNDLES.len())],
+            SELECTABLE_BUNDLES[rng.below(SELECTABLE_BUNDLES.len())],
             WINDOWS[rng.below(WINDOWS.len())],
         ),
         2 => Sel::BrowserOrigin(ORIGINS[rng.below(ORIGINS.len())]),
@@ -283,32 +305,48 @@ fn any_selector(rng: &mut Rng) -> Sel {
 }
 
 fn any_scenario(rng: &mut Rng) -> Scenario {
+    let (identity, identity_valid) = any_identity(rng);
+    // Half the selectors are drawn to match the identity under test. Fully
+    // random ones almost never do, which left the branch that actually issues a
+    // lease covered by a few dozen scenarios out of six thousand.
     let grants = (0..rng.below(4))
-        .map(|index| Grant {
-            id: format!("g{index}"),
-            workspace: WORKSPACES[rng.below(WORKSPACES.len())],
-            selector: any_selector(rng),
-            text: rng.flag(),
-            images: [Img::Deny, Img::ReviewedOnly, Img::AutomaticNative][rng.below(3)],
+        .map(|index| {
+            let selector = if rng.flag() {
+                selector_for(rng, &identity)
+            } else {
+                any_selector(rng)
+            };
+            let native = matches!(selector, Sel::NativeApp(_) | Sel::NativeWindow(..));
+            Grant {
+                id: format!("g{index}"),
+                workspace: WORKSPACES[rng.below(WORKSPACES.len())],
+                selector,
+                text: rng.below(3) != 0,
+                // Automatic visuals on a non-native selector cannot compile, so
+                // drawing them there only exercises the refusal.
+                images: if native {
+                    [Img::Deny, Img::ReviewedOnly, Img::AutomaticNative][rng.below(3)]
+                } else {
+                    [Img::Deny, Img::ReviewedOnly][rng.below(2)]
+                },
+            }
         })
         .collect();
-    let denies = (0..rng.below(3)).map(|_| any_selector(rng)).collect();
-    let identity = match rng.below(3) {
-        0 => Id::Native(
-            BUNDLES[rng.below(BUNDLES.len())],
-            WINDOWS[rng.below(WINDOWS.len())],
-        ),
-        1 => Id::Browser(
-            ORIGINS[rng.below(ORIGINS.len())],
-            PAGES[rng.below(PAGES.len())],
-            rng.below(4) == 0,
-            TABS[rng.below(TABS.len())],
-        ),
-        _ => Id::Editor(ROOTS[rng.below(ROOTS.len())], FILES[rng.below(FILES.len())]),
-    };
+    // Denies matching the identity are the interesting case but they end the
+    // evaluation, so they are drawn less often than grants.
+    let denies = (0..rng.below(3))
+        .map(|_| {
+            if rng.below(4) == 0 {
+                selector_for(rng, &identity)
+            } else {
+                any_selector(rng)
+            }
+        })
+        .collect();
     Scenario {
         grants,
         denies,
+        identity_valid,
         capture_enabled: rng.below(8) != 0,
         paused: rng.below(8) == 0,
         session_verified: rng.below(8) != 0,
@@ -317,6 +355,77 @@ fn any_scenario(rng: &mut Rng) -> Scenario {
         storage_blocked: rng.below(16) == 0,
         identity,
         want: WANTS[rng.below(WANTS.len())],
+    }
+}
+
+fn any_identity(rng: &mut Rng) -> (Id, bool) {
+    match rng.below(3) {
+        0 => {
+            let window = if rng.below(8) == 0 {
+                ""
+            } else {
+                WINDOWS[rng.below(WINDOWS.len())]
+            };
+            (
+                Id::Native(BUNDLES[rng.below(BUNDLES.len())], window),
+                !window.is_empty(),
+            )
+        }
+        1 => {
+            let page = IDENTITY_PAGES[rng.below(IDENTITY_PAGES.len())];
+            (
+                Id::Browser(
+                    ORIGINS[rng.below(ORIGINS.len())],
+                    page,
+                    rng.below(4) == 0,
+                    TABS[rng.below(TABS.len())],
+                ),
+                !page.contains("/.."),
+            )
+        }
+        _ => {
+            let file = if rng.below(8) == 0 {
+                UNRESOLVED
+            } else {
+                FILES[rng.below(FILES.len())]
+            };
+            (
+                Id::Editor(ROOTS[rng.below(ROOTS.len())], file),
+                file != UNRESOLVED,
+            )
+        }
+    }
+}
+
+/// A selector that names this identity, where one can legally exist. Where it
+/// cannot — a built-in exclusion, an unusable path — this falls back to a random
+/// selector rather than generating a policy that only tests compilation.
+fn selector_for(rng: &mut Rng, identity: &Id) -> Sel {
+    match identity {
+        Id::Native(bundle, _) | Id::Browser(bundle, ..) if *bundle == LOGIN_WINDOW => {
+            any_selector(rng)
+        }
+        Id::Native(bundle, window) => {
+            if rng.flag() || window.is_empty() {
+                Sel::NativeApp(bundle)
+            } else {
+                Sel::NativeWindow(bundle, window)
+            }
+        }
+        Id::Browser(origin, page, _, _) => {
+            if rng.flag() || page.contains("/..") {
+                Sel::BrowserOrigin(origin)
+            } else {
+                Sel::BrowserPath(origin, page)
+            }
+        }
+        Id::Editor(root, file) => {
+            if rng.flag() || *file == UNRESOLVED || excluded(file) {
+                Sel::EditorRoot(root)
+            } else {
+                Sel::EditorPath(root, file)
+            }
+        }
     }
 }
 
@@ -384,7 +493,11 @@ fn identity_of(id: &Id) -> SourceIdentity {
         },
         Id::Editor(root, path) => SourceIdentity::Editor {
             workspace_root_id: (*root).to_owned(),
-            resource: EditorResource::CanonicalFile((*path).to_owned()),
+            resource: if *path == UNRESOLVED {
+                EditorResource::Unresolved
+            } else {
+                EditorResource::CanonicalFile((*path).to_owned())
+            },
         },
     }
 }
@@ -549,6 +662,8 @@ fn a_rejected_policy_leaves_the_previous_one_in_force() {
 #[test]
 fn random_policies_agree_with_the_expected_state_model() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut admitted = 0;
+    let mut seen: Vec<DenyReason> = Vec::new();
     for index in 0..6000 {
         let scenario = any_scenario(&mut rng);
         let clock = ManualClock::new(0);
@@ -588,6 +703,53 @@ fn random_policies_agree_with_the_expected_state_model() {
             expected(&scenario),
             "scenario {index}: {scenario:?}"
         );
+        match actual {
+            Expect::Admit { .. } => admitted += 1,
+            Expect::Deny(reason) => {
+                if !seen.contains(&reason) {
+                    seen.push(reason);
+                }
+            }
+            Expect::CompileError => {}
+        }
+
+        // An authority that is not accepting requests must not admit one. The
+        // two answers are computed from different state, so they can disagree.
+        if !authority.admission_open() {
+            assert!(
+                matches!(
+                    authority.admit(&Request {
+                        source: &source(),
+                        identity: &identity,
+                        want: scenario.want,
+                    }),
+                    Decision::Deny(_)
+                ),
+                "scenario {index}: closed admission admitted a request"
+            );
+        }
+    }
+
+    // Floors, so the generator cannot drift into exercising only refusals. The
+    // reasons listed are the ones this universe can produce; the rest need a
+    // sequence of operations rather than one request, and have their own tests.
+    assert!(admitted >= 150, "only {admitted} scenarios reached a lease");
+    for reason in [
+        DenyReason::CaptureDisabled,
+        DenyReason::Paused,
+        DenyReason::SessionUnverified,
+        DenyReason::PermissionMissing,
+        DenyReason::StorageBlocked,
+        DenyReason::HardExcluded,
+        DenyReason::InvalidIdentity,
+        DenyReason::PrivateBrowsing,
+        DenyReason::AdapterRouting,
+        DenyReason::AmbiguousWorkspace,
+        DenyReason::ExplicitDeny,
+        DenyReason::NoGrant,
+        DenyReason::ModalityNotGranted,
+    ] {
+        assert!(seen.contains(&reason), "{reason:?} was never generated");
     }
 }
 
@@ -678,6 +840,50 @@ fn a_coarser_adapter_cannot_inherit_a_finer_scope() {
             );
         }
     }
+    // The bypass this closes: with no path-scoped rule anywhere in the policy,
+    // the same window used to be readable through generic native text and
+    // through automatic whole-window screenshots, while the editor adapter was
+    // refusing /atlas/.env inside it. The built-in file exclusions are not
+    // conditional on the policy mentioning paths.
+    let unscoped = json!({
+        "schema_version": 1,
+        "capture_enabled": true,
+        "grants": [
+            {
+                "id": "editor-window",
+                "workspace_id": "personal",
+                "selector": {"kind": "native_app", "bundle_id": VSCODE},
+                "text": true,
+                "images": "automatic_native",
+            },
+            {
+                "id": "editor-root",
+                "workspace_id": "personal",
+                "selector": {"kind": "editor_root", "workspace_root_id": "atlas"},
+                "text": true,
+            },
+        ],
+    })
+    .to_string();
+    let mut unscoped = ready(&unscoped, &clock);
+    let window = identity_of(&Id::Native(VSCODE, WINDOWS[0]));
+    for want in WANTS {
+        let decision = unscoped.admit(&Request {
+            source: &source(),
+            identity: &window,
+            want,
+        });
+        assert!(
+            matches!(decision, Decision::Deny(DenyReason::AdapterRouting)),
+            "editor window under {want:?} with no path rule in the policy"
+        );
+    }
+    let secret = identity_of(&Id::Editor("atlas", "/atlas/.env"));
+    assert!(matches!(
+        admit_page(&mut unscoped, &secret),
+        Decision::Deny(DenyReason::HardExcluded)
+    ));
+
     // The finer adapter still works within its own scope.
     let editor = identity_of(&Id::Editor("atlas", "/atlas/src/main.rs"));
     assert!(matches!(
@@ -741,6 +947,14 @@ fn pause_closes_admission_and_retires_every_outstanding_lease() {
 
     let paused_epoch = authority.pause();
     assert!(paused_epoch > ticket.epochs().policy);
+    authority.session_transition();
+    assert_eq!(authority.state(), CaptureState::Paused, "pause outranks");
+    authority.verify_session();
+    authority.resume().unwrap();
+    authority.session_transition();
+    assert_eq!(authority.state(), CaptureState::SessionBlocked);
+    authority.verify_session();
+    authority.pause();
     assert!(!authority.admission_open());
     assert_eq!(authority.state(), CaptureState::Paused);
     assert_eq!(
@@ -793,8 +1007,35 @@ fn a_late_callback_from_the_previous_generation_is_rejected() {
     let fresh = ticket_for(&mut authority, &navigated);
     assert_eq!(fresh.epochs().source.get(), 8);
 
-    assert!(authority.validate(&ticket, &identity).is_err());
+    // The pause moved the policy epoch, so that is the reason the old lease
+    // fails; the source-generation half is pinned separately, below, because a
+    // test that passes for either reason pins neither.
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::EpochChanged)
+    );
     assert_eq!(authority.validate(&fresh, &navigated), Ok(()));
+}
+
+#[test]
+fn navigation_alone_retires_the_previous_generation() {
+    // contracts/policy-authority.md §5: "The same holds without a resume."
+    let clock = ManualClock::new(0);
+    let mut authority = ready(&text_grant(WORK), &clock);
+    let before = page("/atlas");
+    let first = ticket_for(&mut authority, &before);
+    assert_eq!(first.epochs().source.get(), 0);
+
+    let after = page("/atlas/report");
+    let second = ticket_for(&mut authority, &after);
+    assert_eq!(second.epochs().source.get(), 1);
+
+    assert_eq!(
+        authority.validate(&first, &before),
+        Err(DenyReason::SourceChanged),
+        "no pause, no resume, no epoch but the source's own"
+    );
+    assert_eq!(authority.validate(&second, &after), Ok(()));
 }
 
 #[test]
@@ -997,6 +1238,40 @@ fn blocking_storage_retires_outstanding_leases() {
 }
 
 #[test]
+fn a_read_no_envelope_can_describe_is_refused() {
+    // observation.schema.json caps authorization.grant_ids at eight. Refusing at
+    // admission costs nothing; discovering it at the commit boundary costs a
+    // read that has already happened.
+    let clock = ManualClock::new(0);
+    let identity = identity_of(&Id::Native(NOTES, WINDOWS[0]));
+    let overlapping = |count: usize| {
+        let grants: Vec<Value> = (0..count)
+            .map(|index| {
+                json!({
+                    "id": format!("notes-{index}"),
+                    "workspace_id": "personal",
+                    "selector": {"kind": "native_app", "bundle_id": NOTES},
+                    "text": true,
+                })
+            })
+            .collect();
+        json!({"schema_version": 1, "capture_enabled": true, "grants": grants}).to_string()
+    };
+
+    let mut authority = ready(&overlapping(MAX_AUTHORIZING_GRANTS), &clock);
+    match admit_page(&mut authority, &identity) {
+        Decision::Admit(ticket) => assert_eq!(ticket.grants().len(), MAX_AUTHORIZING_GRANTS),
+        Decision::Deny(reason) => panic!("expected a lease, got {reason:?}"),
+    }
+
+    let mut authority = ready(&overlapping(MAX_AUTHORIZING_GRANTS + 1), &clock);
+    assert!(matches!(
+        admit_page(&mut authority, &identity),
+        Decision::Deny(DenyReason::TooManyGrants)
+    ));
+}
+
+#[test]
 fn a_lease_expires_on_the_monotonic_clock() {
     let clock = ManualClock::new(1_000);
     let mut authority = ready(&text_grant(WORK), &clock);
@@ -1096,10 +1371,11 @@ fn every_lease_carries_the_stamped_caps() {
                 assert_eq!(ticket.allowance().retention_class(), RetentionClass::Text);
             }
             Allowance::Image {
+                mode,
                 max_input_pixels,
                 max_encoded_bytes,
-                ..
             } => {
+                assert_eq!(Want::Image(mode), want, "the capture mode asked for");
                 assert_eq!(max_input_pixels, MAX_INPUT_PIXELS);
                 assert_eq!(max_encoded_bytes, MAX_ENCODED_IMAGE_BYTES);
                 assert_eq!(ticket.allowance().modality(), Modality::Image);

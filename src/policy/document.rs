@@ -11,8 +11,8 @@
 //! field here because the authority enforces them unconditionally; there is
 //! nothing to weaken.
 
-use super::admission::{DenyReason, ImageCaptureMode, Want};
-use super::identity::{EditorResource, Origin, SourceIdentity, bounded};
+use super::admission::{DenyReason, ImageCaptureMode, MAX_AUTHORIZING_GRANTS, Want};
+use super::identity::{EditorResource, Origin, SourceIdentity, bounded, traversal_free};
 use super::ids::{GrantId, SourceKind, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
@@ -46,9 +46,11 @@ const BROWSER_BUNDLES: [&str; 5] = [
     "com.apple.Safari",
 ];
 
-/// The editor the reference adapter targets (§11). While the policy carries any
-/// path-scoped editor rule, generic native capture of this bundle is
-/// unavailable: installing a richer adapter must not widen access (INV-03).
+/// The editor the reference adapter targets (§11). Generic native capture of it
+/// is never available: §5.4 and §11 make `.env`, key material and secrets
+/// directories file-level exclusions that apply to every editor buffer, so a
+/// coarser adapter — window text, or a whole-window screenshot — must not be
+/// able to read the window those rules are excluding from (INV-03, §10.5).
 const EDITOR_BUNDLES: [&str; 1] = ["com.microsoft.VSCode"];
 
 /// Content-free compilation failure. The parser's own message is discarded
@@ -138,7 +140,6 @@ pub struct CompiledPolicy {
     capture_enabled: bool,
     grants: Vec<GrantSpec>,
     denies: Vec<Selector>,
-    path_scoped_editor_rules: bool,
 }
 
 impl CompiledPolicy {
@@ -170,16 +171,10 @@ impl CompiledPolicy {
         for selector in &document.denies {
             selector.validate()?;
         }
-        let path_scoped_editor_rules = document
-            .denies
-            .iter()
-            .chain(document.grants.iter().map(|grant| &grant.selector))
-            .any(|selector| matches!(selector, Selector::EditorPath { .. }));
         Ok(Self {
             capture_enabled: document.capture_enabled,
             grants: document.grants,
             denies: document.denies,
-            path_scoped_editor_rules,
         })
     }
 
@@ -196,8 +191,7 @@ impl CompiledPolicy {
                     return Err(DenyReason::HardExcluded);
                 }
                 if BROWSER_BUNDLES.contains(&bundle_id.as_str())
-                    || (self.path_scoped_editor_rules
-                        && EDITOR_BUNDLES.contains(&bundle_id.as_str()))
+                    || EDITOR_BUNDLES.contains(&bundle_id.as_str())
                 {
                     return Err(DenyReason::AdapterRouting);
                 }
@@ -237,6 +231,9 @@ impl CompiledPolicy {
             .filter(|grant| grant.selector.matches(identity))
             .collect();
         let (first, rest) = matching.split_first().ok_or(DenyReason::NoGrant)?;
+        if matching.len() > MAX_AUTHORIZING_GRANTS {
+            return Err(DenyReason::TooManyGrants);
+        }
         if rest
             .iter()
             .any(|grant| grant.workspace_id != first.workspace_id)
@@ -370,11 +367,15 @@ fn path_within(prefix: &str, path: &str) -> bool {
     path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
+/// Case-insensitive: a case-insensitive volume opens `/.SSH/id_ed25519` and
+/// `/.ssh/id_ed25519` as the same file, and canonicalization does not correct
+/// case (§5.1).
 fn excluded_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or_default();
     name.starts_with(".env") || HARD_EXCLUDED_SEGMENTS.iter().any(|seg| path.contains(seg))
 }
 
 fn valid_prefix(prefix: &str) -> bool {
-    prefix.starts_with('/') && bounded(prefix, 2048) && !prefix.contains("/../")
+    prefix.starts_with('/') && bounded(prefix, 2048) && traversal_free(prefix)
 }

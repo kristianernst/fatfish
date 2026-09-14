@@ -72,12 +72,17 @@ A grant names a selector, a workspace, and what it permits. Both capabilities de
 off: absent `text` is no text, absent `images` is no images. A deny names a selector and
 nothing else, because a deny that can be argued with is not a deny.
 
+The commented `[[grants]]` block in `examples/policy.example.toml` is an illustration from
+the original handoff and not this document's shape: it writes the source as flat
+`source_kind`/`origin` fields where the compiled document takes a `selector` object. The
+caps in that file are authoritative and tested against; the grant block is not.
+
 | Refusal | Cause |
 |---|---|
 | `unsupported_version` | `schema_version` is read before the document is parsed, so a future vocabulary is refused as a version rather than misread as a malformed version 1 |
-| `malformed` | not JSON, missing a required field, or carrying a field this build does not know. The parser's own message is discarded: it can quote the value it rejected |
+| `malformed` | not JSON, missing a required field, carrying a field this build does not know, or carrying a value that does not parse at all — an unusable origin, a workspace label outside its pattern. The parser's own message is discarded: it can quote the value it rejected |
 | `duplicate_grant_id` | `authorization.grant_ids` would stop identifying which rule applied |
-| `invalid_rule` | a selector policy cannot compare: an unbounded identifier, a relative path prefix, or one containing `/../` |
+| `invalid_rule` | a selector that parses but policy cannot compare: an unbounded identifier, or a path prefix that is relative or contains a traversal segment |
 | `grants_hard_exclusion` | a grant naming a built-in exclusion. The exclusion wins, and the document does not activate |
 | `automatic_visual_unavailable` | automatic visuals on a browser or editor selector. M1 does not ship them (§10.5), and silently downgrading the grant to reviewed would be a different permission than the owner wrote |
 
@@ -111,10 +116,14 @@ a deny that the runtime records as a coarse gap; a candidate with no approved re
 is a gap, not an empty observation (§12.3).
 
 Routing is decided before any rule is consulted (§8.3). Generic native capture of a
-recognized browser is denied outright, and of the reference editor while the policy carries
-any path-scoped editor rule: installing a finer adapter must never widen what a coarser one
-can reach. A private browsing context is denied for the same reason it cannot be granted —
-there is no context in which it produces a persistable observation.
+recognized browser or of the reference editor is denied outright — not conditionally, and
+not only for text. §5.4 and §11 exclude `.env`, key material and secrets directories from
+every editor buffer, so a coarser adapter reading that window, by text or by whole-window
+screenshot, would read exactly what those rules exclude (INV-03, §10.5). Installing a finer
+adapter must never widen what a coarser one can reach, and the built-in exclusions do not
+become conditional on the policy happening to mention paths. A private browsing context is
+denied for the same reason it cannot be granted — there is no context in which it produces a
+persistable observation.
 
 These refusals run before the source is bound, so they leave no epoch behind to move. A
 refusal of a source the authority already knows therefore retires that source's generation

@@ -261,17 +261,21 @@ impl<C: Clock> PolicyAuthority<C> {
     /// §5.2 in order. The first stop wins.
     fn evaluate(&mut self, request: &Request<'_>) -> Result<Ticket, DenyReason> {
         self.global_state(request.want)?;
-        request
-            .identity
-            .validate()
-            .map_err(|_| DenyReason::InvalidIdentity)?;
-        // Learning that a source is excluded is a blocking transition for that
-        // source: whatever was authorized under its old generation dies with it,
-        // even though this request never reaches the binding step.
+        // Built-in exclusions come before identity validity, as §5.2 orders them.
+        // Both answers are deny, but they are recorded under different coarse
+        // reasons, and the coverage timeline is built out of those.
+        //
+        // Learning that a source is excluded is also a blocking transition for
+        // that source: whatever was authorized under its old generation dies
+        // with it, even though this request never reaches the binding step.
         if let Some(reason) = self.active_policy()?.preflight(request.identity).err() {
             self.source_changed(request.source);
             return Err(reason);
         }
+        request
+            .identity
+            .validate()
+            .map_err(|_| DenyReason::InvalidIdentity)?;
         let source_epoch = self.bind(request.source, request.identity)?;
         let policy = self.active_policy()?;
         if policy.denied(request.identity) {

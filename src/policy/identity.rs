@@ -229,7 +229,7 @@ pub(super) fn bounded(value: &str, max: usize) -> bool {
 /// encoded separator hides a segment boundary from the same rule. Percent-encoded
 /// dots are decoded first, because `/atlas/%2e%2e/admin` opens the same page
 /// (§5.1 asks for boundary-aware path rules and explicit case handling).
-fn traversal_free(path: &str) -> bool {
+pub(super) fn traversal_free(path: &str) -> bool {
     let decoded = path.to_ascii_lowercase().replace("%2e", ".");
     !decoded.contains("%2f")
         && !decoded.contains("%5c")

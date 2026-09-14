@@ -47,6 +47,31 @@ That is the lesson worth keeping: the value was in writing the oracle from the c
 document instead of from the code, not in the randomness. A model that calls the
 implementation, or that is written by reading it, proves only that the code equals itself.
 
+## Where that went wrong in this very file
+
+A later review caught the oracle doing exactly what the paragraph above warns about. The
+implementation gated editor routing on "does the policy contain a path-scoped editor rule",
+which was a narrowing of §8.3 and a real hole — generic native capture, including automatic
+whole-window screenshots, could read an editor window whose files the editor adapter was
+refusing. The oracle recomputed that gate from the same two iterators the implementation
+used, so the property test did not merely miss the hole: it failed when the hole was fixed,
+and would have been read as evidence that the fix was wrong.
+
+Two smaller mirrors in the same file: the model's path-prefix rule diverged from the
+implementation's on a trailing slash, which the generator never produced, and the exclusion
+list was copy-pasted rather than restated from the contract.
+
+Three things to copy from the repair, not just the intent:
+
+- Write each oracle branch from a sentence in the contract, and cite the sentence. If a
+  branch cannot be written that way, the contract is missing something.
+- Let the generator *record* facts it creates — this one now sets `identity_valid` where the
+  identity is generated — instead of recomputing them with a second copy of a rule.
+- Assert coverage floors. Measurement showed 41% of the budget going into refusals that
+  never reached admission and only 43 of 6,000 scenarios issuing a lease; seven deny reasons
+  were never produced at all. A floor turns that into a test failure rather than a fact
+  nobody measures.
+
 ## Recommended next step
 
 BRA-43 should reuse the shape — seeded generator, model written from
