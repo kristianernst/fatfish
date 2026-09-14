@@ -11,7 +11,7 @@
 //! field here because the authority enforces them unconditionally; there is
 //! nothing to weaken.
 
-use super::admission::{Allowance, DenyReason, ImageCaptureMode, Want};
+use super::admission::{DenyReason, ImageCaptureMode, Want};
 use super::identity::{EditorResource, Origin, SourceIdentity, bounded};
 use super::ids::{GrantId, SourceKind, WorkspaceId};
 use serde::{Deserialize, Serialize};
@@ -230,7 +230,7 @@ impl CompiledPolicy {
         &self,
         identity: &SourceIdentity,
         want: Want,
-    ) -> Result<(WorkspaceId, Vec<GrantId>, Allowance), DenyReason> {
+    ) -> Result<(WorkspaceId, Vec<GrantId>), DenyReason> {
         let matching: Vec<&GrantSpec> = self
             .grants
             .iter()
@@ -252,7 +252,6 @@ impl CompiledPolicy {
         Ok((
             first.workspace_id.clone(),
             matching.iter().map(|grant| grant.id.clone()).collect(),
-            Allowance::for_want(want),
         ))
     }
 }

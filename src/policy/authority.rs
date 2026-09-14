@@ -36,8 +36,7 @@ pub enum CaptureState {
 
 struct SourceState {
     epoch: SourceEpoch,
-    enrollment: String,
-    generation: String,
+    identity: SourceIdentity,
 }
 
 pub struct PolicyAuthority<C: Clock> {
@@ -50,6 +49,11 @@ pub struct PolicyAuthority<C: Clock> {
     policy_epoch: PolicyEpoch,
     session_epoch: SessionEpoch,
     sources: BTreeMap<SourceId, SourceState>,
+    /// Leases issued and not yet spent, by expiry. A lease leaves this map when
+    /// it is claimed or when it expires, so a second acquisition from the same
+    /// lease finds nothing to spend.
+    outstanding: BTreeMap<u64, u64>,
+    next_lease: u64,
     exhausted: bool,
 }
 
@@ -68,6 +72,8 @@ impl<C: Clock> PolicyAuthority<C> {
             policy_epoch: PolicyEpoch::ZERO,
             session_epoch: SessionEpoch::ZERO,
             sources: BTreeMap::new(),
+            outstanding: BTreeMap::new(),
+            next_lease: 0,
             exhausted: false,
         }
     }
@@ -196,10 +202,27 @@ impl<C: Clock> PolicyAuthority<C> {
         }
     }
 
+    /// Spends the one read a lease authorizes, and answers whether that read may
+    /// begin. `identity` is the identity the runtime is about to read: it must
+    /// be the one the lease was admitted for, not merely the same enrolled
+    /// source, because a source epoch only moves once the authority has observed
+    /// the change.
+    ///
+    /// A second claim of the same lease is refused even when nothing about the
+    /// policy has changed. That is what makes a lease one read.
+    pub fn claim(&mut self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
+        self.validate(ticket, identity)?;
+        match self.outstanding.remove(&ticket.lease()) {
+            Some(_) => Ok(()),
+            None => Err(DenyReason::LeaseConsumed),
+        }
+    }
+
     /// The recheck after reading and projection (§6.2), and the answer a late
-    /// callback gets. Validity is equality of the live epoch triple plus an
-    /// unexpired ticket: there is no partial validity and no grace window.
-    pub fn validate(&self, ticket: &Ticket) -> Result<(), DenyReason> {
+    /// callback gets. Validity is the admitted identity, the live epoch triple
+    /// and an unexpired ticket: there is no partial validity and no grace
+    /// window. Idempotent, and it does not spend the lease.
+    pub fn validate(&self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
         if self.exhausted {
             return Err(DenyReason::EpochExhausted);
         }
@@ -208,6 +231,13 @@ impl<C: Clock> PolicyAuthority<C> {
         }
         if !self.session_verified {
             return Err(DenyReason::SessionUnverified);
+        }
+        if ticket.identity() != identity {
+            return Err(if ticket.identity().same_enrollment(identity) {
+                DenyReason::SourceChanged
+            } else {
+                DenyReason::SourceRebound
+            });
         }
         let stamped = ticket.epochs();
         if stamped.policy != self.policy_epoch || stamped.session != self.session_epoch {
@@ -236,19 +266,30 @@ impl<C: Clock> PolicyAuthority<C> {
         if policy.denied(request.identity) {
             return Err(DenyReason::ExplicitDeny);
         }
-        let (workspace, grants, allowance) = policy.authorize(request.identity, request.want)?;
-        Ok(Ticket::issue(
+        let (workspace, grants) = policy.authorize(request.identity, request.want)?;
+        // A lease id is never reused, so running out of them is the same failure
+        // as running out of epochs and gets the same answer.
+        let Some(next_lease) = self.next_lease.checked_add(1) else {
+            self.exhausted = true;
+            return Err(DenyReason::EpochExhausted);
+        };
+        let now = self.clock.monotonic_ns();
+        let ticket = Ticket::issue(
+            self.next_lease,
+            request,
             workspace,
-            request.source.clone(),
             grants,
             Epochs {
                 policy: self.policy_epoch,
                 source: source_epoch,
                 session: self.session_epoch,
             },
-            allowance,
-            self.clock.monotonic_ns(),
-        ))
+            now,
+        );
+        self.next_lease = next_lease;
+        self.outstanding.retain(|_, expires| *expires > now);
+        self.outstanding.insert(ticket.lease(), ticket.expires_ns());
+        Ok(ticket)
     }
 
     fn active_policy(&self) -> Result<&CompiledPolicy, DenyReason> {
@@ -282,27 +323,25 @@ impl<C: Clock> PolicyAuthority<C> {
         }
     }
 
-    /// Resolves the source epoch this request would be admitted under. A changed
-    /// generation key — navigation, a new document, a replaced window — moves
-    /// the epoch, which invalidates every ticket already issued for the source.
-    /// A changed enrollment key under a known id is an identity swap: the
-    /// generation is retired and the request is refused.
+    /// Resolves the source epoch this request would be admitted under. Any
+    /// difference from the identity last seen under this `source_id` — a new
+    /// document, tab, window or process — is a new generation: the epoch moves,
+    /// which invalidates every ticket already issued for the source. A
+    /// difference in the enrolled part is an identity swap: the generation is
+    /// retired and the request is refused.
     fn bind(
         &mut self,
         source: &SourceId,
         identity: &SourceIdentity,
     ) -> Result<SourceEpoch, DenyReason> {
-        let enrollment = identity.enrollment_key();
-        let generation = identity.generation_key();
         let state = self
             .sources
             .entry(source.clone())
             .or_insert_with(|| SourceState {
                 epoch: SourceEpoch::ZERO,
-                enrollment: enrollment.clone(),
-                generation: generation.clone(),
+                identity: identity.clone(),
             });
-        if state.enrollment == enrollment && state.generation == generation {
+        if state.identity == *identity {
             return Ok(state.epoch);
         }
         let Some(next) = state.epoch.next() else {
@@ -310,8 +349,8 @@ impl<C: Clock> PolicyAuthority<C> {
             return Err(DenyReason::EpochExhausted);
         };
         state.epoch = next;
-        if state.enrollment == enrollment {
-            state.generation = generation;
+        if state.identity.same_enrollment(identity) {
+            state.identity = identity.clone();
             Ok(next)
         } else {
             Err(DenyReason::SourceRebound)

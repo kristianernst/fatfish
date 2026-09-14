@@ -31,6 +31,7 @@ const ROOTS: [&str; 2] = ["atlas", "ledger"];
 const PREFIXES: [&str; 3] = ["/atlas/src", "/atlas/.env", "/atlas"];
 const FILES: [&str; 3] = ["/atlas/src/main.rs", "/atlas/.env", "/atlas/notes.md"];
 const WORKSPACES: [&str; 2] = ["personal", "client"];
+const TABS: [u32; 2] = [7, 9];
 const WANTS: [Want; 3] = [
     Want::Text,
     Want::Image(ImageCaptureMode::Reviewed),
@@ -71,7 +72,7 @@ struct Grant {
 #[derive(Clone, Debug)]
 enum Id {
     Native(&'static str, &'static str),
-    Browser(&'static str, &'static str, bool),
+    Browser(&'static str, &'static str, bool, u32),
     Editor(&'static str, &'static str),
 }
 
@@ -190,7 +191,7 @@ fn preflight(scenario: &Scenario) -> Option<DenyReason> {
         Id::Native(bundle, _) if *bundle == VSCODE && path_scoped => {
             Some(DenyReason::AdapterRouting)
         }
-        Id::Browser(_, _, true) => Some(DenyReason::PrivateBrowsing),
+        Id::Browser(_, _, true, _) => Some(DenyReason::PrivateBrowsing),
         Id::Editor(_, path) if excluded(path) => Some(DenyReason::HardExcluded),
         _ => None,
     }
@@ -212,8 +213,8 @@ fn selects(selector: &Sel, identity: &Id) -> bool {
         (Sel::NativeWindow(bundle, window), Id::Native(actual, actual_window)) => {
             bundle == actual && window == actual_window
         }
-        (Sel::BrowserOrigin(origin), Id::Browser(actual, _, _)) => origin == actual,
-        (Sel::BrowserPath(origin, prefix), Id::Browser(actual, path, _)) => {
+        (Sel::BrowserOrigin(origin), Id::Browser(actual, _, _, _)) => origin == actual,
+        (Sel::BrowserPath(origin, prefix), Id::Browser(actual, path, _, _)) => {
             origin == actual && under(prefix, path)
         }
         (Sel::EditorRoot(root), Id::Editor(actual, _)) => root == actual,
@@ -301,6 +302,7 @@ fn any_scenario(rng: &mut Rng) -> Scenario {
             ORIGINS[rng.below(ORIGINS.len())],
             PAGES[rng.below(PAGES.len())],
             rng.below(4) == 0,
+            TABS[rng.below(TABS.len())],
         ),
         _ => Id::Editor(ROOTS[rng.below(ROOTS.len())], FILES[rng.below(FILES.len())]),
     };
@@ -372,8 +374,9 @@ fn identity_of(id: &Id) -> SourceIdentity {
             process_instance_id: "process-1".to_owned(),
             window_token: (*window).to_owned(),
         },
-        Id::Browser(origin, path, private) => SourceIdentity::Browser {
+        Id::Browser(origin, path, private, tab) => SourceIdentity::Browser {
             profile_id: "fixture-profile".to_owned(),
+            tab_id: *tab,
             origin: Origin::parse(origin).unwrap(),
             document_id: "document-1".to_owned(),
             path: (*path).to_owned(),
@@ -405,7 +408,11 @@ fn text_grant(origin: &str) -> String {
 }
 
 fn page(path: &'static str) -> SourceIdentity {
-    identity_of(&Id::Browser(WORK, path, false))
+    identity_of(&Id::Browser(WORK, path, false, TABS[0]))
+}
+
+fn neighbouring_tab(path: &'static str) -> SourceIdentity {
+    identity_of(&Id::Browser(WORK, path, false, TABS[1]))
 }
 
 fn ready<'c>(policy: &str, clock: &'c ManualClock) -> PolicyAuthority<&'c ManualClock> {
@@ -730,13 +737,16 @@ fn pause_closes_admission_and_retires_every_outstanding_lease() {
     let mut authority = ready(&text_grant(WORK), &clock);
     let identity = page("/atlas");
     let ticket = ticket_for(&mut authority, &identity);
-    assert_eq!(authority.validate(&ticket), Ok(()));
+    assert_eq!(authority.validate(&ticket, &identity), Ok(()));
 
     let paused_epoch = authority.pause();
     assert!(paused_epoch > ticket.epochs().policy);
     assert!(!authority.admission_open());
     assert_eq!(authority.state(), CaptureState::Paused);
-    assert_eq!(authority.validate(&ticket), Err(DenyReason::Paused));
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::Paused)
+    );
     assert!(matches!(
         admit_page(&mut authority, &identity),
         Decision::Deny(DenyReason::Paused)
@@ -749,7 +759,10 @@ fn pause_closes_admission_and_retires_every_outstanding_lease() {
     assert_eq!(authority.resume(), Err(DenyReason::SessionUnverified));
     authority.verify_session();
     authority.resume().unwrap();
-    assert_eq!(authority.validate(&ticket), Err(DenyReason::EpochChanged));
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::EpochChanged)
+    );
     assert!(matches!(
         admit_page(&mut authority, &identity),
         Decision::Admit(_)
@@ -771,7 +784,7 @@ fn a_late_callback_from_the_previous_generation_is_rejected() {
     let identity = page("/atlas");
     let ticket = ticket_for(&mut authority, &identity);
     assert_eq!(ticket.epochs().source.get(), 7);
-    assert_eq!(authority.validate(&ticket), Ok(()));
+    assert_eq!(authority.validate(&ticket, &identity), Ok(()));
 
     authority.pause();
     authority.verify_session();
@@ -780,8 +793,8 @@ fn a_late_callback_from_the_previous_generation_is_rejected() {
     let fresh = ticket_for(&mut authority, &navigated);
     assert_eq!(fresh.epochs().source.get(), 8);
 
-    assert!(authority.validate(&ticket).is_err());
-    assert_eq!(authority.validate(&fresh), Ok(()));
+    assert!(authority.validate(&ticket, &identity).is_err());
+    assert_eq!(authority.validate(&fresh, &navigated), Ok(()));
 }
 
 #[test]
@@ -844,7 +857,7 @@ fn epochs_only_move_forward_and_every_move_retires_the_lease() {
             );
             if moved {
                 assert!(
-                    authority.validate(&ticket).is_err(),
+                    authority.validate(&ticket, &identity).is_err(),
                     "{index}: a retired lease must not validate"
                 );
             }
@@ -868,6 +881,58 @@ fn epochs_only_move_forward_and_every_move_retires_the_lease() {
 }
 
 #[test]
+fn a_lease_pays_for_exactly_one_read() {
+    let clock = ManualClock::new(0);
+    let mut authority = ready(&text_grant(WORK), &clock);
+    let identity = page("/atlas");
+    let ticket = ticket_for(&mut authority, &identity);
+
+    assert_eq!(authority.claim(&ticket, &identity), Ok(()));
+    assert_eq!(
+        authority.claim(&ticket, &identity),
+        Err(DenyReason::LeaseConsumed),
+        "a second acquisition needs a second admission"
+    );
+    // Spending the lease does not retire the authorization: the runtime still
+    // has to recheck after the read it just paid for.
+    assert_eq!(authority.validate(&ticket, &identity), Ok(()));
+
+    let second = ticket_for(&mut authority, &identity);
+    assert_ne!(second.lease(), ticket.lease());
+    assert_eq!(authority.claim(&second, &identity), Ok(()));
+}
+
+#[test]
+fn a_lease_does_not_reach_the_neighbouring_tab() {
+    let clock = ManualClock::new(0);
+    let mut authority = ready(&text_grant(WORK), &clock);
+    let identity = page("/atlas");
+    let neighbour = neighbouring_tab("/atlas");
+    let ticket = ticket_for(&mut authority, &identity);
+
+    // Same origin, same path, same enrolled source, different tab: the epochs
+    // cannot tell them apart, because the authority has not seen the other tab.
+    assert_eq!(ticket.identity(), &identity);
+    assert_eq!(
+        authority.claim(&ticket, &neighbour),
+        Err(DenyReason::SourceChanged)
+    );
+    assert_eq!(
+        authority.claim(&ticket, &identity),
+        Ok(()),
+        "a refused claim does not spend the lease"
+    );
+
+    // Once the authority does see the other tab, the first lease is retired.
+    let fresh = ticket_for(&mut authority, &neighbour);
+    assert_eq!(fresh.epochs().source.get(), 1);
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::SourceChanged)
+    );
+}
+
+#[test]
 fn a_lease_expires_on_the_monotonic_clock() {
     let clock = ManualClock::new(1_000);
     let mut authority = ready(&text_grant(WORK), &clock);
@@ -875,9 +940,12 @@ fn a_lease_expires_on_the_monotonic_clock() {
     let ticket = ticket_for(&mut authority, &identity);
 
     clock.advance(TICKET_TTL_NS - 1);
-    assert_eq!(authority.validate(&ticket), Ok(()));
+    assert_eq!(authority.validate(&ticket, &identity), Ok(()));
     clock.advance(1);
-    assert_eq!(authority.validate(&ticket), Err(DenyReason::TicketExpired));
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::TicketExpired)
+    );
     assert_eq!(clock.monotonic_ns(), 1_000 + TICKET_TTL_NS);
 }
 
@@ -907,13 +975,13 @@ fn a_known_source_id_presenting_another_identity_is_refused() {
     let identity = page("/atlas");
     let ticket = ticket_for(&mut authority, &identity);
 
-    let swapped = identity_of(&Id::Browser(LOOKALIKE, "/atlas", false));
+    let swapped = identity_of(&Id::Browser(LOOKALIKE, "/atlas", false, TABS[0]));
     assert!(matches!(
         admit_page(&mut authority, &swapped),
         Decision::Deny(DenyReason::SourceRebound)
     ));
     assert!(
-        authority.validate(&ticket).is_err(),
+        authority.validate(&ticket, &identity).is_err(),
         "the attempt retires the generation it was aimed at"
     );
 

@@ -182,6 +182,10 @@ impl Ticket {
     pub fn is_expired(&self, now_ns: u64) -> bool {
         now_ns >= self.expires_ns
     }
+
+    pub(super) fn expires_ns(&self) -> u64 {
+        self.expires_ns
+    }
 }
 
 /// A decision is matched and dropped where it is returned, so the size gap

@@ -165,6 +165,11 @@ normalized source identity on the ticket.
 check after the read and projection, and the answer a late callback gets. Same test, minus
 the spend.
 
+The identity handed back must be the one the runtime just resolved for the thing it is about
+to read. Handing back the ticket's own identity makes the comparison a tautology, and the
+authority cannot tell the difference — an adapter cannot grant itself authority (§3.2), and
+this is one of the places where that is the runtime's obligation rather than a check.
+
 For an automatic capture the writer performs the final epoch check inside the commit
 transaction (`journal-handoff.md` §5), and the acquisition lease is still the thing being
 checked. A reviewed image is different: review may take up to a minute (§10.3), so the
