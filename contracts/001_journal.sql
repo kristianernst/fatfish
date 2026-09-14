@@ -1,0 +1,111 @@
+-- Illustrative structural migration, not encrypted connection initialization.
+-- Actual app MUST first key and verify its pinned SQLCipher connection.
+-- Writer MUST maintain FTS and control/epoch barriers transactionally.
+PRAGMA foreign_keys = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA secure_delete = ON;
+
+CREATE TABLE schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT;
+INSERT INTO schema_meta VALUES ('schema_version', '1');
+
+CREATE TABLE workspaces (
+  workspace_id TEXT PRIMARY KEY,
+  label TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE sources (
+  source_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+  kind TEXT NOT NULL CHECK(kind IN ('native','browser','editor')),
+  approved_identity_json TEXT NOT NULL CHECK(json_valid(approved_identity_json)),
+  UNIQUE(source_id, workspace_id)
+) STRICT;
+
+CREATE TABLE payloads (
+  payload_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+  modality TEXT NOT NULL CHECK(modality IN ('text','image')),
+  projection_version TEXT NOT NULL,
+  encoding TEXT NOT NULL CHECK(encoding IN ('approved-text-json','image/png')),
+  keyed_digest BLOB NOT NULL CHECK(length(keyed_digest)=32),
+  data BLOB NOT NULL,
+  encoded_bytes INTEGER NOT NULL CHECK(encoded_bytes=length(data)),
+  created_at_utc TEXT NOT NULL,
+  CHECK((modality='text' AND encoding='approved-text-json' AND encoded_bytes BETWEEN 1 AND 524288)
+     OR (modality='image' AND encoding='image/png' AND encoded_bytes BETWEEN 1 AND 4194304)),
+  UNIQUE(workspace_id, modality, projection_version, encoding, keyed_digest),
+  UNIQUE(payload_id, workspace_id, modality)
+) STRICT;
+
+CREATE TABLE observations (
+  observation_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+  source_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  device_sequence INTEGER NOT NULL CHECK(device_sequence>0),
+  boot_id TEXT NOT NULL,
+  adapter_submission_id TEXT NOT NULL,
+  policy_epoch INTEGER NOT NULL CHECK(policy_epoch>=0),
+  source_epoch INTEGER NOT NULL CHECK(source_epoch>=0),
+  session_epoch INTEGER NOT NULL CHECK(session_epoch>=0),
+  wall_start_utc TEXT NOT NULL,
+  wall_end_utc TEXT NOT NULL,
+  monotonic_start_ns INTEGER NOT NULL CHECK(monotonic_start_ns>=0),
+  monotonic_end_ns INTEGER NOT NULL CHECK(monotonic_end_ns>=monotonic_start_ns),
+  envelope_json TEXT NOT NULL CHECK(json_valid(envelope_json)),
+  FOREIGN KEY(source_id,workspace_id) REFERENCES sources(source_id,workspace_id),
+  UNIQUE(observation_id,workspace_id),
+  UNIQUE(device_id,device_sequence),
+  UNIQUE(workspace_id,source_id,adapter_submission_id)
+) STRICT;
+
+CREATE TABLE observation_payloads (
+  observation_id TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  modality TEXT NOT NULL CHECK(modality IN ('text','image')),
+  payload_id TEXT NOT NULL,
+  expires_at_utc TEXT NOT NULL,
+  PRIMARY KEY(observation_id,modality),
+  FOREIGN KEY(observation_id,workspace_id) REFERENCES observations(observation_id,workspace_id) ON DELETE CASCADE,
+  FOREIGN KEY(payload_id,workspace_id,modality) REFERENCES payloads(payload_id,workspace_id,modality)
+) STRICT;
+
+CREATE TABLE coverage_gaps (
+  gap_id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  wall_start_utc TEXT NOT NULL,
+  wall_end_utc TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK(reason IN (
+    'policy_excluded','paused','session_unverified','source_changed',
+    'permission_missing','adapter_unavailable','timeout','queue_full',
+    'storage_blocked','size_limit','sampling_gap')),
+  modality TEXT NOT NULL CHECK(modality IN ('text','image','all'))
+  -- No source title, URL, input text, or path in a suppressed gap.
+) STRICT;
+
+CREATE TABLE control_state (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  paused INTEGER NOT NULL CHECK(paused IN (0,1)),
+  policy_epoch INTEGER NOT NULL CHECK(policy_epoch>=0),
+  next_device_sequence INTEGER NOT NULL CHECK(next_device_sequence>0),
+  approved_policy_json TEXT NOT NULL CHECK(json_valid(approved_policy_json))
+) STRICT;
+INSERT INTO control_state VALUES (1,1,0,1,'{"capture_enabled":false}');
+
+CREATE VIRTUAL TABLE text_search USING fts5(
+  payload_id UNINDEXED,
+  workspace_id UNINDEXED,
+  body,
+  tokenize='unicode61'
+);
+-- Required in a release build with compatible FTS5 (>=3.42).
+-- Structural validators on older SQLite may skip ONLY this line and must report it.
+INSERT INTO text_search(text_search,rank) VALUES('secure-delete',1);
+
+CREATE INDEX observations_by_scope_time ON observations(workspace_id,wall_start_utc,device_sequence);
+CREATE INDEX observations_by_source_time ON observations(source_id,wall_start_utc);
+CREATE INDEX payload_refs_by_expiry ON observation_payloads(expires_at_utc);
+CREATE INDEX payload_refs_by_payload ON observation_payloads(payload_id);

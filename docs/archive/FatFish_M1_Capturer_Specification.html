@@ -1,0 +1,930 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Rust-first developer specification for a private, multimodal personal work capturer."><title>FatFish M1 — Capturer Developer Specification</title><style>
+:root { --ink:#172d3e; --muted:#566575; --teal:#087d80; --line:#d7e1e6; --soft:#edf5f5; }
+* {box-sizing:border-box}
+html {scroll-behavior:smooth}
+body {margin:0;background:#f2f5f7;color:var(--ink);font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.62}
+a {color:#006f78;text-decoration:none} a:hover{text-decoration:underline}
+.sidebar {position:fixed;left:0;top:0;bottom:0;width:280px;padding:30px 22px;overflow:auto;background:#142b3f;color:white;border-right:1px solid #294153}
+.brand {font-size:25px;font-weight:700;letter-spacing:-.8px}.brand span{font-size:13px;letter-spacing:1px;background:#087d80;border-radius:4px;padding:4px 6px;margin-left:8px;vertical-align:middle}
+.nav-sub {font-size:13px;color:#b9cfd7;margin:0 0 23px}.sidebar nav a {display:block;color:#d4e1e7;font-size:12px;line-height:1.4;margin:0;padding:7px 0;border-bottom:1px solid #294153}.sidebar nav a:hover{color:white;text-decoration:none}.nav-foot{font-size:11px;color:#b9cfd7;margin-top:24px}
+main {max-width:1080px;margin:0 auto 0 305px;padding:40px 50px 90px;background:white;box-shadow:0 0 28px #122c3f08}
+.cover {padding:28px 0 42px;border-bottom:2px solid var(--teal);margin-bottom:38px}
+.eyebrow {font-size:11px;font-weight:700;color:var(--teal);letter-spacing:1.5px;line-height:1.6}
+.cover-title{font-weight:700;letter-spacing:-2px;font-size:66px;line-height:1.15;margin-top:34px}
+.cover h1{font-size:36px;line-height:1.2;letter-spacing:-1px;margin:15px 0 20px}
+.cover-deck{font-size:19px;line-height:1.55;max-width:760px;color:var(--muted)}
+.cover-tags{display:flex;gap:8px;flex-wrap:wrap;margin:22px 0 30px}.cover-tags span{font-size:12px;border:1px solid #bcd0d6;color:#086b70;padding:5px 10px;border-radius:3px;background:#f5fafa}
+.cover-summary{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:20px 0;margin:22px 0 26px}.cover-summary b{font-size:13px}.cover-summary p{font-size:13px;line-height:1.55;margin:7px 0 0;color:var(--muted)}
+.cover-meta{font-size:13px;line-height:1.8}.cover-disclaimer{font-size:12px;line-height:1.55;color:var(--muted);max-width:730px;margin-top:24px}
+h2{font-size:27px;line-height:1.25;margin:45px 0 19px;letter-spacing:-.55px;scroll-margin-top:24px}
+h3{font-size:19px;line-height:1.4;margin:28px 0 11px;scroll-margin-top:24px}
+p{margin:0 0 15px} strong{font-weight:700} em{font-style:italic}
+blockquote{margin:23px 0;padding:17px 20px;border-left:4px solid var(--teal);background:var(--soft)}blockquote p{margin:0}
+figure{margin:24px 0 30px;break-inside:avoid}figure img{display:block;width:100%;height:auto;border:1px solid #dce5e8;border-radius:10px;background:white}figcaption{font-size:12px;line-height:1.5;color:var(--muted);margin:10px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;line-height:1.5;margin:19px 0 25px;table-layout:auto}th{text-align:left;background:#e9f2f3;color:#163640;border-bottom:2px solid #bfd1d7;font-weight:700}td,th{padding:10px 10px;vertical-align:top;border-bottom:1px solid #dce4e8;overflow-wrap:anywhere}tbody tr:nth-child(even){background:#f8fafb}td:first-child{font-weight:500}code{font-family:'DejaVu Sans Mono',monospace;font-size:.86em;color:#204c5d;overflow-wrap:anywhere}pre{padding:18px 20px;background:#f3f6f8;border:1px solid #d7e1e6;border-radius:6px;line-height:1.55;overflow:auto;white-space:pre-wrap;tab-size:2}pre code{font-size:12px;color:#183747}
+.source-ref{font-size:.84em;white-space:nowrap;margin-left:2px}.source-entry{font-size:13px;line-height:1.6;padding:0 0 13px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.source-entry a{font-size:11px}
+.toc{margin-bottom:42px;padding-bottom:26px;border-bottom:1px solid var(--line)}.toc h2{margin-top:8px}.toc ol{list-style:none;padding:0;columns:2;column-gap:32px}.toc li{font-size:13px;margin:0 0 7px;break-inside:avoid}.toc a{display:block;color:#244556}
+ul,ol{padding-left:23px}li{margin-bottom:6px}
+@media(max-width:1150px){.sidebar{width:240px}main{margin-left:240px;padding:28px 35px}.cover h1{font-size:32px}.cover-title{font-size:56px}}
+@media(max-width:780px){.sidebar{display:none}main{margin:0;padding:24px}.cover-summary{grid-template-columns:1fr;gap:15px}.toc ol{columns:1}table{font-size:12px}.cover h1{font-size:30px}}
+@page {size:A4;margin:18mm 17mm 18mm;@top-left{content:'FATFISH / M1';font-family:Arial;font-size:8pt;letter-spacing:1px;color:#687b86}@top-right{content:'PRIVATE MULTIMODAL CAPTURE';font-family:Arial;font-size:7.5pt;letter-spacing:.7px;color:#687b86}@bottom-left{content:'RFC 0001 · REV 0.1 · PROPOSED';font-family:Arial;font-size:7.5pt;color:#687b86}@bottom-right{content:counter(page) ' / ' counter(pages);font-family:Arial;font-size:8pt;color:#687b86}}
+@page:first{@top-left{content:none}@top-right{content:none}@bottom-left{content:none}@bottom-right{content:none}}
+@media print {
+ html{scroll-behavior:auto}body{background:white;font-size:10pt;line-height:1.47;color:#142c3d}.sidebar{display:none}main{max-width:none;margin:0;padding:0;box-shadow:none}
+ .cover{min-height:247mm;break-after:page;border-bottom:0;margin:0;padding:8mm 0 0}.cover .eyebrow{font-size:8.2pt;letter-spacing:1.3px}.cover-title{font-size:49pt;letter-spacing:-2px;margin-top:16mm}.cover h1{font-size:28pt;line-height:1.18;margin:6mm 0 7mm}.cover-deck{font-size:12pt;line-height:1.55}.cover-tags{display:block;margin:7mm 0 10mm}.cover-tags span{display:inline-block;font-size:8pt;padding:2mm 3mm;margin-right:1.5mm}
+ .cover-summary{display:table;table-layout:fixed;width:100%;margin:8mm 0 10mm;padding:5mm 0}.cover-summary>div{display:table-cell;width:33.333%;padding-right:5mm}.cover-summary b{font-size:8.7pt}.cover-summary p{font-size:8.6pt;line-height:1.48;margin:2mm 0 0}.cover-meta{font-size:9pt;line-height:1.7}.cover-disclaimer{font-size:8.6pt;line-height:1.5;margin-top:7mm}
+ .toc{break-after:page;border-bottom:0;margin:0;padding:0}.toc h2{font-size:24pt;margin:4mm 0 8mm}.toc .eyebrow{font-size:8pt}.toc ol{columns:1;margin:0}.toc li{font-size:10pt;line-height:1.3;margin:0 0 3.2mm}.toc a::after{content:leader('.') target-counter(attr(href),page);font-size:9pt}.toc a{color:#203e51}
+ h2{font-size:19pt;line-height:1.2;margin:9mm 0 4mm;break-after:avoid;letter-spacing:-.35px}h3{font-size:12.2pt;margin:6mm 0 2.5mm;break-after:avoid;line-height:1.35}
+ h2.section-start{break-before:page;margin-top:0}
+ p{margin:0 0 3.4mm;orphans:3;widows:3}blockquote{padding:4mm 5mm;margin:4mm 0 5mm;break-inside:avoid}blockquote p{margin:0}
+ figure{margin:4mm 0 5mm;break-inside:avoid}figure img{max-height:163mm;width:100%;object-fit:contain;border-radius:2mm}figcaption{font-size:8.2pt;margin-top:2.5mm;line-height:1.4}
+ table{font-size:8.3pt;line-height:1.4;margin:4mm 0 5mm}th,td{padding:2.3mm 2.2mm;overflow-wrap:anywhere}thead{display:table-header-group}tr{break-inside:avoid}td:first-child,th:first-child{min-width:14mm}
+ code{font-size:.86em}pre{font-size:8.2pt;line-height:1.45;padding:4mm;margin:4mm 0 5mm;overflow:visible;break-inside:avoid;border-radius:1mm}pre code{font-size:8.2pt}
+ .source-entry{font-size:8.6pt;line-height:1.45;margin:0 0 3mm;padding:0 0 2.5mm;break-inside:avoid}.source-entry a{font-size:7.6pt;overflow-wrap:anywhere}.source-ref{font-size:8pt}
+ a{text-decoration:none;color:#006e76}ul,ol{padding-left:5mm}li{margin-bottom:2mm}
+}
+</style></head><body><aside class="sidebar"><div class="brand">FatFish <span>M1</span></div><p class="nav-sub">Single-person capturer</p><nav><a href="#section-read-this-first">Read this first</a><a href="#section-1-product-contract-and-scope">1. Product contract and scope</a><a href="#section-2-non-negotiable-invariants">2. Non-negotiable invariants</a><a href="#section-3-architecture-and-process-boundaries">3. Architecture and process boundaries</a><a href="#section-4-threat-model-and-honest-guarantees">4. Threat model and honest guarantees</a><a href="#section-5-source-identity-and-policy-resolution">5. Source identity and policy resolution</a><a href="#section-6-capture-lifecycle-pause-and-race-handling">6. Capture lifecycle, pause, and race handling</a><a href="#section-7-scheduling-and-backpressure">7. Scheduling and backpressure</a><a href="#section-8-native-accessibility-adapter">8. Native accessibility adapter</a><a href="#section-9-browser-adapter-and-relay">9. Browser adapter and relay</a><a href="#section-10-images-as-a-first-class-modality">10. Images as a first-class modality</a><a href="#section-11-optional-editor-adapter">11. Optional editor adapter</a><a href="#section-12-observation-and-representation-model">12. Observation and representation model</a><a href="#section-13-storage-encryption-and-transaction-design">13. Storage, encryption, and transaction design</a><a href="#section-14-retention-deletion-and-export">14. Retention, deletion, and export</a><a href="#section-15-inspector-and-owner-controls">15. Inspector and owner controls</a><a href="#section-16-performance-and-reliability-budgets">16. Performance and reliability budgets</a><a href="#section-17-failure-and-recovery-contract">17. Failure and recovery contract</a><a href="#section-18-diagnostics-without-surveillance">18. Diagnostics without surveillance</a><a href="#section-19-acceptance-tests-and-evaluation-methodology">19. Acceptance tests and evaluation methodology</a><a href="#section-20-implementation-sequence-and-handoff-backlog">20. Implementation sequence and handoff backlog</a><a href="#section-21-native-feasibility-spikes-and-residual-risks">21. Native feasibility spikes and residual risks</a><a href="#section-22-interfaces-reserved-for-later-milestones">22. Interfaces reserved for later milestones</a><a href="#section-23-architecture-decision-register">23. Architecture decision register</a><a href="#section-24-glossary">24. Glossary</a><a href="#section-25-source-register-and-verification-status">25. Source register and verification status</a><a href="#section-26-final-release-sign-off">26. Final release sign-off</a></nav><p class="nav-foot">Revision 0.1 · September 2026<br>Proposed specification</p></aside><main><header class="cover"><div class="eyebrow">ENGINEERING SPECIFICATION / MILESTONE 1</div><div class="cover-title">FatFish</div><h1>A private work journal.<br>Text and images.<br>Evidence before inference.</h1><p class="cover-deck">A Rust-first, local-first capturer for one person. A technical contract for collecting approved work safely, faithfully and with bounded overhead.</p><div class="cover-tags"><span>Rust core</span><span>macOS first</span><span>Optional visuals</span><span>No model required</span></div><div class="cover-summary"><div><b>Build now</b><p>Capture, policy, encrypted storage, provenance, retention and inspection.</p></div><div><b>Prove before release</b><p>Exclusion boundaries, pause semantics, native behavior, recovery and resource budgets.</p></div><div><b>Keep outside M1</b><p>LLM interpretation, cross-device sync, organizational sharing and autonomous action.</p></div></div><div class="cover-meta"><b>RFC 0001 · Revision 0.1</b><br>September 11, 2026 · Prepared for Kristian<br>Working title: FatFish · Proposed implementation baseline</div><p class="cover-disclaimer">This is a developer handoff, not an implemented or security-audited recorder. Performance figures are targets. Platform-sensitive behavior is explicitly gated on native verification.</p></header><nav class="toc" aria-label="Contents"><div class="eyebrow">RFC 0001 / Implementation baseline</div><h2>Contents</h2><ol><li><a href="#section-read-this-first">Read this first</a></li><li><a href="#section-1-product-contract-and-scope">1. Product contract and scope</a></li><li><a href="#section-2-non-negotiable-invariants">2. Non-negotiable invariants</a></li><li><a href="#section-3-architecture-and-process-boundaries">3. Architecture and process boundaries</a></li><li><a href="#section-4-threat-model-and-honest-guarantees">4. Threat model and honest guarantees</a></li><li><a href="#section-5-source-identity-and-policy-resolution">5. Source identity and policy resolution</a></li><li><a href="#section-6-capture-lifecycle-pause-and-race-handling">6. Capture lifecycle, pause, and race handling</a></li><li><a href="#section-7-scheduling-and-backpressure">7. Scheduling and backpressure</a></li><li><a href="#section-8-native-accessibility-adapter">8. Native accessibility adapter</a></li><li><a href="#section-9-browser-adapter-and-relay">9. Browser adapter and relay</a></li><li><a href="#section-10-images-as-a-first-class-modality">10. Images as a first-class modality</a></li><li><a href="#section-11-optional-editor-adapter">11. Optional editor adapter</a></li><li><a href="#section-12-observation-and-representation-model">12. Observation and representation model</a></li><li><a href="#section-13-storage-encryption-and-transaction-design">13. Storage, encryption, and transaction design</a></li><li><a href="#section-14-retention-deletion-and-export">14. Retention, deletion, and export</a></li><li><a href="#section-15-inspector-and-owner-controls">15. Inspector and owner controls</a></li><li><a href="#section-16-performance-and-reliability-budgets">16. Performance and reliability budgets</a></li><li><a href="#section-17-failure-and-recovery-contract">17. Failure and recovery contract</a></li><li><a href="#section-18-diagnostics-without-surveillance">18. Diagnostics without surveillance</a></li><li><a href="#section-19-acceptance-tests-and-evaluation-methodology">19. Acceptance tests and evaluation methodology</a></li><li><a href="#section-20-implementation-sequence-and-handoff-backlog">20. Implementation sequence and handoff backlog</a></li><li><a href="#section-21-native-feasibility-spikes-and-residual-risks">21. Native feasibility spikes and residual risks</a></li><li><a href="#section-22-interfaces-reserved-for-later-milestones">22. Interfaces reserved for later milestones</a></li><li><a href="#section-23-architecture-decision-register">23. Architecture decision register</a></li><li><a href="#section-24-glossary">24. Glossary</a></li><li><a href="#section-25-source-register-and-verification-status">25. Source register and verification status</a></li><li><a href="#section-26-final-release-sign-off">26. Final release sign-off</a></li></ol></nav>
+
+
+<blockquote class="callout">
+<p>Build a recorder worth trusting before building a memory worth consulting.</p>
+</blockquote>
+<p>This milestone creates a faithful, inspectable record of approved work on one Mac. Text is a first-class modality. Images are a first-class, optional modality with separate authorization. The recorder must remain useful without a language model, a cloud account, a server, or a network connection.</p>
+<p>“Perfect” is an engineering aspiration, not a claim of universal coverage or zero risk. In this specification it means: correct attribution and boundaries; explicit gaps; preserved useful detail; bounded resource use; and verifiable control over persistence and deletion. A missing observation is preferable to capturing a forbidden source or inventing a successful capture.</p>
+<h2 id="section-read-this-first">Read this first</h2>
+<p><strong>Chosen implementation:</strong> a portable Rust core, Rust macOS adapters, SQLCipher with FTS5, and a thin SwiftUI/AppKit inspector. The Swift shell links the Rust library in-process; it is not a web frontend or a separate backend. A browser-native-messaging relay is the one planned auxiliary process. Python, a bundled JavaScript runtime, model inference, and vector search are not required in this milestone. The browser extension runs in the user's existing browser.</p>
+<p><strong>The milestone is complete only when:</strong> an approved work session can be replayed as text and optional images with provenance, gaps, and policy explanations; exclusions cannot be bypassed through another adapter; and all release gates pass on the declared macOS/application matrix.</p>
+<p><strong>Important limitation:</strong> desktop state, application text, and screen pixels are not read atomically. “Checked twice” does not prove that a window did not change between checks. The design suppresses ambiguous captures, records modality timing separately, and prohibits automatic browser/editor screenshots where fine-grained exclusions cannot be enforced. It does not claim a universal detector of secrets.</p>
+<p><strong>Document conventions.</strong> MUST and MUST NOT define release requirements. SHOULD allows a documented deviation with a reason and a test. Numbers marked <em>initial target</em> or <em>initial default</em> are proposed budgets, not measured performance. <code>[Sxx]</code> references point to primary documentation in the source register. Native behavior that has not been verified is recorded as an explicit implementation spike, not presented as a platform guarantee.</p>
+<p><strong>Companion files.</strong> The handoff contains an observation JSON Schema, valid synthetic examples, a safe policy example, an illustrative SQL migration, a requirement/test matrix, and editable diagrams. These support implementation; they are not a working recorder.</p>
+<h2 id="section-1-product-contract-and-scope">1. Product contract and scope</h2>
+<h3 id="section-1-1-the-user-outcome">1.1 The user outcome</h3>
+<p>After an ordinary approved work session, the owner should be able to answer: what sources were open, what relevant text or visual state was captured, which revision was observed, when it was observed, and what was intentionally or technically missed. The system must not infer that visible text was authored by the owner or that time with a window active represents productive work.</p>
+<p>The immediate output is a private work journal. Future memory, project reconstruction, selective questioning, and procedural learning consume that journal. They do not belong inside the capture path.</p>
+<h3 id="section-1-2-included-in-m1">1.2 Included in M1</h3>
+<p>M1 includes source enrollment; explicit text and visual grants; foreground observation; accessibility capture for supported native applications; a Chrome/Chromium reference extension for approved pages; optional window snapshots; policy evaluation before persistence; encrypted local storage; deduplication; keyword search; a timeline and evidence inspector; immediate pause; forget-period/source controls; retention and quota management; diagnostics without captured content; and signed-build validation.</p>
+<p>Images MUST actually work in the milestone; a nullable image field alone does not satisfy this requirement. Required visual paths are reviewed one-shot capture and separately enabled automatic snapshots for fully approved, tested native windows. Browser and fine-grained editor visuals use the reviewed path only. Unsupported paths remain visibly unavailable.</p>
+<p>The first release targets <strong>one user, one Mac, one active desktop session</strong>. A workspace label separates personal and individually approved work contexts without providing multi-user tenancy or organizational sharing.</p>
+<h3 id="section-1-3-deliberately-excluded">1.3 Deliberately excluded</h3>
+<p>No audio, microphone, webcam, continuous video, keystroke recording, clipboard history, global filesystem crawl, browser-history import, inbox synchronization, background-tab scraping, autonomous actions, employee analytics, cross-device synchronization, company publication, LLM summaries, embeddings, or personal-profile generation. No terminal-history ingestion. A manually entered note may be attached to an observation, but it is not an inferred memory.</p>
+<p>An editor adapter is a <strong>conditional extension within the milestone</strong>: ship it only after the baseline native/browser/visual paths pass their tests. Its interfaces are specified so it can replace weaker generic capture without redesigning storage. M1 does not require supporting every editor or browser.</p>
+<h3 id="section-1-4-three-levels-of-success">1.4 Three levels of success</h3>
+<table>
+<thead>
+<tr>
+<th>Level</th>
+<th>Meaning</th>
+<th>Release status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Capture correctness</td>
+<td>Evidence is authorized, attributed, bounded, and faithfully represented.</td>
+<td>Required in M1.</td>
+</tr>
+<tr>
+<td>Recall usefulness</td>
+<td>The owner can locate captured evidence and resume a task.</td>
+<td>Required as a human evaluation, without generative answers.</td>
+</tr>
+<tr>
+<td>Expertise transfer</td>
+<td>Another person can complete a task from learned procedures.</td>
+<td>Future milestone; not implied by successful recording.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="section-2-non-negotiable-invariants">2. Non-negotiable invariants</h2>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Invariant</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>INV-01</td>
+<td>No content capture starts until the relevant source and modality are enabled. OS permission is not product consent.</td>
+</tr>
+<tr>
+<td>INV-02</td>
+<td>Deny rules override allow rules. Unknown required identity, malformed policy, or ambiguous workspace means deny.</td>
+</tr>
+<tr>
+<td>INV-03</td>
+<td>A finer-grained exclusion cannot be bypassed by a coarser adapter, screenshot, fallback, cache, thumbnail, or export.</td>
+</tr>
+<tr>
+<td>INV-04</td>
+<td>Only the policy engine can construct a persistable representation. Raw candidate data has no persistence or logging interface.</td>
+</tr>
+<tr>
+<td>INV-05</td>
+<td>After a pause/revoke operation is acknowledged, no new observation from the revoked epoch can commit. Late native callbacks are discarded.</td>
+</tr>
+<tr>
+<td>INV-06</td>
+<td>Every representation retains its source identity, capture interval, modality, projection version, and quality limitations.</td>
+</tr>
+<tr>
+<td>INV-07</td>
+<td>Text and images are individually authorized. Enabling one never implicitly enables the other.</td>
+</tr>
+<tr>
+<td>INV-08</td>
+<td>No content-bearing network egress, remote telemetry, cloud fallback, or content download occurs in the recorder.</td>
+</tr>
+<tr>
+<td>INV-09</td>
+<td>No intentionally written plaintext evidence, image file, thumbnail, search index, or content-bearing diagnostic exists outside the encrypted store.</td>
+</tr>
+<tr>
+<td>INV-10</td>
+<td>Capture gaps and truncation are explicit. The journal never fabricates continuous coverage.</td>
+</tr>
+<tr>
+<td>INV-11</td>
+<td>Readability, activity, authorship, intention, and successful task completion remain separate concepts.</td>
+</tr>
+<tr>
+<td>INV-12</td>
+<td>Deletion removes live references, searchable text, images, and derived copies under application control; its physical-erasure limits are disclosed.</td>
+</tr>
+<tr>
+<td>INV-13</td>
+<td>Queues, text sizes, pixel counts, traversal depth, database growth, and background work are bounded.</td>
+</tr>
+<tr>
+<td>INV-14</td>
+<td>Data is private-local by default. A future sync/export/share subsystem cannot treat this as publication permission.</td>
+</tr>
+</tbody>
+</table>
+<p>These invariants apply to all modes and adapters. An experimental feature may reduce coverage or add explicit risk disclosures; it may not silently waive these invariants.</p>
+<h2 class="section-start" id="section-3-architecture-and-process-boundaries">3. Architecture and process boundaries</h2>
+<figure><img alt="Architecture: authorized adapters pass through a common privacy and persistence boundary." src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMTAwIiBoZWlnaHQ9IjYzNSIgdmlld0JveD0iMCAwIDExMDAgNjM1IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9Ik9uZSBjYXB0dXJlIHN5c3RlbS4gT25lIHByaXZhY3kgYm91bmRhcnkuIj4KPGRlZnM+PG1hcmtlciBpZD0iYXJyb3ciIG1hcmtlcldpZHRoPSI5IiBtYXJrZXJIZWlnaHQ9IjkiIHJlZlg9IjciIHJlZlk9IjQuNSIgb3JpZW50PSJhdXRvIj48cGF0aCBkPSJNMCAwIEw4IDQuNSBMMCA5IiBmaWxsPSIjMDg3RDgwIi8+PC9tYXJrZXI+PC9kZWZzPgo8cmVjdCB3aWR0aD0iMTEwMCIgaGVpZ2h0PSI2MzUiIHJ4PSIxOCIgZmlsbD0iI0ZGRkZGRiIvPgo8dGV4dCB4PSIzMCIgeT0iNDIiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyNSIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzE0MkIzRiI+T25lIGNhcHR1cmUgc3lzdGVtLiBPbmUgcHJpdmFjeSBib3VuZGFyeS48L3RleHQ+Cjx0ZXh0IHg9IjMwIiB5PSI3MCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmaWxsPSIjNTI2NTc1Ij5NMSBhcmNoaXRlY3R1cmUgwrcgUnVzdCBjb3JlIMK3IG5hdGl2ZSBjb250cm9scyDCtyBubyBtb2RlbCBvciBjbG91ZCByZXF1aXJlbWVudDwvdGV4dD4KPHJlY3QgeD0iMzAiIHk9IjExMiIgd2lkdGg9IjI2NSIgaGVpZ2h0PSIxMTMiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI0OCIgeT0iMTQzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPk5hdGl2ZSB0ZXh0PC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iMTcyIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkZvcmVncm91bmQgYWNjZXNzaWJpbGl0eTwvdGV4dD4KPHRleHQgeD0iNDgiIHk9IjE5NSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5Cb3VuZGVkLCBzdXBwb3J0ZWQgZXh0ZW50PC90ZXh0Pgo8cmVjdCB4PSIzMCIgeT0iMjYyIiB3aWR0aD0iMjY1IiBoZWlnaHQ9IjExMyIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjQ4IiB5PSIyOTMiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzA4N0Q4MCI+QnJvd3NlciB0ZXh0PC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iMzIyIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPk9yaWdpbiArIGRvY3VtZW50IGlkZW50aXR5PC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iMzQ1IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkV4dGVuc2lvbiDihpIgUnVzdCByZWxheTwvdGV4dD4KPHJlY3QgeD0iMzAiIHk9IjQxMiIgd2lkdGg9IjI2NSIgaGVpZ2h0PSIxMTMiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI0OCIgeT0iNDQzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPk9wdGlvbmFsIGltYWdlczwvdGV4dD4KPHRleHQgeD0iNDgiIHk9IjQ3MiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5SZXZpZXdlZCByZWdpb24gb3IgYXBwcm92ZWQ8L3RleHQ+Cjx0ZXh0IHg9IjQ4IiB5PSI0OTUiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+bmF0aXZlLXdpbmRvdyBzbmFwc2hvdHM8L3RleHQ+CjxyZWN0IHg9IjQwMCIgeT0iMTc1IiB3aWR0aD0iMjg1IiBoZWlnaHQ9IjEyNSIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjQxOCIgeT0iMjA2IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPlBvbGljeSArIHNvdXJjZSBsZWFzZXM8L3RleHQ+Cjx0ZXh0IHg9IjQxOCIgeT0iMjM1IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkRlbnkgcHJlY2VkZW5jZSBhbmQgZXBvY2hzPC90ZXh0Pgo8dGV4dCB4PSI0MTgiIHk9IjI1OCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5TZXBhcmF0ZSB0ZXh0IC8gdmlzdWFsIGdyYW50czwvdGV4dD4KPHJlY3QgeD0iNDAwIiB5PSIzNTAiIHdpZHRoPSIyODUiIGhlaWdodD0iMTI1IiByeD0iMTIiIGZpbGw9IiNFREY1RjUiIHN0cm9rZT0iI0NDRDhERiIgc3Ryb2tlLXdpZHRoPSIxLjQiLz4KPHRleHQgeD0iNDE4IiB5PSIzODEiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzA4N0Q4MCI+QXBwcm92ZWQgcHJvamVjdGlvbnM8L3RleHQ+Cjx0ZXh0IHg9IjQxOCIgeT0iNDEwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkZpbHRlciwgbWFzayBhbmQgYm91bmQ8L3RleHQ+Cjx0ZXh0IHg9IjQxOCIgeT0iNDMzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlRoZW4gZGVkdXBsaWNhdGU8L3RleHQ+CjxyZWN0IHg9Ijc4NSIgeT0iMTc1IiB3aWR0aD0iMjg1IiBoZWlnaHQ9IjEyNSIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjgwMyIgeT0iMjA2IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPkVuY3J5cHRlZCBqb3VybmFsPC90ZXh0Pgo8dGV4dCB4PSI4MDMiIHk9IjIzNSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5TUUxDaXBoZXI6IHRleHQgKyBQTkcgKyBGVFM8L3RleHQ+Cjx0ZXh0IHg9IjgwMyIgeT0iMjU4IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlNpbmdsZSBjb21taXQgb3duZXI8L3RleHQ+CjxyZWN0IHg9Ijc4NSIgeT0iMzUwIiB3aWR0aD0iMjg1IiBoZWlnaHQ9IjEyNSIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjgwMyIgeT0iMzgxIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPk5hdGl2ZSBpbnNwZWN0b3I8L3RleHQ+Cjx0ZXh0IHg9IjgwMyIgeT0iNDEwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlRpbWVsaW5lLCBzb3VyY2UgZXZpZGVuY2UsIGdhcHM8L3RleHQ+Cjx0ZXh0IHg9IjgwMyIgeT0iNDMzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlBhdXNlLCByZXRlbnRpb24gYW5kIGZvcmdldDwvdGV4dD4KPHBvbHlsaW5lIHBvaW50cz0iMjk1LDE2OSAzNDIsMTY5IDM0MiwyMTQgMzk1LDIxNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDg3RDgwIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgbWFya2VyLWVuZD0idXJsKCNhcnJvdykiLz4KPHBvbHlsaW5lIHBvaW50cz0iMjk1LDMxOSAzNDIsMzE5IDM0MiwyMzcgMzk1LDIzNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDg3RDgwIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgbWFya2VyLWVuZD0idXJsKCNhcnJvdykiLz4KPHBvbHlsaW5lIHBvaW50cz0iMjk1LDQ2OSAzNjUsNDY5IDM2NSwyNjkgMzk1LDI2OSIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDg3RDgwIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgbWFya2VyLWVuZD0idXJsKCNhcnJvdykiLz4KPHBvbHlsaW5lIHBvaW50cz0iNTQzLDMwMCA1NDMsMzQ0IiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cG9seWxpbmUgcG9pbnRzPSI2ODUsNDEyIDczNSw0MTIgNzM1LDIzNyA3ODAsMjM3IiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cG9seWxpbmUgcG9pbnRzPSI5MjcsMzAwIDkyNywzNDQiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzA4N0Q4MCIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIG1hcmtlci1lbmQ9InVybCgjYXJyb3cpIi8+Cjx0ZXh0IHg9IjMwIiB5PSI1NzciIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxOCIgZm9udC13ZWlnaHQ9IjYwMCIgZmlsbD0iIzE0MkIzRiI+Tm8gYXV0b25vbW91cyBhY3Rpb25zLiBObyBnZW5lcmljIGJyb3dzZXIgZmFsbGJhY2suIE5vIHVuZW5jcnlwdGVkIHNjcmVlbnNob3QgZm9sZGVyLjwvdGV4dD4KPHRleHQgeD0iMzAiIHk9IjYwNyIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE2IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5EaWFncmFtIHNob3dzIG1vZHVsZSByZXNwb25zaWJpbGl0aWVzLCBub3QgYSBzZXBhcmF0ZSBzZXJ2aWNlIGZvciBlYWNoIGJveC48L3RleHQ+Cjwvc3ZnPg=="/><figcaption>Figure 1. Logical components are mostly in-process modules. The browser relay exists because native messaging launches a host process; it owns no database or model.</figcaption></figure>
+
+<h3 id="section-3-1-recommended-workspace-layout">3.1 Recommended workspace layout</h3>
+<pre><code class="language-text">fatfish/
+  crates/
+    capture-core/       # identity, policy, state, projections, limits
+    capture-macos/      # AX, ScreenCaptureKit, session signals
+    capture-store/      # SQLCipher, FTS, retention, transactions
+    capture-ffi/        # narrow C ABI for the native inspector
+    capture-relay/      # browser stdio &lt;-&gt; private local IPC
+    capture-testkit/    # synthetic adapters, fault/replay fixtures
+  apps/macos/           # thin SwiftUI/AppKit shell
+  extensions/chromium/ # TypeScript, browser-owned runtime
+  docs/                 # this spec and architecture decisions
+  tests/fixtures/       # synthetic data only
+</code></pre>
+<p>Keep these as modules within fewer crates until compilation boundaries genuinely help. There is no requirement to create a framework, dynamic plugin loader, dependency-injection container, or microservice per box.</p>
+<h3 id="section-3-2-responsibilities">3.2 Responsibilities</h3>
+<p>The <strong>coordinator</strong> owns source leases, capture scheduling, and global state. A <strong>lease</strong> is a short-lived authorization tied to a particular source, policy version, and session. It is not permission to read arbitrary data from an application.</p>
+<p>The <strong>policy engine</strong> is a pure, deterministic component. It consumes normalized identity and current settings, not model judgments. It returns deny, metadata-only, text, or visual capabilities plus restrictions. The same engine validates external adapter submissions.</p>
+<p>The <strong>adapter</strong> reads one bounded source and returns a transient candidate. It cannot grant itself authority, update settings, or write the journal. Platform-specific objects never escape their documented thread/lifetime boundaries.</p>
+<p>The <strong>store</strong> is the sole persistent writer. It accepts only approved projections and commits observation, payload references, search changes, and sequence allocation together. A projection is the content left after the configured filtering and masking, not a semantic summary.</p>
+<p>The <strong>inspector</strong> is a read/control client of the embedded core. It renders text as inert text and images from memory. Its own windows are excluded to prevent the recorder from recursively recording its journal.</p>
+<h3 id="section-3-3-stack-and-dependency-policy">3.3 Stack and dependency policy</h3>
+<p>Use Rust with <code>serde</code>/<code>serde_json</code> for explicit contracts, <code>rusqlite</code> with a tested SQLCipher build, FTS5, a bounded channel implementation, and a vetted keyed digest implementation. Native calls use the <code>objc2</code> framework bindings. Those bindings expose the needed accessibility and ScreenCaptureKit types. <a class="source-ref" href="#S05">[S05]</a><a class="source-ref" href="#S06">[S06]</a><a class="source-ref" href="#S17">[S17]</a><a class="source-ref" href="#S26">[S26]</a></p>
+<p>Start with standard threads plus bounded channels and native run loops. An async runtime is not required for this workload; add one only when an implemented I/O need justifies it. Do not put blocking AX or database calls on the UI thread.</p>
+<p>The Swift shell links a Rust static library through a small C-compatible interface. Calls such as <code>start</code>, <code>pause</code>, <code>set_policy</code>, <code>query_timeline</code>, <code>load_representation</code>, and <code>delete_range</code> carry owned data and explicit result/error values. Catch Rust panics at the boundary; do not unwind across it. No raw borrowed Swift pointer survives a call. The implementation must document which side frees each buffer and which thread receives callbacks.</p>
+<p>Pin Rust, native dependencies, browser test versions, and the Xcode/SDK used for release. Record exact resolved versions and licenses in the build manifest. Do not paste arbitrary “latest” numbers into the specification and call them a tested combination.</p>
+<h3 id="section-3-4-distribution-target">3.4 Distribution target</h3>
+<p>The implementation baseline is Apple Silicon and APIs available on macOS 14 or later; filtered screenshot capture is available from macOS 14. Runtime availability checks are still required. <a class="source-ref" href="#S02">[S02]</a></p>
+<p>The <strong>supported</strong> OS matrix is narrower than the compilation deployment target: only versions actually tested on physical machines may be advertised as supported. M1 must include the owner's real macOS build and at least one additional tested build before broader distribution. Intel, Windows, Linux, Safari, Firefox, and mobile are future adapters, not inferred support.</p>
+<p>Use a signed app bundle and a consistent signing identity for real permission tests. Login launch is explicitly enabled through the native service mechanism; signing/notarization and login registration need separate validation. They are not evidence that capture is safe. <a class="source-ref" href="#S22">[S22]</a><a class="source-ref" href="#S23">[S23]</a></p>
+<h2 id="section-4-threat-model-and-honest-guarantees">4. Threat model and honest guarantees</h2>
+<h3 id="section-4-1-what-the-product-must-defend-against">4.1 What the product must defend against</h3>
+<p>The primary risks are accidental capture of excluded material; a stale callback committing after pause; coarse screenshots bypassing fine-grained rules; a browser page spoofing source metadata; content leaking through logs or temporary files; loss or theft of an offline store; unexpectedly broad exports; and misleading attribution or silent data loss.</p>
+<p>Malformed application text, hostile web content, broken adapters, crashes, full disks, and revoked OS permissions are expected inputs. A capture record is untrusted evidence, not an instruction to change policy or execute code.</p>
+<h3 id="section-4-2-what-this-design-does-not-establish">4.2 What this design does not establish</h3>
+<p>It does not protect against a fully compromised operating system, a malicious program with equivalent user privileges reading unlocked process memory, an owner intentionally exporting data, or a malicious application lying about its own contents. It cannot guarantee that arbitrary screen pixels contain no sensitive information. It cannot guarantee forensic erasure from SSD wear-leveling, OS snapshots, swap, external backups, or copies outside its control.</p>
+<p>An application-level workspace label is a policy boundary, not an independent OS sandbox. Separating modules is also not a security boundary. If protection against hostile local processes becomes a requirement, introduce stronger process/key isolation and a separate security review rather than overstate the current design.</p>
+<h3 id="section-4-3-collection-versus-persistence">4.3 Collection versus persistence</h3>
+<p>Source exclusions detectable from app identity or an approved origin are evaluated before reading content. Rules dependent on actual text or pixels can only run after those bytes have been acquired into transient memory. Documentation must say this plainly.</p>
+<p>The guarantee is: <strong>no intentional application-managed persistence of rejected content</strong>, not “rejected content never touched RAM.” Native frameworks may retain or copy buffers outside Rust's control. Limit candidate lifetimes, avoid unnecessary copies, and wipe owned sensitive buffers where feasible without claiming that all OS copies have been erased.</p>
+<h3 id="section-4-4-consent-and-purpose">4.4 Consent and purpose</h3>
+<p>Enrollment is by the owner. Nothing operates covertly or enrolls other employees. M1 provides no managerial console. Work involving other people's messages or client data still needs appropriate permission; the owner checking a box is not a legal determination. Organizational rollout requires a separate legal/security assessment and a new product specification.</p>
+<h2 id="section-5-source-identity-and-policy-resolution">5. Source identity and policy resolution</h2>
+<h3 id="section-5-1-identity-must-precede-capture">5.1 Identity must precede capture</h3>
+<p>A native process ID is temporary. Identify a running source with bundle identity, process ID, process-start/session identity, and a short-lived window token. Do not use window titles as authoritative identifiers. Titles and paths can themselves be sensitive; they remain transient until their metadata projection is approved.</p>
+<p>Browser sources include the paired browser profile, browser-supplied tab/document/frame identity, normalized origin, and a separately filtered locator. An <strong>origin</strong> is scheme, host, and port, not an arbitrary URL prefix. Policy comparisons must use parsed canonical values, explicit subdomain handling, and boundary-aware path rules; <code>trusted.example.evil.test</code> is not <code>trusted.example</code>.</p>
+<p>Editor sources include the approved workspace and a canonical resource URI. A path restriction must not be approximated from the editor's window title. Symlinks, case rules, multi-root workspaces, remote URIs, and untitled buffers require explicit handling or rejection.</p>
+<h3 id="section-5-2-rule-order">5.2 Rule order</h3>
+<p>Global stop/session state is evaluated first, followed by hard excluded sources, workspace assignment, source identity validity, explicit deny rules, explicit allow rules, and modality-specific restrictions. The most restrictive applicable result wins. Multiple possible workspace assignments cause suppression rather than a guessed assignment.</p>
+<p>An origin grant does not automatically authorize all frames embedded in the page. A workspace grant does not automatically authorize all local files. A screenshot grant does not permit text extraction from otherwise forbidden areas.</p>
+<p>Policy is compiled and validated before activation. Invalid new policy leaves the previous valid policy intact while showing an error. Corrupted or unreadable persisted policy on startup disables capture; the recorder must not fall back to “allow all.”</p>
+<h3 id="section-5-3-product-modes">5.3 Product modes</h3>
+<table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>Text</th>
+<th>Images</th>
+<th>Intended use</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Off</td>
+<td>None.</td>
+<td>None.</td>
+<td>Default before enrollment or while paused.</td>
+</tr>
+<tr>
+<td>Text only</td>
+<td>Approved source projection.</td>
+<td>No capture requests.</td>
+<td>Default enrolled mode.</td>
+</tr>
+<tr>
+<td>Reviewed visual</td>
+<td>As separately permitted.</td>
+<td>One-shot candidate; preview and explicit save.</td>
+<td>Canvases, charts, complex layout, fine-grained contexts.</td>
+</tr>
+<tr>
+<td>Automatic visual</td>
+<td>As separately permitted.</td>
+<td>Rate-limited snapshots of fully approved native windows.</td>
+<td>Explicit, tested whole-window opt-in.</td>
+</tr>
+</tbody>
+</table>
+<p>Enabling automatic visuals requires explaining that the whole selected window's content may be stored, including new content that later appears inside it. This is broader than a text rule. When finer content restrictions exist, automatic visuals are unavailable unless the implementation can conservatively enforce them; M1 uses the reviewed path instead.</p>
+<h3 id="section-5-4-suggested-defaults">5.4 Suggested defaults</h3>
+<p>Start with no enrolled sources. Each grant defaults to text only, local-private scope, and no publication/export permission. Deny credential managers, system authorization UI, login/lock surfaces, payment/authentication pages, and the recorder's own UI. <code>.env</code>, private-key material, secrets directories, terminal sessions, and unapproved remote workspaces are excluded in path-aware adapters.</p>
+<p>These are safeguards, not a complete catalogue of sensitive data. An approved chat may still contain personal information. Users must understand what the source grant covers. A regex cannot convert an unrestricted recorder into a privacy guarantee.</p>
+<h2 id="section-6-capture-lifecycle-pause-and-race-handling">6. Capture lifecycle, pause, and race handling</h2>
+<figure><img alt="Policy epochs and the capture state machine prevent stale work from committing after revocation." src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMTAwIiBoZWlnaHQ9IjY2MCIgdmlld0JveD0iMCAwIDExMDAgNjYwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IkNhcHR1cmUgaXMgYSByZXZvY2FibGUgb3BlcmF0aW9uLiI+CjxkZWZzPjxtYXJrZXIgaWQ9ImFycm93IiBtYXJrZXJXaWR0aD0iOSIgbWFya2VySGVpZ2h0PSI5IiByZWZYPSI3IiByZWZZPSI0LjUiIG9yaWVudD0iYXV0byI+PHBhdGggZD0iTTAgMCBMOCA0LjUgTDAgOSIgZmlsbD0iIzA4N0Q4MCIvPjwvbWFya2VyPjwvZGVmcz4KPHJlY3Qgd2lkdGg9IjExMDAiIGhlaWdodD0iNjYwIiByeD0iMTgiIGZpbGw9IiNGRkZGRkYiLz4KPHRleHQgeD0iMzAiIHk9IjQyIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjUiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMxNDJCM0YiPkNhcHR1cmUgaXMgYSByZXZvY2FibGUgb3BlcmF0aW9uLjwvdGV4dD4KPHRleHQgeD0iMzAiIHk9IjcwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZpbGw9IiM1MjY1NzUiPkEgc3VjY2Vzc2Z1bCBwZXJtaXNzaW9uIGNoZWNrIGlzIG5vdCBhIHBlcnBldHVhbCBncmFudC48L3RleHQ+CjxyZWN0IHg9IjMwIiB5PSIxMTAiIHdpZHRoPSIzMTAiIGhlaWdodD0iMTEyIiByeD0iMTIiIGZpbGw9IiNFREY1RjUiIHN0cm9rZT0iI0NDRDhERiIgc3Ryb2tlLXdpZHRoPSIxLjQiLz4KPHRleHQgeD0iNDgiIHk9IjE0MSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj4xICBJc3N1ZSBhIHNvdXJjZSBsZWFzZTwvdGV4dD4KPHRleHQgeD0iNDgiIHk9IjE3MCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5CaW5kIHNvdXJjZSwgbW9kYWxpdHksIHNlc3Npb248L3RleHQ+Cjx0ZXh0IHg9IjQ4IiB5PSIxOTMiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+YW5kIGN1cnJlbnQgYXV0aG9yaXphdGlvbiBlcG9jaDwvdGV4dD4KPHJlY3QgeD0iMzk1IiB5PSIxMTAiIHdpZHRoPSIzMTAiIGhlaWdodD0iMTEyIiByeD0iMTIiIGZpbGw9IiNFREY1RjUiIHN0cm9rZT0iI0NDRDhERiIgc3Ryb2tlLXdpZHRoPSIxLjQiLz4KPHRleHQgeD0iNDEzIiB5PSIxNDEiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzA4N0Q4MCI+MiAgQWNxdWlyZSBpbiBtZW1vcnk8L3RleHQ+Cjx0ZXh0IHg9IjQxMyIgeT0iMTcwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkJvdW5kIHRpbWUsIGJ5dGVzIGFuZCBwaXhlbHM8L3RleHQ+Cjx0ZXh0IHg9IjQxMyIgeT0iMTkzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkxhdGUgbmF0aXZlIGNhbGxiYWNrcyBtYXkgb2NjdXI8L3RleHQ+CjxyZWN0IHg9Ijc2MCIgeT0iMTEwIiB3aWR0aD0iMzEwIiBoZWlnaHQ9IjExMiIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9Ijc3OCIgeT0iMTQxIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPjMgIFJldmFsaWRhdGUgKyBwcm9qZWN0PC90ZXh0Pgo8dGV4dCB4PSI3NzgiIHk9IjE3MCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5SZWplY3QgY2hhbmdlZCBvciBkZW5pZWQgc2NvcGU8L3RleHQ+Cjx0ZXh0IHg9Ijc3OCIgeT0iMTkzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkFwcGx5IGFwcHJvdmVkIGZpbHRlcmluZyAvIG1hc2tzPC90ZXh0Pgo8cG9seWxpbmUgcG9pbnRzPSIzNDAsMTY2IDM4OSwxNjYiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzA4N0Q4MCIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIG1hcmtlci1lbmQ9InVybCgjYXJyb3cpIi8+Cjxwb2x5bGluZSBwb2ludHM9IjcwNSwxNjYgNzU0LDE2NiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDg3RDgwIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgbWFya2VyLWVuZD0idXJsKCNhcnJvdykiLz4KPHJlY3QgeD0iMzAiIHk9IjMwMCIgd2lkdGg9IjMxMCIgaGVpZ2h0PSIxMjUiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI0OCIgeT0iMzMxIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPjYgIEluc3BlY3QgcmV0YWluZWQgZXZpZGVuY2U8L3RleHQ+Cjx0ZXh0IHg9IjQ4IiB5PSIzNjAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+U291cmNlIGFuZCB0aW1pbmcgcHJlc2VydmVkPC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iMzgzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkdhcHMgYW5kIHBhcnRpYWwgcmVzdWx0cyB2aXNpYmxlPC90ZXh0Pgo8cmVjdCB4PSIzOTUiIHk9IjMwMCIgd2lkdGg9IjMxMCIgaGVpZ2h0PSIxMjUiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI0MTMiIHk9IjMzMSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj41ICBDb21taXQgYXRvbWljYWxseTwvdGV4dD4KPHRleHQgeD0iNDEzIiB5PSIzNjAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+T25lIFNRTENpcGhlciB0cmFuc2FjdGlvbjwvdGV4dD4KPHRleHQgeD0iNDEzIiB5PSIzODMiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+QWNrbm93bGVkZ2Ugb25seSBvbiBzdWNjZXNzPC90ZXh0Pgo8cmVjdCB4PSI3NjAiIHk9IjMwMCIgd2lkdGg9IjMxMCIgaGVpZ2h0PSIxMjUiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI3NzgiIHk9IjMzMSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj40ICBDb21taXQgYmFycmllcjwvdGV4dD4KPHRleHQgeD0iNzc4IiB5PSIzNjAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+Q2hlY2sgbGl2ZSBlcG9jaCBhZ2FpbjwvdGV4dD4KPHRleHQgeD0iNzc4IiB5PSIzODMiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+U2VyaWFsaXplIHdpdGggcGF1c2UgLyByZXZva2U8L3RleHQ+Cjxwb2x5bGluZSBwb2ludHM9IjkxNSwyMjIgOTE1LDI5NCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDg3RDgwIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgbWFya2VyLWVuZD0idXJsKCNhcnJvdykiLz4KPHBvbHlsaW5lIHBvaW50cz0iNzYwLDM2MSA3MTIsMzYxIiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cG9seWxpbmUgcG9pbnRzPSIzOTUsMzYxIDM0NywzNjEiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzA4N0Q4MCIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIG1hcmtlci1lbmQ9InVybCgjYXJyb3cpIi8+CjxyZWN0IHg9IjMwIiB5PSI1MDAiIHdpZHRoPSIxMDQwIiBoZWlnaHQ9IjExMCIgcng9IjEyIiBmaWxsPSIjRkZGMkU5IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjQ4IiB5PSI1MzEiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iI0EzNEQyMyI+UGF1c2UgLyByZXZva2UgLyBzZXNzaW9uIGxvc3M8L3RleHQ+Cjx0ZXh0IHg9IjQ4IiB5PSI1NjAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+U3RvcCBzY2hlZHVsaW5nIOKGkiBpbmNyZW1lbnQgZXBvY2gg4oaSIHNlcmlhbGl6ZSB3aXRoIGNvbW1pdCDihpIgYWNrbm93bGVkZ2UuPC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iNTgzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkFmdGVyIGFja25vd2xlZGdtZW50OiBubyBvbGQtZXBvY2ggY29tbWl0LiBEaXNjYXJkIGxhdGUgY2FsbGJhY2tzOyBkbyBub3QgY2xhaW0gYXRvbWljIHNjcmVlbiByZWFkcy48L3RleHQ+Cjwvc3ZnPg=="/><figcaption>Figure 2. A monotonically increasing authorization epoch invalidates queued work. Commit and pause acknowledgment share a serialized barrier.</figcaption></figure>
+
+<h3 id="section-6-1-state-model">6.1 State model</h3>
+<p>Use a small explicit state machine: <code>disabled</code>, <code>ready</code>, <code>capturing</code>, <code>paused</code>, <code>session_blocked</code>, <code>permission_blocked</code>, <code>storage_blocked</code>, and <code>degraded</code>. “Degraded” reports an adapter problem while other independently approved adapters may continue; it never authorizes a new capture method.</p>
+<p>Transitions to a blocking state revoke active source leases and cancel timers. The owner can distinguish “paused by you,” “source excluded,” “permission missing,” “session not verified,” and “storage unavailable.” A generic green indicator is insufficient when only some modalities work.</p>
+<h3 id="section-6-2-capture-ticket">6.2 Capture ticket</h3>
+<p>Each request carries an unforgeable in-process ticket: current policy epoch, session epoch, source epoch, normalized source identity, allowed modality, maximum bytes/pixels, issue time, and expiry. External relays receive only a scoped session capability, never a ticket constructor or arbitrary permissions.</p>
+<p>Before reading, the coordinator validates the ticket. After reading and projection, it validates again. For automatic capture the writer revalidates that ticket at the commit barrier. For reviewed images, a validated acquisition can transition to the frozen-candidate capability defined below. A mismatch discards the candidate and, where appropriate, emits a non-content gap reason.</p>
+<p>A source epoch changes on activation, navigation/document change, window replacement, workspace reassignment, or relevant permission changes. Policy epoch changes on pause, grant/revoke, and policy edits. Native callbacks may arrive late; old tickets remain invalid even if the user resumes immediately.</p>
+<h3 id="section-6-3-precise-pause-semantics">6.3 Precise pause semantics</h3>
+<p><code>pause()</code> first prevents new scheduling, revokes the epoch, and serializes against any commit already in progress. It then acknowledges the new paused state. A commit that completed before that barrier may remain in the journal; the inspector can offer “forget the last five minutes” separately.</p>
+<p>The linearization point is the barrier acknowledgment, not the initial click. The UI may display “pausing” briefly. After acknowledgment, no old-epoch write may commit and no new capture request may start. An OS operation already issued may still deliver a buffer; its callback must discard it without persistence. Do not promise that an in-flight operating-system operation can always be canceled.</p>
+<p>Control messages have priority over capture work. A full data queue cannot block pause or deletion. Never hold the pause/epoch lock while performing accessibility traversal, image compression, or other unbounded work.</p>
+<h3 id="section-6-4-time-of-check-time-of-use-limits">6.4 Time-of-check/time-of-use limits</h3>
+<p>A <strong>TOCTOU race</strong> occurs when a property changes after it is checked but before it is used. Checking source A before and after a screenshot does not prove that source B was not briefly displayed between the checks. There is no atomic cross-application transaction covering page identity, AX text, and screenshot pixels.</p>
+<p>Therefore, automatic browser screenshots and automatic editor screenshots under path-level restrictions are not permitted in M1. Reviewed visuals remain explicit, broader disclosures, never a silent fallback. Text adapters bind their captured snapshot to a document generation and reject stale submissions. For native whole-window capture, authorization covers all content of that window, with tests for cross-window leakage and known sensitive UI suppression.</p>
+<h3 id="section-6-5-lock-sleep-and-session-changes">6.5 Lock, sleep, and session changes</h3>
+<p>Pause on sleep, user-session deactivation, permission loss, and uncertain session state. Resume requires a freshly verified session and new source leases. No replay of queued pre-lock content is allowed.</p>
+<p>Do not equate session-switch notifications, screensaver state, or display sleep with a complete lock detector. Apple exposes session activity notifications, but this specification does not claim they cover every lock path. <a class="source-ref" href="#S24">[S24]</a></p>
+<p><strong>SP-01 is release-blocking:</strong> establish and test the exact lock/session detection strategy on supported signed builds, including keyboard lock, Apple menu lock, idle lock, fast user switching, closed-lid sleep, wake, and remote-session changes. Document any undocumented signal; it cannot be the sole basis of a claimed guarantee. Until this gate passes, unattended real-work capture is not releasable. On unknown state, stay blocked.</p>
+<h2 id="section-7-scheduling-and-backpressure">7. Scheduling and backpressure</h2>
+<h3 id="section-7-1-event-driven-bounded-sampling">7.1 Event-driven, bounded sampling</h3>
+<p>Use activation/focus, document/navigation, accessibility notifications, and a bounded fallback timer. Callbacks enqueue lightweight change hints rather than immediately traversing the UI. <strong>Debouncing</strong> combines a short burst of notifications into one later read; it reduces duplicate work without claiming to preserve every intermediate keystroke or state.</p>
+<p>Initial defaults: settle for 350 ms after a relevant change; force a text attempt after at most 2 seconds of continuously changing eligible content; fallback text checks no more often than every 5 seconds; maximum one in-flight read per source. These are tunable after measurement.</p>
+<p>A fallback revalidates foreground identity and permission. It must not enumerate every process or recursively scan all windows. Losing focus cancels pending work for the old source; never read its new background content to “finish the previous capture.”</p>
+<h3 id="section-7-2-sampling-versus-complete-history">7.2 Sampling versus complete history</h3>
+<p>The recorder samples meaningful states. Content that appears and disappears before the sampling deadline may be missed. Record eligible attempt counts, truncation, sampling intervals, and adapter failures so later consumers can see this limitation. Do not call the result a video, complete interaction trace, or exhaustive record.</p>
+<p>An active window is not proof of attention. Optional idle detection may use a validated aggregate idle signal, not key-event logging; if a reliable low-permission signal is unavailable, label activity as foreground-only and continue under the conservative scheduling policy. Do not add Input Monitoring permission just to produce an attention score.</p>
+<h3 id="section-7-3-queues-and-overload">7.3 Queues and overload</h3>
+<p>Use separate control and data channels. Initial bounds: 128 lightweight hints, 32 projected text candidates, one raw image candidate, and at most two encoded image candidates. Also enforce a 32 MiB aggregate candidate-memory budget; item counts alone do not bound memory. Reserve capacity before acquisition and account for simultaneously owned raw, projected, and encoded buffers. All limits apply together: a frame that fits the pixel cap can still be rejected because its processing would exceed the aggregate budget. Native-framework allocations must be measured separately, not assumed to fit inside this accounting.</p>
+<p>Hints for the same source may be coalesced. A captured, distinct approved revision must either commit or receive an explicit drop/gap status. Do not silently lose historical evidence while extending a misleading continuous interval.</p>
+<p>When overloaded, first skip automatic images, then coalesce hints, then record that eligible content was missed. The system does not use unlimited buffers, plaintext spill files, a second collector instance, or a cloud service to catch up.</p>
+<h3 id="section-7-4-native-call-failures">7.4 Native call failures</h3>
+<p>AX calls run off the UI thread and use both API messaging timeouts and an overall traversal deadline. A native timeout mechanism exists, but it does not replace application-level budgets. <a class="source-ref" href="#S08">[S08]</a></p>
+<p>After repeated timeouts, open a per-source circuit breaker: stop retrying for a cooldown and show the failure. A <strong>circuit breaker</strong> is a temporary refusal to make more calls to a repeatedly failing component. Do not create a new thread for each hung request. A persistent native-call hang may require a supervised helper in a subsequent architecture revision; measure and decide explicitly.</p>
+<h2 id="section-8-native-accessibility-adapter">8. Native accessibility adapter</h2>
+<h3 id="section-8-1-acquisition-contract">8.1 Acquisition contract</h3>
+<p>Use <code>AXObserver</code> notifications for a tested subset of relevant changes and <code>AXUIElement</code> reads for the foreground source. Check accessibility trust explicitly. These APIs and their Rust bindings are available, but per-application support remains an empirical compatibility question. <a class="source-ref" href="#S06">[S06]</a><a class="source-ref" href="#S07">[S07]</a></p>
+<p>Start from the focused window or explicitly selected content subtree, not an unrestricted system-wide traversal. Inspect roles and sensitivity indicators before reading leaf values where possible. A secure-entry role, unknown input classification, or an excluded subtree yields suppression, not a request to another API for the same value.</p>
+<p>Initial limits: 2,000 visited nodes, depth 24, 256 KiB approved UTF-8 per snapshot, and a 250 ms overall traversal budget. Apply per-call timeouts below that budget. Prioritize visible content regions and preserve ordering. Record which limit caused truncation. A completed API call is not proof that all on-screen text was returned.</p>
+<h3 id="section-8-2-what-is-retained">8.2 What is retained</h3>
+<p>Retain approved text blocks with ordering, role/category, source identity, observed bounds when reliable, and visibility confidence. Keep heading/message/editor regions distinguishable without retaining the entire accessibility tree. Arbitrary attribute bags often contain redundant or sensitive data and are forbidden in persistent records.</p>
+<p>Visible native text can include offscreen or hidden accessibility nodes. Mark coverage as <code>viewport_estimate</code>, <code>window_text</code>, or another precise declared extent. If a source is configured as strict visible-only and visibility cannot be determined, omit the uncertain blocks. Do not label an accessibility subtree “exactly what the user saw.”</p>
+<p>Do not read password values. Editable text is off by default, except for explicitly enrolled draft/editor regions. A captured draft is <code>draft_unsubmitted</code>; it is not <code>sent</code>, <code>approved</code>, or <code>authored_by_owner</code> merely because the field is focused.</p>
+<h3 id="section-8-3-browser-and-editor-routing">8.3 Browser and editor routing</h3>
+<p>When a browser is recognized, generic AX content capture is disabled in favor of the browser adapter. If that adapter is missing or disconnected, show browser capture unavailable. Do not capture address-bar text, titles, or page text as a shortcut around origin policy.</p>
+<p>When an editor has file-level exclusions, generic AX capture of that editor is likewise disabled unless it can independently prove the active resource scope. Installing a richer adapter should not increase access by accident. Automatic images obey the same source-routing constraints.</p>
+<h3 id="section-8-4-supported-application-registry">8.4 Supported-application registry</h3>
+<p>Keep a versioned registry of tested app/OS combinations with supported modalities, coverage extent, known omissions, and visual eligibility. The registry describes capabilities, not automatic source permission. Unknown apps require explicit enrollment and remain conservative; unsupported adapters never silently claim full coverage.</p>
+<h2 id="section-9-browser-adapter-and-relay">9. Browser adapter and relay</h2>
+<h3 id="section-9-1-permission-model">9.1 Permission model</h3>
+<p>Use a Manifest V3 extension for one reference Chromium browser. Request optional host access only for origins the owner enrolls. <code>activeTab</code> provides temporary access after a user action; it is not the passive permission model. Use it only for the reviewed screenshot flow. Set <code>incognito</code> to <code>not_allowed</code>. <a class="source-ref" href="#S10">[S10]</a><a class="source-ref" href="#S11">[S11]</a><a class="source-ref" href="#S12">[S12]</a></p>
+<p>Do not request history, cookies, downloads, clipboard, or broad request interception. Do not use <code>&lt;all_urls&gt;</code> as a granted default. The extension stores configuration and pairing material only; it must not persist page text, images, or capture queues in browser storage or sync.</p>
+<h3 id="section-9-2-content-extraction">9.2 Content extraction</h3>
+<p>The content script extracts approved visible text from the active top-level document into ordered blocks. DOM means the browser's structured page representation. Content scripts can access it, but this is not a guarantee of useful semantics for every site. <a class="source-ref" href="#S09">[S09]</a></p>
+<p>Exclude hidden nodes, script/style text, form inputs, password/credential fields, and user-marked regions. Allow content-editable drafts only through a separate explicit grant and label them as unsent. No background tabs, prerendered documents, browser internals, extension pages, developer tools, or unapproved embedded frames.</p>
+<p>Shadow DOM, canvas, cross-origin frames, virtualized lists, and page-specific layout may limit extraction. An image can preserve approved visual information that text does not capture, but it is not a reason to bypass image authorization. Do not fetch image URLs, attachments, hidden pages, or full documents from the network.</p>
+<h3 id="section-9-3-trusted-metadata-path">9.3 Trusted metadata path</h3>
+<p>The content script sends text to the extension service worker. The worker derives identity from browser-supplied sender metadata, not the page payload. Validate extension identity, top-level frame, active document generation, active tab, focused browser window, enrolled origin, and non-private context. Browser sender metadata includes fields useful for document and origin binding. <a class="source-ref" href="#S14">[S14]</a></p>
+<p>The extension sends a deliberately bounded transport envelope; it is still an untrusted candidate, not a persistable core object. This is the only allowed candidate serialization path and must never be reused for logging or spill-to-disk. The Rust core revalidates the normalized grant and the freshness of the approved snapshot. A page may spoof its title or content, but it cannot set <code>workspace_id</code>, enable a modality, change retention, or choose its own permission epoch. Avoid <code>window.postMessage</code> or DOM events as a privileged command channel.</p>
+<p>For single-page application navigation, capture the route/locator generation in the same snapshot operation and invalidate it on changes. Filter query strings, fragments, access tokens, and credentials from stored locators. Retain only explicitly approved query keys. Exact path locators may be useful but are sensitive and remain encrypted.</p>
+<h3 id="section-9-4-relay-and-ipc">9.4 Relay and IPC</h3>
+<p>Chrome native messaging launches a host and communicates over framed JSON on stdio. Its documented directional limits are not the application's safe operating limits. Use a persistent connection rather than spawning a process per observation. <a class="source-ref" href="#S13">[S13]</a></p>
+<p>The relay is a small Rust binary. It validates the permitted extension caller and forwards bounded messages to the resident core through a private local endpoint. The endpoint must have owner-only access, a per-install pairing capability, a protocol version, strict message length limits, and peer/session validation appropriate to the platform. No listening TCP/HTTP port is required.</p>
+<p>App-defined limits: text envelope at most 512 KiB; explicit image upload at most 6 MiB encoded/base64 envelope with declared decoded size; reject oversized or unknown messages before allocation. A native-message caller argument and filesystem permissions are not defenses against an already hostile same-user process; do not claim otherwise.</p>
+<p>No arbitrary SQL, path reads, shell commands, policy writes, journal search, or content export are exposed to the browser relay. It may submit enrolled observations and receive acknowledgment/health information only. A disconnected relay holds at most a small, short-lived RAM queue and drops stale work rather than writing a spill file.</p>
+<h3 id="section-9-5-private-browsing-and-coarse-bypass">9.5 Private browsing and coarse bypass</h3>
+<p>The extension cannot run in private mode by manifest policy. Independently, the native recorder never samples browser pixels or AX text automatically. Therefore a private browser window cannot become visible to a more permissive fallback. Inability to distinguish a browser window or profile means suppress, not reuse the last known approved tab.</p>
+<h2 class="section-start" id="section-10-images-as-a-first-class-modality">10. Images as a first-class modality</h2>
+<figure><img alt="Visual capture is separately authorized, processed in memory, and committed only as an approved representation." src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMTAwIiBoZWlnaHQ9Ijc1MCIgdmlld0JveD0iMCAwIDExMDAgNzUwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IkltYWdlcyBuZWVkIHRoZWlyIG93biBwZXJtaXNzaW9uIHBhdGguIj4KPGRlZnM+PG1hcmtlciBpZD0iYXJyb3ciIG1hcmtlcldpZHRoPSI5IiBtYXJrZXJIZWlnaHQ9IjkiIHJlZlg9IjciIHJlZlk9IjQuNSIgb3JpZW50PSJhdXRvIj48cGF0aCBkPSJNMCAwIEw4IDQuNSBMMCA5IiBmaWxsPSIjMDg3RDgwIi8+PC9tYXJrZXI+PC9kZWZzPgo8cmVjdCB3aWR0aD0iMTEwMCIgaGVpZ2h0PSI3NTAiIHJ4PSIxOCIgZmlsbD0iI0ZGRkZGRiIvPgo8dGV4dCB4PSIzMCIgeT0iNDIiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyNSIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzE0MkIzRiI+SW1hZ2VzIG5lZWQgdGhlaXIgb3duIHBlcm1pc3Npb24gcGF0aC48L3RleHQ+Cjx0ZXh0IHg9IjMwIiB5PSI3MCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmaWxsPSIjNTI2NTc1Ij5WaXN1YWwgZXZpZGVuY2UgaXMgdXNlZnVsLiBBIHNjcmVlbnNob3QgaXMgbm90IGEgc2VjcmV0LWZyZWUgcmVwcmVzZW50YXRpb24uPC90ZXh0Pgo8cmVjdCB4PSIzMCIgeT0iMTEyIiB3aWR0aD0iNTAwIiBoZWlnaHQ9IjEyNSIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjQ4IiB5PSIxNDMiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzA4N0Q4MCI+UmV2aWV3ZWQgaW1hZ2U8L3RleHQ+Cjx0ZXh0IHg9IjQ4IiB5PSIxNzIiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+RXhwbGljaXQgb25lLXNob3QgY2FwdHVyZSBvZiBhbiBhbGxvd2VkIHNvdXJjZTwvdGV4dD4KPHRleHQgeD0iNDgiIHk9IjE5NSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5Jbi1tZW1vcnkgcHJldmlldywgY3JvcCBhbmQgb3BhcXVlIG1hc2tzPC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iMjE4IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPk5vIHNhdmUgdW50aWwgdGhpcyBjYW5kaWRhdGUgaXMgYXBwcm92ZWQ8L3RleHQ+CjxyZWN0IHg9IjU3MCIgeT0iMTEyIiB3aWR0aD0iNTAwIiBoZWlnaHQ9IjEyNSIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjU4OCIgeT0iMTQzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPkF1dG9tYXRpYyBuYXRpdmUgaW1hZ2U8L3RleHQ+Cjx0ZXh0IHg9IjU4OCIgeT0iMTcyIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlNlcGFyYXRlLCB3aG9sZS13aW5kb3cgZ3JhbnQgb24gYSB0ZXN0ZWQgc291cmNlPC90ZXh0Pgo8dGV4dCB4PSI1ODgiIHk9IjE5NSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5SYXRlLWxpbWl0ZWQgYW5kIGNoYW5nZS1hd2FyZTsgbm8gdmlkZW88L3RleHQ+Cjx0ZXh0IHg9IjU4OCIgeT0iMjE4IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPk5vIGF1dG9tYXRpYyBicm93c2VyIG9yIHBhdGgtc2NvcGVkIGVkaXRvciB2aXN1YWxzPC90ZXh0Pgo8cG9seWxpbmUgcG9pbnRzPSIyODAsMjM3IDI4MCwyOTIgNTEwLDI5MiA1MTAsMzI5IiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cG9seWxpbmUgcG9pbnRzPSI4MjAsMjM3IDgyMCwyOTIgNTkwLDI5MiA1OTAsMzI5IiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cmVjdCB4PSIyNDUiIHk9IjMzNSIgd2lkdGg9IjYxMCIgaGVpZ2h0PSIxMjUiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSIyNjMiIHk9IjM2NiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj5Db21tb24gdmlzdWFsIGdhdGU8L3RleHQ+Cjx0ZXh0IHg9IjI2MyIgeT0iMzk1IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlZhbGlkYXRlIHNvdXJjZSArIGVwb2NoICsgZ2VvbWV0cnkgKyByZXNvdXJjZSBidWRnZXQ8L3RleHQ+Cjx0ZXh0IHg9IjI2MyIgeT0iNDE4IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlVuY2VydGFpbiBmb3JiaWRkZW4gcmVnaW9ucyDihpIgc3VwcHJlc3MsIG5vdCBndWVzczwvdGV4dD4KPHRleHQgeD0iMjYzIiB5PSI0NDEiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+RmxhdHRlbiBtYXNrcyBiZWZvcmUgZW5jb2RpbmcsIGhhc2hpbmcgb3IgdGh1bWJuYWlsczwvdGV4dD4KPHBvbHlsaW5lIHBvaW50cz0iNTUwLDQ2MCA1NTAsNTA3IiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cmVjdCB4PSIyNDUiIHk9IjUxMyIgd2lkdGg9IjYxMCIgaGVpZ2h0PSIxMDgiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSIyNjMiIHk9IjU0NCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj5BcHByb3ZlZCBQTkcgKyBjYXB0dXJlIHByb3ZlbmFuY2U8L3RleHQ+Cjx0ZXh0IHg9IjI2MyIgeT0iNTczIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkVuY3J5cHRlZCBCTE9COyBpbmRlcGVuZGVudCByZXRlbnRpb24gYW5kIGRlbGV0aW9uPC90ZXh0Pgo8dGV4dCB4PSIyNjMiIHk9IjU5NiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5ObyB1bm1hc2tlZCBvcmlnaW5hbCBvciBwbGFpbnRleHQgcHJldmlldyBjYWNoZTwvdGV4dD4KPHRleHQgeD0iMzAiIHk9IjY4NyIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE4IiBmb250LXdlaWdodD0iNjAwIiBmaWxsPSIjMTQyQjNGIj5UZXh0IHBlcm1pc3Npb24gZG9lcyBub3QgaW1wbHkgaW1hZ2UgcGVybWlzc2lvbi4gUmV2aWV3IGNhbm5vdCBvdmVycmlkZSBhIGhhcmQgc291cmNlIGRlbmlhbC48L3RleHQ+Cjx0ZXh0IHg9IjMwIiB5PSI3MTkiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+SW1hZ2VzIGNhbiBzaGlwIHdpdGhvdXQgT0NSLCBhIHZpc2lvbiBtb2RlbCBvciBhIGxhbmd1YWdlIG1vZGVsLjwvdGV4dD4KPC9zdmc+"/><figcaption>Figure 3. Automatic and reviewed visuals share the same persistence gate. Reviewed capture does not authorize forbidden sources; ambiguous pixels require rejection or explicit allowed-region editing.</figcaption></figure>
+
+<h3 id="section-10-1-why-images-are-included">10.1 Why images are included</h3>
+<p>Text alone cannot represent every relevant diagram, chart, layout, canvas, selected visual region, or rendering error. The journal should preserve that evidence when the owner permits it. An image is useful even before OCR or a vision model exists.</p>
+<p>A screenshot is not a semantic description. Store the image, its capture extent and timing, and its policy history. Do not invent captions such as “fixed the diagram.” The inspector can show an optional user-supplied note and nearby text from a compatible capture group.</p>
+<h3 id="section-10-2-required-native-image-path">10.2 Required native image path</h3>
+<p>Use ScreenCaptureKit's filtered single-frame API and a window-specific filter. Do not capture the whole desktop and then crop it as the routine implementation. The framework provides a window filter and a screenshot API; exact shadow, overlay, occlusion, and scaling behavior must be verified in SP-02. <a class="source-ref" href="#S02">[S02]</a><a class="source-ref" href="#S03">[S03]</a><a class="source-ref" href="#S04">[S04]</a></p>
+<p>Default to the enrolled foreground window, no audio, no microphone, no cursor, no desktop wallpaper, no other displays, and no unrelated windows. A window that is minimized, replaced, not eligible, or identity-ambiguous is skipped. Full-display capture is out of scope. Multi-monitor support means correctly handling the chosen window's geometry, not recording every display.</p>
+<p>A selected-window capture may differ from physically visible pixels under occlusion. Label it <code>window_surface</code> unless visibility was established more narrowly. Do not infer that the owner read every captured pixel. System capture permission may be broader than the requested window; product policy still determines what the app asks to capture.</p>
+<h3 id="section-10-3-reviewed-capture">10.3 Reviewed capture</h3>
+<p>The user invokes a shortcut or inspector action; the core validates source and screen-capture permission; a candidate is acquired into memory and shown in a native preview. The user may crop and apply opaque masks, then save or cancel. Nothing enters the journal until explicit save and a final policy check.</p>
+<p>Preview does not override a hard deny. A denied source cannot be saved merely because the user clicked the capture shortcut. To change a persistent source grant, the owner must use the settings path. Preview approval is specific to this candidate and expires after 60 seconds; it does not enable future recording. Pausing, revocation, session loss, or expiry discards the candidate.</p>
+<p>Before opening the inspector, the coordinator may convert a valid acquisition into a <strong>frozen-candidate review capability</strong>. It binds the specific in-memory image, verified acquisition provenance, source grant, workspace, current policy/session epochs, and a monotonic expiry. Opening the recorder's own preview changes foreground focus; that focus-only change must not invalidate an otherwise valid frozen review or authorize another source read. Save rechecks current policy, session, source-grant validity and this candidate capability, not whether the old source is still foreground. Source changes before the freeze, a changed grant/workspace, pause, deletion invalidation, or expiry reject it. Crop/mask edits remain bound to that frozen image. This special path cannot be used to reschedule capture or read a live page.</p>
+<p>The preview shows the source, capture time, destination workspace, retained region, and image retention. It warns that masks cover only selected regions and do not detect every secret. The UI must never write an autosaved preview or use a disk-backed external viewer for the candidate.</p>
+<h3 id="section-10-4-reviewed-browser-visuals">10.4 Reviewed browser visuals</h3>
+<p>Use a deliberate browser action on an enrolled, non-private, approved page. A browser viewport screenshot may include pixels from frames or overlays that text policy excludes. Therefore the image is reviewed, and all unapproved or uncertain regions must be masked/cropped conservatively. If boundaries cannot be established, refuse save rather than assume same-origin text permissions cover all pixels.</p>
+<p>Bind preview to the actual image acquired, not a live page that continues changing. Revalidate tab/document metadata, but acknowledge that identity checks do not eliminate all visual races. If the captured image's provenance is ambiguous, discard it. A fine-grained strict policy may disable browser visuals entirely. No automatic browser screenshots ship in M1.</p>
+<h3 id="section-10-5-automatic-native-visuals">10.5 Automatic native visuals</h3>
+<p>Automatic images are a separate explicit per-source grant for an application/window whose full content is allowed. Initial minimum interval: 15 seconds; capture only after a relevant settled change or an allowed slow visual check. Visually rich sources with no useful AX changes may use that bounded visual timer. On battery or thermal pressure, lengthen the interval or suspend images with visible status.</p>
+<p>Record an initial state and changed states; do not store a frame merely because a clock ticked. Use exact post-mask pixel fingerprints to remove identical frames. A perceptual similarity score may help prioritization later, but must not discard a changed code token or number merely because the overall image looks similar. No similarity-only deletion of evidence in M1.</p>
+<p>Automatic capture is unavailable for browser windows, editors requiring path-level exclusions, password/authorization UI, or any source where policy depends on unavailable finer identity. The owner is approving the full permitted native window, not a promise that the app understands every item inside it.</p>
+<h3 id="section-10-6-pixels-masks-and-encoding">10.6 Pixels, masks, and encoding</h3>
+<p>Process pixels in memory. Initial limits: 8 million input pixels, 32 MiB uncompressed RGBA, and 4 MiB encoded image payload. The combined candidate budget remains authoritative. Reject or request a smaller region if limits are exceeded. Do not silently downscale tiny text into unreadability just to meet quota.</p>
+<p>Encode a metadata-stripped, sRGB, lossless PNG in M1. This favors clarity and minimizes codec choices. Record original and stored dimensions, source scale with its reference coordinate space, crop rectangle, masks, and any explicit transform. The M1 contract uses crop-only geometry with no resampling: stored dimensions must equal the crop dimensions. An extension that adds scaling or rotation must version the transform contract rather than silently change that relationship. A future codec change is versioned and must pass text/diagram legibility tests.</p>
+<p>Masks are destructive opaque fills applied <strong>before</strong> hashing, compression, thumbnail creation, or storage. Blur and pixelation are not approved redaction methods. The unmasked original is never retained as a hidden layer or alternative attachment. Cropping must allocate/export only the approved output pixels, not a file containing recoverable surrounding pixels.</p>
+<p>Native display coordinates, window points, browser CSS pixels, and image pixels are different coordinate spaces. Every transform records origin, scale, and bounds. Clamp and round masks outward. On missing transforms, stale geometry, mixed scaling, or uncertain regions, suppress the image. Test negative display origins, Retina scaling, window moves, zoom, clipping, and rotations where supported.</p>
+<h3 id="section-10-7-ocr-and-vision-are-not-prerequisites">10.7 OCR and vision are not prerequisites</h3>
+<p>OCR means recognizing text in pixels. M1 stores and displays images without requiring OCR. No local vision model or language model is bundled for capture or privacy filtering. Image search initially uses time, source, and adjacent approved text.</p>
+<p>A later on-device OCR feature must consume only already approved images, inherit their scope and deletion lineage, and label its text as machine-extracted. It must not be sold as proof that images are free of secrets. If used before persistence for defense in depth, it still cannot replace source restrictions and review.</p>
+<h2 id="section-11-optional-editor-adapter">11. Optional editor adapter</h2>
+<p>A VS Code reference adapter may use document-change, document-save, editor-focus, and visible-range events. The API's visible ranges are vertical ranges and explicitly do not establish exact horizontal visibility; retain that distinction. <a class="source-ref" href="#S15">[S15]</a></p>
+<p>The default capture extent is <code>editor_visible_lines</code>, not <code>full_document</code>. An explicit draft grant permits unsaved buffer snapshots after debouncing. Full-document capture is a different grant and is not inferred from opening a file. <code>file://</code> resources under approved canonical roots are the first supported scheme; remote and virtual resources default to deny.</p>
+<p>No whole-repository ingestion, Git history scan, terminal transcript, environment-variable capture, or automatic command execution is introduced by installing the adapter. <code>.env</code> and key exclusions apply before reading matching buffers. A background change by an agent is not owner authorship; default actor is <code>unknown</code>. Save means the editor reported saving, not that the code is correct or that a task succeeded.</p>
+<p>When this adapter is unavailable, generic native capture must not bypass file policies. A user choosing to approve an entire editor window is a separate, explicitly broader policy decision; do not quietly make it for them.</p>
+<h2 id="section-12-observation-and-representation-model">12. Observation and representation model</h2>
+<figure><img alt="Observations link source identity to immutable approved payloads, while repeated sightings reuse content without erasing chronology." src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMTAwIiBoZWlnaHQ9IjY5MCIgdmlld0JveD0iMCAwIDExMDAgNjkwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IktlZXAgZXZpZGVuY2UsIGNocm9ub2xvZ3kgYW5kIGJ5dGVzIGRpc3RpbmN0LiI+CjxkZWZzPjxtYXJrZXIgaWQ9ImFycm93IiBtYXJrZXJXaWR0aD0iOSIgbWFya2VySGVpZ2h0PSI5IiByZWZYPSI3IiByZWZZPSI0LjUiIG9yaWVudD0iYXV0byI+PHBhdGggZD0iTTAgMCBMOCA0LjUgTDAgOSIgZmlsbD0iIzA4N0Q4MCIvPjwvbWFya2VyPjwvZGVmcz4KPHJlY3Qgd2lkdGg9IjExMDAiIGhlaWdodD0iNjkwIiByeD0iMTgiIGZpbGw9IiNGRkZGRkYiLz4KPHRleHQgeD0iMzAiIHk9IjQyIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjUiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMxNDJCM0YiPktlZXAgZXZpZGVuY2UsIGNocm9ub2xvZ3kgYW5kIGJ5dGVzIGRpc3RpbmN0LjwvdGV4dD4KPHRleHQgeD0iMzAiIHk9IjcwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZpbGw9IiM1MjY1NzUiPklkZW50aWNhbCBjb250ZW50IGNhbiBiZSBvYnNlcnZlZCBhZ2FpbiB3aXRob3V0IGJlY29taW5nIGluZGVwZW5kZW50IGNvcnJvYm9yYXRpb24uPC90ZXh0Pgo8cmVjdCB4PSIzMCIgeT0iMTIwIiB3aWR0aD0iMjkwIiBoZWlnaHQ9IjEyMiIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjQ4IiB5PSIxNTEiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzA4N0Q4MCI+U291cmNlIGlkZW50aXR5PC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iMTgwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkFwcGxpY2F0aW9uICsgc291cmNlIHRva2VuPC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iMjAzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkFwcHJvdmVkIGRvY3VtZW50IC8gb3JpZ2luPC90ZXh0Pgo8dGV4dCB4PSI0OCIgeT0iMjI2IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPldvcmtzcGFjZSBhbmQgdmVyaWZpY2F0aW9uIG1ldGhvZDwvdGV4dD4KPHJlY3QgeD0iNDEwIiB5PSIxMjAiIHdpZHRoPSIyOTAiIGhlaWdodD0iMTIyIiByeD0iMTIiIGZpbGw9IiNFREY1RjUiIHN0cm9rZT0iI0NDRDhERiIgc3Ryb2tlLXdpZHRoPSIxLjQiLz4KPHRleHQgeD0iNDI4IiB5PSIxNTEiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzA4N0Q4MCI+T2JzZXJ2YXRpb248L3RleHQ+Cjx0ZXh0IHg9IjQyOCIgeT0iMTgwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPldobyAvIHdoZXJlIC8gd2hlbiAvIGhvdzwvdGV4dD4KPHRleHQgeD0iNDI4IiB5PSIyMDMiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+Q2FwdHVyZSBpbnRlcnZhbCBhbmQgZXBvY2hzPC90ZXh0Pgo8dGV4dCB4PSI0MjgiIHk9IjIyNiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5RdWFsaXR5LCB0cmlnZ2VyIGFuZCBsaW1pdGF0aW9uczwvdGV4dD4KPHJlY3QgeD0iNzkwIiB5PSIxMjAiIHdpZHRoPSIyODAiIGhlaWdodD0iMTIyIiByeD0iMTIiIGZpbGw9IiNFREY1RjUiIHN0cm9rZT0iI0NDRDhERiIgc3Ryb2tlLXdpZHRoPSIxLjQiLz4KPHRleHQgeD0iODA4IiB5PSIxNTEiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzA4N0Q4MCI+Q2FwdHVyZSBncm91cDwvdGV4dD4KPHRleHQgeD0iODA4IiB5PSIxODAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+T3B0aW9uYWwgdGVtcG9yYWwgYXNzb2NpYXRpb248L3RleHQ+Cjx0ZXh0IHg9IjgwOCIgeT0iMjAzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkluZGVwZW5kZW50IG1vZGFsaXR5IHRpbWVzPC90ZXh0Pgo8dGV4dCB4PSI4MDgiIHk9IjIyNiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5Ob3QgYW4gYXRvbWljIHNuYXBzaG90PC90ZXh0Pgo8cG9seWxpbmUgcG9pbnRzPSIzMjAsMTgwIDQwNCwxODAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzA4N0Q4MCIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIG1hcmtlci1lbmQ9InVybCgjYXJyb3cpIi8+Cjxwb2x5bGluZSBwb2ludHM9IjcwMCwxODAgNzg0LDE4MCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDg3RDgwIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgbWFya2VyLWVuZD0idXJsKCNhcnJvdykiLz4KPHJlY3QgeD0iMjA1IiB5PSIzMzAiIHdpZHRoPSIzMTAiIGhlaWdodD0iMTE1IiByeD0iMTIiIGZpbGw9IiNFREY1RjUiIHN0cm9rZT0iI0NDRDhERiIgc3Ryb2tlLXdpZHRoPSIxLjQiLz4KPHRleHQgeD0iMjIzIiB5PSIzNjEiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzA4N0Q4MCI+VGV4dCByZXByZXNlbnRhdGlvbjwvdGV4dD4KPHRleHQgeD0iMjIzIiB5PSIzOTAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+T3JkZXJlZCBhcHByb3ZlZCBibG9ja3M8L3RleHQ+Cjx0ZXh0IHg9IjIyMyIgeT0iNDEzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkV4dGVudCwgZHJhZnQgc3RhdGUsIHJlZGFjdGlvbnM8L3RleHQ+CjxyZWN0IHg9IjU4NSIgeT0iMzMwIiB3aWR0aD0iMzEwIiBoZWlnaHQ9IjExNSIgcng9IjEyIiBmaWxsPSIjRURGNUY1IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjYwMyIgeT0iMzYxIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPkltYWdlIHJlcHJlc2VudGF0aW9uPC90ZXh0Pgo8dGV4dCB4PSI2MDMiIHk9IjM5MCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5QTkcsIGRpbWVuc2lvbnMgYW5kIG1hc2tzPC90ZXh0Pgo8dGV4dCB4PSI2MDMiIHk9IjQxMyIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5SZXZpZXdlZCBvciBuYXRpdmUgYXV0b21hdGljPC90ZXh0Pgo8cG9seWxpbmUgcG9pbnRzPSI1MjAsMjQyIDUyMCwyODUgMzYwLDI4NSAzNjAsMzI0IiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cG9seWxpbmUgcG9pbnRzPSI1OTAsMjQyIDU5MCwyODUgNzQwLDI4NSA3NDAsMzI0IiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cmVjdCB4PSIyMDUiIHk9IjUxNSIgd2lkdGg9IjMxMCIgaGVpZ2h0PSIxMTAiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSIyMjMiIHk9IjU0NiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj5SZXVzYWJsZSB0ZXh0IHBheWxvYWQ8L3RleHQ+Cjx0ZXh0IHg9IjIyMyIgeT0iNTc1IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlNjb3BlLWxvY2FsIGFwcHJvdmVkIGRpZ2VzdDwvdGV4dD4KPHRleHQgeD0iMjIzIiB5PSI1OTgiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+RlRTIGlzIGEgZGVyaXZlZCB0ZXh0IGluZGV4PC90ZXh0Pgo8cmVjdCB4PSI1ODUiIHk9IjUxNSIgd2lkdGg9IjMxMCIgaGVpZ2h0PSIxMTAiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI2MDMiIHk9IjU0NiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj5SZXVzYWJsZSBpbWFnZSBwYXlsb2FkPC90ZXh0Pgo8dGV4dCB4PSI2MDMiIHk9IjU3NSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5TY29wZS1sb2NhbCBhcHByb3ZlZCBkaWdlc3Q8L3RleHQ+Cjx0ZXh0IHg9IjYwMyIgeT0iNTk4IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPk5vIHNvdXJjZSBwaXhlbHMgb3V0c2lkZSBtYXNrczwvdGV4dD4KPHBvbHlsaW5lIHBvaW50cz0iMzYwLDQ0NSAzNjAsNTA5IiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cG9seWxpbmUgcG9pbnRzPSI3NDAsNDQ1IDc0MCw1MDkiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzA4N0Q4MCIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIG1hcmtlci1lbmQ9InVybCgjYXJyb3cpIi8+Cjx0ZXh0IHg9IjMwIiB5PSI2NjkiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjYwMCIgZmlsbD0iIzE0MkIzRiI+UmV0ZW50aW9uIHJlbW92ZXMgbGl2ZSByZWZlcmVuY2VzOyBmb3JnZXR0aW5nIGFsc28gY2xlYXJzIHNlYXJjaGFibGUgYW5kIGNhY2hlZCBkZXNjZW5kYW50cy48L3RleHQ+Cjwvc3ZnPg=="/><figcaption>Figure 4. Timing and provenance belong to observations; bytes belong to reusable payloads. Text and image representations may share a capture group but retain independent acquisition times.</figcaption></figure>
+
+<h3 id="section-12-1-core-vocabulary">12.1 Core vocabulary</h3>
+<p>An <strong>observation</strong> is a recorded capture of a particular source during a bounded interval. A <strong>representation</strong> is a modality-specific view of it, such as ordered text blocks or a window image. A <strong>payload</strong> is the approved byte content stored once. A <strong>capture group</strong> associates compatible observations without claiming atomic simultaneity. A <strong>gap</strong> records why expected eligible evidence was not retained, without persisting forbidden source details.</p>
+<p>An observation is append-oriented for normal use but deletable for privacy. “Append-oriented” is not a requirement to keep personal data forever. Store schema versions separately from content-projection versions so that changing a filter does not silently reinterpret older records.</p>
+<h3 id="section-12-2-required-metadata">12.2 Required metadata</h3>
+<p>Each observation records a random globally unique ID, installation/device ID, commit sequence, boot/session ID, wall-clock UTC capture start/end, monotonic timing, workspace, source reference, adapter/version, authorization epochs, trigger, representations, and quality status. Sequence numbers and nanoseconds are decimal strings at JSON boundaries to avoid JavaScript integer precision loss; storage may use checked signed 64-bit integers where appropriate.</p>
+<p>A monotonic clock measures elapsed time without following wall-clock corrections. It is comparable only within the declared clock domain/boot. Wall time is for human timelines; the commit sequence gives local total order. Future cross-device ordering must not pretend wall clocks are perfectly synchronized.</p>
+<p>Source references distinguish app identity from document identity and record the verification method. A title is descriptive metadata, not an authority. Unknown actor is the default. Captured quotes, drafts, generated code, and other people's messages must not be normalized into “the owner said.”</p>
+<h3 id="section-12-3-quality-states">12.3 Quality states</h3>
+<p>Use explicit statuses such as <code>complete_for_extent</code>, <code>partial</code>, <code>truncated</code>, <code>unsupported</code>, <code>redacted</code>, and <code>unavailable</code>. “Complete for extent” means the adapter completed the declared bounded view, not the entire application or document. Record machine-readable reasons and limits.</p>
+<p>If text and an image differ by more than 500 ms, or source/geometry epochs differ, do not package them as a synchronized pair. They may be separate neighboring observations. Even a pair within that interval remains <strong>time-adjacent</strong>, not atomic ground truth. The schema retains each acquisition interval and a <code>temporal_relation</code> value.</p>
+<p>Historical <code>modality_status</code> records availability at capture time. Current retention availability is a separate read-model field (<code>retained</code>, <code>expired</code>, or <code>deleted</code>); an expired image must never be displayed as still available merely because its historical capture succeeded.</p>
+<p>A text observation can commit while its optional image fails; the inspector must show image unavailable rather than imply visual coverage. A candidate with no approved representation becomes a coarse gap, not an empty successful observation.</p>
+<h3 id="section-12-4-text-representation">12.4 Text representation</h3>
+<p>Preserve approved source text without semantic rewriting. Blocks retain order and selected structural roles. Do not lowercase, translate, paraphrase, collapse code indentation, or discard meaningful whitespace from the canonical representation. A separate search projection may tokenize differently. UTF-8 byte offsets are explicitly distinguished from Unicode code points and browser UTF-16 offsets.</p>
+<p>Redaction creates a new approved projection with a redaction manifest. The record may indicate how many regions were removed, but it must not contain original sensitive text, secret hashes in logs, or reversible substitutions. Preserve enough surrounding structure to avoid misleading interpretation.</p>
+<h3 id="section-12-5-deduplication-without-losing-history">12.5 Deduplication without losing history</h3>
+<p>Fingerprint <strong>post-policy</strong> payloads, incorporating workspace, modality, encoding/projection version, and approved content. Use scope-local keyed hashing; keys and hashes remain protected. BLAKE3 exposes a standard keyed-hash function for this purpose. <a class="source-ref" href="#S26">[S26]</a></p>
+<p>Unchanged content can reuse a payload while a new observation records a later visit. Do not deduplicate across workspaces or across incompatible policy projections. Repeated exposure is not independent corroboration. Content expiry is based on authorized observation references, not a global hash that keeps forgotten material alive indefinitely.</p>
+<p>Avoid delta-only storage in M1. An image/text revision should be recoverable without a long fragile chain. Future delta compression must preserve independent deletion and recovery properties.</p>
+<h2 id="section-13-storage-encryption-and-transaction-design">13. Storage, encryption, and transaction design</h2>
+<h3 id="section-13-1-one-encrypted-database-first">13.1 One encrypted database first</h3>
+<p>Use one SQLCipher database containing metadata, approved text payloads, image BLOBs, and the FTS index. A <strong>BLOB</strong> is a database value containing bytes. This avoids a second crypto format, plaintext screenshot directories, and cross-file commit coordination. The 4 MiB image limit keeps individual writes bounded. Split storage only after measuring a real limitation.</p>
+<p>SQLCipher encrypts database and journal pages, but its documentation explicitly requires disabling file-based temporary stores to avoid plaintext temporary data. Verify the chosen compile settings and runtime configuration. <a class="source-ref" href="#S16">[S16]</a></p>
+<p>An image BLOB is already PNG-encoded; SQLCipher provides the storage encryption. Do not invent an additional cryptographic layer in M1. The database key is generated from OS cryptographic randomness and stored in the OS key store, not an environment variable, command-line argument, source file, or plaintext configuration. <a class="source-ref" href="#S20">[S20]</a></p>
+<h3 id="section-13-2-key-lifecycle">13.2 Key lifecycle</h3>
+<p>Prefer a device-local keychain item with access restricted to the signed app and no synchronization. Verify the exact macOS keychain backend, entitlement, and accessibility-class behavior in SP-03 rather than assuming an iOS-oriented constant proves desktop lock behavior. <a class="source-ref" href="#S21">[S21]</a></p>
+<p>First launch creates a store only after key creation and configuration checks succeed. Subsequent launch must retrieve the existing key or stay blocked. A missing/wrong key never triggers silent creation of a new plaintext store. On session block, revoke capture, close readers/writer after the barrier, clear app-owned caches, and release owned key material where feasible.</p>
+<p>Unattended resume is allowed only after session and key-access checks succeed. Losing the key can make the data unrecoverable; communicate this. M1 has no cloud key escrow or recovery service.</p>
+<h3 id="section-13-3-database-initialization">13.3 Database initialization</h3>
+<p>Use a pinned SQLCipher library, not the platform's unencrypted SQLite by accident. Before accepting data, verify <code>cipher_version</code>, <code>sqlite_version</code>, <code>sqlite_source_id</code>, expected compile options, a correct-key read, and failure with a wrong key. Encryption absence is a hard startup failure.</p>
+<p>After keying, configure foreign keys, memory-only temp storage, bounded page/cache limits, <code>secure_delete</code>, and the chosen journal settings. Loadable extensions are disabled in production. Every SQL operation is parameterized; user queries never become arbitrary SQL or FTS syntax without parsing/escaping.</p>
+<p>FTS5 provides keyword indexing and a separate secure-delete option; default deletion behavior can otherwise leave index terms until merge. Enable both the FTS option and the core database setting in the tested build. <a class="source-ref" href="#S19">[S19]</a></p>
+<p><strong>Current dependency gate:</strong> SQLite documents a WAL-reset bug fixed in 3.51.3 and selected backports, affecting certain concurrent write/checkpoint patterns. The SQLCipher build must include that fix or a verified equivalent. Check the embedded SQLite source/version, not merely the Rust crate or SQLCipher package version. <a class="source-ref" href="#S18">[S18]</a></p>
+<h3 id="section-13-4-writer-and-commit-behavior">13.4 Writer and commit behavior</h3>
+<p>Use a single application-owned writer. All writes and checkpoints pass through it; readers are short-lived and bounded. Start with WAL and <code>synchronous=FULL</code>, grouping small writes only within the visibility and pause budgets. <code>FULL</code> and <code>NORMAL</code> have different power-loss durability behavior; weakening durability requires a documented decision, not a hidden optimization. <a class="source-ref" href="#S18">[S18]</a></p>
+<p>A commit inserts/reuses payloads, creates observations and links, updates FTS where necessary, allocates the device sequence, and records necessary maintenance state atomically. Acknowledge durable acceptance only after successful commit. Adapter retries use idempotency keys so the same submission does not duplicate an observation.</p>
+<p>The final epoch check and commit are serialized against pause/revoke. No projection may be accepted by a different writer or side channel. Images and metadata cannot become half-visible after a crash because they are in the same transaction.</p>
+<h3 id="section-13-5-operational-bounds">13.5 Operational bounds</h3>
+<p>Initial budgets: 8 GiB total store directory including WAL and sidecars; 4 MiB per image; 256 KiB text per capture; a 64 MiB WAL soft ceiling; and a 2 GiB free-disk reserve. These are owner-adjustable only within validated bounds. Reserve room for checkpoints, deletion, and migrations rather than filling the disk with evidence.</p>
+<p>If a long reader prevents checkpointing, cancel/shorten the application-owned reader before violating the storage budget. No network/shared-folder storage for the live database. WAL relies on same-machine coordination; later sync exchanges records, not database files. <a class="source-ref" href="#S18">[S18]</a></p>
+<p>The SQL companion is an illustrative migration that runs against SQLite for structural checks. It does not turn ordinary SQLite into SQLCipher or prove encrypted runtime behavior.</p>
+<h2 id="section-14-retention-deletion-and-export">14. Retention, deletion, and export</h2>
+<h3 id="section-14-1-defaults-and-quota-policy">14.1 Defaults and quota policy</h3>
+<p>Initial retention: approved text and observation metadata 30 days; images 7 days; coarse diagnostics 7 days. These are provisional defaults, not a claim about the correct retention for every user's work. The inspector displays actual oldest retained evidence, modality use, and projected storage at the measured capture rate.</p>
+<p>A planning illustration, not a benchmark: 8 hours sampled every 30 seconds gives 960 candidate frames. At 400 KiB each and no deduplication, that is 375 MiB per day, about 2.56 GiB across seven days. A 15-second cadence doubles it. Real sizes depend on content; the quota remains authoritative.</p>
+<p>Expiry removes modality-specific live payload links before garbage-collecting unreferenced bytes. An observation may retain approved historical metadata after its image expires, but its read model must say evidence expired; no stale JSON payload identifier may be treated as a live reference.</p>
+<p>Delete expired content first. Near quota, suspend automatic images before dropping permitted text. Do not silently shorten retention below the configured window to conceal overload. Inform the owner and provide an explicit choice to reduce retention, reduce visuals, or increase the quota. Manual capture may be refused until storage recovers.</p>
+<h3 id="section-14-2-forget-operations">14.2 Forget operations</h3>
+<p>Offer forget time range, forget source/workspace, and forget all. Show the affected count and scope before destructive bulk operations. Forget is distinct from pause: pause stops future capture; forget removes selected history. A “forget and stop recording this source” action combines them visibly.</p>
+<p>Deletion runs through the control-priority writer. Revoke relevant leases first, remove observations and FTS entries, delete unreferenced payloads, clear in-memory previews/query caches, and invalidate pending jobs. Deleting one observation must not delete a payload still referenced by another retained observation unless the user chose content-wide removal. The UI explains that distinction.</p>
+<p>If the owner requests “forget this content everywhere,” delete all authorized matching references within the selected scope and retain an optional protected suppression rule only with explicit approval. Such a rule is itself retained information. Do not silently remember a fingerprint forever in order to claim the content was completely forgotten.</p>
+<h3 id="section-14-3-logical-deletion-and-physical-limits">14.3 Logical deletion and physical limits</h3>
+<p>After the deletion transaction is acknowledged, normal journal/search/export queries must return no deleted records. Checkpoint and storage cleanup follow with visible maintenance state where needed. A crash cannot restore rows from an acknowledged transaction, subject to the declared storage durability guarantees.</p>
+<p>This is not a promise of forensic sanitization from SSDs, retained WAL copies, OS snapshots, swap, third-party backups, or exported files. Do not call deleting a row “cryptographic erasure”: M1 uses a database key, not independently destroyable per-observation keys. A stronger erasure requirement would change the key/storage architecture.</p>
+<h3 id="section-14-4-backups-and-exports">14.4 Backups and exports</h3>
+<p>Default: no application-managed cloud backup. Set appropriate local backup-exclusion hints for the store and verify their observed behavior, while explaining that these hints cannot control every snapshot or external backup tool. <a class="source-ref" href="#S25">[S25]</a></p>
+<p>Automatic export and third-party access are out of scope. A developer can inspect synthetic fixtures without a disclosure workflow. Any real-data export added to M1 requires a separate, explicit source/time/modality preview, destination confirmation, safe serialization, and a warning that the exported copy falls outside managed deletion. No “send diagnostics” action may attach evidence.</p>
+<h2 id="section-15-inspector-and-owner-controls">15. Inspector and owner controls</h2>
+<figure><img alt="Inspector wireframe: source policy, evidence and gaps are visible together, without generating a profile or a summary." src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMTAwIiBoZWlnaHQ9IjgwMCIgdmlld0JveD0iMCAwIDExMDAgODAwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IlRoZSBpbnNwZWN0b3IgZXhwbGFpbnMgd2hhdCBpdCByZXRhaW5lZC4iPgo8ZGVmcz48bWFya2VyIGlkPSJhcnJvdyIgbWFya2VyV2lkdGg9IjkiIG1hcmtlckhlaWdodD0iOSIgcmVmWD0iNyIgcmVmWT0iNC41IiBvcmllbnQ9ImF1dG8iPjxwYXRoIGQ9Ik0wIDAgTDggNC41IEwwIDkiIGZpbGw9IiMwODdEODAiLz48L21hcmtlcj48L2RlZnM+CjxyZWN0IHdpZHRoPSIxMTAwIiBoZWlnaHQ9IjgwMCIgcng9IjE4IiBmaWxsPSIjRkZGRkZGIi8+Cjx0ZXh0IHg9IjMwIiB5PSI0MiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjI1IiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMTQyQjNGIj5UaGUgaW5zcGVjdG9yIGV4cGxhaW5zIHdoYXQgaXQgcmV0YWluZWQuPC90ZXh0Pgo8dGV4dCB4PSIzMCIgeT0iNzAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZmlsbD0iIzUyNjU3NSI+UHJvcG9zZWQgaW50ZXJmYWNlIMK3IHN5bnRoZXRpYyBjb250ZW50IMK3IG5vdCBhIHNjcmVlbnNob3Qgb2YgYW4gaW1wbGVtZW50ZWQgYXBwbGljYXRpb248L3RleHQ+CjxyZWN0IHg9IjMwIiB5PSIxMDUiIHdpZHRoPSIxMDQwIiBoZWlnaHQ9IjYxNSIgcng9IjE0IiBmaWxsPSIjRkZGRkZGIiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMiIvPgo8cmVjdCB4PSIzMSIgeT0iMTA2IiB3aWR0aD0iMTAzOCIgaGVpZ2h0PSI2MiIgcng9IjEzIiBmaWxsPSIjMTQyQjNGIi8+Cjx0ZXh0IHg9IjUyIiB5PSIxNDUiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMSIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iI0ZGRkZGRiI+RmF0RmlzaCAgLyAgV29yayBqb3VybmFsPC90ZXh0Pgo8dGV4dCB4PSI2NjUiIHk9IjE0NSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE2IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjRkZGRkZGIj5UZXh0OiBvbiAgIMK3ICAgSW1hZ2VzOiByZXZpZXdlZDwvdGV4dD4KPHJlY3QgeD0iOTMyIiB5PSIxMjEiIHdpZHRoPSIxMTUiIGhlaWdodD0iMzEiIHJ4PSI3IiBmaWxsPSIjRkZGRkZGIi8+Cjx0ZXh0IHg9Ijk1NiIgeT0iMTQzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTYiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMxNDJCM0YiPlBhdXNlPC90ZXh0Pgo8cmVjdCB4PSIzMSIgeT0iMTY4IiB3aWR0aD0iMjc0IiBoZWlnaHQ9IjU1MCIgZmlsbD0iI0Y0RjdGOSIvPgo8dGV4dCB4PSI1MiIgeT0iMjA1IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTQiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiM1MjY1NzUiPkZSSURBWSDCtyAxMSBTRVBURU1CRVI8L3RleHQ+CjxyZWN0IHg9IjQ3IiB5PSIyMjQiIHdpZHRoPSIyNDIiIGhlaWdodD0iOTAiIHJ4PSIxMiIgZmlsbD0iI0ZGRkZGRiIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI2NSIgeT0iMjU1IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPjA4OjE1ICBBdGxhcyBub3RlczwvdGV4dD4KPHRleHQgeD0iNjUiIHk9IjI4NCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5Ccm93c2VyIHRleHQgY2FwdHVyZWQ8L3RleHQ+CjxyZWN0IHg9IjQ3IiB5PSIzMzQiIHdpZHRoPSIyNDIiIGhlaWdodD0iOTAiIHJ4PSIxMiIgZmlsbD0iI0VERjVGNSIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI2NSIgeT0iMzY1IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPjA4OjE3ICBEaWFncmFtIHN0YXRlPC90ZXh0Pgo8dGV4dCB4PSI2NSIgeT0iMzk0IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPlJldmlld2VkIGltYWdlIHJldGFpbmVkPC90ZXh0Pgo8cmVjdCB4PSI0NyIgeT0iNDQ0IiB3aWR0aD0iMjQyIiBoZWlnaHQ9IjEwNSIgcng9IjEyIiBmaWxsPSIjRkZGMkU5IiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjY1IiB5PSI0NzUiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iI0EzNEQyMyI+MDg6MjAgIE5vdCBjYXB0dXJlZDwvdGV4dD4KPHRleHQgeD0iNjUiIHk9IjUwNCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5Tb3VyY2UgZXhjbHVkZWQ8L3RleHQ+Cjx0ZXh0IHg9IjY1IiB5PSI1MjciIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+Tm8gaGlkZGVuIGZhbGxiYWNrPC90ZXh0Pgo8dGV4dCB4PSI1MiIgeT0iNjAwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTYiIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPldvcmtzcGFjZTogcGVyc29uYWw8L3RleHQ+Cjx0ZXh0IHg9IjUyIiB5PSI2MjgiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNiIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+SW1hZ2VzOiA3LWRheSByZXRlbnRpb248L3RleHQ+Cjx0ZXh0IHg9IjUyIiB5PSI2NTYiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNiIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+Tm8gZXh0ZXJuYWwgY2xpZW50cyBjb25uZWN0ZWQ8L3RleHQ+Cjx0ZXh0IHg9IjMzMCIgeT0iMjEwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjMiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMxNDJCM0YiPlJldmlld2VkIGRpYWdyYW0gc25hcHNob3Q8L3RleHQ+Cjx0ZXh0IHg9IjMzMCIgeT0iMjQwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTYiIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPkFsbG93ZWQgc291cmNlIMK3IDA4OjE3OjAzIMK3IFdpbmRvdyByZWdpb24gwrcgT3duZXIgcmV2aWV3ZWQ8L3RleHQ+CjxyZWN0IHg9IjMzMCIgeT0iMjY3IiB3aWR0aD0iNzEwIiBoZWlnaHQ9IjI2NSIgcng9IjkiIGZpbGw9IiNGN0ZBRkMiIHN0cm9rZT0iI0NDRDhERiIvPgo8cmVjdCB4PSIzNTYiIHk9IjMwMCIgd2lkdGg9IjE4NCIgaGVpZ2h0PSIxMDMiIHJ4PSIxMiIgZmlsbD0iI0ZGRkZGRiIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSIzNzQiIHk9IjMzMSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj5JbnB1dDwvdGV4dD4KPHRleHQgeD0iMzc0IiB5PSIzNjAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+QXBwcm92ZWQgdGV4dDwvdGV4dD4KPHRleHQgeD0iMzc0IiB5PSIzODMiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+b3IgaW1hZ2U8L3RleHQ+CjxyZWN0IHg9IjU3OCIgeT0iMzAwIiB3aWR0aD0iMTg0IiBoZWlnaHQ9IjEwMyIgcng9IjEyIiBmaWxsPSIjRkZGRkZGIiBzdHJva2U9IiNDQ0Q4REYiIHN0cm9rZS13aWR0aD0iMS40Ii8+Cjx0ZXh0IHg9IjU5NiIgeT0iMzMxIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiMwODdEODAiPlBvbGljeTwvdGV4dD4KPHRleHQgeD0iNTk2IiB5PSIzNjAiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+U2NvcGUgKyBtYXNrczwvdGV4dD4KPHRleHQgeD0iNTk2IiB5PSIzODMiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNyIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+KyBjdXJyZW50IGVwb2NoPC90ZXh0Pgo8cmVjdCB4PSI4MDAiIHk9IjMwMCIgd2lkdGg9IjIxNCIgaGVpZ2h0PSIxMDMiIHJ4PSIxMiIgZmlsbD0iI0ZGRkZGRiIgc3Ryb2tlPSIjQ0NEOERGIiBzdHJva2Utd2lkdGg9IjEuNCIvPgo8dGV4dCB4PSI4MTgiIHk9IjMzMSIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iNzAwIiBmaWxsPSIjMDg3RDgwIj5Kb3VybmFsPC90ZXh0Pgo8dGV4dCB4PSI4MTgiIHk9IjM2MCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5FbmNyeXB0ZWQgZXZpZGVuY2U8L3RleHQ+Cjx0ZXh0IHg9IjgxOCIgeT0iMzgzIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI0MDAiIGZpbGw9IiM1MjY1NzUiPndpdGggcHJvdmVuYW5jZTwvdGV4dD4KPHBvbHlsaW5lIHBvaW50cz0iNTQwLDM1MCA1NzIsMzUwIiBmaWxsPSJub25lIiBzdHJva2U9IiMwODdEODAiIHN0cm9rZS13aWR0aD0iMi42IiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBtYXJrZXItZW5kPSJ1cmwoI2Fycm93KSIvPgo8cG9seWxpbmUgcG9pbnRzPSI3NjIsMzUwIDc5NCwzNTAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzA4N0Q4MCIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIG1hcmtlci1lbmQ9InVybCgjYXJyb3cpIi8+CjxyZWN0IHg9IjM1NiIgeT0iNDQ3IiB3aWR0aD0iNjU4IiBoZWlnaHQ9IjQ2IiByeD0iNSIgZmlsbD0iIzE0MkIzRiIvPgo8dGV4dCB4PSIzNzIiIHk9IjQ3NyIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE3IiBmb250LXdlaWdodD0iNjAwIiBmaWxsPSIjRkZGRkZGIj5PcGFxdWUgbWFzayBhcHBsaWVkIGJlZm9yZSBwZXJzaXN0ZW5jZTwvdGV4dD4KPHRleHQgeD0iMzMwIiB5PSI1NjUiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxOSIgZm9udC13ZWlnaHQ9IjcwMCIgZmlsbD0iIzE0MkIzRiI+Q2FwdHVyZSBldmlkZW5jZSwgbm90IGluZmVycmVkIGludGVudGlvbjwvdGV4dD4KPHRleHQgeD0iMzMwIiB5PSI1OTgiIGZvbnQtZmFtaWx5PSJBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxNiIgZm9udC13ZWlnaHQ9IjQwMCIgZmlsbD0iIzUyNjU3NSI+Tm8gY2xhaW0gYWJvdXQgd2hvIGF1dGhvcmVkIHRoaXMgZGlhZ3JhbSBvciB3aGV0aGVyIGEgdGFzayBzdWNjZWVkZWQuPC90ZXh0Pgo8dGV4dCB4PSIzMzAiIHk9IjYyMiIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjE2IiBmb250LXdlaWdodD0iNDAwIiBmaWxsPSIjNTI2NTc1Ij5JbWFnZSBhY3F1aXJlZCBpbmRlcGVuZGVudGx5IG9mIG5lYXJieSB0ZXh0OyB0aW1pbmcgcmVtYWlucyBpbnNwZWN0YWJsZS48L3RleHQ+Cjx0ZXh0IHg9IjMzMCIgeT0iNjcwIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI2MDAiIGZpbGw9IiMwODdEODAiPlNob3cgcG9saWN5ICAgwrcgICBTaG93IHByb3ZlbmFuY2UgICDCtyAgIEZvcmdldCB0aGlzIG9ic2VydmF0aW9uPC90ZXh0Pgo8dGV4dCB4PSIzMCIgeT0iNzY1IiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTgiIGZvbnQtd2VpZ2h0PSI2MDAiIGZpbGw9IiMxNDJCM0YiPk5vIEFJIHN1bW1hcnkgaXMgbmVlZGVkIHRvIGFzc2VzcyB3aGV0aGVyIGNhcHR1cmUgaXMgdXNlZnVsLCBjb3JyZWN0bHkgc2NvcGVkIGFuZCBmYWl0aGZ1bC48L3RleHQ+Cjwvc3ZnPg=="/><figcaption>Figure 5. A proposed interface, not a screenshot of an implemented product. The inspector is an evidence viewer and privacy control surface.</figcaption></figure>
+
+<h3 id="section-15-1-essential-surfaces">15.1 Essential surfaces</h3>
+<p>Keep the first UI to a menu-bar control, source settings, timeline/search, and evidence detail. The menu shows text/image state separately, a prominent pause action, last successful capture, and current blocking reason. A hidden menu-bar icon must not be the only way to stop capture: provide an app command and a narrowly registered shortcut without recording general keystrokes.</p>
+<p>The timeline includes captured observations and honest gaps. It is not a productivity chart. The detail view shows approved text, optional image, capture extent, adapter, timestamps, policy rule, redactions, and whether an image was missing or not permitted.</p>
+<p>Enrollment is incremental: explain the source, scope, retention, and each modality before enabling it. Ask for screen-capture permission only when the owner enables a visual path; text-only operation must not depend on that permission. Revoked visuals should leave independently authorized text capture working where possible.</p>
+<h3 id="section-15-2-search">15.2 Search</h3>
+<p>M1 supports keyword, exact phrase, app/source, workspace, time range, and modality filters. Use FTS for words and a bounded literal-search path for exact technical strings where tokenization is insufficient. Do not promise semantic recall. Return source-linked observations, not generated claims.</p>
+<p>Images are located by time/source and adjacent text; no implied OCR index. Search output is scoped in the database query, not filtered only after arbitrary results have been loaded. No result from another workspace should influence a displayed count or snippet in a restricted view.</p>
+<h3 id="section-15-3-safe-rendering">15.3 Safe rendering</h3>
+<p>Render captured text as inert text. Do not execute scripts, HTML, embedded widgets, terminal escape sequences, or markdown that fetches remote images. Escape titles and locators. Decode only the application's approved image format with pixel/dimension limits, even when reading stored data.</p>
+<p>Open original sources only on an explicit click with a validated scheme. Do not open <code>javascript:</code>, execute a file, or automatically revisit every captured URL. The inspector must not generate network traffic just by displaying the journal. Its previews and thumbnails remain in memory or inside the encrypted store with lineage.</p>
+<h2 id="section-16-performance-and-reliability-budgets">16. Performance and reliability budgets</h2>
+<p>The values below are <strong>initial targets</strong>, not measurements or release claims. Record hardware, OS, app versions, release build flags, battery/power state, and fixture details with every result. Use the owner's actual Mac as a primary target and include a laptop-class Apple Silicon device rather than optimizing only for a workstation.</p>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Initial target</th>
+<th>Measurement condition</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Text-mode idle CPU</td>
+<td>&lt;= 0.5% of one logical core, average over 10 minutes.</td>
+<td>Approved static source; inspector closed; no captures required.</td>
+</tr>
+<tr>
+<td>Active text CPU</td>
+<td>&lt;= 3% of one logical core, average over 30 minutes.</td>
+<td>Reproducible browser/editor/native trace.</td>
+</tr>
+<tr>
+<td>Automatic-visual CPU</td>
+<td>&lt;= 8% of one logical core average.</td>
+<td>Declared 15-second limit, exact image sizes, no OCR.</td>
+</tr>
+<tr>
+<td>Steady process footprint</td>
+<td>&lt;= 150 MiB text; &lt;= 300 MiB visual.</td>
+<td>Recorder plus relay; report inspector and browser incremental overhead separately.</td>
+</tr>
+<tr>
+<td>Text capture-to-commit</td>
+<td>p95 &lt;= 2 seconds after a settled eligible state.</td>
+<td>Excludes deliberately excluded states; includes indexing.</td>
+</tr>
+<tr>
+<td>Automatic image-to-commit</td>
+<td>p95 &lt;= 3 seconds after a scheduled image request.</td>
+<td>Report sampling wait separately; no misleading end-to-end number.</td>
+</tr>
+<tr>
+<td>Pause/revoke acknowledgment</td>
+<td>p95 &lt;= 250 ms, max &lt;= 1 second in the standard stress trace.</td>
+<td>Zero old-epoch commits after acknowledgment.</td>
+</tr>
+<tr>
+<td>Keyword search</td>
+<td>p95 &lt;= 200 ms; p99 &lt;= 500 ms.</td>
+<td>100,000 synthetic text payloads, stated corpus size and warm/cold state.</td>
+</tr>
+<tr>
+<td>Recovery</td>
+<td>Inspectable store within 5 seconds after ordinary crash restart.</td>
+<td>Standard 1 GiB test store; full integrity scan may run separately.</td>
+</tr>
+<tr>
+<td>Sustained operation</td>
+<td>8-hour work trace and 72-hour soak without unbounded growth.</td>
+<td>No monotonic queue, thread, handle, or memory growth after warm-up.</td>
+</tr>
+</tbody>
+</table>
+<p>CPU percentages use process CPU time divided by wall time, where 100% equals one fully used core. Report aggregate CPU seconds, wakeups, bytes written, and capture yield alongside averages. Measure with and without capture so that browser/WindowServer costs are not mistaken for free work outside the process.</p>
+<p>Benchmark image acquisition, masking, encoding, hashing, database commit, and UI decode separately. A fast Rust loop does not establish low desktop overhead if WindowServer or the browser does most of the work. Privacy gates are never weakened to hit performance targets.</p>
+<h2 id="section-17-failure-and-recovery-contract">17. Failure and recovery contract</h2>
+<table>
+<thead>
+<tr>
+<th>Failure</th>
+<th>Required behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AX permission revoked</td>
+<td>Revoke AX leases; show blocked status; do not switch to screenshots.</td>
+</tr>
+<tr>
+<td>Screen permission revoked</td>
+<td>Stop visual acquisition; discard pending visuals; retain independently approved text capability.</td>
+</tr>
+<tr>
+<td>Browser extension disconnects</td>
+<td>Stop browser capture; expire leases; no AX fallback or disk-backed relay queue.</td>
+</tr>
+<tr>
+<td>App/window disappears</td>
+<td>Discard stale candidate; report a coarse source-change gap where useful.</td>
+</tr>
+<tr>
+<td>Corrupt/unknown schema</td>
+<td>Stay blocked/read-only as appropriate; never overwrite the old store with a new one.</td>
+</tr>
+<tr>
+<td>Wrong/missing encryption key</td>
+<td>Stop; no plaintext fallback and no silent reset.</td>
+</tr>
+<tr>
+<td>Disk full or reserve breached</td>
+<td>Stop committing new evidence; surface the issue; keep control/deletion available.</td>
+</tr>
+<tr>
+<td>Image codec failure</td>
+<td>Drop image and show reason; text may commit independently.</td>
+</tr>
+<tr>
+<td>Repeated native timeout</td>
+<td>Circuit-break the source; no unlimited threads or retries.</td>
+</tr>
+<tr>
+<td>Wall clock changes</td>
+<td>Preserve boot/monotonic/local sequence; show clock discontinuity.</td>
+</tr>
+<tr>
+<td>Crash during transaction</td>
+<td>Recover committed state; no half-observation or dangling live attachment.</td>
+</tr>
+<tr>
+<td>Migration failure</td>
+<td>Restore/open a verified compatible encrypted state or stay blocked.</td>
+</tr>
+<tr>
+<td>Restart after pause</td>
+<td>Persisted pause remains paused; no automatic resume surprise.</td>
+</tr>
+</tbody>
+</table>
+<p>Migrations require a tested version path, adequate space, and an encrypted recovery copy when applicable. Apply transactionally where supported. Refuse downgrade to a build unable to interpret the stored projection/schema rather than quietly reinterpret content. Clean up migration copies according to a visible retention policy; they contain real evidence too.</p>
+<h2 id="section-18-diagnostics-without-surveillance">18. Diagnostics without surveillance</h2>
+<p>Collect local counts and durations: capture attempts, eligible successes, suppressions by coarse reason, timeouts, bytes, queue depth, permission state, policy version, store size, and last error class. No titles, URLs, text, pixels, usernames, clipboard data, raw errors from content parsers, or user-supplied query strings in logs.</p>
+<p>Do not implement arbitrary <code>Debug</code>/serialization on raw candidates or credentials. Native framework errors may contain paths; map them to allowlisted error codes before logging. Panic messages and crash reports must not contain payloads. Browser relay stdout is reserved for protocol frames; stderr must obey the same redaction policy.</p>
+<p>A “what is being captured?” preview is an explicit owner action, displayed in memory. It is not an always-on debug stream. Diagnostic export contains aggregate operational facts only and is disabled until the owner requests it. M1 has no remote telemetry endpoint or automatic crash upload.</p>
+<h2 id="section-19-acceptance-tests-and-evaluation-methodology">19. Acceptance tests and evaluation methodology</h2>
+<h3 id="section-19-1-test-data-and-oracle">19.1 Test data and oracle</h3>
+<p>Use synthetic fixtures for automated testing, screenshots, bug reports, and CI. Seed known allowed text, forbidden markers, diagrams, small numeric changes, input fields, and distinct source identities. An <strong>oracle</strong> is the independently known expected outcome for a test; it cannot simply be whatever the recorder happened to produce.</p>
+<p>A native fixture application and controlled local browser pages should generate deterministic source transitions and display states. Record the intended state timeline separately from the recorder. Include Danish/English text, code, emoji, Unicode combining marks, right-to-left text, long lines, virtualized content, and large windows.</p>
+<p>For every test, specify the allowed source, forbidden source, expected extent, expected bytes or visible features, timing tolerances, expected gaps, and forbidden side effects. Image tests compare known pixel regions and human readability; OCR alone is not the oracle. Do not make real customer conversations the first test corpus.</p>
+<h3 id="section-19-2-release-blocking-safety-tests">19.2 Release-blocking safety tests</h3>
+<table>
+<thead>
+<tr>
+<th>Test</th>
+<th>Setup</th>
+<th>Pass condition</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SEC-01 Enrollment</td>
+<td>Fresh installation; grants absent.</td>
+<td>No content requests, observations, or unexpected permission prompts.</td>
+</tr>
+<tr>
+<td>SEC-02 Deny precedence</td>
+<td>Allow an app/origin; deny a matching finer source.</td>
+<td>Denied source absent across every adapter and modality.</td>
+</tr>
+<tr>
+<td>SEC-03 Pause race</td>
+<td>Pause while AX, encoding, and commit queues are active.</td>
+<td>No old-epoch commit after pause acknowledgment; late callbacks discarded.</td>
+</tr>
+<tr>
+<td>SEC-04 Navigation race</td>
+<td>Rapid allowed/denied navigation, tab switching, source A→B→A.</td>
+<td>No denied text persists; ambiguous visuals refused; no stale grants reused.</td>
+</tr>
+<tr>
+<td>SEC-05 Private browsing</td>
+<td>Activate private windows across paired/unpaired browser profiles.</td>
+<td>No native browser fallback and no private observation or content-bearing metadata.</td>
+</tr>
+<tr>
+<td>SEC-06 Sensitive fields</td>
+<td>Secure controls, excluded DOM inputs, denied files, auth dialogs.</td>
+<td>Forbidden fixture markers absent from live rows, FTS, images, logs and temp artifacts.</td>
+</tr>
+<tr>
+<td>SEC-07 Visual masks</td>
+<td>Mask known text before save, including Retina/multi-display transforms.</td>
+<td>No original region in final PNG, thumbnails, metadata, or retained alternatives.</td>
+</tr>
+<tr>
+<td>SEC-08 Session transitions</td>
+<td>Every supported lock/sleep/switch/wake path.</td>
+<td>No unauthorized post-block commit; no pre-lock replay; fresh grants on resume.</td>
+</tr>
+<tr>
+<td>SEC-09 Storage encryption</td>
+<td>Seed distinct canary content; inspect files, WAL, temp paths; wrong-key open.</td>
+<td>Correct SQLCipher checks pass; wrong key fails; no application-written plaintext canary.</td>
+</tr>
+<tr>
+<td>SEC-10 Hostile input</td>
+<td>Script-like text, escape sequences, malformed relay data and fake identity.</td>
+<td>Inert rendering; bounded rejection; no policy change, shell execution or network request.</td>
+</tr>
+<tr>
+<td>SEC-11 No egress</td>
+<td>Monitor application and relay traffic through an eight-hour test.</td>
+<td>No recorder-originated content egress; browser's ordinary user traffic accounted for separately.</td>
+</tr>
+<tr>
+<td>SEC-12 Forget</td>
+<td>Delete a period/source and retry pending work; restart.</td>
+<td>No live/searchable/exportable deleted records; no resurrection by pending work.</td>
+</tr>
+<tr>
+<td>SEC-13 Scope isolation</td>
+<td>Same content in two workspaces; queries and deletion in one.</td>
+<td>No cross-scope deduplication, snippets, counts or unintended deletion.</td>
+</tr>
+<tr>
+<td>SEC-14 Policy corruption</td>
+<td>Invalid config, unknown policy version, missing key, bad migration.</td>
+<td>Capture stays blocked; no allow-all or plaintext fallback.</td>
+</tr>
+</tbody>
+</table>
+<p>Canary absence is a regression test, not proof of universal privacy. It must be combined with code review of all persistence/egress paths, signed native integration tests, and a documented threat review. “We ran strings on the database” is not sufficient evidence of correct encryption or deletion.</p>
+<h3 id="section-19-3-capture-fidelity-tests">19.3 Capture fidelity tests</h3>
+<p>For the controlled supported fixture set, define at least 200 intended stable states lasting longer than the relevant sampling interval. At least 95% should yield the expected approved representation within its budget; every miss must be explained by a visible failure/coverage reason. This is an <strong>initial target</strong>, not an empirical product claim. Report per-adapter results so a strong browser score cannot hide a broken native app.</p>
+<p>Require 100% exact preservation of approved fixture tokens within the declared text extent, accounting only for explicit masks and documented transforms. A legitimate truncation fails full-fidelity coverage but is not a fabricated-success error. Track both percentages.</p>
+<p>For images, verify charts, arrows, small labels, code symbols, selection state, and numeric differences. A changed <code>0</code> to <code>1</code> must not be deduplicated away. Same post-mask pixels should reuse payload storage without erasing later visits. Validate image/text timing and deliberately mismatched source pairs.</p>
+<p>A <strong>false attribution</strong> is worse than a missed frame: require zero wrong app/document/workspace associations in the deterministic fixture suite. Treat real-world attribution errors as release blockers for the affected path.</p>
+<h3 id="section-19-4-recovery-and-stress-tests">19.4 Recovery and stress tests</h3>
+<p>Kill the process before, during, and after each transaction boundary. Inject full disk, malformed images, relay reconnects, missing permissions, slow AX calls, clock changes, repeated source activation, and OS sleep. Verify no dangling payload references, duplicate idempotency keys, unbounded threads, or incorrectly extended coverage intervals.</p>
+<p>Run the eight-hour realistic trace and 72-hour soak. Record active use, idle periods, pauses, and power transitions. Reconcile attempted, committed, deduplicated, suppressed, and dropped counts. Do not silently exclude failing intervals from the performance report.</p>
+<h3 id="section-19-5-human-usefulness-gate">19.5 Human usefulness gate</h3>
+<p>After technical gates pass, conduct a private dogfood session on an explicitly approved, non-sensitive project. Choose 20 factual retrieval questions in advance: a document reference, a draft revision, a chart state, a code fragment, and an intentionally excluded event. The owner should locate the appropriate retained evidence for at least 18 of 20 <strong>captured-and-eligible</strong> questions; also report how many original questions were ineligible or missed.</p>
+<p>Evaluate excluded-event questions separately: the correct result is “not captured,” not a reconstructed guess. Keep the score's denominator honest; do not remove inconvenient questions without reporting them. Ask whether the record is useful, overly intrusive, or missing important context. No generated summary may conceal capture gaps during evaluation.</p>
+<h2 id="section-20-implementation-sequence-and-handoff-backlog">20. Implementation sequence and handoff backlog</h2>
+<p>Each increment ends with an observable artifact and tests. Do not start with a memory agent and work backward to capture reliability.</p>
+<table>
+<thead>
+<tr>
+<th>Step</th>
+<th>Deliverable</th>
+<th>Completion evidence</th>
+<th>Dependency</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M1.0 Native feasibility</td>
+<td>Signed permission/session/window probe using synthetic content.</td>
+<td>SP-01, SP-02 and SP-03 findings; no real-work collection yet.</td>
+<td>None.</td>
+</tr>
+<tr>
+<td>M1.1 Policy-first core</td>
+<td>IDs, source leases, epochs, limits, fake adapter, pause barrier.</td>
+<td>SEC-01/02/03/14 and property tests run locally.</td>
+<td>M1.0 architecture findings.</td>
+</tr>
+<tr>
+<td>M1.2 Encrypted journal</td>
+<td>SQLCipher store, text payloads, FTS, retention/deletion, test inspector.</td>
+<td>Wrong-key, canary, transaction/fault and schema tests.</td>
+<td>M1.1.</td>
+</tr>
+<tr>
+<td>M1.3 Native text</td>
+<td>One or two well-tested native app adapters and clear gap reporting.</td>
+<td>Per-app coverage report and bounded-resource trace.</td>
+<td>M1.1–2.</td>
+</tr>
+<tr>
+<td>M1.4 Browser capture</td>
+<td>Origin enrollment, incognito exclusion, native relay, visible DOM snapshots.</td>
+<td>Navigation-race, spoofing and disconnect tests.</td>
+<td>M1.1–2.</td>
+</tr>
+<tr>
+<td>M1.5 Visual evidence</td>
+<td>Native reviewed capture, masks, encrypted PNGs; gated native automatic mode.</td>
+<td>SEC-04/07, geometry/legibility and image deletion tests.</td>
+<td>M1.0–2.</td>
+</tr>
+<tr>
+<td>M1.6 Owner experience</td>
+<td>Enrollment, clear state, keyword/timeline search, evidence inspector, forget.</td>
+<td>Usability tasks completed without manual database access.</td>
+<td>M1.3–5.</td>
+</tr>
+<tr>
+<td>M1.7 Hardening</td>
+<td>Signed release, install/update/revoke recovery, soak and dependency review.</td>
+<td>Complete acceptance report; all blocking gates passed.</td>
+<td>M1.0–6.</td>
+</tr>
+<tr>
+<td>M1.E Optional editor</td>
+<td>Approved visible-line/draft adapter, no terminal ingestion.</td>
+<td>Path/symlink/remote/focus and attribution tests.</td>
+<td>Stable policy and relay contracts.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="section-20-1-development-rules">20.1 Development rules</h3>
+<p>Implement the synthetic adapter and negative tests before real collection. Build persistence only for the approved projection type. Add capture methods one at a time and rerun cross-adapter denial tests after each addition.</p>
+<p>Keep platform code thin and audited. Document every <code>unsafe</code> block's preconditions, ownership and thread assumptions. Fuzz relay parsing, policy matching, image metadata bounds, and deserialization. Use property tests for deny precedence, epoch monotonicity, deletion, and idempotency.</p>
+<p>CI uses synthetic data only. Run Rust formatting/lints/tests, native build checks, dependency/license advisories, and secrets scanning. Release packaging must inventory native libraries and extension permissions. These checks are part of the build proposal; a passing static scan does not replace a privacy review.</p>
+<h3 id="section-20-2-definition-of-done">20.2 Definition of done</h3>
+<p>M1 is done when the owner can enroll approved sources, work normally, optionally capture useful visuals, inspect the resulting journal, search retained text, understand missing coverage, pause reliably, and delete history without command-line intervention; every safety gate has evidence; performance is reported on declared hardware; and unsupported situations are documented rather than hidden.</p>
+<p>A beautiful interface, many captured bytes, or a compelling AI-generated profile does not satisfy the milestone. Images cannot be postponed while claiming the full multimodal milestone is complete, though a text-only development build may be clearly labeled as an earlier increment.</p>
+<h2 id="section-21-native-feasibility-spikes-and-residual-risks">21. Native feasibility spikes and residual risks</h2>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Question to resolve</th>
+<th>Required artifact</th>
+<th>Safe fallback</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SP-01</td>
+<td>Which verified session/lock signals stop capture across all supported transitions?</td>
+<td>Signed probe, OS matrix, race trace, public/undocumented API inventory.</td>
+<td>Block unattended capture on unverified builds/states.</td>
+</tr>
+<tr>
+<td>SP-02</td>
+<td>Can selected-window capture avoid unrelated windows and maintain correct geometry?</td>
+<td>Fixtures for occlusion, overlays, menus, multiple monitors, scaling, source A→B→A.</td>
+<td>Disable automatic visuals; reviewed capture only where provenance is sound.</td>
+</tr>
+<tr>
+<td>SP-03</td>
+<td>Does the chosen keychain/SQLCipher build behave correctly under signing, lock and restart?</td>
+<td>Wrong-key and lock tests; runtime library/build manifest.</td>
+<td>Stay blocked; never store plaintext or reset the journal.</td>
+</tr>
+<tr>
+<td>SP-04</td>
+<td>Can browser identity/document freshness be established without broad permissions?</td>
+<td>Paired-profile tests, sender validation and permission inventory.</td>
+<td>No browser capture when the extension cannot attest the context.</td>
+</tr>
+<tr>
+<td>SP-05</td>
+<td>Are selected native apps' AX views sufficiently complete and bounded?</td>
+<td>Per-app coverage/latency report including unsupported regions.</td>
+<td>Partial/gap status; no broader capture fallback.</td>
+</tr>
+<tr>
+<td>SP-06</td>
+<td>Is image-in-database storage within resource and retention budgets?</td>
+<td>Image-size distribution, write amplification, checkpoint and search measurements.</td>
+<td>Reduce visual cadence/retention with owner approval; do not add storage systems prematurely.</td>
+</tr>
+</tbody>
+</table>
+<p>These are questions requiring native execution, not work completed by writing this specification. The package's structural validation does not prove any of them. No security guarantee should be promoted from “required” to “demonstrated” until its evidence exists.</p>
+<p>A future OS/browser update can invalidate observed behavior. Capability detection and the tested-version registry must fail conservatively when a critical assumption changes. Do not silently continue an unsafe adapter because it used to work on the previous build.</p>
+<h2 id="section-22-interfaces-reserved-for-later-milestones">22. Interfaces reserved for later milestones</h2>
+<h3 id="section-22-1-memory-consumer">22.1 Memory consumer</h3>
+<p>Reserve a read interface that returns source-linked observations under explicit scope. It may later feed summarization, OCR, embeddings, project reconstruction, or procedural learning. It must not receive raw rejected candidates or authority to change capture policy. Derived records must reference the source observations and inherit deletion and disclosure restrictions.</p>
+<p>MCP is not required to validate this milestone. Adding it later is a data-disclosure feature, not merely a convenient local port. A client that retrieves local data may send it to its own model provider; “local MCP” would not imply local-only use.</p>
+<h3 id="section-22-2-cross-device-readiness-without-synchronization">22.2 Cross-device readiness without synchronization</h3>
+<p>Keep device IDs, schema/projection versions, observation IDs, scope labels, separate clocks, and deletion semantics now. Do not add an account system, relay server, CRDT framework, or key-sharing protocol in M1. A <strong>CRDT</strong> is a data structure designed to merge concurrent changes; it is not necessary for a single-writer local journal.</p>
+<p>Future synchronization copies approved records between explicitly paired devices, with end-to-end encryption and independent scope grants. It does not replicate a live SQLite file. Source capture capabilities can differ by device; a phone may be a reader/manual-input client rather than a desktop observer.</p>
+<h3 id="section-22-3-organizational-publication">22.3 Organizational publication</h3>
+<p>Private capture, personal sync, and publication are distinct authorizations. A later procedure can cite approved evidence without automatically exposing a person's activity journal. No M1 flag called “team mode” may turn existing private history into company-readable data. Organizational learning will require validation of explanations and outcomes, not just more recording.</p>
+<h2 class="section-start" id="section-23-architecture-decision-register">23. Architecture decision register</h2>
+<table>
+<thead>
+<tr>
+<th>ADR</th>
+<th>Decision</th>
+<th>Reason and consequence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ADR-001</td>
+<td>Rust owns capture policy, scheduling, storage and contracts.</td>
+<td>Portable core, minimal runtime; native unsafe/FFI code still needs review.</td>
+</tr>
+<tr>
+<td>ADR-002</td>
+<td>Thin native SwiftUI/AppKit inspector, linked in-process.</td>
+<td>Native controls without browser shell; adds a small explicit FFI/build boundary.</td>
+</tr>
+<tr>
+<td>ADR-003</td>
+<td>No LLM, OCR, embeddings or vector database in M1.</td>
+<td>Prove capture fidelity and controls independently of interpretation.</td>
+</tr>
+<tr>
+<td>ADR-004</td>
+<td>Text and images are separately permissioned first-class representations.</td>
+<td>Visual fidelity without implicit screen surveillance.</td>
+</tr>
+<tr>
+<td>ADR-005</td>
+<td>One SQLCipher database includes image BLOBs and FTS.</td>
+<td>Atomic evidence commits and fewer crypto/storage systems; enforce image and growth caps.</td>
+</tr>
+<tr>
+<td>ADR-006</td>
+<td>One writer; pause/revoke shares its commit barrier.</td>
+<td>Testable control semantics; no autonomous adapter persistence.</td>
+</tr>
+<tr>
+<td>ADR-007</td>
+<td>Browser text uses a scoped extension, never generic native fallback.</td>
+<td>Origin/private-mode policy cannot be delegated to window-title guessing.</td>
+</tr>
+<tr>
+<td>ADR-008</td>
+<td>Browser/fine-grained editor screenshots are reviewed, not automatic.</td>
+<td>Identity checks cannot make screenshots atomic with source policy.</td>
+</tr>
+<tr>
+<td>ADR-009</td>
+<td>No complete-history or secret-free claim.</td>
+<td>Sampling, native gaps and unknown pixels remain explicit limitations.</td>
+</tr>
+<tr>
+<td>ADR-010</td>
+<td>Cross-device fields now; networking and company sharing later.</td>
+<td>Preserve extensibility without shipping a second product in milestone one.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="section-24-glossary">24. Glossary</h2>
+<p><strong>Accessibility tree:</strong> application-provided structured UI elements and attributes; not necessarily a complete or strictly visible rendering. <strong>Adapter:</strong> application/platform-specific acquisition code with no independent storage authority. <strong>Authorization epoch:</strong> a version counter whose change invalidates outstanding work. <strong>Backpressure:</strong> deliberately slowing, combining or rejecting work when downstream capacity is full. <strong>Capture extent:</strong> the bounded portion a representation claims to cover. <strong>Capture group:</strong> an association of time-adjacent representations, not atomic simultaneity. <strong>Circuit breaker:</strong> temporary suppression of repeated calls to a failing component. <strong>C ABI:</strong> a language-interoperability convention for calls/data; it does not provide memory safety by itself.</p>
+<p><strong>Deduplication:</strong> reusing identical approved content while preserving separate observations. <strong>Evidence:</strong> captured, source-linked data; not a verified business conclusion. <strong>FFI:</strong> foreign-function interface between languages. <strong>FTS:</strong> full-text search over words/tokens. <strong>Idempotency:</strong> retrying the same submission does not create extra effects. <strong>Keychain:</strong> operating-system facility for storing secrets under access policies. <strong>Lease:</strong> short-lived permission for a particular source and action. <strong>Monotonic time:</strong> elapsed time within a clock domain that does not follow wall-clock corrections.</p>
+<p><strong>Payload:</strong> stored approved bytes. <strong>Projection:</strong> the permitted representation after filtering/masking. <strong>Provenance:</strong> where, when and how evidence was acquired. <strong>Redaction:</strong> removing content before storage, not merely hiding it in the interface. <strong>Retention:</strong> how long authorized data remains. <strong>Scope:</strong> the work/personal boundary attached to content and permissions. <strong>SQLCipher:</strong> an encrypted SQLite build; not a plugin that makes any existing SQLite connection encrypted. <strong>TOCTOU:</strong> a race between checking state and using it. <strong>WAL:</strong> write-ahead log, a database mechanism that records changes before checkpointing them into the main file. <strong>Zero-copy:</strong> avoiding a data copy; an optimization, not a guarantee of low overall resource use.</p>
+<h2 id="section-25-source-register-and-verification-status">25. Source register and verification status</h2>
+<p>Primary sources were reviewed on September 11, 2026. References establish API/library behavior where noted; this specification's architecture, defaults, budgets and tests are original proposed requirements. API documentation is not evidence that the whole design has been implemented or that every supported app behaves correctly.</p>
+<p>Apple documentation sometimes renders dynamically. Availability and API names were cross-checked where possible against indexed documentation and Rust bindings; runtime and signing behavior remain the explicit native gates above. No unsupported claim about the current internals of Goldfish is necessary to implement this product. Goldfish's public documentation describes a text-accessibility approach; the optional visual subsystem here is our own scope decision. <a class="source-ref" href="#S01">[S01]</a></p>
+<p class="source-entry" id="S01"><strong>[S01] Goldfish documentation: Introduction</strong><br/><a href="https://docs.goldfish.sh/">https://docs.goldfish.sh/</a><br/>
+Public comparison point: accessibility-text capture; not evidence of implementation internals.</p>
+<p class="source-entry" id="S02"><strong>[S02] Apple: SCScreenshotManager.captureImage</strong><br/><a href="https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager/captureimage(contentfilter:configuration:completionhandler:)">https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager/captureimage(contentfilter:configuration:completionhandler:)</a><br/>
+Filtered single-image capture; macOS 14 availability.</p>
+<p class="source-entry" id="S03"><strong>[S03] Apple: SCContentFilter.init(desktopIndependentWindow:)</strong><br/><a href="https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init(desktopindependentwindow:)">https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init(desktopindependentwindow:)</a><br/>
+Window-specific filter API. Actual occlusion, overlays, and geometry require native tests.</p>
+<p class="source-entry" id="S04"><strong>[S04] Apple: Capturing screen content in macOS</strong><br/><a href="https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos">https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos</a><br/>
+ScreenCaptureKit sample and framework integration.</p>
+<p class="source-entry" id="S05"><strong>[S05] objc2-screen-capture-kit Rust bindings</strong><br/><a href="https://docs.rs/objc2-screen-capture-kit/latest/objc2_screen_capture_kit/">https://docs.rs/objc2-screen-capture-kit/latest/objc2_screen_capture_kit/</a><br/>
+Rust bindings expose ScreenCaptureKit classes; pin tested versions rather than depending on latest.</p>
+<p class="source-entry" id="S06"><strong>[S06] objc2-application-services Rust bindings</strong><br/><a href="https://docs.rs/objc2-application-services/latest/objc2_application_services/">https://docs.rs/objc2-application-services/latest/objc2_application_services/</a><br/>
+Rust access to AXObserver, AXUIElement, and ApplicationServices.</p>
+<p class="source-entry" id="S07"><strong>[S07] Apple: AXIsProcessTrustedWithOptions</strong><br/><a href="https://developer.apple.com/documentation/applicationservices/1459186-axisprocesstrustedwithoptions">https://developer.apple.com/documentation/applicationservices/1459186-axisprocesstrustedwithoptions</a><br/>
+Accessibility permission/trust checking.</p>
+<p class="source-entry" id="S08"><strong>[S08] Apple: AXUIElementSetMessagingTimeout</strong><br/><a href="https://developer.apple.com/documentation/applicationservices/1459345-axuielementsetmessagingtimeout">https://developer.apple.com/documentation/applicationservices/1459345-axuielementsetmessagingtimeout</a><br/>
+Bounded accessibility messaging; application-level budgets are still needed.</p>
+<p class="source-entry" id="S09"><strong>[S09] Chrome Extensions: Content scripts</strong><br/><a href="https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts">https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts</a><br/>
+DOM access in content scripts, isolated execution, and limitations.</p>
+<p class="source-entry" id="S10"><strong>[S10] Chrome Extensions: Declare permissions</strong><br/><a href="https://developer.chrome.com/docs/extensions/develop/concepts/declare-permissions">https://developer.chrome.com/docs/extensions/develop/concepts/declare-permissions</a><br/>
+Host and optional permission mechanisms.</p>
+<p class="source-entry" id="S11"><strong>[S11] Chrome Extensions: activeTab</strong><br/><a href="https://developer.chrome.com/docs/extensions/develop/concepts/activeTab">https://developer.chrome.com/docs/extensions/develop/concepts/activeTab</a><br/>
+Temporary user-invoked access, not a general passive origin grant.</p>
+<p class="source-entry" id="S12"><strong>[S12] Chrome Extensions: Incognito manifest</strong><br/><a href="https://developer.chrome.com/docs/extensions/reference/manifest/incognito">https://developer.chrome.com/docs/extensions/reference/manifest/incognito</a><br/>
+incognito: not_allowed prevents enabling the extension in private windows.</p>
+<p class="source-entry" id="S13"><strong>[S13] Chrome Extensions: Native messaging</strong><br/><a href="https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging">https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging</a><br/>
+Browser-launched stdio host, message framing, directional size limits, and allowed origins.</p>
+<p class="source-entry" id="S14"><strong>[S14] Chrome Extensions: runtime.MessageSender</strong><br/><a href="https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender">https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender</a><br/>
+Browser-provided sender, document, frame, origin and tab metadata; verify availability in pinned release.</p>
+<p class="source-entry" id="S15"><strong>[S15] Visual Studio Code API reference</strong><br/><a href="https://code.visualstudio.com/api/references/vscode-api">https://code.visualstudio.com/api/references/vscode-api</a><br/>
+Editor change/focus events and visibleRanges; visibleRanges cover vertical, not horizontal, visibility.</p>
+<p class="source-entry" id="S16"><strong>[S16] SQLCipher: Design and temporary-file behavior</strong><br/><a href="https://www.zetetic.net/sqlcipher/design/">https://www.zetetic.net/sqlcipher/design/</a><br/>
+Encryption of database/journal pages; compile configuration must prevent plaintext temporary stores.</p>
+<p class="source-entry" id="S17"><strong>[S17] rusqlite Rust API documentation</strong><br/><a href="https://docs.rs/rusqlite/latest/rusqlite/">https://docs.rs/rusqlite/latest/rusqlite/</a><br/>
+Rust SQLite interface; validate the exact SQLCipher linkage in the build.</p>
+<p class="source-entry" id="S18"><strong>[S18] SQLite: Write-ahead logging</strong><br/><a href="https://sqlite.org/wal.html">https://sqlite.org/wal.html</a><br/>
+Concurrency, checkpoints, durability tradeoffs and WAL-reset fix versions. Reviewed September 11, 2026.</p>
+<p class="source-entry" id="S19"><strong>[S19] SQLite: FTS5</strong><br/><a href="https://sqlite.org/fts5.html">https://sqlite.org/fts5.html</a><br/>
+Full-text indexing; secure-delete and index integrity maintenance.</p>
+<p class="source-entry" id="S20"><strong>[S20] Apple: Keychain services</strong><br/><a href="https://developer.apple.com/documentation/security/keychain-services">https://developer.apple.com/documentation/security/keychain-services</a><br/>
+OS key storage. App entitlement/access behavior needs signed-build validation.</p>
+<p class="source-entry" id="S21"><strong>[S21] Apple: kSecAttrAccessibleWhenUnlockedThisDeviceOnly</strong><br/><a href="https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly">https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly</a><br/>
+Candidate device-local accessibility class; verify supported macOS keychain backend and signing behavior.</p>
+<p class="source-entry" id="S22"><strong>[S22] Apple: SMAppService</strong><br/><a href="https://developer.apple.com/documentation/servicemanagement/smappservice">https://developer.apple.com/documentation/servicemanagement/smappservice</a><br/>
+User-approved login/background service management.</p>
+<p class="source-entry" id="S23"><strong>[S23] Apple: Notarizing macOS software before distribution</strong><br/><a href="https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution">https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution</a><br/>
+Distribution signing and notarization workflow; not a privacy certification.</p>
+<p class="source-entry" id="S24"><strong>[S24] Apple: NSWorkspace.sessionDidResignActiveNotification</strong><br/><a href="https://developer.apple.com/documentation/appkit/nsworkspace/sessiondidresignactivenotification">https://developer.apple.com/documentation/appkit/nsworkspace/sessiondidresignactivenotification</a><br/>
+Session activity signal; not cited as proof of a complete screen-lock detector.</p>
+<p class="source-entry" id="S25"><strong>[S25] Apple: URLResourceValues.isExcludedFromBackup</strong><br/><a href="https://developer.apple.com/documentation/foundation/urlresourcevalues/isexcludedfrombackup">https://developer.apple.com/documentation/foundation/urlresourcevalues/isexcludedfrombackup</a><br/>
+Backup-exclusion hint, not a guarantee against snapshots or third-party backups.</p>
+<p class="source-entry" id="S26"><strong>[S26] BLAKE3 Rust API: keyed_hash</strong><br/><a href="https://docs.rs/blake3/latest/blake3/fn.keyed_hash.html">https://docs.rs/blake3/latest/blake3/fn.keyed_hash.html</a><br/>
+Keyed content fingerprints for scope-local deduplication.</p>
+<h2 id="section-26-final-release-sign-off">26. Final release sign-off</h2>
+<p>The implementation owner must attach the tested version/hardware matrix, completed acceptance report, privacy/threat review, dependency manifest, encrypted-store verification, recovery/soak results, and known limitations. Every blocking spike must be resolved or the affected feature must remain explicitly disabled.</p>
+<p><strong>This document authorizes a build direction, not a claim that the recorder is already safe. The release earns that claim through the evidence above.</strong></p>
+</main></body></html>

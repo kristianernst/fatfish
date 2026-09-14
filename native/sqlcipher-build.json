@@ -1,0 +1,11 @@
+{
+  "status": "BLOCKED: no SQLCipher artifact installed or verified",
+  "candidate_version": "4.19.0",
+  "artifact_sha256": null,
+  "sqlite_source_id": null,
+  "sqlite_minimum_number": 3051003,
+  "required_compile_options": ["HAS_CODEC", "ENABLE_FTS5", "TEMP_STORE=3", "THREADSAFE=1", "OMIT_LOAD_EXTENSION"],
+  "crypto_provider": "CommonCrypto candidate; runtime verification required",
+  "license": "SQLCipher Community BSD-style; inspect LICENSE of selected source before vendoring",
+  "release_approved": false
+}

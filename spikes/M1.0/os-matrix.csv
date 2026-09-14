@@ -1,0 +1,13 @@
+os_version,os_build,architecture,context,transition,probe_status,verified_stop_signal,release_support,evidence
+27.0,26A428,arm64,restricted session,startup and permission preflight,OBSERVED_UNVERIFIED,none,BLOCKED,evidence/preflight.jsonl
+27.0,26A428,arm64,restricted session,keyboard lock,NOT_RUN,none,BLOCKED,physical GUI session and consistent signing required
+27.0,26A428,arm64,restricted session,Apple menu lock,NOT_RUN,none,BLOCKED,physical GUI session and consistent signing required
+27.0,26A428,arm64,restricted session,idle automatic lock,NOT_RUN,none,BLOCKED,physical GUI session and consistent signing required
+27.0,26A428,arm64,restricted session,fast user switching out and back,NOT_RUN,none,BLOCKED,second local session required
+27.0,26A428,arm64,restricted session,explicit sleep and wake,NOT_RUN,none,BLOCKED,operator transition trace required
+27.0,26A428,arm64,desktop hardware,closed lid and wake,NOT_RUN,none,BLOCKED,portable physical hardware required
+27.0,26A428,arm64,restricted session,display sleep and wake,NOT_RUN,none,BLOCKED,not equivalent to lock
+27.0,26A428,arm64,restricted session,remote session connect disconnect change,NOT_RUN,none,BLOCKED,controlled synthetic remote session required
+27.0,26A428,arm64,restricted session,permission revoke and regrant,NOT_RUN,none,BLOCKED,permission absent at preflight
+27.0,26A428,arm64,restricted session,logout login reboot and app restart,NOT_RUN,none,BLOCKED,signature and Keychain tests required
+14.0+,not selected,arm64,second physical tested build,all transitions,NOT_RUN,none,BLOCKED,owner selects second physical OS build

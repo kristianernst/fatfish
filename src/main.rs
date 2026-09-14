@@ -1,0 +1,40 @@
+use fatfish_spikes::{Report, fixtures::FixtureRunner, storage::StorageProbe};
+use serde_json::json;
+
+struct Cli;
+
+impl Cli {
+    fn run() -> Result<(), String> {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        match args
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["fixtures"] => Report::emit(FixtureRunner::run()?),
+            ["sqlcipher-inspect", library] => {
+                let result = StorageProbe::inspect(library)?;
+                let blocked = result["storage_test_eligible"] != true;
+                Report::emit(result);
+                if blocked {
+                    return Err("sqlcipher_build_not_verified".into());
+                }
+            }
+            [] | ["help"] | ["--help"] => {
+                println!(
+                    "FatFish M1.0 synthetic probes\n  cargo run -- fixtures\n  cargo run -- sqlcipher-inspect /absolute/library.dylib\n  scripts/build-probe.sh [signing identity]\nSee spikes/M1.0/README.md. There is no real-work recording command."
+                );
+            }
+            _ => return Err("unknown_command".into()),
+        }
+        Ok(())
+    }
+}
+
+fn main() {
+    if let Err(reason) = Cli::run() {
+        Report::emit(json!({"status":"BLOCKED","reason":reason,"capture_enabled":false}));
+        std::process::exit(2);
+    }
+}

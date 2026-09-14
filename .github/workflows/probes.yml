@@ -1,0 +1,20 @@
+name: Synthetic M1.0 probes
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probes:
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt --component clippy
+      - name: Rust checks and ad-hoc native build (synthetic only)
+        run: sh scripts/check.sh
+      - name: Verify handoff checksums
+        run: shasum -a 256 -c SHA256SUMS.txt

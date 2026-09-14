@@ -1,0 +1,112 @@
+pub mod fixtures;
+pub mod session;
+pub mod storage;
+pub mod window;
+
+use serde_json::{Value, json};
+use std::io::{self, Write};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+pub struct Report;
+
+impl Report {
+    pub fn emit(value: Value) {
+        // A closed pipe cannot panic across the native boundary.
+        let mut out = io::stdout().lock();
+        let _ = serde_json::to_writer(&mut out, &value);
+        let _ = out.write_all(b"\n");
+    }
+}
+
+static NATIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static CLOCK: OnceLock<Instant> = OnceLock::new();
+
+/// Called synchronously on the AppKit main thread. Only integers cross the ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn ff_session_event(code: u32) -> u64 {
+    let epoch = NATIVE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    let event = match code {
+        1 => "session_resign",
+        2 => "session_active",
+        3 => "will_sleep",
+        4 => "did_wake",
+        5 => "screens_sleep",
+        6 => "screens_wake",
+        7 => "permission_changed",
+        8 => "fixture_source_changed",
+        _ => "startup_or_unknown",
+    };
+    Report::emit(json!({"spike":"SP-01","kind":"native_signal","event":event,
+        "epoch":epoch,"received_monotonic_ns":CLOCK.get_or_init(Instant::now).elapsed().as_nanos() as u64,
+        "capture_enabled":false,"note":"receipt time is not OS lock time"}));
+    epoch
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ff_epoch() -> u64 {
+    NATIVE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Evaluate a transient synthetic image. No pixel buffer is retained or logged.
+///
+/// # Safety
+/// `data` must be valid, initialized, read-only RGBA8 memory for `len` bytes for
+/// this synchronous call. It must not be mutated concurrently. Swift owns and
+/// releases it after return. Call on the main thread; no Rust panic may unwind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_check_pixels(
+    data: *const u8,
+    len: usize,
+    width: usize,
+    height: usize,
+    source: u32,
+    epoch: u64,
+) -> bool {
+    if data.is_null() || len > window::WindowProbe::MAX_PIXELS * 4 || epoch != ff_epoch() {
+        return false;
+    }
+    // SAFETY: the caller owns a live immutable buffer of len bytes, per the ABI.
+    let rgba = unsafe { std::slice::from_raw_parts(data, len) };
+    window::WindowProbe::pixels_match(rgba, width, height, source)
+}
+
+/// # Safety
+/// Both paths are non-null NUL-terminated UTF-8 strings, live for the call;
+/// `key` points to exactly 32 initialized bytes. No buffers are retained. The
+/// native harness calls only with its synthetic Keychain item and fixture store.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_storage_probe(
+    library: *const std::ffi::c_char,
+    directory: *const std::ffi::c_char,
+    key: *const u8,
+    create: bool,
+) -> i32 {
+    if library.is_null() || directory.is_null() || key.is_null() {
+        return 2;
+    }
+    // SAFETY: valid strings and key buffer are guaranteed by the native caller.
+    let result = unsafe {
+        let library = std::ffi::CStr::from_ptr(library).to_str();
+        let directory = std::ffi::CStr::from_ptr(directory).to_str();
+        match (library, directory) {
+            (Ok(library), Ok(directory)) => {
+                let key = std::slice::from_raw_parts(key, 32);
+                storage::StorageProbe::exercise(library, directory, key, create)
+            }
+            _ => Err("invalid_path".into()),
+        }
+    };
+    match result {
+        Ok(report) => {
+            Report::emit(report);
+            0
+        }
+        Err(reason) => {
+            Report::emit(json!({"spike":"SP-03","status":"BLOCKED","reason":reason,
+                "capture_enabled":false,"reset_attempted":false}));
+            2
+        }
+    }
+}

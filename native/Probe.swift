@@ -1,0 +1,333 @@
+import AppKit
+import ScreenCaptureKit
+import Security
+import LocalAuthentication
+
+// Probe-only native boundary. All AppKit/ScreenCaptureKit objects stay on main.
+// Rust receives synchronous integers or borrowed buffers; no native pointers
+// survive a Rust call. This app has no journal UI or real-work capture mode.
+final class Output {
+    static func emit(_ fields: [String: Any]) {
+        var fields = fields
+        fields["capture_enabled"] = false
+        fields["release_approved"] = false
+        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+              let line = String(data: data, encoding: .utf8) else { return }
+        print(line)
+        fflush(stdout)
+    }
+    static func blocked(_ reason: String) {
+        emit(["status": "BLOCKED", "reason": reason])
+    }
+}
+
+@MainActor
+final class SessionSignals {
+    static var tokens: [NSObjectProtocol] = []
+    static var permission = CGPreflightScreenCaptureAccess()
+
+    static func guiAvailable() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return session[kCGSessionOnConsoleKey as String] as? Bool == true
+            && session[kCGSessionLoginDoneKey as String] as? Bool == true
+    }
+
+    static func install() {
+        ff_session_event(0)
+        let names: [(Notification.Name, UInt32)] = [
+            (NSWorkspace.sessionDidResignActiveNotification, 1),
+            (NSWorkspace.sessionDidBecomeActiveNotification, 2),
+            (NSWorkspace.willSleepNotification, 3),
+            (NSWorkspace.didWakeNotification, 4),
+            (NSWorkspace.screensDidSleepNotification, 5),
+            (NSWorkspace.screensDidWakeNotification, 6)
+        ]
+        for (name, code) in names {
+            tokens.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { _ in
+                let staleEpoch = ff_epoch()
+                let newEpoch = ff_session_event(code)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    Output.emit(["spike": "SP-01", "kind": "synthetic_late_callback",
+                                 "ticket_epoch": staleEpoch, "block_epoch": newEpoch,
+                                 "discarded": staleEpoch != ff_epoch()])
+                }
+            })
+        }
+        // Preflight does not request permission. Polling is not a lock detector.
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                let current = CGPreflightScreenCaptureAccess()
+                if current != permission { permission = current; ff_session_event(7) }
+            }
+        }
+    }
+
+    static func preflight() {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        Output.emit(["kind": "preflight", "os": ProcessInfo.processInfo.operatingSystemVersionString,
+                     "screen_capture_permission": CGPreflightScreenCaptureAccess(),
+                     "accessibility_permission": AXIsProcessTrusted(),
+                     "on_console": session?[kCGSessionOnConsoleKey as String] as? Bool ?? false,
+                     "login_done": session?[kCGSessionLoginDoneKey as String] as? Bool ?? false,
+                     "lock_state": "unverified", "supported_build": false,
+                     "permission_prompt_requested": false])
+    }
+}
+
+final class KeychainProbe {
+    // Data Protection Keychain candidate: explicit device-local accessibility,
+    // no synchronization, and a dedicated probe namespace. No login-keychain
+    // fallback, no delete/update/reset operations. Signing access remains a gate.
+    static func query() -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "org.fatfish.m1.sp03.synthetic",
+         kSecAttrAccount as String: "fixture-key-v1",
+         kSecUseDataProtectionKeychain as String: true,
+         kSecAttrSynchronizable as String: false]
+    }
+
+    static func create() -> OSStatus {
+        var key = Data(count: 32)
+        defer { key.resetBytes(in: 0..<key.count) }
+        let random = key.withUnsafeMutableBytes {
+            SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!)
+        }
+        guard random == errSecSuccess else { return random }
+        var attributes = query()
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        attributes[kSecValueData as String] = key
+        return SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    static func read() -> (OSStatus, Data?) {
+        var attributes = query()
+        attributes[kSecReturnData as String] = true
+        attributes[kSecMatchLimit as String] = kSecMatchLimitOne
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        attributes[kSecUseAuthenticationContext as String] = context
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &item)
+        return (status, item as? Data)
+    }
+
+    @discardableResult
+    static func sample() -> OSStatus {
+        var (status, key) = read()
+        Output.emit(["spike": "SP-03", "kind": "keychain_read", "os_status": status,
+                     "status": status == errSecSuccess && key?.count == 32 ? "READ_SUCCEEDED_LOCK_UNVERIFIED" : "BLOCKED",
+                     "key_length_valid": key?.count == 32, "epoch": ff_epoch(),
+                     "backend": "data_protection", "physical_lock_state": "operator_must_correlate"])
+        if key != nil { key!.resetBytes(in: 0..<key!.count) }
+        return status
+    }
+
+    static func storage(library: String, directory: String, create: Bool) -> Int32 {
+        var (status, key) = read()
+        guard status == errSecSuccess, key?.count == 32 else {
+            Output.emit(["spike": "SP-03", "status": "BLOCKED", "keychain_status": status,
+                         "reason": "key_unavailable_no_database_opened"])
+            return 2
+        }
+        defer { key!.resetBytes(in: 0..<key!.count) }
+        return library.withCString { library in
+            directory.withCString { directory in
+                key!.withUnsafeBytes { buffer in
+                    ff_storage_probe(library, directory, buffer.bindMemory(to: UInt8.self).baseAddress!, create)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+final class WindowFixtures {
+    static var windows: [NSWindow] = []
+    static var finished = false
+
+    static func make(_ color: NSColor, frame: NSRect, floating: Bool = false) -> NSWindow {
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.backgroundColor = color
+        window.colorSpace = .sRGB
+        window.isOpaque = true
+        window.hasShadow = false
+        window.isReleasedWhenClosed = false
+        if floating { window.level = .floating }
+        window.orderFrontRegardless()
+        windows.append(window)
+        return window
+    }
+
+    static func finish(_ fields: [String: Any], code: Int32) {
+        guard !finished else { return }
+        finished = true
+        Output.emit(fields)
+        for window in windows { window.orderOut(nil) }
+        NSApp.stop(nil)
+        exit(code)
+    }
+
+    static func run(_ fixture: String) {
+        let requestedEpoch = ff_epoch()
+        guard CGPreflightScreenCaptureAccess() else {
+            finish(["spike": "SP-02", "status": "BLOCKED", "reason": "screen_permission_missing_no_request"], code: 2)
+            return
+        }
+        let screens = NSScreen.screens
+        guard let screen = fixture == "multiple-monitors" ? screens.dropFirst().first : screens.first else {
+            finish(["spike": "SP-02", "status": "BLOCKED", "reason": "required_display_missing"], code: 2)
+            return
+        }
+        let frame = NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.minY + 40, width: 640, height: 400)
+        let a = make(NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1), frame: frame)
+        let source: UInt32 = 1
+        if ["occlusion", "overlays", "menus"].contains(fixture) {
+            _ = make(.magenta, frame: frame.insetBy(dx: 100, dy: 80), floating: fixture == "overlays")
+        }
+        if fixture == "aba" {
+            let b = make(NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1), frame: frame.offsetBy(dx: 80, dy: 80))
+            b.orderOut(nil)
+        }
+        // Hard deadline, including menu tracking; no unbounded native callback.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+            finish(["spike": "SP-02", "status": "BLOCKED", "reason": "native_timeout"], code: 2)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            Task { @MainActor in await capture(a, source: source, fixture: fixture, epoch: requestedEpoch) }
+        }
+        if fixture == "menus" {
+            let menu = NSMenu(title: "SYNTHETIC_MENU")
+            menu.addItem(withTitle: "FORBIDDEN_SYNTHETIC_MENU", action: nil, keyEquivalent: "")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                menu.popUp(positioning: nil, at: NSPoint(x: 160, y: 140), in: a.contentView)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { menu.cancelTracking() }
+        }
+    }
+
+    static func capture(_ ownWindow: NSWindow, source: UInt32, fixture: String, epoch: UInt64) async {
+        let startingFrame = ownWindow.frame
+        do {
+            guard #available(macOS 14.0, *) else { throw FixtureError.unavailable }
+            guard epoch == ff_epoch(), SessionSignals.guiAvailable(), CGPreflightScreenCaptureAccess()
+            else { throw FixtureError.identity }
+            guard ownWindow.isVisible, !ownWindow.isMiniaturized else { throw FixtureError.identity }
+            // SC enumerates metadata transiently. No names/titles/foreign IDs are
+            // logged. Only our retained NSWindow AND this process may be selected.
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            guard let selected = content.windows.first(where: {
+                $0.windowID == CGWindowID(ownWindow.windowNumber)
+                    && $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
+            }) else { throw FixtureError.identity }
+            let filter = SCContentFilter(desktopIndependentWindow: selected)
+            let scale = CGFloat(filter.pointPixelScale)
+            let width = filter.contentRect.width * scale
+            let height = filter.contentRect.height * scale
+            let overlaps = NSScreen.screens.filter { $0.frame.intersects(ownWindow.frame) }
+            guard overlaps.count == 1, scale.isFinite, scale > 0,
+                  width.isFinite, height.isFinite, width > 0, height > 0,
+                  width.rounded() == width, height.rounded() == height,
+                  width * height <= 8_000_000,
+                  filter.contentRect.size == ownWindow.frame.size else { throw FixtureError.geometry }
+            let configuration = SCStreamConfiguration()
+            configuration.width = Int(width)
+            configuration.height = Int(height)
+            configuration.showsCursor = false
+            configuration.capturesAudio = false
+            configuration.ignoreShadowsSingleWindow = true
+            configuration.colorSpaceName = CGColorSpace.sRGB
+            if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
+            guard epoch == ff_epoch(), ownWindow.frame == startingFrame,
+                  SessionSignals.guiAvailable(), CGPreflightScreenCaptureAccess()
+            else { throw FixtureError.identity }
+            // Request one window surface. There is no display/rectangle fallback.
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            if fixture == "aba" {
+                windows[1].orderFrontRegardless(); ff_session_event(8)
+                windows[1].orderOut(nil); ff_session_event(8)
+            }
+            guard epoch == ff_epoch() else {
+                finish(["spike": "SP-02", "fixture": fixture, "status": "STALE_CALLBACK_REJECTED",
+                        "evidence_kind": "synthetic_source_generation_injection", "pixels_persisted": false], code: 0)
+                return
+            }
+            guard ownWindow.isVisible, ownWindow.frame == startingFrame,
+                  ownWindow.screen?.backingScaleFactor == scale,
+                  image.width == Int(width), image.height == Int(height),
+                  selected.windowID == CGWindowID(ownWindow.windowNumber) else { throw FixtureError.geometry }
+            var rgba = [UInt8](repeating: 0, count: image.width * image.height * 4)
+            let valid = rgba.withUnsafeMutableBytes { buffer -> Bool in
+                guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                      let context = CGContext(data: buffer.baseAddress, width: image.width, height: image.height,
+                                              bitsPerComponent: 8, bytesPerRow: image.width * 4, space: colorSpace,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+                else { return false }
+                context.interpolationQuality = .none
+                context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                return ff_check_pixels(buffer.bindMemory(to: UInt8.self).baseAddress!, buffer.count,
+                                       image.width, image.height, source, epoch)
+            }
+            _ = rgba.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) }
+            finish(["spike": "SP-02", "fixture": fixture, "status": valid ? "FIXTURE_PIXELS_PASS" : "BLOCKED",
+                    "surface": "window_surface", "scale": scale, "width": image.width, "height": image.height,
+                    "foreign_pixel_or_geometry_detected": !valid, "pixels_persisted": false,
+                    "evidence_kind": "one_native_synthetic_window"], code: valid ? 0 : 2)
+        } catch {
+            // Never log NSError descriptions: framework errors may include names.
+            finish(["spike": "SP-02", "fixture": fixture, "status": "BLOCKED",
+                    "reason": "native_capture_or_geometry_unverified", "error_code": (error as NSError).code], code: 2)
+        }
+    }
+    enum FixtureError: Error { case unavailable, identity, geometry }
+}
+
+@main
+@MainActor
+final class Probe {
+    static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard let command = args.first else {
+            Output.blocked("explicit_probe_command_required"); exit(2)
+        }
+        if command == "preflight", args.count == 1 { SessionSignals.preflight(); return }
+        if command == "keychain-create", args.count == 1 {
+            let status = KeychainProbe.create()
+            Output.emit(["spike": "SP-03", "kind": "keychain_create", "os_status": status,
+                         "status": status == errSecSuccess ? "ITEM_CREATED_LOCK_UNVERIFIED" : "BLOCKED"])
+            exit(status == errSecSuccess ? 0 : 2)
+        }
+        if command == "keychain-read", args.count == 1 {
+            exit(KeychainProbe.sample() == errSecSuccess ? 0 : 2)
+        }
+        if ["storage-create", "storage-reopen"].contains(command), args.count == 3 {
+            exit(KeychainProbe.storage(library: args[1], directory: args[2], create: command == "storage-create"))
+        }
+        guard SessionSignals.guiAvailable() else {
+            Output.blocked("console_session_unavailable_no_appkit_or_capture"); exit(2)
+        }
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+        SessionSignals.install()
+        if ["watch-session", "watch-keychain"].contains(command), args.count == 2,
+           let seconds = Double(args[1]), seconds.isFinite, (1...600).contains(seconds) {
+            SessionSignals.preflight()
+            if command == "watch-keychain" {
+                KeychainProbe.sample()
+                Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in KeychainProbe.sample() }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+                Output.emit(["kind": "watch_complete", "duration_seconds": seconds])
+                exit(0)
+            }
+            NSApp.run()
+        } else if command == "windows", args.count == 2,
+                  ["baseline", "occlusion", "overlays", "menus", "multiple-monitors", "scaling", "aba"].contains(args[1]) {
+            WindowFixtures.run(args[1])
+            NSApp.run()
+        } else {
+            Output.blocked("unknown_or_unbounded_probe_command"); exit(2)
+        }
+    }
+}

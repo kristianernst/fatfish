@@ -1,0 +1,94 @@
+# M1.0 native feasibility probes — BRA-27
+
+This is a synthetic experiment harness. **SP-01, SP-02 and SP-03 remain BLOCKED for real-work capture.** There is no recording command, policy enrollment, production journal, model, relay, sync or network client. The supported OS-build set is empty.
+
+The specification is in `docs/archive/`, with contracts/examples/acceptance/assets at the repository root. Its default/modality/permission rules are unchanged. M1.1 and later implementations are not part of this change.
+
+## Run the checks
+
+```sh
+cargo test --locked
+cargo run --locked -- fixtures
+sh scripts/check.sh
+```
+
+Rust 1.91.1 is pinned. This machine has that compiler installed under the `stable` toolchain name rather than `1.91.1`; use `RUSTUP_TOOLCHAIN=stable` here after confirming `rustc +stable --version` is exactly 1.91.1. Dependencies are pinned by `Cargo.lock`. `CARGO_NET_OFFLINE=true` works with the already populated Cargo cache. No Python is required.
+
+`fixtures` reports 13 synthetic session transitions, eight geometry cases, and A→B→A rejection. Tests include a late worker released only after the block acknowledgment. These are ordering and geometry experiments, **not observations of OS lock or capture behavior**.
+
+## Build and run the signed native probe
+
+On an Apple Silicon Mac with Xcode and the Rust compiler:
+
+```sh
+sh scripts/build-probe.sh
+# For consistent certificate-backed permission tests:
+sh scripts/build-probe.sh 'Apple Development: YOUR IDENTITY'
+probe=target/native/FatFishProbe.app/Contents/MacOS/FatFishProbe
+"$probe" preflight
+"$probe" watch-session 60
+```
+
+The default signature is ad-hoc, with hardened runtime. It proves only that the bundle can be built and its local signature verified. A certificate-backed identity, signing/access policy, and physical transition tests are still required. `FATFISH_SDK` can select an explicit SDK. This build used Xcode's macOS 26.5 SDK, an arm64 macOS 14.0 deployment target, and Swift 6.3.2 in Swift 5 language mode. See [build manifest](evidence/build-manifest.json).
+
+The probe never requests OS permissions. For the manual permission matrix, enroll this exact signed bundle in System Settings yourself, then rerun the probes. Do not grant a terminal broader recording access as a workaround. Run from a terminal in the signed-in GUI session. `preflight` reads only permission/session booleans; no AX content, window list, titles or pixels. `watch-session` runs for 1–600 seconds, logs public notification codes and monotonic receipt times, and invalidates the synthetic generation on every transition, including wake/activation. It cannot establish that a missing event means unlocked.
+
+## SP-02 synthetic windows
+
+```sh
+"$probe" windows baseline
+"$probe" windows occlusion
+"$probe" windows overlays
+"$probe" windows menus
+"$probe" windows multiple-monitors
+"$probe" windows scaling
+"$probe" windows aba
+```
+
+Every invocation is a bounded one-shot fixture. It creates its own borderless green source and, where needed, magenta occluder/overlay/menu or blue source B. ScreenCaptureKit selection requires both that retained NSWindow's ID and the probe PID. There is no argument accepting an external PID/window or display capture. Metadata enumeration is transient and foreign metadata is not emitted. Pixels stay in RAM; the Rust oracle accepts only an entirely green RGBA frame of the expected size. Output is dimensions, scale, enums and booleans. No PNG, screenshot, preview, thumbnail or pixel hash is saved. Automatic visuals and reviewed real-work capture remain unavailable.
+
+`multiple-monitors` requires a second physical display. Run `scaling` once at each actual display scale; it does not simulate a hardware change. Mixed-display overlap, fractional pixel dimensions, missing identity, oversized images and unavailable callbacks are blocked. `aba` injects two source-generation changes after acquisition to test rejection; it does **not** establish detection of a real intervening source switch. Native A→B→A timing, child windows, cross-process occlusion and changing display geometry remain manual gates. See the [fixture matrix](window-fixtures.csv).
+
+## SP-03 Keychain and SQLCipher
+
+```sh
+"$probe" keychain-read
+# Explicit one-time creation of a synthetic-only item; never replaces an item:
+"$probe" keychain-create
+"$probe" watch-keychain 60
+```
+
+The candidate backend is the Data Protection Keychain, `WhenUnlockedThisDeviceOnly`, synchronization disabled, service `org.fatfish.m1.sp03.synthetic`, account `fixture-key-v1`. Reads forbid interaction through `LAContext`. No key is printed, passed through process arguments/environment, or written to a file. Creation uses Security framework randomness. The code has no item deletion, replacement or login-keychain fallback. Only use creation during the signed synthetic validation session; this run performed reads only.
+
+The exact signed-app access group/entitlements are **not yet validated**. Do not treat the accessibility constant as a verified macOS screen-lock guarantee. Test keyboard/menu/idle lock, user switching, sleep/wake, logout/restart, and another signed app's inability to read the item. Record OSStatus with an external operator transition timestamp. Failed key retrieval leaves storage closed. The harness closes each SQLCipher connection before returning and retains no key across commands; holding a database across native session transitions is an M1.2 gate, not a completed test here.
+
+```sh
+cargo run --locked -- sqlcipher-inspect /absolute/path/libsqlcipher.dylib
+# Negative control, expected exit 2:
+cargo run --locked -- sqlcipher-inspect /usr/lib/libsqlite3.dylib
+```
+
+Inspection loads only the explicit local library and opens an in-memory connection. It reports the artifact hash, cipher/SQLite version, SQLite source ID and compile options. A dylib in Apple's shared cache may have no standalone file/hash; it cannot pass the pin gate. The library is executable code and must come from the owner's trusted build, never captured content.
+
+No SQLCipher artifact is installed here. [The build pin](../../native/sqlcipher-build.json) deliberately has null artifact hash/source ID. The candidate is Community 4.19.0 with CommonCrypto; no tested build is claimed. To run storage experiments, build that exact reviewed source, record its source commit/license/compiler/linkage, inspect it, fill the artifact hash and SQLite source ID in the pin, and rebuild the signed probe. All required compile options must match. The embedded SQLite must include the WAL-reset fix (the conservative gate requires >= 3.51.3). A hash/source/option/version mismatch stays blocked.
+
+Only after that gate passes:
+
+```sh
+"$probe" storage-create /absolute/path/libsqlcipher.dylib /absolute/new/fixture-directory
+"$probe" storage-reopen /absolute/path/libsqlcipher.dylib /absolute/existing/fixture-directory
+```
+
+The parent of the new directory must exist. Creation uses exclusive directory/file creation and restrictive modes; reopen never creates a missing file. This is one synthetic database with a fixed canary and FTS row, not the journal migration. The probe tests memory temp storage, secure-delete, FTS5, WAL, correct-key read, wrong-key `SQLITE_NOTADB`, unchanged database hash on wrong-key failure, and correct-key reopen. It scans only its own DB/WAL/SHM/journal for the synthetic marker. It does not scan unrelated filesystem content. Full temp-file monitoring, signing changes, crash/reboot and physical lock remain unrun gates. Any failure leaves the existing fixture intact; it never resets or falls back to plaintext. Exit 2 means blocked; exit 0 for a fixture result never marks a release gate passed.
+
+## Evidence and decisions
+
+- [Findings and limitations](findings.md)
+- [OS and transition matrix](os-matrix.csv)
+- [Public/undocumented API inventory](api-inventory.md)
+- [Native window fixture matrix](window-fixtures.csv)
+- [Collected content-free evidence](evidence/)
+- [Implementation decision](../../decisions/ADR-M1.0-probe-boundary.md)
+- [Prepared PR description](PR.md)
+
+Before distribution Kristian must select a consistent signing identity and verify the Keychain access policy, supply a pinned SQLCipher build, and arrange the owner's physical macOS build plus a second tested build. No supported build can be declared from the present sandbox observations.

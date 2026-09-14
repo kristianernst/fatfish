@@ -1,0 +1,5 @@
+    Finished `release` profile [optimized] target(s) in 0.06s
+target/native/FatFishProbe.app: replacing existing signature
+target/native/FatFishProbe.app: valid on disk
+target/native/FatFishProbe.app: satisfies its Designated Requirement
+Built target/native/FatFishProbe.app (identity=-). Ad-hoc signing is not permission/Keychain release evidence.
