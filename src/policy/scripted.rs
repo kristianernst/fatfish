@@ -125,10 +125,24 @@ impl ScriptedGate {
         if !self.session_verified {
             return Err(DenyReason::SessionUnverified);
         }
-        self.paused = false;
+        if !self.paused {
+            return Ok(());
+        }
+        let Some(nexts) = self
+            .sources
+            .values()
+            .map(|state| state.epoch.next().filter(|next| *next != SourceEpoch::MAX))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Err(DenyReason::EpochExhausted);
+        };
+        for (state, next) in self.sources.values_mut().zip(nexts) {
+            state.epoch = next;
+        }
         if let Some(next) = self.policy_epoch.next() {
             self.policy_epoch = next;
         }
+        self.paused = false;
         Ok(())
     }
 

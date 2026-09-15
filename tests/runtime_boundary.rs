@@ -178,6 +178,46 @@ fn resume_needs_a_fresh_session() {
 }
 
 #[test]
+fn resume_advances_enrolled_source_epochs() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let before = runtime.gate().source_epoch(&source()).unwrap();
+    runtime.gate_mut().pause();
+    runtime.gate_mut().verify_session();
+    runtime.gate_mut().resume().unwrap();
+    let after = before.next().unwrap();
+    assert_eq!(runtime.gate().source_epoch(&source()).unwrap(), after);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.sink().retained()[1].epochs.source, after);
+}
+
+#[test]
+fn resume_stays_paused_if_a_source_cannot_be_retired() {
+    for epoch in [SourceEpoch::MAX, SourceEpoch::MAX.pred().unwrap()] {
+        let identity = notes("w1");
+        let mut runtime = ready(identity.clone());
+        runtime.gate_mut().enroll(source(), identity.clone(), epoch);
+        runtime.gate_mut().pause();
+        runtime.gate_mut().verify_session();
+        match runtime.gate_mut().resume() {
+            Err(DenyReason::EpochExhausted) => {}
+            other => panic!("{epoch:?} {other:?}"),
+        }
+        match runtime.capture(&source(), &identity, Want::Text) {
+            CaptureOutcome::Denied(DenyReason::Paused) => {}
+            other => panic!("{epoch:?} {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn an_exhausted_source_epoch_cannot_be_admitted() {
     let identity = notes("w1");
     let mut runtime = ready(identity.clone());
