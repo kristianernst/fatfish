@@ -110,6 +110,14 @@ string_id!(
     |value| is_label(value, 80)
 );
 
+string_id!(
+    /// Runtime-owned idempotency key (`journal-handoff.md` §1). Persists as
+    /// `observations.adapter_submission_id`.
+    SubmissionId,
+    "invalid_submission_id",
+    is_uuid
+);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {

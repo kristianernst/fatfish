@@ -2,11 +2,11 @@
 //! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3.
 
 use crate::policy::epoch::Epochs;
-use crate::policy::ids::{GrantId, RetentionClass, SourceId, WorkspaceId};
+use crate::policy::ids::{GrantId, RetentionClass, SourceId, SubmissionId, WorkspaceId};
 use zeroize::Zeroize;
 
 pub struct Submission {
-    pub id: u64,
+    pub id: SubmissionId,
     pub workspace: WorkspaceId,
     pub source: SourceId,
     pub epochs: Epochs,
@@ -17,7 +17,7 @@ pub struct Submission {
 
 #[derive(Debug)]
 pub struct Retained {
-    pub id: u64,
+    pub id: SubmissionId,
     pub workspace: WorkspaceId,
     pub source: SourceId,
     pub epochs: Epochs,
@@ -34,7 +34,6 @@ impl Drop for Retained {
 
 #[derive(Default)]
 pub struct TestSink {
-    next_id: u64,
     retained: Vec<Retained>,
 }
 
@@ -43,21 +42,13 @@ impl TestSink {
         Self::default()
     }
 
-    /// Runtime-owned idempotency key (`journal-handoff.md` §1). Allocated
-    /// before [`Self::submit`] so a retry can reuse it.
-    pub fn allocate_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
     /// Accept and commit in one step. B2 replaces this with an accept that can
     /// stall, fail, or wait for `quiesced`. The caller supplies `submission.id`.
-    pub fn submit(&mut self, mut submission: Submission) -> u64 {
+    pub fn submit(&mut self, mut submission: Submission) -> SubmissionId {
         let id = submission.id;
         let bytes = std::mem::take(&mut submission.bytes);
         self.retained.push(Retained {
-            id,
+            id: id.clone(),
             workspace: submission.workspace,
             source: submission.source,
             epochs: submission.epochs,

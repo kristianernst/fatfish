@@ -4,9 +4,11 @@
 //! reaches acquisition. Delivery is in-memory through [`sink::TestSink`].
 //! Pause-barrier conformance is the next stacked change.
 
+use std::io::Read;
+
 use crate::policy::admission::{Decision, DenyReason, Request, Ticket, Want};
 use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::{GapReason, SourceId};
+use crate::policy::ids::{GapReason, SourceId, SubmissionId};
 use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter};
@@ -26,7 +28,7 @@ pub struct Accounts {
 
 #[derive(Debug)]
 pub enum CaptureOutcome {
-    Submitted(u64),
+    Submitted(SubmissionId),
     Held,
     Denied(DenyReason),
     Gap(GapReason),
@@ -148,7 +150,7 @@ impl CaptureRuntime {
             self.accounts.discarded += 1;
             return CaptureOutcome::Denied(reason);
         }
-        let id = self.sink.allocate_id();
+        let id = mint_submission_id();
         CaptureOutcome::Submitted(self.sink.submit(Submission {
             id,
             workspace: ticket.workspace().clone(),
@@ -159,4 +161,33 @@ impl CaptureRuntime {
             bytes: candidate.into_bytes(),
         }))
     }
+}
+
+fn mint_submission_id() -> SubmissionId {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .expect("urandom");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    SubmissionId::parse(&format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    ))
+    .expect("uuid v4")
 }

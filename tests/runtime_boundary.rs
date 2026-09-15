@@ -3,7 +3,9 @@
 use fatfish_spikes::policy::admission::{DenyReason, ImageCaptureMode, Want};
 use fatfish_spikes::policy::epoch::SourceEpoch;
 use fatfish_spikes::policy::identity::SourceIdentity;
-use fatfish_spikes::policy::ids::{GapReason, GrantId, RetentionClass, SourceId, WorkspaceId};
+use fatfish_spikes::policy::ids::{
+    GapReason, GrantId, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+};
 use fatfish_spikes::policy::scripted::ScriptedGate;
 use fatfish_spikes::runtime::{CaptureOutcome, CaptureRuntime};
 
@@ -60,10 +62,10 @@ fn synthetic_acquisition_delivers_in_memory() {
     let identity = notes("w1");
     let mut runtime = ready(identity.clone());
 
-    match runtime.capture(&source(), &identity, Want::Text) {
-        CaptureOutcome::Submitted(id) => assert_eq!(id, 0),
+    let first = match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(id) => id,
         other => panic!("{other:?}"),
-    }
+    };
     assert_eq!(runtime.adapter().acquire_count(), 1);
     assert_eq!(runtime.sink().count(), 1);
     assert_eq!(runtime.sink().retained()[0].bytes, b"synthetic");
@@ -77,12 +79,14 @@ fn synthetic_acquisition_delivers_in_memory() {
         vec![GrantId::parse("fixture-text").unwrap()]
     );
     assert_eq!(runtime.sink().retained()[0].retention, RetentionClass::Text);
-    assert_eq!(runtime.sink().retained()[0].id, 0);
-    match runtime.capture(&source(), &identity, Want::Text) {
-        CaptureOutcome::Submitted(id) => assert_eq!(id, 1),
+    assert_eq!(runtime.sink().retained()[0].id, first);
+    assert!(SubmissionId::parse(first.as_str()).is_ok());
+    let second = match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(id) => id,
         other => panic!("{other:?}"),
-    }
-    assert_eq!(runtime.sink().retained()[1].id, 1);
+    };
+    assert_ne!(second, first);
+    assert_eq!(runtime.sink().retained()[1].id, second);
 }
 
 #[test]
