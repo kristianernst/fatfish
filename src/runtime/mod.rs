@@ -203,6 +203,10 @@ impl CaptureRuntime {
         want: Want,
     ) -> CaptureOutcome {
         self.accounts.attempts += 1;
+        if !matches!(self.pause, PauseState::Running) {
+            self.accounts.denied += 1;
+            return CaptureOutcome::Denied(DenyReason::Paused);
+        }
         let reserved = self.adapter.payload_len();
         if !self.can_start(source, want, reserved) {
             self.accounts.queue_full += 1;
