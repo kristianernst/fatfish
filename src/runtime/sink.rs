@@ -45,6 +45,13 @@ pub enum SubmitResult {
     Accepted(SubmissionId),
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum DrainResult {
+    Committed,
+    Revoked,
+    Absent,
+}
+
 #[derive(Debug)]
 pub struct Retained {
     pub id: SubmissionId,
@@ -169,22 +176,22 @@ impl TestSink {
         Ok(SubmitResult::Committed(id))
     }
 
-    pub fn complete(&mut self, id: &SubmissionId) -> bool {
+    pub fn complete(&mut self, id: &SubmissionId) -> DrainResult {
         let Some(flight) = self.in_flight.remove(id) else {
-            return false;
+            return DrainResult::Absent;
         };
         if self.should_revoke(&flight.epochs) {
             self.revoked += 1;
-            return false;
+            return DrainResult::Revoked;
         }
         self.open_txn = true;
         self.commit(id.clone(), flight);
         self.open_txn = false;
-        true
+        DrainResult::Committed
     }
 
     pub fn fail(&mut self, id: &SubmissionId) -> bool {
-        match self.in_flight.remove(id) {
+        match self.in_flight.remove(&id) {
             Some(_) => {
                 self.write_failed += 1;
                 true

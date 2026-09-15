@@ -177,6 +177,58 @@ fn a_canceled_hold_does_not_block_capture_after_resume() {
 }
 
 #[test]
+fn a_late_callback_does_not_steal_a_later_hold() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.adapter_mut().hold_next();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    reopen(&mut runtime);
+    runtime.adapter_mut().hold_next();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    match runtime.late_callback() {
+        CaptureOutcome::Denied(_) => {}
+        other => panic!("{other:?}"),
+    }
+    match runtime.complete_held() {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.sink().count(), 1);
+}
+
+#[test]
+fn resume_while_running_does_not_move_epochs() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    let epoch = runtime.gate().policy_epoch();
+    runtime.resume().unwrap();
+    assert_eq!(runtime.gate().policy_epoch(), epoch);
+}
+
+#[test]
+fn a_failed_accepted_write_is_storage_blocked() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    match runtime.fail_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::StorageBlocked) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
 fn sink_failure_is_not_a_successful_pause() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
