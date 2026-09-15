@@ -374,7 +374,7 @@ impl TestSink {
             id,
             workspace: flight.workspace.clone(),
             source: flight.source.clone(),
-            identity: flight.identity,
+            identity: flight.identity.clone(),
             epochs: flight.epochs,
             grants,
             retention: flight.retention,
