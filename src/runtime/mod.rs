@@ -183,8 +183,22 @@ impl CaptureRuntime {
             return Err(GapReason::Paused);
         }
         if self.queued.len() >= MAX_HINTS {
-            self.accounts.queue_full += 1;
-            return Err(GapReason::QueueFull);
+            match want {
+                Want::Text => {
+                    let Some(i) = self.queued.iter().position(|hint| {
+                        matches!(hint.want, Want::Image(ImageCaptureMode::AutomaticNative))
+                    }) else {
+                        self.accounts.queue_full += 1;
+                        return Err(GapReason::QueueFull);
+                    };
+                    self.queued.remove(i);
+                    self.accounts.discarded += 1;
+                }
+                Want::Image(_) => {
+                    self.accounts.queue_full += 1;
+                    return Err(GapReason::QueueFull);
+                }
+            }
         }
         self.queued.push_back(Hint {
             source,
