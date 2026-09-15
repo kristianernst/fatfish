@@ -165,7 +165,6 @@ impl TestSink {
         };
         if self.should_revoke(&flight.epochs) {
             self.revoked += 1;
-            self.revoked_ids.insert(id.clone());
             return Err(GapReason::Paused);
         }
         if self.fail_write {
@@ -225,7 +224,6 @@ impl TestSink {
         match self.in_flight.remove(id) {
             Some(flight) if self.should_revoke(&flight.epochs) => {
                 self.revoked += 1;
-                self.revoked_ids.insert(id.clone());
                 FailResult::Revoked
             }
             Some(flight) => {
@@ -311,6 +309,7 @@ impl TestSink {
     pub fn in_flight_bytes(&self) -> usize {
         self.in_flight
             .values()
+            .chain(self.failed.values())
             .map(|flight| flight.bytes.len())
             .sum()
     }

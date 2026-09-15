@@ -75,7 +75,6 @@ fn gen7_pause_resume_gen8_rejects_the_old_callback() {
     runtime.gate_mut().verify_session();
     runtime.resume().unwrap();
     assert!(runtime.sink().paused_flag().is_none());
-    runtime.gate_mut().source_changed(&source());
     assert_eq!(runtime.gate().source_epoch(&source()).unwrap(), epoch(8));
 
     match runtime.late_callback() {
@@ -96,6 +95,27 @@ fn gen7_pause_resume_gen8_rejects_the_old_callback() {
         epoch(8),
         "the gen7 ticket was not relabeled"
     );
+}
+
+#[test]
+fn resume_stays_acknowledged_if_a_source_cannot_be_retired() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .gate_mut()
+        .enroll(source(), identity.clone(), SourceEpoch::MAX);
+    runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    runtime.gate_mut().verify_session();
+    match runtime.resume() {
+        Err(DenyReason::EpochExhausted) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().paused_flag().is_some());
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Denied(DenyReason::Paused) => {}
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -183,6 +203,38 @@ fn a_session_advance_after_accept_cannot_commit() {
     };
     runtime.gate_mut().verify_session();
     match runtime.complete_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::SessionUnverified) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn an_epoch_change_after_accept_cannot_fail_as_write_failed() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    runtime.gate_mut().source_changed(&source());
+    match runtime.fail_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::SourceChanged) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn a_session_advance_after_accept_cannot_fail_as_write_failed() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    runtime.gate_mut().verify_session();
+    match runtime.fail_accepted(&id) {
         CaptureOutcome::Gap(GapReason::SessionUnverified) => {}
         other => panic!("{other:?}"),
     }
@@ -300,6 +352,10 @@ fn a_write_failure_after_pause_is_revoked() {
         other => panic!("{other:?}"),
     }
     assert!(ack(runtime.poll_pause()));
+    match runtime.complete_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
     match runtime.retry_write(&id) {
         CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
         other => panic!("{other:?}"),
@@ -571,6 +627,36 @@ fn raw_plus_encoded_image_over_budget_is_queue_full() {
     }
     assert_eq!(runtime.adapter().acquire_count(), 0);
     assert_eq!(runtime.accounts().admitted, 0);
+}
+
+#[test]
+fn retry_held_payloads_count_against_the_candidate_budget() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    let chunk = MAX_ENCODED_IMAGE_BYTES;
+    runtime.adapter_mut().set_payload_len(chunk);
+    let held = MAX_CANDIDATE_BYTES / chunk;
+    for i in 0..held {
+        runtime.sink_mut().fail_next_write();
+        match runtime.capture(
+            &source_n(i as u16 + 1),
+            &identity,
+            Want::Image(ImageCaptureMode::AutomaticNative),
+        ) {
+            CaptureOutcome::WriteFailed(_) => {}
+            other => panic!("{i} {other:?}"),
+        }
+    }
+    match runtime.capture(
+        &source_n(held as u16 + 1),
+        &identity,
+        Want::Image(ImageCaptureMode::AutomaticNative),
+    ) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.accounts().admitted, held as u64);
+    assert_eq!(runtime.accounts().reserved_bytes, held * chunk);
 }
 
 #[test]
