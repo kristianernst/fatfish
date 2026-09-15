@@ -6,9 +6,11 @@ use fatfish_spikes::policy::admission::{
 };
 use fatfish_spikes::policy::epoch::{PolicyEpoch, SourceEpoch};
 use fatfish_spikes::policy::identity::SourceIdentity;
-use fatfish_spikes::policy::ids::{GapReason, Modality, SourceId};
+use fatfish_spikes::policy::ids::{BootId, DeviceId, GapReason, Modality, SourceId};
 use fatfish_spikes::policy::scripted::ScriptedGate;
-use fatfish_spikes::runtime::sink::{IMAGE_ENCODING, IMAGE_PROJECTION, payload_digest};
+use fatfish_spikes::runtime::sink::{
+    IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE, payload_digest, wall_utc,
+};
 use fatfish_spikes::runtime::{
     CaptureOutcome, CaptureRuntime, MAX_CANDIDATE_BYTES, MAX_ENCODED_IMAGES, MAX_HINTS,
     MAX_TEXT_IN_FLIGHT, PauseFailure, PausePoll,
@@ -180,6 +182,13 @@ fn a_commit_that_finishes_before_the_barrier_may_remain() {
     let row = &runtime.sink().retained()[0];
     assert_eq!(row.monotonic_start_ns, 1_000);
     assert_eq!(row.monotonic_end_ns, 1_001);
+    assert_eq!(row.modality, Modality::Text);
+    assert_eq!(row.device, DeviceId::parse(SYNTHETIC_DEVICE).unwrap());
+    assert_eq!(row.boot, BootId::parse(SYNTHETIC_BOOT).unwrap());
+    assert!(row.wall_start_utc.ends_with('Z'));
+    assert!(row.wall_end_utc.ends_with('Z'));
+    assert!(row.wall_end_utc >= row.wall_start_utc);
+    assert_ne!(row.wall_start_utc, wall_utc(row.monotonic_start_ns));
     let payload: serde_json::Value = serde_json::from_slice(&row.bytes).unwrap();
     assert_eq!(payload["blocks"][0]["text"], "synthetic");
 }
@@ -652,12 +661,16 @@ fn an_automatic_image_carries_payload_descriptors() {
     assert_eq!(row.identity, identity);
     assert_eq!(row.encoding, IMAGE_ENCODING);
     assert_eq!(row.projection_version, IMAGE_PROJECTION);
+    assert_eq!(row.modality, Modality::Image);
+    assert_eq!(row.device, DeviceId::parse(SYNTHETIC_DEVICE).unwrap());
+    assert_eq!(row.boot, BootId::parse(SYNTHETIC_BOOT).unwrap());
     assert_eq!(
         row.monotonic_end_ns,
         row.monotonic_start_ns.saturating_add(1)
     );
     assert!(row.wall_start_utc.ends_with('Z'));
     assert!(row.wall_end_utc.ends_with('Z'));
+    assert_ne!(row.wall_start_utc, wall_utc(row.monotonic_start_ns));
     assert_eq!(
         row.keyed_digest,
         payload_digest(&row.workspace, Modality::Image, IMAGE_ENCODING, &row.bytes)
