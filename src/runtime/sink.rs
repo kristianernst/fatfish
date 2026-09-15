@@ -236,12 +236,14 @@ impl TestSink {
     }
 
     /// Short-circuit accepted work at or below `epoch` to `revoked_in_flight`
-    /// unless the sink is stalled — then the revoke waits for
-    /// [`Self::release_stall`].
+    /// unless the sink is stalled — then those revokes wait for
+    /// [`Self::release_stall`]. Retry-held failures are already terminal and
+    /// are dropped immediately so they cannot pin capacity past acknowledge.
     pub fn request_revoke_at_or_below(&mut self, epoch: PolicyEpoch) {
         self.revoke_at = Some(epoch);
+        self.purge_failed();
         if !self.stall {
-            self.apply_revokes();
+            self.purge_in_flight();
         }
     }
 
@@ -331,6 +333,11 @@ impl TestSink {
     }
 
     fn apply_revokes(&mut self) {
+        self.purge_in_flight();
+        self.purge_failed();
+    }
+
+    fn purge_in_flight(&mut self) {
         let ids: Vec<SubmissionId> = self
             .in_flight
             .iter()
@@ -342,6 +349,9 @@ impl TestSink {
             self.revoked_ids.insert(id);
             self.revoked += 1;
         }
+    }
+
+    fn purge_failed(&mut self) {
         let failed: Vec<SubmissionId> = self
             .failed
             .iter()
