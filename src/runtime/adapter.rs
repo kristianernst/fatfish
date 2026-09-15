@@ -9,6 +9,7 @@ use zeroize::Zeroize;
 pub struct Candidate {
     pub identity: SourceIdentity,
     bytes: Vec<u8>,
+    input_pixels: u64,
 }
 
 pub fn approved_text(text: &str) -> Vec<u8> {
@@ -30,21 +31,23 @@ pub fn approved_text(text: &str) -> Vec<u8> {
 
 impl Candidate {
     pub(super) fn synthetic(identity: SourceIdentity) -> Self {
-        Self {
-            identity,
-            bytes: approved_text("synthetic"),
-        }
+        Self::from_parts(identity, approved_text("synthetic"), 0)
     }
 
-    fn sized(identity: SourceIdentity, len: usize) -> Self {
+    fn from_parts(identity: SourceIdentity, bytes: Vec<u8>, input_pixels: u64) -> Self {
         Self {
             identity,
-            bytes: vec![b's'; len],
+            bytes,
+            input_pixels,
         }
     }
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub fn input_pixels(&self) -> u64 {
+        self.input_pixels
     }
 
     pub fn into_bytes(mut self) -> Vec<u8> {
@@ -79,6 +82,7 @@ pub struct FakeAdapter {
     next: Next,
     held: Option<Candidate>,
     payload_len: Option<usize>,
+    input_pixels: u64,
 }
 
 impl FakeAdapter {
@@ -114,6 +118,10 @@ impl FakeAdapter {
             .unwrap_or_else(|| approved_text("synthetic").len())
     }
 
+    pub fn set_input_pixels(&mut self, pixels: u64) {
+        self.input_pixels = pixels;
+    }
+
     pub fn acquire_count(&self) -> u64 {
         self.acquires
     }
@@ -138,10 +146,11 @@ impl FakeAdapter {
     }
 
     fn candidate(&self, identity: SourceIdentity) -> Candidate {
-        match self.payload_len {
-            Some(len) => Candidate::sized(identity, len),
-            None => Candidate::synthetic(identity),
-        }
+        let bytes = match self.payload_len {
+            Some(len) => vec![b's'; len],
+            None => approved_text("synthetic"),
+        };
+        Candidate::from_parts(identity, bytes, self.input_pixels)
     }
 
     pub fn take_held(&mut self) -> Option<Candidate> {
