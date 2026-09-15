@@ -1,6 +1,6 @@
 # Context renderer: field probe
 
-The [selected context](artifacts/02-context.jpg) and [Details](artifacts/03-details.jpg) render a synthetic, schema-valid observation with six text blocks and the existing approved PNG crop. The UI shows retained evidence; it does not infer a summary, author, intent or time spent working.
+The [selected group](artifacts/02-context.jpg) previews Chrome and Notes in a stack. [Details](artifacts/03-details.jpg) expands the Chrome observation into six text blocks and provenance; the group screen shows its retained approved PNG crop. [time-groups.md](time-groups.md) defines the browse references without changing observation storage. The UI shows retained evidence; it does not infer a summary, author, intent or time spent working.
 
 Sources inspected: [observation contract](../../../contracts/observation.schema.json), [text payload](../../../contracts/text-payload.schema.json), [journal schema](../../../contracts/001_journal.sql), [contract notes](../../../contracts/README.md), and the [text](../../../examples/observation-text.json), [image](../../../examples/observation-image.json), [paired](../../../examples/observation-paired.json) and [payload](../../../examples/text-payload.json) examples.
 
@@ -37,9 +37,9 @@ Share uses explicitly selected retained text and the [safe serialization contrac
 ## Probe fixture and limits
 
 - [observation-rich.json](fixtures/observation-rich.json) is a fresh-ID synthetic variant of the browser example; [text-rich.json](fixtures/text-rich.json) supplies **353 UTF-8 text bytes** across six blocks. The message shared in the screens is **58 Unicode scalars**.
-- Text capture: `08:15:00.100–.180Z`; image: `.300–.380Z`. Each lasts 80 ms, their starts differ by 200 ms, and the enclosing observation spans 280 ms. Screens use CEST on 11 September 2026.
+- Text capture: `08:15:48.100–.180Z`; image: `.300–.380Z`. Each lasts 80 ms, their starts differ by 200 ms, and the enclosing observation spans 280 ms. Screens use CEST on 11 September 2026.
 - The image reuses [image-payload.png](../../../examples/image-payload.png): 1000 × 600 px, crop `(140,100,1000,600)` from declared 1280 × 800 geometry, with one already-rasterized opaque mask. No additional screenshot was captured.
 - [display-joins.json](fixtures/display-joins.json) is explicitly mock display data for workspace/grant labels and expiry references. It grants no permission and does not claim those labels were stored historically.
 - Other Browse rows are synthetic UI cues. The rich Atlas observation is the materialized probe; this is not a running journal query.
 
-Deferred: source enrollment and grant editors, detailed image-candidate review, raw provenance expansion, broad deletion selectors, minimum-width adaptation, and implemented keyboard/VoiceOver/motion behavior. No schema field is added. Heading levels, code language, author, per-block timestamps, editor line numbers, OCR/semantic search, AI summaries and productivity metrics are not asserted by this renderer. Suppressed gaps remain coarse and contain no source title, locator, URL or path.
+Deferred implementation: source enrollment and grant editors, detailed image-candidate review, raw provenance expansion, broad deletion selectors, minimum-width adaptation, and implemented keyboard/VoiceOver/motion behavior. No schema field is added. Heading levels, code language, author, per-block timestamps, editor line numbers, OCR/semantic search, AI summaries and productivity metrics are not asserted by this renderer. Suppressed gaps remain coarse and contain no source title, locator, URL or path.

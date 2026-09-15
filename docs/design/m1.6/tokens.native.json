@@ -1,6 +1,6 @@
 {
   "profile": "fatfish-m1.6-owner-context",
-  "version": 6,
+  "version": 7,
   "status": "design-proposal",
   "platform": "macOS",
   "units": "logical points",
@@ -200,7 +200,41 @@
     "allNodeCentersPreserveY": true,
     "nodePointerTarget": 32,
     "scrolling": "Spine and points share one scroll coordinate; right evidence scrolls independently.",
-    "selectionIdentity": "Observation ID, app icon, time and cue remain one accessible object. The whole spine translates; it does not stay centered.",
-    "compactIntent": "Below 1280 pt, secondary details/image enters the evidence scroll flow; static target only is verified."
+    "selectionIdentity": "Workspace/filter scope and UTC minute start identify a reference group. The whole spine and all attached clusters translate; observations retain individual IDs and per-app provenance.",
+    "compactIntent": "Below 1280 pt, secondary details/image enters the evidence scroll flow; static target only is verified.",
+    "grouping": {
+      "bucketSeconds": 60,
+      "anchor": "UTC epoch; half-open ranges; membership by observation wall_start",
+      "maximumVisibleIcons": 3,
+      "appIdentity": "exact bundle_id; collapse duplicate app profiles only for the icon summary",
+      "sort": "latest eligible retained observation wall_start descending, then bundle_id ascending",
+      "overflowCount": "max(exhaustive distinct eligible app count - 3, 0); independent of rendered row count",
+      "renderedAppRowsTarget": 10,
+      "renderLimitIsMembershipLimit": false,
+      "copy": "recorded apps in this range",
+      "storage": "references only; never merge observations or reuse capture_group_id"
+    }
+  },
+  "preferences": {
+    "windowWidth": 780,
+    "defaultWindowHeight": 720,
+    "advancedWindowHeight": 810,
+    "confirmationWidth": 620,
+    "advancedInitiallyExpanded": false,
+    "numericEditableBoundsValidated": false,
+    "advancedFixedLimitsReadOnly": true,
+    "retentionPresetsProposalDays": [
+      7,
+      30,
+      90
+    ],
+    "storeGiBPresetsProposal": [
+      4,
+      8,
+      16
+    ],
+    "saveRequiresValidation": true,
+    "shorterRetentionRequiresCountedConfirmation": true,
+    "stopRemainsAccessible": true
   }
 }

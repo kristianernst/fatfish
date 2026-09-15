@@ -1,6 +1,6 @@
 # Dark-first design tokens
 
-The live Paper file is the source for **57 tokens**. [Paper JSON](tokens.paper.json) and [CSS](tokens.css) are exact exports; [native JSON](tokens.native.json) adds geometry, motion, material and accessibility intent for a later SwiftUI implementation. Native handoff version **6** describes the product window and whole-spine transition. Token alpha remains the single opacity source for materials.
+The live Paper file is the source for **57 tokens**. [Paper JSON](tokens.paper.json) and [CSS](tokens.css) are exact exports; [native JSON](tokens.native.json) adds geometry, motion, material and accessibility intent for a later SwiftUI implementation. Native handoff version **7** describes time groups, the whole-spine transition and compact preferences. Token alpha remains the single opacity source for materials.
 
 Paper token hash: `0f3cccb1`. All dimensions map from Paper pixels to **logical macOS points**, not physical display pixels. Use native system controls and fonts; these are design values, not production SwiftUI code.
 
@@ -61,10 +61,11 @@ Weights: regular 400, medium 500, bold 700. Tracking: body `0em`, title `-0.025e
 | Selected rail | 216 pt, unfilled; no centered origin marker remains |
 | Context | x256 to x1400: 1144 pt, with 40 pt trailing space |
 | Reading columns | 744 pt text, 80 pt gap, 316 pt image / Details; 4 pt spare inside context |
-| Timeline | 1 pt decorative axis, 24 pt app icons, 90 pt specimen rhythm |
+| Timeline | 1 pt decorative axis, at most 3 × 24 pt app icons plus exhaustive +K, 90 pt specimen rhythm |
+| Preferences | 780 × 720 pt; Advanced 780 × 810 pt; confirmation width 620 pt |
 | Pointer / focus | minimum 32 pt target; 2 pt ring + 3 pt offset |
 
-`--container-sheet` is the temporary 560 pt content-attached confirmation surface. It leaves title-bar Pause active. `--breakpoint-compact` is the proposed 1080 pt minimum; below 1280 pt, secondary content should enter the evidence scroll flow. Only the 1440 × 900 layout is rendered and verified. Larger text wraps and scrolls. The 90 pt point spacing is a reading rhythm, not a duration or productivity scale.
+`--container-sheet` is the temporary 560 pt content-attached confirmation surface. It leaves title-bar Pause active. `--breakpoint-compact` is the proposed 1080 pt minimum; below 1280 pt, secondary content should enter the evidence scroll flow. Only the 1440 × 900 layout is rendered and verified. Larger text wraps and scrolls. The 90 pt range spacing is a reading rhythm, not a duration or productivity scale.
 
 Source icons resolve existing `bundle_id` with `NSWorkspace`. The 24 pt icon sits in a minimum 32 pt transparent hit target. Unknown source identity uses a muted local placeholder with an accessible name. Icons are view metadata, not a new journal field; never fetch remote favicons.
 
@@ -124,3 +125,7 @@ Calculated in sRGB with alpha compositing. Small text requires at least 4.5:1; f
 | Focus / surface | 10.60:1 |
 
 Increased Contrast strengthens focus and checkbox boundaries. Reduced Transparency uses the solid values above. A complete light theme is deferred. Live native compositing, VoiceOver and keyboard behavior remain implementation checks.
+
+## Time-group and preference intent
+
+Native version 7 records the 60-second UTC bucket, three-icon limit, latest-retained-start ordering, exhaustive distinct-app overflow and ten-row rendering target independently. Preferences record proposed menus, fixed read-only advanced limits and the required retention confirmation. The JSON explicitly marks editable numeric bounds unvalidated. These fields are design intent; no new observation schema or production settings parser is introduced. See [time-groups.md](time-groups.md) and [Settings](README.md#settings--storage--memory).

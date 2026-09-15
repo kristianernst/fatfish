@@ -1,0 +1,241 @@
+{
+  "note": "Synthetic algorithm examples for the design contract, not observation envelopes or capture permissions. wall_end does not determine membership or rank.",
+  "overflow": {
+    "rows": [
+      {
+        "id": "app-0",
+        "bundle_id": "com.example.app00",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:00.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-1",
+        "bundle_id": "com.example.app01",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:01.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-2",
+        "bundle_id": "com.example.app02",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:02.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-3",
+        "bundle_id": "com.example.app03",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:03.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-4",
+        "bundle_id": "com.example.app04",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:04.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-5",
+        "bundle_id": "com.example.app05",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:05.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-6",
+        "bundle_id": "com.example.app06",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:06.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-7",
+        "bundle_id": "com.example.app07",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:07.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-8",
+        "bundle_id": "com.example.app08",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:08.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-9",
+        "bundle_id": "com.example.app09",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:09.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-10",
+        "bundle_id": "com.example.app10",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:10.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-11",
+        "bundle_id": "com.example.app11",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:11.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "app-12",
+        "bundle_id": "com.example.app12",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:12.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true,
+        "local_icon_available": false
+      },
+      {
+        "id": "app-13",
+        "bundle_id": "com.example.app13",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:13.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "duplicate-profile",
+        "bundle_id": "com.example.app13",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:58.000Z",
+        "wall_end": "2026-09-11T08:17:00Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true,
+        "profile_id": "second"
+      },
+      {
+        "id": "expired",
+        "bundle_id": "com.example.expired",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:59.000Z",
+        "retained": [],
+        "query_match": true
+      },
+      {
+        "id": "other-workspace",
+        "bundle_id": "com.example.other",
+        "workspace": "work",
+        "wall_start": "2026-09-11T08:15:59.000Z",
+        "retained": [
+          "text"
+        ],
+        "query_match": true
+      },
+      {
+        "id": "failed-only",
+        "bundle_id": "com.example.failed",
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:59.000Z",
+        "retained": [],
+        "query_match": true
+      },
+      {
+        "id": "gap",
+        "bundle_id": null,
+        "workspace": "personal",
+        "wall_start": "2026-09-11T08:15:30.000Z",
+        "retained": [],
+        "query_match": true
+      }
+    ],
+    "scope": {
+      "workspace": "personal",
+      "modality": "text"
+    },
+    "expected_distinct_apps": 14,
+    "expected_first_three": [
+      "com.example.app13",
+      "com.example.app12",
+      "com.example.app11"
+    ],
+    "expected_plus_k": 11,
+    "render_rows": 10
+  },
+  "boundary": {
+    "starts": [
+      "2026-09-11T08:15:59.999Z",
+      "2026-09-11T08:16:00.000Z"
+    ],
+    "expected_starts": [
+      "2026-09-11T08:15:00Z",
+      "2026-09-11T08:16:00Z"
+    ]
+  },
+  "tie": {
+    "bundle_ids": [
+      "com.example.B",
+      "com.example.A"
+    ],
+    "wall_start": "2026-09-11T08:15:10Z",
+    "expected": [
+      "com.example.A",
+      "com.example.B"
+    ]
+  }
+}
