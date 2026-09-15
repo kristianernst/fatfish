@@ -77,6 +77,12 @@ fn synthetic_acquisition_delivers_in_memory() {
         vec![GrantId::parse("fixture-text").unwrap()]
     );
     assert_eq!(runtime.sink().retained()[0].retention, RetentionClass::Text);
+    assert_eq!(runtime.sink().retained()[0].id, 0);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(id) => assert_eq!(id, 1),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.sink().retained()[1].id, 1);
 }
 
 #[test]

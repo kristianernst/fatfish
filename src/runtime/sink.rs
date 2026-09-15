@@ -6,6 +6,7 @@ use crate::policy::ids::{GrantId, RetentionClass, SourceId, WorkspaceId};
 use zeroize::Zeroize;
 
 pub struct Submission {
+    pub id: u64,
     pub workspace: WorkspaceId,
     pub source: SourceId,
     pub epochs: Epochs,
@@ -42,11 +43,18 @@ impl TestSink {
         Self::default()
     }
 
-    /// Accept and commit in one step. B2 replaces this with an accept that can
-    /// stall, fail, or wait for `quiesced`.
-    pub fn submit(&mut self, mut submission: Submission) -> u64 {
+    /// Runtime-owned idempotency key (`journal-handoff.md` §1). Allocated
+    /// before [`Self::submit`] so a retry can reuse it.
+    pub fn allocate_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        id
+    }
+
+    /// Accept and commit in one step. B2 replaces this with an accept that can
+    /// stall, fail, or wait for `quiesced`. The caller supplies `submission.id`.
+    pub fn submit(&mut self, mut submission: Submission) -> u64 {
+        let id = submission.id;
         let bytes = std::mem::take(&mut submission.bytes);
         self.retained.push(Retained {
             id,

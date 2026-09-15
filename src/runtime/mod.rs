@@ -148,14 +148,15 @@ impl CaptureRuntime {
             self.accounts.discarded += 1;
             return CaptureOutcome::Denied(reason);
         }
-        let id = self.sink.submit(Submission {
+        let id = self.sink.allocate_id();
+        CaptureOutcome::Submitted(self.sink.submit(Submission {
+            id,
             workspace: ticket.workspace().clone(),
             source: ticket.source().clone(),
             epochs: ticket.epochs(),
             grants: ticket.grants().to_vec(),
             retention: ticket.allowance().retention_class(),
             bytes: candidate.into_bytes(),
-        });
-        CaptureOutcome::Submitted(id)
+        }))
     }
 }
