@@ -708,6 +708,31 @@ fn pause_drops_retry_held_payloads() {
 }
 
 #[test]
+fn pause_drops_retry_held_payloads_even_while_stalled() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    runtime.sink_mut().fail_next_write();
+    let CaptureOutcome::WriteFailed(failed) = runtime.capture(&source(), &identity, Want::Text)
+    else {
+        panic!("expected write failed");
+    };
+    assert!(runtime.accounts().reserved_bytes > 0);
+    runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    assert_eq!(runtime.accounts().reserved_bytes, 0);
+    match runtime.retry_write(&failed) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
+    reopen(&mut runtime);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Accepted(_) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn randomized_lifecycles_obey_the_pause_contract() {
     const SEED: u64 = 0x43_B2;
     const N: u32 = 2_000;
