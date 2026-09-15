@@ -534,6 +534,23 @@ fn pause_is_not_recorded_as_queue_full() {
 }
 
 #[test]
+fn reviewed_images_are_not_submitted() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    match runtime.capture(
+        &source(),
+        &identity,
+        Want::Image(ImageCaptureMode::Reviewed),
+    ) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.accounts().admitted, 0);
+}
+
+#[test]
 fn encoded_image_cap_is_separate_from_text() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
