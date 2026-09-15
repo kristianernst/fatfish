@@ -287,31 +287,19 @@ impl TestSink {
     }
 
     pub fn has_in_flight(&self, source: &SourceId) -> bool {
-        self.in_flight
-            .values()
-            .any(|flight| flight.source == *source)
+        self.occupied().any(|flight| flight.source == *source)
     }
 
     pub fn text_in_flight(&self) -> usize {
-        self.in_flight
-            .values()
-            .filter(|flight| !flight.image)
-            .count()
+        self.occupied().filter(|flight| !flight.image).count()
     }
 
     pub fn image_in_flight(&self) -> usize {
-        self.in_flight
-            .values()
-            .filter(|flight| flight.image)
-            .count()
+        self.occupied().filter(|flight| flight.image).count()
     }
 
     pub fn in_flight_bytes(&self) -> usize {
-        self.in_flight
-            .values()
-            .chain(self.failed.values())
-            .map(|flight| flight.bytes.len())
-            .sum()
+        self.occupied().map(|flight| flight.bytes.len()).sum()
     }
 
     pub fn revoked_count(&self) -> u64 {
@@ -338,6 +326,10 @@ impl TestSink {
         self.revoke_at.is_some_and(|paused| epochs.policy <= paused)
     }
 
+    fn occupied(&self) -> impl Iterator<Item = &InFlight> {
+        self.in_flight.values().chain(self.failed.values())
+    }
+
     fn apply_revokes(&mut self) {
         let ids: Vec<SubmissionId> = self
             .in_flight
@@ -348,6 +340,16 @@ impl TestSink {
         for id in ids {
             self.in_flight.remove(&id);
             self.revoked_ids.insert(id);
+            self.revoked += 1;
+        }
+        let failed: Vec<u64> = self
+            .failed
+            .iter()
+            .filter(|(_, flight)| self.should_revoke(&flight.epochs))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in failed {
+            self.failed.remove(&id);
             self.revoked += 1;
         }
     }
