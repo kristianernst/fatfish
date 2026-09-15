@@ -149,6 +149,7 @@ impl CaptureRuntime {
             workspace: ticket.workspace().clone(),
             source: ticket.source().clone(),
             epochs: ticket.epochs(),
+            grants: ticket.grants().to_vec(),
             bytes: candidate.into_bytes(),
         });
         CaptureOutcome::Submitted(id)

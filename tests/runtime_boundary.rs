@@ -3,7 +3,7 @@
 use fatfish_spikes::policy::admission::{DenyReason, Want};
 use fatfish_spikes::policy::epoch::SourceEpoch;
 use fatfish_spikes::policy::identity::SourceIdentity;
-use fatfish_spikes::policy::ids::{GapReason, SourceId};
+use fatfish_spikes::policy::ids::{GapReason, GrantId, SourceId};
 use fatfish_spikes::policy::scripted::ScriptedGate;
 use fatfish_spikes::runtime::{CaptureOutcome, CaptureRuntime};
 
@@ -68,6 +68,10 @@ fn synthetic_acquisition_delivers_in_memory() {
     assert_eq!(runtime.sink().count(), 1);
     assert_eq!(runtime.sink().retained()[0].bytes, b"synthetic");
     assert_eq!(runtime.sink().retained()[0].source, source());
+    assert_eq!(
+        runtime.sink().retained()[0].grants,
+        vec![GrantId::parse("fixture-text").unwrap()]
+    );
 }
 
 #[test]

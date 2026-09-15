@@ -2,13 +2,14 @@
 //! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3.
 
 use crate::policy::epoch::Epochs;
-use crate::policy::ids::{SourceId, WorkspaceId};
+use crate::policy::ids::{GrantId, SourceId, WorkspaceId};
 use zeroize::Zeroize;
 
 pub struct Submission {
     pub workspace: WorkspaceId,
     pub source: SourceId,
     pub epochs: Epochs,
+    pub grants: Vec<GrantId>,
     pub bytes: Vec<u8>,
 }
 
@@ -17,6 +18,7 @@ pub struct Retained {
     pub id: u64,
     pub source: SourceId,
     pub epochs: Epochs,
+    pub grants: Vec<GrantId>,
     pub bytes: Vec<u8>,
 }
 
@@ -47,6 +49,7 @@ impl TestSink {
             id,
             source: submission.source,
             epochs: submission.epochs,
+            grants: submission.grants,
             bytes,
         });
         id
