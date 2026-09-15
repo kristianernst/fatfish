@@ -1,0 +1,186 @@
+{
+  "profile": "fatfish-m1.6-owner-context",
+  "version": 4,
+  "status": "design-proposal",
+  "platform": "macOS",
+  "units": "logical points",
+  "colorSpace": "sRGB",
+  "paperUrl": "https://app.paper.design/file/01M2J4750R8HCYXZCDFWVXJBGP/1-0",
+  "paperTokenHash": "e77114a4",
+  "colors": {
+    "canvas": "#101113",
+    "surface": "#1C1E22",
+    "ink": "#F5F6F7",
+    "muted": "#BFC2C9",
+    "accent": "#9DC4FF",
+    "accent-soft": "#1D3554",
+    "selection": "#32435B",
+    "on-accent": "#101113",
+    "warning": "#E8BF7A",
+    "warning-soft": "#403322",
+    "danger": "#FFAAAA",
+    "danger-soft": "#472C30",
+    "glass": "rgb(24 26 29 / 72%)",
+    "floating": "rgb(44 47 53 / 92%)",
+    "control": "rgb(255 255 255 / 8%)",
+    "well": "rgb(0 0 0 / 16%)",
+    "focus": "#ADD1FF",
+    "edge": "#9096A2",
+    "glass-highlight": "rgb(48 51 57 / 72%)",
+    "axis": "#4D525A",
+    "material-underlay": "rgb(0 0 0 / 65%)"
+  },
+  "typography": {
+    "family": "system",
+    "monospacedFamily": "system-monospaced",
+    "paperMediumMapsTo": "semibold",
+    "roles": {
+      "caption": {
+        "size": 12.0,
+        "lineHeightIntent": 18.0
+      },
+      "label": {
+        "size": 13.0,
+        "lineHeightIntent": 20.0
+      },
+      "body": {
+        "size": 15.0,
+        "lineHeightIntent": 24.0
+      },
+      "section": {
+        "size": 20.0,
+        "lineHeightIntent": 28.0
+      },
+      "title": {
+        "size": 28.0,
+        "lineHeightIntent": 36.0
+      },
+      "display": {
+        "size": 40.0,
+        "lineHeightIntent": 46.0
+      }
+    },
+    "displayUse": "presentation boards only",
+    "trackingEm": {
+      "body": 0,
+      "title": -0.025
+    }
+  },
+  "spacing": {
+    "1": 4.0,
+    "2": 8.0,
+    "3": 12.0,
+    "4": 16.0,
+    "6": 24.0,
+    "8": 32.0
+  },
+  "radius": {
+    "control": 17.0,
+    "text-selection": 3.0,
+    "panel": 24.0,
+    "window": 28.0,
+    "search": 24.0,
+    "pill": 999.0
+  },
+  "container": {
+    "window": 960.0,
+    "popover": 320.0,
+    "sheet": 392.0,
+    "context": 392.0
+  },
+  "focus": {
+    "colorToken": "focus",
+    "width": 2,
+    "offset": 3
+  },
+  "sourceIcon": {
+    "size": 24,
+    "lane": 32,
+    "fallback": "muted local app placeholder; accessible source name remains",
+    "lookup": "existing bundle_id via NSWorkspace",
+    "storage": "view metadata; no journal icon field"
+  },
+  "minimumPointerTarget": 32,
+  "elevation": {
+    "flat": {
+      "opacity": 0,
+      "offsetX": 0,
+      "offsetY": 0,
+      "cssBlur": 0,
+      "nativeRadiusCandidate": 0
+    },
+    "search": {
+      "color": "#000000",
+      "opacity": 0.2,
+      "offsetX": 0,
+      "offsetY": 6,
+      "cssBlur": 24,
+      "nativeRadiusCandidate": 12
+    },
+    "menu": {
+      "color": "#000000",
+      "opacity": 0.4,
+      "offsetX": 0,
+      "offsetY": 16,
+      "cssBlur": 48,
+      "nativeRadiusCandidate": 24
+    }
+  },
+  "elevationNote": "Content and dock have no elevation. Prefer native menu elevation; shadow candidates require native visual verification and are separate from backdrop blur.",
+  "motion": {
+    "timelineTravelMs": 220,
+    "contextFadeMs": 120,
+    "inactiveCueCrossfadeMs": 80,
+    "curve": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+    "reducedMotionMs": 0,
+    "capturePulse": false,
+    "interruption": "retarget from current presentation position immediately; no queued animations",
+    "invalidation": "clear affected content and animation snapshots immediately; no exit animation"
+  },
+  "appearance": "dark-first",
+  "searchHeight": 48,
+  "materials": {
+    "content": {
+      "fill": "none; dark window foundation",
+      "nativeBackdropBlurCandidate": 0,
+      "reduceTransparencyFill": "#101113"
+    },
+    "menu": {
+      "paperFill": "linear-gradient(140deg, var(--color-glass-highlight), var(--color-glass))",
+      "tintAlpha": 0.72,
+      "nativeBackdropBlurCandidate": 30,
+      "underlayToken": "material-underlay",
+      "underlayAlpha": 0.65,
+      "reduceTransparencyFill": "#25282D"
+    },
+    "control": {
+      "paperFill": "var(--color-control)",
+      "reduceTransparencyFill": "#41444A"
+    },
+    "well": {
+      "paperFill": "var(--color-well)",
+      "reduceTransparencyFill": "#212327"
+    },
+    "contrastRule": "Native glass over unknown desktop content requires the black 65% underlay before the 72% tint. Place secondary text over at most one white 8% control layer. Preserve 4.5:1 small text contrast after compositing; fall back to solid charcoal when unsupported.",
+    "increasedContrast": "Strengthen functional focus and checkbox boundaries. The spine is decorative; do not outline every timeline point.",
+    "nativeMapping": "Only small controls and the floating menu use material. No filled left rail or right context panel. Native blur is a candidate, not a measured CSS to SwiftUI equivalence.",
+    "paperLimitation": "Paper backdropFilter previously blurred sibling labels. Static exports use translucent fills, a subtle canvas light gradient and shadows; no live backdrop blur is claimed."
+  },
+  "minimumWindowWidth": 880,
+  "timeline": {
+    "spineWidth": 1,
+    "spineXFraction": 0.5,
+    "dockXFraction": 0.125,
+    "contextInsetFromSpine": 56,
+    "contextTrailingInset": 32,
+    "contextWidthAtTarget": 392,
+    "nodeStepSpecimen": 90,
+    "spineIsTemporalScale": false,
+    "selectedNodePreservesY": true,
+    "originMarkerDiameter": 7,
+    "originMarkerInteractive": false,
+    "nodePointerTarget": 32,
+    "scrolling": "timeline and dock share one scroll coordinate; right evidence scrolls independently",
+    "selectionIdentity": "observation ID, app icon, time and cue remain one accessible object"
+  }
+}

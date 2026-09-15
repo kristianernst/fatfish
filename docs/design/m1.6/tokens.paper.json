@@ -1,0 +1,295 @@
+{
+  "contentHash": {
+    "tokens": "e77114a4"
+  },
+  "tokens": [
+    {
+      "name": "--color-canvas",
+      "type": "color",
+      "value": "#101113"
+    },
+    {
+      "name": "--color-surface",
+      "type": "color",
+      "value": "#1C1E22"
+    },
+    {
+      "name": "--color-ink",
+      "type": "color",
+      "value": "#F5F6F7"
+    },
+    {
+      "name": "--color-muted",
+      "type": "color",
+      "value": "#BFC2C9"
+    },
+    {
+      "name": "--color-accent",
+      "type": "color",
+      "value": "#9DC4FF"
+    },
+    {
+      "name": "--color-accent-soft",
+      "type": "color",
+      "value": "#1D3554"
+    },
+    {
+      "name": "--color-selection",
+      "type": "color",
+      "value": "#32435B"
+    },
+    {
+      "name": "--color-on-accent",
+      "type": "color",
+      "value": "#101113"
+    },
+    {
+      "name": "--color-warning",
+      "type": "color",
+      "value": "#E8BF7A"
+    },
+    {
+      "name": "--color-warning-soft",
+      "type": "color",
+      "value": "#403322"
+    },
+    {
+      "name": "--color-danger",
+      "type": "color",
+      "value": "#FFAAAA"
+    },
+    {
+      "name": "--color-danger-soft",
+      "type": "color",
+      "value": "#472C30"
+    },
+    {
+      "name": "--color-glass",
+      "type": "color",
+      "value": "rgb(24 26 29 / 72%)"
+    },
+    {
+      "name": "--color-floating",
+      "type": "color",
+      "value": "rgb(44 47 53 / 92%)"
+    },
+    {
+      "name": "--color-control",
+      "type": "color",
+      "value": "rgb(255 255 255 / 8%)"
+    },
+    {
+      "name": "--color-well",
+      "type": "color",
+      "value": "rgb(0 0 0 / 16%)"
+    },
+    {
+      "name": "--color-focus",
+      "type": "color",
+      "value": "#ADD1FF"
+    },
+    {
+      "name": "--color-edge",
+      "type": "color",
+      "value": "#9096A2"
+    },
+    {
+      "name": "--color-glass-highlight",
+      "type": "color",
+      "value": "rgb(48 51 57 / 72%)"
+    },
+    {
+      "name": "--color-axis",
+      "type": "color",
+      "value": "#4D525A",
+      "description": "Decorative 1pt timeline spine. Interactive markers use focus/accent."
+    },
+    {
+      "name": "--color-material-underlay",
+      "type": "color",
+      "value": "rgb(0 0 0 / 65%)",
+      "description": "Native glass contrast scrim over unknown desktop content; not a sidebar fill."
+    },
+    {
+      "name": "--font-ui",
+      "type": "fontFamily",
+      "value": "Helvetica Neue"
+    },
+    {
+      "name": "--font-mono",
+      "type": "fontFamily",
+      "value": "Menlo"
+    },
+    {
+      "name": "--text-caption",
+      "type": "fontSize",
+      "value": "12px"
+    },
+    {
+      "name": "--text-label",
+      "type": "fontSize",
+      "value": "13px"
+    },
+    {
+      "name": "--text-body",
+      "type": "fontSize",
+      "value": "15px"
+    },
+    {
+      "name": "--text-section",
+      "type": "fontSize",
+      "value": "20px"
+    },
+    {
+      "name": "--text-title",
+      "type": "fontSize",
+      "value": "28px"
+    },
+    {
+      "name": "--text-display",
+      "type": "fontSize",
+      "value": "40px"
+    },
+    {
+      "name": "--font-weight-regular",
+      "type": "fontWeight",
+      "value": "400"
+    },
+    {
+      "name": "--font-weight-medium",
+      "type": "fontWeight",
+      "value": "500"
+    },
+    {
+      "name": "--font-weight-bold",
+      "type": "fontWeight",
+      "value": "700"
+    },
+    {
+      "name": "--tracking-body",
+      "type": "letterSpacing",
+      "value": "0em"
+    },
+    {
+      "name": "--tracking-title",
+      "type": "letterSpacing",
+      "value": "-0.025em"
+    },
+    {
+      "name": "--leading-caption",
+      "type": "lineHeight",
+      "value": "18px"
+    },
+    {
+      "name": "--leading-label",
+      "type": "lineHeight",
+      "value": "20px"
+    },
+    {
+      "name": "--leading-body",
+      "type": "lineHeight",
+      "value": "24px"
+    },
+    {
+      "name": "--leading-section",
+      "type": "lineHeight",
+      "value": "28px"
+    },
+    {
+      "name": "--leading-title",
+      "type": "lineHeight",
+      "value": "36px"
+    },
+    {
+      "name": "--leading-display",
+      "type": "lineHeight",
+      "value": "46px"
+    },
+    {
+      "name": "--breakpoint-compact",
+      "type": "breakpoint",
+      "value": "880px"
+    },
+    {
+      "name": "--container-window",
+      "type": "container",
+      "value": "960px"
+    },
+    {
+      "name": "--container-popover",
+      "type": "container",
+      "value": "320px"
+    },
+    {
+      "name": "--container-sheet",
+      "type": "container",
+      "value": "392px"
+    },
+    {
+      "name": "--container-context",
+      "type": "container",
+      "value": "392px",
+      "description": "Right-hand rich context at 960pt window width."
+    },
+    {
+      "name": "--spacing-1",
+      "type": "spacing",
+      "value": "4px"
+    },
+    {
+      "name": "--spacing-2",
+      "type": "spacing",
+      "value": "8px"
+    },
+    {
+      "name": "--spacing-3",
+      "type": "spacing",
+      "value": "12px"
+    },
+    {
+      "name": "--spacing-4",
+      "type": "spacing",
+      "value": "16px"
+    },
+    {
+      "name": "--spacing-6",
+      "type": "spacing",
+      "value": "24px"
+    },
+    {
+      "name": "--spacing-8",
+      "type": "spacing",
+      "value": "32px"
+    },
+    {
+      "name": "--radius-control",
+      "type": "radius",
+      "value": "17px"
+    },
+    {
+      "name": "--radius-text-selection",
+      "type": "radius",
+      "value": "3px"
+    },
+    {
+      "name": "--radius-panel",
+      "type": "radius",
+      "value": "24px"
+    },
+    {
+      "name": "--radius-window",
+      "type": "radius",
+      "value": "28px"
+    },
+    {
+      "name": "--radius-search",
+      "type": "radius",
+      "value": "24px"
+    },
+    {
+      "name": "--radius-pill",
+      "type": "radius",
+      "value": "999px"
+    }
+  ]
+}
