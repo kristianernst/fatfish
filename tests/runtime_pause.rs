@@ -1,0 +1,408 @@
+//! B2: pause barrier, stall/fail sink, capacity, deterministic races.
+
+use fatfish_spikes::policy::admission::{DenyReason, Want};
+use fatfish_spikes::policy::epoch::SourceEpoch;
+use fatfish_spikes::policy::identity::SourceIdentity;
+use fatfish_spikes::policy::ids::{GapReason, SourceId};
+use fatfish_spikes::policy::scripted::ScriptedGate;
+use fatfish_spikes::runtime::{
+    CaptureOutcome, CaptureRuntime, MAX_CANDIDATE_BYTES, MAX_HINTS, MAX_TEXT_IN_FLIGHT,
+    PauseFailure, PausePoll,
+};
+
+fn source() -> SourceId {
+    SourceId::parse("00000000-0000-4000-8000-000000000043").unwrap()
+}
+
+fn notes(window: &str) -> SourceIdentity {
+    SourceIdentity::Native {
+        bundle_id: "com.fixture.notes".into(),
+        process_instance_id: "p1".into(),
+        window_token: window.into(),
+    }
+}
+
+fn epoch(n: u64) -> SourceEpoch {
+    let mut value = SourceEpoch::ZERO;
+    for _ in 0..n {
+        value = value.next().unwrap();
+    }
+    value
+}
+
+fn ready(identity: &SourceIdentity) -> CaptureRuntime {
+    let mut runtime = CaptureRuntime::new(ScriptedGate::admitting());
+    runtime.adapter_mut().set_resolved(identity.clone());
+    runtime
+}
+
+fn ack(poll: PausePoll) -> bool {
+    matches!(poll, PausePoll::Acknowledged { .. })
+}
+
+#[test]
+fn gen7_pause_resume_gen8_rejects_the_old_callback() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .gate_mut()
+        .enroll(source(), identity.clone(), epoch(7));
+    runtime.adapter_mut().hold_next();
+
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    assert_eq!(runtime.gate().source_epoch(&source()).unwrap(), epoch(7));
+
+    let paused = runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    assert_eq!(runtime.sink().paused_flag(), Some(paused));
+    assert_eq!(runtime.accounts().cancelled, 1);
+
+    runtime.resume().unwrap();
+    runtime.gate_mut().source_changed(&source());
+    assert_eq!(runtime.gate().source_epoch(&source()).unwrap(), epoch(8));
+
+    match runtime.late_callback() {
+        CaptureOutcome::Denied(
+            DenyReason::EpochChanged | DenyReason::Paused | DenyReason::SourceChanged,
+        ) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.sink().count(), 1);
+    assert_eq!(
+        runtime.sink().retained()[0].epochs.source,
+        epoch(8),
+        "the gen7 ticket was not relabeled"
+    );
+}
+
+#[test]
+fn pause_discards_queued_hints_and_does_not_replay_them() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    for _ in 0..3 {
+        runtime
+            .enqueue(source(), identity.clone(), Want::Text)
+            .unwrap();
+    }
+    assert_eq!(runtime.accounts().queued, 3);
+
+    runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    assert_eq!(runtime.accounts().queued, 0);
+    assert_eq!(runtime.accounts().discarded, 3);
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+
+    runtime.resume().unwrap();
+    assert!(runtime.step().is_none());
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn stall_blocks_acknowledgment_until_quiesced() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Submitted(_)
+    ));
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.accounts().in_flight, 1);
+
+    let epoch = runtime.begin_pause();
+    assert_eq!(runtime.poll_pause(), PausePoll::Pending { epoch });
+    runtime.sink_mut().release_stall();
+    assert_eq!(runtime.poll_pause(), PausePoll::Acknowledged { epoch });
+    assert_eq!(runtime.sink().revoked_count(), 1);
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn a_commit_that_finishes_before_the_barrier_may_remain() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Submitted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    assert!(runtime.sink_mut().complete(&id));
+    runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    assert_eq!(runtime.sink().count(), 1);
+}
+
+#[test]
+fn sink_failure_is_not_a_successful_pause() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().fail_pause_persist();
+    let epoch = runtime.begin_pause();
+    assert_eq!(
+        runtime.poll_pause(),
+        PausePoll::Failed {
+            epoch,
+            reason: PauseFailure::SinkFailed,
+        }
+    );
+    assert!(runtime.sink().paused_flag().is_none());
+}
+
+#[test]
+fn abandoning_a_stalled_barrier_is_not_a_successful_pause() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    runtime.capture(&source(), &identity, Want::Text);
+    let epoch = runtime.begin_pause();
+    assert_eq!(runtime.poll_pause(), PausePoll::Pending { epoch });
+    assert_eq!(
+        runtime.abandon_pause(),
+        PausePoll::Failed {
+            epoch,
+            reason: PauseFailure::NotQuiesced,
+        }
+    );
+    assert!(runtime.sink().paused_flag().is_none());
+}
+
+#[test]
+fn a_full_data_queue_cannot_block_pause() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    for _ in 0..MAX_HINTS {
+        runtime
+            .enqueue(source(), identity.clone(), Want::Text)
+            .unwrap();
+    }
+    assert_eq!(
+        runtime.enqueue(source(), identity.clone(), Want::Text),
+        Err(GapReason::QueueFull)
+    );
+    assert_eq!(runtime.accounts().queue_full, 1);
+    runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    assert_eq!(runtime.accounts().queued, 0);
+    assert_eq!(runtime.accounts().discarded, MAX_HINTS as u64);
+}
+
+#[test]
+fn queued_plus_in_flight_bytes_are_reserved_together() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .adapter_mut()
+        .set_payload_len(MAX_CANDIDATE_BYTES / 2 + 1);
+    runtime.sink_mut().stall(true);
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Submitted(_)
+    ));
+    assert!(runtime.accounts().reserved_bytes > MAX_CANDIDATE_BYTES / 2);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+    assert_eq!(runtime.accounts().in_flight, 1);
+}
+
+#[test]
+fn text_in_flight_cap_counts_accepted_work() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    for _ in 0..MAX_TEXT_IN_FLIGHT {
+        assert!(matches!(
+            runtime.capture(&source(), &identity, Want::Text),
+            CaptureOutcome::Submitted(_)
+        ));
+    }
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.accounts().in_flight, MAX_TEXT_IN_FLIGHT);
+    runtime.begin_pause();
+    runtime.sink_mut().release_stall();
+    assert!(ack(runtime.poll_pause()));
+}
+
+#[test]
+fn randomized_lifecycles_obey_the_pause_contract() {
+    const SEED: u64 = 0x43_B2;
+    const N: u32 = 2_000;
+    let mut rng = XorShift(SEED);
+    let mut acked = 0u32;
+    let mut stalled = 0u32;
+    let mut failed = 0u32;
+    let mut queue_full = 0u32;
+    let mut late_after_ack = 0u32;
+
+    for scenario in 0..N {
+        let identity = notes("w1");
+        let mut runtime = ready(&identity);
+        runtime
+            .gate_mut()
+            .enroll(source(), identity.clone(), epoch(7));
+        let mut model = Model::default();
+        for _ in 0..12 {
+            match rng.pick(8) {
+                0 => {
+                    if runtime
+                        .enqueue(source(), identity.clone(), Want::Text)
+                        .is_err()
+                    {
+                        queue_full += 1;
+                    }
+                }
+                1 => {
+                    runtime.step();
+                }
+                2 => {
+                    if rng.pick(4) == 0 {
+                        runtime.adapter_mut().hold_next();
+                    }
+                    if rng.pick(5) == 0 {
+                        runtime.sink_mut().stall(true);
+                    }
+                    let _ = runtime.capture(&source(), &identity, Want::Text);
+                }
+                3 => {
+                    if matches!(model.pause, ModelPause::Running) {
+                        if runtime.sink().in_flight_count() > 0 {
+                            stalled += 1;
+                        }
+                        runtime.begin_pause();
+                        model.pause = ModelPause::Draining;
+                    }
+                }
+                4 => match runtime.poll_pause() {
+                    PausePoll::Acknowledged { epoch } => {
+                        if !matches!(model.pause, ModelPause::Acknowledged { .. }) {
+                            acked += 1;
+                            model.retained_at_ack = runtime.sink().count();
+                            model.pause = ModelPause::Acknowledged { epoch };
+                        }
+                    }
+                    PausePoll::Failed { .. } => {
+                        failed += 1;
+                        model.pause = ModelPause::Failed;
+                    }
+                    PausePoll::Pending { .. } | PausePoll::Idle => {}
+                },
+                5 => {
+                    runtime.sink_mut().release_stall();
+                    if let Some(id) = runtime.sink().in_flight_ids().next().cloned() {
+                        let _ = runtime.sink_mut().complete(&id);
+                    }
+                }
+                6 => match runtime.late_callback() {
+                    CaptureOutcome::Submitted(_) => {
+                        if matches!(model.pause, ModelPause::Acknowledged { .. }) {
+                            panic!("scenario {scenario}: late retain after ack");
+                        }
+                    }
+                    CaptureOutcome::Denied(_) | CaptureOutcome::Gap(_) | CaptureOutcome::Held => {
+                        if matches!(model.pause, ModelPause::Acknowledged { .. }) {
+                            late_after_ack += 1;
+                        }
+                    }
+                },
+                7 => {
+                    let draining = matches!(model.pause, ModelPause::Draining);
+                    match runtime.abandon_pause() {
+                        PausePoll::Failed {
+                            reason: PauseFailure::NotQuiesced,
+                            ..
+                        } => {
+                            failed += 1;
+                            if matches!(model.pause, ModelPause::Draining) {
+                                model.pause = ModelPause::Failed;
+                            }
+                        }
+                        PausePoll::Acknowledged { .. } if draining => {
+                            panic!("scenario {scenario}: abandon became ack");
+                        }
+                        _ => {}
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        check_oracle(&runtime, &model, scenario);
+    }
+
+    assert!(acked >= 50, "acked={acked}");
+    assert!(stalled >= 10, "stalled={stalled}");
+    assert!(failed >= 10, "failed={failed}");
+    assert!(queue_full >= 10, "queue_full={queue_full}");
+    assert!(late_after_ack >= 5, "late_after_ack={late_after_ack}");
+}
+
+fn check_oracle(runtime: &CaptureRuntime, model: &Model, scenario: u32) {
+    match model.pause {
+        ModelPause::Acknowledged { epoch } => {
+            assert_eq!(
+                runtime.sink().paused_flag(),
+                Some(epoch),
+                "scenario {scenario}: ack without persist"
+            );
+            for retained in runtime.sink().retained().iter().skip(model.retained_at_ack) {
+                assert!(
+                    retained.epochs.policy > epoch,
+                    "scenario {scenario}: old-epoch commit after ack"
+                );
+            }
+        }
+        ModelPause::Failed => {
+            assert!(
+                runtime.sink().paused_flag().is_none(),
+                "scenario {scenario}: failed pause persisted"
+            );
+        }
+        ModelPause::Draining | ModelPause::Running => {}
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum ModelPause {
+    #[default]
+    Running,
+    Draining,
+    Acknowledged {
+        epoch: fatfish_spikes::policy::epoch::PolicyEpoch,
+    },
+    Failed,
+}
+
+#[derive(Default)]
+struct Model {
+    pause: ModelPause,
+    retained_at_ack: usize,
+}
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn pick(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
