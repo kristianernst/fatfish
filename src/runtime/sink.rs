@@ -1,12 +1,13 @@
 //! In-memory journal stand-in. Bytes stay in process; nothing is written to
-//! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3.
+//! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3. The
+//! pause barrier waits on [`TestSink::quiesced`], never on a wall clock.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
 
-use crate::policy::epoch::Epochs;
+use crate::policy::epoch::{Epochs, PolicyEpoch};
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{
-    BootId, DeviceId, GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+    GapReason, GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
@@ -65,9 +66,41 @@ impl Drop for Retained {
     }
 }
 
+struct InFlight {
+    workspace: WorkspaceId,
+    source: SourceId,
+    identity: SourceIdentity,
+    epochs: Epochs,
+    grants: Vec<GrantId>,
+    retention: RetentionClass,
+    encoding: &'static str,
+    projection_version: &'static str,
+    keyed_digest: [u8; 32],
+    wall_start_utc: String,
+    wall_end_utc: String,
+    monotonic_start_ns: u64,
+    monotonic_end_ns: u64,
+    bytes: Vec<u8>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
 #[derive(Default)]
 pub struct TestSink {
+    in_flight: BTreeMap<SubmissionId, InFlight>,
     retained: Vec<Retained>,
+    stall: bool,
+    fail_write: bool,
+    fail_pause: bool,
+    revoke_at: Option<PolicyEpoch>,
+    paused_flag: Option<PolicyEpoch>,
+    open_txn: bool,
+    revoked: u64,
+    write_failed: u64,
 }
 
 impl TestSink {
@@ -75,13 +108,32 @@ impl TestSink {
         Self::default()
     }
 
-    /// Accept and commit in one step. B2 replaces this with an accept that can
-    /// stall, fail, or wait for `quiesced`. The caller supplies `submission.id`.
-    pub fn submit(&mut self, mut submission: Submission) -> SubmissionId {
+    pub fn stall(&mut self, stall: bool) {
+        self.stall = stall;
+    }
+
+    pub fn fail_next_write(&mut self) {
+        self.fail_write = true;
+    }
+
+    pub fn fail_pause_persist(&mut self) {
+        self.fail_pause = true;
+    }
+
+    /// Accept. Commit immediately unless stalled. A write failure is not a
+    /// commit, and the runtime still owns the bytes on that path only when
+    /// we reject before accept — here the failure is after accept, so we
+    /// drop them. The caller supplies `submission.id`.
+    pub fn submit(&mut self, mut submission: Submission) -> Result<SubmissionId, GapReason> {
+        if self.fail_write {
+            self.fail_write = false;
+            self.write_failed += 1;
+            submission.bytes.zeroize();
+            return Err(GapReason::StorageBlocked);
+        }
         let id = submission.id;
         let bytes = std::mem::take(&mut submission.bytes);
-        self.retained.push(Retained {
-            id: id.clone(),
+        let flight = InFlight {
             workspace: submission.workspace,
             source: submission.source,
             identity: submission.identity,
@@ -99,8 +151,98 @@ impl TestSink {
             monotonic_start_ns: submission.monotonic_start_ns,
             monotonic_end_ns: submission.monotonic_end_ns,
             bytes,
-        });
-        id
+        };
+        if self.stall {
+            self.in_flight.insert(id.clone(), flight);
+            return Ok(id);
+        }
+        self.commit(id.clone(), flight);
+        Ok(id)
+    }
+
+    pub fn complete(&mut self, id: &SubmissionId) -> bool {
+        let Some(flight) = self.in_flight.remove(id) else {
+            return false;
+        };
+        if self.should_revoke(&flight.epochs) {
+            self.revoked += 1;
+            return false;
+        }
+        self.open_txn = true;
+        self.commit(id.clone(), flight);
+        self.open_txn = false;
+        true
+    }
+
+    pub fn fail(&mut self, id: &SubmissionId) -> bool {
+        match self.in_flight.remove(id) {
+            Some(_) => {
+                self.write_failed += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Short-circuit accepted work at or below `epoch` to `revoked_in_flight`
+    /// unless the sink is stalled — then the revoke waits for
+    /// [`Self::release_stall`].
+    pub fn request_revoke_at_or_below(&mut self, epoch: PolicyEpoch) {
+        self.revoke_at = Some(epoch);
+        if !self.stall {
+            self.apply_revokes();
+        }
+    }
+
+    pub fn release_stall(&mut self) {
+        self.stall = false;
+        self.apply_revokes();
+    }
+
+    /// No accepted submission at or below `epoch` is still in flight, and the
+    /// writer holds no open transaction (`journal-handoff.md` §5).
+    pub fn quiesced(&self, epoch: PolicyEpoch) -> bool {
+        !self.open_txn
+            && self
+                .in_flight
+                .values()
+                .all(|flight| flight.epochs.policy > epoch)
+    }
+
+    pub fn persist_pause(&mut self, epoch: PolicyEpoch) -> Result<(), GapReason> {
+        if self.fail_pause {
+            self.fail_pause = false;
+            return Err(GapReason::StorageBlocked);
+        }
+        self.paused_flag = Some(epoch);
+        Ok(())
+    }
+
+    pub fn paused_flag(&self) -> Option<PolicyEpoch> {
+        self.paused_flag
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn in_flight_ids(&self) -> impl Iterator<Item = &SubmissionId> {
+        self.in_flight.keys()
+    }
+
+    pub fn in_flight_bytes(&self) -> usize {
+        self.in_flight
+            .values()
+            .map(|flight| flight.bytes.len())
+            .sum()
+    }
+
+    pub fn revoked_count(&self) -> u64 {
+        self.revoked
+    }
+
+    pub fn write_failed_count(&self) -> u64 {
+        self.write_failed
     }
 
     pub fn count(&self) -> usize {
@@ -113,6 +255,45 @@ impl TestSink {
 
     pub fn is_empty(&self) -> bool {
         self.retained.is_empty()
+    }
+
+    fn should_revoke(&self, epochs: &Epochs) -> bool {
+        self.revoke_at.is_some_and(|paused| epochs.policy <= paused)
+    }
+
+    fn apply_revokes(&mut self) {
+        let ids: Vec<SubmissionId> = self
+            .in_flight
+            .iter()
+            .filter(|(_, flight)| self.should_revoke(&flight.epochs))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.in_flight.remove(&id);
+            self.revoked += 1;
+        }
+    }
+
+    fn commit(&mut self, id: SubmissionId, mut flight: InFlight) {
+        let bytes = std::mem::take(&mut flight.bytes);
+        let grants = std::mem::take(&mut flight.grants);
+        self.retained.push(Retained {
+            id,
+            workspace: flight.workspace.clone(),
+            source: flight.source.clone(),
+            identity: flight.identity,
+            epochs: flight.epochs,
+            grants,
+            retention: flight.retention,
+            encoding: flight.encoding,
+            projection_version: flight.projection_version,
+            keyed_digest: flight.keyed_digest,
+            wall_start_utc: flight.wall_start_utc,
+            wall_end_utc: flight.wall_end_utc,
+            monotonic_start_ns: flight.monotonic_start_ns,
+            monotonic_end_ns: flight.monotonic_end_ns,
+            bytes,
+        });
     }
 }
 

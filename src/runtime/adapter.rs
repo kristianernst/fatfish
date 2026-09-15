@@ -29,10 +29,17 @@ pub fn approved_text(text: &str) -> Vec<u8> {
 }
 
 impl Candidate {
-    fn synthetic(identity: SourceIdentity) -> Self {
+    pub(super) fn synthetic(identity: SourceIdentity) -> Self {
         Self {
             identity,
             bytes: approved_text("synthetic"),
+        }
+    }
+
+    fn sized(identity: SourceIdentity, len: usize) -> Self {
+        Self {
+            identity,
+            bytes: vec![b's'; len],
         }
     }
 
@@ -71,6 +78,7 @@ pub struct FakeAdapter {
     resolved: Option<SourceIdentity>,
     next: Next,
     held: Option<Candidate>,
+    payload_len: Option<usize>,
 }
 
 impl FakeAdapter {
@@ -97,6 +105,15 @@ impl FakeAdapter {
         self.next = Next::Fail;
     }
 
+    pub fn set_payload_len(&mut self, len: usize) {
+        self.payload_len = Some(len);
+    }
+
+    pub fn payload_len(&self) -> usize {
+        self.payload_len
+            .unwrap_or_else(|| approved_text("synthetic").len())
+    }
+
     pub fn acquire_count(&self) -> u64 {
         self.acquires
     }
@@ -109,13 +126,21 @@ impl FakeAdapter {
         };
         let next = self.next;
         self.next = Next::Immediate;
+        let candidate = self.candidate(identity);
         match next {
             Next::Fail => AcquireStart::Failed,
             Next::Hold => {
-                self.held = Some(Candidate::synthetic(identity));
+                self.held = Some(candidate);
                 AcquireStart::Held
             }
-            Next::Immediate => AcquireStart::Delivered(Candidate::synthetic(identity)),
+            Next::Immediate => AcquireStart::Delivered(candidate),
+        }
+    }
+
+    fn candidate(&self, identity: SourceIdentity) -> Candidate {
+        match self.payload_len {
+            Some(len) => Candidate::sized(identity, len),
+            None => Candidate::synthetic(identity),
         }
     }
 
