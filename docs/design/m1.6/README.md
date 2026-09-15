@@ -13,19 +13,19 @@ The eleven product screens replace the previous presentation boards. There are n
 
 | Screen | Review copy | What to inspect |
 |---|---|---|
-| Browse | [JPEG](artifacts/01-browse.jpg) | Fixed minute ranges, up to three app icons, exhaustive +K and an honest gap |
-| Context | [JPEG](artifacts/02-context.jpg) | Full-left spine; stacked Chrome/Notes context, complete five-app list and retained crop |
-| Details | [JPEG](artifacts/03-details.jpg) | One Chrome capture expanded: six text roles, quality, grants, expiry and quiet adapter |
-| Share | [JPEG](artifacts/04-share.jpg) | Selected message and exact 58-character outgoing preview |
-| Paused / Forget | [JPEG](artifacts/05-paused-forget.jpg) | Acknowledged pause and one-capture deletion scope |
-| Search | [JPEG](artifacts/06-search.jpg) | One scoped exact-phrase result, using retained text |
-| File export | [JPEG](artifacts/07-file-export.jpg) | The reviewed file path before explicit Export |
-| Capture menu | [JPEG](artifacts/08-capture-menu.jpg) | Independent capture modes, last capture, blocker and Pause |
-| Storage & memory | [JPEG](artifacts/09-storage-memory.jpg) | Retention presets, store GiB, unavailable usage and collapsed Advanced |
-| Shorter retention | [JPEG](artifacts/10-retention-confirm.jpg) | Counted removal scope and explicit Apply & delete text |
-| Advanced limits | [JPEG](artifacts/11-memory-limits.jpg) | Current fixed limits, disk reserve and diagnostic retention |
+| Browse | [JPEG](artifacts/01-browse.jpg) · [PNG](artifacts/01-browse.png) | Fixed minute ranges, up to three app icons, exhaustive +K and an honest gap |
+| Context | [JPEG](artifacts/02-context.jpg) · [PNG](artifacts/02-context.png) | Full-left spine; stacked Chrome/Notes context, complete five-app list and retained crop |
+| Details | [JPEG](artifacts/03-details.jpg) · [PNG](artifacts/03-details.png) | One Chrome capture expanded: six text roles, quality, grants, expiry and quiet adapter |
+| Share | [JPEG](artifacts/04-share.jpg) · [PNG](artifacts/04-share.png) | Selected message and exact 58-character outgoing preview |
+| Paused / Forget | [JPEG](artifacts/05-paused-forget.jpg) · [PNG](artifacts/05-paused-forget.png) | Acknowledged pause and one-capture deletion scope |
+| Search | [JPEG](artifacts/06-search.jpg) · [PNG](artifacts/06-search.png) | One scoped exact-phrase result, using retained text |
+| File export | [JPEG](artifacts/07-file-export.jpg) · [PNG](artifacts/07-file-export.png) | The reviewed file path before explicit Export |
+| Capture menu | [JPEG](artifacts/08-capture-menu.jpg) · [PNG](artifacts/08-capture-menu.png) | Independent capture modes, last capture, blocker and Pause |
+| Storage & memory | [JPEG](artifacts/09-storage-memory.jpg) · [PNG](artifacts/09-storage-memory.png) | Retention presets, store GiB, unavailable usage and collapsed Advanced |
+| Shorter retention | [JPEG](artifacts/10-retention-confirm.jpg) · [PNG](artifacts/10-retention-confirm.png) | Counted removal scope and explicit Apply & delete text |
+| Advanced limits | [JPEG](artifacts/11-memory-limits.jpg) · [PNG](artifacts/11-memory-limits.png) | Current fixed limits, disk reserve and diagnostic retention |
 
-Lossless Paper exports also preserve the active title bars in [Share](artifacts/04-share.png), [file export](artifacts/07-file-export.png) and [retention confirmation](artifacts/10-retention-confirm.png). Their JPEGs are converted from these same PNG pixels, with a dark matte outside the rounded window corners.
+Every screen includes a lossless Paper PNG. The matching JPEG is converted from those same pixels, with a dark matte outside rounded window corners. Both formats preserve the full title bar; the paused state shows acknowledged Paused / Resume.
 
 ## Product direction
 

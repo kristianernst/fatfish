@@ -26,9 +26,9 @@ The current Paper file is **fatfish — Context · M1.6**: **11 artboards**, **1
 
 Final saved JPEGs were visually reviewed, including the repaired five-app list and Search header. All 11 PDF pages were rendered through macOS PDFKit and reviewed. A second Codex agent reviewed the grouping/preferences contract and the exported screens. This review corrected a hard-denied Terminal sample, device-wide quota wording and near-limit capture behavior before handoff.
 
-**Export regression:** an earlier raster export omitted Pause despite correct nodes; later exports omitted Finder or Search controls. The affected boards were recaptured and the final saved pixels inspected. OCR supplemented visual checks but returned a false empty result for the sparse Search screen. A correct node tree or an earlier screenshot is not treated as proof of the final file. The P2 is addressed by explicit fixed-size title-bar frames plus visible Pause in the final artifacts.
+**Export regression:** earlier raster exports lost controls, rows or title-bar content despite correct Paper nodes. The entire eleven-screen set now uses a single checked path: fresh lossless Paper PNG → JPEG format conversion with a dark matte for transparent corners. Both formats are committed. No missing control is reconstructed or painted into a screenshot. The Paper layout and reviewed PDF are unchanged.
 
-The next head review also flagged the overlay JPEGs. Share, file export and retention confirmation were therefore exported again as lossless Paper PNGs and their JPEGs converted from those same pixels. Both formats are included; Pause is visible at the top right in each, independently confirmed by visual inspection and OCR of the saved JPEGs. The format conversion only supplies a dark matte for transparent corners; it does not add or reconstruct controls. The Paper layout and already-reviewed PDF are unchanged.
+All PNG/JPEG pairs were inspected, with a second reviewer covering screens 05–11. Paused / Forget includes traffic lights, navigation, search, Paused and Resume inside its 1440 × 900 bounds. OCR of the saved JPEG confirms those title-bar labels; the ten active views retain Pause. Sparse Search gives a false empty OCR result, so its header was confirmed visually. Mean absolute JPEG channel error against the matted source PNG is below 0.89 on the 0–255 scale for every screen. A node tree, earlier screenshot or OCR alone is not treated as proof of the final bytes.
 
 ## Grouping and schema proof
 
@@ -58,7 +58,7 @@ shasum -a 256 -c SHA256SUMS.txt
 
 `sh scripts/check.sh` passed: formatting, Clippy, tests, synthetic fixtures and the ad-hoc signed macOS probe build. Capture remains disabled and native gates are not established. Root archive hashes passed unchanged. JSON, schema checks, token agreement, local Markdown links and image/PDF dimensions passed.
 
-The PDF has **11 pages** in screen order. JPEGs retain their actual JPEG encoding. [SHA256SUMS.txt](SHA256SUMS.txt) covers 11 JPEGs, three lossless overlay PNGs, the PDF, three token exports and six display fixtures (**24 files**). Copies in Documents and the three Bobby screenshot destinations match repository bytes. Paths are in the [README](README.md). Scratch proof logs: `/tmp/bra50-groups-check.log`, `/tmp/bra50-groups-verify.log`, `/tmp/bra50-overlay-final-ocr.jsonl`; reference grouping exercise: `/tmp/bra50-time-group-verify.py`.
+The PDF has **11 pages** in screen order. JPEGs retain their actual JPEG encoding. [SHA256SUMS.txt](SHA256SUMS.txt) covers 11 JPEGs, 11 lossless PNGs, the PDF, three token exports and six display fixtures (**32 files**). Copies in Documents and the three Bobby screenshot destinations match repository bytes. Paths are in the [README](README.md). Scratch proof logs: `/tmp/bra50-groups-check.log`, `/tmp/bra50-groups-verify.log`, `/tmp/bra50-all-final-ocr.jsonl`; reference grouping exercise: `/tmp/bra50-time-group-verify.py`.
 
 ## Review gate and limits
 
