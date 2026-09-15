@@ -4,7 +4,7 @@ use fatfish_spikes::policy::admission::{
     DenyReason, ImageCaptureMode, MAX_ENCODED_IMAGE_BYTES, MAX_INPUT_PIXELS, MAX_TEXT_UTF8_BYTES,
     Want,
 };
-use fatfish_spikes::policy::epoch::SourceEpoch;
+use fatfish_spikes::policy::epoch::{PolicyEpoch, SourceEpoch};
 use fatfish_spikes::policy::identity::SourceIdentity;
 use fatfish_spikes::policy::ids::{GapReason, SourceId};
 use fatfish_spikes::policy::scripted::ScriptedGate;
@@ -785,7 +785,7 @@ fn randomized_lifecycles_obey_the_pause_contract() {
                     PausePoll::Acknowledged { epoch } => {
                         if !matches!(model.pause, ModelPause::Acknowledged { .. }) {
                             acked += 1;
-                            model.retained_at_ack = runtime.sink().count();
+                            model.acks.push((epoch, runtime.sink().count()));
                             model.pause = ModelPause::Acknowledged { epoch };
                         }
                     }
@@ -860,6 +860,14 @@ fn randomized_lifecycles_obey_the_pause_contract() {
 }
 
 fn check_oracle(runtime: &CaptureRuntime, model: &Model, scenario: u32) {
+    for (epoch, at) in &model.acks {
+        for retained in runtime.sink().retained().iter().skip(*at) {
+            assert!(
+                retained.epochs.policy > *epoch,
+                "scenario {scenario}: old-epoch commit after ack"
+            );
+        }
+    }
     match model.pause {
         ModelPause::Acknowledged { epoch } => {
             assert_eq!(
@@ -867,20 +875,13 @@ fn check_oracle(runtime: &CaptureRuntime, model: &Model, scenario: u32) {
                 Some(epoch),
                 "scenario {scenario}: ack without persist"
             );
-            for retained in runtime.sink().retained().iter().skip(model.retained_at_ack) {
-                assert!(
-                    retained.epochs.policy > epoch,
-                    "scenario {scenario}: old-epoch commit after ack"
-                );
-            }
         }
-        ModelPause::Failed => {
+        ModelPause::Failed | ModelPause::Draining | ModelPause::Running => {
             assert!(
                 runtime.sink().paused_flag().is_none(),
-                "scenario {scenario}: failed pause persisted"
+                "scenario {scenario}: pause flag set while not acknowledged"
             );
         }
-        ModelPause::Draining | ModelPause::Running => {}
     }
 }
 
@@ -890,7 +891,7 @@ enum ModelPause {
     Running,
     Draining,
     Acknowledged {
-        epoch: fatfish_spikes::policy::epoch::PolicyEpoch,
+        epoch: PolicyEpoch,
     },
     Failed,
 }
@@ -898,7 +899,7 @@ enum ModelPause {
 #[derive(Default)]
 struct Model {
     pause: ModelPause,
-    retained_at_ack: usize,
+    acks: Vec<(PolicyEpoch, usize)>,
 }
 
 struct XorShift(u64);
