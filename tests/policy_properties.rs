@@ -128,9 +128,10 @@ fn expected(scenario: &Scenario) -> Expect {
     if scenario.storage_blocked {
         return Expect::Deny(DenyReason::StorageBlocked);
     }
-    let permitted = match scenario.want {
-        Want::Text => scenario.accessibility,
-        Want::Image(_) => scenario.screen_recording,
+    let permitted = match (&scenario.identity, scenario.want) {
+        (Id::Native(..), Want::Text) => scenario.accessibility,
+        (Id::Browser(..) | Id::Editor(..), Want::Text) => true,
+        (_, Want::Image(_)) => scenario.screen_recording,
     };
     if !permitted {
         return Expect::Deny(DenyReason::PermissionMissing);
@@ -1226,6 +1227,61 @@ fn a_source_that_turns_out_to_be_excluded_loses_its_lease() {
 }
 
 #[test]
+fn a_permission_denial_still_retires_a_changed_source() {
+    let clock = ManualClock::new(0);
+    let mut authority = ready(&text_grant(WORK), &clock);
+    authority.set_permissions(Permissions {
+        accessibility: true,
+        screen_recording: false,
+    });
+    let identity = page("/atlas");
+    let ticket = ticket_for(&mut authority, &identity);
+
+    let private = SourceIdentity::Browser {
+        profile_id: "fixture-profile".to_owned(),
+        tab_id: TABS[0],
+        origin: Origin::parse(WORK).unwrap(),
+        document_id: "document-1".to_owned(),
+        path: "/atlas".to_owned(),
+        private_mode: true,
+    };
+    assert!(matches!(
+        authority.admit(&Request {
+            source: &source(),
+            identity: &private,
+            want: Want::Image(ImageCaptureMode::Reviewed),
+        }),
+        Decision::Deny(DenyReason::PermissionMissing)
+    ));
+    assert_eq!(
+        authority.validate(&ticket, &identity),
+        Err(DenyReason::SourceChanged),
+        "a text lease must not survive the source going private behind an image permission stop"
+    );
+}
+
+#[test]
+fn a_permission_denial_of_the_same_identity_leaves_the_lease() {
+    let clock = ManualClock::new(0);
+    let mut authority = ready(&text_grant(WORK), &clock);
+    authority.set_permissions(Permissions {
+        accessibility: true,
+        screen_recording: false,
+    });
+    let identity = page("/atlas");
+    let ticket = ticket_for(&mut authority, &identity);
+    assert!(matches!(
+        authority.admit(&Request {
+            source: &source(),
+            identity: &identity,
+            want: Want::Image(ImageCaptureMode::Reviewed),
+        }),
+        Decision::Deny(DenyReason::PermissionMissing)
+    ));
+    assert_eq!(authority.validate(&ticket, &identity), Ok(()));
+}
+
+#[test]
 fn blocking_storage_retires_outstanding_leases() {
     let clock = ManualClock::new(0);
     let mut authority = ready(&text_grant(WORK), &clock);
@@ -1574,6 +1630,73 @@ fn a_missing_permission_denies_only_the_modality_that_needs_it() {
     assert!(matches!(
         admit_page(&mut authority, &identity),
         Decision::Deny(DenyReason::PermissionMissing)
+    ));
+}
+
+#[test]
+fn browser_and_editor_text_do_not_need_accessibility() {
+    let clock = ManualClock::new(0);
+    let policy = json!({
+        "schema_version": 1,
+        "capture_enabled": true,
+        "grants": [
+            {
+                "id": "notes",
+                "workspace_id": "personal",
+                "selector": {"kind": "native_app", "bundle_id": NOTES},
+                "text": true,
+                "images": "reviewed_only",
+            },
+            {
+                "id": "work",
+                "workspace_id": "personal",
+                "selector": {"kind": "browser_origin", "origin": WORK},
+                "text": true,
+                "images": "reviewed_only",
+            },
+            {
+                "id": "atlas",
+                "workspace_id": "personal",
+                "selector": {"kind": "editor_root", "workspace_root_id": "atlas"},
+                "text": true,
+            },
+        ],
+    })
+    .to_string();
+    let mut authority = ready(&policy, &clock);
+    authority.set_permissions(Permissions {
+        accessibility: false,
+        screen_recording: true,
+    });
+
+    let native = identity_of(&Id::Native(NOTES, WINDOWS[0]));
+    let browser = page("/atlas");
+    let editor = identity_of(&Id::Editor("atlas", "/atlas/src/main.rs"));
+    let editor_source = SourceId::parse(OTHER_SOURCE).unwrap();
+
+    assert!(matches!(
+        admit_page(&mut authority, &native),
+        Decision::Deny(DenyReason::PermissionMissing)
+    ));
+    assert!(matches!(
+        admit_page(&mut authority, &browser),
+        Decision::Admit(_)
+    ));
+    assert!(matches!(
+        authority.admit(&Request {
+            source: &editor_source,
+            identity: &editor,
+            want: Want::Text,
+        }),
+        Decision::Admit(_)
+    ));
+    assert!(matches!(
+        authority.admit(&Request {
+            source: &source(),
+            identity: &browser,
+            want: Want::Image(ImageCaptureMode::Reviewed),
+        }),
+        Decision::Admit(_)
     ));
 }
 

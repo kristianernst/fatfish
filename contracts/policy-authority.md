@@ -113,7 +113,10 @@ Request { source_id, identity, want: Text | Image(Reviewed | AutomaticNative) }
 
 Evaluation follows §5.2 in order, and the first stop wins: global stop and session state,
 built-in exclusions, workspace assignment, identity validity, explicit deny rules, explicit
-allow rules, then modality restrictions. Where several grants match, the most restrictive
+allow rules, then modality restrictions. The OS permission checked at the global stop is the
+one the adapter uses for that request: Accessibility for native text, Screen Recording for
+any image. Browser and editor text do not require Accessibility; those adapters do not read
+through AX. Where several grants match, the most restrictive
 applicable result wins — capabilities are intersected, never unioned — and every grant that
 had to permit the read is named on the ticket, because `authorization.grant_ids` is an
 array. Grants that disagree about the workspace suppress the capture instead of picking one.
@@ -136,7 +139,9 @@ These refusals run before the source is bound, so they leave no epoch behind to 
 refusal of a source the authority already knows therefore retires that source's generation
 explicitly. Finding out that a window has gone private, that an editor moved to an excluded
 file, or that a buffer no longer has a resource anyone can name are all blocking transitions
-for that source, and §6.1 revokes leases on those.
+for that source, and §6.1 revokes leases on those. A global `permission_missing` stop does
+the same when the presented identity is not the one last bound for that source: the outward
+reason stays `permission_missing`, but the previous generation still ends.
 
 A ticket carries a lease identity, the workspace, the source, the admitted source identity
 in full, the authorizing grants, the epoch triple observed at admission, an `Allowance`, and

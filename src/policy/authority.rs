@@ -13,7 +13,7 @@ use super::clock::Clock;
 use super::document::{CompiledPolicy, PolicyError};
 use super::epoch::{Epochs, PolicyEpoch, SessionEpoch, SourceEpoch};
 use super::identity::SourceIdentity;
-use super::ids::SourceId;
+use super::ids::{SourceId, SourceKind};
 
 /// OS permissions, as last observed. Both default to absent, which denies.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -266,7 +266,11 @@ impl<C: Clock> PolicyAuthority<C> {
 
     /// §5.2 in order. The first stop wins.
     fn evaluate(&mut self, request: &Request<'_>) -> Result<Ticket, DenyReason> {
-        self.global_state(request.want)?;
+        if let Err(reason) = self.global_state(request.identity, request.want) {
+            // A global permission stop skipped bind; a changed identity still retires.
+            self.retire_if_identity_changed(request.source, request.identity);
+            return Err(reason);
+        }
         // Built-in exclusions come before identity validity, as §5.2 orders them.
         // Both answers are deny, but they are recorded under different coarse
         // reasons, and the coverage timeline is built out of those.
@@ -323,7 +327,7 @@ impl<C: Clock> PolicyAuthority<C> {
         self.policy.as_ref().ok_or(DenyReason::NoActivePolicy)
     }
 
-    fn global_state(&self, want: Want) -> Result<(), DenyReason> {
+    fn global_state(&self, identity: &SourceIdentity, want: Want) -> Result<(), DenyReason> {
         if self.exhausted {
             return Err(DenyReason::EpochExhausted);
         }
@@ -339,14 +343,30 @@ impl<C: Clock> PolicyAuthority<C> {
         if self.storage_blocked {
             return Err(DenyReason::StorageBlocked);
         }
-        let permitted = match want {
-            Want::Text => self.permissions.accessibility,
-            Want::Image(_) => self.permissions.screen_recording,
-        };
-        if permitted {
+        if self.os_permission_granted(identity.kind(), want) {
             Ok(())
         } else {
             Err(DenyReason::PermissionMissing)
+        }
+    }
+
+    fn os_permission_granted(&self, kind: SourceKind, want: Want) -> bool {
+        match want {
+            Want::Text => match kind {
+                SourceKind::Native => self.permissions.accessibility,
+                SourceKind::Browser | SourceKind::Editor => true,
+            },
+            Want::Image(_) => self.permissions.screen_recording,
+        }
+    }
+
+    fn retire_if_identity_changed(&mut self, source: &SourceId, identity: &SourceIdentity) {
+        if self
+            .sources
+            .get(source)
+            .is_some_and(|state| state.identity != *identity)
+        {
+            self.source_changed(source);
         }
     }
 
