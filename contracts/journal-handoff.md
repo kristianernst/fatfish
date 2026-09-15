@@ -21,9 +21,11 @@ writer on this path.
 
 ## 1. What a submission carries
 
-A submission is one observation plus at most one payload per modality. The runtime fills
-it; the writer validates it. It is not the persisted envelope, and the two are kept apart
-deliberately.
+A submission is one observation plus its payload handles. A stored payload link is
+identified by `representation_id`; modality is an attribute. M1 admits at most one
+representation per modality as a versioned validator (removable uniqueness), not as
+identity. The runtime fills the submission; the writer validates it. It is not the
+persisted envelope, and the two are kept apart deliberately.
 
 | Field | Filled by | Notes |
 |---|---|---|
@@ -33,9 +35,9 @@ deliberately.
 | `policy_epoch`, `source_epoch`, `session_epoch` | policy authority | Epoch triple observed at admission. The writer rechecks it against live values inside the commit transaction. |
 | `wall_start_utc`, `wall_end_utc`, `monotonic_start_ns`, `monotonic_end_ns` | runtime | Two clock domains, both required; wall time alone cannot order events. |
 | `submitted_metadata` | runtime | The approved projection, minus every writer-allocated field. See below. |
-| payload handles | runtime | Per modality: `modality`, `encoding`, `projection_version`, `keyed_digest`, and the byte buffer. |
+| payload handles | runtime | Per representation: `modality`, `encoding`, `projection_version`, `keyed_digest`, both clock domains, and the byte buffer. |
 | `retention_class` | policy authority | A class, not a date. The writer derives `expires_at_utc`, so retention authority stays in one place. |
-| `observation_id`, `device_sequence`, representation and payload identifiers | **writer** | Allocated or resolved by the writer. A submission carrying any of them is rejected. |
+| `observation_id`, `device_sequence`, representation and payload identifiers, `digest_scheme_version`, `authorization.class` | **writer** | Allocated or resolved by the writer. A submission carrying any of them is rejected. M1 stamps `digest_scheme_version` 1 and `authorization.class` `capture`. |
 
 Never crosses the boundary: the lease or ticket handle itself, rejected candidates, the
 database key, and any value that would let a later reader reconstruct capture authority.
@@ -43,10 +45,11 @@ database key, and any value that would let a later reader reconstruct capture au
 ### Submitted metadata versus the persisted envelope
 
 `observation.schema.json` describes the **persisted** envelope, and it requires fields the
-runtime is not allowed to choose: `observation_id`, `device_sequence`, and each
-representation's `representation_id` and `payload_id`. Submitted metadata is the same
-structure with exactly those fields absent, and with `modality_status` stating what the
-runtime intended rather than what survived.
+runtime is not allowed to choose: `observation_id`, `device_sequence`, each
+representation's `representation_id` and `payload_id`, `digest_scheme_version`, and
+`authorization.class`. Submitted metadata is the same structure with exactly those fields
+absent, and with `modality_status` stating what the runtime intended rather than what
+survived.
 
 The writer validates submitted metadata against the submit shape, admits each modality,
 and then constructs the persisted envelope itself. It allocates `observation_id` and the
@@ -206,3 +209,38 @@ schema or key change never grants capture authority.
 Search ranking and FTS query syntax, the retention scheduler, deletion and forget flows,
 the inspector, export, and cross-device sync. Those are M1.2 and later product work and
 must not be pulled forward into this boundary.
+
+## 8. M1.2 identity, class, clocks, and custodian
+
+These seams belong in the contract before the journal writer is called done. They do not
+add team mode, accounts, sync, or a second authorization class.
+
+**Representation identity.** `observation_payloads` is keyed by
+`(observation_id, representation_id)`. Modality is a column. M1's one-text-plus-one-image
+rule is `observation_payloads_m1_one_per_modality` plus envelope `maxItems: 2`. Drop the
+index (and raise `maxItems`) when a later milestone admits more than one representation of
+the same modality; do not change the primary key to do that.
+
+**Capture class.** The persisted envelope requires `authorization.class = "capture"`. That
+value never implies sync, export, or publish. A later share path is a private observation
+plus a separate publish authorization and a separate artifact.
+
+**Envelope vs relational.** Composite workspace foreign keys already bind sources, payloads,
+and payload links to the observation's workspace. The writer writes the same identity,
+workspace, source, device, boot, submission id, clock domain, class, device sequence, and
+epoch triple into columns and `envelope_json`; SQL CHECKs refuse disagreement.
+
+**Digest scheme.** Payload uniqueness is
+`(workspace_id, modality, projection_version, encoding, digest_scheme_version, keyed_digest)`.
+The MAC key is derived from the store key with domain label
+`fatfish/journal/payload-digest/v{n}` where `n` is `digest_scheme_version`. The MAC input is
+length-prefixed `workspace_id`, modality, `projection_version`, encoding, and payload bytes.
+An unkeyed hash of concatenated fields is not domain separation. M1 stamps scheme version 1.
+
+**Per-representation timing.** `observation_payloads` stores wall start/end, monotonic
+start/end, and `clock_domain_id` for that representation. Fill them from the representation's
+own `time` object. Copying `observation.time` to satisfy NOT NULL is a contract violation
+even when the clocks happen to match.
+
+**Custodian.** `workspaces.owner_principal_id` is an opaque local identifier for the
+custodian of this store. It is not an account, Apple ID, or sync principal.
