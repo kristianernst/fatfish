@@ -3,11 +3,13 @@
 //! pause barrier waits on [`TestSink::quiesced`], never on a wall clock.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::policy::epoch::{Epochs, PolicyEpoch};
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{
-    GapReason, GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+    BootId, DeviceId, GapReason, GrantId, Modality, RetentionClass, SourceId, SubmissionId,
+    WorkspaceId,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
@@ -16,6 +18,8 @@ pub const TEXT_ENCODING: &str = "approved-text-json";
 pub const TEXT_PROJECTION: &str = "synthetic-text/1";
 pub const IMAGE_ENCODING: &str = "image/png";
 pub const IMAGE_PROJECTION: &str = "synthetic-png/1";
+pub const SYNTHETIC_DEVICE: &str = "00000000-0000-4000-8000-000000000001";
+pub const SYNTHETIC_BOOT: &str = "00000000-0000-4000-8000-000000000003";
 
 pub struct Submission {
     pub id: SubmissionId,
@@ -94,6 +98,9 @@ struct InFlight {
     epochs: Epochs,
     grants: Vec<GrantId>,
     retention: RetentionClass,
+    device: DeviceId,
+    boot: BootId,
+    modality: Modality,
     encoding: &'static str,
     projection_version: &'static str,
     keyed_digest: [u8; 32],
@@ -378,6 +385,9 @@ impl TestSink {
             epochs: flight.epochs,
             grants,
             retention: flight.retention,
+            device: flight.device.clone(),
+            boot: flight.boot.clone(),
+            modality: flight.modality,
             encoding: flight.encoding,
             projection_version: flight.projection_version,
             keyed_digest: flight.keyed_digest,
@@ -412,6 +422,9 @@ fn inflight(mut submission: Submission) -> InFlight {
         epochs: submission.epochs,
         grants: submission.grants,
         retention: submission.retention,
+        device: submission.device,
+        boot: submission.boot,
+        modality: submission.modality,
         encoding: submission.encoding,
         projection_version: submission.projection_version,
         keyed_digest: submission.keyed_digest,
