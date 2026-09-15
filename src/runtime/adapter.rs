@@ -29,6 +29,24 @@ pub fn approved_text(text: &str) -> Vec<u8> {
     .expect("approved text json")
 }
 
+pub fn approved_text_utf8_bytes(bytes: &[u8]) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let mut n = 0usize;
+    for block in value.get("blocks")?.as_array()? {
+        n = n.saturating_add(block.get("text")?.as_str()?.len());
+    }
+    Some(n)
+}
+
+/// 1x1 RGB PNG. Default AutomaticNative bytes; `set_payload_len` still wins.
+pub const SYNTHETIC_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x60, 0x60, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0x01, 0xF6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
 impl Candidate {
     pub(super) fn synthetic(identity: SourceIdentity) -> Self {
         Self::from_parts(identity, approved_text("synthetic"), 0)
@@ -81,7 +99,7 @@ pub struct FakeAdapter {
     resolved: Option<SourceIdentity>,
     next: Next,
     held: Option<Candidate>,
-    payload_len: Option<usize>,
+    payload: Option<Vec<u8>>,
     input_pixels: u64,
 }
 
@@ -110,12 +128,23 @@ impl FakeAdapter {
     }
 
     pub fn set_payload_len(&mut self, len: usize) {
-        self.payload_len = Some(len);
+        self.payload = Some(vec![b's'; len]);
+    }
+
+    pub fn set_payload(&mut self, bytes: Vec<u8>) {
+        self.payload = Some(bytes);
     }
 
     pub fn payload_len(&self) -> usize {
-        self.payload_len
-            .unwrap_or_else(|| approved_text("synthetic").len())
+        self.encoded_len(false)
+    }
+
+    pub(super) fn encoded_len(&self, image: bool) -> usize {
+        match &self.payload {
+            Some(bytes) => bytes.len(),
+            None if image => SYNTHETIC_PNG.len(),
+            None => approved_text("synthetic").len(),
+        }
     }
 
     pub fn set_input_pixels(&mut self, pixels: u64) {
@@ -130,7 +159,7 @@ impl FakeAdapter {
         self.acquires
     }
 
-    pub fn acquire(&mut self) -> AcquireStart {
+    pub fn acquire(&mut self, image: bool) -> AcquireStart {
         self.acquires += 1;
         let identity = match self.resolved.clone() {
             Some(identity) => identity,
@@ -138,7 +167,7 @@ impl FakeAdapter {
         };
         let next = self.next;
         self.next = Next::Immediate;
-        let candidate = self.candidate(identity);
+        let candidate = self.candidate(identity, image);
         match next {
             Next::Fail => AcquireStart::Failed,
             Next::Hold => {
@@ -149,9 +178,10 @@ impl FakeAdapter {
         }
     }
 
-    fn candidate(&self, identity: SourceIdentity) -> Candidate {
-        let bytes = match self.payload_len {
-            Some(len) => vec![b's'; len],
+    fn candidate(&self, identity: SourceIdentity, image: bool) -> Candidate {
+        let bytes = match &self.payload {
+            Some(bytes) => bytes.clone(),
+            None if image => SYNTHETIC_PNG.to_vec(),
             None => approved_text("synthetic"),
         };
         Candidate::from_parts(identity, bytes, self.input_pixels)
