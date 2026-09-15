@@ -182,7 +182,10 @@ impl ScriptedGate {
         if !self.session_verified {
             return Err(DenyReason::SessionUnverified);
         }
-        if epochs.policy != self.policy_epoch || epochs.session != self.session_epoch {
+        if epochs.session != self.session_epoch {
+            return Err(DenyReason::SessionUnverified);
+        }
+        if epochs.policy != self.policy_epoch {
             return Err(DenyReason::EpochChanged);
         }
         match self.sources.get(source) {
