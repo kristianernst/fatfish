@@ -8,11 +8,11 @@ use std::io::Read;
 
 use crate::policy::admission::{Decision, DenyReason, Request, Ticket, Want};
 use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::{GapReason, SourceId, SubmissionId};
+use crate::policy::ids::{GapReason, Modality, SourceId, SubmissionId};
 use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter};
-use self::sink::{Submission, TestSink};
+use self::sink::{Submission, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest};
 
 pub mod adapter;
 pub mod sink;
@@ -151,14 +151,21 @@ impl CaptureRuntime {
             return CaptureOutcome::Denied(reason);
         }
         let id = mint_submission_id();
+        let workspace = ticket.workspace().clone();
+        let bytes = candidate.into_bytes();
+        let keyed_digest = payload_digest(&workspace, Modality::Text, TEXT_ENCODING, &bytes);
         CaptureOutcome::Submitted(self.sink.submit(Submission {
             id,
-            workspace: ticket.workspace().clone(),
+            workspace,
             source: ticket.source().clone(),
+            identity: ticket.identity().clone(),
             epochs: ticket.epochs(),
             grants: ticket.grants().to_vec(),
             retention: ticket.allowance().retention_class(),
-            bytes: candidate.into_bytes(),
+            encoding: TEXT_ENCODING,
+            projection_version: TEXT_PROJECTION,
+            keyed_digest,
+            bytes,
         }))
     }
 }

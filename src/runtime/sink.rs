@@ -2,16 +2,25 @@
 //! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3.
 
 use crate::policy::epoch::Epochs;
-use crate::policy::ids::{GrantId, RetentionClass, SourceId, SubmissionId, WorkspaceId};
+use crate::policy::identity::SourceIdentity;
+use crate::policy::ids::{GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
+
+pub const TEXT_ENCODING: &str = "approved-text-json";
+pub const TEXT_PROJECTION: &str = "synthetic-text/1";
 
 pub struct Submission {
     pub id: SubmissionId,
     pub workspace: WorkspaceId,
     pub source: SourceId,
+    pub identity: SourceIdentity,
     pub epochs: Epochs,
     pub grants: Vec<GrantId>,
     pub retention: RetentionClass,
+    pub encoding: &'static str,
+    pub projection_version: &'static str,
+    pub keyed_digest: [u8; 32],
     pub bytes: Vec<u8>,
 }
 
@@ -20,9 +29,13 @@ pub struct Retained {
     pub id: SubmissionId,
     pub workspace: WorkspaceId,
     pub source: SourceId,
+    pub identity: SourceIdentity,
     pub epochs: Epochs,
     pub grants: Vec<GrantId>,
     pub retention: RetentionClass,
+    pub encoding: &'static str,
+    pub projection_version: &'static str,
+    pub keyed_digest: [u8; 32],
     pub bytes: Vec<u8>,
 }
 
@@ -51,9 +64,13 @@ impl TestSink {
             id: id.clone(),
             workspace: submission.workspace,
             source: submission.source,
+            identity: submission.identity,
             epochs: submission.epochs,
             grants: submission.grants,
             retention: submission.retention,
+            encoding: submission.encoding,
+            projection_version: submission.projection_version,
+            keyed_digest: submission.keyed_digest,
             bytes,
         });
         id
@@ -70,4 +87,26 @@ impl TestSink {
     pub fn is_empty(&self) -> bool {
         self.retained.is_empty()
     }
+}
+
+/// Scope-local 32-byte digest for the synthetic sink. M1.2 owns the keyed
+/// hash; this keeps the handle shape without a store key.
+pub fn payload_digest(
+    workspace: &WorkspaceId,
+    modality: Modality,
+    encoding: &str,
+    bytes: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(workspace.as_str().as_bytes());
+    hasher.update([0]);
+    hasher.update(match modality {
+        Modality::Text => b"text".as_slice(),
+        Modality::Image => b"image".as_slice(),
+    });
+    hasher.update([0]);
+    hasher.update(encoding.as_bytes());
+    hasher.update([0]);
+    hasher.update(bytes);
+    hasher.finalize().into()
 }
