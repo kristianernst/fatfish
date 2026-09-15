@@ -1,6 +1,6 @@
 # Specification reading copies
 
-This directory is the frozen M1 handoff (specification HTML/MD/PDF and original checksums). Do not put living contracts, plans, reflections, or oracle packages here.
+This directory is the frozen M1 handoff (specification HTML/MD/PDF and original checksums). Do not put living contracts, plans, reflections, or oracle packages here. Superseded archived filenames stay as historical pointers (`codex-workflow.md`); living rules are `AGENTS.md` and `.agents/skills/`.
 
 Living trees stay outside this archive:
 
