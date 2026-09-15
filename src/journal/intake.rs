@@ -61,8 +61,12 @@ impl Journal {
         {
             return Err(invalid);
         }
-        self.check_scope(&submission.workspace, &submission.source, &m["source"])
-            .map_err(|_| GapReason::SourceChanged)?;
+        if !self
+            .check_scope(&submission.workspace, &submission.source, &m["source"])
+            .map_err(|_| GapReason::StorageBlocked)?
+        {
+            return Err(GapReason::SourceChanged);
+        }
         if submission.payloads.len() > 2
             || (submission.payloads.len() == 2
                 && submission.payloads[0].modality == submission.payloads[1].modality)

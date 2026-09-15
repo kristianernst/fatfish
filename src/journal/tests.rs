@@ -365,11 +365,30 @@ fn png_metadata_and_trailing_bytes_are_rejected_before_storage() {
         let mut s = submitted(&j, CANARY, "personal", DATE, true);
         register(&mut j, &s);
         if extra == b"tEXt" {
-            // A metadata chunk inserted before IEND; decoder validity is not the privacy oracle.
-            let n = s.payloads[1].bytes.len() - 12;
-            s.payloads[1]
-                .bytes
-                .splice(n..n, [0, 0, 0, 0, b't', b'E', b'X', b't', 0, 0, 0, 0]);
+            let decoder = png::Decoder::new(std::io::Cursor::new(&s.payloads[1].bytes[..]));
+            let mut reader = decoder.read_info().unwrap();
+            let mut pixels = Zeroizing::new(vec![0; reader.output_buffer_size().unwrap()]);
+            let frame = reader.next_frame(&mut pixels).unwrap();
+            let mut encoded = Vec::new();
+            let mut encoder = png::Encoder::new(&mut encoded, frame.width, frame.height);
+            encoder.set_color(frame.color_type);
+            encoder.set_depth(frame.bit_depth);
+            encoder
+                .add_text_chunk("Comment".into(), "metadata-canary".into())
+                .unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&pixels[..frame.buffer_size()])
+                .unwrap();
+            writer.finish().unwrap();
+            // This is a decodable image with a valid CRC, rejected for its metadata.
+            let mut reader = png::Decoder::new(std::io::Cursor::new(&encoded))
+                .read_info()
+                .unwrap();
+            assert_eq!(reader.info().uncompressed_latin1_text.len(), 1);
+            reader.next_frame(&mut pixels).unwrap();
+            reader.finish().unwrap();
+            s.payloads[1].bytes = Zeroizing::new(encoded);
         } else {
             s.payloads[1].bytes.extend_from_slice(extra);
         }
@@ -377,7 +396,14 @@ fn png_metadata_and_trailing_bytes_are_rejected_before_storage() {
         s.payloads[1].keyed_digest = j.digest(&s.workspace, &s.payloads[1]);
         commit(&mut j, s);
     }
+    let rows = j.timeline(&workspace(), 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.text.is_some() && row.envelope["modality_status"]["image"] == "failed")
+    );
     assert_eq!(j.inspect(&workspace()).unwrap().image_payloads, 0);
+    scan_encrypted(&f.directory, b"metadata-canary");
 }
 
 #[test]
@@ -455,6 +481,87 @@ fn forget_is_scoped_and_cancels_pending_work_before_deletion() {
     assert!(j.search(&workspace(), CANARY, 10).unwrap().is_empty());
     drop(j);
     assert!(f.reopen().timeline(&workspace(), 10).unwrap().is_empty());
+}
+
+#[test]
+fn intake_read_failures_are_retryable_storage_failures() {
+    for fault in ["sources", "observations", "json"] {
+        let f = Fixture::new();
+        let mut j = f.create();
+        let s = submitted(&j, CANARY, "personal", DATE, false);
+        register(&mut j, &s);
+        let id = s.id.clone();
+        let approved = Zeroizing::new(serde_json::to_string(&s.metadata["source"]).unwrap());
+        if fault != "json" {
+            j.db.execute(
+                &format!("ALTER TABLE {fault} RENAME TO unavailable_table"),
+                &[],
+            )
+            .unwrap();
+        } else {
+            j.db.execute("PRAGMA ignore_check_constraints=ON", &[])
+                .unwrap();
+            j.db.execute(
+                "UPDATE sources SET approved_identity_json='invalid-json'",
+                &[],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            j.accept(s, &allow),
+            Acceptance::Terminal(Outcome::WriteFailed)
+        );
+        assert_eq!(j.write_failed_count(), 1);
+        assert_eq!(j.in_flight_count(), 0);
+        assert_eq!(j.in_flight_bytes(), 0);
+        assert!(j.commit_accepted(&id, &allow).is_none());
+        if fault != "json" {
+            j.db.execute(
+                &format!("ALTER TABLE unavailable_table RENAME TO {fault}"),
+                &[],
+            )
+            .unwrap();
+        } else {
+            j.db.execute(
+                "UPDATE sources SET approved_identity_json=?1",
+                &[Param::Text(&approved)],
+            )
+            .unwrap();
+            j.db.execute("PRAGMA ignore_check_constraints=OFF", &[])
+                .unwrap();
+        }
+        for table in ["observations", "payloads", "text_search", "coverage_gaps"] {
+            assert_eq!(count(&j, table), 0);
+        }
+        let mut retry = submitted(&j, CANARY, "personal", DATE, false);
+        retry.id = id;
+        retry.metadata["adapter"]["submission_id"] = json!(retry.id.as_str());
+        assert_eq!(commit(&mut j, retry).1, 1);
+        assert_eq!(count(&j, "observations"), 1);
+    }
+}
+
+#[test]
+fn missing_or_mismatched_scope_stays_a_source_rejection() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    j.persist_resume().unwrap();
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    assert_eq!(
+        j.accept(s, &allow),
+        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SourceChanged))
+    );
+    let mut s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    s.metadata["source"]["approved_label"] = json!("different-approved-source");
+    assert_eq!(
+        j.accept(s, &allow),
+        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SourceChanged))
+    );
+    assert_eq!(j.write_failed_count(), 0);
+    assert_eq!(j.in_flight_bytes(), 0);
+    assert_eq!(count(&j, "observations"), 0);
+    assert_eq!(count(&j, "coverage_gaps"), 2);
 }
 
 #[test]
@@ -791,6 +898,7 @@ fn quota_pressure_suppresses_optional_image_before_permitted_text() {
     let mut j = f.create();
     let s = submitted(&j, CANARY, "personal", DATE, true);
     register(&mut j, &s);
+    j.checkpoint().unwrap();
     let text_bytes = s.payloads[0].bytes.len() as u64;
     let budget = 1024 * 1024 + text_bytes * 4 + 1024;
     let padding = File::create(f.directory.join("quota.padding")).unwrap();
@@ -802,6 +910,51 @@ fn quota_pressure_suppresses_optional_image_before_permitted_text() {
     assert!(rows[0].envelope["modality_status"]["image"] == "suppressed");
     assert!(rows[0].text.is_some());
     assert_eq!(j.inspect(&workspace()).unwrap().image_payloads, 0);
+}
+
+#[test]
+fn quota_pressure_reclaims_expiry_and_wal_before_suppressing_images() {
+    for expired in [false, true] {
+        let f = Fixture::new();
+        let mut j = f.create();
+        let old = submitted(&j, "old-synthetic-text", "personal", DATE, false);
+        register(&mut j, &old);
+        commit(&mut j, old);
+        let s = submitted(&j, CANARY, "personal", DATE, true);
+        register(&mut j, &s);
+        j.checkpoint().unwrap();
+        if expired {
+            j.db.execute(
+                "UPDATE observation_payloads SET expires_at_utc='2026-09-14T00:00:00.000000000Z'",
+                &[],
+            )
+            .unwrap();
+        }
+        // Repeated updates leave reclaimable WAL without growing the main database.
+        for _ in 0..32 {
+            j.db.execute(
+                "UPDATE journal_maintenance SET cleanup_pending=1-cleanup_pending WHERE singleton=1",
+                &[],
+            ).unwrap();
+        }
+        let budget = 1024 * 1024 + s.payloads[0].bytes.len() as u64 * 4 + 1024;
+        let padding = File::create(f.directory.join("quota.padding")).unwrap();
+        padding
+            .set_len(STORE_QUOTA - directory_bytes(&f.directory).unwrap() - budget)
+            .unwrap();
+        assert!(!j.payload_budget(s.byte_len() as u64).unwrap());
+        let id = s.id.clone();
+        assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
+        assert_eq!(j.pending[&id].payloads.len(), 2);
+        assert_eq!(count(&j, "payloads"), if expired { 0 } else { 1 });
+        assert!(matches!(
+            j.commit_accepted(&id, &allow),
+            Some(Outcome::Committed { .. })
+        ));
+        let rows = j.timeline(&workspace(), 10).unwrap();
+        assert!(rows[0].text.is_some());
+        assert_eq!(rows[0].image_availability, "retained");
+    }
 }
 
 #[test]

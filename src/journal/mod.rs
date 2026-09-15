@@ -167,13 +167,19 @@ impl Journal {
             )?;
             self.db.execute("INSERT INTO sources VALUES(?1,?2,?3,?4) ON CONFLICT(source_id) DO UPDATE SET approved_identity_json=excluded.approved_identity_json WHERE sources.workspace_id=excluded.workspace_id AND sources.kind=excluded.kind",
                 &[Param::Text(source.as_str()), Param::Text(workspace.as_str()), Param::Text(kind), Param::Text(&encoded)])?;
-            self.check_scope(workspace, source, approved_source)
+            self.check_scope(workspace, source, approved_source)?
+                .then_some(())
+                .ok_or_else(|| "journal_scope_mismatch".into())
         })
     }
 
     pub fn accept(&mut self, mut submission: JournalSubmission, live: Live<'_>) -> Acceptance {
         let checked = self.validate_submission(&mut submission, live);
         if let Err(reason) = checked {
+            if reason == GapReason::StorageBlocked {
+                self.write_failed += 1;
+                return Acceptance::Terminal(Outcome::WriteFailed);
+            }
             // Rejected metadata is never used as the content of a gap.
             self.record_gap(&submission, reason);
             return Acceptance::Terminal(Outcome::RejectedBeforeAccept(reason));
@@ -182,14 +188,24 @@ impl Journal {
             Ok(Some(id)) => {
                 return Acceptance::Terminal(Outcome::Superseded { observation_id: id });
             }
-            Err(_) => return Acceptance::Terminal(Outcome::WriteFailed),
+            Err(_) => {
+                self.write_failed += 1;
+                return Acceptance::Terminal(Outcome::WriteFailed);
+            }
             Ok(None) => {}
         }
-        if submission.payloads.len() == 2
-            && !self
-                .payload_budget(submission.byte_len() as u64)
-                .unwrap_or(false)
-        {
+        let image_fits = if submission.payloads.len() == 2 {
+            match self.payload_budget_after_cleanup(submission.byte_len() as u64) {
+                Ok(fits) => fits,
+                Err(_) => {
+                    self.write_failed += 1;
+                    return Acceptance::Terminal(Outcome::WriteFailed);
+                }
+            }
+        } else {
+            true
+        };
+        if !image_fits {
             submission
                 .payloads
                 .retain(|payload| payload.modality == Modality::Text);
@@ -297,11 +313,13 @@ impl Journal {
         if let Some(id) = self.existing(submission)? {
             return Ok(Outcome::Superseded { observation_id: id });
         }
-        self.check_scope(
+        if !self.check_scope(
             &submission.workspace,
             &submission.source,
             &submission.metadata["source"],
-        )?;
+        )? {
+            return Err(CommitError::Revoked(GapReason::SourceChanged));
+        }
         let sequence = integer(self.db.scalar(
             "SELECT next_device_sequence FROM control_state WHERE singleton=1",
             &[],
@@ -432,7 +450,7 @@ impl Journal {
         workspace: &WorkspaceId,
         source: &SourceId,
         approved: &Value,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let rows = Zeroizing::new(self.db.query(
             "SELECT approved_identity_json FROM sources WHERE source_id=?1 AND workspace_id=?2",
             &[
@@ -440,17 +458,13 @@ impl Journal {
                 Param::Text(workspace.as_str()),
             ],
         )?);
-        let stored = rows
-            .first()
-            .and_then(|r| r.first())
-            .ok_or("journal_scope_not_registered")?;
+        let Some(stored) = rows.first().and_then(|r| r.first()) else {
+            return Ok(false);
+        };
         let value = model::SensitiveJson(
             serde_json::from_str(text(stored)?).map_err(|_| "stored_identity_invalid")?,
         );
-        if value.0 != *approved {
-            return Err("journal_scope_mismatch".into());
-        }
-        Ok(())
+        Ok(value.0 == *approved)
     }
 
     fn digest(&self, workspace: &WorkspaceId, payload: &Payload) -> [u8; 32] {
@@ -547,6 +561,18 @@ impl Journal {
             return Err("journal_storage_reserve".into());
         }
         Ok(())
+    }
+
+    fn payload_budget_after_cleanup(&mut self, incoming: u64) -> Result<bool, String> {
+        if self.payload_budget(incoming)? {
+            return Ok(true);
+        }
+        // Retention and reclaimable WAL take priority over suppressing evidence.
+        self.expire(&now_utc())?;
+        if !self.payload_budget(incoming)? {
+            self.checkpoint()?;
+        }
+        self.payload_budget(incoming)
     }
 
     fn payload_budget(&self, incoming: u64) -> Result<bool, String> {
