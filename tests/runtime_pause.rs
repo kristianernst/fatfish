@@ -367,6 +367,27 @@ fn a_write_failure_after_pause_is_revoked() {
 }
 
 #[test]
+fn a_queued_pause_revoke_is_consumed_by_fail() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    runtime.begin_pause();
+    runtime.sink_mut().release_stall();
+    assert!(ack(runtime.poll_pause()));
+    match runtime.fail_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::Paused) => {}
+        other => panic!("{other:?}"),
+    }
+    match runtime.complete_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_failed_write_keeps_the_submission_id() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
