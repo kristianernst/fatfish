@@ -25,6 +25,8 @@ The eleven product screens replace the previous presentation boards. There are n
 | Shorter retention | [JPEG](artifacts/10-retention-confirm.jpg) | Counted removal scope and explicit Apply & delete text |
 | Advanced limits | [JPEG](artifacts/11-memory-limits.jpg) | Current fixed limits, disk reserve and diagnostic retention |
 
+Lossless Paper exports also preserve the active title bars in [Share](artifacts/04-share.png), [file export](artifacts/07-file-export.png) and [retention confirmation](artifacts/10-retention-confirm.png). Their JPEGs are converted from these same PNG pixels, with a dark matte outside the rounded window corners.
+
 ## Product direction
 
 The primary user is the owner, looking occasionally for saved evidence or inspecting capture boundaries. The essential path is browse a minute → select a range → read the app stack → open a capture → optionally share or forget. Search and Pause are always within reach. Details defers quality, authorization, retention and technical provenance until requested. A wrong source, hidden capture, misleading availability or accidental export is an unacceptable failure.

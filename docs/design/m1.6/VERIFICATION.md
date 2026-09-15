@@ -28,6 +28,8 @@ Final saved JPEGs were visually reviewed, including the repaired five-app list a
 
 **Export regression:** an earlier raster export omitted Pause despite correct nodes; later exports omitted Finder or Search controls. The affected boards were recaptured and the final saved pixels inspected. OCR supplemented visual checks but returned a false empty result for the sparse Search screen. A correct node tree or an earlier screenshot is not treated as proof of the final file. The P2 is addressed by explicit fixed-size title-bar frames plus visible Pause in the final artifacts.
 
+The next head review also flagged the overlay JPEGs. Share, file export and retention confirmation were therefore exported again as lossless Paper PNGs and their JPEGs converted from those same pixels. Both formats are included; Pause is visible at the top right in each, independently confirmed by visual inspection and OCR of the saved JPEGs. The format conversion only supplies a dark matte for transparent corners; it does not add or reconstruct controls. The Paper layout and already-reviewed PDF are unchanged.
+
 ## Grouping and schema proof
 
 [time-groups.md](time-groups.md) defines browse references without changing one-app observation storage. A scratch reference exercise checked UTC boundaries and offsets, start-only membership despite transitive overlap, latest-start ordering, bundle-ID ties, profile collapse, icon fallback, scope/query/modality/read-authorization filtering and retention changes. The overflow fixture has **14 eligible distinct apps and +11**, even when only ten rows render. Gap-only, failed-only and expired-only entries contribute no icon or count. The five-app fixture produces the exact pictured order and +2.
@@ -56,7 +58,7 @@ shasum -a 256 -c SHA256SUMS.txt
 
 `sh scripts/check.sh` passed: formatting, Clippy, tests, synthetic fixtures and the ad-hoc signed macOS probe build. Capture remains disabled and native gates are not established. Root archive hashes passed unchanged. JSON, schema checks, token agreement, local Markdown links and image/PDF dimensions passed.
 
-The PDF has **11 pages** in screen order. JPEGs retain their actual JPEG encoding. [SHA256SUMS.txt](SHA256SUMS.txt) covers 11 JPEGs, the PDF, three token exports and six display fixtures (**21 files**). Copies in Documents and the three Bobby screenshot destinations match repository bytes. Paths are in the [README](README.md). Scratch proof logs: `/tmp/bra50-groups-check.log`, `/tmp/bra50-groups-verify.log`; reference grouping exercise: `/tmp/bra50-time-group-verify.py`.
+The PDF has **11 pages** in screen order. JPEGs retain their actual JPEG encoding. [SHA256SUMS.txt](SHA256SUMS.txt) covers 11 JPEGs, three lossless overlay PNGs, the PDF, three token exports and six display fixtures (**24 files**). Copies in Documents and the three Bobby screenshot destinations match repository bytes. Paths are in the [README](README.md). Scratch proof logs: `/tmp/bra50-groups-check.log`, `/tmp/bra50-groups-verify.log`, `/tmp/bra50-overlay-final-ocr.jsonl`; reference grouping exercise: `/tmp/bra50-time-group-verify.py`.
 
 ## Review gate and limits
 
