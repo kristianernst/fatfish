@@ -26,6 +26,10 @@ macro_rules! epoch {
                 (self.0 < MAX_EPOCH).then_some(Self(self.0 + 1))
             }
 
+            pub fn pred(self) -> Option<Self> {
+                self.0.checked_sub(1).map(Self)
+            }
+
             pub fn get(self) -> u64 {
                 self.0
             }

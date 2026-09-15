@@ -110,6 +110,28 @@ string_id!(
     |value| is_label(value, 80)
 );
 
+string_id!(
+    /// Runtime-owned idempotency key (`journal-handoff.md` §1). Persists as
+    /// `observations.adapter_submission_id`.
+    SubmissionId,
+    "invalid_submission_id",
+    is_uuid
+);
+
+string_id!(
+    /// Capture host identity (`journal-handoff.md` §1).
+    DeviceId,
+    "invalid_device_id",
+    is_uuid
+);
+
+string_id!(
+    /// Boot generation of the capture host (`journal-handoff.md` §1).
+    BootId,
+    "invalid_boot_id",
+    is_uuid
+);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
