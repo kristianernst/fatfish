@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 mod deletion;
 mod gaps;
 mod maintenance;
+mod quota;
 mod retry;
 
 const CANARY: &str = "journalcanaryeightyseven";

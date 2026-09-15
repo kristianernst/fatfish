@@ -1,0 +1,188 @@
+use super::*;
+
+fn leave_metadata_room(journal: &mut Journal) {
+    assert!(journal.checkpoint().unwrap());
+    let padding = File::create(journal.directory.join("quota.padding")).unwrap();
+    padding
+        .set_len(
+            STORE_QUOTA - directory_bytes(&journal.directory).unwrap() - 1024 * 1024 - 64 * 1024,
+        )
+        .unwrap();
+    assert!(journal.payload_budget(0).unwrap());
+}
+
+#[test]
+fn quota_preserves_later_observations_of_existing_payloads() {
+    for paired in [false, true] {
+        let fixture = Fixture::new();
+        let mut journal = fixture.create();
+        let marker = CANARY.repeat(4096);
+        let date = now_utc();
+        let first = submitted(&journal, &marker, "personal", &date, paired);
+        register(&mut journal, &first);
+        let (first_id, first_sequence) = commit(&mut journal, first);
+        let later = (OffsetDateTime::now_utc() + Duration::seconds(1))
+            .format(&Rfc3339)
+            .unwrap();
+        let repeat = submitted(&journal, &marker, "personal", &later, paired);
+        leave_metadata_room(&mut journal);
+        assert!(!journal.payload_budget(repeat.byte_len() as u64).unwrap());
+
+        let (later_id, later_sequence) = commit(&mut journal, repeat);
+        assert_ne!(first_id, later_id);
+        assert_eq!(later_sequence, first_sequence + 1);
+        assert_eq!(count(&journal, "observations"), 2);
+        assert_eq!(count(&journal, "payloads"), if paired { 2 } else { 1 });
+        assert_eq!(
+            count(&journal, "observation_payloads"),
+            if paired { 4 } else { 2 }
+        );
+        assert_eq!(count(&journal, "text_search"), 1);
+        let rows = journal.timeline(&workspace(), 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.text.is_some()));
+        if paired {
+            assert!(rows.iter().all(|row| row.image_availability == "retained"));
+        }
+    }
+}
+
+#[test]
+fn quota_still_charges_changed_content_projection_and_workspace() {
+    for changed in ["content", "projection", "workspace"] {
+        let fixture = Fixture::new();
+        let mut journal = fixture.create();
+        let marker = CANARY.repeat(4096);
+        let date = now_utc();
+        let first = submitted(&journal, &marker, "personal", &date, false);
+        register(&mut journal, &first);
+        commit(&mut journal, first);
+        let content = if changed == "content" {
+            format!("{marker}changed")
+        } else {
+            marker
+        };
+        let scope = if changed == "workspace" {
+            "other"
+        } else {
+            "personal"
+        };
+        let mut next = submitted(&journal, &content, scope, &date, false);
+        if changed == "workspace" {
+            next.source = SourceId::parse(&random_id().unwrap()).unwrap();
+            next.metadata["source"]["source_id"] = json!(next.source.as_str());
+            register(&mut journal, &next);
+        } else if changed == "projection" {
+            next.payloads[0].projection_version = "native-ax/2".into();
+            next.payloads[0].keyed_digest = journal.digest(&next.workspace, &next.payloads[0]);
+            next.metadata["representations"][0]["projection_version"] = json!("native-ax/2");
+        }
+        leave_metadata_room(&mut journal);
+        let id = next.id.clone();
+        assert!(matches!(
+            journal.accept(next, &allow),
+            Acceptance::Accepted(_)
+        ));
+        assert_eq!(
+            journal.commit_accepted(&id, &allow),
+            Some(Outcome::WriteFailed)
+        );
+        assert_eq!(count(&journal, "observations"), 1);
+        assert_eq!(count(&journal, "payloads"), 1);
+        assert_eq!(count(&journal, "text_search"), 1);
+        assert_eq!(
+            journal
+                .db
+                .scalar("SELECT next_device_sequence FROM control_state", &[])
+                .unwrap(),
+            Cell::Integer(2)
+        );
+    }
+}
+
+#[test]
+fn quota_suppresses_new_image_while_reusing_text() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.create();
+    let marker = CANARY.repeat(4096);
+    let date = now_utc();
+    let mut first = submitted(&journal, &marker, "personal", &date, true);
+    first.payloads.pop();
+    first.metadata["representations"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    first.metadata["modality_status"]["image"] = json!("not_enabled");
+    first.metadata["temporal_relation"] = json!("single_modality");
+    first.metadata["capture_group_id"] = Value::Null;
+    register(&mut journal, &first);
+    commit(&mut journal, first);
+    let paired = submitted(&journal, &marker, "personal", &date, true);
+    leave_metadata_room(&mut journal);
+    assert!(
+        !journal
+            .payload_budget(paired.payloads[1].bytes.len() as u64)
+            .unwrap()
+    );
+
+    let (id, sequence) = commit(&mut journal, paired);
+    assert_eq!(sequence, 2);
+    assert_eq!(count(&journal, "payloads"), 1);
+    let rows = journal.timeline(&workspace(), 10).unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row.envelope["observation_id"] == id)
+        .unwrap();
+    assert_eq!(row.envelope["modality_status"]["image"], "suppressed");
+    assert!(row.text.is_some());
+}
+
+#[test]
+fn quota_rechecks_payload_reuse_after_expiry() {
+    for expire_before_accept in [false, true] {
+        let fixture = Fixture::new();
+        let mut journal = fixture.create();
+        let marker = CANARY.repeat(4096);
+        let date = now_utc();
+        let first = submitted(&journal, &marker, "personal", &date, true);
+        register(&mut journal, &first);
+        commit(&mut journal, first);
+        let repeat = submitted(&journal, &marker, "personal", &date, true);
+        let id = repeat.id.clone();
+        leave_metadata_room(&mut journal);
+        if !expire_before_accept {
+            assert!(matches!(
+                journal.accept(repeat, &allow),
+                Acceptance::Accepted(_)
+            ));
+        }
+        journal
+            .db
+            .execute(
+                "UPDATE observation_payloads SET expires_at_utc='2000-01-01T00:00:00.000000000Z'",
+                &[],
+            )
+            .unwrap();
+        if expire_before_accept {
+            journal.expire(&date).unwrap();
+            let repeat = submitted(&journal, &marker, "personal", &date, true);
+            let id = repeat.id.clone();
+            assert!(matches!(
+                journal.accept(repeat, &allow),
+                Acceptance::Accepted(_)
+            ));
+            assert_eq!(
+                journal.commit_accepted(&id, &allow),
+                Some(Outcome::WriteFailed)
+            );
+        } else {
+            assert_eq!(
+                journal.commit_accepted(&id, &allow),
+                Some(Outcome::WriteFailed)
+            );
+        }
+        assert_eq!(count(&journal, "payloads"), 0);
+        assert_eq!(count(&journal, "text_search"), 0);
+        assert_eq!(count(&journal, "observations"), 1);
+    }
+}

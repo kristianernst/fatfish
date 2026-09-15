@@ -208,7 +208,7 @@ impl Journal {
             Ok(None) => {}
         }
         let image_fits = if submission.payloads.len() == 2 {
-            match self.payload_budget_after_cleanup(submission.byte_len() as u64) {
+            match self.payload_budget_after_cleanup(&submission) {
                 Ok(fits) => fits,
                 Err(_) => {
                     self.write_failed += 1;
@@ -300,7 +300,7 @@ impl Journal {
         live: Live<'_>,
     ) -> Result<Outcome, CommitError> {
         self.expire(&now_utc())?;
-        self.ensure_capacity(submission.byte_len() as u64)?;
+        self.ensure_capacity(self.new_payload_bytes(submission)?)?;
         self.db.execute("BEGIN IMMEDIATE", &[])?;
         let result = self.write_observation(submission, live);
         match result {
@@ -346,12 +346,10 @@ impl Journal {
         let mut links = Vec::new();
         for payload in &submission.payloads {
             let modality = modality_name(payload.modality);
-            let digest = self.digest(&submission.workspace, payload);
-            let found = self.db.query("SELECT payload_id FROM payloads WHERE workspace_id=?1 AND modality=?2 AND projection_version=?3 AND encoding=?4 AND keyed_digest=?5",
-                &[Param::Text(submission.workspace.as_str()),Param::Text(modality),Param::Text(&payload.projection_version),Param::Text(&payload.encoding),Param::Blob(&digest)])?;
-            let payload_id = match found.first() {
-                Some(row) => text(&row[0])?.to_owned(),
+            let payload_id = match self.existing_payload(&submission.workspace, payload)? {
+                Some(id) => id,
                 None => {
+                    let digest = self.digest(&submission.workspace, payload);
                     let payload_id = random_id()?;
                     self.db.execute(
                         "INSERT INTO payloads VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -598,12 +596,43 @@ impl Journal {
         Ok(())
     }
 
-    fn payload_budget_after_cleanup(&mut self, incoming: u64) -> Result<bool, String> {
-        if self.payload_budget(incoming)? {
+    fn existing_payload(
+        &self,
+        workspace: &WorkspaceId,
+        payload: &Payload,
+    ) -> Result<Option<String>, String> {
+        let digest = self.digest(workspace, payload);
+        let found = self.db.query("SELECT payload_id FROM payloads WHERE workspace_id=?1 AND modality=?2 AND projection_version=?3 AND encoding=?4 AND keyed_digest=?5",
+            &[Param::Text(workspace.as_str()),Param::Text(modality_name(payload.modality)),Param::Text(&payload.projection_version),Param::Text(&payload.encoding),Param::Blob(&digest)])?;
+        found
+            .first()
+            .map(|row| text(&row[0]).map(str::to_owned))
+            .transpose()
+    }
+
+    fn new_payload_bytes(&self, submission: &JournalSubmission) -> Result<u64, String> {
+        let mut incoming = 0;
+        for payload in &submission.payloads {
+            if self
+                .existing_payload(&submission.workspace, payload)?
+                .is_none()
+            {
+                incoming += payload.bytes.len() as u64;
+            }
+        }
+        Ok(incoming)
+    }
+
+    fn payload_budget_after_cleanup(
+        &mut self,
+        submission: &JournalSubmission,
+    ) -> Result<bool, String> {
+        if self.payload_budget(self.new_payload_bytes(submission)?)? {
             return Ok(true);
         }
         // Retention and reclaimable WAL take priority over suppressing evidence.
         self.expire(&now_utc())?;
+        let incoming = self.new_payload_bytes(submission)?;
         if !self.payload_budget(incoming)? {
             self.checkpoint()?;
         }
