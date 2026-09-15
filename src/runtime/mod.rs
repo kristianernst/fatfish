@@ -18,8 +18,8 @@ use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter};
 use self::sink::{
-    IMAGE_ENCODING, IMAGE_PROJECTION, Submission, SubmitResult, TEXT_ENCODING, TEXT_PROJECTION,
-    TestSink, payload_digest, wall_utc,
+    DrainResult, IMAGE_ENCODING, IMAGE_PROJECTION, Submission, SubmitResult, TEXT_ENCODING,
+    TEXT_PROJECTION, TestSink, payload_digest, wall_utc,
 };
 
 pub mod adapter;
@@ -296,10 +296,18 @@ impl CaptureRuntime {
     /// Writer-side terminal outcome for an accepted-but-not-committed
     /// submission. Adapter ack is only [`CaptureOutcome::Submitted`].
     pub fn complete_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
-        if self.sink.complete(id) {
-            CaptureOutcome::Submitted(id.clone())
+        match self.sink.complete(id) {
+            DrainResult::Committed => CaptureOutcome::Submitted(id.clone()),
+            DrainResult::Revoked => CaptureOutcome::Gap(GapReason::Paused),
+            DrainResult::Absent => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
+        }
+    }
+
+    pub fn fail_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
+        if self.sink.fail(id) {
+            CaptureOutcome::Gap(GapReason::StorageBlocked)
         } else {
-            CaptureOutcome::Gap(GapReason::Paused)
+            CaptureOutcome::Gap(GapReason::AdapterUnavailable)
         }
     }
 
@@ -319,13 +327,9 @@ impl CaptureRuntime {
             }
         };
         let identity = ticket.identity().clone();
-        let candidate = self
-            .adapter
-            .take_held()
-            .unwrap_or_else(|| Candidate::synthetic(identity));
         self.finish(
             ticket,
-            candidate,
+            Candidate::synthetic(identity),
             reserved,
             monotonic_start_ns,
             wall_start_utc,
@@ -407,7 +411,8 @@ impl CaptureRuntime {
 
     pub fn resume(&mut self) -> Result<(), DenyReason> {
         match self.pause {
-            PauseState::Acknowledged { .. } | PauseState::Failed { .. } | PauseState::Running => {}
+            PauseState::Running => return Ok(()),
+            PauseState::Acknowledged { .. } | PauseState::Failed { .. } => {}
             PauseState::Draining { .. } => return Err(DenyReason::Paused),
         }
         if !self.gate.session_verified() {
