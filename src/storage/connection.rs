@@ -4,13 +4,17 @@ use serde_json::Value;
 use serde_json::json;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LIBRARY_BYTES: u64 = 64 * 1024 * 1024;
 type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
 type Close = unsafe extern "C" fn(*mut c_void) -> c_int;
 type Prepare = unsafe extern "C" fn(
@@ -35,10 +39,103 @@ type BindInteger = unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
 type Key = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
 type Limit = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 
-struct Library(*mut c_void);
+struct SnapshotDirectory(PathBuf);
+
+impl SnapshotDirectory {
+    fn create() -> Result<Self, String> {
+        let template = std::env::temp_dir().join("fatfish-sqlcipher-XXXXXX");
+        let mut path = CString::new(template.as_os_str().as_encoded_bytes())
+            .map_err(|_| "invalid_library_snapshot_directory")?
+            .into_bytes_with_nul();
+        // SAFETY: writable NUL-terminated template; mkdtemp creates a unique 0700 directory.
+        if unsafe { libc::mkdtemp(path.as_mut_ptr().cast()) }.is_null() {
+            return Err("library_snapshot_unavailable".into());
+        }
+        path.pop();
+        Ok(Self(std::ffi::OsString::from_vec(path).into()))
+    }
+
+    fn path(&self) -> PathBuf {
+        // A unique leaf name also avoids a loader search-path alias for a common dylib name.
+        self.0
+            .join(self.0.file_name().expect("snapshot directory has a name"))
+    }
+}
+
+impl Drop for SnapshotDirectory {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_file(self.path());
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+struct LibraryArtifact {
+    _file: fs::File,
+    directory: SnapshotDirectory,
+    digest: String,
+}
+
+impl LibraryArtifact {
+    fn snapshot(path: &Path) -> Result<Option<Self>, String> {
+        if !path.is_absolute() {
+            return Err("absolute_library_path_required".into());
+        }
+        let source = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(source) => source,
+            // System dyld-cache libraries can be inspected without a file, but never pinned.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("library_unavailable".into()),
+        };
+        if !source.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err("regular_library_file_required".into());
+        }
+        let directory = SnapshotDirectory::create()?;
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.path())
+            .map_err(|_| "library_snapshot_unavailable")?;
+        let copied = std::io::copy(&mut source.take(MAX_LIBRARY_BYTES + 1), &mut writer)
+            .map_err(|_| "library_snapshot_failed")?;
+        if copied > MAX_LIBRARY_BYTES {
+            return Err("library_size_limit".into());
+        }
+        writer
+            .set_permissions(fs::Permissions::from_mode(0o400))
+            .map_err(|_| "library_snapshot_failed")?;
+        drop(writer);
+        let mut file = fs::File::open(directory.path()).map_err(|_| "library_snapshot_failed")?;
+        fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o500))
+            .map_err(|_| "library_snapshot_failed")?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_LIBRARY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "library_snapshot_failed")?;
+        if bytes.len() as u64 != copied {
+            return Err("library_snapshot_changed".into());
+        }
+        Ok(Some(Self {
+            _file: file,
+            directory,
+            digest: StorageProbe::digest_hex(&bytes),
+        }))
+    }
+}
+
+struct Library {
+    handle: *mut c_void,
+    artifact: Option<LibraryArtifact>,
+}
 
 impl Library {
-    fn open(path: &Path) -> Result<Self, String> {
+    fn open(path: &Path, artifact: Option<LibraryArtifact>) -> Result<Self, String> {
         if !path.is_absolute() {
             return Err("absolute_library_path_required".into());
         }
@@ -48,14 +145,14 @@ impl Library {
         if handle.is_null() {
             return Err("library_unavailable".into());
         }
-        Ok(Self(handle))
+        Ok(Self { handle, artifact })
     }
 
     // T must match the C signature named by symbol. The owning library must
     // outlive all uses of the returned function pointer.
     unsafe fn symbol<T: Copy>(&self, name: &CStr) -> Result<T, String> {
         // SAFETY: live dlopen handle and a NUL-terminated symbol name.
-        let pointer = unsafe { libc::dlsym(self.0, name.as_ptr()) };
+        let pointer = unsafe { libc::dlsym(self.handle, name.as_ptr()) };
         if pointer.is_null() {
             return Err("missing_sqlite_symbol".into());
         }
@@ -68,7 +165,7 @@ impl Library {
 impl Drop for Library {
     fn drop(&mut self) {
         // SAFETY: the final Rc is gone; no connection or statement uses exports.
-        unsafe { libc::dlclose(self.0) };
+        unsafe { libc::dlclose(self.handle) };
     }
 }
 
@@ -95,7 +192,24 @@ pub(super) struct SqlCipher {
 
 impl SqlCipher {
     pub(super) fn load(path: &Path) -> Result<Rc<Self>, String> {
-        let library = Library::open(path)?;
+        match LibraryArtifact::snapshot(path)? {
+            Some(artifact) => Self::load_artifact(artifact),
+            None => Self::from_library(Library::open(path, None)?),
+        }
+    }
+
+    fn load_artifact(artifact: LibraryArtifact) -> Result<Rc<Self>, String> {
+        Self::from_library(Library::open(&artifact.directory.path(), Some(artifact))?)
+    }
+
+    pub(super) fn artifact_sha256(&self) -> Option<&str> {
+        self._library
+            .artifact
+            .as_ref()
+            .map(|artifact| artifact.digest.as_str())
+    }
+
+    fn from_library(library: Library) -> Result<Rc<Self>, String> {
         // SAFETY: signatures match sqlite3.h; the Rc-owned Library outlives them.
         unsafe {
             Ok(Rc::new(Self {
@@ -432,16 +546,17 @@ impl VerifiedCipher {
     }
 
     fn load_pinned(path: &Path, pin: &Value) -> Result<Self, String> {
-        if !path.is_absolute() {
-            return Err("absolute_library_path_required".into());
-        }
+        let artifact = LibraryArtifact::snapshot(path)?.ok_or("library_unavailable")?;
+        Self::load_artifact(artifact, pin)
+    }
+
+    fn load_artifact(artifact: LibraryArtifact, pin: &Value) -> Result<Self, String> {
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
-        let hash = StorageProbe::digest_hex(&fs::read(path).map_err(|_| "library_unavailable")?);
-        if pin["artifacts"][&platform]["sha256"].as_str() != Some(hash.as_str()) {
+        if pin["artifacts"][&platform]["sha256"].as_str() != Some(artifact.digest.as_str()) {
             return Err("sqlcipher_build_not_verified".into());
         }
-        let api = SqlCipher::load(path)?;
-        let manifest = StorageProbe::inspect_loaded(path, &api, pin)?;
+        let api = SqlCipher::load_artifact(artifact)?;
+        let manifest = StorageProbe::inspect_loaded(&api, pin)?;
         if manifest["storage_test_eligible"] != true {
             return Err("sqlcipher_build_not_verified".into());
         }

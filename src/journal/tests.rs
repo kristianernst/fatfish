@@ -13,6 +13,8 @@ use std::process::{Command, Stdio};
 
 mod deletion;
 mod gaps;
+mod maintenance;
+mod retry;
 
 const CANARY: &str = "journalcanaryeightyseven";
 const DATE: &str = "2026-09-15T08:00:00.000000000Z";

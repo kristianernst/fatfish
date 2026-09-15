@@ -7,7 +7,7 @@
 //! admitted work is drained or cancelled, and acknowledgment waits on
 //! `quiesced`. A timeout or sink failure is not a successful pause.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use std::io::Read;
 
@@ -16,7 +16,9 @@ use crate::policy::admission::{
 };
 use crate::policy::epoch::PolicyEpoch;
 use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::{BootId, DeviceId, GapReason, Modality, SourceId, SubmissionId};
+use crate::policy::ids::{
+    BootId, DeviceId, GapReason, Modality, SourceId, SubmissionId, WorkspaceId,
+};
 use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter, approved_text_utf8_bytes};
@@ -37,6 +39,8 @@ pub const MAX_TEXT_IN_FLIGHT: usize = 32;
 pub const MAX_ENCODED_IMAGES: usize = 2;
 /// §7.3 aggregate candidate-memory budget.
 pub const MAX_CANDIDATE_BYTES: usize = 32 * 1024 * 1024;
+/// Accepted submissions and content-free retry keys share a bounded registry.
+pub const MAX_TRACKED_SUBMISSIONS: usize = MAX_TEXT_IN_FLIGHT + MAX_ENCODED_IMAGES;
 /// Uncompressed RGBA bytes per input pixel (§7.3 / §10.6).
 const BYTES_PER_PIXEL: usize = 4;
 
@@ -106,10 +110,18 @@ struct Hint {
 }
 
 struct HeldOp {
+    id: SubmissionId,
     ticket: Ticket,
     reserved: usize,
     monotonic_start_ns: u64,
     wall_start_ns: u64,
+}
+
+struct TrackedSubmission {
+    workspace: WorkspaceId,
+    source: SourceId,
+    want: Want,
+    retryable: bool,
 }
 
 pub struct CaptureRuntime<S = TestSink> {
@@ -121,6 +133,7 @@ pub struct CaptureRuntime<S = TestSink> {
     /// Cancelled acquisition waiting for a late callback. Does not occupy
     /// the in-flight slot; a missing callback must not block resume.
     late: Option<HeldOp>,
+    submissions: BTreeMap<SubmissionId, TrackedSubmission>,
     reserved_bytes: usize,
     pause: PauseState,
     accounts: Accounts,
@@ -136,30 +149,32 @@ impl CaptureRuntime<TestSink> {
             && let Err(reason) = self.gate.recheck(&source, epochs)
         {
             self.sink.abort(id);
+            self.submissions.remove(id);
             return CaptureOutcome::Gap(reason.gap_reason());
         }
-        match self.sink.fail(id) {
-            FailResult::WriteFailed => CaptureOutcome::WriteFailed(id.clone()),
-            FailResult::Revoked => CaptureOutcome::Gap(GapReason::Paused),
-            FailResult::Absent => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
-        }
+        let result = match self.sink.fail(id) {
+            FailResult::WriteFailed => Err(GapReason::StorageBlocked),
+            FailResult::Revoked => Err(GapReason::Paused),
+            FailResult::Absent => return CaptureOutcome::Gap(GapReason::AdapterUnavailable),
+        };
+        self.submit_outcome(id.clone(), result)
     }
 
     /// Synthetic-only retry of retained test bytes under the same id.
     /// Durable sinks zeroize terminal failures and require fresh acquisition.
     pub fn retry_write(&mut self, id: &SubmissionId) -> CaptureOutcome {
+        if !self.submissions.get(id).is_some_and(|s| s.retryable) {
+            return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
+        }
         if let Some((source, epochs)) = self.sink.retryable(id)
             && let Err(reason) = self.gate.recheck(&source, epochs)
         {
             self.sink.drop_retry(id);
+            self.submissions.remove(id);
             return CaptureOutcome::Gap(reason.gap_reason());
         }
-        match self.sink.retry(id) {
-            Ok(SubmitResult::Committed(id)) => CaptureOutcome::Submitted(id),
-            Ok(SubmitResult::Accepted(id)) => CaptureOutcome::Accepted(id),
-            Err(GapReason::StorageBlocked) => CaptureOutcome::WriteFailed(id.clone()),
-            Err(reason) => CaptureOutcome::Gap(reason),
-        }
+        let result = self.sink.retry(id);
+        self.submit_outcome(id.clone(), result)
     }
 }
 
@@ -180,6 +195,7 @@ impl<S: Sink> CaptureRuntime<S> {
             queued: VecDeque::new(),
             held: None,
             late: None,
+            submissions: BTreeMap::new(),
             reserved_bytes: 0,
             pause,
             accounts: Accounts::default(),
@@ -268,6 +284,48 @@ impl<S: Sink> CaptureRuntime<S> {
         identity: &SourceIdentity,
         want: Want,
     ) -> CaptureOutcome {
+        self.capture_with_id(source, identity, want, None)
+    }
+
+    /// Retry only a write failure, acquiring new content under a fresh ticket.
+    /// The id and workspace/source scope are bookkeeping, never authority.
+    /// Pause invalidates retry keys; revoked/committed ids cannot be retried.
+    pub fn retry_capture(
+        &mut self,
+        id: &SubmissionId,
+        source: &SourceId,
+        identity: &SourceIdentity,
+        want: Want,
+    ) -> CaptureOutcome {
+        let Some(previous) = self.submissions.get(id).filter(|s| s.retryable) else {
+            return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
+        };
+        if previous.source != *source || previous.want != want {
+            return CaptureOutcome::Gap(GapReason::SourceChanged);
+        }
+        // TestSink alone can retain failed fixture bytes. This API never replays them.
+        self.sink.drop_retry(id);
+        self.capture_with_id(source, identity, want, Some(id.clone()))
+    }
+
+    /// Release a failed id explicitly. Fresh work is refused at the registry
+    /// bound until a retry resolves, is discarded here, or pause invalidates it.
+    pub fn discard_retry(&mut self, id: &SubmissionId) -> bool {
+        if !self.submissions.get(id).is_some_and(|s| s.retryable) {
+            return false;
+        }
+        self.sink.drop_retry(id);
+        self.submissions.remove(id);
+        true
+    }
+
+    fn capture_with_id(
+        &mut self,
+        source: &SourceId,
+        identity: &SourceIdentity,
+        want: Want,
+        retry: Option<SubmissionId>,
+    ) -> CaptureOutcome {
         self.accounts.attempts += 1;
         if !matches!(self.pause, PauseState::Running) {
             self.accounts.denied += 1;
@@ -277,7 +335,9 @@ impl<S: Sink> CaptureRuntime<S> {
             return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
         }
         let reserved = reservation(want, &self.adapter);
-        if !self.can_start(source, want, reserved) {
+        if (retry.is_none() && self.submissions.len() >= MAX_TRACKED_SUBMISSIONS)
+            || !self.can_start(source, want, reserved)
+        {
             self.accounts.queue_full += 1;
             return CaptureOutcome::Gap(GapReason::QueueFull);
         }
@@ -293,6 +353,12 @@ impl<S: Sink> CaptureRuntime<S> {
             Decision::Admit(ticket) => ticket,
         };
         self.accounts.admitted += 1;
+        if let Some(id) = retry.as_ref()
+            && self.submissions[id].workspace != *ticket.workspace()
+        {
+            self.gate.cancel_lease(&ticket);
+            return CaptureOutcome::Gap(GapReason::SourceChanged);
+        }
 
         let resolved = match self.adapter.resolved() {
             Some(resolved) => resolved.clone(),
@@ -308,102 +374,89 @@ impl<S: Sink> CaptureRuntime<S> {
         }
 
         self.reserved_bytes += reserved;
-
-        let monotonic_start_ns = self.gate.now_ns();
-        let wall_start_ns = wall_now_ns();
+        let id = retry.unwrap_or_else(mint_submission_id);
+        self.submissions.insert(
+            id.clone(),
+            TrackedSubmission {
+                workspace: ticket.workspace().clone(),
+                source: source.clone(),
+                want,
+                retryable: false,
+            },
+        );
+        let op = HeldOp {
+            id,
+            ticket,
+            reserved,
+            monotonic_start_ns: self.gate.now_ns(),
+            wall_start_ns: wall_now_ns(),
+        };
         match self.adapter.acquire(matches!(want, Want::Image(_))) {
             AcquireStart::Failed => {
+                self.submissions.remove(&op.id);
                 self.release(reserved);
                 CaptureOutcome::Gap(GapReason::AdapterUnavailable)
             }
             AcquireStart::Held => {
-                self.held = Some(HeldOp {
-                    ticket,
-                    reserved,
-                    monotonic_start_ns,
-                    wall_start_ns,
-                });
+                self.held = Some(op);
                 CaptureOutcome::Held
             }
             AcquireStart::Delivered(candidate) => {
                 self.accounts.acquired += 1;
-                self.finish(
-                    ticket,
-                    candidate,
-                    reserved,
-                    monotonic_start_ns,
-                    wall_start_ns,
-                )
+                self.finish(op, candidate)
             }
         }
     }
 
     /// Complete a held acquisition. A stale ticket is discarded, not retained.
     pub fn complete_held(&mut self) -> CaptureOutcome {
-        let HeldOp {
-            ticket,
-            reserved,
-            monotonic_start_ns,
-            wall_start_ns,
-        } = match self.held.take() {
+        let op = match self.held.take() {
             Some(held) => held,
             None => return CaptureOutcome::Gap(GapReason::AdapterUnavailable),
         };
         let candidate = match self.adapter.take_held() {
             Some(candidate) => candidate,
             None => {
-                self.release(reserved);
+                self.submissions.remove(&op.id);
+                self.release(op.reserved);
                 return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
             }
         };
         self.accounts.acquired += 1;
-        self.finish(
-            ticket,
-            candidate,
-            reserved,
-            monotonic_start_ns,
-            wall_start_ns,
-        )
+        self.finish(op, candidate)
     }
 
     /// Writer-side terminal outcome for an accepted-but-not-committed
     /// submission. Adapter ack is only [`CaptureOutcome::Submitted`].
     pub fn complete_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
-        match self.sink.complete(id, &|source, epochs| {
+        let result = match self.sink.complete(id, &|source, epochs| {
             self.gate
                 .recheck(source, epochs)
                 .map_err(DenyReason::gap_reason)
         }) {
-            DrainResult::Committed => CaptureOutcome::Submitted(id.clone()),
-            DrainResult::Revoked(reason) => CaptureOutcome::Gap(reason),
-            DrainResult::WriteFailed => CaptureOutcome::WriteFailed(id.clone()),
-            DrainResult::Absent => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
-        }
+            DrainResult::Committed => Ok(SubmitResult::Committed(id.clone())),
+            DrainResult::Revoked(reason) => {
+                self.submissions.remove(id);
+                return CaptureOutcome::Gap(reason);
+            }
+            DrainResult::WriteFailed => Err(GapReason::StorageBlocked),
+            DrainResult::Absent => return CaptureOutcome::Gap(GapReason::AdapterUnavailable),
+        };
+        self.submit_outcome(id.clone(), result)
     }
 
     /// A native callback that arrived after cancel. The epoch-7 ticket is
     /// still the one being checked; it is never relabeled.
     pub fn late_callback(&mut self) -> CaptureOutcome {
-        let HeldOp {
-            ticket,
-            reserved,
-            monotonic_start_ns,
-            wall_start_ns,
-        } = match self.late.take() {
+        let op = match self.late.take() {
             Some(held) => held,
             None => {
                 self.accounts.discarded += 1;
                 return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
             }
         };
-        let identity = ticket.identity().clone();
-        self.finish(
-            ticket,
-            Candidate::synthetic(identity),
-            reserved,
-            monotonic_start_ns,
-            wall_start_ns,
-        )
+        let identity = op.ticket.identity().clone();
+        self.finish(op, Candidate::synthetic(identity))
     }
 
     /// Close admission, discard not-yet-admitted work, cancel a held
@@ -419,6 +472,7 @@ impl<S: Sink> CaptureRuntime<S> {
         let epoch = self.gate.pause();
         self.accounts.discarded += self.queued.len() as u64;
         self.queued.clear();
+        self.submissions.clear();
         if self.adapter.cancel_held() {
             self.accounts.cancelled += 1;
         }
@@ -503,20 +557,22 @@ impl<S: Sink> CaptureRuntime<S> {
         Ok(())
     }
 
-    fn finish(
-        &mut self,
-        ticket: Ticket,
-        candidate: Candidate,
-        reserved: usize,
-        monotonic_start_ns: u64,
-        wall_start_ns: u64,
-    ) -> CaptureOutcome {
+    fn finish(&mut self, op: HeldOp, candidate: Candidate) -> CaptureOutcome {
+        let HeldOp {
+            id,
+            ticket,
+            reserved,
+            monotonic_start_ns,
+            wall_start_ns,
+        } = op;
         if let Err(reason) = self.gate.validate(&ticket, &candidate.identity) {
+            self.submissions.remove(&id);
             self.release(reserved);
             self.accounts.discarded += 1;
             return CaptureOutcome::Denied(reason);
         }
         if exceeds_size_limit(ticket.allowance(), &candidate) {
+            self.submissions.remove(&id);
             self.release(reserved);
             return CaptureOutcome::Gap(GapReason::SizeLimit);
         }
@@ -532,7 +588,6 @@ impl<S: Sink> CaptureRuntime<S> {
         } else {
             Modality::Text
         };
-        let id = mint_submission_id();
         let workspace = ticket.workspace().clone();
         let bytes = candidate.into_bytes();
         let keyed_digest = payload_digest(&workspace, modality, encoding, &bytes);
@@ -567,6 +622,24 @@ impl<S: Sink> CaptureRuntime<S> {
             },
         );
         self.release(reserved);
+        self.submit_outcome(id, result)
+    }
+
+    fn submit_outcome(
+        &mut self,
+        id: SubmissionId,
+        result: Result<SubmitResult, GapReason>,
+    ) -> CaptureOutcome {
+        match &result {
+            Ok(SubmitResult::Accepted(_)) | Err(GapReason::StorageBlocked) => {
+                if let Some(submission) = self.submissions.get_mut(&id) {
+                    submission.retryable = result.is_err();
+                }
+            }
+            _ => {
+                self.submissions.remove(&id);
+            }
+        }
         match result {
             Ok(SubmitResult::Committed(id)) => CaptureOutcome::Submitted(id),
             Ok(SubmitResult::Accepted(id)) => CaptureOutcome::Accepted(id),

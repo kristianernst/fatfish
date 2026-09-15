@@ -546,6 +546,30 @@ fn a_failed_write_keeps_the_submission_id() {
 }
 
 #[test]
+fn fresh_retry_drops_the_synthetic_buffer_and_reacquires() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .adapter_mut()
+        .set_payload(approved_text("oldcandidate"));
+    runtime.sink_mut().fail_next_write();
+    let CaptureOutcome::WriteFailed(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected write failed");
+    };
+    assert!(runtime.accounts().reserved_bytes > 0);
+    let fresh = approved_text("freshcandidate");
+    runtime.adapter_mut().set_payload(fresh.clone());
+    assert!(matches!(
+        runtime.retry_capture(&id, &source(), &identity, Want::Text),
+        CaptureOutcome::Submitted(retried) if retried == id
+    ));
+    assert_eq!(runtime.adapter().acquire_count(), 2);
+    assert_eq!(runtime.sink().count(), 1);
+    assert_eq!(runtime.sink().retained()[0].bytes, fresh);
+    assert_eq!(runtime.accounts().reserved_bytes, 0);
+}
+
+#[test]
 fn sink_failure_is_not_a_successful_pause() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);

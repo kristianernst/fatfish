@@ -127,8 +127,16 @@ impl Journal {
     ) -> Result<u64, String> {
         let count = self.preview_forget(scope)?;
         let (predicate, values) = forget_predicate(scope)?;
+        let mut selected = Vec::new();
+        for submission in self.pending.values() {
+            if forget_matches_submission(scope, &values, submission)? {
+                selected.push(submission.id.clone());
+            }
+        }
         invalidate().map_err(|_| "forget_authority_not_revoked")?;
-        let cancelled = self.revoke_pending(GapReason::SourceChanged, |_| true);
+        let cancelled = self.revoke_pending(GapReason::SourceChanged, |submission| {
+            selected.contains(&submission.id)
+        });
         self.outcomes.extend(cancelled);
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         transaction(&self.db, || {
@@ -160,6 +168,13 @@ impl Journal {
         let gaps_before = expiry(&now, -7)?;
         let due=self.db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?2)",&[Param::Text(&now),Param::Text(&gaps_before)])?;
         if due == Cell::Integer(0) {
+            if self.db.scalar(
+                "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
+                &[],
+            )? != Cell::Integer(0)
+            {
+                self.checkpoint()?;
+            }
             return Ok(());
         }
         transaction(&self.db, || {
@@ -260,5 +275,27 @@ fn forget_predicate(scope: &Forget) -> Result<(&'static str, Vec<String>), Strin
         ),
         Forget::Workspace(workspace) => ("workspace_id=?1", vec![workspace.as_str().into()]),
         Forget::All => ("1", vec![]),
+    })
+}
+
+fn forget_matches_submission(
+    scope: &Forget,
+    values: &[String],
+    submission: &JournalSubmission,
+) -> Result<bool, String> {
+    Ok(match scope {
+        Forget::Period { workspace, .. } => {
+            if submission.workspace != *workspace {
+                return Ok(false);
+            }
+            let start = canonical(&submission.wall_start_utc)?;
+            let end = canonical(&submission.wall_end_utc)?;
+            std::cmp::min(&start, &end) < &values[2] && std::cmp::max(&start, &end) >= &values[1]
+        }
+        Forget::Source { workspace, source } => {
+            submission.workspace == *workspace && submission.source == *source
+        }
+        Forget::Workspace(workspace) => submission.workspace == *workspace,
+        Forget::All => true,
     })
 }

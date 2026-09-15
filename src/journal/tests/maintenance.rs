@@ -1,0 +1,160 @@
+use super::*;
+
+#[test]
+fn reopen_retries_committed_cleanup_without_new_expiry() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.create();
+    let submission = submitted(&journal, CANARY, "personal", DATE, false);
+    register(&mut journal, &submission);
+    commit(&mut journal, submission);
+    assert!(!journal.inspect(&workspace()).unwrap().cleanup_pending);
+    journal.checkpoint().unwrap();
+    let reader = fixture
+        .cipher
+        .open(
+            &fixture.directory.join("journal.db"),
+            fixture.key.as_ref(),
+            true,
+        )
+        .unwrap();
+    reader.execute("BEGIN", &[]).unwrap();
+    reader
+        .query("SELECT observation_id FROM observations", &[])
+        .unwrap();
+    assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);
+    assert!(journal.inspect(&workspace()).unwrap().cleanup_pending);
+    drop(journal);
+
+    // A still-pinned reader keeps cleanup pending without hiding the control surface.
+    let mut journal = fixture.reopen();
+    assert!(journal.inspect(&workspace()).unwrap().cleanup_pending);
+    assert_eq!(count(&journal, "observations"), 0);
+    journal.persist_pause(PolicyEpoch::ZERO).unwrap();
+    reader.execute("ROLLBACK", &[]).unwrap();
+    drop(reader);
+    drop(journal);
+
+    // Logical deletion is already complete, so the persisted marker must trigger retry.
+    let journal = fixture.reopen();
+    assert!(journal.is_paused());
+    assert!(!journal.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(journal.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(
+        fs::metadata(fixture.directory.join("journal.db-wal"))
+            .map_or(true, |m| m.len() < 16 * 1024)
+    );
+}
+
+fn scoped_submissions(journal: &Journal) -> Vec<JournalSubmission> {
+    [
+        ("personal", DATE, "00000000-0000-4000-8000-000000000001"),
+        (
+            "personal",
+            "2026-09-16T08:00:00Z",
+            "00000000-0000-4000-8000-000000000001",
+        ),
+        ("personal", DATE, "00000000-0000-4000-8000-000000000002"),
+        ("work", DATE, "00000000-0000-4000-8000-000000000003"),
+        (
+            "personal",
+            "2026-09-15T09:00:00Z",
+            "00000000-0000-4000-8000-000000000001",
+        ),
+        (
+            "personal",
+            "2026-09-15T09:30:00Z",
+            "00000000-0000-4000-8000-000000000001",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (workspace, date, source))| {
+        let mut submission = submitted(journal, CANARY, workspace, date, false);
+        submission.source = SourceId::parse(source).unwrap();
+        submission.metadata["source"]["source_id"] = json!(source);
+        if index == 5 {
+            submission.wall_end_utc = "2026-09-15T07:30:00Z".into();
+            submission.metadata["time"]["wall_end"] = json!(submission.wall_end_utc);
+            submission.metadata["representations"][0]["time"]["wall_end"] =
+                json!(submission.wall_end_utc);
+        }
+        submission
+    })
+    .collect()
+}
+
+#[test]
+fn forget_cancels_only_the_same_scope_as_committed_history() {
+    for (scope, selected) in [
+        (
+            Forget::Period {
+                workspace: workspace(),
+                start_utc: "2026-09-15T10:00:00+02:00".into(),
+                end_utc: "2026-09-15T11:00:00+02:00".into(),
+            },
+            [true, false, true, false, false, true],
+        ),
+        (
+            Forget::Source {
+                workspace: workspace(),
+                source: SourceId::parse("00000000-0000-4000-8000-000000000001").unwrap(),
+            },
+            [true, true, false, false, true, true],
+        ),
+        (
+            Forget::Workspace(workspace()),
+            [true, true, true, false, true, true],
+        ),
+        (Forget::All, [true; 6]),
+    ] {
+        for fail_delete in [false, true] {
+            let fixture = Fixture::new();
+            let mut journal = fixture.create();
+            let seeds = scoped_submissions(&journal);
+            for submission in &seeds {
+                register(&mut journal, submission);
+            }
+            for submission in seeds {
+                commit(&mut journal, submission);
+            }
+            let mut ids = Vec::new();
+            for submission in scoped_submissions(&journal) {
+                ids.push(submission.id.clone());
+                assert!(matches!(
+                    journal.accept(submission, &allow),
+                    Acceptance::Accepted(_)
+                ));
+            }
+            let selected_count = selected.iter().filter(|selected| **selected).count() as u64;
+            assert_eq!(journal.preview_forget(&scope).unwrap(), selected_count);
+            if fail_delete {
+                journal.db.execute("CREATE TRIGGER forget_fault BEFORE DELETE ON observations BEGIN SELECT RAISE(ABORT,'synthetic_forget_failure'); END", &[]).unwrap();
+            }
+            let invalidated = Counter::new(false);
+            let result = journal.forget(&scope, || {
+                invalidated.set(true);
+                Ok(())
+            });
+            assert!(invalidated.get());
+            if fail_delete {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), selected_count);
+            }
+            for (id, selected) in ids.iter().zip(selected) {
+                let outcome = journal.commit_accepted(id, &allow).unwrap();
+                if selected {
+                    assert_eq!(outcome, Outcome::RevokedInFlight(GapReason::SourceChanged));
+                } else {
+                    assert!(matches!(outcome, Outcome::Committed { .. }));
+                }
+                assert!(journal.commit_accepted(id, &allow).is_none());
+            }
+            assert_eq!(
+                count(&journal, "observations"),
+                (if fail_delete { 6 } else { 6 - selected_count }) as i64
+                    + (6 - selected_count) as i64
+            );
+        }
+    }
+}

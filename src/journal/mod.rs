@@ -437,10 +437,6 @@ impl Journal {
             "UPDATE control_state SET next_device_sequence=?1 WHERE singleton=1",
             &[Param::Integer(next)],
         )?;
-        self.db.execute(
-            "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
-            &[],
-        )?;
         self.check_fault("before_commit")?;
         // Policy mutation and this transaction run on the same actor. The
         // validator is called after the writes, while BEGIN IMMEDIATE is held.

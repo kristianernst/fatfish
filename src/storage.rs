@@ -22,13 +22,11 @@ impl StorageProbe {
         let path = Path::new(library);
         let api = SqlCipher::load(path)?;
         let pin: Value = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
-        Self::inspect_loaded(path, &api, &pin)
+        Self::inspect_loaded(&api, &pin)
     }
 
-    fn inspect_loaded(path: &Path, api: &Rc<SqlCipher>, pin: &Value) -> Result<Value, String> {
-        // System dyld-cache libraries may have no standalone file. They can be
-        // inspected, but an absent artifact hash can never satisfy the build pin.
-        let hash = fs::read(path).ok().map(|bytes| Self::digest_hex(&bytes));
+    fn inspect_loaded(api: &Rc<SqlCipher>, pin: &Value) -> Result<Value, String> {
+        let hash = api.artifact_sha256();
         let db = api.connection(Path::new(":memory:"), false)?;
         let cipher = db.scalar_text("PRAGMA cipher_version")?;
         let sqlite = db.scalar_text("SELECT sqlite_version()")?;
@@ -72,7 +70,7 @@ impl StorageProbe {
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         let artifact = &pin["artifacts"][&platform];
         let pinned = hash.is_some()
-            && artifact["sha256"].as_str() == hash.as_deref()
+            && artifact["sha256"].as_str() == hash
             && artifact["crypto_provider"].as_str() == Some(provider.as_str())
             && artifact["crypto_provider_version"].as_str() == Some(provider_version.as_str())
             && pin["sqlite_source_id"].as_str() == Some(source.as_str())

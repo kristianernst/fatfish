@@ -92,6 +92,9 @@ pub trait Sink {
     /// Only the synthetic sink retains failed payloads for retry tests.
     /// Durable sinks zeroize terminal failures and have nothing to discard.
     fn drop_stale_retries(&mut self, _live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>) {}
+
+    /// Drop any synthetic retry buffer before fresh acquisition or discard.
+    fn drop_retry(&mut self, _id: &SubmissionId) {}
 }
 
 #[derive(Debug)]
@@ -560,6 +563,10 @@ impl Sink for TestSink {
 
     fn drop_stale_retries(&mut self, live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>) {
         self.drop_stale_retries(|source, epochs| live(source, epochs).is_ok());
+    }
+
+    fn drop_retry(&mut self, id: &SubmissionId) {
+        self.drop_retry(id);
     }
 }
 
