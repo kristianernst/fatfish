@@ -1,14 +1,20 @@
 //! In-memory journal stand-in. Bytes stay in process; nothing is written to
 //! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::policy::epoch::Epochs;
 use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::{GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId};
+use crate::policy::ids::{
+    BootId, DeviceId, GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 pub const TEXT_ENCODING: &str = "approved-text-json";
 pub const TEXT_PROJECTION: &str = "synthetic-text/1";
+pub const SYNTHETIC_DEVICE: &str = "00000000-0000-4000-8000-000000000001";
+pub const SYNTHETIC_BOOT: &str = "00000000-0000-4000-8000-000000000003";
 
 pub struct Submission {
     pub id: SubmissionId,
@@ -18,6 +24,9 @@ pub struct Submission {
     pub epochs: Epochs,
     pub grants: Vec<GrantId>,
     pub retention: RetentionClass,
+    pub device: DeviceId,
+    pub boot: BootId,
+    pub modality: Modality,
     pub encoding: &'static str,
     pub projection_version: &'static str,
     pub keyed_digest: [u8; 32],
@@ -37,6 +46,9 @@ pub struct Retained {
     pub epochs: Epochs,
     pub grants: Vec<GrantId>,
     pub retention: RetentionClass,
+    pub device: DeviceId,
+    pub boot: BootId,
+    pub modality: Modality,
     pub encoding: &'static str,
     pub projection_version: &'static str,
     pub keyed_digest: [u8; 32],
@@ -76,6 +88,9 @@ impl TestSink {
             epochs: submission.epochs,
             grants: submission.grants,
             retention: submission.retention,
+            device: submission.device,
+            boot: submission.boot,
+            modality: submission.modality,
             encoding: submission.encoding,
             projection_version: submission.projection_version,
             keyed_digest: submission.keyed_digest,
@@ -101,13 +116,37 @@ impl TestSink {
     }
 }
 
+pub fn wall_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("wall clock")
+        .as_nanos() as u64
+}
+
 pub fn wall_utc(ns: u64) -> String {
-    let secs = ns / 1_000_000_000;
+    let secs = (ns / 1_000_000_000) as i64;
     let nano = ns % 1_000_000_000;
-    let h = (secs / 3600) % 24;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("2026-01-01T{h:02}:{m:02}:{s:02}.{nano:09}Z")
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400) as u64;
+    let (y, m, d) = civil_from_days(days);
+    let h = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let s = sod % 60;
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{nano:09}Z")
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m, d)
 }
 
 /// Scope-local 32-byte digest for the synthetic sink. M1.2 owns the keyed

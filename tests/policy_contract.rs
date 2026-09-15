@@ -7,7 +7,7 @@ use fatfish_spikes::policy::admission::{
 };
 use fatfish_spikes::policy::epoch::{MAX_EPOCH, PolicyEpoch, SourceEpoch};
 use fatfish_spikes::policy::identity::{EditorResource, Origin, SourceIdentity};
-use fatfish_spikes::policy::ids::{GrantId, SourceId, SubmissionId, WorkspaceId};
+use fatfish_spikes::policy::ids::{BootId, DeviceId, GrantId, SourceId, SubmissionId, WorkspaceId};
 
 const JOURNAL_SQL: &str = include_str!("../contracts/001_journal.sql");
 const POLICY_EXAMPLE: &str = include_str!("../examples/policy.example.toml");
@@ -60,6 +60,8 @@ fn identifiers_reject_values_their_json_boundary_cannot_carry() {
 
     assert!(SourceId::parse("00000000-0000-4000-8000-000000000004").is_ok());
     assert!(SubmissionId::parse("00000000-0000-4000-8000-00000000000b").is_ok());
+    assert!(DeviceId::parse("00000000-0000-4000-8000-000000000001").is_ok());
+    assert!(BootId::parse("00000000-0000-4000-8000-000000000003").is_ok());
     for rejected in [
         "00000000-0000-4000-8000-00000000000",
         "00000000-0000-4000-8000-00000000000G",
@@ -68,6 +70,8 @@ fn identifiers_reject_values_their_json_boundary_cannot_carry() {
     ] {
         assert!(SourceId::parse(rejected).is_err(), "{rejected:?}");
         assert!(SubmissionId::parse(rejected).is_err(), "{rejected:?}");
+        assert!(DeviceId::parse(rejected).is_err(), "{rejected:?}");
+        assert!(BootId::parse(rejected).is_err(), "{rejected:?}");
     }
 
     assert!(GrantId::parse("example-origin-text").is_ok());

@@ -4,10 +4,13 @@ use fatfish_spikes::policy::admission::{DenyReason, ImageCaptureMode, Want};
 use fatfish_spikes::policy::epoch::SourceEpoch;
 use fatfish_spikes::policy::identity::SourceIdentity;
 use fatfish_spikes::policy::ids::{
-    GapReason, GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+    BootId, DeviceId, GapReason, GrantId, Modality, RetentionClass, SourceId, SubmissionId,
+    WorkspaceId,
 };
 use fatfish_spikes::policy::scripted::ScriptedGate;
-use fatfish_spikes::runtime::sink::{TEXT_ENCODING, TEXT_PROJECTION, payload_digest, wall_utc};
+use fatfish_spikes::runtime::sink::{
+    SYNTHETIC_BOOT, SYNTHETIC_DEVICE, TEXT_ENCODING, TEXT_PROJECTION, payload_digest, wall_utc,
+};
 use fatfish_spikes::runtime::{CaptureOutcome, CaptureRuntime};
 
 fn source() -> SourceId {
@@ -85,8 +88,15 @@ fn synthetic_acquisition_delivers_in_memory() {
     );
     assert_eq!(row.monotonic_start_ns, 0);
     assert_eq!(row.monotonic_end_ns, 1);
-    assert_eq!(row.wall_start_utc, wall_utc(0));
-    assert_eq!(row.wall_end_utc, wall_utc(1));
+    assert_eq!(row.modality, Modality::Text);
+    assert_eq!(row.device, DeviceId::parse(SYNTHETIC_DEVICE).unwrap());
+    assert_eq!(row.boot, BootId::parse(SYNTHETIC_BOOT).unwrap());
+    assert!(row.wall_start_utc.contains('T'));
+    assert!(row.wall_end_utc.contains('T'));
+    assert!(row.wall_start_utc.ends_with('Z'));
+    assert!(row.wall_end_utc.ends_with('Z'));
+    assert!(row.wall_end_utc >= row.wall_start_utc);
+    assert_ne!(row.wall_start_utc, wall_utc(row.monotonic_start_ns));
     assert_eq!(row.source, source());
     assert_eq!(row.workspace, WorkspaceId::parse("personal").unwrap());
     assert_eq!(row.grants, vec![GrantId::parse("fixture-text").unwrap()]);
@@ -200,8 +210,15 @@ fn held_acquisition_records_both_clocks() {
     let row = &runtime.sink().retained()[0];
     assert_eq!(row.monotonic_start_ns, 1_000);
     assert_eq!(row.monotonic_end_ns, 5_000);
-    assert_eq!(row.wall_start_utc, wall_utc(1_000));
-    assert_eq!(row.wall_end_utc, wall_utc(5_000));
+    assert_eq!(row.modality, Modality::Text);
+    assert!(row.wall_start_utc.contains('T'));
+    assert!(row.wall_end_utc.contains('T'));
+    assert!(row.wall_start_utc.ends_with('Z'));
+    assert!(row.wall_end_utc.ends_with('Z'));
+    assert!(row.wall_end_utc >= row.wall_start_utc);
+    assert_ne!(row.wall_start_utc, wall_utc(row.monotonic_start_ns));
+    assert_eq!(wall_utc(0), "1970-01-01T00:00:00.000000000Z");
+    assert_eq!(wall_utc(1_000_000_000), "1970-01-01T00:00:01.000000000Z");
 }
 
 #[test]

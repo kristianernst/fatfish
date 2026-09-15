@@ -8,11 +8,14 @@ use std::io::Read;
 
 use crate::policy::admission::{Decision, DenyReason, Request, Ticket, Want};
 use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::{GapReason, Modality, SourceId, SubmissionId};
+use crate::policy::ids::{BootId, DeviceId, GapReason, Modality, SourceId, SubmissionId};
 use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter};
-use self::sink::{Submission, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest, wall_utc};
+use self::sink::{
+    SYNTHETIC_BOOT, SYNTHETIC_DEVICE, Submission, TEXT_ENCODING, TEXT_PROJECTION, TestSink,
+    payload_digest, wall_now_ns, wall_utc,
+};
 
 pub mod adapter;
 pub mod sink;
@@ -45,7 +48,7 @@ pub struct CaptureRuntime {
 struct Held {
     ticket: Ticket,
     monotonic_start_ns: u64,
-    wall_start_utc: String,
+    wall_start_ns: u64,
 }
 
 impl CaptureRuntime {
@@ -125,20 +128,20 @@ impl CaptureRuntime {
         }
 
         let monotonic_start_ns = self.gate.now_ns();
-        let wall_start_utc = wall_utc(monotonic_start_ns);
+        let wall_start_ns = wall_now_ns();
         match self.adapter.acquire() {
             AcquireStart::Failed => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
             AcquireStart::Held => {
                 self.held = Some(Held {
                     ticket,
                     monotonic_start_ns,
-                    wall_start_utc,
+                    wall_start_ns,
                 });
                 CaptureOutcome::Held
             }
             AcquireStart::Delivered(candidate) => {
                 self.accounts.acquired += 1;
-                self.finish(ticket, candidate, monotonic_start_ns, wall_start_utc)
+                self.finish(ticket, candidate, monotonic_start_ns, wall_start_ns)
             }
         }
     }
@@ -158,7 +161,7 @@ impl CaptureRuntime {
             held.ticket,
             candidate,
             held.monotonic_start_ns,
-            held.wall_start_utc,
+            held.wall_start_ns,
         )
     }
 
@@ -167,7 +170,7 @@ impl CaptureRuntime {
         ticket: Ticket,
         candidate: Candidate,
         monotonic_start_ns: u64,
-        wall_start_utc: String,
+        wall_start_ns: u64,
     ) -> CaptureOutcome {
         if let Err(reason) = self.gate.validate(&ticket, &candidate.identity) {
             self.accounts.discarded += 1;
@@ -178,6 +181,7 @@ impl CaptureRuntime {
         let bytes = candidate.into_bytes();
         let keyed_digest = payload_digest(&workspace, Modality::Text, TEXT_ENCODING, &bytes);
         let monotonic_end_ns = self.gate.now_ns().max(monotonic_start_ns.saturating_add(1));
+        let wall_end_ns = wall_now_ns().max(wall_start_ns.saturating_add(1));
         CaptureOutcome::Submitted(self.sink.submit(Submission {
             id,
             workspace,
@@ -186,11 +190,14 @@ impl CaptureRuntime {
             epochs: ticket.epochs(),
             grants: ticket.grants().to_vec(),
             retention: ticket.allowance().retention_class(),
+            device: DeviceId::parse(SYNTHETIC_DEVICE).expect("fixture device"),
+            boot: BootId::parse(SYNTHETIC_BOOT).expect("fixture boot"),
+            modality: Modality::Text,
             encoding: TEXT_ENCODING,
             projection_version: TEXT_PROJECTION,
             keyed_digest,
-            wall_start_utc,
-            wall_end_utc: wall_utc(monotonic_end_ns),
+            wall_start_utc: wall_utc(wall_start_ns),
+            wall_end_utc: wall_utc(wall_end_ns),
             monotonic_start_ns,
             monotonic_end_ns,
             bytes,
