@@ -221,6 +221,9 @@ impl TestSink {
     }
 
     pub fn fail(&mut self, id: &SubmissionId) -> FailResult {
+        if self.revoked_ids.remove(id) {
+            return FailResult::Revoked;
+        }
         match self.in_flight.remove(id) {
             Some(flight) if self.should_revoke(&flight.epochs) => {
                 self.revoked += 1;
