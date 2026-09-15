@@ -21,6 +21,35 @@ mod retry;
 const CANARY: &str = "journalcanaryeightyseven";
 const DATE: &str = "2026-09-15T08:00:00.000000000Z";
 
+#[test]
+fn keyed_native_fixture_creates_reopens_and_preserves_existing_store() {
+    let fixture = Fixture::new();
+    let run = |key: &[u8], create| {
+        keyed_probe::exercise_with(&fixture.cipher, &fixture.directory, key, create)
+    };
+    assert!(run(&[], true).is_err());
+    assert!(!fixture.directory.exists());
+    assert!(run(fixture.key.as_ref(), false).is_err());
+    assert!(!fixture.directory.exists());
+    assert_eq!(
+        run(fixture.key.as_ref(), true).unwrap()["correct_key_reopen"],
+        true
+    );
+    let before = fs::read(fixture.directory.join("journal.db")).unwrap();
+    assert!(run(fixture.key.as_ref(), true).is_err());
+    let mut wrong = Zeroizing::new(*fixture.key);
+    wrong[0] ^= 1;
+    assert!(run(wrong.as_ref(), false).is_err());
+    assert_eq!(
+        before,
+        fs::read(fixture.directory.join("journal.db")).unwrap()
+    );
+    assert_eq!(
+        run(fixture.key.as_ref(), false).unwrap()["restart_mode"],
+        true
+    );
+}
+
 struct Fixture {
     directory: PathBuf,
     cipher: VerifiedCipher,

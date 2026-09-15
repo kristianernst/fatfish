@@ -79,63 +79,104 @@ final class SessionSignals {
 final class KeychainProbe {
     // Data Protection Keychain candidate: explicit device-local accessibility,
     // no synchronization, and a dedicated probe namespace. No login-keychain
-    // fallback, no delete/update/reset operations. Signing access remains a gate.
-    static func query() -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
+    // fallback or automatic replacement. Deletion is explicit fixture cleanup only.
+    static func query() -> [String: Any]? {
+        guard let group = accessGroup() else { return nil }
+        var attributes: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "org.fatfish.m1.sp03.synthetic",
          kSecAttrAccount as String: "fixture-key-v1",
          kSecUseDataProtectionKeychain as String: true,
          kSecAttrSynchronizable as String: false]
+        attributes[kSecAttrAccessGroup as String] = group
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        attributes[kSecUseAuthenticationContext as String] = context
+        return attributes
+    }
+
+    static func accessGroup() -> String? {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
+              let staticCode else { return nil }
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation),
+                                           &information) == errSecSuccess,
+              let fields = information as? [String: Any],
+              let entitlements = fields[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
+              let identifier = entitlements["com.apple.application-identifier"] as? String,
+              identifier.hasSuffix(".org.fatfish.m1.probe") else { return nil }
+        return identifier
     }
 
     static func create() -> OSStatus {
+        guard var attributes = query() else { return errSecMissingEntitlement }
         var key = Data(count: 32)
         defer { key.resetBytes(in: 0..<key.count) }
         let random = key.withUnsafeMutableBytes {
             SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!)
         }
         guard random == errSecSuccess else { return random }
-        var attributes = query()
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         attributes[kSecValueData as String] = key
         return SecItemAdd(attributes as CFDictionary, nil)
     }
 
     static func read() -> (OSStatus, Data?) {
-        var attributes = query()
+        guard var attributes = query() else { return (errSecMissingEntitlement, nil) }
         attributes[kSecReturnData as String] = true
+        attributes[kSecReturnAttributes as String] = true
         attributes[kSecMatchLimit as String] = kSecMatchLimitOne
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        attributes[kSecUseAuthenticationContext as String] = context
         var item: CFTypeRef?
         let status = SecItemCopyMatching(attributes as CFDictionary, &item)
-        return (status, item as? Data)
+        guard status == errSecSuccess else { return (status, nil) }
+        guard let fields = item as? [String: Any],
+              var key = fields[kSecValueData as String] as? Data else { return (errSecDecode, nil) }
+        guard let group = accessGroup(),
+              fields[kSecAttrAccessGroup as String] as? String == group,
+              fields[kSecAttrAccessible as String] as? String == kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+              fields[kSecAttrSynchronizable as String] as? Bool == false,
+              key.count == 32 else {
+            key.resetBytes(in: 0..<key.count)
+            return (errSecDecode, nil)
+        }
+        return (status, key)
+    }
+
+    static func deleteFixture() -> OSStatus {
+        guard let attributes = query() else { return errSecMissingEntitlement }
+        return SecItemDelete(attributes as CFDictionary)
     }
 
     @discardableResult
     static func sample() -> OSStatus {
         var (status, key) = read()
+        defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
         Output.emit(["spike": "SP-03", "kind": "keychain_read", "os_status": status,
                      "status": status == errSecSuccess && key?.count == 32 ? "READ_SUCCEEDED_LOCK_UNVERIFIED" : "BLOCKED",
                      "key_length_valid": key?.count == 32, "epoch": ff_epoch(),
+                     "stored_policy_valid": status == errSecSuccess,
+                     "signing_access_group_valid": accessGroup() != nil,
                      "backend": "data_protection", "physical_lock_state": "operator_must_correlate"])
-        if key != nil { key!.resetBytes(in: 0..<key!.count) }
-        return status
+        return status == errSecSuccess && key?.count != 32 ? errSecDecode : status
     }
 
-    static func storage(library: String, directory: String, create: Bool) -> Int32 {
+    static func storage(library: String, directory: String, create: Bool, journal: Bool = false) -> Int32 {
         var (status, key) = read()
+        defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
         guard status == errSecSuccess, key?.count == 32 else {
             Output.emit(["spike": "SP-03", "status": "BLOCKED", "keychain_status": status,
-                         "reason": "key_unavailable_no_database_opened"])
+                         "reason": "key_unavailable_no_database_opened", "disk_database_opened": false,
+                         "reset_attempted": false])
             return 2
         }
-        defer { key!.resetBytes(in: 0..<key!.count) }
         return library.withCString { library in
             directory.withCString { directory in
                 key!.withUnsafeBytes { buffer in
-                    ff_storage_probe(library, directory, buffer.bindMemory(to: UInt8.self).baseAddress!, create)
+                    let key = buffer.bindMemory(to: UInt8.self).baseAddress!
+                    return journal ? ff_journal_probe(library, directory, key, create)
+                        : ff_storage_probe(library, directory, key, create)
                 }
             }
         }
@@ -295,11 +336,26 @@ final class Probe {
         if command == "keychain-create", args.count == 1 {
             let status = KeychainProbe.create()
             Output.emit(["spike": "SP-03", "kind": "keychain_create", "os_status": status,
+                         "signing_access_group_valid": KeychainProbe.accessGroup() != nil,
                          "status": status == errSecSuccess ? "ITEM_CREATED_LOCK_UNVERIFIED" : "BLOCKED"])
             exit(status == errSecSuccess ? 0 : 2)
         }
         if command == "keychain-read", args.count == 1 {
             exit(KeychainProbe.sample() == errSecSuccess ? 0 : 2)
+        }
+        if command == "keychain-delete-fixture", args.count == 1 {
+            let status = KeychainProbe.deleteFixture()
+            Output.emit(["spike": "SP-03", "kind": "keychain_delete_fixture", "os_status": status,
+                         "signing_access_group_valid": KeychainProbe.accessGroup() != nil,
+                         "status": status == errSecSuccess ? "ITEM_DELETED" : "BLOCKED"])
+            exit(status == errSecSuccess ? 0 : 2)
+        }
+        if command == "sqlcipher-inspect", args.count == 2 {
+            exit(args[1].withCString { ff_sqlcipher_inspect($0) })
+        }
+        if ["journal-create", "journal-reopen"].contains(command), args.count == 3 {
+            exit(KeychainProbe.storage(library: args[1], directory: args[2],
+                                       create: command == "journal-create", journal: true))
         }
         if ["storage-create", "storage-reopen"].contains(command), args.count == 3 {
             exit(KeychainProbe.storage(library: args[1], directory: args[2], create: command == "storage-create"))

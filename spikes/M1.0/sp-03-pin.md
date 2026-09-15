@@ -1,5 +1,10 @@
 # SP-03 pin and Linux encryption evidence — BRA-42
 
+**macOS follow-up:** [BRA-48 signed-harness evidence](../../acceptance/sp03-macos-signed-harness.md)
+records the macOS artifact, provisioned Keychain round trip and journal failures.
+The Linux run below is historical; its missing-certificate/artifact observations
+are superseded there. Physical native release gates remain blocked.
+
 Resolves the SQLCipher source/build half of SP-03. The Keychain, signing and physical-lock
 half is unchanged and still blocked; see [Still blocked](#still-blocked).
 

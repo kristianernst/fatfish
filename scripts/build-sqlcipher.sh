@@ -57,6 +57,12 @@ cd "$source"
   LDFLAGS="$ldflags" > configure.log
 make -j"$(getconf _NPROCESSORS_ONLN)" > build.log
 
+if [ "$(uname -s)" = Darwin ] && [ "$#" -gt 0 ]; then
+  codesign --force --sign "$1" --identifier org.fatfish.m1.sqlcipher \
+    --options runtime --timestamp=none "$source/$library"
+  codesign --verify --strict "$source/$library"
+fi
+
 printf '%s\n' "Built $source/$library. Record this hash under artifacts in the pin:"
 shasum -a 256 "$source/$library"
 printf '%s\n' "Then: cargo run --locked -- sqlcipher-inspect $source/$library"

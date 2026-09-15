@@ -108,4 +108,23 @@ The native build needs Xcode and a valid macOS SDK. `scripts/build-probe.sh` acc
 
 ## Report the result
 
+### Separately authorized SP-03 signed harness
+
+For a task explicitly covering signing and Keychain lifecycle, follow the
+[signed macOS runbook](../../../acceptance/sp03-macos-signed-harness.md).
+`scripts/provision-probe.sh TEAM_ID` requests the fixed probe bundle's profile
+through the existing Xcode account. Take the team from the certificate OU or
+`codesign` TeamIdentifier, never its display-name suffix. A certificate without
+an Apple-issued matching profile was insufficient (`SecItemAdd`: -34018).
+
+Sign the dylib with the same team before pinning its final bytes; preserve hardened
+library validation. CommonCrypto reports `unknown` here, so the macOS OS-build pin
+is also mandatory. Run `scripts/check.sh` first, then restore certificate/profile
+signing with `scripts/build-probe.sh IDENTITY_SHA1 PROFILE`, then run
+`python3 -B scripts/check-sp03.py IDENTITY_SHA1 LIBRARY NEW_DIRECTORY`.
+The smoke owns only a newly created synthetic Keychain item and fixture directory,
+removes both on success, and leaves them for diagnosis on failure. Never delete a
+pre-existing item to make this test green. Process reopen does not prove physical
+lock/logout/reboot; keep those native gates blocked and name their owner.
+
 Report the commit, platform/toolchain, commands and exit codes, fixture assertions, and unresolved native gates to the owning Fleet issue. Store useful new findings under `docs/reflections/`. [BRA-31](https://linear.app/brainf/issue/BRA-31/holding-agent-feedback-simulator-post-m10-basics) tracks a later simulator; documentation and green synthetic probes alone do not promote it to Working or pass SP-01/02/03.

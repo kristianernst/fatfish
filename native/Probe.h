@@ -7,3 +7,6 @@ bool ff_check_pixels(const uint8_t *data, size_t len, size_t width, size_t heigh
                      uint32_t source, uint64_t epoch);
 int32_t ff_storage_probe(const char *library, const char *directory,
                          const uint8_t *key, bool create);
+int32_t ff_sqlcipher_inspect(const char *library);
+int32_t ff_journal_probe(const char *library, const char *directory,
+                        const uint8_t *key, bool create);

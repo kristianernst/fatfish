@@ -635,7 +635,10 @@ impl VerifiedCipher {
             .as_str()
             .ok_or("invalid_test_artifact")?
             .to_owned();
-        pin["artifacts"][platform] = manifest["artifact"].clone();
+        pin["artifacts"][&platform] = manifest["artifact"].clone();
+        if std::env::consts::OS == "macos" {
+            pin["artifacts"][&platform]["os_build"] = manifest["os_build"].clone();
+        }
         Ok((library, pin))
     }
 }

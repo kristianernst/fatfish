@@ -8,7 +8,7 @@ manifest=$out/manifest.json
 mkdir -p "$out"
 
 if python3 - "$manifest" <<'PY'
-import hashlib, json, pathlib, platform, sys
+import hashlib, json, pathlib, platform, subprocess, sys
 try:
     manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
     pin = json.loads(pathlib.Path('native/sqlcipher-build.json').read_text())
@@ -17,6 +17,7 @@ try:
     host = {'Darwin': 'macos', 'Linux': 'linux'}[platform.system()] + '/' + {'arm64': 'aarch64'}.get(platform.machine(), platform.machine())
     valid = (manifest['kind'] == 'sqlcipher_test_fixture' and manifest['release_approved'] is False
              and manifest['platform'] == host and manifest['recipe_sha256'] == recipe
+             and (platform.system() != 'Darwin' or manifest.get('os_build') == subprocess.check_output(['sw_vers', '-buildVersion'], text=True).strip())
              and manifest['source'] == {key: pin[key] for key in ('candidate_version', 'commit', 'tarball_sha256', 'sqlite_source_id')}
              and manifest['artifact']['sha256'] == hashlib.sha256(artifact.read_bytes()).hexdigest())
     sys.exit(0 if valid else 1)

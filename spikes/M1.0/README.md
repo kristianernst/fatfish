@@ -51,6 +51,12 @@ Every invocation is a bounded one-shot fixture. It creates its own borderless gr
 
 ## SP-03 Keychain and SQLCipher
 
+The current signed macOS journal flow, provisioning commands and remaining gates
+are in [BRA-48's evidence/runbook](../../acceptance/sp03-macos-signed-harness.md).
+It supersedes the missing macOS pin/profile observations below. Explicit
+`keychain-delete-fixture` is now available solely for synthetic cleanup; storage
+startup never creates, replaces or deletes a key.
+
 ```sh
 "$probe" keychain-read
 # Explicit one-time creation of a synthetic-only item; never replaces an item:

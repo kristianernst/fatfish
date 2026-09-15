@@ -113,3 +113,70 @@ pub unsafe extern "C" fn ff_storage_probe(
         }
     }
 }
+
+/// # Safety
+/// `library` is a NUL-terminated UTF-8 string, live for this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_sqlcipher_inspect(library: *const std::ffi::c_char) -> i32 {
+    if library.is_null() {
+        return 2;
+    }
+    // SAFETY: the native caller owns the string for the duration of this call.
+    let result = unsafe { std::ffi::CStr::from_ptr(library) }
+        .to_str()
+        .map_err(|_| "invalid_path".into())
+        .and_then(storage::StorageProbe::inspect);
+    match result {
+        Ok(report) => {
+            let eligible = report["storage_test_eligible"] == true;
+            Report::emit(report);
+            if eligible { 0 } else { 2 }
+        }
+        Err(reason) => {
+            Report::emit(json!({"spike":"SP-03","status":"BLOCKED","reason":reason,
+                "capture_enabled":false,"disk_database_opened":false}));
+            2
+        }
+    }
+}
+
+/// # Safety
+/// Paths are NUL-terminated UTF-8 strings and `key` points to 32 initialized
+/// bytes, all live for this synchronous call. Only synthetic fixtures are allowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_journal_probe(
+    library: *const std::ffi::c_char,
+    directory: *const std::ffi::c_char,
+    key: *const u8,
+    create: bool,
+) -> i32 {
+    if library.is_null() || directory.is_null() || key.is_null() {
+        return 2;
+    }
+    // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
+    let result = unsafe {
+        match (
+            std::ffi::CStr::from_ptr(library).to_str(),
+            std::ffi::CStr::from_ptr(directory).to_str(),
+        ) {
+            (Ok(library), Ok(directory)) => journal::keyed_probe(
+                std::path::Path::new(library),
+                std::path::Path::new(directory),
+                std::slice::from_raw_parts(key, 32),
+                create,
+            ),
+            _ => Err("invalid_path".into()),
+        }
+    };
+    match result {
+        Ok(report) => {
+            Report::emit(report);
+            0
+        }
+        Err(reason) => {
+            Report::emit(json!({"spike":"SP-03","status":"BLOCKED","reason":reason,
+                "capture_enabled":false,"reset_attempted":false,"release_approved":false}));
+            2
+        }
+    }
+}
