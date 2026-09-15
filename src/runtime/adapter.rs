@@ -31,8 +31,12 @@ pub fn approved_text(text: &str) -> Vec<u8> {
 
 pub fn approved_text_utf8_bytes(bytes: &[u8]) -> Option<usize> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let blocks = value.get("blocks")?.as_array()?;
+    if blocks.is_empty() {
+        return None;
+    }
     let mut n = 0usize;
-    for block in value.get("blocks")?.as_array()? {
+    for block in blocks {
         n = n.saturating_add(block.get("text")?.as_str()?.len());
     }
     Some(n)

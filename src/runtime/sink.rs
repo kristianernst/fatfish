@@ -193,6 +193,18 @@ impl TestSink {
         self.failed.remove(id);
     }
 
+    pub fn drop_stale_retries(&mut self, live: impl Fn(&SourceId, Epochs) -> bool) {
+        let stale: Vec<SubmissionId> = self
+            .failed
+            .iter()
+            .filter(|(_, flight)| !live(&flight.source, flight.epochs))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.failed.remove(&id);
+        }
+    }
+
     pub fn complete(&mut self, id: &SubmissionId) -> DrainResult {
         if self.revoked_ids.remove(id) {
             return DrainResult::Revoked;
