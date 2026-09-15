@@ -20,8 +20,9 @@ use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter};
 use self::sink::{
-    DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, Submission, SubmitResult,
-    TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest, wall_utc,
+    DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE,
+    Submission, SubmitResult, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest,
+    wall_now_ns, wall_utc,
 };
 
 pub mod adapter;
@@ -107,7 +108,7 @@ struct HeldOp {
     ticket: Ticket,
     reserved: usize,
     monotonic_start_ns: u64,
-    wall_start_utc: String,
+    wall_start_ns: u64,
 }
 
 pub struct CaptureRuntime {
@@ -285,7 +286,7 @@ impl CaptureRuntime {
                     candidate,
                     reserved,
                     monotonic_start_ns,
-                    wall_start_utc,
+                    wall_start_ns,
                 )
             }
         }
@@ -297,7 +298,7 @@ impl CaptureRuntime {
             ticket,
             reserved,
             monotonic_start_ns,
-            wall_start_utc,
+            wall_start_ns,
         } = match self.held.take() {
             Some(held) => held,
             None => return CaptureOutcome::Gap(GapReason::AdapterUnavailable),
@@ -315,7 +316,7 @@ impl CaptureRuntime {
             candidate,
             reserved,
             monotonic_start_ns,
-            wall_start_utc,
+            wall_start_ns,
         )
     }
 
@@ -366,7 +367,7 @@ impl CaptureRuntime {
             ticket,
             reserved,
             monotonic_start_ns,
-            wall_start_utc,
+            wall_start_ns,
         } = match self.late.take() {
             Some(held) => held,
             None => {
@@ -380,7 +381,7 @@ impl CaptureRuntime {
             Candidate::synthetic(identity),
             reserved,
             monotonic_start_ns,
-            wall_start_utc,
+            wall_start_ns,
         )
     }
 
@@ -519,6 +520,7 @@ impl CaptureRuntime {
         let bytes = candidate.into_bytes();
         let keyed_digest = payload_digest(&workspace, modality, encoding, &bytes);
         let monotonic_end_ns = self.gate.now_ns().max(monotonic_start_ns.saturating_add(1));
+        let wall_end_ns = wall_now_ns().max(wall_start_ns.saturating_add(1));
         let result = self.sink.submit(Submission {
             id: id.clone(),
             workspace,
@@ -527,6 +529,9 @@ impl CaptureRuntime {
             epochs: ticket.epochs(),
             grants: ticket.grants().to_vec(),
             retention: ticket.allowance().retention_class(),
+            device: DeviceId::parse(SYNTHETIC_DEVICE).expect("fixture device"),
+            boot: BootId::parse(SYNTHETIC_BOOT).expect("fixture boot"),
+            modality,
             encoding,
             projection_version,
             keyed_digest,
