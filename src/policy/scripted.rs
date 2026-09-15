@@ -73,6 +73,10 @@ impl ScriptedGate {
         self.now_ns = now_ns;
     }
 
+    pub fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
     /// Pin a source at a chosen generation so the runtime can run the
     /// epoch-7 late-callback example from the contract.
     pub fn enroll(&mut self, source: SourceId, identity: SourceIdentity, epoch: SourceEpoch) {

@@ -21,6 +21,10 @@ pub struct Submission {
     pub encoding: &'static str,
     pub projection_version: &'static str,
     pub keyed_digest: [u8; 32],
+    pub wall_start_utc: String,
+    pub wall_end_utc: String,
+    pub monotonic_start_ns: u64,
+    pub monotonic_end_ns: u64,
     pub bytes: Vec<u8>,
 }
 
@@ -36,6 +40,10 @@ pub struct Retained {
     pub encoding: &'static str,
     pub projection_version: &'static str,
     pub keyed_digest: [u8; 32],
+    pub wall_start_utc: String,
+    pub wall_end_utc: String,
+    pub monotonic_start_ns: u64,
+    pub monotonic_end_ns: u64,
     pub bytes: Vec<u8>,
 }
 
@@ -71,6 +79,10 @@ impl TestSink {
             encoding: submission.encoding,
             projection_version: submission.projection_version,
             keyed_digest: submission.keyed_digest,
+            wall_start_utc: submission.wall_start_utc,
+            wall_end_utc: submission.wall_end_utc,
+            monotonic_start_ns: submission.monotonic_start_ns,
+            monotonic_end_ns: submission.monotonic_end_ns,
             bytes,
         });
         id
@@ -87,6 +99,15 @@ impl TestSink {
     pub fn is_empty(&self) -> bool {
         self.retained.is_empty()
     }
+}
+
+pub fn wall_utc(ns: u64) -> String {
+    let secs = ns / 1_000_000_000;
+    let nano = ns % 1_000_000_000;
+    let h = (secs / 3600) % 24;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("2026-01-01T{h:02}:{m:02}:{s:02}.{nano:09}Z")
 }
 
 /// Scope-local 32-byte digest for the synthetic sink. M1.2 owns the keyed

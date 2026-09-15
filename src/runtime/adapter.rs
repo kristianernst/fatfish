@@ -3,20 +3,36 @@
 //! a lease has already been claimed.
 
 use crate::policy::identity::SourceIdentity;
+use serde_json::json;
 use zeroize::Zeroize;
-
-const SYNTHETIC: &[u8] = b"synthetic";
 
 pub struct Candidate {
     pub identity: SourceIdentity,
     bytes: Vec<u8>,
 }
 
+pub fn approved_text(text: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "encoding": "UTF-8",
+        "stage": "approved_projection",
+        "offset_unit": "utf8_bytes",
+        "blocks": [{
+            "block_id": "b1",
+            "order": 0,
+            "role": "unknown",
+            "text": text,
+            "visibility": "window_text"
+        }]
+    }))
+    .expect("approved text json")
+}
+
 impl Candidate {
     fn synthetic(identity: SourceIdentity) -> Self {
         Self {
             identity,
-            bytes: SYNTHETIC.to_vec(),
+            bytes: approved_text("synthetic"),
         }
     }
 

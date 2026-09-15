@@ -12,7 +12,7 @@ use crate::policy::ids::{GapReason, Modality, SourceId, SubmissionId};
 use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter};
-use self::sink::{Submission, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest};
+use self::sink::{Submission, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest, wall_utc};
 
 pub mod adapter;
 pub mod sink;
@@ -38,8 +38,14 @@ pub struct CaptureRuntime {
     gate: ScriptedGate,
     adapter: FakeAdapter,
     sink: TestSink,
-    held: Option<Ticket>,
+    held: Option<Held>,
     accounts: Accounts,
+}
+
+struct Held {
+    ticket: Ticket,
+    monotonic_start_ns: u64,
+    wall_start_utc: String,
 }
 
 impl CaptureRuntime {
@@ -118,23 +124,29 @@ impl CaptureRuntime {
             return CaptureOutcome::Denied(reason);
         }
 
+        let monotonic_start_ns = self.gate.now_ns();
+        let wall_start_utc = wall_utc(monotonic_start_ns);
         match self.adapter.acquire() {
             AcquireStart::Failed => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
             AcquireStart::Held => {
-                self.held = Some(ticket);
+                self.held = Some(Held {
+                    ticket,
+                    monotonic_start_ns,
+                    wall_start_utc,
+                });
                 CaptureOutcome::Held
             }
             AcquireStart::Delivered(candidate) => {
                 self.accounts.acquired += 1;
-                self.finish(ticket, candidate)
+                self.finish(ticket, candidate, monotonic_start_ns, wall_start_utc)
             }
         }
     }
 
     /// Complete a held acquisition. A stale ticket is discarded, not retained.
     pub fn complete_held(&mut self) -> CaptureOutcome {
-        let ticket = match self.held.take() {
-            Some(ticket) => ticket,
+        let held = match self.held.take() {
+            Some(held) => held,
             None => return CaptureOutcome::Gap(GapReason::AdapterUnavailable),
         };
         let candidate = match self.adapter.take_held() {
@@ -142,10 +154,21 @@ impl CaptureRuntime {
             None => return CaptureOutcome::Gap(GapReason::AdapterUnavailable),
         };
         self.accounts.acquired += 1;
-        self.finish(ticket, candidate)
+        self.finish(
+            held.ticket,
+            candidate,
+            held.monotonic_start_ns,
+            held.wall_start_utc,
+        )
     }
 
-    fn finish(&mut self, ticket: Ticket, candidate: Candidate) -> CaptureOutcome {
+    fn finish(
+        &mut self,
+        ticket: Ticket,
+        candidate: Candidate,
+        monotonic_start_ns: u64,
+        wall_start_utc: String,
+    ) -> CaptureOutcome {
         if let Err(reason) = self.gate.validate(&ticket, &candidate.identity) {
             self.accounts.discarded += 1;
             return CaptureOutcome::Denied(reason);
@@ -154,6 +177,7 @@ impl CaptureRuntime {
         let workspace = ticket.workspace().clone();
         let bytes = candidate.into_bytes();
         let keyed_digest = payload_digest(&workspace, Modality::Text, TEXT_ENCODING, &bytes);
+        let monotonic_end_ns = self.gate.now_ns().max(monotonic_start_ns.saturating_add(1));
         CaptureOutcome::Submitted(self.sink.submit(Submission {
             id,
             workspace,
@@ -165,6 +189,10 @@ impl CaptureRuntime {
             encoding: TEXT_ENCODING,
             projection_version: TEXT_PROJECTION,
             keyed_digest,
+            wall_start_utc,
+            wall_end_utc: wall_utc(monotonic_end_ns),
+            monotonic_start_ns,
+            monotonic_end_ns,
             bytes,
         }))
     }

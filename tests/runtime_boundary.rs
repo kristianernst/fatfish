@@ -7,7 +7,7 @@ use fatfish_spikes::policy::ids::{
     GapReason, GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
 };
 use fatfish_spikes::policy::scripted::ScriptedGate;
-use fatfish_spikes::runtime::sink::{TEXT_ENCODING, TEXT_PROJECTION, payload_digest};
+use fatfish_spikes::runtime::sink::{TEXT_ENCODING, TEXT_PROJECTION, payload_digest, wall_utc};
 use fatfish_spikes::runtime::{CaptureOutcome, CaptureRuntime};
 
 fn source() -> SourceId {
@@ -69,33 +69,29 @@ fn synthetic_acquisition_delivers_in_memory() {
     };
     assert_eq!(runtime.adapter().acquire_count(), 1);
     assert_eq!(runtime.sink().count(), 1);
-    assert_eq!(runtime.sink().retained()[0].bytes, b"synthetic");
-    assert_eq!(runtime.sink().retained()[0].identity, identity);
-    assert_eq!(runtime.sink().retained()[0].encoding, TEXT_ENCODING);
+    let row = &runtime.sink().retained()[0];
+    let payload: serde_json::Value = serde_json::from_slice(&row.bytes).unwrap();
+    assert_eq!(payload["schema_version"], 1);
+    assert_eq!(payload["encoding"], "UTF-8");
+    assert_eq!(payload["stage"], "approved_projection");
+    assert_eq!(payload["offset_unit"], "utf8_bytes");
+    assert_eq!(payload["blocks"][0]["text"], "synthetic");
+    assert_eq!(row.identity, identity);
+    assert_eq!(row.encoding, TEXT_ENCODING);
+    assert_eq!(row.projection_version, TEXT_PROJECTION);
     assert_eq!(
-        runtime.sink().retained()[0].projection_version,
-        TEXT_PROJECTION
+        row.keyed_digest,
+        payload_digest(&row.workspace, Modality::Text, TEXT_ENCODING, &row.bytes,)
     );
-    assert_eq!(
-        runtime.sink().retained()[0].keyed_digest,
-        payload_digest(
-            &runtime.sink().retained()[0].workspace,
-            Modality::Text,
-            TEXT_ENCODING,
-            b"synthetic",
-        )
-    );
-    assert_eq!(runtime.sink().retained()[0].source, source());
-    assert_eq!(
-        runtime.sink().retained()[0].workspace,
-        WorkspaceId::parse("personal").unwrap()
-    );
-    assert_eq!(
-        runtime.sink().retained()[0].grants,
-        vec![GrantId::parse("fixture-text").unwrap()]
-    );
-    assert_eq!(runtime.sink().retained()[0].retention, RetentionClass::Text);
-    assert_eq!(runtime.sink().retained()[0].id, first);
+    assert_eq!(row.monotonic_start_ns, 0);
+    assert_eq!(row.monotonic_end_ns, 1);
+    assert_eq!(row.wall_start_utc, wall_utc(0));
+    assert_eq!(row.wall_end_utc, wall_utc(1));
+    assert_eq!(row.source, source());
+    assert_eq!(row.workspace, WorkspaceId::parse("personal").unwrap());
+    assert_eq!(row.grants, vec![GrantId::parse("fixture-text").unwrap()]);
+    assert_eq!(row.retention, RetentionClass::Text);
+    assert_eq!(row.id, first);
     assert!(SubmissionId::parse(first.as_str()).is_ok());
     let second = match runtime.capture(&source(), &identity, Want::Text) {
         CaptureOutcome::Submitted(id) => id,
@@ -184,6 +180,28 @@ fn a_second_hold_does_not_drop_the_first() {
         other => panic!("{other:?}"),
     }
     assert_eq!(runtime.sink().count(), 1);
+}
+
+#[test]
+fn held_acquisition_records_both_clocks() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    runtime.adapter_mut().hold_next();
+    runtime.gate_mut().set_now_ns(1_000);
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    runtime.gate_mut().set_now_ns(5_000);
+    match runtime.complete_held() {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let row = &runtime.sink().retained()[0];
+    assert_eq!(row.monotonic_start_ns, 1_000);
+    assert_eq!(row.monotonic_end_ns, 5_000);
+    assert_eq!(row.wall_start_utc, wall_utc(1_000));
+    assert_eq!(row.wall_end_utc, wall_utc(5_000));
 }
 
 #[test]
