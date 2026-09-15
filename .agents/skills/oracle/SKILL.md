@@ -9,7 +9,7 @@ Use when focused local investigation leaves a consequential question unresolved,
 
 ## Prepare a decision
 
-Inspect the relevant execution path, contracts, failing output, and attempts first. Write a small context package under `docs/archive/oracle/<topic>/expert-context.md` with:
+Inspect the relevant execution path, contracts, failing output, and attempts first. Write a small context package under `docs/oracle/<topic>/expert-context.md` (not `docs/archive/`; that tree is frozen handoff) with:
 
 - The decision and desired outcome in plain language.
 - Relevant commit, scope, constraints, and a short map of the code path.
@@ -17,7 +17,7 @@ Inspect the relevant execution path, contracts, failing output, and attempts fir
 - Confirmed facts, inferences, unknowns, and approaches already tried.
 - One synthesis question asking for a recommendation, tradeoffs, and verification.
 
-Use the installed `context-maximizer` skill for curation when available; it produces the local package. The consultation step below is the oracle workflow explicitly requested by Kristian. Exclude credentials, personal recordings, unrelated private material, and full-repository dumps. Reinspect the package before sending it.
+Curate the package directly. A `context-maximizer` skill is optional and not required. After consultation, a short note can also go in `docs/reflections/`. Exclude credentials, personal recordings, unrelated private material, and full-repository dumps. Reinspect the package before sending it.
 
 ## Consult through the browser
 

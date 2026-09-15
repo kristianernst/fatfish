@@ -1,6 +1,6 @@
 # Agent instructions (fatfish)
 
-Follow the coding philosophy in `.agents/skills/coding-philosophy/SKILL.md` (also `CLAUDE.md`).
+Follow the coding philosophy in `.agents/skills/coding-philosophy/SKILL.md`.
 
 Also:
 - Design docs live under `docs/archive/`, not the repo root.

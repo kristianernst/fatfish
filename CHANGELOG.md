@@ -7,6 +7,7 @@ No generator. Only record what shipped.
 ## Unreleased
 
 - Two-layer changelog (this file plus [M1 notes](docs/changelog/m1.md)). BRA-34.
+- M1.1 policy authority and synthetic capture runtime on main (BRA-41 A0/A1, BRA-43 B1/B2). Native capture gates remain blocked.
 
 ## 2026-09-14: M1.0 scaffolding on main
 
