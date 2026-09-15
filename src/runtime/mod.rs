@@ -449,7 +449,7 @@ impl CaptureRuntime {
             self.accounts.discarded += 1;
             return CaptureOutcome::Denied(reason);
         }
-        if exceeds_size_limit(ticket.allowance(), candidate.bytes().len()) {
+        if exceeds_size_limit(ticket.allowance(), &candidate) {
             self.release(reserved);
             return CaptureOutcome::Gap(GapReason::SizeLimit);
         }
@@ -526,12 +526,17 @@ impl CaptureRuntime {
     }
 }
 
-fn exceeds_size_limit(allowance: Allowance, len: usize) -> bool {
+fn exceeds_size_limit(allowance: Allowance, candidate: &Candidate) -> bool {
     match allowance {
-        Allowance::Text { max_utf8_bytes, .. } => len > max_utf8_bytes,
+        Allowance::Text { max_utf8_bytes, .. } => candidate.bytes().len() > max_utf8_bytes,
         Allowance::Image {
-            max_encoded_bytes, ..
-        } => len > max_encoded_bytes,
+            max_encoded_bytes,
+            max_input_pixels,
+            ..
+        } => {
+            candidate.bytes().len() > max_encoded_bytes
+                || candidate.input_pixels() > max_input_pixels
+        }
     }
 }
 
