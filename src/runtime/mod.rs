@@ -489,11 +489,7 @@ impl CaptureRuntime {
             return CaptureOutcome::Gap(GapReason::SizeLimit);
         }
         let image = matches!(ticket.allowance(), Allowance::Image { .. });
-        let encoding = if image {
-            IMAGE_ENCODING
-        } else {
-            TEXT_ENCODING
-        };
+        let encoding = if image { IMAGE_ENCODING } else { TEXT_ENCODING };
         let projection_version = if image {
             IMAGE_PROJECTION
         } else {

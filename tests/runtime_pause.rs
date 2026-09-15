@@ -165,6 +165,7 @@ fn stall_blocks_acknowledgment_until_quiesced() {
 fn a_commit_that_finishes_before_the_barrier_may_remain() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
+    runtime.gate_mut().set_now_ns(1_000);
     runtime.sink_mut().stall(true);
     let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
         panic!("expected accept");
@@ -176,6 +177,11 @@ fn a_commit_that_finishes_before_the_barrier_may_remain() {
     runtime.begin_pause();
     assert!(ack(runtime.poll_pause()));
     assert_eq!(runtime.sink().count(), 1);
+    let row = &runtime.sink().retained()[0];
+    assert_eq!(row.monotonic_start_ns, 1_000);
+    assert_eq!(row.monotonic_end_ns, 1_001);
+    let payload: serde_json::Value = serde_json::from_slice(&row.bytes).unwrap();
+    assert_eq!(payload["blocks"][0]["text"], "synthetic");
 }
 
 #[test]
@@ -617,6 +623,12 @@ fn an_automatic_image_carries_payload_descriptors() {
     assert_eq!(row.identity, identity);
     assert_eq!(row.encoding, IMAGE_ENCODING);
     assert_eq!(row.projection_version, IMAGE_PROJECTION);
+    assert_eq!(
+        row.monotonic_end_ns,
+        row.monotonic_start_ns.saturating_add(1)
+    );
+    assert!(row.wall_start_utc.ends_with('Z'));
+    assert!(row.wall_end_utc.ends_with('Z'));
     assert_eq!(
         row.keyed_digest,
         payload_digest(&row.workspace, Modality::Image, IMAGE_ENCODING, &row.bytes)
