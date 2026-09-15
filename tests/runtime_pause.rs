@@ -183,7 +183,7 @@ fn a_session_advance_after_accept_cannot_commit() {
     };
     runtime.gate_mut().verify_session();
     match runtime.complete_accepted(&id) {
-        CaptureOutcome::Gap(GapReason::PolicyExcluded) => {}
+        CaptureOutcome::Gap(GapReason::SessionUnverified) => {}
         other => panic!("{other:?}"),
     }
     assert!(runtime.sink().is_empty());
@@ -278,7 +278,32 @@ fn a_failed_accepted_write_is_storage_blocked() {
         CaptureOutcome::WriteFailed(failed) => assert_eq!(failed, id),
         other => panic!("{other:?}"),
     }
-    assert!(runtime.sink().is_empty());
+    runtime.sink_mut().stall(false);
+    match runtime.retry_write(&id) {
+        CaptureOutcome::Submitted(retried) => assert_eq!(retried, id),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.sink().count(), 1);
+}
+
+#[test]
+fn a_write_failure_after_pause_is_revoked() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    runtime.begin_pause();
+    match runtime.fail_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::Paused) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(ack(runtime.poll_pause()));
+    match runtime.retry_write(&id) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -286,15 +311,15 @@ fn a_failed_write_keeps_the_submission_id() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
     runtime.sink_mut().fail_next_write();
-    match runtime.capture(&source(), &identity, Want::Text) {
-        CaptureOutcome::WriteFailed(_) => {}
+    let CaptureOutcome::WriteFailed(failed) = runtime.capture(&source(), &identity, Want::Text)
+    else {
+        panic!("expected write failed");
+    };
+    match runtime.retry_write(&failed) {
+        CaptureOutcome::Submitted(id) => assert_eq!(id, failed),
         other => panic!("{other:?}"),
     }
-    assert!(runtime.sink().is_empty());
-    match runtime.capture(&source(), &identity, Want::Text) {
-        CaptureOutcome::Submitted(_) => {}
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(runtime.sink().count(), 1);
 }
 
 #[test]
