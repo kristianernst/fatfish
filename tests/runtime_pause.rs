@@ -275,10 +275,26 @@ fn a_failed_accepted_write_is_storage_blocked() {
         panic!("expected accept");
     };
     match runtime.fail_accepted(&id) {
-        CaptureOutcome::Gap(GapReason::StorageBlocked) => {}
+        CaptureOutcome::WriteFailed(failed) => assert_eq!(failed, id),
         other => panic!("{other:?}"),
     }
     assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn a_failed_write_keeps_the_submission_id() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().fail_next_write();
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::WriteFailed(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -513,6 +529,26 @@ fn an_image_over_the_input_pixel_cap_is_a_size_limit() {
 }
 
 #[test]
+fn raw_plus_encoded_image_over_budget_is_queue_full() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.adapter_mut().set_input_pixels(MAX_INPUT_PIXELS);
+    runtime
+        .adapter_mut()
+        .set_payload_len(MAX_ENCODED_IMAGE_BYTES);
+    match runtime.capture(
+        &source(),
+        &identity,
+        Want::Image(ImageCaptureMode::AutomaticNative),
+    ) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+    assert_eq!(runtime.accounts().admitted, 0);
+}
+
+#[test]
 fn randomized_lifecycles_obey_the_pause_contract() {
     const SEED: u64 = 0x43_B2;
     const N: u32 = 2_000;
@@ -587,7 +623,10 @@ fn randomized_lifecycles_obey_the_pause_contract() {
                             panic!("scenario {scenario}: late retain after ack");
                         }
                     }
-                    CaptureOutcome::Denied(_) | CaptureOutcome::Gap(_) | CaptureOutcome::Held => {
+                    CaptureOutcome::Denied(_)
+                    | CaptureOutcome::Gap(_)
+                    | CaptureOutcome::Held
+                    | CaptureOutcome::WriteFailed(_) => {
                         if matches!(model.pause, ModelPause::Acknowledged { .. }) {
                             late_after_ack += 1;
                         }

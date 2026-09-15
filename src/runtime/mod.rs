@@ -33,6 +33,8 @@ pub const MAX_TEXT_IN_FLIGHT: usize = 32;
 pub const MAX_ENCODED_IMAGES: usize = 2;
 /// §7.3 aggregate candidate-memory budget.
 pub const MAX_CANDIDATE_BYTES: usize = 32 * 1024 * 1024;
+/// Uncompressed RGBA bytes per input pixel (§7.3 / §10.6).
+const BYTES_PER_PIXEL: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Accounts {
@@ -55,6 +57,7 @@ pub enum CaptureOutcome {
     Held,
     Denied(DenyReason),
     Gap(GapReason),
+    WriteFailed(SubmissionId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,7 +210,7 @@ impl CaptureRuntime {
             self.accounts.denied += 1;
             return CaptureOutcome::Denied(DenyReason::Paused);
         }
-        let reserved = self.adapter.payload_len();
+        let reserved = reservation(want, &self.adapter);
         if !self.can_start(source, want, reserved) {
             self.accounts.queue_full += 1;
             return CaptureOutcome::Gap(GapReason::QueueFull);
@@ -315,7 +318,7 @@ impl CaptureRuntime {
 
     pub fn fail_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
         if self.sink.fail(id) {
-            CaptureOutcome::Gap(GapReason::StorageBlocked)
+            CaptureOutcome::WriteFailed(id.clone())
         } else {
             CaptureOutcome::Gap(GapReason::AdapterUnavailable)
         }
@@ -496,7 +499,7 @@ impl CaptureRuntime {
         match result {
             Ok(SubmitResult::Committed(id)) => CaptureOutcome::Submitted(id),
             Ok(SubmitResult::Accepted(id)) => CaptureOutcome::Accepted(id),
-            Err(gap) => CaptureOutcome::Gap(gap),
+            Err(_) => CaptureOutcome::WriteFailed(id),
         }
     }
 
@@ -523,6 +526,15 @@ impl CaptureRuntime {
 
     fn in_flight_ops(&self) -> usize {
         usize::from(self.held.is_some()) + self.sink.in_flight_count()
+    }
+}
+
+fn reservation(want: Want, adapter: &FakeAdapter) -> usize {
+    let encoded = adapter.payload_len();
+    match want {
+        Want::Text => encoded,
+        Want::Image(_) => encoded
+            .saturating_add((adapter.input_pixels() as usize).saturating_mul(BYTES_PER_PIXEL)),
     }
 }
 

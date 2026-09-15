@@ -122,6 +122,10 @@ impl FakeAdapter {
         self.input_pixels = pixels;
     }
 
+    pub fn input_pixels(&self) -> u64 {
+        self.input_pixels
+    }
+
     pub fn acquire_count(&self) -> u64 {
         self.acquires
     }
