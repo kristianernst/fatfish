@@ -1,3 +1,3 @@
 # Oracle context packages
 
-Working notes for `.agents/skills/oracle`. Not part of the frozen handoff in `docs/archive/`.
+Living working notes for `.agents/skills/oracle`. Frozen spec and design-doc handoff stays in `docs/archive/`.

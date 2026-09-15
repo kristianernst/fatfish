@@ -9,7 +9,7 @@ Use when focused local investigation leaves a consequential question unresolved,
 
 ## Prepare a decision
 
-Inspect the relevant execution path, contracts, failing output, and attempts first. Write a small context package under `docs/oracle/<topic>/expert-context.md` (not `docs/archive/`; that tree is frozen handoff) with:
+Inspect the relevant execution path, contracts, failing output, and attempts first. Write a small living context package under `docs/oracle/<topic>/expert-context.md`. Frozen spec and design-doc handoff stays in `docs/archive/`. Include:
 
 - The decision and desired outcome in plain language.
 - Relevant commit, scope, constraints, and a short map of the code path.
