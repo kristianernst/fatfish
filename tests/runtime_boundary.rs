@@ -74,7 +74,7 @@ fn synthetic_acquisition_delivers_in_memory() {
 fn a_changed_identity_is_refused_before_acquisition() {
     let admitted = notes("w1");
     let neighbour = notes("w2");
-    let mut runtime = ready(neighbour);
+    let mut runtime = ready(neighbour.clone());
     match runtime.capture(&source(), &admitted, Want::Text) {
         CaptureOutcome::Denied(DenyReason::SourceChanged) => {}
         other => panic!("{other:?}"),
@@ -82,6 +82,12 @@ fn a_changed_identity_is_refused_before_acquisition() {
     assert_eq!(runtime.adapter().acquire_count(), 0);
     assert!(runtime.sink().is_empty());
     assert_eq!(runtime.accounts().admitted, 1);
+    assert_eq!(runtime.gate().outstanding_count(), 0);
+    match runtime.capture(&source(), &neighbour, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.gate().outstanding_count(), 0);
 }
 
 #[test]

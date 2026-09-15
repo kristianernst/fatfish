@@ -108,6 +108,7 @@ impl CaptureRuntime {
             }
         };
         if let Err(reason) = self.gate.claim(&ticket, &resolved) {
+            self.gate.cancel_lease(&ticket);
             self.accounts.denied += 1;
             return CaptureOutcome::Denied(reason);
         }

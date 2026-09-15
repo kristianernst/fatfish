@@ -151,6 +151,10 @@ impl ScriptedGate {
         self.outstanding.remove(&ticket.lease());
     }
 
+    pub fn outstanding_count(&self) -> usize {
+        self.outstanding.len()
+    }
+
     pub fn validate(&self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
         if self.paused {
             return Err(DenyReason::Paused);
