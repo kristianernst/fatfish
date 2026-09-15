@@ -303,11 +303,8 @@ impl CaptureRuntime {
     /// Writer-side terminal outcome for an accepted-but-not-committed
     /// submission. Adapter ack is only [`CaptureOutcome::Submitted`].
     pub fn complete_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
-        if let Some((source, epochs)) = self.sink.pending(id)
-            && let Err(reason) = self.gate.recheck(&source, epochs)
-        {
-            self.sink.abort(id);
-            return CaptureOutcome::Gap(reason.gap_reason());
+        if let Some(denied) = self.revoke_if_stale(id) {
+            return denied;
         }
         match self.sink.complete(id) {
             DrainResult::Committed => CaptureOutcome::Submitted(id.clone()),
@@ -317,6 +314,9 @@ impl CaptureRuntime {
     }
 
     pub fn fail_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
+        if let Some(denied) = self.revoke_if_stale(id) {
+            return denied;
+        }
         match self.sink.fail(id) {
             FailResult::WriteFailed => CaptureOutcome::WriteFailed(id.clone()),
             FailResult::Revoked => CaptureOutcome::Gap(GapReason::Paused),
@@ -447,12 +447,22 @@ impl CaptureRuntime {
         if !self.gate.session_verified() {
             return Err(DenyReason::SessionUnverified);
         }
+        self.gate.resume()?;
         self.sink
             .persist_resume()
             .map_err(|_| DenyReason::StorageBlocked)?;
-        self.gate.resume()?;
         self.pause = PauseState::Running;
         Ok(())
+    }
+
+    fn revoke_if_stale(&mut self, id: &SubmissionId) -> Option<CaptureOutcome> {
+        if let Some((source, epochs)) = self.sink.pending(id)
+            && let Err(reason) = self.gate.recheck(&source, epochs)
+        {
+            self.sink.abort(id);
+            return Some(CaptureOutcome::Gap(reason.gap_reason()));
+        }
+        None
     }
 
     fn finish(
