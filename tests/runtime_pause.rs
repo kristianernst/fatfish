@@ -1,6 +1,9 @@
 //! B2: pause barrier, stall/fail sink, capacity, deterministic races.
 
-use fatfish_spikes::policy::admission::{DenyReason, ImageCaptureMode, MAX_TEXT_UTF8_BYTES, Want};
+use fatfish_spikes::policy::admission::{
+    DenyReason, ImageCaptureMode, MAX_ENCODED_IMAGE_BYTES, MAX_INPUT_PIXELS, MAX_TEXT_UTF8_BYTES,
+    Want,
+};
 use fatfish_spikes::policy::epoch::SourceEpoch;
 use fatfish_spikes::policy::identity::SourceIdentity;
 use fatfish_spikes::policy::ids::{GapReason, SourceId};
@@ -488,6 +491,24 @@ fn a_candidate_over_the_ticket_allowance_is_a_size_limit() {
         other => panic!("{other:?}"),
     }
     assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+}
+
+#[test]
+fn an_image_over_the_input_pixel_cap_is_a_size_limit() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.adapter_mut().set_input_pixels(MAX_INPUT_PIXELS + 1);
+    match runtime.capture(
+        &source(),
+        &identity,
+        Want::Image(ImageCaptureMode::AutomaticNative),
+    ) {
+        CaptureOutcome::Gap(GapReason::SizeLimit) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+    assert!(runtime.adapter().payload_len() <= MAX_ENCODED_IMAGE_BYTES);
     assert_eq!(runtime.adapter().acquire_count(), 1);
 }
 
