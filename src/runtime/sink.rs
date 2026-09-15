@@ -148,7 +148,7 @@ impl TestSink {
     /// commit. The runtime-owned `submission.id` is allocated before this
     /// call so `write_failed` can retry the same identity.
     pub fn submit(&mut self, submission: Submission) -> Result<SubmitResult, GapReason> {
-        let id = submission.id;
+        let id = submission.id.clone();
         let flight = inflight(submission);
         if self.fail_write {
             self.fail_write = false;
@@ -342,11 +342,11 @@ impl TestSink {
             self.revoked_ids.insert(id);
             self.revoked += 1;
         }
-        let failed: Vec<u64> = self
+        let failed: Vec<SubmissionId> = self
             .failed
             .iter()
             .filter(|(_, flight)| self.should_revoke(&flight.epochs))
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id.clone())
             .collect();
         for id in failed {
             self.failed.remove(&id);
@@ -376,7 +376,11 @@ impl TestSink {
         });
     }
 
-    fn finish_submit(&mut self, id: SubmissionId, flight: InFlight) -> Result<SubmitResult, GapReason> {
+    fn finish_submit(
+        &mut self,
+        id: SubmissionId,
+        flight: InFlight,
+    ) -> Result<SubmitResult, GapReason> {
         if self.stall {
             self.in_flight.insert(id.clone(), flight);
             return Ok(SubmitResult::Accepted(id));
