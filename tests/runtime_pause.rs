@@ -1,17 +1,21 @@
 //! B2: pause barrier, stall/fail sink, capacity, deterministic races.
 
-use fatfish_spikes::policy::admission::{DenyReason, Want};
+use fatfish_spikes::policy::admission::{DenyReason, ImageCaptureMode, MAX_TEXT_UTF8_BYTES, Want};
 use fatfish_spikes::policy::epoch::SourceEpoch;
 use fatfish_spikes::policy::identity::SourceIdentity;
 use fatfish_spikes::policy::ids::{GapReason, SourceId};
 use fatfish_spikes::policy::scripted::ScriptedGate;
 use fatfish_spikes::runtime::{
-    CaptureOutcome, CaptureRuntime, MAX_CANDIDATE_BYTES, MAX_HINTS, MAX_TEXT_IN_FLIGHT,
-    PauseFailure, PausePoll,
+    CaptureOutcome, CaptureRuntime, MAX_CANDIDATE_BYTES, MAX_ENCODED_IMAGES, MAX_HINTS,
+    MAX_TEXT_IN_FLIGHT, PauseFailure, PausePoll,
 };
 
 fn source() -> SourceId {
-    SourceId::parse("00000000-0000-4000-8000-000000000043").unwrap()
+    source_n(0x43)
+}
+
+fn source_n(n: u16) -> SourceId {
+    SourceId::parse(&format!("00000000-0000-4000-8000-00000000{n:04x}")).unwrap()
 }
 
 fn notes(window: &str) -> SourceIdentity {
@@ -40,6 +44,11 @@ fn ack(poll: PausePoll) -> bool {
     matches!(poll, PausePoll::Acknowledged { .. })
 }
 
+fn reopen(runtime: &mut CaptureRuntime) {
+    runtime.gate_mut().verify_session();
+    runtime.resume().unwrap();
+}
+
 #[test]
 fn gen7_pause_resume_gen8_rejects_the_old_callback() {
     let identity = notes("w1");
@@ -60,7 +69,9 @@ fn gen7_pause_resume_gen8_rejects_the_old_callback() {
     assert_eq!(runtime.sink().paused_flag(), Some(paused));
     assert_eq!(runtime.accounts().cancelled, 1);
 
+    runtime.gate_mut().verify_session();
     runtime.resume().unwrap();
+    assert!(runtime.sink().paused_flag().is_none());
     runtime.gate_mut().source_changed(&source());
     assert_eq!(runtime.gate().source_epoch(&source()).unwrap(), epoch(8));
 
@@ -101,7 +112,7 @@ fn pause_discards_queued_hints_and_does_not_replay_them() {
     assert_eq!(runtime.accounts().discarded, 3);
     assert_eq!(runtime.adapter().acquire_count(), 0);
 
-    runtime.resume().unwrap();
+    reopen(&mut runtime);
     assert!(runtime.step().is_none());
     assert!(runtime.sink().is_empty());
 }
@@ -113,7 +124,7 @@ fn stall_blocks_acknowledgment_until_quiesced() {
     runtime.sink_mut().stall(true);
     assert!(matches!(
         runtime.capture(&source(), &identity, Want::Text),
-        CaptureOutcome::Submitted(_)
+        CaptureOutcome::Accepted(_)
     ));
     assert!(runtime.sink().is_empty());
     assert_eq!(runtime.accounts().in_flight, 1);
@@ -131,13 +142,38 @@ fn a_commit_that_finishes_before_the_barrier_may_remain() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
     runtime.sink_mut().stall(true);
-    let CaptureOutcome::Submitted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
         panic!("expected accept");
     };
-    assert!(runtime.sink_mut().complete(&id));
+    assert!(matches!(
+        runtime.complete_accepted(&id),
+        CaptureOutcome::Submitted(_)
+    ));
     runtime.begin_pause();
     assert!(ack(runtime.poll_pause()));
     assert_eq!(runtime.sink().count(), 1);
+}
+
+#[test]
+fn a_canceled_hold_does_not_block_capture_after_resume() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.adapter_mut().hold_next();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    reopen(&mut runtime);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    match runtime.late_callback() {
+        CaptureOutcome::Denied(_) | CaptureOutcome::Gap(_) => {}
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -201,18 +237,34 @@ fn queued_plus_in_flight_bytes_are_reserved_together() {
     runtime
         .adapter_mut()
         .set_payload_len(MAX_CANDIDATE_BYTES / 2 + 1);
-    runtime.sink_mut().stall(true);
+    runtime.adapter_mut().hold_next();
     assert!(matches!(
         runtime.capture(&source(), &identity, Want::Text),
-        CaptureOutcome::Submitted(_)
+        CaptureOutcome::Held
     ));
     assert!(runtime.accounts().reserved_bytes > MAX_CANDIDATE_BYTES / 2);
-    match runtime.capture(&source(), &identity, Want::Text) {
+    match runtime.capture(&source_n(0x50), &identity, Want::Text) {
         CaptureOutcome::Gap(GapReason::QueueFull) => {}
         other => panic!("{other:?}"),
     }
     assert_eq!(runtime.adapter().acquire_count(), 1);
+    assert_eq!(runtime.accounts().admitted, 1);
     assert_eq!(runtime.accounts().in_flight, 1);
+}
+
+#[test]
+fn a_payload_over_the_candidate_budget_never_reaches_admission() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .adapter_mut()
+        .set_payload_len(MAX_CANDIDATE_BYTES + 1);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.accounts().admitted, 0);
+    assert_eq!(runtime.adapter().acquire_count(), 0);
 }
 
 #[test]
@@ -220,20 +272,104 @@ fn text_in_flight_cap_counts_accepted_work() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
     runtime.sink_mut().stall(true);
-    for _ in 0..MAX_TEXT_IN_FLIGHT {
+    for n in 1..=MAX_TEXT_IN_FLIGHT as u16 {
         assert!(matches!(
-            runtime.capture(&source(), &identity, Want::Text),
-            CaptureOutcome::Submitted(_)
+            runtime.capture(&source_n(n), &identity, Want::Text),
+            CaptureOutcome::Accepted(_)
         ));
     }
-    match runtime.capture(&source(), &identity, Want::Text) {
+    match runtime.capture(
+        &source_n(MAX_TEXT_IN_FLIGHT as u16 + 1),
+        &identity,
+        Want::Text,
+    ) {
         CaptureOutcome::Gap(GapReason::QueueFull) => {}
         other => panic!("{other:?}"),
     }
+    assert_eq!(runtime.accounts().admitted, MAX_TEXT_IN_FLIGHT as u64);
     assert_eq!(runtime.accounts().in_flight, MAX_TEXT_IN_FLIGHT);
     runtime.begin_pause();
     runtime.sink_mut().release_stall();
     assert!(ack(runtime.poll_pause()));
+}
+
+#[test]
+fn a_source_already_in_flight_cannot_start_another_read() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Accepted(_)
+    ));
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.accounts().admitted, 1);
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+}
+
+#[test]
+fn encoded_image_cap_is_separate_from_text() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    for n in 1..=MAX_ENCODED_IMAGES as u16 {
+        assert!(matches!(
+            runtime.capture(
+                &source_n(n),
+                &identity,
+                Want::Image(ImageCaptureMode::AutomaticNative)
+            ),
+            CaptureOutcome::Accepted(_)
+        ));
+    }
+    match runtime.capture(
+        &source_n(MAX_ENCODED_IMAGES as u16 + 1),
+        &identity,
+        Want::Image(ImageCaptureMode::AutomaticNative),
+    ) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        runtime.capture(&source_n(0x20), &identity, Want::Text),
+        CaptureOutcome::Accepted(_)
+    ));
+}
+
+#[test]
+fn a_second_hold_does_not_overwrite_the_outstanding_callback() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.adapter_mut().hold_next();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    runtime.adapter_mut().hold_next();
+    match runtime.capture(&source_n(0x51), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+    assert_eq!(runtime.accounts().admitted, 1);
+}
+
+#[test]
+fn a_candidate_over_the_ticket_allowance_is_a_size_limit() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .adapter_mut()
+        .set_payload_len(MAX_TEXT_UTF8_BYTES + 1);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::SizeLimit) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.adapter().acquire_count(), 1);
 }
 
 #[test]
@@ -302,11 +438,11 @@ fn randomized_lifecycles_obey_the_pause_contract() {
                 5 => {
                     runtime.sink_mut().release_stall();
                     if let Some(id) = runtime.sink().in_flight_ids().next().cloned() {
-                        let _ = runtime.sink_mut().complete(&id);
+                        let _ = runtime.complete_accepted(&id);
                     }
                 }
                 6 => match runtime.late_callback() {
-                    CaptureOutcome::Submitted(_) => {
+                    CaptureOutcome::Submitted(_) | CaptureOutcome::Accepted(_) => {
                         if matches!(model.pause, ModelPause::Acknowledged { .. }) {
                             panic!("scenario {scenario}: late retain after ack");
                         }

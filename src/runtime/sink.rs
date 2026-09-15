@@ -14,8 +14,8 @@ use zeroize::Zeroize;
 
 pub const TEXT_ENCODING: &str = "approved-text-json";
 pub const TEXT_PROJECTION: &str = "synthetic-text/1";
-pub const SYNTHETIC_DEVICE: &str = "00000000-0000-4000-8000-000000000001";
-pub const SYNTHETIC_BOOT: &str = "00000000-0000-4000-8000-000000000003";
+pub const IMAGE_ENCODING: &str = "image/png";
+pub const IMAGE_PROJECTION: &str = "synthetic-png/1";
 
 pub struct Submission {
     pub id: SubmissionId,
@@ -36,6 +36,13 @@ pub struct Submission {
     pub monotonic_start_ns: u64,
     pub monotonic_end_ns: u64,
     pub bytes: Vec<u8>,
+    pub image: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SubmitResult {
+    Committed(SubmissionId),
+    Accepted(SubmissionId),
 }
 
 #[derive(Debug)]
@@ -81,6 +88,7 @@ struct InFlight {
     monotonic_start_ns: u64,
     monotonic_end_ns: u64,
     bytes: Vec<u8>,
+    image: bool,
 }
 
 impl Drop for InFlight {
@@ -124,7 +132,7 @@ impl TestSink {
     /// commit, and the runtime still owns the bytes on that path only when
     /// we reject before accept — here the failure is after accept, so we
     /// drop them. The caller supplies `submission.id`.
-    pub fn submit(&mut self, mut submission: Submission) -> Result<SubmissionId, GapReason> {
+    pub fn submit(&mut self, mut submission: Submission) -> Result<SubmitResult, GapReason> {
         if self.fail_write {
             self.fail_write = false;
             self.write_failed += 1;
@@ -151,13 +159,14 @@ impl TestSink {
             monotonic_start_ns: submission.monotonic_start_ns,
             monotonic_end_ns: submission.monotonic_end_ns,
             bytes,
+            image: submission.image,
         };
         if self.stall {
             self.in_flight.insert(id.clone(), flight);
-            return Ok(id);
+            return Ok(SubmitResult::Accepted(id));
         }
         self.commit(id.clone(), flight);
-        Ok(id)
+        Ok(SubmitResult::Committed(id))
     }
 
     pub fn complete(&mut self, id: &SubmissionId) -> bool {
@@ -218,6 +227,11 @@ impl TestSink {
         Ok(())
     }
 
+    pub fn persist_resume(&mut self) -> Result<(), GapReason> {
+        self.paused_flag = None;
+        Ok(())
+    }
+
     pub fn paused_flag(&self) -> Option<PolicyEpoch> {
         self.paused_flag
     }
@@ -228,6 +242,26 @@ impl TestSink {
 
     pub fn in_flight_ids(&self) -> impl Iterator<Item = &SubmissionId> {
         self.in_flight.keys()
+    }
+
+    pub fn has_in_flight(&self, source: &SourceId) -> bool {
+        self.in_flight
+            .values()
+            .any(|flight| flight.source == *source)
+    }
+
+    pub fn text_in_flight(&self) -> usize {
+        self.in_flight
+            .values()
+            .filter(|flight| !flight.image)
+            .count()
+    }
+
+    pub fn image_in_flight(&self) -> usize {
+        self.in_flight
+            .values()
+            .filter(|flight| flight.image)
+            .count()
     }
 
     pub fn in_flight_bytes(&self) -> usize {
