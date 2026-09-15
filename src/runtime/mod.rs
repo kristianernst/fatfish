@@ -381,8 +381,9 @@ impl CaptureRuntime {
         if self.adapter.cancel_held() {
             self.accounts.cancelled += 1;
         }
-        if let Some(held) = self.held.take() {
+        if let Some(mut held) = self.held.take() {
             self.release(held.reserved);
+            held.reserved = 0;
             self.late = Some(held);
         }
         self.sink.request_revoke_at_or_below(epoch);
