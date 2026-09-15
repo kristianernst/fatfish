@@ -465,6 +465,35 @@ fn a_full_data_queue_cannot_block_pause() {
 }
 
 #[test]
+fn a_full_queue_drops_automatic_images_before_refusing_text() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    for i in 0..MAX_HINTS {
+        runtime
+            .enqueue(
+                source_n(i as u16),
+                identity.clone(),
+                Want::Image(ImageCaptureMode::AutomaticNative),
+            )
+            .unwrap();
+    }
+    runtime
+        .enqueue(source(), identity.clone(), Want::Text)
+        .unwrap();
+    assert_eq!(runtime.accounts().queued, MAX_HINTS);
+    assert_eq!(runtime.accounts().discarded, 1);
+    assert_eq!(runtime.accounts().queue_full, 0);
+    assert_eq!(
+        runtime.enqueue(
+            source_n(0x51),
+            identity.clone(),
+            Want::Image(ImageCaptureMode::AutomaticNative)
+        ),
+        Err(GapReason::QueueFull)
+    );
+}
+
+#[test]
 fn queued_plus_in_flight_bytes_are_reserved_together() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
