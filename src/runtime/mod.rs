@@ -18,7 +18,7 @@ use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{BootId, DeviceId, GapReason, Modality, SourceId, SubmissionId};
 use crate::policy::scripted::ScriptedGate;
 
-use self::adapter::{AcquireStart, Candidate, FakeAdapter};
+use self::adapter::{AcquireStart, Candidate, FakeAdapter, approved_text_utf8_bytes};
 use self::sink::{
     DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE,
     Submission, SubmitResult, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest,
@@ -265,7 +265,7 @@ impl CaptureRuntime {
 
         let monotonic_start_ns = self.gate.now_ns();
         let wall_start_ns = wall_now_ns();
-        match self.adapter.acquire() {
+        match self.adapter.acquire(matches!(want, Want::Image(_))) {
             AcquireStart::Failed => {
                 self.release(reserved);
                 CaptureOutcome::Gap(GapReason::AdapterUnavailable)
@@ -577,7 +577,7 @@ impl CaptureRuntime {
 }
 
 fn reservation(want: Want, adapter: &FakeAdapter) -> usize {
-    let encoded = adapter.payload_len();
+    let encoded = adapter.encoded_len(matches!(want, Want::Image(_)));
     match want {
         Want::Text => encoded,
         Want::Image(_) => encoded
@@ -587,7 +587,13 @@ fn reservation(want: Want, adapter: &FakeAdapter) -> usize {
 
 fn exceeds_size_limit(allowance: Allowance, candidate: &Candidate) -> bool {
     match allowance {
-        Allowance::Text { max_utf8_bytes, .. } => candidate.bytes().len() > max_utf8_bytes,
+        Allowance::Text {
+            max_utf8_bytes,
+            max_structured_bytes,
+        } => {
+            candidate.bytes().len() > max_structured_bytes
+                || approved_text_utf8_bytes(candidate.bytes()).is_some_and(|n| n > max_utf8_bytes)
+        }
         Allowance::Image {
             max_encoded_bytes,
             max_input_pixels,

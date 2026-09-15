@@ -1,13 +1,14 @@
 //! B2: pause barrier, stall/fail sink, capacity, deterministic races.
 
 use fatfish_spikes::policy::admission::{
-    DenyReason, ImageCaptureMode, MAX_ENCODED_IMAGE_BYTES, MAX_INPUT_PIXELS, MAX_TEXT_UTF8_BYTES,
-    Want,
+    DenyReason, ImageCaptureMode, MAX_ENCODED_IMAGE_BYTES, MAX_INPUT_PIXELS,
+    MAX_STRUCTURED_TEXT_BYTES, MAX_TEXT_UTF8_BYTES, Want,
 };
 use fatfish_spikes::policy::epoch::{PolicyEpoch, SourceEpoch};
 use fatfish_spikes::policy::identity::SourceIdentity;
 use fatfish_spikes::policy::ids::{BootId, DeviceId, GapReason, Modality, SourceId};
 use fatfish_spikes::policy::scripted::ScriptedGate;
+use fatfish_spikes::runtime::adapter::{SYNTHETIC_PNG, approved_text};
 use fatfish_spikes::runtime::sink::{
     IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE, payload_digest, wall_utc,
 };
@@ -661,6 +662,8 @@ fn an_automatic_image_carries_payload_descriptors() {
     assert_eq!(row.identity, identity);
     assert_eq!(row.encoding, IMAGE_ENCODING);
     assert_eq!(row.projection_version, IMAGE_PROJECTION);
+    assert_eq!(row.bytes.as_slice(), SYNTHETIC_PNG);
+    assert!(row.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(row.modality, Modality::Image);
     assert_eq!(row.device, DeviceId::parse(SYNTHETIC_DEVICE).unwrap());
     assert_eq!(row.boot, BootId::parse(SYNTHETIC_BOOT).unwrap());
@@ -696,12 +699,48 @@ fn a_second_hold_does_not_overwrite_the_outstanding_callback() {
 }
 
 #[test]
+fn max_utf8_text_fits_inside_the_structured_cap() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .adapter_mut()
+        .set_payload(approved_text(&"a".repeat(MAX_TEXT_UTF8_BYTES)));
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let row = &runtime.sink().retained()[0];
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&row.bytes).unwrap()["blocks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .len(),
+        MAX_TEXT_UTF8_BYTES
+    );
+}
+
+#[test]
 fn a_candidate_over_the_ticket_allowance_is_a_size_limit() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
     runtime
         .adapter_mut()
-        .set_payload_len(MAX_TEXT_UTF8_BYTES + 1);
+        .set_payload(approved_text(&"a".repeat(MAX_TEXT_UTF8_BYTES + 1)));
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::SizeLimit) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+}
+
+#[test]
+fn structured_payload_over_cap_is_a_size_limit() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .adapter_mut()
+        .set_payload_len(MAX_STRUCTURED_TEXT_BYTES + 1);
     match runtime.capture(&source(), &identity, Want::Text) {
         CaptureOutcome::Gap(GapReason::SizeLimit) => {}
         other => panic!("{other:?}"),
