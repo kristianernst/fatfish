@@ -302,6 +302,10 @@ fn a_late_callback_does_not_steal_a_later_hold() {
         CaptureOutcome::Denied(_) => {}
         other => panic!("{other:?}"),
     }
+    assert!(
+        runtime.accounts().reserved_bytes > 0,
+        "late deny must not release the later hold"
+    );
     match runtime.complete_held() {
         CaptureOutcome::Submitted(_) => {}
         other => panic!("{other:?}"),
@@ -684,15 +688,15 @@ fn pause_drops_retry_held_payloads() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
     runtime.sink_mut().fail_next_write();
-    match runtime.capture(&source(), &identity, Want::Text) {
-        CaptureOutcome::WriteFailed(_) => {}
-        other => panic!("{other:?}"),
-    }
+    let CaptureOutcome::WriteFailed(failed) = runtime.capture(&source(), &identity, Want::Text)
+    else {
+        panic!("expected write failed");
+    };
     assert!(runtime.accounts().reserved_bytes > 0);
     runtime.begin_pause();
     assert!(ack(runtime.poll_pause()));
     assert_eq!(runtime.accounts().reserved_bytes, 0);
-    match runtime.retry_write(0) {
+    match runtime.retry_write(&failed) {
         CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
         other => panic!("{other:?}"),
     }
@@ -722,7 +726,7 @@ fn randomized_lifecycles_obey_the_pause_contract() {
             .enroll(source(), identity.clone(), epoch(7));
         let mut model = Model::default();
         for _ in 0..12 {
-            match rng.pick(8) {
+            match rng.pick(9) {
                 0 => {
                     if runtime
                         .enqueue(source(), identity.clone(), Want::Text)
@@ -768,7 +772,8 @@ fn randomized_lifecycles_obey_the_pause_contract() {
                 },
                 5 => {
                     runtime.sink_mut().release_stall();
-                    if let Some(id) = runtime.sink().in_flight_ids().next().cloned() {
+                    let id = runtime.sink().in_flight_ids().next().cloned();
+                    if let Some(id) = id {
                         let _ = runtime.complete_accepted(&id);
                     }
                 }
@@ -803,6 +808,17 @@ fn randomized_lifecycles_obey_the_pause_contract() {
                             panic!("scenario {scenario}: abandon became ack");
                         }
                         _ => {}
+                    }
+                }
+                8 => {
+                    if matches!(
+                        model.pause,
+                        ModelPause::Acknowledged { .. } | ModelPause::Failed
+                    ) {
+                        runtime.gate_mut().verify_session();
+                        if runtime.resume().is_ok() {
+                            model.pause = ModelPause::Running;
+                        }
                     }
                 }
                 _ => unreachable!(),
