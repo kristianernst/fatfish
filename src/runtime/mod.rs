@@ -18,8 +18,8 @@ use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter};
 use self::sink::{
-    DrainResult, IMAGE_ENCODING, IMAGE_PROJECTION, Submission, SubmitResult, TEXT_ENCODING,
-    TEXT_PROJECTION, TestSink, payload_digest, wall_utc,
+    DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, Submission, SubmitResult,
+    TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest, wall_utc,
 };
 
 pub mod adapter;
@@ -317,10 +317,26 @@ impl CaptureRuntime {
     }
 
     pub fn fail_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
-        if self.sink.fail(id) {
-            CaptureOutcome::WriteFailed(id.clone())
-        } else {
-            CaptureOutcome::Gap(GapReason::AdapterUnavailable)
+        match self.sink.fail(id) {
+            FailResult::WriteFailed => CaptureOutcome::WriteFailed(id.clone()),
+            FailResult::Revoked => CaptureOutcome::Gap(GapReason::Paused),
+            FailResult::Absent => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
+        }
+    }
+
+    /// Retry a `write_failed` submission under the same `submission_id`.
+    pub fn retry_write(&mut self, id: &SubmissionId) -> CaptureOutcome {
+        if let Some((source, epochs)) = self.sink.retryable(id)
+            && let Err(reason) = self.gate.recheck(&source, epochs)
+        {
+            self.sink.drop_retry(id);
+            return CaptureOutcome::Gap(reason.gap_reason());
+        }
+        match self.sink.retry(id) {
+            Ok(SubmitResult::Committed(id)) => CaptureOutcome::Submitted(id),
+            Ok(SubmitResult::Accepted(id)) => CaptureOutcome::Accepted(id),
+            Err(GapReason::StorageBlocked) => CaptureOutcome::WriteFailed(id.clone()),
+            Err(reason) => CaptureOutcome::Gap(reason),
         }
     }
 

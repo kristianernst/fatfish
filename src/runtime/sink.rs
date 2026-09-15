@@ -52,6 +52,13 @@ pub enum DrainResult {
     Absent,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum FailResult {
+    WriteFailed,
+    Revoked,
+    Absent,
+}
+
 #[derive(Debug)]
 pub struct Retained {
     pub id: SubmissionId,
@@ -117,6 +124,7 @@ pub struct TestSink {
     revoked: u64,
     write_failed: u64,
     revoked_ids: BTreeSet<SubmissionId>,
+    failed: BTreeMap<SubmissionId, InFlight>,
 }
 
 impl TestSink {
@@ -139,41 +147,44 @@ impl TestSink {
     /// Accept. Commit immediately unless stalled. A write failure is not a
     /// commit. The runtime-owned `submission.id` is allocated before this
     /// call so `write_failed` can retry the same identity.
-    pub fn submit(&mut self, mut submission: Submission) -> Result<SubmitResult, GapReason> {
+    pub fn submit(&mut self, submission: Submission) -> Result<SubmitResult, GapReason> {
+        let id = submission.id;
+        let flight = inflight(submission);
         if self.fail_write {
             self.fail_write = false;
             self.write_failed += 1;
-            submission.bytes.zeroize();
+            self.failed.insert(id.clone(), flight);
             return Err(GapReason::StorageBlocked);
         }
-        let id = submission.id;
-        let bytes = std::mem::take(&mut submission.bytes);
-        let flight = InFlight {
-            workspace: submission.workspace,
-            source: submission.source,
-            identity: submission.identity,
-            epochs: submission.epochs,
-            grants: submission.grants,
-            retention: submission.retention,
-            device: submission.device,
-            boot: submission.boot,
-            modality: submission.modality,
-            encoding: submission.encoding,
-            projection_version: submission.projection_version,
-            keyed_digest: submission.keyed_digest,
-            wall_start_utc: submission.wall_start_utc,
-            wall_end_utc: submission.wall_end_utc,
-            monotonic_start_ns: submission.monotonic_start_ns,
-            monotonic_end_ns: submission.monotonic_end_ns,
-            bytes,
-            image: submission.image,
+        self.finish_submit(id, flight)
+    }
+
+    pub fn retry(&mut self, id: &SubmissionId) -> Result<SubmitResult, GapReason> {
+        let Some(flight) = self.failed.remove(id) else {
+            return Err(GapReason::AdapterUnavailable);
         };
-        if self.stall {
-            self.in_flight.insert(id.clone(), flight);
-            return Ok(SubmitResult::Accepted(id));
+        if self.should_revoke(&flight.epochs) {
+            self.revoked += 1;
+            self.revoked_ids.insert(id.clone());
+            return Err(GapReason::Paused);
         }
-        self.commit(id.clone(), flight);
-        Ok(SubmitResult::Committed(id))
+        if self.fail_write {
+            self.fail_write = false;
+            self.write_failed += 1;
+            self.failed.insert(id.clone(), flight);
+            return Err(GapReason::StorageBlocked);
+        }
+        self.finish_submit(id.clone(), flight)
+    }
+
+    pub fn retryable(&self, id: &SubmissionId) -> Option<(SourceId, Epochs)> {
+        self.failed
+            .get(id)
+            .map(|flight| (flight.source.clone(), flight.epochs))
+    }
+
+    pub fn drop_retry(&mut self, id: &SubmissionId) {
+        self.failed.remove(id);
     }
 
     pub fn complete(&mut self, id: &SubmissionId) -> DrainResult {
@@ -210,13 +221,19 @@ impl TestSink {
         }
     }
 
-    pub fn fail(&mut self, id: &SubmissionId) -> bool {
+    pub fn fail(&mut self, id: &SubmissionId) -> FailResult {
         match self.in_flight.remove(id) {
-            Some(_) => {
-                self.write_failed += 1;
-                true
+            Some(flight) if self.should_revoke(&flight.epochs) => {
+                self.revoked += 1;
+                self.revoked_ids.insert(id.clone());
+                FailResult::Revoked
             }
-            None => false,
+            Some(flight) => {
+                self.write_failed += 1;
+                self.failed.insert(id.clone(), flight);
+                FailResult::WriteFailed
+            }
+            None => FailResult::Absent,
         }
     }
 
@@ -356,6 +373,36 @@ impl TestSink {
             monotonic_end_ns: flight.monotonic_end_ns,
             bytes,
         });
+    }
+
+    fn finish_submit(&mut self, id: SubmissionId, flight: InFlight) -> Result<SubmitResult, GapReason> {
+        if self.stall {
+            self.in_flight.insert(id.clone(), flight);
+            return Ok(SubmitResult::Accepted(id));
+        }
+        self.commit(id.clone(), flight);
+        Ok(SubmitResult::Committed(id))
+    }
+}
+
+fn inflight(mut submission: Submission) -> InFlight {
+    let bytes = std::mem::take(&mut submission.bytes);
+    InFlight {
+        workspace: submission.workspace,
+        source: submission.source,
+        identity: submission.identity,
+        epochs: submission.epochs,
+        grants: submission.grants,
+        retention: submission.retention,
+        encoding: submission.encoding,
+        projection_version: submission.projection_version,
+        keyed_digest: submission.keyed_digest,
+        wall_start_utc: submission.wall_start_utc,
+        wall_end_utc: submission.wall_end_utc,
+        monotonic_start_ns: submission.monotonic_start_ns,
+        monotonic_end_ns: submission.monotonic_end_ns,
+        bytes,
+        image: submission.image,
     }
 }
 
