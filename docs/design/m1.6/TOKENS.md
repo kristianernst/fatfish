@@ -1,6 +1,6 @@
 # Dark-first design tokens
 
-The live Paper file is the source for **57 tokens**. [Paper JSON](tokens.paper.json) and [CSS](tokens.css) are exact exports; [native JSON](tokens.native.json) adds geometry, motion, material and accessibility intent for a later SwiftUI implementation. Version 4 replaces the feed/inline-expansion model.
+The live Paper file is the source for **57 tokens**. [Paper JSON](tokens.paper.json) and [CSS](tokens.css) are exact exports; [native JSON](tokens.native.json) adds geometry, motion, material and accessibility intent for a later SwiftUI implementation. Native handoff version 5 uses token alpha as the single opacity source for materials.
 
 Paper token hash: `e77114a4`. All dimensions map from Paper pixels to **logical macOS points**, not physical display pixels. Use native system controls and fonts; these are design values, not production SwiftUI code.
 
@@ -69,6 +69,8 @@ Source icons resolve existing `bundle_id` with `NSWorkspace`. The 24 pt icon sit
 ## Material and elevation
 
 The content, left dock and right reading area are unfilled. The dark foundation has a subtle light gradient in Paper. Small search/buttons use white at 8%; the menu uses a 72% charcoal tint. Over unknown native desktop content, place the 65% black underlay behind that tint before rendering text. This limits the brightest composite without requiring borders. Never omit the underlay and claim the same contrast result.
+
+Resolve `underlayToken`, `tintTokens` and control colors as RGBA and use their embedded alpha **once**. `material-underlay` already supplies 65%; `glass-highlight` and `glass` already supply 72%. There is no additional `underlayAlpha` or `tintAlpha` multiplier. For example, apply the resolved underlay color directly, without another `.opacity(0.65)` on its layer or group. Elevation uses opaque black plus its separate shadow opacity and does not alter material alpha.
 
 | Surface | Paper shadow | Native candidate | Reduced Transparency |
 |---|---|---|---|

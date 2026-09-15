@@ -1,6 +1,6 @@
 {
   "profile": "fatfish-m1.6-owner-context",
-  "version": 4,
+  "version": 5,
   "status": "design-proposal",
   "platform": "macOS",
   "units": "logical points",
@@ -147,10 +147,9 @@
     },
     "menu": {
       "paperFill": "linear-gradient(140deg, var(--color-glass-highlight), var(--color-glass))",
-      "tintAlpha": 0.72,
+      "tintTokens": ["glass-highlight", "glass"],
       "nativeBackdropBlurCandidate": 30,
       "underlayToken": "material-underlay",
-      "underlayAlpha": 0.65,
       "reduceTransparencyFill": "#25282D"
     },
     "control": {
@@ -161,6 +160,7 @@
       "paperFill": "var(--color-well)",
       "reduceTransparencyFill": "#212327"
     },
+    "colorAlpha": "Resolve each color token as RGBA and apply its embedded alpha once. Do not multiply tint, underlay or control colors by an additional material, layer or group opacity.",
     "contrastRule": "Native glass over unknown desktop content requires the black 65% underlay before the 72% tint. Place secondary text over at most one white 8% control layer. Preserve 4.5:1 small text contrast after compositing; fall back to solid charcoal when unsupported.",
     "increasedContrast": "Strengthen functional focus and checkbox boundaries. The spine is decorative; do not outline every timeline point.",
     "nativeMapping": "Only small controls and the floating menu use material. No filled left rail or right context panel. Native blur is a candidate, not a measured CSS to SwiftUI equivalence.",

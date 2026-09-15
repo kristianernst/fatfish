@@ -33,7 +33,7 @@ Paper's backdrop filter previously softened sibling board labels. Exports use tr
 
 All eleven image files are actual **JPEG**, width **1100 px**. Heights for boards 00–10 are **920, 926, 920, 1080, 1084, 1046, 1042, 920, 926, 1146, 920 px**. Variable height preserves complete controls and readable annotations.
 
-The **11-page PDF** was exported by Paper, parsed with `pypdf` and rendered with macOS PDFKit. Root inspected pages 1–5 and final page 7. The independent Codex reviewer inspected pages 6–11 and found no remaining visual or privacy defects. The final export changes only page 7's duplicate navigation; other final rendered pages are byte-identical to the reviewed render. Board order is 00–10. PDF width is approximately 824.88 points. This is a static review copy, not an interactive prototype.
+The **11-page PDF** was exported by Paper, parsed with `pypdf` and rendered with macOS PDFKit. Root inspected pages 1–5 and final page 7. The independent Codex reviewer inspected pages 6–11 and reported no further findings in that visual pass; the later GitHub review found the two handoff defects documented below. The final export changes only page 7's duplicate navigation; other final rendered pages are byte-identical to the reviewed render. Board order is 00–10. PDF width is approximately 824.88 points. This is a static review copy, not an interactive prototype.
 
 The durable Documents folder and Bobby's `dark-profile` folder are listed in the README. Their JPEGs match the repository bytes. The local `.webloc` opens the editable Paper source; no standalone editable `.paper` export is claimed.
 
@@ -48,6 +48,15 @@ git diff --check ef9e2dad841a78579a7f4cac2e1d52cf541c4ba8
 The repository check passed after the timeline rebuild: formatting, Clippy, tests, synthetic fixtures and the ad-hoc signed macOS probe build. Fixtures report `capture_enabled: false` and `native_gates: NOT_ESTABLISHED`. Root archive checksums passed unchanged. No real recording permission was enabled.
 
 All 57 JSON/CSS token names and values agree. Native color, type, spacing, radius and container values match their exported counterparts; native geometry, motion, materials and elevation are documented separately. JSON parses, local Markdown links resolve, JPEG dimensions and PDF page count were checked. The Paper handoff skill validates. Verify the design artifact manifest from this directory with `shasum -a 256 -c SHA256SUMS.txt`.
+
+## Review corrections after `026fd3a`
+
+Both GitHub Codex P2 findings on `026fd3a` were valid. These corrections affect the native token mapping and export contract; all eleven JPEGs and the PDF remain byte-identical to that revision, preserving the center-spine and dark-glass design.
+
+- **Material opacity:** native handoff version 5 removes the redundant `underlayAlpha` and `tintAlpha` fields and references the RGBA tokens directly. A focused calculation reproduced the reported error: multiplying 65% alpha twice yields 42.25% effective opacity and 3.749883:1 small-text contrast in the brightest documented menu composition. Applying token alpha once yields 4.736040:1. This checks the specified composition, not a live native material.
+- **Snippet serialization:** the README now defines visible control escapes, line-ending normalization, strict encoding, literal-backslash disambiguation, and preview of the final serialized payload before explicit export. A scratch reference check exercised nine cases: ordinary text, ANSI, bidi controls, literal escape-like text, mixed line endings, TAB/NUL/C1, Unicode line/paragraph separators, a supplementary format scalar, and combining characters with emoji. Three malformed-encoding/surrogate cases were rejected. The ordinary sample remains 58 characters. Preview strings and outgoing UTF-8 bytes matched in the reference exercise; this does not test a production serializer, clipboard or file exporter.
+
+`sh scripts/check.sh` passed again after these corrections, including the synthetic fixtures and signed macOS probe build. JSON/token consistency, local links, artifact checksums and `git diff --check` passed. No capture or journal implementation changed.
 
 ## Review gate and limits
 

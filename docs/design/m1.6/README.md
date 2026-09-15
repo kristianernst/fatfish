@@ -85,9 +85,19 @@ All content is inert, including HTML, Markdown, terminal sequences, titles and l
 
 ### Share snippets
 
-Sharing is a separately gated export proposal under spec §14.4. Enrollment or a local preview does not grant publication permission. The first path selects text from one retained observation. App/source, workspace, time and selected modality appear outside the outgoing preview. **Include source details** defaults off. The example is exactly 58 characters; changes to selection or metadata rebuild the preview.
+Sharing is a separately gated export proposal under spec §14.4. Enrollment or a local preview does not grant publication permission. The first path selects text from one retained observation. App/source, workspace, time and selected modality appear outside the outgoing preview. **Include source details** defaults off. The ordinary-text example remains exactly 58 characters after serialization; changes to selection or metadata rebuild the preview.
 
-**Copy snippet** writes only the previewed plain text after the explicit click. Show **Copied to clipboard**, then return the right context to evidence while retaining selection. Explain that other apps can read the clipboard and system sync may move the copy to another device. Never claim “sent.”
+**Safe plain-text serialization happens before preview.** Reject ill-formed encoding or unpaired surrogates with an error and Copy/Export disabled; do not silently repair them with replacement characters. Normalize CRLF and CR line endings to LF, then make one pass over the source Unicode scalars:
+
+- Preserve LF and ordinary characters without Unicode normalization.
+- Emit a literal backslash as `\\` so source escape-like text cannot be confused with an escaped control.
+- Emit every other Unicode control (`Cc`) or format (`Cf`) scalar, including TAB, ANSI ESC, C1 controls and bidirectional controls, plus U+2028/U+2029, as visible ASCII `\u{NNNN}`. Use 4–6 uppercase hexadecimal digits, with a minimum of four. Do not process emitted escapes again.
+
+Apply the same rules to any included source details, titles and locators. The preview renders the resulting string inertly and shows its Unicode-scalar character count; escapes are actual outgoing text, not display-only badges. For example, ANSI ESC followed by `[31mred` becomes `\u{001B}[31mred`; `report` + U+202E + `txt` becomes `report\u{202E}txt`. A source containing the literal characters `\u{202E}` instead becomes `\\u{202E}`. When serialization changes the selection, show **Special characters escaped** (controls or literal backslashes) and/or **Line endings normalized**, as applicable, outside the payload. Retained evidence stays unchanged.
+
+Freeze the reviewed string as UTF-8 bytes, without a BOM or an appended newline. File export writes those bytes. Clipboard export publishes one item with only its UTF-8 plain-text representation, containing the same bytes; no HTML, RTF, URL or other rich representation. LF appears as a real line break in preview. A payload change invalidates confirmation and rebuilds the preview before another explicit Copy/Export. Never copy raw source bytes behind a sanitized preview, reserialize the preview, or interpret its visible escapes on export. This encoding keeps control bytes inert; it does not make arbitrary text safe to execute in another application.
+
+**Copy snippet** writes only the previewed serialized plain text after the explicit click. Show **Copied to clipboard**, then return the right context to evidence while retaining selection. Explain that other apps can read the clipboard and system sync may move the copy to another device. Never claim “sent.”
 
 **Save text file…** opens the native path picker, then shows the exact chosen path and payload for review. Only **Export snippet** writes the file. Cancel has no side effects. Write failures keep the preview and path, explain the failure and allow retry or cancel. Existing-file replacement must use the native overwrite confirmation. There is no public link, recipient directory, automatic send or network destination.
 
