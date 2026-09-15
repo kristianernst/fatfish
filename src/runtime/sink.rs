@@ -137,9 +137,8 @@ impl TestSink {
     }
 
     /// Accept. Commit immediately unless stalled. A write failure is not a
-    /// commit, and the runtime still owns the bytes on that path only when
-    /// we reject before accept — here the failure is after accept, so we
-    /// drop them. The caller supplies `submission.id`.
+    /// commit. The runtime-owned `submission.id` is allocated before this
+    /// call so `write_failed` can retry the same identity.
     pub fn submit(&mut self, mut submission: Submission) -> Result<SubmitResult, GapReason> {
         if self.fail_write {
             self.fail_write = false;
