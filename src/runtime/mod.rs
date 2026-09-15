@@ -84,6 +84,9 @@ impl CaptureRuntime {
         want: Want,
     ) -> CaptureOutcome {
         self.accounts.attempts += 1;
+        if matches!(want, Want::Image(_)) {
+            return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
+        }
         if self.held.is_some() {
             return CaptureOutcome::Gap(GapReason::QueueFull);
         }

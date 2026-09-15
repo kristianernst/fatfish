@@ -1,6 +1,6 @@
 //! B1: the fake adapter crosses the policy boundary and nowhere else.
 
-use fatfish_spikes::policy::admission::{DenyReason, Want};
+use fatfish_spikes::policy::admission::{DenyReason, ImageCaptureMode, Want};
 use fatfish_spikes::policy::epoch::SourceEpoch;
 use fatfish_spikes::policy::identity::SourceIdentity;
 use fatfish_spikes::policy::ids::{GapReason, GrantId, RetentionClass, SourceId, WorkspaceId};
@@ -249,4 +249,21 @@ fn a_missing_adapter_identity_is_adapter_unavailable() {
         CaptureOutcome::Submitted(_) => {}
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_text_adapter_does_not_submit_an_image() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    match runtime.capture(
+        &source(),
+        &identity,
+        Want::Image(ImageCaptureMode::AutomaticNative),
+    ) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.accounts().admitted, 0);
 }
