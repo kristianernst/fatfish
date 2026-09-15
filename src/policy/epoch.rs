@@ -1,6 +1,4 @@
-//! Authorization epochs (§6.2). An epoch change invalidates outstanding work:
-//! tickets already issued, reads already in flight, and callbacks that have not
-//! arrived yet.
+//! Authorization epochs. An epoch change invalidates outstanding work.
 
 /// Largest epoch both boundaries can carry. `001_journal.sql` stores every epoch
 /// in a STRICT `INTEGER` column, which is signed 64-bit, and
@@ -37,19 +35,10 @@ macro_rules! epoch {
     )+};
 }
 
-epoch!(
-    /// Changes on pause, resume, grant or revoke, and policy activation.
-    PolicyEpoch,
-    /// Changes per source on activation, navigation or document change, window
-    /// replacement, workspace reassignment, and relevant permission changes.
-    SourceEpoch,
-    /// Changes on every observed session transition, including apparent resume.
-    SessionEpoch,
-);
+epoch!(PolicyEpoch, SourceEpoch, SessionEpoch,);
 
-/// The triple stamped on a ticket at admission. Equality with the live triple is
-/// the whole validity test: a ticket is current or it is not, and "the user
-/// resumed immediately" does not restore an old one.
+/// Ticket-stamped triple. Equality with the live triple is the whole validity
+/// test.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Epochs {
     pub policy: PolicyEpoch,

@@ -1,9 +1,6 @@
-//! Scripted stand-in for the policy authority.
-//!
-//! This is not the §5.2 evaluator ([BRA-41] A1). It issues and spends leases
-//! so the capture runtime can be tested against the contract surface: admit,
-//! claim, recheck, pause, resume. Decisions are scripted; they are not
-//! compiled from a policy document.
+//! Scripted stand-in for the policy authority. Not the §5.2 evaluator.
+//! Issues and spends leases so the runtime can be tested against the contract
+//! surface.
 
 use std::collections::BTreeMap;
 
@@ -38,17 +35,14 @@ pub struct ScriptedGate {
 }
 
 impl ScriptedGate {
-    /// Fresh authority: no policy, paused. Every request is `NoActivePolicy`.
     pub fn closed() -> Self {
         Self::new(Script::Closed, true, false)
     }
 
-    /// Open admission that still refuses every request with `reason`.
     pub fn denying(reason: DenyReason) -> Self {
         Self::new(Script::Deny(reason), false, true)
     }
 
-    /// Open admission that issues a lease for a valid identity.
     pub fn admitting() -> Self {
         Self::new(Script::Admit, false, true)
     }
@@ -101,9 +95,6 @@ impl ScriptedGate {
         self.sources.get(source).map(|state| state.epoch)
     }
 
-    /// Closes admission and retires the generation. The runtime drains against
-    /// the returned epoch; acknowledgment is not this call. The prior session
-    /// verification does not survive; resume needs a fresh one (§4).
     pub fn pause(&mut self) -> PolicyEpoch {
         self.paused = true;
         self.session_verified = false;
@@ -117,7 +108,6 @@ impl ScriptedGate {
         self.session_verified
     }
 
-    /// A new session observation. Required after pause before [`Self::resume`].
     pub fn verify_session(&mut self) {
         self.session_verified = true;
         if let Some(next) = self.session_epoch.next() {
@@ -173,8 +163,7 @@ impl ScriptedGate {
         self.outstanding.len()
     }
 
-    /// Live epoch triple only. The writer rechecks this at commit
-    /// (`journal-handoff.md` §1); the lease was already spent at claim.
+    /// Writer recheck at commit. The lease was already spent at claim.
     pub fn recheck(&self, source: &SourceId, epochs: Epochs) -> Result<(), DenyReason> {
         if self.paused {
             return Err(DenyReason::Paused);
