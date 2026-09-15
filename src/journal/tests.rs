@@ -15,6 +15,7 @@ mod deletion;
 mod gaps;
 mod maintenance;
 mod quota;
+mod resume;
 mod retry;
 
 const CANARY: &str = "journalcanaryeightyseven";
@@ -755,6 +756,13 @@ fn crash_child() {
     std::io::stdin().read_exact(key.as_mut_slice()).unwrap();
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let mut j = Journal::open_with(&cipher, Path::new(&directory), key.as_ref(), false).unwrap();
+    if point == "resume_after_commit" {
+        j.fault = Some(Fault {
+            point: "resume_after_commit",
+            crash: true,
+        });
+    }
+    j.persist_resume().unwrap();
     let s = submitted(&j, CANARY, "personal", DATE, false);
     let id = s.id.clone();
     assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
@@ -1009,7 +1017,12 @@ fn quota_pressure_reclaims_expiry_and_wal_before_suppressing_images() {
 
 #[test]
 fn process_crash_before_during_after_commit_recovers_atomically() {
-    for point in ["capacity", "after_payloads", "after_commit"] {
+    for point in [
+        "capacity",
+        "after_payloads",
+        "after_commit",
+        "resume_after_commit",
+    ] {
         let f = Fixture::new();
         let mut j = f.create();
         let s = submitted(&j, CANARY, "personal", DATE, false);
@@ -1032,6 +1045,14 @@ fn process_crash_before_during_after_commit_recovers_atomically() {
             .unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
         let j = f.reopen();
+        assert!(j.is_paused());
+        if point == "resume_after_commit" {
+            assert_eq!(
+                j.db.scalar("SELECT paused FROM control_state WHERE singleton=1", &[])
+                    .unwrap(),
+                Cell::Integer(0)
+            );
+        }
         let expected = i64::from(point == "after_commit");
         assert_eq!(count(&j, "observations"), expected);
         assert_eq!(count(&j, "payloads"), expected);

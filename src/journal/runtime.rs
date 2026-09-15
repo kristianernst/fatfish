@@ -1,6 +1,22 @@
 use super::*;
 use crate::runtime::sink::{DrainResult, Sink, Submission, SubmitResult, payload_digest};
 
+pub(super) fn stored_pause(db: &Connection) -> Result<bool, String> {
+    match db.scalar("SELECT paused FROM control_state WHERE singleton=1", &[])? {
+        Cell::Integer(0) => Ok(false),
+        Cell::Integer(1) => Ok(true),
+        _ => Err("journal_control_state_invalid".into()),
+    }
+}
+
+fn require_pause(db: &Connection, expected: bool) -> Result<(), String> {
+    if stored_pause(db)? == expected {
+        Ok(())
+    } else {
+        Err("journal_control_write_not_applied".into())
+    }
+}
+
 impl Journal {
     fn runtime_submission(&self, mut s: Submission) -> Result<JournalSubmission, GapReason> {
         let result = (|| {
@@ -92,23 +108,36 @@ impl Sink for Journal {
             self.db.execute(
                 "UPDATE control_state SET paused=1,policy_epoch=?1 WHERE singleton=1",
                 &[Param::Integer(epoch.get() as i64)],
-            )
+            )?;
+            require_pause(&self.db, true)
         })
         .map_err(|_| GapReason::StorageBlocked)
     }
     fn persist_resume(&mut self) -> Result<(), GapReason> {
-        if self.maintenance_failed {
-            self.paused = true;
-            self.expire(&now_utc())
-                .map_err(|_| GapReason::StorageBlocked)?;
-        }
-        self.check_fault("resume")
+        self.paused = true;
+        let result = (|| {
+            if self.maintenance_failed {
+                self.expire(&now_utc())?;
+            }
+            self.check_fault("resume")?;
+            transaction(&self.db, || {
+                self.db
+                    .execute("UPDATE control_state SET paused=0 WHERE singleton=1", &[])?;
+                require_pause(&self.db, false)
+            })?;
+            self.check_fault("resume_after_commit")
+        })();
+        if result.is_err() {
+            // COMMIT can fail after durable zero. Reassert only the pause flag;
+            // if this also fails, open_with still requires a fresh live resume.
+            transaction(&self.db, || {
+                self.db
+                    .execute("UPDATE control_state SET paused=1 WHERE singleton=1", &[])?;
+                require_pause(&self.db, true)
+            })
             .map_err(|_| GapReason::StorageBlocked)?;
-        transaction(&self.db, || {
-            self.db
-                .execute("UPDATE control_state SET paused=0 WHERE singleton=1", &[])
-        })
-        .map_err(|_| GapReason::StorageBlocked)?;
+            return Err(GapReason::StorageBlocked);
+        }
         self.paused = false;
         Ok(())
     }

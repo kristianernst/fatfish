@@ -179,11 +179,23 @@ impl CaptureRuntime<TestSink> {
 }
 
 impl<S: Sink> CaptureRuntime<S> {
-    pub fn with_sink(mut gate: ScriptedGate, sink: S) -> Self {
+    pub fn with_sink(mut gate: ScriptedGate, mut sink: S) -> Self {
         let pause = if sink.paused_flag().is_some() {
             // Persisted state can only deny; it never supplies live epochs.
-            PauseState::Acknowledged {
-                epoch: gate.pause(),
+            let epoch = gate.pause();
+            sink.request_revoke_at_or_below(epoch);
+            if !sink.quiesced(epoch) {
+                PauseState::Failed {
+                    epoch,
+                    reason: PauseFailure::NotQuiesced,
+                }
+            } else if sink.persist_pause(epoch).is_err() {
+                PauseState::Failed {
+                    epoch,
+                    reason: PauseFailure::SinkFailed,
+                }
+            } else {
+                PauseState::Acknowledged { epoch }
             }
         } else {
             PauseState::Running

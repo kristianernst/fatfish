@@ -127,8 +127,7 @@ impl Journal {
                 &[],
             )?;
         }
-        let paused = db.scalar("SELECT paused FROM control_state WHERE singleton=1", &[])?
-            != Cell::Integer(0);
+        runtime::stored_pause(&db)?;
         let digest_key = derive_key(key);
         let mut journal = Self {
             db,
@@ -139,7 +138,9 @@ impl Journal {
             outcomes: VecDeque::new(),
             pending_gaps: Vec::new(),
             next_gap_flush: Instant::now(),
-            paused,
+            // A failed resume may leave durable zero even if pause repair cannot write.
+            // Every opened handle requires a fresh live resume; stored zero never grants it.
+            paused: true,
             maintenance_failed: false,
             revoked: 0,
             write_failed: 0,
