@@ -155,6 +155,56 @@ fn a_commit_that_finishes_before_the_barrier_may_remain() {
 }
 
 #[test]
+fn an_epoch_change_after_accept_cannot_commit() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    runtime.gate_mut().source_changed(&source());
+    match runtime.complete_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::SourceChanged) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn a_session_advance_after_accept_cannot_commit() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    runtime.gate_mut().verify_session();
+    match runtime.complete_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::PolicyExcluded) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn a_pause_revoke_is_delivered_after_the_barrier() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accept");
+    };
+    runtime.begin_pause();
+    runtime.sink_mut().release_stall();
+    assert!(ack(runtime.poll_pause()));
+    match runtime.complete_accepted(&id) {
+        CaptureOutcome::Gap(GapReason::Paused) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
 fn a_canceled_hold_does_not_block_capture_after_resume() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
