@@ -633,30 +633,74 @@ fn raw_plus_encoded_image_over_budget_is_queue_full() {
 fn retry_held_payloads_count_against_the_candidate_budget() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
-    let chunk = MAX_ENCODED_IMAGE_BYTES;
+    let chunk = MAX_TEXT_UTF8_BYTES;
     runtime.adapter_mut().set_payload_len(chunk);
-    let held = MAX_CANDIDATE_BYTES / chunk;
-    for i in 0..held {
+    runtime.sink_mut().fail_next_write();
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::WriteFailed(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.accounts().reserved_bytes, chunk);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    match runtime.capture(&source_n(2), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.accounts().reserved_bytes, chunk);
+    assert_eq!(runtime.accounts().admitted, 2);
+}
+
+#[test]
+fn retry_held_images_count_against_the_image_cap() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    for n in 1..=MAX_ENCODED_IMAGES as u16 {
         runtime.sink_mut().fail_next_write();
         match runtime.capture(
-            &source_n(i as u16 + 1),
+            &source_n(n),
             &identity,
             Want::Image(ImageCaptureMode::AutomaticNative),
         ) {
             CaptureOutcome::WriteFailed(_) => {}
-            other => panic!("{i} {other:?}"),
+            other => panic!("{n} {other:?}"),
         }
     }
     match runtime.capture(
-        &source_n(held as u16 + 1),
+        &source_n(MAX_ENCODED_IMAGES as u16 + 1),
         &identity,
         Want::Image(ImageCaptureMode::AutomaticNative),
     ) {
         CaptureOutcome::Gap(GapReason::QueueFull) => {}
         other => panic!("{other:?}"),
     }
-    assert_eq!(runtime.accounts().admitted, held as u64);
-    assert_eq!(runtime.accounts().reserved_bytes, held * chunk);
+    assert_eq!(runtime.accounts().admitted, MAX_ENCODED_IMAGES as u64);
+}
+
+#[test]
+fn pause_drops_retry_held_payloads() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().fail_next_write();
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::WriteFailed(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.accounts().reserved_bytes > 0);
+    runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    assert_eq!(runtime.accounts().reserved_bytes, 0);
+    match runtime.retry_write(0) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
+    reopen(&mut runtime);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
