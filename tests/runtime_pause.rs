@@ -735,6 +735,21 @@ fn a_candidate_over_the_ticket_allowance_is_a_size_limit() {
 }
 
 #[test]
+fn malformed_approved_text_is_a_size_limit() {
+    let identity = notes("w1");
+    for payload in [b"not-json".to_vec(), b"{\"blocks\":[]}".to_vec()] {
+        let mut runtime = ready(&identity);
+        runtime.adapter_mut().set_payload(payload);
+        match runtime.capture(&source(), &identity, Want::Text) {
+            CaptureOutcome::Gap(GapReason::SizeLimit) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(runtime.sink().is_empty());
+        assert_eq!(runtime.adapter().acquire_count(), 1);
+    }
+}
+
+#[test]
 fn structured_payload_over_cap_is_a_size_limit() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
@@ -791,8 +806,9 @@ fn raw_plus_encoded_image_over_budget_is_queue_full() {
 fn retry_held_payloads_count_against_the_candidate_budget() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
-    let chunk = MAX_TEXT_UTF8_BYTES;
-    runtime.adapter_mut().set_payload_len(chunk);
+    let payload = approved_text(&"a".repeat(MAX_TEXT_UTF8_BYTES));
+    let chunk = payload.len();
+    runtime.adapter_mut().set_payload(payload);
     runtime.sink_mut().fail_next_write();
     match runtime.capture(&source(), &identity, Want::Text) {
         CaptureOutcome::WriteFailed(_) => {}
@@ -809,6 +825,26 @@ fn retry_held_payloads_count_against_the_candidate_budget() {
     }
     assert_eq!(runtime.accounts().reserved_bytes, chunk);
     assert_eq!(runtime.accounts().admitted, 2);
+}
+
+#[test]
+fn a_stale_retry_does_not_pin_the_source() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().fail_next_write();
+    let CaptureOutcome::WriteFailed(failed) = runtime.capture(&source(), &identity, Want::Text)
+    else {
+        panic!("expected write failed");
+    };
+    runtime.gate_mut().source_changed(&source());
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    match runtime.retry_write(&failed) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

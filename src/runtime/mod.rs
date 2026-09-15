@@ -550,7 +550,9 @@ impl CaptureRuntime {
         }
     }
 
-    fn can_start(&self, source: &SourceId, want: Want, reserved: usize) -> bool {
+    fn can_start(&mut self, source: &SourceId, want: Want, reserved: usize) -> bool {
+        self.sink
+            .drop_stale_retries(|source, epochs| self.gate.recheck(source, epochs).is_ok());
         if self.held.is_some() || self.sink.has_in_flight(source) {
             return false;
         }
@@ -592,7 +594,10 @@ fn exceeds_size_limit(allowance: Allowance, candidate: &Candidate) -> bool {
             max_structured_bytes,
         } => {
             candidate.bytes().len() > max_structured_bytes
-                || approved_text_utf8_bytes(candidate.bytes()).is_some_and(|n| n > max_utf8_bytes)
+                || match approved_text_utf8_bytes(candidate.bytes()) {
+                    Some(n) => n > max_utf8_bytes,
+                    None => true,
+                }
         }
         Allowance::Image {
             max_encoded_bytes,
