@@ -138,6 +138,37 @@ fn quota_suppresses_new_image_while_reusing_text() {
 }
 
 #[test]
+fn quota_suppresses_expired_image_before_reusing_live_text() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.create();
+    let date = now_utc();
+    let first = submitted(&journal, CANARY, "personal", &date, true);
+    register(&mut journal, &first);
+    commit(&mut journal, first);
+    journal
+        .db
+        .execute(
+            "UPDATE observation_payloads SET expires_at_utc='2000-01-01T00:00:00.000000000Z' WHERE modality='image'",
+            &[],
+        )
+        .unwrap();
+    leave_metadata_room(&mut journal);
+    let repeat = submitted(&journal, CANARY, "personal", &date, true);
+    assert!(!journal.payload_budget(repeat.byte_len() as u64).unwrap());
+    let (id, sequence) = commit(&mut journal, repeat);
+    assert_eq!(sequence, 2);
+    assert_eq!(count(&journal, "payloads"), 1);
+    assert_eq!(count(&journal, "text_search"), 1);
+    let rows = journal.timeline(&workspace(), 10).unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row.envelope["observation_id"] == id)
+        .unwrap();
+    assert_eq!(row.envelope["modality_status"]["image"], "suppressed");
+    assert!(row.text.is_some());
+}
+
+#[test]
 fn quota_rechecks_payload_reuse_after_expiry() {
     for expire_before_accept in [false, true] {
         let fixture = Fixture::new();

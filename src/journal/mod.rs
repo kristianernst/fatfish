@@ -627,9 +627,6 @@ impl Journal {
         &mut self,
         submission: &JournalSubmission,
     ) -> Result<bool, String> {
-        if self.payload_budget(self.new_payload_bytes(submission)?)? {
-            return Ok(true);
-        }
         // Retention and reclaimable WAL take priority over suppressing evidence.
         self.expire(&now_utc())?;
         let incoming = self.new_payload_bytes(submission)?;
