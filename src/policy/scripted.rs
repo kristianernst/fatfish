@@ -173,6 +173,24 @@ impl ScriptedGate {
         self.outstanding.len()
     }
 
+    /// Live epoch triple only. The writer rechecks this at commit
+    /// (`journal-handoff.md` §1); the lease was already spent at claim.
+    pub fn recheck(&self, source: &SourceId, epochs: Epochs) -> Result<(), DenyReason> {
+        if self.paused {
+            return Err(DenyReason::Paused);
+        }
+        if !self.session_verified {
+            return Err(DenyReason::SessionUnverified);
+        }
+        if epochs.policy != self.policy_epoch || epochs.session != self.session_epoch {
+            return Err(DenyReason::EpochChanged);
+        }
+        match self.sources.get(source) {
+            Some(state) if state.epoch == epochs.source => Ok(()),
+            _ => Err(DenyReason::SourceChanged),
+        }
+    }
+
     pub fn validate(&self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
         if self.paused {
             return Err(DenyReason::Paused);

@@ -296,6 +296,12 @@ impl CaptureRuntime {
     /// Writer-side terminal outcome for an accepted-but-not-committed
     /// submission. Adapter ack is only [`CaptureOutcome::Submitted`].
     pub fn complete_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
+        if let Some((source, epochs)) = self.sink.pending(id)
+            && let Err(reason) = self.gate.recheck(&source, epochs)
+        {
+            self.sink.abort(id);
+            return CaptureOutcome::Gap(reason.gap_reason());
+        }
         match self.sink.complete(id) {
             DrainResult::Committed => CaptureOutcome::Submitted(id.clone()),
             DrainResult::Revoked => CaptureOutcome::Gap(GapReason::Paused),

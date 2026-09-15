@@ -2,7 +2,7 @@
 //! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3. The
 //! pause barrier waits on [`TestSink::quiesced`], never on a wall clock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::policy::epoch::{Epochs, PolicyEpoch};
 use crate::policy::identity::SourceIdentity;
@@ -116,6 +116,7 @@ pub struct TestSink {
     open_txn: bool,
     revoked: u64,
     write_failed: u64,
+    revoked_ids: BTreeSet<SubmissionId>,
 }
 
 impl TestSink {
@@ -177,6 +178,9 @@ impl TestSink {
     }
 
     pub fn complete(&mut self, id: &SubmissionId) -> DrainResult {
+        if self.revoked_ids.remove(id) {
+            return DrainResult::Revoked;
+        }
         let Some(flight) = self.in_flight.remove(id) else {
             return DrainResult::Absent;
         };
@@ -190,8 +194,25 @@ impl TestSink {
         DrainResult::Committed
     }
 
+    pub fn pending(&self, id: &SubmissionId) -> Option<(SourceId, Epochs)> {
+        self.in_flight
+            .get(id)
+            .map(|flight| (flight.source.clone(), flight.epochs))
+    }
+
+    /// Drop accepted work whose outcome the runtime already reported.
+    pub fn abort(&mut self, id: &SubmissionId) -> bool {
+        match self.in_flight.remove(id) {
+            Some(_) => {
+                self.revoked += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn fail(&mut self, id: &SubmissionId) -> bool {
-        match self.in_flight.remove(&id) {
+        match self.in_flight.remove(id) {
             Some(_) => {
                 self.write_failed += 1;
                 true
@@ -311,6 +332,7 @@ impl TestSink {
             .collect();
         for id in ids {
             self.in_flight.remove(&id);
+            self.revoked_ids.insert(id);
             self.revoked += 1;
         }
     }
