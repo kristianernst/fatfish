@@ -10,7 +10,9 @@ use std::collections::VecDeque;
 
 use std::io::Read;
 
-use crate::policy::admission::{Allowance, Decision, DenyReason, Request, Ticket, Want};
+use crate::policy::admission::{
+    Allowance, Decision, DenyReason, ImageCaptureMode, Request, Ticket, Want,
+};
 use crate::policy::epoch::PolicyEpoch;
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{BootId, DeviceId, GapReason, Modality, SourceId, SubmissionId};
@@ -209,6 +211,9 @@ impl CaptureRuntime {
         if !matches!(self.pause, PauseState::Running) {
             self.accounts.denied += 1;
             return CaptureOutcome::Denied(DenyReason::Paused);
+        }
+        if let Want::Image(ImageCaptureMode::Reviewed) = want {
+            return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
         }
         let reserved = reservation(want, &self.adapter);
         if !self.can_start(source, want, reserved) {
