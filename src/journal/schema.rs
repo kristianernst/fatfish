@@ -1,0 +1,378 @@
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use jsonschema::Validator;
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::policy::identity::SourceIdentity;
+use crate::policy::ids::Modality;
+use crate::runtime::sink::{Submission, TEXT_ENCODING, TEXT_PROJECTION};
+
+const OBSERVATION: &str = include_str!("../../contracts/observation.schema.json");
+const TEXT: &str = include_str!("../../contracts/text-payload.schema.json");
+const WRITER_FIELDS: [&str; 4] = [
+    "observation_id",
+    "device_sequence",
+    "representation_id",
+    "payload_id",
+];
+const TEXT_LIMIT: usize = 256 * 1024;
+const TEXT_ENCODED_LIMIT: usize = 512 * 1024;
+
+static SUBMITTED: LazyLock<Result<Validator, &'static str>> =
+    LazyLock::new(|| compile(OBSERVATION, true));
+static ENVELOPE: LazyLock<Result<Validator, &'static str>> =
+    LazyLock::new(|| compile(OBSERVATION, false));
+static TEXT_PAYLOAD: LazyLock<Result<Validator, &'static str>> =
+    LazyLock::new(|| compile(TEXT, false));
+
+fn compile(source: &str, submitted: bool) -> Result<Validator, &'static str> {
+    let mut schema: Value = serde_json::from_str(source).map_err(|_| "schema_unavailable")?;
+    if submitted {
+        remove_writer_fields(&mut schema);
+    }
+    jsonschema::draft202012::options()
+        .should_validate_formats(true)
+        .should_ignore_unknown_formats(false)
+        .build(&schema)
+        .map_err(|_| "schema_unavailable")
+}
+
+// Traverse schema composition and definitions too; retain every other keyword.
+fn remove_writer_fields(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            if let Some(Value::Object(properties)) = object.get_mut("properties") {
+                for name in WRITER_FIELDS {
+                    properties.remove(name);
+                }
+            }
+            if let Some(Value::Array(required)) = object.get_mut("required") {
+                required.retain(|name| {
+                    !name
+                        .as_str()
+                        .is_some_and(|name| WRITER_FIELDS.contains(&name))
+                });
+            }
+            for value in object.values_mut() {
+                remove_writer_fields(value);
+            }
+        }
+        Value::Array(array) => {
+            for value in array {
+                remove_writer_fields(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn validate_submitted(value: &Value) -> Result<(), &'static str> {
+    validate(value, &SUBMITTED, "invalid_submitted_metadata")
+}
+
+pub(crate) fn validate_envelope(value: &Value) -> Result<(), &'static str> {
+    validate(value, &ENVELOPE, "invalid_envelope")
+}
+
+fn validate(
+    value: &Value,
+    schema: &Result<Validator, &'static str>,
+    error: &'static str,
+) -> Result<(), &'static str> {
+    if !schema.as_ref().map_err(|error| *error)?.is_valid(value) {
+        return Err(error);
+    }
+    for field in ["policy_epoch", "source_epoch", "session_epoch"] {
+        decimal(&value["authorization"][field])?;
+    }
+    value["authorization"]["policy_version"]
+        .as_i64()
+        .ok_or("integer_range")?;
+    if let Some(sequence) = value.get("device_sequence") {
+        decimal(sequence)?;
+    }
+    let boot = value["boot_id"].as_str().ok_or(error)?;
+    let observed = interval(&value["time"], boot)?;
+    let representations = value["representations"].as_array().ok_or(error)?;
+    let kind = value["source"]["kind"].as_str().ok_or(error)?;
+    let identity_method = match kind {
+        "native" => "native_process_window",
+        "browser" => "browser_sender_document",
+        "editor" => "editor_resource",
+        _ => return Err(error),
+    };
+    if value["source"]["identity_method"] != identity_method {
+        return Err("source_identity_mismatch");
+    }
+    let mut present = BTreeSet::new();
+    let mut times = Vec::with_capacity(2);
+    for representation in representations {
+        let modality = representation["kind"].as_str().ok_or(error)?;
+        if !present.insert(modality) {
+            return Err("duplicate_modality");
+        }
+        let captured = interval(&representation["time"], boot)?;
+        if captured.0 < observed.0 || captured.1 > observed.1 {
+            return Err("representation_interval");
+        }
+        times.push(captured);
+        if modality == "image" {
+            image_geometry(representation, kind)?;
+        }
+    }
+    for modality in ["text", "image"] {
+        if (value["modality_status"][modality] == "available") != present.contains(modality) {
+            return Err("modality_status_mismatch");
+        }
+    }
+    if representations.len() == 2 {
+        if value["temporal_relation"] != "time_adjacent"
+            || value["capture_group_id"].is_null()
+            || times[0].0.abs_diff(times[1].0) > 500_000_000
+            || times[0].1.abs_diff(times[1].1) > 500_000_000
+        {
+            return Err("invalid_capture_pair");
+        }
+    } else if value["temporal_relation"] != "single_modality" {
+        return Err("invalid_capture_pair");
+    }
+    Ok(())
+}
+
+fn decimal(value: &Value) -> Result<i64, &'static str> {
+    value
+        .as_str()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value >= 0)
+        .ok_or("integer_range")
+}
+
+pub(crate) fn wall_ns(value: &str) -> Result<i128, &'static str> {
+    if !value.ends_with('Z') {
+        return Err("invalid_wall_time");
+    }
+    OffsetDateTime::parse(value, &Rfc3339)
+        .map(|value| value.unix_timestamp_nanos())
+        .map_err(|_| "invalid_wall_time")
+}
+
+fn interval(value: &Value, boot: &str) -> Result<(i64, i64), &'static str> {
+    let start = decimal(&value["monotonic_start_ns"])?;
+    let end = decimal(&value["monotonic_end_ns"])?;
+    if end < start {
+        return Err("invalid_monotonic_interval");
+    }
+    if !value["clock_domain_id"]
+        .as_str()
+        .is_some_and(|domain| domain.eq_ignore_ascii_case(boot))
+    {
+        return Err("clock_domain_mismatch");
+    }
+    // Wall time can go backwards. Monotonic time orders and bounds acquisition.
+    for field in ["wall_start", "wall_end"] {
+        wall_ns(value[field].as_str().ok_or("invalid_wall_time")?)?;
+    }
+    Ok((start, end))
+}
+
+fn image_geometry(value: &Value, source_kind: &str) -> Result<(), &'static str> {
+    if value["capture_mode"] == "automatic_native" && source_kind != "native" {
+        return Err("automatic_image_source");
+    }
+    let width = unsigned(&value["original_width"])?;
+    let height = unsigned(&value["original_height"])?;
+    if width.checked_mul(height).is_none_or(|n| n > 8_000_000) {
+        return Err("image_pixel_limit");
+    }
+    rectangle(&value["crop_in_source_pixels"], width, height)?;
+    let stored_width = unsigned(&value["stored_width"])?;
+    let stored_height = unsigned(&value["stored_height"])?;
+    if stored_width != unsigned(&value["crop_in_source_pixels"]["width"])?
+        || stored_height != unsigned(&value["crop_in_source_pixels"]["height"])?
+    {
+        return Err("image_crop_dimensions");
+    }
+    for mask in value["opaque_masks_in_stored_pixels"]
+        .as_array()
+        .ok_or("invalid_image_geometry")?
+    {
+        rectangle(mask, stored_width, stored_height)?;
+    }
+    Ok(())
+}
+
+fn unsigned(value: &Value) -> Result<u64, &'static str> {
+    value.as_u64().ok_or("integer_range")
+}
+
+fn rectangle(value: &Value, width: u64, height: u64) -> Result<(), &'static str> {
+    for (position, extent, bound) in [("x", "width", width), ("y", "height", height)] {
+        if unsigned(&value[position])?
+            .checked_add(unsigned(&value[extent])?)
+            .is_none_or(|end| end > bound)
+        {
+            return Err("image_rectangle_bounds");
+        }
+    }
+    Ok(())
+}
+
+struct TextValue(Value);
+
+impl Drop for TextValue {
+    fn drop(&mut self) {
+        zeroize_json(&mut self.0);
+    }
+}
+
+pub(crate) fn zeroize_json(value: &mut Value) {
+    match value {
+        Value::String(value) => value.zeroize(),
+        Value::Array(array) => array.iter_mut().for_each(zeroize_json),
+        Value::Object(object) => {
+            for (mut key, mut value) in std::mem::take(object) {
+                key.zeroize();
+                zeroize_json(&mut value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn text_value(bytes: &[u8]) -> Result<(TextValue, usize), &'static str> {
+    if bytes.len() > TEXT_ENCODED_LIMIT {
+        return Err("text_encoded_limit");
+    }
+    let value = TextValue(serde_json::from_slice(bytes).map_err(|_| "invalid_text_payload")?);
+    if !TEXT_PAYLOAD
+        .as_ref()
+        .map_err(|error| *error)?
+        .is_valid(&value.0)
+    {
+        return Err("invalid_text_payload");
+    }
+    let mut ids = BTreeSet::new();
+    let mut previous_order = None;
+    let mut utf8_bytes = 0usize;
+    for block in value.0["blocks"].as_array().ok_or("invalid_text_payload")? {
+        let order = unsigned(&block["order"])?;
+        if previous_order.is_some_and(|previous| order <= previous)
+            || !ids.insert(block["block_id"].as_str().ok_or("invalid_text_payload")?)
+        {
+            return Err("text_block_order");
+        }
+        previous_order = Some(order);
+        utf8_bytes += block["text"].as_str().ok_or("invalid_text_payload")?.len();
+        if utf8_bytes > TEXT_LIMIT {
+            return Err("text_utf8_limit");
+        }
+    }
+    Ok((value, utf8_bytes))
+}
+
+pub(crate) fn text_utf8_bytes(bytes: &[u8]) -> Result<usize, &'static str> {
+    text_value(bytes).map(|(_, count)| count)
+}
+
+pub(crate) fn text_body(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str> {
+    let (value, count) = text_value(bytes)?;
+    let blocks = value.0["blocks"].as_array().ok_or("invalid_text_payload")?;
+    let mut body = Zeroizing::new(String::with_capacity(count + blocks.len() - 1));
+    for (index, block) in blocks.iter().enumerate() {
+        if index != 0 {
+            body.push('\n');
+        }
+        body.push_str(block["text"].as_str().ok_or("invalid_text_payload")?);
+    }
+    Ok(body)
+}
+
+/// Convert the native-text fallback fixture; real adapters must supply approved metadata.
+pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static str> {
+    let SourceIdentity::Native {
+        bundle_id,
+        process_instance_id,
+        window_token,
+    } = &submission.identity
+    else {
+        return Err("runtime_provenance_missing");
+    };
+    if submission.modality != Modality::Text
+        || submission.image
+        || submission.encoding != TEXT_ENCODING
+        || submission.projection_version != TEXT_PROJECTION
+    {
+        return Err("runtime_projection_unsupported");
+    }
+    submission
+        .identity
+        .validate()
+        .map_err(|_| "runtime_identity_invalid")?;
+    let utf8_bytes = text_utf8_bytes(&submission.bytes)?;
+    let captured = json!({
+        "wall_start": submission.wall_start_utc,
+        "wall_end": submission.wall_end_utc,
+        "monotonic_start_ns": submission.monotonic_start_ns.to_string(),
+        "monotonic_end_ns": submission.monotonic_end_ns.to_string(),
+        "clock_domain_id": submission.boot.as_str()
+    });
+    let mut value = json!({
+        "schema_version": 1,
+        "device_id": submission.device.as_str(),
+        "boot_id": submission.boot.as_str(),
+        "workspace_id": submission.workspace.as_str(),
+        "adapter": {
+            "name": "synthetic-runtime",
+            "version": env!("CARGO_PKG_VERSION"),
+            "submission_id": submission.id.as_str()
+        },
+        "source": {
+            "source_id": submission.source.as_str(),
+            "kind": "native",
+            "application": {"bundle_id": bundle_id, "process_instance_id": process_instance_id},
+            "identity_method": "native_process_window",
+            "source_token": window_token,
+            "approved_label": null,
+            "approved_locator": null
+        },
+        "authorization": {
+            "policy_version": 1,
+            "policy_epoch": submission.epochs.policy.get().to_string(),
+            "session_epoch": submission.epochs.session.get().to_string(),
+            "source_epoch": submission.epochs.source.get().to_string(),
+            "grant_ids": submission.grants.iter().map(|id| id.as_str()).collect::<Vec<_>>()
+        },
+        "time": captured,
+        "trigger": "fallback",
+        "actor": "unknown",
+        "capture_group_id": null,
+        "temporal_relation": "single_modality",
+        "representations": [{
+            "time": captured,
+            "projection_version": submission.projection_version,
+            "quality": {
+                "status": "partial",
+                "reasons": ["synthetic_projection"],
+                "redacted_regions": 0,
+                "limits_reached": []
+            },
+            "kind": "text",
+            "extent": "window_text",
+            "approved_text_utf8_bytes": utf8_bytes,
+            "editable_state": "unknown"
+        }],
+        "modality_status": {"text": "available", "image": "not_enabled"}
+    });
+    if let Err(error) = validate_submitted(&value) {
+        zeroize_json(&mut value);
+        return Err(error);
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod tests;

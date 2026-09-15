@@ -1,7 +1,8 @@
 //! Synthetic capture runtime (M1.1-B).
 //!
 //! The adapter reads only after a lease is claimed. Denied capture never
-//! reaches acquisition. Delivery is in-memory through [`sink::TestSink`].
+//! reaches acquisition. Delivery uses [`sink::Sink`], defaulting to the
+//! in-memory [`sink::TestSink`].
 //! [`CaptureRuntime::begin_pause`] is the barrier: queued work is discarded,
 //! admitted work is drained or cancelled, and acknowledgment waits on
 //! `quiesced`. A timeout or sink failure is not a successful pause.
@@ -21,7 +22,7 @@ use crate::policy::scripted::ScriptedGate;
 use self::adapter::{AcquireStart, Candidate, FakeAdapter, approved_text_utf8_bytes};
 use self::sink::{
     DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE,
-    Submission, SubmitResult, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest,
+    Sink, Submission, SubmitResult, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest,
     wall_now_ns, wall_utc,
 };
 
@@ -111,10 +112,10 @@ struct HeldOp {
     wall_start_ns: u64,
 }
 
-pub struct CaptureRuntime {
+pub struct CaptureRuntime<S = TestSink> {
     gate: ScriptedGate,
     adapter: FakeAdapter,
-    sink: TestSink,
+    sink: S,
     queued: VecDeque<Hint>,
     held: Option<HeldOp>,
     /// Cancelled acquisition waiting for a late callback. Does not occupy
@@ -125,17 +126,62 @@ pub struct CaptureRuntime {
     accounts: Accounts,
 }
 
-impl CaptureRuntime {
+impl CaptureRuntime<TestSink> {
     pub fn new(gate: ScriptedGate) -> Self {
+        Self::with_sink(gate, TestSink::new())
+    }
+
+    pub fn fail_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
+        if let Some((source, epochs)) = self.sink.pending(id)
+            && let Err(reason) = self.gate.recheck(&source, epochs)
+        {
+            self.sink.abort(id);
+            return CaptureOutcome::Gap(reason.gap_reason());
+        }
+        match self.sink.fail(id) {
+            FailResult::WriteFailed => CaptureOutcome::WriteFailed(id.clone()),
+            FailResult::Revoked => CaptureOutcome::Gap(GapReason::Paused),
+            FailResult::Absent => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
+        }
+    }
+
+    /// Synthetic-only retry of retained test bytes under the same id.
+    /// Durable sinks zeroize terminal failures and require fresh acquisition.
+    pub fn retry_write(&mut self, id: &SubmissionId) -> CaptureOutcome {
+        if let Some((source, epochs)) = self.sink.retryable(id)
+            && let Err(reason) = self.gate.recheck(&source, epochs)
+        {
+            self.sink.drop_retry(id);
+            return CaptureOutcome::Gap(reason.gap_reason());
+        }
+        match self.sink.retry(id) {
+            Ok(SubmitResult::Committed(id)) => CaptureOutcome::Submitted(id),
+            Ok(SubmitResult::Accepted(id)) => CaptureOutcome::Accepted(id),
+            Err(GapReason::StorageBlocked) => CaptureOutcome::WriteFailed(id.clone()),
+            Err(reason) => CaptureOutcome::Gap(reason),
+        }
+    }
+}
+
+impl<S: Sink> CaptureRuntime<S> {
+    pub fn with_sink(mut gate: ScriptedGate, sink: S) -> Self {
+        let pause = if sink.paused_flag().is_some() {
+            // Persisted state can only deny; it never supplies live epochs.
+            PauseState::Acknowledged {
+                epoch: gate.pause(),
+            }
+        } else {
+            PauseState::Running
+        };
         Self {
             gate,
             adapter: FakeAdapter::new(),
-            sink: TestSink::new(),
+            sink,
             queued: VecDeque::new(),
             held: None,
             late: None,
             reserved_bytes: 0,
-            pause: PauseState::Running,
+            pause,
             accounts: Accounts::default(),
         }
     }
@@ -156,11 +202,11 @@ impl CaptureRuntime {
         &mut self.adapter
     }
 
-    pub fn sink(&self) -> &TestSink {
+    pub fn sink(&self) -> &S {
         &self.sink
     }
 
-    pub fn sink_mut(&mut self) -> &mut TestSink {
+    pub fn sink_mut(&mut self) -> &mut S {
         &mut self.sink
     }
 
@@ -323,40 +369,15 @@ impl CaptureRuntime {
     /// Writer-side terminal outcome for an accepted-but-not-committed
     /// submission. Adapter ack is only [`CaptureOutcome::Submitted`].
     pub fn complete_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
-        if let Some(denied) = self.revoke_if_stale(id) {
-            return denied;
-        }
-        match self.sink.complete(id) {
+        match self.sink.complete(id, &|source, epochs| {
+            self.gate
+                .recheck(source, epochs)
+                .map_err(DenyReason::gap_reason)
+        }) {
             DrainResult::Committed => CaptureOutcome::Submitted(id.clone()),
-            DrainResult::Revoked => CaptureOutcome::Gap(GapReason::Paused),
+            DrainResult::Revoked(reason) => CaptureOutcome::Gap(reason),
+            DrainResult::WriteFailed => CaptureOutcome::WriteFailed(id.clone()),
             DrainResult::Absent => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
-        }
-    }
-
-    pub fn fail_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
-        if let Some(denied) = self.revoke_if_stale(id) {
-            return denied;
-        }
-        match self.sink.fail(id) {
-            FailResult::WriteFailed => CaptureOutcome::WriteFailed(id.clone()),
-            FailResult::Revoked => CaptureOutcome::Gap(GapReason::Paused),
-            FailResult::Absent => CaptureOutcome::Gap(GapReason::AdapterUnavailable),
-        }
-    }
-
-    /// Retry a `write_failed` submission under the same `submission_id`.
-    pub fn retry_write(&mut self, id: &SubmissionId) -> CaptureOutcome {
-        if let Some((source, epochs)) = self.sink.retryable(id)
-            && let Err(reason) = self.gate.recheck(&source, epochs)
-        {
-            self.sink.drop_retry(id);
-            return CaptureOutcome::Gap(reason.gap_reason());
-        }
-        match self.sink.retry(id) {
-            Ok(SubmitResult::Committed(id)) => CaptureOutcome::Submitted(id),
-            Ok(SubmitResult::Accepted(id)) => CaptureOutcome::Accepted(id),
-            Err(GapReason::StorageBlocked) => CaptureOutcome::WriteFailed(id.clone()),
-            Err(reason) => CaptureOutcome::Gap(reason),
         }
     }
 
@@ -469,21 +490,17 @@ impl CaptureRuntime {
             return Err(DenyReason::SessionUnverified);
         }
         self.gate.resume()?;
-        self.sink
-            .persist_resume()
-            .map_err(|_| DenyReason::StorageBlocked)?;
+        if self.sink.persist_resume().is_err() {
+            let epoch = self.gate.pause();
+            self.sink.request_revoke_at_or_below(epoch);
+            self.pause = PauseState::Failed {
+                epoch,
+                reason: PauseFailure::SinkFailed,
+            };
+            return Err(DenyReason::StorageBlocked);
+        }
         self.pause = PauseState::Running;
         Ok(())
-    }
-
-    fn revoke_if_stale(&mut self, id: &SubmissionId) -> Option<CaptureOutcome> {
-        if let Some((source, epochs)) = self.sink.pending(id)
-            && let Err(reason) = self.gate.recheck(&source, epochs)
-        {
-            self.sink.abort(id);
-            return Some(CaptureOutcome::Gap(reason.gap_reason()));
-        }
-        None
     }
 
     fn finish(
@@ -521,38 +538,49 @@ impl CaptureRuntime {
         let keyed_digest = payload_digest(&workspace, modality, encoding, &bytes);
         let monotonic_end_ns = self.gate.now_ns().max(monotonic_start_ns.saturating_add(1));
         let wall_end_ns = wall_now_ns().max(wall_start_ns.saturating_add(1));
-        let result = self.sink.submit(Submission {
-            id: id.clone(),
-            workspace,
-            source: ticket.source().clone(),
-            identity: ticket.identity().clone(),
-            epochs: ticket.epochs(),
-            grants: ticket.grants().to_vec(),
-            retention: ticket.allowance().retention_class(),
-            device: DeviceId::parse(SYNTHETIC_DEVICE).expect("fixture device"),
-            boot: BootId::parse(SYNTHETIC_BOOT).expect("fixture boot"),
-            modality,
-            encoding,
-            projection_version,
-            keyed_digest,
-            wall_start_utc: wall_utc(wall_start_ns),
-            wall_end_utc: wall_utc(wall_end_ns),
-            monotonic_start_ns,
-            monotonic_end_ns,
-            bytes,
-            image,
-        });
+        let result = self.sink.submit(
+            Submission {
+                id: id.clone(),
+                workspace,
+                source: ticket.source().clone(),
+                identity: ticket.identity().clone(),
+                epochs: ticket.epochs(),
+                grants: ticket.grants().to_vec(),
+                retention: ticket.allowance().retention_class(),
+                device: DeviceId::parse(SYNTHETIC_DEVICE).expect("fixture device"),
+                boot: BootId::parse(SYNTHETIC_BOOT).expect("fixture boot"),
+                modality,
+                encoding,
+                projection_version,
+                keyed_digest,
+                wall_start_utc: wall_utc(wall_start_ns),
+                wall_end_utc: wall_utc(wall_end_ns),
+                monotonic_start_ns,
+                monotonic_end_ns,
+                bytes,
+                image,
+            },
+            &|source, epochs| {
+                self.gate
+                    .recheck(source, epochs)
+                    .map_err(DenyReason::gap_reason)
+            },
+        );
         self.release(reserved);
         match result {
             Ok(SubmitResult::Committed(id)) => CaptureOutcome::Submitted(id),
             Ok(SubmitResult::Accepted(id)) => CaptureOutcome::Accepted(id),
-            Err(_) => CaptureOutcome::WriteFailed(id),
+            Err(GapReason::StorageBlocked) => CaptureOutcome::WriteFailed(id),
+            Err(reason) => CaptureOutcome::Gap(reason),
         }
     }
 
     fn can_start(&mut self, source: &SourceId, want: Want, reserved: usize) -> bool {
-        self.sink
-            .drop_stale_retries(|source, epochs| self.gate.recheck(source, epochs).is_ok());
+        self.sink.drop_stale_retries(&|source, epochs| {
+            self.gate
+                .recheck(source, epochs)
+                .map_err(DenyReason::gap_reason)
+        });
         if self.held.is_some() || self.sink.has_in_flight(source) {
             return false;
         }

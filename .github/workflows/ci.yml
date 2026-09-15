@@ -63,6 +63,8 @@ jobs:
           shared-key: fatfish-test
       - name: Timing start
         run: echo "test_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build SQLCipher test fixture
+        run: sh scripts/build-sqlcipher-test.sh
       - name: cargo test
         run: cargo test --locked
       - name: Timing end

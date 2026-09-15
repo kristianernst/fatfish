@@ -1,0 +1,114 @@
+use serde::Serialize;
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::policy::epoch::Epochs;
+use crate::policy::ids::{
+    BootId, DeviceId, GapReason, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+};
+
+pub struct Payload {
+    pub modality: Modality,
+    pub encoding: String,
+    pub projection_version: String,
+    pub keyed_digest: [u8; 32],
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+
+pub struct JournalSubmission {
+    pub id: SubmissionId,
+    pub workspace: WorkspaceId,
+    pub source: SourceId,
+    pub epochs: Epochs,
+    pub device: DeviceId,
+    pub boot: BootId,
+    pub wall_start_utc: String,
+    pub wall_end_utc: String,
+    pub monotonic_start_ns: u64,
+    pub monotonic_end_ns: u64,
+    pub retention: RetentionClass,
+    pub metadata: Value,
+    pub payloads: Vec<Payload>,
+}
+
+impl JournalSubmission {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.payloads.iter().map(|p| p.bytes.len()).sum()
+    }
+}
+impl Drop for JournalSubmission {
+    fn drop(&mut self) {
+        erase_json(&mut self.metadata);
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Acceptance {
+    Accepted(SubmissionId),
+    Terminal(Outcome),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Committed {
+        observation_id: String,
+        device_sequence: u64,
+    },
+    RejectedBeforeAccept(GapReason),
+    Superseded {
+        observation_id: String,
+    },
+    RevokedInFlight(GapReason),
+    WriteFailed,
+}
+
+pub enum Forget {
+    Period {
+        workspace: WorkspaceId,
+        start_utc: String,
+        end_utc: String,
+    },
+    Source {
+        workspace: WorkspaceId,
+        source: SourceId,
+    },
+    Workspace(WorkspaceId),
+    All,
+}
+
+#[derive(Serialize)]
+pub struct Inspection {
+    pub observations: u64,
+    pub text_payloads: u64,
+    pub image_payloads: u64,
+    pub text_bytes: u64,
+    pub image_bytes: u64,
+    pub oldest_evidence_utc: Option<String>,
+    pub directory_bytes: u64,
+    pub cleanup_pending: bool,
+    pub paused: bool,
+}
+
+/// In-memory inspector result. No Debug/Serialize: content never becomes a log.
+pub struct Record {
+    pub envelope: Value,
+    pub text: Option<Zeroizing<String>>,
+    pub text_availability: &'static str,
+    pub image_availability: &'static str,
+}
+impl Drop for Record {
+    fn drop(&mut self) {
+        erase_json(&mut self.envelope);
+    }
+}
+
+pub(crate) struct SensitiveJson(pub Value);
+impl Drop for SensitiveJson {
+    fn drop(&mut self) {
+        erase_json(&mut self.0);
+    }
+}
+
+pub(crate) fn erase_json(value: &mut Value) {
+    super::schema::zeroize_json(value);
+}

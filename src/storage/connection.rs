@@ -1,0 +1,524 @@
+use super::{BUILD, StorageProbe};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs;
+use std::path::Path;
+use std::rc::Rc;
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+type Close = unsafe extern "C" fn(*mut c_void) -> c_int;
+type Prepare = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    c_int,
+    *mut *mut c_void,
+    *mut *const c_char,
+) -> c_int;
+type Step = unsafe extern "C" fn(*mut c_void) -> c_int;
+type Finalize = unsafe extern "C" fn(*mut c_void) -> c_int;
+type Count = unsafe extern "C" fn(*mut c_void) -> c_int;
+type ColumnType = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type Text = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
+type Blob = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void;
+type Bytes = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type Integer = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
+type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
+type BindText = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, Destructor) -> c_int;
+type BindBlob = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, Destructor) -> c_int;
+type BindInteger = unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
+type Key = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
+type Limit = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
+
+struct Library(*mut c_void);
+
+impl Library {
+    fn open(path: &Path) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err("absolute_library_path_required".into());
+        }
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "invalid_path")?;
+        // SAFETY: NUL-terminated path; RTLD_LOCAL keeps the exports local.
+        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err("library_unavailable".into());
+        }
+        Ok(Self(handle))
+    }
+
+    // T must match the C signature named by symbol. The owning library must
+    // outlive all uses of the returned function pointer.
+    unsafe fn symbol<T: Copy>(&self, name: &CStr) -> Result<T, String> {
+        // SAFETY: live dlopen handle and a NUL-terminated symbol name.
+        let pointer = unsafe { libc::dlsym(self.0, name.as_ptr()) };
+        if pointer.is_null() {
+            return Err("missing_sqlite_symbol".into());
+        }
+        assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&pointer));
+        // SAFETY: caller supplies the exact C function signature.
+        Ok(unsafe { std::mem::transmute_copy(&pointer) })
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: the final Rc is gone; no connection or statement uses exports.
+        unsafe { libc::dlclose(self.0) };
+    }
+}
+
+pub(super) struct SqlCipher {
+    open: Open,
+    close: Close,
+    prepare: Prepare,
+    step: Step,
+    finalize: Finalize,
+    columns: Count,
+    column_type: ColumnType,
+    text: Text,
+    blob: Blob,
+    bytes: Bytes,
+    integer: Integer,
+    parameters: Count,
+    bind_text: BindText,
+    bind_blob: BindBlob,
+    bind_integer: BindInteger,
+    limit: Limit,
+    pub(super) key: Option<Key>,
+    _library: Library,
+}
+
+impl SqlCipher {
+    pub(super) fn load(path: &Path) -> Result<Rc<Self>, String> {
+        let library = Library::open(path)?;
+        // SAFETY: signatures match sqlite3.h; the Rc-owned Library outlives them.
+        unsafe {
+            Ok(Rc::new(Self {
+                open: library.symbol(c"sqlite3_open_v2")?,
+                close: library.symbol(c"sqlite3_close")?,
+                prepare: library.symbol(c"sqlite3_prepare_v2")?,
+                step: library.symbol(c"sqlite3_step")?,
+                finalize: library.symbol(c"sqlite3_finalize")?,
+                columns: library.symbol(c"sqlite3_column_count")?,
+                column_type: library.symbol(c"sqlite3_column_type")?,
+                text: library.symbol(c"sqlite3_column_text")?,
+                blob: library.symbol(c"sqlite3_column_blob")?,
+                bytes: library.symbol(c"sqlite3_column_bytes")?,
+                integer: library.symbol(c"sqlite3_column_int64")?,
+                parameters: library.symbol(c"sqlite3_bind_parameter_count")?,
+                bind_text: library.symbol(c"sqlite3_bind_text")?,
+                bind_blob: library.symbol(c"sqlite3_bind_blob")?,
+                bind_integer: library.symbol(c"sqlite3_bind_int64")?,
+                limit: library.symbol(c"sqlite3_limit")?,
+                key: library.symbol(c"sqlite3_key").ok(),
+                _library: library,
+            }))
+        }
+    }
+
+    pub(super) fn connection(
+        self: &Rc<Self>,
+        path: &Path,
+        readonly: bool,
+    ) -> Result<Connection, String> {
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "invalid_path")?;
+        let mut handle = std::ptr::null_mut();
+        // SQLITE_OPEN_NOFOLLOW, no URI or CREATE. Disk files are reserved first.
+        let flags = (if readonly { 1 } else { 2 }) | 0x0100_0000;
+        // SAFETY: valid strings/out pointer; Rc confines use to the owning thread.
+        let status = unsafe { (self.open)(path.as_ptr(), &mut handle, flags, std::ptr::null()) };
+        if handle.is_null() {
+            return Err(format!("sqlite_open_{}", status & 255));
+        }
+        let connection = Connection {
+            api: Rc::clone(self),
+            handle,
+        };
+        if status != 0 {
+            return Err(format!("sqlite_open_{}", status & 255));
+        }
+        // SAFETY: a live connection; sqlite3_limit accepts these documented ids.
+        unsafe {
+            (self.limit)(handle, 0, 8 * 1024 * 1024); // encoded row / value length
+            (self.limit)(handle, 1, MAX_TEXT_BYTES as c_int); // SQL length
+            (self.limit)(handle, 2, 32); // columns
+            (self.limit)(handle, 7, 0); // attached databases
+            (self.limit)(handle, 9, 128); // bound parameters
+        }
+        Ok(connection)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Param<'a> {
+    Text(&'a str),
+    Blob(&'a [u8]),
+    Integer(i64),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Cell {
+    Text(String),
+    Blob(Vec<u8>),
+    Integer(i64),
+    Null,
+}
+
+impl std::fmt::Debug for Cell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Text(_) => "Text(<redacted>)",
+            Self::Blob(_) => "Blob(<redacted>)",
+            Self::Integer(_) => "Integer(<redacted>)",
+            Self::Null => "Null",
+        })
+    }
+}
+
+impl Zeroize for Cell {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Text(text) => text.zeroize(),
+            Self::Blob(bytes) => bytes.zeroize(),
+            Self::Integer(value) => value.zeroize(),
+            Self::Null => (),
+        }
+    }
+}
+
+pub(crate) struct Connection {
+    api: Rc<SqlCipher>,
+    handle: *mut c_void,
+}
+
+impl Connection {
+    pub(super) fn key(&self, key: &[u8]) -> Result<(), String> {
+        if key.len() != 32 {
+            return Err("key_must_be_32_bytes".into());
+        }
+        let apply = self.api.key.ok_or("not_sqlcipher")?;
+        // SAFETY: SQLCipher copies this live borrowed key during the call.
+        let status = unsafe { apply(self.handle, key.as_ptr().cast(), key.len() as c_int) };
+        if status != 0 {
+            return Err(format!("key_status_{}", status & 255));
+        }
+        Ok(())
+    }
+
+    fn prepare<'a>(&'a self, sql: &str, params: &'a [Param<'a>]) -> Result<Statement<'a>, String> {
+        if sql.len() > MAX_TEXT_BYTES {
+            return Err("sql_limit".into());
+        }
+        let sql = CString::new(sql).map_err(|_| "invalid_sql")?;
+        let mut handle = std::ptr::null_mut();
+        let mut tail = std::ptr::null();
+        // SAFETY: live connection, valid SQL string and initialized out pointers.
+        let status =
+            unsafe { (self.api.prepare)(self.handle, sql.as_ptr(), -1, &mut handle, &mut tail) };
+        let statement = Statement {
+            api: &self.api,
+            handle,
+            _params: params,
+        };
+        if status != 0 || handle.is_null() {
+            return Err(format!("sqlite_query_{}", status & 255));
+        }
+        if !tail.is_null() {
+            // SAFETY: tail is within the still-live NUL-terminated SQL string.
+            let remaining = unsafe { CStr::from_ptr(tail) }.to_bytes();
+            if !remaining.iter().all(u8::is_ascii_whitespace) {
+                return Err("multiple_sql_statements".into());
+            }
+        }
+        // SAFETY: the prepared statement is live.
+        if unsafe { (self.api.parameters)(handle) } as usize != params.len() {
+            return Err("parameter_count".into());
+        }
+        for (offset, param) in params.iter().enumerate() {
+            let index = offset as c_int + 1;
+            // SAFETY: each index exists. SQLITE_STATIC (None) is safe because
+            // Statement borrows params until after sqlite3_finalize in Drop.
+            let status = unsafe {
+                match param {
+                    Param::Text(text) if text.len() <= MAX_TEXT_BYTES => (self.api.bind_text)(
+                        handle,
+                        index,
+                        text.as_ptr().cast(),
+                        text.len() as c_int,
+                        None,
+                    ),
+                    Param::Blob(bytes) if bytes.len() <= MAX_BLOB_BYTES => (self.api.bind_blob)(
+                        handle,
+                        index,
+                        bytes.as_ptr().cast(),
+                        bytes.len() as c_int,
+                        None,
+                    ),
+                    Param::Integer(value) => (self.api.bind_integer)(handle, index, *value),
+                    _ => return Err("parameter_limit".into()),
+                }
+            };
+            if status != 0 {
+                return Err(format!("sqlite_bind_{}", status & 255));
+            }
+        }
+        Ok(statement)
+    }
+
+    pub(crate) fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<(), String> {
+        self.query(sql, params).map(|mut rows| rows.zeroize())
+    }
+
+    pub(crate) fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Vec<Cell>>, String> {
+        let statement = self.prepare(sql, params)?;
+        let mut rows = Zeroizing::new(Vec::new());
+        let mut total_bytes = 0;
+        loop {
+            // SAFETY: initialized statement stays live until Drop.
+            match unsafe { (self.api.step)(statement.handle) } {
+                101 => return Ok(std::mem::take(&mut *rows)),
+                100 => {
+                    if rows.len() >= 1000 {
+                        return Err("row_limit".into());
+                    }
+                    // SAFETY: sqlite3_step returned SQLITE_ROW.
+                    let count = unsafe { (self.api.columns)(statement.handle) };
+                    if !(0..=32).contains(&count) {
+                        return Err("column_limit".into());
+                    }
+                    let mut row = Zeroizing::new(Vec::new());
+                    for column in 0..count {
+                        // SAFETY: valid column index; each SQLite-owned value is
+                        // copied before the next step/finalize invalidates it.
+                        let cell = unsafe {
+                            match (self.api.column_type)(statement.handle, column) {
+                                1 => Cell::Integer((self.api.integer)(statement.handle, column)),
+                                5 => Cell::Null,
+                                kind @ (3 | 4) => {
+                                    let pointer = if kind == 3 {
+                                        (self.api.text)(statement.handle, column)
+                                    } else {
+                                        (self.api.blob)(statement.handle, column).cast()
+                                    };
+                                    let len = (self.api.bytes)(statement.handle, column);
+                                    let limit = if kind == 3 {
+                                        MAX_TEXT_BYTES
+                                    } else {
+                                        MAX_BLOB_BYTES
+                                    };
+                                    if len < 0 || len as usize > limit {
+                                        return Err("value_limit".into());
+                                    }
+                                    total_bytes += len as usize;
+                                    if total_bytes > MAX_RESULT_BYTES {
+                                        return Err("result_limit".into());
+                                    }
+                                    let bytes = if len == 0 {
+                                        &[]
+                                    } else if pointer.is_null() {
+                                        return Err("sqlite_value_unavailable".into());
+                                    } else {
+                                        std::slice::from_raw_parts(pointer, len as usize)
+                                    };
+                                    if kind == 3 {
+                                        Cell::Text(
+                                            std::str::from_utf8(bytes)
+                                                .map_err(|_| "invalid_stored_utf8")?
+                                                .to_owned(),
+                                        )
+                                    } else {
+                                        Cell::Blob(bytes.to_vec())
+                                    }
+                                }
+                                _ => return Err("unsupported_sqlite_type".into()),
+                            }
+                        };
+                        row.push(cell);
+                    }
+                    rows.push(std::mem::take(&mut *row));
+                }
+                code => return Err(format!("sqlite_query_{}", code & 255)),
+            }
+        }
+    }
+
+    pub(crate) fn scalar(&self, sql: &str, params: &[Param<'_>]) -> Result<Cell, String> {
+        let mut rows = Zeroizing::new(self.query(sql, params)?);
+        if rows.is_empty() {
+            return Ok(Cell::Null);
+        }
+        if rows.len() != 1 || rows[0].len() != 1 {
+            return Err("scalar_shape".into());
+        }
+        Ok(rows.remove(0).remove(0))
+    }
+
+    pub(super) fn scalar_text(&self, sql: &str) -> Result<String, String> {
+        match self.scalar(sql, &[])? {
+            Cell::Text(text) => Ok(text),
+            Cell::Integer(value) => Ok(value.to_string()),
+            Cell::Null => Ok(String::new()),
+            Cell::Blob(mut bytes) => {
+                bytes.zeroize();
+                Err("unexpected_blob".into())
+            }
+        }
+    }
+
+    fn configure(&self, readonly: bool) -> Result<(), String> {
+        for sql in [
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA secure_delete=ON",
+            "PRAGMA foreign_keys=ON",
+            "PRAGMA cache_size=-2048",
+            "PRAGMA mmap_size=0",
+            "PRAGMA synchronous=FULL",
+            "PRAGMA busy_timeout=0",
+        ] {
+            self.execute(sql, &[])?;
+        }
+        if readonly {
+            self.execute("PRAGMA query_only=ON", &[])?;
+        } else {
+            self.execute("PRAGMA max_page_count=2097152", &[])?;
+            self.execute("PRAGMA journal_mode=WAL", &[])?;
+            self.execute("PRAGMA wal_autocheckpoint=0", &[])?;
+        }
+        if self.scalar_text("PRAGMA temp_store")? != "2"
+            || self.scalar_text("PRAGMA secure_delete")? != "1"
+            || self.scalar_text("PRAGMA foreign_keys")? != "1"
+            || self.scalar_text("PRAGMA synchronous")? != "2"
+            || self.scalar_text("PRAGMA journal_mode")? != "wal"
+        {
+            return Err("unsafe_runtime_settings".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // SAFETY: all statements finalized before this connection's Rc drops.
+        unsafe { (self.api.close)(self.handle) };
+    }
+}
+
+struct Statement<'a> {
+    api: &'a SqlCipher,
+    handle: *mut c_void,
+    _params: &'a [Param<'a>],
+}
+
+impl Drop for Statement<'_> {
+    fn drop(&mut self) {
+        // SAFETY: live statement or NULL (permitted); bound params remain live.
+        unsafe { (self.api.finalize)(self.handle) };
+    }
+}
+
+pub(crate) struct VerifiedCipher {
+    pub(super) api: Rc<SqlCipher>,
+}
+
+impl VerifiedCipher {
+    pub(crate) fn load(path: &Path) -> Result<Self, String> {
+        let pin = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
+        Self::load_pinned(path, &pin)
+    }
+
+    fn load_pinned(path: &Path, pin: &Value) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err("absolute_library_path_required".into());
+        }
+        let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        let hash = StorageProbe::digest_hex(&fs::read(path).map_err(|_| "library_unavailable")?);
+        if pin["artifacts"][&platform]["sha256"].as_str() != Some(hash.as_str()) {
+            return Err("sqlcipher_build_not_verified".into());
+        }
+        let api = SqlCipher::load(path)?;
+        let manifest = StorageProbe::inspect_loaded(path, &api, pin)?;
+        if manifest["storage_test_eligible"] != true {
+            return Err("sqlcipher_build_not_verified".into());
+        }
+        Ok(Self { api })
+    }
+
+    pub(crate) fn open(
+        &self,
+        path: &Path,
+        key: &[u8],
+        readonly: bool,
+    ) -> Result<Connection, String> {
+        if key.len() != 32 {
+            return Err("key_must_be_32_bytes".into());
+        }
+        if !path.is_absolute()
+            || !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        {
+            return Err("reserved_database_required".into());
+        }
+        let connection = self.api.connection(path, readonly)?;
+        connection.key(key)?;
+        // Authenticate an existing store before any journal-setting writes.
+        connection.scalar("SELECT count(*) FROM sqlite_schema", &[])?;
+        connection.configure(readonly)?;
+        Ok(connection)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fixture() -> Result<Self, String> {
+        let path = std::env::var_os("FATFISH_SQLCIPHER_TEST_MANIFEST")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test/manifest.json")
+            });
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(path).map_err(|_| "sqlcipher_test_fixture_not_built")?,
+        )
+        .map_err(|_| "invalid_test_manifest")?;
+        let (library, pin) = Self::test_pin(&manifest)?;
+        Self::load_pinned(Path::new(&library), &pin)
+    }
+
+    #[cfg(test)]
+    fn test_pin(manifest: &Value) -> Result<(String, Value), String> {
+        let mut pin: Value = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
+        let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        let provider = match std::env::consts::OS {
+            "macos" => "commoncrypto",
+            "linux" => "openssl",
+            _ => return Err("unsupported_test_host".into()),
+        };
+        let source = json!({"candidate_version":pin["candidate_version"], "commit":pin["commit"], "tarball_sha256":pin["tarball_sha256"], "sqlite_source_id":pin["sqlite_source_id"]});
+        pin["required_compile_options"]
+            .as_array_mut()
+            .ok_or("invalid_build_manifest")?
+            .push(json!("ENABLE_DBPAGE_VTAB"));
+        if manifest["kind"] != "sqlcipher_test_fixture"
+            || manifest["release_approved"] != false
+            || manifest["source"] != source
+            || manifest["platform"] != platform
+            || manifest["required_compile_options"] != pin["required_compile_options"]
+            || manifest["artifact"]["crypto_provider"] != provider
+            || manifest["artifact"]["crypto_provider_version"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            return Err("invalid_test_build_identity".into());
+        }
+        let library = manifest["artifact"]["path"]
+            .as_str()
+            .ok_or("invalid_test_artifact")?
+            .to_owned();
+        pin["artifacts"][platform] = manifest["artifact"].clone();
+        Ok((library, pin))
+    }
+}
+
+#[cfg(test)]
+mod tests;

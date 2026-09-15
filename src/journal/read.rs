@@ -1,0 +1,255 @@
+use super::*;
+
+impl Journal {
+    pub fn inspect(&self, workspace: &WorkspaceId) -> Result<Inspection, String> {
+        let now = canonical(&now_utc())?;
+        let params = [Param::Text(workspace.as_str()), Param::Text(&now)];
+        let oldest = self.db.scalar("SELECT min(o.wall_start_utc) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2)", &params)?;
+        let mut report=Inspection {
+            observations: integer(self.db.scalar("SELECT count(*) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2",&params)?)? as u64,
+            text_payloads: 0,
+            image_payloads: 0,
+            text_bytes: 0,
+            image_bytes: 0,
+            oldest_evidence_utc: match oldest {
+                Cell::Text(s) => Some(s),
+                _ => None,
+            },
+            directory_bytes: directory_bytes(&self.directory)?,
+            cleanup_pending: self.db.scalar(
+                "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
+                &[],
+            )? != Cell::Integer(0),
+            paused: self.paused,
+        };
+        let rows=self.db.query("SELECT modality,count(*),sum(encoded_bytes) FROM payloads p WHERE workspace_id=?1 AND EXISTS(SELECT 1 FROM observation_payloads r JOIN observation_expiry e USING(observation_id) WHERE r.payload_id=p.payload_id AND r.expires_at_utc>?2 AND e.expires_at_utc>?2) GROUP BY modality",&params)?;
+        for row in rows {
+            let count = integer(row[1].clone())? as u64;
+            let bytes = integer(row[2].clone())? as u64;
+            match text(&row[0])? {
+                "text" => {
+                    report.text_payloads = count;
+                    report.text_bytes = bytes;
+                }
+                "image" => {
+                    report.image_payloads = count;
+                    report.image_bytes = bytes;
+                }
+                _ => return Err("journal_modality_invalid".into()),
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn timeline(&self, workspace: &WorkspaceId, limit: usize) -> Result<Vec<Record>, String> {
+        let rows=Zeroizing::new(self.db.query("SELECT envelope_json FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 ORDER BY o.device_sequence DESC LIMIT ?2", &[Param::Text(workspace.as_str()),Param::Integer(read_limit(limit)?),Param::Text(&canonical(&now_utc())?)])?);
+        rows.iter()
+            .map(|row| self.read_record(workspace, text(&row[0])?))
+            .collect()
+    }
+
+    pub fn search(
+        &self,
+        workspace: &WorkspaceId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Record>, String> {
+        let query = keyword_query(query)?;
+        let rows=Zeroizing::new(self.db.query("SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?4 AND e.expires_at_utc>?4 ORDER BY o.device_sequence DESC LIMIT ?3", &[Param::Text(&query),Param::Text(workspace.as_str()),Param::Integer(read_limit(limit)?),Param::Text(&canonical(&now_utc())?)])?);
+        rows.iter()
+            .map(|row| self.read_record(workspace, text(&row[0])?))
+            .collect()
+    }
+
+    fn read_record(&self, workspace: &WorkspaceId, encoded: &str) -> Result<Record, String> {
+        let mut envelope = model::SensitiveJson(
+            serde_json::from_str(encoded).map_err(|_| "journal_envelope_invalid")?,
+        );
+        let id = envelope.0["observation_id"]
+            .as_str()
+            .ok_or("journal_envelope_invalid")?;
+        let mut rows=Zeroizing::new(self.db.query("SELECT p.modality,p.data FROM observation_payloads r JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3", &[Param::Text(id),Param::Text(workspace.as_str()),Param::Text(&canonical(&now_utc())?)])?);
+        let historical = |kind: &str| {
+            if envelope.0["representations"]
+                .as_array()
+                .is_some_and(|rs| rs.iter().any(|r| r["kind"] == kind))
+            {
+                "expired"
+            } else {
+                "unavailable"
+            }
+        };
+        let mut record = Record {
+            text_availability: historical("text"),
+            image_availability: historical("image"),
+            envelope: envelope.0.take(),
+            text: None,
+        };
+        for row in rows.iter_mut() {
+            match text(&row[0])? {
+                "text" => {
+                    let Cell::Blob(bytes) = &mut row[1] else {
+                        return Err("journal_payload_type".into());
+                    };
+                    let bytes = Zeroizing::new(std::mem::take(bytes));
+                    record.text =
+                        Some(schema::text_body(&bytes).map_err(|_| "journal_payload_invalid")?);
+                    record.text_availability = "retained";
+                }
+                "image" => {
+                    record.image_availability = "retained";
+                    if let Cell::Blob(bytes) = &mut row[1] {
+                        bytes.zeroize();
+                    }
+                }
+                _ => return Err("journal_payload_type".into()),
+            }
+        }
+        Ok(record)
+    }
+
+    pub fn preview_forget(&self, scope: &Forget) -> Result<u64, String> {
+        let (predicate, values) = forget_predicate(scope)?;
+        let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
+        Ok(integer(self.db.scalar(
+            &format!("SELECT count(*) FROM observations WHERE {predicate}"),
+            &params,
+        )?)? as u64)
+    }
+
+    /// The control owner revokes live leases before this removes any history.
+    /// Cancelled work is reported once through `take_outcomes` or completion,
+    /// including when deletion fails after authority was revoked.
+    pub fn forget(
+        &mut self,
+        scope: &Forget,
+        invalidate: impl FnOnce() -> Result<(), GapReason>,
+    ) -> Result<u64, String> {
+        let count = self.preview_forget(scope)?;
+        let (predicate, values) = forget_predicate(scope)?;
+        invalidate().map_err(|_| "forget_authority_not_revoked")?;
+        let cancelled = self.revoke_pending(GapReason::SourceChanged, |_| true);
+        self.outcomes.extend(cancelled);
+        let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
+        transaction(&self.db, || {
+            self.db.execute(
+                &format!("DELETE FROM observations WHERE {predicate}"),
+                &params,
+            )?;
+            if matches!(scope, Forget::All) {
+                self.db.execute("DELETE FROM coverage_gaps", &[])?;
+            }
+            self.collect_orphans()
+        })?;
+        // Logical deletion has committed even if an external reader pins the WAL.
+        let _ = self.checkpoint();
+        Ok(count)
+    }
+
+    pub fn expire(&mut self, now: &str) -> Result<(), String> {
+        let now = canonical(now)?;
+        let gaps_before = expiry(&now, -7)?;
+        let due=self.db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?2)",&[Param::Text(&now),Param::Text(&gaps_before)])?;
+        if due == Cell::Integer(0) {
+            return Ok(());
+        }
+        transaction(&self.db, || {
+            self.db.execute(
+                "DELETE FROM observation_payloads WHERE expires_at_utc<=?1",
+                &[Param::Text(&now)],
+            )?;
+            self.db.execute("DELETE FROM observations WHERE observation_id IN (SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1)", &[Param::Text(&now)])?;
+            self.db.execute(
+                "DELETE FROM coverage_gaps WHERE wall_end_utc<=?1",
+                &[Param::Text(&gaps_before)],
+            )?;
+            self.collect_orphans()
+        })?;
+        let _ = self.checkpoint();
+        Ok(())
+    }
+
+    fn collect_orphans(&self) -> Result<(), String> {
+        self.db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
+        self.db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
+        self.db.execute(
+            "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
+            &[],
+        )
+    }
+
+    pub fn checkpoint(&mut self) -> Result<bool, String> {
+        // Read APIs finalize their statements before returning; the application
+        // cannot hold an open reader across this control-priority checkpoint.
+        let rows = self.db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
+        let complete = rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0));
+        if complete {
+            self.db.execute(
+                "UPDATE journal_maintenance SET cleanup_pending=0 WHERE singleton=1",
+                &[],
+            )?;
+        }
+        Ok(complete)
+    }
+}
+
+fn read_limit(limit: usize) -> Result<i64, String> {
+    if (1..=100).contains(&limit) {
+        Ok(limit as i64)
+    } else {
+        Err("inspector_limit_invalid".into())
+    }
+}
+
+fn keyword_query(query: &str) -> Result<Zeroizing<String>, String> {
+    let terms: Vec<_> = query.split_whitespace().collect();
+    if query.len() > 512
+        || terms.is_empty()
+        || terms.len() > 8
+        || query.chars().any(char::is_control)
+    {
+        return Err("inspector_query_invalid".into());
+    }
+    // Every term is a quoted FTS phrase; operators and quotes remain inert input.
+    let mut expression = Zeroizing::new(String::new());
+    for term in terms {
+        if !expression.is_empty() {
+            expression.push_str(" AND ");
+        }
+        expression.push('"');
+        for ch in term.chars() {
+            expression.push(ch);
+            if ch == '"' {
+                expression.push(ch);
+            }
+        }
+        expression.push('"');
+    }
+    Ok(expression)
+}
+
+fn forget_predicate(scope: &Forget) -> Result<(&'static str, Vec<String>), String> {
+    Ok(match scope {
+        Forget::Period {
+            workspace,
+            start_utc,
+            end_utc,
+        } => {
+            let start = canonical(start_utc)?;
+            let end = canonical(end_utc)?;
+            if start >= end {
+                return Err("forget_time_range_invalid".into());
+            }
+            (
+                "workspace_id=?1 AND min(wall_start_utc,wall_end_utc)<?3 AND max(wall_start_utc,wall_end_utc)>=?2",
+                vec![workspace.as_str().into(), start, end],
+            )
+        }
+        Forget::Source { workspace, source } => (
+            "workspace_id=?1 AND source_id=?2",
+            vec![workspace.as_str().into(), source.as_str().into()],
+        ),
+        Forget::Workspace(workspace) => ("workspace_id=?1", vec![workspace.as_str().into()]),
+        Forget::All => ("1", vec![]),
+    })
+}

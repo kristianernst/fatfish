@@ -24,9 +24,15 @@ impl Cli {
             ["sqlcipher-exercise", library, directory] => {
                 Report::emit(StorageProbe::exercise_ephemeral(library, directory)?)
             }
+            ["journal-exercise", library, directory] => {
+                Report::emit(fatfish_spikes::journal::exercise(
+                    std::path::Path::new(library),
+                    std::path::Path::new(directory),
+                )?)
+            }
             [] | ["help"] | ["--help"] => {
                 println!(
-                    "FatFish M1.0 synthetic probes\n  cargo run -- fixtures\n  cargo run -- sqlcipher-inspect /absolute/library\n  cargo run -- sqlcipher-exercise /absolute/library /absolute/new/fixture-directory\n  scripts/build-sqlcipher.sh\n  scripts/build-probe.sh [signing identity]\nSee spikes/M1.0/README.md. There is no real-work recording command."
+                    "fatfish synthetic probes\n  cargo run -- fixtures\n  cargo run -- sqlcipher-inspect /absolute/library\n  cargo run -- sqlcipher-exercise /absolute/library /absolute/new/fixture-directory\n  cargo run -- journal-exercise /absolute/library /absolute/new/fixture-directory\n  scripts/build-sqlcipher.sh\n  scripts/build-probe.sh [signing identity]\nSee spikes/M1.0/README.md and docs/test-plans/m1.2-storage.md."
                 );
             }
             _ => return Err("unknown_command".into()),
