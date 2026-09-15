@@ -36,8 +36,8 @@ A ticket authorizes one read and expires.
 
 | Epoch | Changes on | Scope |
 |---|---|---|
-| `policy_epoch` | pause, resume, grant or revoke, policy activation, permission change | authority-wide |
-| `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment | one source |
+| `policy_epoch` | pause, resume, grant or revoke, policy activation, permission change, entering any blocking state | authority-wide |
+| `source_epoch` | activation, navigation or document change, window replacement, workspace reassignment, learning that this source is now excluded or can no longer be identified | one source |
 | `session_epoch` | any observed session transition, including apparent resume | authority-wide |
 
 Epochs are `u64` capped at `i64::MAX`. The journal stores all three in STRICT `INTEGER`
@@ -55,7 +55,54 @@ source in a new generation: the source epoch moves, which invalidates every tick
 issued for it. Both comparisons are structural, over parsed values; no identity is flattened
 into a delimited string that another identity could collide with.
 
-## 2. Admission
+## 2. The document the authority compiles
+
+The authority compiles one JSON document and either activates it whole or refuses it
+whole. That document is the authorization half of the owner's policy: version, enabled,
+grants, denies. The timing, queue, image cadence and retention knobs in
+`examples/policy.example.toml` are runtime and writer configuration rather than admission
+inputs, so they are not in it.
+
+The dispositions in that file — `unknown_source`, `unknown_session`, `private_browsing`,
+`native_browser_fallback` — have no field here either. The authority enforces all four
+unconditionally, so there is nothing to weaken and no document that can express weakening
+them.
+
+A grant names a selector, a workspace, and what it permits. Both capabilities default to
+off: absent `text` is no text, absent `images` is no images. A deny names a selector and
+nothing else, because a deny that can be argued with is not a deny.
+
+Path rules compare case in the direction that denies more. A deny matches either spelling of
+a case-varying path, because a case-insensitive volume opens `/atlas/PRIVATE/secret` and
+`/atlas/private/secret` as one file and canonicalization does not correct case; a grant
+matches only the spelling the owner wrote. The authority cannot ask the volume which rule
+applies, and §5.2 says the most restrictive applicable result wins, so it applies the
+restrictive answer to each side rather than guessing one rule for both.
+
+The commented `[[grants]]` block in `examples/policy.example.toml` is an illustration from
+the original handoff and not this document's shape: it writes the source as flat
+`source_kind`/`origin` fields where the compiled document takes a `selector` object. The
+caps in that file are authoritative and tested against; the grant block is not.
+
+| Refusal | Cause |
+|---|---|
+| `unsupported_version` | `schema_version` is read before the document is parsed, so a future vocabulary is refused as a version rather than misread as a malformed version 1 |
+| `malformed` | not JSON, missing a required field, carrying a field this build does not know, or carrying a value that does not parse at all — an unusable origin, a workspace label outside its pattern. The parser's own message is discarded: it can quote the value it rejected |
+| `duplicate_grant_id` | `authorization.grant_ids` would stop identifying which rule applied |
+| `invalid_rule` | a selector that parses but policy cannot compare: an unbounded identifier, or a path prefix that is relative or contains a traversal segment |
+| `grants_hard_exclusion` | a grant naming a built-in exclusion. The exclusion wins, and the document does not activate |
+| `automatic_visual_unavailable` | automatic visuals on a browser or editor selector. M1 does not ship them (§10.5), and silently downgrading the grant to reviewed would be a different permission than the owner wrote |
+
+A refusal leaves the previously active policy exactly as it was, epochs included. An
+authority that never had a valid policy still has none, and denies everything.
+
+The built-in exclusions are the §5.4 defaults: login and authorization surfaces, keychain,
+terminals, the recorder's own interface, and path-level secrets (`.env*`, `/.ssh/`,
+`/.aws/`, `/.gnupg/`, `/secrets/`). Path matching there is deliberately broad, because
+over-denial is the safe direction. They are a safeguard, not a catalogue of sensitive
+software.
+
+## 3. Admission
 
 The runtime asks for one modality of one source and gets exactly one answer.
 
@@ -66,7 +113,10 @@ Request { source_id, identity, want: Text | Image(Reviewed | AutomaticNative) }
 
 Evaluation follows §5.2 in order, and the first stop wins: global stop and session state,
 built-in exclusions, workspace assignment, identity validity, explicit deny rules, explicit
-allow rules, then modality restrictions. Where several grants match, the most restrictive
+allow rules, then modality restrictions. The OS permission checked at the global stop is the
+one the adapter uses for that request: Accessibility for native text, Screen Recording for
+any image. Browser and editor text do not require Accessibility; those adapters do not read
+through AX. Where several grants match, the most restrictive
 applicable result wins — capabilities are intersected, never unioned — and every grant that
 had to permit the read is named on the ticket, because `authorization.grant_ids` is an
 array. Grants that disagree about the workspace suppress the capture instead of picking one.
@@ -74,6 +124,24 @@ array. Grants that disagree about the workspace suppress the capture instead of 
 There is no metadata-only capability in M1.1. A request either yields an authorized read or
 a deny that the runtime records as a coarse gap; a candidate with no approved representation
 is a gap, not an empty observation (§12.3).
+
+Routing is decided before any rule is consulted (§8.3). Generic native capture of a
+recognized browser or of the reference editor is denied outright — not conditionally, and
+not only for text. §5.4 and §11 exclude `.env`, key material and secrets directories from
+every editor buffer, so a coarser adapter reading that window, by text or by whole-window
+screenshot, would read exactly what those rules exclude (INV-03, §10.5). Installing a finer
+adapter must never widen what a coarser one can reach, and the built-in exclusions do not
+become conditional on the policy happening to mention paths. A private browsing context is
+denied for the same reason it cannot be granted — there is no context in which it produces a
+persistable observation.
+
+These refusals run before the source is bound, so they leave no epoch behind to move. A
+refusal of a source the authority already knows therefore retires that source's generation
+explicitly. Finding out that a window has gone private, that an editor moved to an excluded
+file, or that a buffer no longer has a resource anyone can name are all blocking transitions
+for that source, and §6.1 revokes leases on those. A global `permission_missing` stop does
+the same when the presented identity is not the one last bound for that source: the outward
+reason stays `permission_missing`, but the previous generation still ends.
 
 A ticket carries a lease identity, the workspace, the source, the admitted source identity
 in full, the authorizing grants, the epoch triple observed at admission, an `Allowance`, and
@@ -103,7 +171,7 @@ evade the deny at the same time (§5.1).
 Queue depths and the 32 MiB aggregate candidate budget (§7.3) are the runtime's to enforce;
 overflow there is its own `queue_full` gap and never reaches admission.
 
-## 3. Spending a lease, and rechecking it
+## 4. Spending a lease, and rechecking it
 
 A read has two authority steps, and they are not the same step.
 
@@ -124,6 +192,11 @@ normalized source identity on the ticket.
 check after the read and projection, and the answer a late callback gets. Same test, minus
 the spend.
 
+The identity handed back must be the one the runtime just resolved for the thing it is about
+to read. Handing back the ticket's own identity makes the comparison a tautology, and the
+authority cannot tell the difference — an adapter cannot grant itself authority (§3.2), and
+this is one of the places where that is the runtime's obligation rather than a check.
+
 For an automatic capture the writer performs the final epoch check inside the commit
 transaction (`journal-handoff.md` §5), and the acquisition lease is still the thing being
 checked. A reviewed image is different: review may take up to a minute (§10.3), so the
@@ -140,7 +213,7 @@ a historical label. On restart, capture begins from a fresh admission cycle;
 `control_state.paused` is the one stored value that affects future capture and it can only
 deny.
 
-## 4. Pause
+## 5. Pause
 
 `pause()` is an ordering point, not a request. At that point the authority stops new
 acquisition and admission and invalidates outstanding authorization, in this order:
@@ -151,7 +224,9 @@ acquisition and admission and invalidates outstanding authorization, in this ord
 3. The runtime drains: work not yet admitted is discarded; an admitted operation either
    completes or aborts, and either way is accounted for; an acquisition in progress is
    cancelled where cancellation exists and otherwise allowed to deliver into a discard.
-4. The writer reports `quiesced(paused_epoch)` (`journal-handoff.md` §5).
+4. The writer reports `quiesced(paused_epoch)` (`journal-handoff.md` §5). That is the epoch
+   after the bump; `quiesced` is defined at-or-below, so it covers everything admitted
+   before the pause.
 5. The persisted pause flag commits, and the pause is acknowledged.
 
 The linearization point is the acknowledgment, not the click (§6.3). A commit that completed
@@ -175,7 +250,7 @@ source epoch 7 -> ticket issued -> pause acknowledged -> resume -> source epoch 
 
 The same holds without a resume: after the barrier, an epoch-7 ticket never validates again.
 
-## 5. Deny reasons
+## 6. Deny reasons
 
 `DenyReason` is the owner-facing distinction of §6.1 — paused by you, source excluded,
 permission missing, session not verified, storage unavailable — and the persisted gap keeps
@@ -195,7 +270,7 @@ only the coarse class.
 which owns the conditions that produce them. A gap record carries no title, URL, text or
 path, and a rejection code never echoes the value it rejected (§18).
 
-## 6. What this does not settle
+## 7. What this does not settle
 
 The enrollment flow that assigns a `source_id`, the policy editing and persistence path, the
 adapter registry of §8.4, scheduling and debouncing, the shape and expiry of the

@@ -2,12 +2,11 @@
 //! back. `contracts/policy-authority.md` states the semantics; this file states
 //! the shape.
 //!
-//! A [`Ticket`] has no constructor anywhere in this change: nothing can mint one
-//! yet. The authority that evaluates §5.2 and issues it lands next, inside
-//! `crate::policy`, and stays the only issuer. A ticket is never deserialized,
-//! never reconstructed from a stored row, never copied, and never widened after
-//! issue. It names the identity it was admitted for, so a read can prove it
-//! concerns the resource that was authorized rather than an adjacent one.
+//! [`Ticket::issue`] is callable only from inside `crate::policy`, and the
+//! authority is its only caller. A ticket is never deserialized, never
+//! reconstructed from a stored row, never copied, and never widened after issue.
+//! It names the identity it was admitted for, so a read can prove it concerns
+//! the resource that was authorized rather than an adjacent one.
 
 use super::epoch::Epochs;
 use super::identity::SourceIdentity;
@@ -73,6 +72,20 @@ pub enum Allowance {
 }
 
 impl Allowance {
+    fn for_want(want: Want) -> Self {
+        match want {
+            Want::Text => Allowance::Text {
+                max_utf8_bytes: MAX_TEXT_UTF8_BYTES,
+                max_structured_bytes: MAX_STRUCTURED_TEXT_BYTES,
+            },
+            Want::Image(mode) => Allowance::Image {
+                mode,
+                max_input_pixels: MAX_INPUT_PIXELS,
+                max_encoded_bytes: MAX_ENCODED_IMAGE_BYTES,
+            },
+        }
+    }
+
     pub fn modality(self) -> Modality {
         match self {
             Allowance::Text { .. } => Modality::Text,
@@ -107,6 +120,29 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// The only way a ticket comes into existence, callable only from inside
+    /// `crate::policy` and used only by the authority, after the §5.2
+    /// evaluation has already succeeded.
+    pub(super) fn issue(
+        lease: u64,
+        request: &Request<'_>,
+        workspace: WorkspaceId,
+        grants: Vec<GrantId>,
+        epochs: Epochs,
+        issued_ns: u64,
+    ) -> Self {
+        Self {
+            lease,
+            workspace,
+            source: request.source.clone(),
+            identity: request.identity.clone(),
+            grants,
+            epochs,
+            allowance: Allowance::for_want(request.want),
+            expires_ns: issued_ns.saturating_add(TICKET_TTL_NS),
+        }
+    }
+
     /// Identifies this one lease for the whole of its life. The authority uses
     /// it to tell a first read from a second one.
     pub fn lease(&self) -> u64 {
@@ -145,6 +181,10 @@ impl Ticket {
 
     pub fn is_expired(&self, now_ns: u64) -> bool {
         now_ns >= self.expires_ns
+    }
+
+    pub(super) fn expires_ns(&self) -> u64 {
+        self.expires_ns
     }
 }
 

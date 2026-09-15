@@ -19,6 +19,9 @@
 //!   Nothing new is invented here.
 
 pub mod admission;
+pub mod authority;
+pub mod clock;
+pub mod document;
 pub mod epoch;
 pub mod identity;
 pub mod ids;
