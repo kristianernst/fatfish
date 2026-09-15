@@ -6,8 +6,9 @@ use fatfish_spikes::policy::admission::{
 };
 use fatfish_spikes::policy::epoch::{PolicyEpoch, SourceEpoch};
 use fatfish_spikes::policy::identity::SourceIdentity;
-use fatfish_spikes::policy::ids::{GapReason, SourceId};
+use fatfish_spikes::policy::ids::{GapReason, Modality, SourceId};
 use fatfish_spikes::policy::scripted::ScriptedGate;
+use fatfish_spikes::runtime::sink::{IMAGE_ENCODING, IMAGE_PROJECTION, payload_digest};
 use fatfish_spikes::runtime::{
     CaptureOutcome, CaptureRuntime, MAX_CANDIDATE_BYTES, MAX_ENCODED_IMAGES, MAX_HINTS,
     MAX_TEXT_IN_FLIGHT, PauseFailure, PausePoll,
@@ -598,6 +599,28 @@ fn encoded_image_cap_is_separate_from_text() {
         runtime.capture(&source_n(0x20), &identity, Want::Text),
         CaptureOutcome::Accepted(_)
     ));
+}
+
+#[test]
+fn an_automatic_image_carries_payload_descriptors() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    match runtime.capture(
+        &source(),
+        &identity,
+        Want::Image(ImageCaptureMode::AutomaticNative),
+    ) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let row = &runtime.sink().retained()[0];
+    assert_eq!(row.identity, identity);
+    assert_eq!(row.encoding, IMAGE_ENCODING);
+    assert_eq!(row.projection_version, IMAGE_PROJECTION);
+    assert_eq!(
+        row.keyed_digest,
+        payload_digest(&row.workspace, Modality::Image, IMAGE_ENCODING, &row.bytes)
+    );
 }
 
 #[test]
