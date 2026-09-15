@@ -96,13 +96,27 @@ impl ScriptedGate {
     }
 
     /// Closes admission and retires the generation. The runtime drains against
-    /// the returned epoch; acknowledgment is not this call.
+    /// the returned epoch; acknowledgment is not this call. The prior session
+    /// verification does not survive; resume needs a fresh one (§4).
     pub fn pause(&mut self) -> PolicyEpoch {
         self.paused = true;
+        self.session_verified = false;
         if let Some(next) = self.policy_epoch.next() {
             self.policy_epoch = next;
         }
         self.policy_epoch
+    }
+
+    pub fn session_verified(&self) -> bool {
+        self.session_verified
+    }
+
+    /// A new session observation. Required after pause before [`Self::resume`].
+    pub fn verify_session(&mut self) {
+        self.session_verified = true;
+        if let Some(next) = self.session_epoch.next() {
+            self.session_epoch = next;
+        }
     }
 
     pub fn resume(&mut self) -> Result<(), DenyReason> {

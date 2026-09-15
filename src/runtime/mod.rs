@@ -84,6 +84,9 @@ impl CaptureRuntime {
         want: Want,
     ) -> CaptureOutcome {
         self.accounts.attempts += 1;
+        if self.held.is_some() {
+            return CaptureOutcome::Gap(GapReason::QueueFull);
+        }
         let ticket = match self.gate.admit(&Request {
             source,
             identity,

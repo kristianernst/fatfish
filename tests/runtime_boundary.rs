@@ -3,7 +3,7 @@
 use fatfish_spikes::policy::admission::{DenyReason, Want};
 use fatfish_spikes::policy::epoch::SourceEpoch;
 use fatfish_spikes::policy::identity::SourceIdentity;
-use fatfish_spikes::policy::ids::SourceId;
+use fatfish_spikes::policy::ids::{GapReason, SourceId};
 use fatfish_spikes::policy::scripted::ScriptedGate;
 use fatfish_spikes::runtime::{CaptureOutcome, CaptureRuntime};
 
@@ -121,6 +121,45 @@ fn an_expired_ticket_cannot_be_retained() {
         other => panic!("{other:?}"),
     }
     assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn a_second_hold_does_not_drop_the_first() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    runtime.adapter_mut().hold_next();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    runtime.adapter_mut().hold_next();
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::QueueFull) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+    match runtime.complete_held() {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.sink().count(), 1);
+}
+
+#[test]
+fn resume_needs_a_fresh_session() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    runtime.gate_mut().pause();
+    match runtime.gate_mut().resume() {
+        Err(DenyReason::SessionUnverified) => {}
+        other => panic!("{other:?}"),
+    }
+    runtime.gate_mut().verify_session();
+    runtime.gate_mut().resume().unwrap();
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
