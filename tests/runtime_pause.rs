@@ -413,6 +413,23 @@ fn a_source_already_in_flight_cannot_start_another_read() {
 }
 
 #[test]
+fn pause_is_not_recorded_as_queue_full() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Accepted(_)
+    ));
+    runtime.begin_pause();
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Denied(DenyReason::Paused) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.accounts().queue_full, 0);
+}
+
+#[test]
 fn encoded_image_cap_is_separate_from_text() {
     let identity = notes("w1");
     let mut runtime = ready(&identity);
