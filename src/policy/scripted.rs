@@ -210,6 +210,11 @@ impl ScriptedGate {
                 identity: identity.clone(),
             });
         if state.identity == *identity {
+            // A generation at the ceiling cannot be retired. Issuing under it
+            // would leave a ticket that pause-by-source-epoch cannot invalidate.
+            if state.epoch == SourceEpoch::MAX {
+                return Err(DenyReason::EpochExhausted);
+            }
             return Ok(state.epoch);
         }
         let Some(next) = state.epoch.next() else {

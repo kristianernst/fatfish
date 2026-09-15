@@ -1,6 +1,7 @@
 //! B1: the fake adapter crosses the policy boundary and nowhere else.
 
 use fatfish_spikes::policy::admission::{DenyReason, Want};
+use fatfish_spikes::policy::epoch::SourceEpoch;
 use fatfish_spikes::policy::identity::SourceIdentity;
 use fatfish_spikes::policy::ids::SourceId;
 use fatfish_spikes::policy::scripted::ScriptedGate;
@@ -119,5 +120,20 @@ fn an_expired_ticket_cannot_be_retained() {
         CaptureOutcome::Denied(DenyReason::TicketExpired) => {}
         other => panic!("{other:?}"),
     }
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn an_exhausted_source_epoch_cannot_be_admitted() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    runtime
+        .gate_mut()
+        .enroll(source(), identity.clone(), SourceEpoch::MAX);
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Denied(DenyReason::EpochExhausted) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
     assert!(runtime.sink().is_empty());
 }
