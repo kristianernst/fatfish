@@ -16,7 +16,7 @@ impl Journal {
                 _ => None,
             },
             directory_bytes: directory_bytes(&self.directory)?,
-            cleanup_pending: self.db.scalar(
+            cleanup_pending: self.maintenance_failed || self.db.scalar(
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
                 &[],
             )? != Cell::Integer(0),
@@ -141,12 +141,21 @@ impl Journal {
             }
             self.collect_orphans()
         })?;
+        if matches!(scope, Forget::All) {
+            self.pending_gaps.clear();
+        }
         // Logical deletion has committed even if an external reader pins the WAL.
         let _ = self.checkpoint();
         Ok(count)
     }
 
     pub fn expire(&mut self, now: &str) -> Result<(), String> {
+        let result = self.expire_inner(now);
+        self.maintenance_failed = result.is_err();
+        result
+    }
+
+    fn expire_inner(&mut self, now: &str) -> Result<(), String> {
         let now = canonical(now)?;
         let gaps_before = expiry(&now, -7)?;
         let due=self.db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?2)",&[Param::Text(&now),Param::Text(&gaps_before)])?;

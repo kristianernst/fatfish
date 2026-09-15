@@ -12,6 +12,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
 mod deletion;
+mod gaps;
 
 const CANARY: &str = "journalcanaryeightyseven";
 const DATE: &str = "2026-09-15T08:00:00.000000000Z";
@@ -554,6 +555,7 @@ fn missing_or_mismatched_scope_stays_a_source_rejection() {
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
     s.metadata["source"]["approved_label"] = json!("different-approved-source");
+    j.next_gap_flush = Instant::now();
     assert_eq!(
         j.accept(s, &allow),
         Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SourceChanged))
@@ -847,6 +849,51 @@ fn reads_hide_expired_references_before_maintenance_and_open_purges_them() {
     assert_eq!(count(&j, "payloads"), 0);
     assert_eq!(count(&j, "text_search"), 0);
     assert_eq!(count(&j, "observations"), 1);
+}
+
+#[test]
+fn startup_expiry_failure_keeps_paused_recovery_and_forget_available() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    commit(&mut j, s);
+    j.db.execute(
+        "UPDATE observation_payloads SET expires_at_utc='2026-09-14T00:00:00.000000000Z'",
+        &[],
+    )
+    .unwrap();
+    j.db.execute(
+        "CREATE TRIGGER expiry_fault BEFORE DELETE ON observation_payloads BEGIN SELECT RAISE(ABORT,'synthetic_expiry_failure'); END",
+        &[],
+    ).unwrap();
+    drop(j);
+
+    let mut j = f.reopen();
+    assert!(j.is_paused());
+    assert_eq!(j.write_failed_count(), 1);
+    assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
+    assert_eq!(count(&j, "payloads"), 1);
+    assert!(j.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(j.timeline(&workspace(), 10).unwrap()[0].text.is_none());
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    assert_eq!(
+        j.accept(s, &allow),
+        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::Paused))
+    );
+    assert_eq!(j.persist_resume(), Err(GapReason::StorageBlocked));
+    assert!(j.is_paused());
+    j.persist_pause(PolicyEpoch::ZERO).unwrap();
+
+    j.db.execute("DROP TRIGGER expiry_fault", &[]).unwrap();
+    assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
+    assert_eq!(count(&j, "payloads"), 0);
+    assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
+    j.persist_resume().unwrap();
+    assert!(!j.is_paused());
+    assert!(!j.inspect(&workspace()).unwrap().cleanup_pending);
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    assert_eq!(commit(&mut j, s).1, 2);
 }
 
 #[test]

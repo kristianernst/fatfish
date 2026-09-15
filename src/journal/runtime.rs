@@ -87,31 +87,21 @@ impl Sink for Journal {
         }
         self.check_fault("pause")
             .map_err(|_| GapReason::StorageBlocked)?;
-        let result = transaction(&self.db, || {
-            for (device, reason) in &self.pending_gaps {
-                let reason = serde_json::to_value(reason).map_err(|_| "gap_reason_invalid")?;
-                self.db.execute(
-                    "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,?4,'all')",
-                    &[
-                        Param::Text(&random_id()?),
-                        Param::Text(device.as_str()),
-                        Param::Text(&canonical(&now_utc())?),
-                        Param::Text(reason.as_str().ok_or("gap_reason_invalid")?),
-                    ],
-                )?;
-            }
+        // Best-effort gap diagnostics cannot roll back the pause flag.
+        transaction(&self.db, || {
             self.db.execute(
                 "UPDATE control_state SET paused=1,policy_epoch=?1 WHERE singleton=1",
                 &[Param::Integer(epoch.get() as i64)],
             )
         })
-        .map_err(|_| GapReason::StorageBlocked);
-        if result.is_ok() {
-            self.pending_gaps.clear();
-        }
-        result
+        .map_err(|_| GapReason::StorageBlocked)
     }
     fn persist_resume(&mut self) -> Result<(), GapReason> {
+        if self.maintenance_failed {
+            self.paused = true;
+            self.expire(&now_utc())
+                .map_err(|_| GapReason::StorageBlocked)?;
+        }
         self.check_fault("resume")
             .map_err(|_| GapReason::StorageBlocked)?;
         transaction(&self.db, || {

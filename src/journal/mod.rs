@@ -17,6 +17,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
@@ -31,6 +32,8 @@ use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
+const MAX_PENDING_GAPS: usize = 32;
+const GAP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const SCHEMA: &str = include_str!("../../contracts/001_journal.sql");
 const EXTENSION: &str = include_str!("maintenance.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
@@ -42,8 +45,10 @@ pub struct Journal {
     digest_key: Zeroizing<[u8; 32]>,
     pending: BTreeMap<SubmissionId, JournalSubmission>,
     outcomes: VecDeque<(SubmissionId, Outcome)>,
-    pending_gaps: Vec<(DeviceId, GapReason)>,
+    pending_gaps: Vec<(DeviceId, GapReason, String)>,
+    next_gap_flush: Instant,
     paused: bool,
+    maintenance_failed: bool,
     revoked: u64,
     write_failed: u64,
     #[cfg(test)]
@@ -133,13 +138,20 @@ impl Journal {
             pending: BTreeMap::new(),
             outcomes: VecDeque::new(),
             pending_gaps: Vec::new(),
+            next_gap_flush: Instant::now(),
             paused,
+            maintenance_failed: false,
             revoked: 0,
             write_failed: 0,
             #[cfg(test)]
             fault: None,
         };
-        journal.expire(&now_utc())?;
+        if journal.expire(&now_utc()).is_err() {
+            // Authentication/version checks already succeeded. Keep recovery and
+            // deletion available even when storage cannot complete maintenance.
+            journal.paused = true;
+            journal.write_failed += 1;
+        }
         Ok(journal)
     }
 
@@ -174,6 +186,7 @@ impl Journal {
     }
 
     pub fn accept(&mut self, mut submission: JournalSubmission, live: Live<'_>) -> Acceptance {
+        self.flush_gaps();
         let checked = self.validate_submission(&mut submission, live);
         if let Err(reason) = checked {
             if reason == GapReason::StorageBlocked {
@@ -483,30 +496,61 @@ impl Journal {
         mac.finalize().into_bytes().into()
     }
 
-    fn record_gap(&self, submission: &JournalSubmission, reason: GapReason) {
-        // The returned terminal outcome/counter remains observable when storage
-        // cannot write; do not grow a blocked WAL by logging its own failure.
+    fn record_gap(&mut self, submission: &JournalSubmission, reason: GapReason) {
+        self.queue_gap(&submission.device, reason);
+        self.flush_gaps();
+    }
+
+    fn queue_gap(&mut self, device: &DeviceId, reason: GapReason) {
         if reason == GapReason::StorageBlocked {
             return;
         }
-        let Ok(id) = random_id() else {
+        if let Some((_, _, wall)) = self
+            .pending_gaps
+            .iter_mut()
+            .find(|(id, gap, _)| id == device && *gap == reason)
+        {
+            *wall = canonical(&now_utc()).expect("current UTC date");
+        } else if self.pending_gaps.len() < MAX_PENDING_GAPS {
+            self.pending_gaps.push((
+                device.clone(),
+                reason,
+                canonical(&now_utc()).expect("current UTC date"),
+            ));
+        }
+    }
+
+    fn flush_gaps(&mut self) {
+        let now = Instant::now();
+        if self.pending_gaps.is_empty() || now < self.next_gap_flush {
             return;
-        };
-        // Use writer time for rejected input; its supplied strings need not be valid.
-        let now = canonical(&now_utc()).expect("current UTC date");
-        let reason = serde_json::to_value(reason).ok();
-        let Some(reason) = reason.as_ref().and_then(Value::as_str) else {
+        }
+        // Rate-limit failed checks too. Diagnostics never spend the control reserve.
+        self.next_gap_flush = now + GAP_FLUSH_INTERVAL;
+        let cutoff = expiry(&now_utc(), -7).expect("current UTC date");
+        self.pending_gaps.retain(|(_, _, wall)| *wall > cutoff);
+        if self.pending_gaps.is_empty() || self.ensure_capacity(0).is_err() {
             return;
-        };
-        let _ = self.db.execute(
-            "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,?4,'all')",
-            &[
-                Param::Text(&id),
-                Param::Text(submission.device.as_str()),
-                Param::Text(&now),
-                Param::Text(reason),
-            ],
-        );
+        }
+        let result = transaction(&self.db, || {
+            for (device, reason, wall) in &self.pending_gaps {
+                let reason = serde_json::to_value(reason).map_err(|_| "gap_reason_invalid")?;
+                // One latest writer-time point per pair; no inferred continuous gap.
+                self.db.execute(
+                    "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,?4,'all')",
+                    &[
+                        Param::Text(&random_id()?),
+                        Param::Text(device.as_str()),
+                        Param::Text(wall),
+                        Param::Text(reason.as_str().ok_or("gap_reason_invalid")?),
+                    ],
+                )?;
+            }
+            Ok(())
+        });
+        if result.is_ok() {
+            self.pending_gaps.clear();
+        }
     }
 
     fn cancel_where(&mut self, matches: impl Fn(&JournalSubmission) -> bool) -> usize {
@@ -534,13 +578,8 @@ impl Journal {
         self.revoked += ids.len() as u64;
         ids.into_iter()
             .map(|id| {
-                if let Some(submission) = self.pending.remove(&id)
-                    && !self
-                        .pending_gaps
-                        .iter()
-                        .any(|(device, gap)| *device == submission.device && *gap == reason)
-                {
-                    self.pending_gaps.push((submission.device.clone(), reason));
+                if let Some(submission) = self.pending.remove(&id) {
+                    self.queue_gap(&submission.device, reason);
                 }
                 (id, Outcome::RevokedInFlight(reason))
             })
