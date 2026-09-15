@@ -184,6 +184,26 @@ fn an_exhausted_source_epoch_cannot_be_admitted() {
 }
 
 #[test]
+fn a_source_cannot_be_admitted_into_the_epoch_ceiling() {
+    let identity = notes("w1");
+    let neighbour = notes("w2");
+    let mut runtime = ready(identity.clone());
+    runtime
+        .gate_mut()
+        .enroll(source(), identity.clone(), SourceEpoch::MAX.pred().unwrap());
+    match runtime.capture(&source(), &neighbour, Want::Text) {
+        CaptureOutcome::Denied(DenyReason::EpochExhausted) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+    assert!(runtime.sink().is_empty());
+    assert_eq!(
+        runtime.gate().source_epoch(&source()).unwrap(),
+        SourceEpoch::MAX
+    );
+}
+
+#[test]
 fn enroll_cannot_rewind_a_retired_generation() {
     let identity = notes("w1");
     let mut runtime = ready(identity.clone());

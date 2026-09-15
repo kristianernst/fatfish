@@ -122,6 +122,11 @@ fn epochs_increase_and_stop_rather_than_wrap() {
 
     assert_eq!(SourceEpoch::MAX.get(), MAX_EPOCH);
     assert!(SourceEpoch::MAX.next().is_none(), "exhaustion must block");
+    assert_eq!(
+        SourceEpoch::MAX.pred().unwrap().next(),
+        Some(SourceEpoch::MAX)
+    );
+    assert!(SourceEpoch::ZERO.pred().is_none());
     assert_eq!(MAX_EPOCH, i64::MAX as u64, "the journal column is signed");
     assert_eq!(
         MAX_EPOCH.to_string().len(),

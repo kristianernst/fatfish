@@ -247,6 +247,9 @@ impl ScriptedGate {
         state.epoch = next;
         if state.identity.same_enrollment(identity) {
             state.identity = identity.clone();
+            if next == SourceEpoch::MAX {
+                return Err(DenyReason::EpochExhausted);
+            }
             Ok(next)
         } else {
             Err(DenyReason::SourceRebound)
