@@ -1,18 +1,23 @@
 //! In-memory journal stand-in. Bytes stay in process; nothing is written to
-//! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3.
+//! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3. The
+//! pause barrier waits on [`TestSink::quiesced`], never on a wall clock.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::policy::epoch::Epochs;
+use crate::policy::epoch::{Epochs, PolicyEpoch};
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{
-    BootId, DeviceId, GrantId, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+    BootId, DeviceId, GapReason, GrantId, Modality, RetentionClass, SourceId, SubmissionId,
+    WorkspaceId,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 pub const TEXT_ENCODING: &str = "approved-text-json";
 pub const TEXT_PROJECTION: &str = "synthetic-text/1";
+pub const IMAGE_ENCODING: &str = "image/png";
+pub const IMAGE_PROJECTION: &str = "synthetic-png/1";
 pub const SYNTHETIC_DEVICE: &str = "00000000-0000-4000-8000-000000000001";
 pub const SYNTHETIC_BOOT: &str = "00000000-0000-4000-8000-000000000003";
 
@@ -35,6 +40,27 @@ pub struct Submission {
     pub monotonic_start_ns: u64,
     pub monotonic_end_ns: u64,
     pub bytes: Vec<u8>,
+    pub image: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SubmitResult {
+    Committed(SubmissionId),
+    Accepted(SubmissionId),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum DrainResult {
+    Committed,
+    Revoked,
+    Absent,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum FailResult {
+    WriteFailed,
+    Revoked,
+    Absent,
 }
 
 #[derive(Debug)]
@@ -65,9 +91,47 @@ impl Drop for Retained {
     }
 }
 
+struct InFlight {
+    workspace: WorkspaceId,
+    source: SourceId,
+    identity: SourceIdentity,
+    epochs: Epochs,
+    grants: Vec<GrantId>,
+    retention: RetentionClass,
+    device: DeviceId,
+    boot: BootId,
+    modality: Modality,
+    encoding: &'static str,
+    projection_version: &'static str,
+    keyed_digest: [u8; 32],
+    wall_start_utc: String,
+    wall_end_utc: String,
+    monotonic_start_ns: u64,
+    monotonic_end_ns: u64,
+    bytes: Vec<u8>,
+    image: bool,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
 #[derive(Default)]
 pub struct TestSink {
+    in_flight: BTreeMap<SubmissionId, InFlight>,
     retained: Vec<Retained>,
+    stall: bool,
+    fail_write: bool,
+    fail_pause: bool,
+    revoke_at: Option<PolicyEpoch>,
+    paused_flag: Option<PolicyEpoch>,
+    open_txn: bool,
+    revoked: u64,
+    write_failed: u64,
+    revoked_ids: BTreeSet<SubmissionId>,
+    failed: BTreeMap<SubmissionId, InFlight>,
 }
 
 impl TestSink {
@@ -75,32 +139,199 @@ impl TestSink {
         Self::default()
     }
 
-    /// Accept and commit in one step. B2 replaces this with an accept that can
-    /// stall, fail, or wait for `quiesced`. The caller supplies `submission.id`.
-    pub fn submit(&mut self, mut submission: Submission) -> SubmissionId {
-        let id = submission.id;
-        let bytes = std::mem::take(&mut submission.bytes);
-        self.retained.push(Retained {
-            id: id.clone(),
-            workspace: submission.workspace,
-            source: submission.source,
-            identity: submission.identity,
-            epochs: submission.epochs,
-            grants: submission.grants,
-            retention: submission.retention,
-            device: submission.device,
-            boot: submission.boot,
-            modality: submission.modality,
-            encoding: submission.encoding,
-            projection_version: submission.projection_version,
-            keyed_digest: submission.keyed_digest,
-            wall_start_utc: submission.wall_start_utc,
-            wall_end_utc: submission.wall_end_utc,
-            monotonic_start_ns: submission.monotonic_start_ns,
-            monotonic_end_ns: submission.monotonic_end_ns,
-            bytes,
-        });
-        id
+    pub fn stall(&mut self, stall: bool) {
+        self.stall = stall;
+    }
+
+    pub fn fail_next_write(&mut self) {
+        self.fail_write = true;
+    }
+
+    pub fn fail_pause_persist(&mut self) {
+        self.fail_pause = true;
+    }
+
+    /// Accept. Commit immediately unless stalled. A write failure is not a
+    /// commit. The runtime-owned `submission.id` is allocated before this
+    /// call so `write_failed` can retry the same identity.
+    pub fn submit(&mut self, submission: Submission) -> Result<SubmitResult, GapReason> {
+        let id = submission.id.clone();
+        let flight = inflight(submission);
+        if self.fail_write {
+            self.fail_write = false;
+            self.write_failed += 1;
+            self.failed.insert(id.clone(), flight);
+            return Err(GapReason::StorageBlocked);
+        }
+        self.finish_submit(id, flight)
+    }
+
+    pub fn retry(&mut self, id: &SubmissionId) -> Result<SubmitResult, GapReason> {
+        let Some(flight) = self.failed.remove(id) else {
+            return Err(GapReason::AdapterUnavailable);
+        };
+        if self.should_revoke(&flight.epochs) {
+            self.revoked += 1;
+            return Err(GapReason::Paused);
+        }
+        if self.fail_write {
+            self.fail_write = false;
+            self.write_failed += 1;
+            self.failed.insert(id.clone(), flight);
+            return Err(GapReason::StorageBlocked);
+        }
+        self.finish_submit(id.clone(), flight)
+    }
+
+    pub fn retryable(&self, id: &SubmissionId) -> Option<(SourceId, Epochs)> {
+        self.failed
+            .get(id)
+            .map(|flight| (flight.source.clone(), flight.epochs))
+    }
+
+    pub fn drop_retry(&mut self, id: &SubmissionId) {
+        self.failed.remove(id);
+    }
+
+    pub fn drop_stale_retries(&mut self, live: impl Fn(&SourceId, Epochs) -> bool) {
+        let stale: Vec<SubmissionId> = self
+            .failed
+            .iter()
+            .filter(|(_, flight)| !live(&flight.source, flight.epochs))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.failed.remove(&id);
+        }
+    }
+
+    pub fn complete(&mut self, id: &SubmissionId) -> DrainResult {
+        if self.revoked_ids.remove(id) {
+            return DrainResult::Revoked;
+        }
+        let Some(flight) = self.in_flight.remove(id) else {
+            return DrainResult::Absent;
+        };
+        if self.should_revoke(&flight.epochs) {
+            self.revoked += 1;
+            return DrainResult::Revoked;
+        }
+        self.open_txn = true;
+        self.commit(id.clone(), flight);
+        self.open_txn = false;
+        DrainResult::Committed
+    }
+
+    pub fn pending(&self, id: &SubmissionId) -> Option<(SourceId, Epochs)> {
+        self.in_flight
+            .get(id)
+            .map(|flight| (flight.source.clone(), flight.epochs))
+    }
+
+    /// Drop accepted work whose outcome the runtime already reported.
+    pub fn abort(&mut self, id: &SubmissionId) -> bool {
+        match self.in_flight.remove(id) {
+            Some(_) => {
+                self.revoked += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn fail(&mut self, id: &SubmissionId) -> FailResult {
+        if self.revoked_ids.remove(id) {
+            return FailResult::Revoked;
+        }
+        match self.in_flight.remove(id) {
+            Some(flight) if self.should_revoke(&flight.epochs) => {
+                self.revoked += 1;
+                FailResult::Revoked
+            }
+            Some(flight) => {
+                self.write_failed += 1;
+                self.failed.insert(id.clone(), flight);
+                FailResult::WriteFailed
+            }
+            None => FailResult::Absent,
+        }
+    }
+
+    /// Short-circuit accepted work at or below `epoch` to `revoked_in_flight`
+    /// unless the sink is stalled — then those revokes wait for
+    /// [`Self::release_stall`]. Retry-held failures are already terminal and
+    /// are dropped immediately so they cannot pin capacity past acknowledge.
+    pub fn request_revoke_at_or_below(&mut self, epoch: PolicyEpoch) {
+        self.revoke_at = Some(epoch);
+        self.purge_failed();
+        if !self.stall {
+            self.purge_in_flight();
+        }
+    }
+
+    pub fn release_stall(&mut self) {
+        self.stall = false;
+        self.apply_revokes();
+    }
+
+    /// No accepted submission at or below `epoch` is still in flight, and the
+    /// writer holds no open transaction (`journal-handoff.md` §5).
+    pub fn quiesced(&self, epoch: PolicyEpoch) -> bool {
+        !self.open_txn
+            && self
+                .in_flight
+                .values()
+                .all(|flight| flight.epochs.policy > epoch)
+    }
+
+    pub fn persist_pause(&mut self, epoch: PolicyEpoch) -> Result<(), GapReason> {
+        if self.fail_pause {
+            self.fail_pause = false;
+            return Err(GapReason::StorageBlocked);
+        }
+        self.paused_flag = Some(epoch);
+        Ok(())
+    }
+
+    pub fn persist_resume(&mut self) -> Result<(), GapReason> {
+        self.paused_flag = None;
+        Ok(())
+    }
+
+    pub fn paused_flag(&self) -> Option<PolicyEpoch> {
+        self.paused_flag
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn in_flight_ids(&self) -> impl Iterator<Item = &SubmissionId> {
+        self.in_flight.keys()
+    }
+
+    pub fn has_in_flight(&self, source: &SourceId) -> bool {
+        self.occupied().any(|flight| flight.source == *source)
+    }
+
+    pub fn text_in_flight(&self) -> usize {
+        self.occupied().filter(|flight| !flight.image).count()
+    }
+
+    pub fn image_in_flight(&self) -> usize {
+        self.occupied().filter(|flight| flight.image).count()
+    }
+
+    pub fn in_flight_bytes(&self) -> usize {
+        self.occupied().map(|flight| flight.bytes.len()).sum()
+    }
+
+    pub fn revoked_count(&self) -> u64 {
+        self.revoked
+    }
+
+    pub fn write_failed_count(&self) -> u64 {
+        self.write_failed
     }
 
     pub fn count(&self) -> usize {
@@ -113,6 +344,108 @@ impl TestSink {
 
     pub fn is_empty(&self) -> bool {
         self.retained.is_empty()
+    }
+
+    fn should_revoke(&self, epochs: &Epochs) -> bool {
+        self.revoke_at.is_some_and(|paused| epochs.policy <= paused)
+    }
+
+    fn occupied(&self) -> impl Iterator<Item = &InFlight> {
+        self.in_flight.values().chain(self.failed.values())
+    }
+
+    fn apply_revokes(&mut self) {
+        self.purge_in_flight();
+        self.purge_failed();
+    }
+
+    fn purge_in_flight(&mut self) {
+        let ids: Vec<SubmissionId> = self
+            .in_flight
+            .iter()
+            .filter(|(_, flight)| self.should_revoke(&flight.epochs))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.in_flight.remove(&id);
+            self.revoked_ids.insert(id);
+            self.revoked += 1;
+        }
+    }
+
+    fn purge_failed(&mut self) {
+        let failed: Vec<SubmissionId> = self
+            .failed
+            .iter()
+            .filter(|(_, flight)| self.should_revoke(&flight.epochs))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in failed {
+            self.failed.remove(&id);
+            self.revoked += 1;
+        }
+    }
+
+    fn commit(&mut self, id: SubmissionId, mut flight: InFlight) {
+        let bytes = std::mem::take(&mut flight.bytes);
+        let grants = std::mem::take(&mut flight.grants);
+        self.retained.push(Retained {
+            id,
+            workspace: flight.workspace.clone(),
+            source: flight.source.clone(),
+            identity: flight.identity.clone(),
+            epochs: flight.epochs,
+            grants,
+            retention: flight.retention,
+            device: flight.device.clone(),
+            boot: flight.boot.clone(),
+            modality: flight.modality,
+            encoding: flight.encoding,
+            projection_version: flight.projection_version,
+            keyed_digest: flight.keyed_digest,
+            wall_start_utc: flight.wall_start_utc.clone(),
+            wall_end_utc: flight.wall_end_utc.clone(),
+            monotonic_start_ns: flight.monotonic_start_ns,
+            monotonic_end_ns: flight.monotonic_end_ns,
+            bytes,
+        });
+    }
+
+    fn finish_submit(
+        &mut self,
+        id: SubmissionId,
+        flight: InFlight,
+    ) -> Result<SubmitResult, GapReason> {
+        if self.stall {
+            self.in_flight.insert(id.clone(), flight);
+            return Ok(SubmitResult::Accepted(id));
+        }
+        self.commit(id.clone(), flight);
+        Ok(SubmitResult::Committed(id))
+    }
+}
+
+fn inflight(mut submission: Submission) -> InFlight {
+    let bytes = std::mem::take(&mut submission.bytes);
+    InFlight {
+        workspace: submission.workspace,
+        source: submission.source,
+        identity: submission.identity,
+        epochs: submission.epochs,
+        grants: submission.grants,
+        retention: submission.retention,
+        device: submission.device,
+        boot: submission.boot,
+        modality: submission.modality,
+        encoding: submission.encoding,
+        projection_version: submission.projection_version,
+        keyed_digest: submission.keyed_digest,
+        wall_start_utc: submission.wall_start_utc,
+        wall_end_utc: submission.wall_end_utc,
+        monotonic_start_ns: submission.monotonic_start_ns,
+        monotonic_end_ns: submission.monotonic_end_ns,
+        bytes,
+        image: submission.image,
     }
 }
 
