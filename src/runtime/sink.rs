@@ -2,7 +2,7 @@
 //! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3.
 
 use crate::policy::epoch::Epochs;
-use crate::policy::ids::{GrantId, SourceId, WorkspaceId};
+use crate::policy::ids::{GrantId, RetentionClass, SourceId, WorkspaceId};
 use zeroize::Zeroize;
 
 pub struct Submission {
@@ -10,15 +10,18 @@ pub struct Submission {
     pub source: SourceId,
     pub epochs: Epochs,
     pub grants: Vec<GrantId>,
+    pub retention: RetentionClass,
     pub bytes: Vec<u8>,
 }
 
 #[derive(Debug)]
 pub struct Retained {
     pub id: u64,
+    pub workspace: WorkspaceId,
     pub source: SourceId,
     pub epochs: Epochs,
     pub grants: Vec<GrantId>,
+    pub retention: RetentionClass,
     pub bytes: Vec<u8>,
 }
 
@@ -47,9 +50,11 @@ impl TestSink {
         let bytes = std::mem::take(&mut submission.bytes);
         self.retained.push(Retained {
             id,
+            workspace: submission.workspace,
             source: submission.source,
             epochs: submission.epochs,
             grants: submission.grants,
+            retention: submission.retention,
             bytes,
         });
         id

@@ -150,6 +150,7 @@ impl CaptureRuntime {
             source: ticket.source().clone(),
             epochs: ticket.epochs(),
             grants: ticket.grants().to_vec(),
+            retention: ticket.allowance().retention_class(),
             bytes: candidate.into_bytes(),
         });
         CaptureOutcome::Submitted(id)
