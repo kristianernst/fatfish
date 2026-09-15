@@ -1,89 +1,83 @@
-# M1.6 owner context design profile
+# M1.6 owner context product screens
 
-**Follow a moment. Bring it closer.** A thin central timeline carries saved context. Select a point: it travels left while its evidence opens on the right.
+**fatfish makes reviewing retained work feel direct by moving the timeline aside for the evidence itself.** These are editable Paper renderers of the owner window, using synthetic data. They are design artifacts, not a running capture app.
 
-A Mac-first evidence viewer and privacy control for one owner. This is a design proposal, separate from the synthetic test inspector in BRA-45/47. It implements no capture, search, export or production app shell.
+## Open and review
 
-## Open the design
+- [Editable Paper file](https://app.paper.design/file/01M2J4750R8HCYXZCDFWVXJBGP/1-0): **fatfish — Context · M1.6**.
+- [Context field probe](context-probe.md), [tokens](TOKENS.md), [verification](VERIFICATION.md), [PDF review copy](artifacts/fatfish-owner-context.pdf).
+- Durable copy: `/Users/kristianernst/Documents/fatfish/M1.6-owner-context/`, including `Open fatfish in Paper.webloc`.
+- Bobby's current JPEGs: `/Users/kristianernst/tools/fatfish/.bobby-tmp/bra-50-shots/product/`. The root shots folder and this worktree's `.bobby-tmp/bra-50-shots/` also receive current JPEGs.
 
-- **Editable Paper file:** [fatfish — Context · M1.6](https://app.paper.design/file/01M2J4750R8HCYXZCDFWVXJBGP/1-0)
-- **Static review copy:** [11-board PDF](artifacts/fatfish-owner-context.pdf)
-- **Tokens:** [reference and native mapping](TOKENS.md), [Paper JSON](tokens.paper.json), [CSS](tokens.css), [native JSON](tokens.native.json)
-- **Durable local folder:** `/Users/kristianernst/Documents/fatfish/M1.6-owner-context/`
-- **JPEGs for Bobby:** `/Users/kristianernst/tools/fatfish/.bobby-tmp/bra-50-shots/dark-profile/` (all eleven boards; start with `01-library.jpg`, `03-evidence.jpg` and `10-motion.jpg`).
-- The local folder contains the PDF, JPEGs, tokens, handoff notes and `Open fatfish in Paper.webloc`. The editable source is the Paper file; the exports are review copies, not a standalone editable `.paper` document.
+The eight product screens replace the previous presentation boards. There are no large specimen headings, numbered marketing captions, or principles artboards. The original light file is not the current handoff. No standalone editable `.paper` export is claimed; Paper is editable, while JPEG/PDF copies are static.
 
-## Product and visual direction
-
-The owner returns briefly to find a passage, inspect what was saved, share a selection, or stop collection. The cost of a wrong state is lost trust or unintended disclosure. Keep the passage useful and the controls predictable.
-
-| Always close | Revealed when requested |
-|---|---|
-| Round search, time, 24 pt app icon, short cue, capture state and Pause | Right-hand evidence, Share / Forget, provenance, grants and exact export destination |
-
-A **1 pt spine stays at the window midpoint**. Points carry time, a local app icon and a short cue. A selected point keeps its identity and y position as it moves horizontally into an **unfilled left dock**. A small noninteractive origin marker remains on the spine. Rich context appears to the right. There is no filled left sidebar, large tinted card or heavy toolbar block.
-
-The selected icon, timestamp and cue retain their relative positions during travel. Other app icons and the spine stay fixed. To make room for the right reading area, inactive cues crossfade in 80 ms from their browse position to compact captions left of the spine; they do not slide around or animate as a list. The storyboard shows this secondary change. Returning to browsing reverses it.
-
-**Dark mode is the default.** Small glass controls, a compact floating menu, soft elevation and a 48 pt search field with a 24 pt radius carry the material language. Most content sits directly on the dark foundation. Pale blue is reserved for contextual actions and focus; bright neutral Pause stays easy to find. Full-color app icons carry source recognition; gaps and unknown identity use a muted local placeholder.
-
-The material direction follows Kristian's supplied Grok Bot screenshot (`.bobby-tmp/bra-50-shots/grokbot-ref.png` in the primary checkout): near-black chrome, soft charcoal layers, restrained accents and rounded inputs. It does not reproduce chat navigation or product chrome. This spine-and-dock rebuild supersedes both the light profile and the earlier dark feed in the same editable Paper file.
-
-Paper renders small translucent controls, a subtle canvas light gradient and soft menu shadows. Its backdrop-filter rendering blurred nearby board labels during verification, so the final boards depict the material without live backdrop blur. The token handoff specifies native material intent separately, including opaque accessibility fallbacks. No productivity metrics, inferred authorship, generated summaries, decorative recording pulse or remote favicons.
-
-The design applies progressive disclosure and spatial continuity from `benji-taste`, and predictable structure and rigorous state handling from `lingxi-design-eng`. Both skills are unofficial public-source syntheses. The result is specific to fatfish's evidence and privacy task; it does not claim endorsement or reproduce another product.
-
-## Boards
-
-All passages, times, grants, counts and saved-image specimens are synthetic. Notes and Chrome icons came from their installed Mac app resources and are embedded in the design. A future app resolves the existing `bundle_id` through `NSWorkspace`, with a muted local fallback. Icons are view metadata; add no icon field to the journal. Viewing a snippet must not fetch an icon remotely.
-
-| Board | Review image | Coverage |
+| Screen | Review copy | What to inspect |
 |---|---|---|
-| 00 Design profile | [JPEG](artifacts/00-profile.jpg) | Product thesis, essentials and deferred depth |
-| 01 Browse the spine | [JPEG](artifacts/01-library.jpg) | Thin central timeline, local icons, short cues, honest gap and Pause |
-| 02 Capture at a glance | [JPEG](artifacts/02-capture.jpg) | Menu bar, collecting/paused, independent modalities and blocked reasons |
-| 03 Dock and read | [JPEG](artifacts/03-evidence.jpg) | Same-y left docking; right-hand passage, retained image, timing and provenance |
-| 04 Share the selection | [JPEG](artifacts/04-share.jpg) | Selected text, exact preview, metadata off, explicit Copy |
-| 05 Pause and forget | [JPEG](artifacts/05-forget.jpg) | Scoped deletion, acknowledgment, optional source revocation |
-| 06 Choose the sources | [JPEG](artifacts/06-sources.jpg) | App identity, edit/revoke grants, exact Chrome scope and retention |
-| 07 Tokens | [JPEG](artifacts/07-tokens.jpg) | 57 dark-first tokens, material, elevation and accessibility mappings |
-| 08 Search and interruptions | [JPEG](artifacts/08-search.jpg) | Phrase results, first use, no matches and history unavailable |
-| 09 Export and availability | [JPEG](artifacts/09-export.jpg) | Chosen file destination, explicit Export, stale preview, write failure and partial/expired evidence |
-| 10 From spine to focus | [JPEG](artifacts/10-motion.jpg) | Before / during / after docking, inactive cue crossfade and access contract |
+| Browse | [JPEG](artifacts/01-browse.jpg) | Real window chrome; left-starting spine, app icons, times, cues and honest gap |
+| Context | [JPEG](artifacts/02-context.jpg) | Full-left spine, six text-block roles and retained image crop |
+| Details | [JPEG](artifacts/03-details.jpg) | Quality, timing, grant labels, expiry and quiet adapter metadata |
+| Share | [JPEG](artifacts/04-share.jpg) | Selected message and exact 58-character outgoing preview |
+| Paused / Forget | [JPEG](artifacts/05-paused-forget.jpg) | Acknowledged pause and one-capture deletion scope |
+| Search | [JPEG](artifacts/06-search.jpg) | One scoped exact-phrase result, using retained text |
+| File export | [JPEG](artifacts/07-file-export.jpg) | The reviewed file path before explicit Export |
+| Capture menu | [JPEG](artifacts/08-capture-menu.jpg) | Independent capture modes, last capture, blocker and Pause |
 
-## Interaction contract
+## Product direction
 
-### Capture and pause
+The primary user is the owner, looking occasionally for saved evidence or inspecting capture boundaries. The essential path is browse → select → read → optionally share or forget. Search and Pause are always within reach. Details defers quality, authorization, retention and technical provenance until requested. A wrong source, hidden capture, misleading availability or accidental export is an unacceptable failure.
 
-Start disabled with no approved sources. Distinguish ready, collecting, paused by the owner, current source excluded, permission blocked, session unverified, storage unavailable and limited availability. Show text and images separately, last successful capture and the exact reason collection is limited.
+Keep the supplied Grok Bot material language: dark chrome, soft charcoal glass, round search, restrained blue selection and rare borders. Use local 24 pt app icons as the source cue. Content and the left rail are unfilled; only small controls, menus and temporary sheets have surfaces. The image's white area is retained evidence, not a UI card. Helvetica Neue / Menlo stand in for native system / system-monospaced fonts. Body text is 15 pt; the window title is 13 pt, not a display headline.
 
-The persistent window control and **Capture → Pause Capture** provide stop paths independent of the menu-bar icon. Register one dedicated pause shortcut, detect conflicts and show the accepted shortcut in the app menu; never record general keystrokes.
+## The whole spine travels
 
-A request shows **Pausing…** until the core acknowledges its stop barrier, then **Paused by you**. Failure shows **Pause not confirmed — retry**; Resume remains unavailable. Never infer a completed stop from a click or animation. Persist pause across restart. Resume is explicit and still subject to all capture gates. Earlier evidence remains until separately forgotten.
+At the 1440 × 900 target, Browse places the 1 pt spine at **x344**. Selection moves the **entire spine and all its points to x28**, the center of the far-left icon rail. No spine or origin marker remains in the middle. The unfilled rail occupies 216 pt; context starts at x256 and fills the remaining reading area. The selected point is identified by a small edge mark and stronger text, not a filled sidebar.
 
-### Sources
+The selected and unselected icon centers preserve their y coordinates. The same observation IDs, icons, times and cues remain present. Times/cues reflow into compact labels beside the rail as the shared spine translates. The 90 pt specimen spacing orders observations; it is not a proportional measure of time or productivity.
 
-**Add source…** and **Edit…** review verified app/site identity, workspace, extent, retention and independent text/image grants. The example is the Personal Chrome profile, exactly `https://example.net`, active page only; no other profile or subdomain is implied. Deeper grant details include source restrictions and the verification method. Deny rules always win.
+| Trigger | Continuity and behavior |
+|---|---|
+| Click a point / Return | Translate the spine and attached points together in 220 ms with `cubic-bezier(0.2, 0.8, 0.2, 1)`; reflow captions with an 80 ms crossfade |
+| Evidence becomes available | Reveal the right context in 120 ms; do not delay input or display stale content while loading |
+| Back / Escape from evidence | Reverse the same geometry and restore query, scope, selection and scroll position |
+| Select another point in the rail | Keep the spine at x28; change the selected mark and evidence without replaying the full translation |
+| Open Details | Keep the same evidence and rail; show metadata in the unfilled secondary column |
+| Share / Forget | Attach a temporary sheet to the context area; preserve the source behind it |
+| New input during motion | Retarget from the current position; no queued animations |
+| Reduced Motion | Apply the final geometry immediately, preserving focus and selection; no large translation |
+| Content invalidated | Immediately clear affected text, image, preview and animation snapshots; no exit animation containing deleted content |
 
-Text requests no screen-capture permission. Visual consent is separate; unsupported paths remain unavailable. Source/modality consent and permission checks precede acquisition. Each browser image is acquired once into memory, then the frozen candidate is reviewed before explicit Save and a final policy check. Browser snapshots are never automatic. Revoking visuals preserves independently approved text. The source list shows configured retention, actual oldest evidence and measured storage use. Near quota, name that automatic images stopped; never silently shorten retention. Detailed enrollment, candidate review and retention editors remain follow-up design work.
+These are motion specifications and rendered endpoint states, not proof of an implemented animation. Timeline/rail scrolling has one coordinate system; right-hand evidence scrolls independently. Loading and disclosure must not move the selected point. Search results may compact to the top; selection preserves the point's position in that filtered view.
 
-When Images is Off, **Enable reviewed images…** enters the separate consent flow before any acquisition. Previously retained images can still appear in evidence while current image capture is off.
+## Rich context and provenance
 
-### Spine, search and evidence
+[context-probe.md](context-probe.md) maps the requested slots to the actual contracts. The primary renderer shows approved label and inert locator; local app identity; source kind, origin and stored profile ID; wall interval and acquisition duration; text/image state independently; and ordered text blocks. It preserves code whitespace and labels message/draft roles without inventing authorship or submission.
 
-Words, quoted exact phrases and explicit literal-technical-string mode share the timeline, with source/app, workspace, time and modality filters. Results and counts are restricted in the database to that scope. Images are found through time, source and adjacent text; this proposes no OCR or semantic search.
+The probe uses a richer synthetic variant of the browser example, with fresh IDs and six schema-valid blocks: heading, paragraph, code, label, message and draft. The image is the existing approved PNG fixture, with its already-rasterized opaque mask. Its capture starts 200 ms after the text capture starts; each modality takes 80 ms, while the enclosing observation interval spans 280 ms. This is time adjacency, not an atomic pair or 280 ms of work.
 
-Click or Return docks the selected point to the left. Preserve observation identity, icon/time/cue geometry, y, query and scope. Timeline and dock share one scroll coordinate; right evidence scrolls independently. Content loading never jumps the timeline. If a docked point scrolls out of view, **Show in timeline** explicitly restores it without forcing an automatic jump.
+Details distinguishes complete-for-extent from partial/truncated/redacted quality. It shows reasons and limits when supplied, manual trigger, time-adjacent group, resolved grant labels, adapter/version and per-modality expiry. **More provenance…** holds IDs, epochs, projection/identity methods, crop coordinates, approval metadata and raw grant IDs. Do not display raw epochs as the normal permission explanation. Friendly grant labels and retention dates in these screens come from the explicitly synthetic [display joins](fixtures/display-joins.json), not fields invented on the observation. Unresolved names must say unavailable; raw IDs remain available in provenance. Historical grants never establish current permission.
 
-The first right-hand view shows retained evidence with Share, Forget and Details. Details reveals verified identity, acquisition interval, modality, approved extent, adapter/version, policy rule and redactions. **More provenance…** adds locator, observation ID, verification method and projection version. **Open original** is an explicit action in this depth, with a validated, non-executable scheme. The evidence board depicts Details already open.
+Capture-time `modality_status`, current retention and live capture controls are three separate states. A missing payload reference does not prove whether the payload expired or was deleted. Show the known status and avoid inventing a cause. Only retained, authorized representations are decoded. Text, titles, locators and code remain inert; no HTML, terminal sequences, remote images, favicons or link previews execute or fetch on viewing. App icons resolve locally from `bundle_id` via NSWorkspace later, with a muted fallback. No journal icon field is added.
 
-Bind every load/error/result to the selected observation ID. Switching from A to B clears A's content before showing B's identity; a late A response cannot populate B. Filtering preserves selection only while the observation remains in the scoped results; otherwise close its evidence and share preview. On acknowledged deletion or expiry, clear affected text, images, preview caches and animation snapshots immediately. Never animate forgotten bytes out while leaving them visible.
+## Pause, scope and edge states
 
-Keep capture quality (complete for extent, partial, truncated, unsupported, redacted or unavailable) separate from availability now (retained, expired or deleted). An expired image cannot be presented as available because capture once succeeded. Text and image retain independent acquisition intervals. The example intervals start 200 ms apart; they are adjacent evidence, not an atomic pair. More than 500 ms apart, or a source/geometry epoch mismatch, must not appear synchronized.
+The window and capture menu both expose Pause. A dedicated app command and conflict-checked shortcut provide another stop path without general keystroke recording. **Pausing…** changes to **Paused** only after the stop barrier acknowledges; failure explains the problem and keeps Resume unavailable. Resume is explicit and still requires current grants/session gates. The paused screenshot shows an acknowledged state, not merely a requested pause.
 
-All content is inert, including HTML, Markdown, terminal sequences, titles and locators. No link unfurls, widgets, remote images or automatic page loads. Stored images use only the approved decoder with bounded dimensions. Preview/thumbnail caches stay in memory or the encrypted store with lineage. Loading and failure preserve the query and scope; a stale result never claims current availability.
+Sheets block changes to their underlying evidence selection while open, but the title-bar Pause command and global stop shortcut remain enabled. This is a content-attached overlay, not an AppKit window-modal sheet that disables the stop control. Escape/Cancel closes it without an export or deletion. Show pending feedback immediately; report success only after acknowledgment and prevent duplicate commits.
 
-### Share snippets
+Default enrollment remains off. Explain source, extent, retention and text/image permissions independently before enabling anything. Draft fields need their separate grant. Browser images require explicit review; no automatic browser/editor images or fallback capture is implied. Source settings and enrollment editors are outside this renderer revision.
+
+| State | Owner-facing behavior |
+|---|---|
+| Loading | Keep source/selection, show loading in context, keep Pause available; no stale previous payload |
+| Empty library | Use actual configuration: if no source is enabled, explain that and expose Source settings; otherwise say no retained captures match the current scope, without implying capture is disabled |
+| No search matches | State current workspace/filter scope and offer Clear filters |
+| Gap / denied / unavailable | Show coarse known reason with muted fallback; never put source titles/URLs in suppressed gaps |
+| Partial / truncated / redacted | Keep retained text readable; show quality, reason and extent in Details, without calling it complete |
+| Text retained, image missing | Render text; show image state independently and a removal cause only when known |
+| Locked / permission lost / storage failure | Stay stopped; show the known blocker; no silent resume |
+| Share/export failure | Keep preview/destination for retry or cancel; never show success before acknowledgment |
+
+## Share snippets
 
 Sharing is a separately gated export proposal under spec §14.4. Enrollment or a local preview does not grant publication permission. The first path selects text from one retained observation. App/source, workspace, time and selected modality appear outside the outgoing preview. **Include source details** defaults off. The ordinary-text example remains exactly 58 characters after serialization; changes to selection or metadata rebuild the preview.
 
@@ -103,36 +97,16 @@ Freeze the reviewed string as UTF-8 bytes, without a BOM or an appended newline.
 
 If evidence expires or is forgotten, clear an open preview and disable Copy/Export. Recheck availability and scope at commit. Optional image export requires separate explicit modality selection and exact image preview; selecting text never silently includes an image. Forget cannot recall copied or exported material.
 
-### Forget
+## Forget
 
-Offer last five minutes, custom period, source, workspace and all history. Freeze and show the exact interval (start included, end excluded), timezone, workspace, source set, observation count and modality counts before bulk deletion. Scope changes recompute the preview. Contextual Forget initially targets the selected observation. The board intentionally shows the owner switching to a bulk five-minute scope: five observations in Personal from 10:40:00 to 10:45:00 CEST. It explicitly states that the selected 10:36 observation is outside this period and remains saved.
+The pictured sheet removes one selected observation in Personal, including its six text blocks and one image representation. It names the approved source and observation interval, then requires **Forget capture**. Other observations, even if they share the same deduplicated payload, remain. Exported files, clipboard copies and external backups are outside this deletion scope. Pausing and forgetting are separate actions; forgetting does not resume capture.
 
-Two older references to the same content remain in the example. **Review content-wide scope…** is a separate explicit scope; one-observation deletion must not promise removal of all duplicates or silently retain a suppression fingerprint.
+On successful acknowledgment, remove that observation from context/search and clear its decoded and share previews. Report any continuing storage cleanup separately. On failure, retain honest state and offer retry/cancel; never claim deletion merely because a button was pressed. No forensic or cryptographic-erasure promise is made. Broader source/time/workspace deletion selectors remain specified future UI work rather than extra controls in this screen.
 
-**Also stop all sources in Personal** starts unchecked. Checking it changes the final action to **Forget and stop all sources**. The acknowledgment determines success and removal from queries, previews and export caches; storage cleanup may continue visibly afterward. Failure leaves the right-hand confirmation open with an error. Do not promise forensic or cryptographic erasure. External copies, backups and physical remnants fall outside the managed-store guarantee.
+## Access, sizing and limits
 
-## Continuity, access and sizing
+Use 32 pt minimum pointer targets around 24 pt icons. The 1 pt axis is decorative, not a click target. Native traffic-light and close controls keep native hit areas. `⌘F` focuses search; Up/Down traverse points, Return selects, and Tab enters evidence/actions. Preserve focus on the same accessible observation during movement. Arrow keys inside selectable/editable text retain native behavior. VoiceOver names source, time, modality and selection state. Use 2 pt focus rings with 3 pt offset; focus and checkbox boundaries are intentional border exceptions.
 
-| Transition | Persistent context | Proposed behavior |
-|---|---|---|
-| Spine → dock | Same observation, icon/time/cue object, y and query | 220 ms horizontal movement, `cubic-bezier(0.2, 0.8, 0.2, 1)` |
-| Inactive captions | Spine, icons and times stay fixed | 80 ms crossfade to compact left captions; reverse on close |
-| Dock → right evidence | Selected identity is established first | 120 ms fade; input stays responsive |
-| Selection → Share / Forget | Same left dock and origin marker | Right context changes mode; Escape returns to evidence |
-| Search → results | Query, scope and Pause | Update immediately; no replayed entrances |
-| Pause / Forget acknowledgment | Control and affected scope | State changes on acknowledgment, independently of animation |
+The rendered target is 1440 × 900. The proposed minimum is 1080 pt; below 1280 pt, Details/image content moves into the evidence scroll flow instead of squeezing the text column. Long content scrolls while window controls remain available. This adaptation, keyboard/VoiceOver behavior and reduced-motion implementation are not validated by static boards. Reduced Transparency uses solid charcoal; a full light theme remains deferred.
 
-New input retargets from the current presentation position immediately. Do not queue movement or let an animation authorize an action. Escape closes the topmost confirmation/preview first; otherwise it returns the selected point to its origin. Preserve query and timeline scroll. Reduced Motion uses immediate placement with focus and selection retained.
-
-- Window target **960 pt**, minimum **880 pt**. Spine is always at 50%; dock at 12.5%. Right context begins 56 pt after the spine and ends 32 pt before the window edge: 392 pt wide at target, 352 pt at minimum. Narrower layouts are deferred. No alternate filled sidebar is implied.
-- Prefer native controls, at least 32 pt transparent pointer targets, visible keyboard focus, wrapping and independently scrollable long evidence. Search/Pause remain visible. Larger text and the minimum-width adaptation are specified, not separately rendered.
-- `⌘F` focuses search; Up/Down navigate timeline nodes; Return docks. Preserve focus on the same accessible object during movement. Tab enters right-hand evidence/actions. Arrows inside editable/selectable text keep native behavior.
-- Escape restores focus to the originating point after closing its depth. Destructive confirmation defaults to Cancel; Return must not silently delete. Preserve text selection and native copy behavior within the separately gated export contract.
-- VoiceOver announces app/source, time, modality, quality, availability and capture state. App icons have accessible names; gaps and selection do not rely on color alone. A decorative origin marker is not a second focusable copy.
-- Use a 2 pt focus ring with a 3 pt offset. Focus and checkbox state are deliberate border exceptions. Increased Contrast strengthens functional boundaries; Reduced Transparency uses solid charcoal. Native glass over unknown desktop content requires the documented contrast underlay. A full light theme is deferred.
-
-These transitions are design specifications and a static storyboard, not a measured interactive prototype. Native material, accessibility and performance need separate implementation verification. No sound, bounce, confetti or recording pulse.
-
-## Basis and limits
-
-Grounded in the [M1 specification](../../archive/FatFish_M1_Capturer_Specification.md), especially §§1–2, 5–6, 10.3, 12.3, 14 and 15. [Verification](VERIFICATION.md) records rendered evidence and checks. Native accessibility, performance, live capture/search, export authorization, deletion behavior and user usability acceptance need separate implementation evidence.
+Grounded in the [M1 specification](../../archive/FatFish_M1_Capturer_Specification.md), especially §§14.4–15, and the [context probe](context-probe.md). This is the owner product surface, distinct from BRA-45/47's synthetic test inspector. No production SwiftUI shell, browser adapter, capture/export/deletion path, or BRA-45 journal implementation was changed.

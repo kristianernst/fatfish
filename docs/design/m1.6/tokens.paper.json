@@ -1,6 +1,6 @@
 {
   "contentHash": {
-    "tokens": "e77114a4"
+    "tokens": "0f3cccb1"
   },
   "tokens": [
     {
@@ -143,7 +143,7 @@
     {
       "name": "--text-title",
       "type": "fontSize",
-      "value": "28px"
+      "value": "24px"
     },
     {
       "name": "--text-display",
@@ -188,7 +188,7 @@
     {
       "name": "--leading-body",
       "type": "lineHeight",
-      "value": "24px"
+      "value": "22px"
     },
     {
       "name": "--leading-section",
@@ -198,7 +198,7 @@
     {
       "name": "--leading-title",
       "type": "lineHeight",
-      "value": "36px"
+      "value": "32px"
     },
     {
       "name": "--leading-display",
@@ -208,12 +208,12 @@
     {
       "name": "--breakpoint-compact",
       "type": "breakpoint",
-      "value": "880px"
+      "value": "1080px"
     },
     {
       "name": "--container-window",
       "type": "container",
-      "value": "960px"
+      "value": "1440px"
     },
     {
       "name": "--container-popover",
@@ -223,13 +223,13 @@
     {
       "name": "--container-sheet",
       "type": "container",
-      "value": "392px"
+      "value": "560px"
     },
     {
       "name": "--container-context",
       "type": "container",
-      "value": "392px",
-      "description": "Right-hand rich context at 960pt window width."
+      "value": "1144px",
+      "description": "Right-hand rich context at the 1440 pt product-window target."
     },
     {
       "name": "--spacing-1",
@@ -264,7 +264,7 @@
     {
       "name": "--radius-control",
       "type": "radius",
-      "value": "17px"
+      "value": "16px"
     },
     {
       "name": "--radius-text-selection",
@@ -274,17 +274,17 @@
     {
       "name": "--radius-panel",
       "type": "radius",
-      "value": "24px"
+      "value": "18px"
     },
     {
       "name": "--radius-window",
       "type": "radius",
-      "value": "28px"
+      "value": "14px"
     },
     {
       "name": "--radius-search",
       "type": "radius",
-      "value": "24px"
+      "value": "20px"
     },
     {
       "name": "--radius-pill",

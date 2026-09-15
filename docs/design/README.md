@@ -1,5 +1,6 @@
 # Design
 
-- [M1.6 owner context profile](m1.6/README.md) — dark-first Paper design with a thin central timeline, continuous left docking, right-hand evidence, 57 tokens and 11 review boards.
+- [M1.6 owner context product screens](m1.6/README.md) — eight dark-first Paper window/menu renderers, a whole spine that moves to the far-left rail, rich stored context, and 57 design tokens.
+- [Context field probe](m1.6/context-probe.md) — schema fields, UI slots, joined display data and deferred depth.
 
-Owner-facing design only. This is separate from the BRA-45/47 synthetic test inspector and implements no production capture or app shell.
+Owner-facing design only, separate from BRA-45/47's synthetic test inspector. No production capture or app shell is implemented.

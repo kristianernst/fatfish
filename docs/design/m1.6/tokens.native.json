@@ -1,12 +1,12 @@
 {
   "profile": "fatfish-m1.6-owner-context",
-  "version": 5,
+  "version": 6,
   "status": "design-proposal",
   "platform": "macOS",
   "units": "logical points",
   "colorSpace": "sRGB",
   "paperUrl": "https://app.paper.design/file/01M2J4750R8HCYXZCDFWVXJBGP/1-0",
-  "paperTokenHash": "e77114a4",
+  "paperTokenHash": "0f3cccb1",
   "colors": {
     "canvas": "#101113",
     "surface": "#1C1E22",
@@ -45,22 +45,22 @@
       },
       "body": {
         "size": 15.0,
-        "lineHeightIntent": 24.0
+        "lineHeightIntent": 22.0
       },
       "section": {
         "size": 20.0,
         "lineHeightIntent": 28.0
       },
       "title": {
-        "size": 28.0,
-        "lineHeightIntent": 36.0
+        "size": 24.0,
+        "lineHeightIntent": 32.0
       },
       "display": {
         "size": 40.0,
         "lineHeightIntent": 46.0
       }
     },
-    "displayUse": "presentation boards only",
+    "displayUse": "Reserved; not used in the product screens.",
     "trackingEm": {
       "body": 0,
       "title": -0.025
@@ -75,18 +75,18 @@
     "8": 32.0
   },
   "radius": {
-    "control": 17.0,
+    "control": 16.0,
     "text-selection": 3.0,
-    "panel": 24.0,
-    "window": 28.0,
-    "search": 24.0,
+    "panel": 18.0,
+    "window": 14.0,
+    "search": 20.0,
     "pill": 999.0
   },
   "container": {
-    "window": 960.0,
+    "window": 1440.0,
     "popover": 320.0,
-    "sheet": 392.0,
-    "context": 392.0
+    "sheet": 560.0,
+    "context": 1144.0
   },
   "focus": {
     "colorToken": "focus",
@@ -110,12 +110,11 @@
       "nativeRadiusCandidate": 0
     },
     "search": {
-      "color": "#000000",
-      "opacity": 0.2,
+      "opacity": 0,
       "offsetX": 0,
-      "offsetY": 6,
-      "cssBlur": 24,
-      "nativeRadiusCandidate": 12
+      "offsetY": 0,
+      "cssBlur": 0,
+      "nativeRadiusCandidate": 0
     },
     "menu": {
       "color": "#000000",
@@ -124,21 +123,30 @@
       "offsetY": 16,
       "cssBlur": 48,
       "nativeRadiusCandidate": 24
+    },
+    "sheet": {
+      "color": "#000000",
+      "opacity": 0.5,
+      "offsetX": 0,
+      "offsetY": 24,
+      "cssBlur": 80,
+      "nativeRadiusCandidate": 40
     }
   },
-  "elevationNote": "Content and dock have no elevation. Prefer native menu elevation; shadow candidates require native visual verification and are separate from backdrop blur.",
+  "elevationNote": "Content and rail have no elevation. Sheets use the specified shadow; native menu elevation is a candidate, separate from backdrop blur.",
   "motion": {
-    "timelineTravelMs": 220,
     "contextFadeMs": 120,
-    "inactiveCueCrossfadeMs": 80,
     "curve": "cubic-bezier(0.2, 0.8, 0.2, 1)",
     "reducedMotionMs": 0,
     "capturePulse": false,
     "interruption": "retarget from current presentation position immediately; no queued animations",
-    "invalidation": "clear affected content and animation snapshots immediately; no exit animation"
+    "invalidation": "clear affected content and animation snapshots immediately; no exit animation",
+    "wholeSpineTravelMs": 220,
+    "cueReflowMs": 80,
+    "persistentObjects": "The entire spine and all attached points translate together. No centered origin marker remains."
   },
   "appearance": "dark-first",
-  "searchHeight": 48,
+  "searchHeight": 40,
   "materials": {
     "content": {
       "fill": "none; dark window foundation",
@@ -146,8 +154,11 @@
       "reduceTransparencyFill": "#101113"
     },
     "menu": {
-      "paperFill": "linear-gradient(140deg, var(--color-glass-highlight), var(--color-glass))",
-      "tintTokens": ["glass-highlight", "glass"],
+      "paperFill": "linear-gradient(145deg, #303339, #181A1D); opaque static material reference",
+      "tintTokens": [
+        "glass-highlight",
+        "glass"
+      ],
       "nativeBackdropBlurCandidate": 30,
       "underlayToken": "material-underlay",
       "reduceTransparencyFill": "#25282D"
@@ -163,24 +174,33 @@
     "colorAlpha": "Resolve each color token as RGBA and apply its embedded alpha once. Do not multiply tint, underlay or control colors by an additional material, layer or group opacity.",
     "contrastRule": "Native glass over unknown desktop content requires the black 65% underlay before the 72% tint. Place secondary text over at most one white 8% control layer. Preserve 4.5:1 small text contrast after compositing; fall back to solid charcoal when unsupported.",
     "increasedContrast": "Strengthen functional focus and checkbox boundaries. The spine is decorative; do not outline every timeline point.",
-    "nativeMapping": "Only small controls and the floating menu use material. No filled left rail or right context panel. Native blur is a candidate, not a measured CSS to SwiftUI equivalence.",
-    "paperLimitation": "Paper backdropFilter previously blurred sibling labels. Static exports use translucent fills, a subtle canvas light gradient and shadows; no live backdrop blur is claimed."
+    "nativeMapping": "Small controls, the menu and temporary content-attached sheets use material. Rail and right context stay unfilled. Native blur remains a candidate.",
+    "paperLimitation": "Paper backdropFilter bleeds beyond sheet bounds. Exports use the token-alpha underlay plus floating tint, shadows and a subtle window gradient; native blur is not verified.",
+    "sheet": {
+      "tintToken": "floating",
+      "underlayToken": "material-underlay",
+      "nativeBackdropBlurCandidate": 24,
+      "reduceTransparencyFill": "#2A2D33"
+    }
   },
-  "minimumWindowWidth": 880,
+  "minimumWindowWidth": 1080,
   "timeline": {
     "spineWidth": 1,
-    "spineXFraction": 0.5,
-    "dockXFraction": 0.125,
-    "contextInsetFromSpine": 56,
-    "contextTrailingInset": 32,
-    "contextWidthAtTarget": 392,
+    "browseSpineXAtTarget": 344,
+    "selectedSpineX": 28,
+    "railWidthAtTarget": 216,
+    "contextLeadingInsetAtTarget": 256,
+    "contextTrailingInset": 40,
+    "contextWidthAtTarget": 1144,
+    "textColumnWidthAtTarget": 744,
+    "secondaryColumnWidthAtTarget": 316,
+    "columnGapAtTarget": 80,
     "nodeStepSpecimen": 90,
     "spineIsTemporalScale": false,
-    "selectedNodePreservesY": true,
-    "originMarkerDiameter": 7,
-    "originMarkerInteractive": false,
+    "allNodeCentersPreserveY": true,
     "nodePointerTarget": 32,
-    "scrolling": "timeline and dock share one scroll coordinate; right evidence scrolls independently",
-    "selectionIdentity": "observation ID, app icon, time and cue remain one accessible object"
+    "scrolling": "Spine and points share one scroll coordinate; right evidence scrolls independently.",
+    "selectionIdentity": "Observation ID, app icon, time and cue remain one accessible object. The whole spine translates; it does not stay centered.",
+    "compactIntent": "Below 1280 pt, secondary details/image enters the evidence scroll flow; static target only is verified."
   }
 }

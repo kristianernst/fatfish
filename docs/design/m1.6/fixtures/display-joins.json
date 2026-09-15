@@ -1,0 +1,26 @@
+{
+  "note": "Synthetic joined display data for Paper only; friendly grant labels are not observation fields or historical grant facts. No capture permission is granted by this fixture.",
+  "workspace": {
+    "workspace_id": "personal",
+    "label": "Personal"
+  },
+  "grant_labels": {
+    "fixture-atlas-text": "Atlas · Text",
+    "fixture-atlas-drafts": "Atlas · Draft fields",
+    "fixture-atlas-reviewed-image": "Atlas · Reviewed images"
+  },
+  "retention": [
+    {
+      "observation_id": "00000000-0000-4000-8000-000000000501",
+      "modality": "text",
+      "payload_id": "00000000-0000-4000-8000-000000000505",
+      "expires_at_utc": "2026-10-11T08:15:00.100Z"
+    },
+    {
+      "observation_id": "00000000-0000-4000-8000-000000000501",
+      "modality": "image",
+      "payload_id": "00000000-0000-4000-8000-000000000507",
+      "expires_at_utc": "2026-09-18T08:15:00.300Z"
+    }
+  ]
+}
