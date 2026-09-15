@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 
 use std::io::Read;
 
-use crate::policy::admission::{Decision, DenyReason, Request, Ticket, Want};
+use crate::policy::admission::{Allowance, Decision, DenyReason, Request, Ticket, Want};
 use crate::policy::epoch::PolicyEpoch;
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{BootId, DeviceId, GapReason, Modality, SourceId, SubmissionId};
@@ -18,8 +18,8 @@ use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter};
 use self::sink::{
-    SYNTHETIC_BOOT, SYNTHETIC_DEVICE, Submission, TEXT_ENCODING, TEXT_PROJECTION, TestSink,
-    payload_digest, wall_now_ns, wall_utc,
+    IMAGE_ENCODING, IMAGE_PROJECTION, Submission, SubmitResult, TEXT_ENCODING, TEXT_PROJECTION,
+    TestSink, payload_digest, wall_utc,
 };
 
 pub mod adapter;
@@ -29,6 +29,8 @@ pub mod sink;
 pub const MAX_HINTS: usize = 128;
 /// §7.3 projected text candidates, queued or in flight.
 pub const MAX_TEXT_IN_FLIGHT: usize = 32;
+/// §7.3: at most two encoded image candidates.
+pub const MAX_ENCODED_IMAGES: usize = 2;
 /// §7.3 aggregate candidate-memory budget.
 pub const MAX_CANDIDATE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -49,6 +51,7 @@ pub struct Accounts {
 #[derive(Debug)]
 pub enum CaptureOutcome {
     Submitted(SubmissionId),
+    Accepted(SubmissionId),
     Held,
     Denied(DenyReason),
     Gap(GapReason),
@@ -108,6 +111,9 @@ pub struct CaptureRuntime {
     sink: TestSink,
     queued: VecDeque<Hint>,
     held: Option<HeldOp>,
+    /// Cancelled acquisition waiting for a late callback. Does not occupy
+    /// the in-flight slot; a missing callback must not block resume.
+    late: Option<HeldOp>,
     reserved_bytes: usize,
     pause: PauseState,
     accounts: Accounts,
@@ -121,6 +127,7 @@ impl CaptureRuntime {
             sink: TestSink::new(),
             queued: VecDeque::new(),
             held: None,
+            late: None,
             reserved_bytes: 0,
             pause: PauseState::Running,
             accounts: Accounts::default(),
@@ -196,10 +203,9 @@ impl CaptureRuntime {
         want: Want,
     ) -> CaptureOutcome {
         self.accounts.attempts += 1;
-        if matches!(want, Want::Image(_)) {
-            return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
-        }
-        if self.held.is_some() {
+        let reserved = self.adapter.payload_len();
+        if !self.can_start(source, want, reserved) {
+            self.accounts.queue_full += 1;
             return CaptureOutcome::Gap(GapReason::QueueFull);
         }
         let ticket = match self.gate.admit(&Request {
@@ -228,11 +234,7 @@ impl CaptureRuntime {
             return CaptureOutcome::Denied(reason);
         }
 
-        let reserved = self.adapter.payload_len();
-        if !self.reserve(reserved) {
-            self.accounts.queue_full += 1;
-            return CaptureOutcome::Gap(GapReason::QueueFull);
-        }
+        self.reserved_bytes += reserved;
 
         let monotonic_start_ns = self.gate.now_ns();
         let wall_start_ns = wall_now_ns();
@@ -291,6 +293,16 @@ impl CaptureRuntime {
         )
     }
 
+    /// Writer-side terminal outcome for an accepted-but-not-committed
+    /// submission. Adapter ack is only [`CaptureOutcome::Submitted`].
+    pub fn complete_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
+        if self.sink.complete(id) {
+            CaptureOutcome::Submitted(id.clone())
+        } else {
+            CaptureOutcome::Gap(GapReason::Paused)
+        }
+    }
+
     /// A native callback that arrived after cancel. The epoch-7 ticket is
     /// still the one being checked; it is never relabeled.
     pub fn late_callback(&mut self) -> CaptureOutcome {
@@ -299,7 +311,7 @@ impl CaptureRuntime {
             reserved,
             monotonic_start_ns,
             wall_start_utc,
-        } = match self.held.take() {
+        } = match self.late.take() {
             Some(held) => held,
             None => {
                 self.accounts.discarded += 1;
@@ -336,9 +348,9 @@ impl CaptureRuntime {
         if self.adapter.cancel_held() {
             self.accounts.cancelled += 1;
         }
-        if let Some(held) = self.held.as_ref() {
-            // Ticket stays so a late callback can be checked, not relabeled.
+        if let Some(held) = self.held.take() {
             self.release(held.reserved);
+            self.late = Some(held);
         }
         self.sink.request_revoke_at_or_below(epoch);
         self.pause = PauseState::Draining { epoch };
@@ -398,6 +410,12 @@ impl CaptureRuntime {
             PauseState::Acknowledged { .. } | PauseState::Failed { .. } | PauseState::Running => {}
             PauseState::Draining { .. } => return Err(DenyReason::Paused),
         }
+        if !self.gate.session_verified() {
+            return Err(DenyReason::SessionUnverified);
+        }
+        self.sink
+            .persist_resume()
+            .map_err(|_| DenyReason::StorageBlocked)?;
         self.gate.resume()?;
         self.pause = PauseState::Running;
         Ok(())
@@ -416,10 +434,30 @@ impl CaptureRuntime {
             self.accounts.discarded += 1;
             return CaptureOutcome::Denied(reason);
         }
+        if exceeds_size_limit(ticket.allowance(), candidate.bytes().len()) {
+            self.release(reserved);
+            return CaptureOutcome::Gap(GapReason::SizeLimit);
+        }
+        let image = matches!(ticket.allowance(), Allowance::Image { .. });
+        let encoding = if image {
+            IMAGE_ENCODING
+        } else {
+            TEXT_ENCODING
+        };
+        let projection_version = if image {
+            IMAGE_PROJECTION
+        } else {
+            TEXT_PROJECTION
+        };
+        let modality = if image {
+            Modality::Image
+        } else {
+            Modality::Text
+        };
         let id = mint_submission_id();
         let workspace = ticket.workspace().clone();
         let bytes = candidate.into_bytes();
-        let keyed_digest = payload_digest(&workspace, Modality::Text, TEXT_ENCODING, &bytes);
+        let keyed_digest = payload_digest(&workspace, modality, encoding, &bytes);
         let monotonic_end_ns = self.gate.now_ns().max(monotonic_start_ns.saturating_add(1));
         let result = self.sink.submit(Submission {
             id: id.clone(),
@@ -429,35 +467,39 @@ impl CaptureRuntime {
             epochs: ticket.epochs(),
             grants: ticket.grants().to_vec(),
             retention: ticket.allowance().retention_class(),
-            device: DeviceId::parse(SYNTHETIC_DEVICE).expect("fixture device"),
-            boot: BootId::parse(SYNTHETIC_BOOT).expect("fixture boot"),
-            modality: Modality::Text,
-            encoding: TEXT_ENCODING,
-            projection_version: TEXT_PROJECTION,
+            encoding,
+            projection_version,
             keyed_digest,
             wall_start_utc: wall_utc(wall_start_ns),
             wall_end_utc: wall_utc(wall_end_ns),
             monotonic_start_ns,
             monotonic_end_ns,
             bytes,
+            image,
         });
         self.release(reserved);
         match result {
-            Ok(id) => CaptureOutcome::Submitted(id),
+            Ok(SubmitResult::Committed(id)) => CaptureOutcome::Submitted(id),
+            Ok(SubmitResult::Accepted(id)) => CaptureOutcome::Accepted(id),
             Err(gap) => CaptureOutcome::Gap(gap),
         }
     }
 
-    fn reserve(&mut self, n: usize) -> bool {
+    fn can_start(&self, source: &SourceId, want: Want, reserved: usize) -> bool {
+        if self.held.is_some() || self.sink.has_in_flight(source) {
+            return false;
+        }
         let bytes = self
             .reserved_bytes
             .saturating_add(self.sink.in_flight_bytes())
-            .saturating_add(n);
-        if self.in_flight_ops() >= MAX_TEXT_IN_FLIGHT || bytes > MAX_CANDIDATE_BYTES {
+            .saturating_add(reserved);
+        if bytes > MAX_CANDIDATE_BYTES {
             return false;
         }
-        self.reserved_bytes += n;
-        true
+        match want {
+            Want::Text => self.sink.text_in_flight() < MAX_TEXT_IN_FLIGHT,
+            Want::Image(_) => self.sink.image_in_flight() < MAX_ENCODED_IMAGES,
+        }
     }
 
     fn release(&mut self, n: usize) {
@@ -466,6 +508,15 @@ impl CaptureRuntime {
 
     fn in_flight_ops(&self) -> usize {
         usize::from(self.held.is_some()) + self.sink.in_flight_count()
+    }
+}
+
+fn exceeds_size_limit(allowance: Allowance, len: usize) -> bool {
+    match allowance {
+        Allowance::Text { max_utf8_bytes, .. } => len > max_utf8_bytes,
+        Allowance::Image {
+            max_encoded_bytes, ..
+        } => len > max_encoded_bytes,
     }
 }
 
