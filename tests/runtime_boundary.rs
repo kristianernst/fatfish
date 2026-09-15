@@ -176,3 +176,42 @@ fn an_exhausted_source_epoch_cannot_be_admitted() {
     assert_eq!(runtime.adapter().acquire_count(), 0);
     assert!(runtime.sink().is_empty());
 }
+
+#[test]
+fn enroll_cannot_rewind_a_retired_generation() {
+    let identity = notes("w1");
+    let mut runtime = ready(identity.clone());
+    runtime
+        .gate_mut()
+        .enroll(source(), identity.clone(), SourceEpoch::ZERO);
+    runtime.adapter_mut().hold_next();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    runtime.gate_mut().source_changed(&source());
+    runtime
+        .gate_mut()
+        .enroll(source(), identity.clone(), SourceEpoch::ZERO);
+    match runtime.complete_held() {
+        CaptureOutcome::Denied(DenyReason::SourceChanged | DenyReason::EpochChanged) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn a_missing_adapter_identity_is_adapter_unavailable() {
+    let identity = notes("w1");
+    let mut runtime = CaptureRuntime::new(ScriptedGate::admitting());
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+    runtime.adapter_mut().set_resolved(identity.clone());
+    match runtime.capture(&source(), &identity, Want::Text) {
+        CaptureOutcome::Submitted(_) => {}
+        other => panic!("{other:?}"),
+    }
+}

@@ -103,8 +103,8 @@ impl CaptureRuntime {
         let resolved = match self.adapter.resolved() {
             Some(resolved) => resolved.clone(),
             None => {
-                self.accounts.denied += 1;
-                return CaptureOutcome::Denied(DenyReason::InvalidIdentity);
+                self.gate.cancel_lease(&ticket);
+                return CaptureOutcome::Gap(GapReason::AdapterUnavailable);
             }
         };
         if let Err(reason) = self.gate.claim(&ticket, &resolved) {

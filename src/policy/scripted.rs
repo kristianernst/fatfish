@@ -76,7 +76,9 @@ impl ScriptedGate {
     /// Pin a source at a chosen generation so the runtime can run the
     /// epoch-7 late-callback example from the contract.
     pub fn enroll(&mut self, source: SourceId, identity: SourceIdentity, epoch: SourceEpoch) {
-        self.sources.insert(source, SourceState { epoch, identity });
+        self.sources
+            .entry(source)
+            .or_insert(SourceState { epoch, identity });
     }
 
     pub fn source_changed(&mut self, source: &SourceId) {
@@ -143,6 +145,10 @@ impl ScriptedGate {
             Some(_) => Ok(()),
             None => Err(DenyReason::LeaseConsumed),
         }
+    }
+
+    pub fn cancel_lease(&mut self, ticket: &Ticket) {
+        self.outstanding.remove(&ticket.lease());
     }
 
     pub fn validate(&self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
