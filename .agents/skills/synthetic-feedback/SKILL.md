@@ -40,14 +40,7 @@ For a short fixture iteration:
 cargo run --locked -- fixtures
 ```
 
-Inspect the JSON as well as the exit code. At the current baseline:
-
-- All eight macOS Rust tests pass, including the late-worker race and rejection before disk-store creation.
-- All 13 session entries discard late callbacks, block automatic resume, and reject the old ticket after explicit rearm.
-- Eight geometry cases pass. Mixed scale, fractional pixels, oversized frames, and unknown scale produce `dimensions: null`; denial is the expected result.
-- `a_b_a_old_ticket` is `rejected`, `capture_enabled` is false, and `native_gates` is `NOT_ESTABLISHED`.
-
-Fixture JSON is embedded at compile time. Use Cargo after editing `tests/fixtures/`; an old binary does not reread those files. The [tests](../../../tests/probes.rs) and [fixture runner](../../../src/fixtures.rs) define the current oracle. Add or change a fixture only for the behavior under development.
+Inspect the JSON as well as the exit code. Fixture JSON is embedded at compile time. Use Cargo after editing `tests/fixtures/`; an old binary does not reread those files. The [tests](../../../tests/probes.rs) and [fixture runner](../../../src/fixtures.rs) define the current oracle. Add or change a fixture only for the behavior under development.
 
 ## Check an expected failure
 

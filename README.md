@@ -1,6 +1,8 @@
-# FatFish M1 — Developer handoff
+# fatfish
 
-**Revision 0.1 · September 11, 2026 · Working title**
+Implementation starts at [spikes/M1.0/](spikes/M1.0/) and [AGENTS.md](AGENTS.md).
+
+**Revision 0.1 · September 11, 2026**
 
 A proposed specification for a private, Rust-first, single-person work capturer. Text and optional images are first-class evidence. Memory interpretation, model inference, synchronization, company sharing, and autonomous action are outside this milestone.
 

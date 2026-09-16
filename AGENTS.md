@@ -1,9 +1,9 @@
 # Agent instructions (fatfish)
 
-Follow the coding philosophy in `.agents/skills/coding-philosophy/SKILL.md` (also `CLAUDE.md`).
+Follow the coding philosophy in `.agents/skills/coding-philosophy/SKILL.md`.
 
 Also:
-- Design docs live under `docs/archive/`, not the repo root.
+- Design docs live under `docs/archive/`, not the repo root. Living oracle context packages live under `docs/oracle/` (not the frozen handoff tree).
 - Synthetic inputs and default-deny for M1 capture work. No unrestricted real-work recording.
 - Prefer Codex CLI computer use / Chrome / Accessibility for end-to-end proof. Package sticky learnings as repo skills.
 - Kristian owns merges. Do not merge unless he explicitly says so.

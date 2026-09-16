@@ -7,7 +7,7 @@ description: Use when launching coding agents so they always report progress bac
 
 At the end of every meaningful turn (done, blocked, waiting on owner, PR opened, CLEAN/fail), report without being asked.
 
-## Required (FatFish)
+## Required (fatfish)
 Update the Linear Fatfish Fleet issue for that stream before stopping:
 1. Refresh fleet fields in the description: Owner, Stage, PRs, Cloud agent (session id), Last commit (PR tip UTC if any).
 2. Set Stage label only: Working / Watching 1/3 / 2/3 / 3/3 / Ready for review / Holding / Blocked / Done / Cancelled.

@@ -98,6 +98,5 @@ The parent of the new directory must exist. Creation uses exclusive directory/fi
 - [Native window fixture matrix](window-fixtures.csv)
 - [Collected content-free evidence](evidence/)
 - [Implementation decision](../../decisions/ADR-M1.0-probe-boundary.md)
-- [Prepared PR description](PR.md)
 
 Before distribution Kristian must select a consistent signing identity and verify the Keychain access policy, supply a pinned SQLCipher build, and arrange the owner's physical macOS build plus a second tested build. No supported build can be declared from the present sandbox observations.
