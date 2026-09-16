@@ -46,6 +46,20 @@ fn manifest() -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn commoncrypto_rejects_a_different_or_missing_os_build() {
+    let (library, mut pin) = VerifiedCipher::test_pin(&manifest()).unwrap();
+    let platform = format!("macos/{}", std::env::consts::ARCH);
+    for os_build in [json!("different-build"), Value::Null] {
+        pin["artifacts"][&platform]["os_build"] = os_build;
+        assert!(
+            matches!(VerifiedCipher::load_pinned(Path::new(&library), &pin),
+            Err(reason) if reason == "sqlcipher_build_not_verified")
+        );
+    }
+}
+
 #[test]
 fn parameter_binding_preserves_types_and_never_interprets_values() {
     let cipher = VerifiedCipher::test_fixture().unwrap();

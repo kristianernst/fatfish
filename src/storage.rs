@@ -69,7 +69,13 @@ impl StorageProbe {
         };
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         let artifact = &pin["artifacts"][&platform];
+        let os_build = Self::os_build();
+        // CommonCrypto lives in Apple's shared cache and may report "unknown".
+        // Its bytes are not covered by our dylib hash; bind eligibility to the OS.
+        let os_pinned = std::env::consts::OS != "macos"
+            || (os_build.is_some() && artifact["os_build"].as_str() == os_build.as_deref());
         let pinned = hash.is_some()
+            && os_pinned
             && artifact["sha256"].as_str() == hash
             && artifact["crypto_provider"].as_str() == Some(provider.as_str())
             && artifact["crypto_provider_version"].as_str() == Some(provider_version.as_str())
@@ -83,6 +89,7 @@ impl StorageProbe {
         Ok(
             json!({"spike":"SP-03","kind":"runtime_manifest","status":if eligible {"ELIGIBLE_FOR_SYNTHETIC_TEST"} else {"BLOCKED"},
             "platform":platform,"artifact_sha256":hash,"cipher_version":cipher,
+            "os_build":os_build,"os_build_pinned":os_pinned,
             "crypto_provider":provider,"crypto_provider_version":provider_version,"sqlite_version":sqlite,
             "sqlite_source_id":source,"compile_options":options,"missing_compile_options":missing,
             "encryption_present":encryption_present,"build_pinned":pinned,"storage_test_eligible":eligible,
@@ -198,6 +205,31 @@ impl StorageProbe {
             .and_then(|mut source| source.read_exact(key.as_mut_slice()))
             .map_err(|_| "os_randomness_unavailable")?;
         Ok(key)
+    }
+
+    fn os_build() -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut bytes = [0u8; 128];
+            let mut size = bytes.len();
+            // SAFETY: the output points to a writable buffer of the stated size;
+            // null newp means read-only access to the kernel's build identifier.
+            let status = unsafe {
+                libc::sysctlbyname(
+                    c"kern.osversion".as_ptr(),
+                    bytes.as_mut_ptr().cast(),
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if status == 0 && size > 1 && size <= bytes.len() && bytes[size - 1] == 0 {
+                return std::str::from_utf8(&bytes[..size - 1])
+                    .ok()
+                    .map(str::to_owned);
+            }
+        }
+        None
     }
 
     fn file_hash(path: &Path) -> Result<Vec<u8>, String> {
