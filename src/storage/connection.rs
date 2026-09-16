@@ -500,6 +500,8 @@ impl Connection {
             self.execute("PRAGMA query_only=ON", &[])?;
         } else {
             self.execute("PRAGMA max_page_count=2097152", &[])?;
+            // Empty files only: this is a no-op after tables exist.
+            self.execute("PRAGMA auto_vacuum=INCREMENTAL", &[])?;
             self.execute("PRAGMA journal_mode=WAL", &[])?;
             self.execute("PRAGMA wal_autocheckpoint=0", &[])?;
         }
@@ -508,6 +510,7 @@ impl Connection {
             || self.scalar_text("PRAGMA foreign_keys")? != "1"
             || self.scalar_text("PRAGMA synchronous")? != "2"
             || self.scalar_text("PRAGMA journal_mode")? != "wal"
+            || (!readonly && self.scalar_text("PRAGMA auto_vacuum")? != "2")
         {
             return Err("unsafe_runtime_settings".into());
         }

@@ -205,15 +205,26 @@ impl Journal {
     pub fn checkpoint(&mut self) -> Result<bool, String> {
         // Read APIs finalize their statements before returning; the application
         // cannot hold an open reader across this control-priority checkpoint.
-        let rows = self.db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
-        let complete = rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0));
+        let complete = self.truncate_wal()?;
         if complete {
             self.db.execute(
                 "UPDATE journal_maintenance SET cleanup_pending=0 WHERE singleton=1",
                 &[],
             )?;
+            let _ = self.reclaim_free_pages();
         }
         Ok(complete)
+    }
+
+    fn truncate_wal(&self) -> Result<bool, String> {
+        let rows = self.db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
+        Ok(rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0)))
+    }
+
+    fn reclaim_free_pages(&self) -> Result<(), String> {
+        self.db.execute("PRAGMA incremental_vacuum", &[])?;
+        let _ = self.truncate_wal()?;
+        Ok(())
     }
 }
 

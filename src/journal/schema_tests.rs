@@ -370,6 +370,29 @@ fn text_limits_count_utf8_bytes_across_blocks_and_encoded_bytes_separately() {
     assert_eq!(text_utf8_bytes(&encoded), Err("text_encoded_limit"));
 }
 
+fn duplicate_text_key_payload(hidden: &str, visible: &str) -> Vec<u8> {
+    format!(
+        r#"{{"schema_version":1,"encoding":"UTF-8","stage":"approved_projection","offset_unit":"utf8_bytes","blocks":[{{"block_id":"b1","order":0,"role":"code","text":"{hidden}","text":"{visible}","visibility":"window_text"}}]}}"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn text_rejects_duplicate_json_keys_instead_of_last_wins() {
+    let hidden = "a".repeat(300_000);
+    let encoded = duplicate_text_key_payload(&hidden, "short");
+    let last_wins: Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(last_wins["blocks"][0]["text"], "short");
+    assert!(encoded.len() > TEXT_LIMIT);
+    assert!(hidden.len() > TEXT_LIMIT);
+    assert_eq!(text_utf8_bytes(&encoded), Err("duplicate_json_key"));
+    assert_eq!(text_body(&encoded).unwrap_err(), "duplicate_json_key");
+    assert_eq!(
+        text_utf8_bytes(&duplicate_text_key_payload("aa", "bb")),
+        Err("duplicate_json_key")
+    );
+}
+
 #[test]
 fn runtime_projection_copies_native_provenance_and_rejects_missing_adapter_metadata() {
     let mut submission = runtime_submission();

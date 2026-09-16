@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::LazyLock;
 
 use jsonschema::Validator;
+use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::{Zeroize, Zeroizing};
@@ -228,6 +231,95 @@ impl Drop for TextValue {
     }
 }
 
+/// serde_json last-wins on duplicate keys; stored payload bytes keep every key.
+struct UniqueJson(Value);
+
+impl UniqueJson {
+    fn from_slice(bytes: &[u8]) -> Result<Value, &'static str> {
+        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+        let UniqueJson(value) = UniqueJson::deserialize(&mut deserializer).map_err(Self::error)?;
+        deserializer.end().map_err(|_| "invalid_text_payload")?;
+        Ok(value)
+    }
+
+    fn error(error: serde_json::Error) -> &'static str {
+        if error.to_string().contains("duplicate_json_key") {
+            "duplicate_json_key"
+        } else {
+            "invalid_text_payload"
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueJsonVisitor)
+    }
+}
+
+struct UniqueJsonVisitor;
+
+impl<'de> Visitor<'de> for UniqueJsonVisitor {
+    type Value = UniqueJson;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("json")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Bool(value)))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Number(value.into())))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Number(value.into())))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(
+            serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number),
+        ))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::String(value.into())))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::String(value)))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Null))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Null))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(UniqueJson(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(UniqueJson(Value::Array(items)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some((key, UniqueJson(value))) = map.next_entry()? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom("duplicate_json_key"));
+            }
+            object.insert(key, value);
+        }
+        Ok(UniqueJson(Value::Object(object)))
+    }
+}
+
 pub(crate) fn zeroize_json(value: &mut Value) {
     match value {
         Value::String(value) => value.zeroize(),
@@ -246,7 +338,7 @@ fn text_value(bytes: &[u8]) -> Result<(TextValue, usize), &'static str> {
     if bytes.len() > TEXT_ENCODED_LIMIT {
         return Err("text_encoded_limit");
     }
-    let value = TextValue(serde_json::from_slice(bytes).map_err(|_| "invalid_text_payload")?);
+    let value = TextValue(UniqueJson::from_slice(bytes)?);
     if !TEXT_PAYLOAD
         .as_ref()
         .map_err(|error| *error)?

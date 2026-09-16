@@ -583,18 +583,24 @@ impl Journal {
 
     fn ensure_capacity(&mut self, incoming: u64) -> Result<(), String> {
         self.check_fault("capacity")?;
-        let wal = fs::metadata(self.directory.join("journal.db-wal"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if wal.saturating_add(incoming.saturating_mul(4) + 1024 * 1024) >= WAL_CEILING
-            && !self.checkpoint()?
-        {
-            return Err("journal_wal_reader_blocked".into());
-        }
-        if !self.payload_budget(incoming)? {
-            return Err("journal_storage_reserve".into());
+        let allowance = incoming.saturating_mul(4) + 1024 * 1024;
+        let wal_tight = self.wal_len().saturating_add(allowance) >= WAL_CEILING;
+        let quota_tight = !self.payload_budget(incoming)?;
+        if wal_tight || quota_tight {
+            if !self.checkpoint()? && wal_tight {
+                return Err("journal_wal_reader_blocked".into());
+            }
+            if !self.payload_budget(incoming)? {
+                return Err("journal_storage_reserve".into());
+            }
         }
         Ok(())
+    }
+
+    fn wal_len(&self) -> u64 {
+        fs::metadata(self.directory.join("journal.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     fn existing_payload(
@@ -640,10 +646,26 @@ impl Journal {
     fn payload_budget(&self, incoming: u64) -> Result<bool, String> {
         // Space for pages, indexes and WAL; control and deletion bypass this gate.
         let allowance = incoming.saturating_mul(4) + 1024 * 1024;
-        Ok(
-            directory_bytes(&self.directory)?.saturating_add(allowance) <= STORE_QUOTA
-                && free_bytes(&self.directory)? >= FREE_RESERVE.saturating_add(allowance),
-        )
+        let used = directory_bytes(&self.directory)?.saturating_sub(self.reusable_bytes()?);
+        Ok(used.saturating_add(allowance) <= STORE_QUOTA
+            && free_bytes(&self.directory)? >= FREE_RESERVE.saturating_add(allowance))
+    }
+
+    fn reusable_bytes(&self) -> Result<u64, String> {
+        let pages = self.pragma_u64("PRAGMA freelist_count")?;
+        let page_size = self.pragma_u64("PRAGMA page_size")?;
+        let db = fs::metadata(self.directory.join("journal.db"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        Ok(pages.saturating_mul(page_size).min(db))
+    }
+
+    fn pragma_u64(&self, sql: &'static str) -> Result<u64, String> {
+        match self.db.scalar(sql, &[])? {
+            Cell::Integer(value) if value >= 0 => Ok(value as u64),
+            Cell::Text(value) => value.parse().map_err(|_| "journal_column_type".into()),
+            Cell::Integer(_) | Cell::Blob(_) | Cell::Null => Err("journal_column_type".into()),
+        }
     }
 
     fn check_fault(&mut self, point: &str) -> Result<(), String> {

@@ -360,6 +360,39 @@ fn partial_modalities_keep_valid_evidence_without_a_gap() {
     );
     assert_eq!(count(&j, "observations"), 2);
     assert_eq!(count(&j, "coverage_gaps"), 1);
+    let mut s = submitted(&j, "short", "personal", DATE, false);
+    s.payloads[0].bytes = Zeroizing::new(format!(
+        r#"{{"schema_version":1,"encoding":"UTF-8","stage":"approved_projection","offset_unit":"utf8_bytes","blocks":[{{"block_id":"b1","order":0,"role":"code","text":"{}","text":"short","visibility":"window_text"}}]}}"#,
+        "a".repeat(300_000)
+    ).into_bytes());
+    s.payloads[0].keyed_digest = j.digest(&s.workspace, &s.payloads[0]);
+    assert_eq!(
+        j.accept(s, &allow),
+        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SizeLimit))
+    );
+    assert_eq!(count(&j, "payloads"), 2);
+    assert_eq!(count(&j, "observations"), 2);
+}
+
+#[test]
+fn queue_counts_metadata_and_payload_descriptors() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let mut s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    let version = format!("{}/1", "a".repeat(33 * 1024 * 1024 - 2));
+    s.metadata["representations"][0]["projection_version"] = json!(version.clone());
+    s.payloads[0].projection_version = version;
+    s.payloads[0].keyed_digest = j.digest(&s.workspace, &s.payloads[0]);
+    assert_eq!(schema::validate_submitted(&s.metadata), Ok(()));
+    assert!(s.byte_len() > 32 * 1024 * 1024);
+    assert!(s.payloads[0].bytes.len() < 1024);
+    assert_eq!(
+        j.accept(s, &allow),
+        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::QueueFull))
+    );
+    assert_eq!(count(&j, "payloads"), 0);
+    assert_eq!(j.in_flight_bytes(), 0);
 }
 
 #[test]

@@ -187,6 +187,7 @@ fn full_wal_and_memory_temporary_work_hold_at_runtime() {
         ("cache_size", -2048),
         ("mmap_size", 0),
         ("max_page_count", 2097152),
+        ("auto_vacuum", 2),
         ("wal_autocheckpoint", 0),
     ] {
         assert_eq!(

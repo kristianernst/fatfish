@@ -217,3 +217,101 @@ fn quota_rechecks_payload_reuse_after_expiry() {
         assert_eq!(count(&journal, "observations"), 1);
     }
 }
+
+#[test]
+fn forget_reclaims_main_database_pages_for_quota() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.create();
+    let marker = CANARY.repeat(8000);
+    let mut registered = false;
+    for index in 0..5 {
+        let submission = submitted(
+            &journal,
+            &format!("{marker}{index}"),
+            "personal",
+            DATE,
+            false,
+        );
+        if !registered {
+            register(&mut journal, &submission);
+            registered = true;
+        }
+        commit(&mut journal, submission);
+    }
+    assert!(journal.checkpoint().unwrap());
+    let before = fs::metadata(fixture.directory.join("journal.db"))
+        .unwrap()
+        .len();
+    leave_metadata_room(&mut journal);
+    let next = submitted(&journal, &format!("{marker}next"), "personal", DATE, false);
+    let incoming = next.payloads[0].bytes.len() as u64;
+    assert!(!journal.payload_budget(incoming).unwrap());
+    assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 5);
+    assert!(journal.checkpoint().unwrap());
+    let after = fs::metadata(fixture.directory.join("journal.db"))
+        .unwrap()
+        .len();
+    assert!(
+        after + 64 * 1024 < before,
+        "main db did not shrink: before={before} after={after}"
+    );
+    assert!(journal.payload_budget(incoming).unwrap());
+    commit(&mut journal, next);
+    assert_eq!(count(&journal, "payloads"), 1);
+}
+
+#[test]
+fn text_quota_pressure_checkpoints_wal_below_ceiling() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.create();
+    let first = submitted(&journal, CANARY, "personal", DATE, false);
+    register(&mut journal, &first);
+    commit(&mut journal, first);
+    assert!(journal.checkpoint().unwrap());
+    journal
+        .db
+        .execute("CREATE TABLE wal_pressure(data BLOB)", &[])
+        .unwrap();
+    journal
+        .db
+        .execute("INSERT INTO wal_pressure VALUES(zeroblob(1))", &[])
+        .unwrap();
+    let mut blob = vec![0x5A; 256 * 1024];
+    let wal = fixture.directory.join("journal.db-wal");
+    for round in 0..16u8 {
+        blob.fill(round);
+        journal
+            .db
+            .execute("UPDATE wal_pressure SET data=?1", &[Param::Blob(&blob)])
+            .unwrap();
+        if fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) >= 2 * 1024 * 1024 {
+            break;
+        }
+    }
+    let wal_len = fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert!(wal_len < WAL_CEILING);
+    assert!(
+        wal_len >= 2 * 1024 * 1024,
+        "reclaimable WAL stayed at {wal_len}"
+    );
+    let submission = submitted(&journal, &CANARY.repeat(4096), "personal", DATE, false);
+    let incoming = submission.payloads[0].bytes.len() as u64;
+    let allowance = incoming * 4 + 1024 * 1024;
+    let padding = File::create(fixture.directory.join("quota.padding")).unwrap();
+    padding
+        .set_len(
+            STORE_QUOTA - directory_bytes(&fixture.directory).unwrap() - allowance + 1024 * 1024,
+        )
+        .unwrap();
+    assert!(!journal.payload_budget(incoming).unwrap());
+    let id = submission.id.clone();
+    assert!(matches!(
+        journal.accept(submission, &allow),
+        Acceptance::Accepted(_)
+    ));
+    assert!(matches!(
+        journal.commit_accepted(&id, &allow),
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(count(&journal, "payloads"), 2);
+}

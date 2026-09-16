@@ -33,7 +33,32 @@ pub struct JournalSubmission {
 
 impl JournalSubmission {
     pub(crate) fn byte_len(&self) -> usize {
-        self.payloads.iter().map(|p| p.bytes.len()).sum()
+        Self::json_bytes(&self.metadata).saturating_add(
+            self.payloads
+                .iter()
+                .map(|payload| {
+                    payload
+                        .bytes
+                        .len()
+                        .saturating_add(payload.encoding.len())
+                        .saturating_add(payload.projection_version.len())
+                        .saturating_add(payload.keyed_digest.len())
+                })
+                .sum(),
+        )
+    }
+
+    fn json_bytes(value: &Value) -> usize {
+        match value {
+            Value::Null | Value::Bool(_) => 4,
+            Value::Number(n) => n.to_string().len(),
+            Value::String(s) => s.len(),
+            Value::Array(items) => items.iter().map(Self::json_bytes).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| key.len().saturating_add(Self::json_bytes(value)))
+                .sum(),
+        }
     }
 }
 impl Drop for JournalSubmission {
