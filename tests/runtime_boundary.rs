@@ -1,7 +1,7 @@
 //! B1: the fake adapter crosses the policy boundary and nowhere else.
 
 use fatfish_spikes::policy::admission::{DenyReason, Want};
-use fatfish_spikes::policy::epoch::SourceEpoch;
+use fatfish_spikes::policy::epoch::{Epochs, PolicyEpoch, SourceEpoch};
 use fatfish_spikes::policy::identity::SourceIdentity;
 use fatfish_spikes::policy::ids::{
     BootId, DeviceId, GapReason, GrantId, Modality, RetentionClass, SourceId, SubmissionId,
@@ -9,9 +9,11 @@ use fatfish_spikes::policy::ids::{
 };
 use fatfish_spikes::policy::scripted::ScriptedGate;
 use fatfish_spikes::runtime::sink::{
-    SYNTHETIC_BOOT, SYNTHETIC_DEVICE, TEXT_ENCODING, TEXT_PROJECTION, payload_digest, wall_utc,
+    DrainResult, SYNTHETIC_BOOT, SYNTHETIC_DEVICE, Sink, Submission, SubmitResult, TEXT_ENCODING,
+    TEXT_PROJECTION, payload_digest, wall_utc,
 };
 use fatfish_spikes::runtime::{CaptureOutcome, CaptureRuntime};
+use zeroize::Zeroize;
 
 fn source() -> SourceId {
     SourceId::parse("00000000-0000-4000-8000-000000000043").unwrap()
@@ -349,5 +351,90 @@ fn a_missing_adapter_identity_is_adapter_unavailable() {
     match runtime.capture(&source(), &identity, Want::Text) {
         CaptureOutcome::Submitted(_) => {}
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_custom_sink_preserves_rejections_and_write_failures() {
+    for reason in [
+        GapReason::PolicyExcluded,
+        GapReason::SourceChanged,
+        GapReason::SizeLimit,
+        GapReason::StorageBlocked,
+    ] {
+        let identity = notes("w1");
+        let mut runtime =
+            CaptureRuntime::with_sink(ScriptedGate::admitting(), RejectingSink(reason));
+        runtime.adapter_mut().set_resolved(identity.clone());
+        match runtime.capture(&source(), &identity, Want::Text) {
+            CaptureOutcome::Gap(actual) if reason != GapReason::StorageBlocked => {
+                assert_eq!(actual, reason);
+            }
+            CaptureOutcome::WriteFailed(_) if reason == GapReason::StorageBlocked => {}
+            other => panic!("{reason:?}: {other:?}"),
+        }
+        assert_eq!(runtime.adapter().acquire_count(), 1);
+        assert_eq!(runtime.accounts().in_flight, 0);
+        assert_eq!(runtime.accounts().reserved_bytes, 0);
+    }
+}
+
+struct RejectingSink(GapReason);
+
+impl Sink for RejectingSink {
+    fn submit(
+        &mut self,
+        mut submission: Submission,
+        live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
+    ) -> Result<SubmitResult, GapReason> {
+        assert_eq!(live(&submission.source, submission.epochs), Ok(()));
+        submission.bytes.zeroize();
+        Err(self.0)
+    }
+
+    fn complete(
+        &mut self,
+        _id: &SubmissionId,
+        _live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
+    ) -> DrainResult {
+        DrainResult::Absent
+    }
+
+    fn request_revoke_at_or_below(&mut self, _epoch: PolicyEpoch) {}
+
+    fn quiesced(&self, _epoch: PolicyEpoch) -> bool {
+        true
+    }
+
+    fn persist_pause(&mut self, _epoch: PolicyEpoch) -> Result<(), GapReason> {
+        Err(GapReason::StorageBlocked)
+    }
+
+    fn persist_resume(&mut self) -> Result<(), GapReason> {
+        Err(GapReason::StorageBlocked)
+    }
+
+    fn paused_flag(&self) -> Option<PolicyEpoch> {
+        None
+    }
+
+    fn in_flight_count(&self) -> usize {
+        0
+    }
+
+    fn has_in_flight(&self, _source: &SourceId) -> bool {
+        false
+    }
+
+    fn text_in_flight(&self) -> usize {
+        0
+    }
+
+    fn image_in_flight(&self) -> usize {
+        0
+    }
+
+    fn in_flight_bytes(&self) -> usize {
+        0
     }
 }

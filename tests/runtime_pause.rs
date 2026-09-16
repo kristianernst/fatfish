@@ -10,7 +10,8 @@ use fatfish_spikes::policy::ids::{BootId, DeviceId, GapReason, Modality, SourceI
 use fatfish_spikes::policy::scripted::ScriptedGate;
 use fatfish_spikes::runtime::adapter::{SYNTHETIC_PNG, approved_text};
 use fatfish_spikes::runtime::sink::{
-    IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE, payload_digest, wall_utc,
+    IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE, TestSink, payload_digest,
+    wall_utc,
 };
 use fatfish_spikes::runtime::{
     CaptureOutcome, CaptureRuntime, MAX_CANDIDATE_BYTES, MAX_ENCODED_IMAGES, MAX_HINTS,
@@ -54,6 +55,130 @@ fn ack(poll: PausePoll) -> bool {
 fn reopen(runtime: &mut CaptureRuntime) {
     runtime.gate_mut().verify_session();
     runtime.resume().unwrap();
+}
+
+#[test]
+fn stored_pause_requires_fresh_verification_and_explicit_resume() {
+    let identity = notes("w1");
+    let mut sink = TestSink::new();
+    sink.persist_pause(PolicyEpoch::MAX).unwrap();
+    let mut runtime = CaptureRuntime::with_sink(ScriptedGate::admitting(), sink);
+    runtime.adapter_mut().set_resolved(identity.clone());
+
+    assert!(!runtime.gate().session_verified());
+    assert_eq!(
+        runtime.gate().policy_epoch(),
+        PolicyEpoch::ZERO.next().unwrap()
+    );
+    assert_eq!(runtime.resume(), Err(DenyReason::SessionUnverified));
+    assert_eq!(
+        runtime.enqueue(source(), identity.clone(), Want::Text),
+        Err(GapReason::Paused)
+    );
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Denied(DenyReason::Paused)
+    ));
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+
+    runtime.gate_mut().verify_session();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Denied(DenyReason::Paused)
+    ));
+    runtime.resume().unwrap();
+    assert!(runtime.sink().paused_flag().is_none());
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Submitted(_)
+    ));
+}
+
+#[test]
+fn an_unpaused_store_does_not_open_a_closed_gate() {
+    let identity = notes("w1");
+    let mut runtime = CaptureRuntime::with_sink(ScriptedGate::closed(), TestSink::new());
+    runtime.adapter_mut().set_resolved(identity.clone());
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Denied(DenyReason::NoActivePolicy)
+    ));
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+}
+
+#[test]
+fn storage_failure_during_completion_is_write_failed() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.sink_mut().stall(true);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected accepted submission");
+    };
+    runtime.sink_mut().fail_next_write();
+    assert!(matches!(
+        runtime.complete_accepted(&id),
+        CaptureOutcome::WriteFailed(failed) if failed == id
+    ));
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.accounts().in_flight, 0);
+    assert_eq!(runtime.sink().write_failed_count(), 1);
+    assert!(matches!(
+        runtime.complete_accepted(&id),
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable)
+    ));
+}
+
+#[test]
+fn failed_resume_persistence_closes_the_gate_and_retires_the_attempted_generation() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime.adapter_mut().hold_next();
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Held
+    ));
+    let paused = runtime.begin_pause();
+    assert!(ack(runtime.poll_pause()));
+    runtime.gate_mut().verify_session();
+    runtime.sink_mut().fail_resume_persist();
+
+    assert_eq!(runtime.resume(), Err(DenyReason::StorageBlocked));
+    assert!(!runtime.gate().session_verified());
+    assert_eq!(runtime.sink().paused_flag(), Some(paused));
+    let retired = runtime.begin_pause();
+    assert!(retired > paused);
+    assert_eq!(retired, runtime.gate().policy_epoch());
+    assert_eq!(
+        runtime.poll_pause(),
+        PausePoll::Failed {
+            epoch: retired,
+            reason: PauseFailure::SinkFailed,
+        }
+    );
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Denied(DenyReason::Paused)
+    ));
+    assert_eq!(runtime.adapter().acquire_count(), 1);
+    assert_eq!(
+        runtime.enqueue(source(), identity.clone(), Want::Text),
+        Err(GapReason::Paused)
+    );
+    assert!(matches!(
+        runtime.late_callback(),
+        CaptureOutcome::Denied(DenyReason::Paused)
+    ));
+    assert!(runtime.sink().is_empty());
+    assert_eq!(runtime.resume(), Err(DenyReason::SessionUnverified));
+
+    runtime.gate_mut().verify_session();
+    runtime.resume().unwrap();
+    assert!(runtime.sink().paused_flag().is_none());
+    assert!(matches!(
+        runtime.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Submitted(_)
+    ));
+    assert!(runtime.sink().retained()[0].epochs.policy > retired);
 }
 
 #[test]
@@ -418,6 +543,30 @@ fn a_failed_write_keeps_the_submission_id() {
         other => panic!("{other:?}"),
     }
     assert_eq!(runtime.sink().count(), 1);
+}
+
+#[test]
+fn fresh_retry_drops_the_synthetic_buffer_and_reacquires() {
+    let identity = notes("w1");
+    let mut runtime = ready(&identity);
+    runtime
+        .adapter_mut()
+        .set_payload(approved_text("oldcandidate"));
+    runtime.sink_mut().fail_next_write();
+    let CaptureOutcome::WriteFailed(id) = runtime.capture(&source(), &identity, Want::Text) else {
+        panic!("expected write failed");
+    };
+    assert!(runtime.accounts().reserved_bytes > 0);
+    let fresh = approved_text("freshcandidate");
+    runtime.adapter_mut().set_payload(fresh.clone());
+    assert!(matches!(
+        runtime.retry_capture(&id, &source(), &identity, Want::Text),
+        CaptureOutcome::Submitted(retried) if retried == id
+    ));
+    assert_eq!(runtime.adapter().acquire_count(), 2);
+    assert_eq!(runtime.sink().count(), 1);
+    assert_eq!(runtime.sink().retained()[0].bytes, fresh);
+    assert_eq!(runtime.accounts().reserved_bytes, 0);
 }
 
 #[test]

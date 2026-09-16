@@ -62,6 +62,32 @@ Require exit 2, `reason: sqlcipher_build_not_verified`, and a manifest with `enc
 
 ## Native boundary and troubleshooting
 
+### M1.2 encrypted journal tests
+
+`scripts/check.sh` now builds or verifies `target/sqlcipher-test/manifest.json`
+before running Rust tests. This separate SQLCipher build adds DBPAGE only for the
+decrypted-page deletion oracle. The production macOS artifact pin remains blocked;
+never copy the test artifact hash into `native/sqlcipher-build.json` to unblock it.
+
+For a focused iteration after the build:
+
+```sh
+cargo test --locked --lib journal::tests
+cargo test --locked --lib journal::tests::test_inspector_exercises_the_runtime_without_plaintext_output -- --nocapture
+```
+
+The inspector output contains assertions/counts only. Test keys stay in memory;
+crash children receive keys over stdin and SIGKILL creates no core dump. Fixture
+directories and decrypted-page buffers are never evidence attachments.
+
+SQLite's `OPEN_NOFOLLOW` also rejects symlinked ancestor spellings such as `/var`
+on macOS. Canonicalize the trusted fixture directory before opening its DB. Keep
+the application's writer lock in its own file: locking the DB file itself with
+`flock` interfered with SQLite's locks on this host and produced `SQLITE_BUSY`.
+
+See [M1.2 evidence](../../../acceptance/m1.2-journal-evidence.md) for passing
+synthetic cases and the signed-host checks that remain unproved.
+
 On macOS, after the native build succeeds:
 
 ```sh

@@ -1,249 +1,19 @@
-//! Probe-only SQLCipher ABI adapter. No production journal or SQLite fallback.
+//! SQLCipher build verification and the synthetic storage probe.
+mod connection;
+
+use connection::SqlCipher;
+pub(crate) use connection::{Cell, Connection, Param, VerifiedCipher};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use zeroize::Zeroizing;
 
 const BUILD: &str = include_str!("../native/sqlcipher-build.json");
 const CANARY: &str = "FATFISH_SYNTHETIC_ONLY_SP03_91D752C0";
-type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
-type Close = unsafe extern "C" fn(*mut c_void) -> c_int;
-type Prepare = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_char,
-    c_int,
-    *mut *mut c_void,
-    *mut *const c_char,
-) -> c_int;
-type Step = unsafe extern "C" fn(*mut c_void) -> c_int;
-type Finalize = unsafe extern "C" fn(*mut c_void) -> c_int;
-type Columns = unsafe extern "C" fn(*mut c_void) -> c_int;
-type Text = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
-type Bytes = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-type Key = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
-
-struct Library(*mut c_void);
-
-impl Library {
-    fn open(path: &Path) -> Result<Self, String> {
-        if !path.is_absolute() {
-            return Err("absolute_library_path_required".into());
-        }
-        let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "invalid_path")?;
-        // SAFETY: path is NUL-terminated and RTLD_LOCAL keeps exports local. Only
-        // an owner-supplied library is executed; never accept a path from content.
-        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            return Err("library_unavailable".into());
-        }
-        Ok(Self(handle))
-    }
-
-    // SAFETY contract: T must be the exact C ABI function-pointer type named by
-    // symbol. All call sites below use SQLite's published C signatures. Symbols
-    // are used only while Library is alive. No Send/Sync implementation exists.
-    unsafe fn symbol<T: Copy>(&self, name: &CStr) -> Result<T, String> {
-        // SAFETY: the dlopen handle remains live; name is NUL-terminated.
-        let pointer = unsafe { libc::dlsym(self.0, name.as_ptr()) };
-        if pointer.is_null() {
-            return Err(format!("missing_symbol:{}", name.to_string_lossy()));
-        }
-        assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&pointer));
-        // SAFETY: caller supplies the exact signature, per the contract above.
-        Ok(unsafe { std::mem::transmute_copy(&pointer) })
-    }
-}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        // SAFETY: every connection and symbol borrower is gone before Library.
-        unsafe { libc::dlclose(self.0) };
-    }
-}
-
-struct SqlCipher {
-    open: Open,
-    close: Close,
-    prepare: Prepare,
-    step: Step,
-    finalize: Finalize,
-    columns: Columns,
-    text: Text,
-    bytes: Bytes,
-    key: Option<Key>,
-    _library: Library,
-}
-
-impl SqlCipher {
-    fn load(path: &Path) -> Result<Self, String> {
-        let library = Library::open(path)?;
-        // SAFETY: these are the exact published SQLite/SQLCipher C signatures.
-        // The owning Library outlives all function pointers and connections.
-        unsafe {
-            Ok(Self {
-                open: library.symbol(c"sqlite3_open_v2")?,
-                close: library.symbol(c"sqlite3_close")?,
-                prepare: library.symbol(c"sqlite3_prepare_v2")?,
-                step: library.symbol(c"sqlite3_step")?,
-                finalize: library.symbol(c"sqlite3_finalize")?,
-                columns: library.symbol(c"sqlite3_column_count")?,
-                text: library.symbol(c"sqlite3_column_text")?,
-                bytes: library.symbol(c"sqlite3_column_bytes")?,
-                key: library.symbol(c"sqlite3_key").ok(),
-                _library: library,
-            })
-        }
-    }
-
-    fn connection(&self, path: &Path, readonly: bool) -> Result<Connection<'_>, String> {
-        let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "invalid_path")?;
-        let mut handle = std::ptr::null_mut();
-        // No URI or CREATE flags. Disk files must already have been reserved.
-        let flags = if readonly { 1 } else { 2 };
-        // SAFETY: valid strings/out pointer, no concurrent use of the connection.
-        let status = unsafe { (self.open)(path.as_ptr(), &mut handle, flags, std::ptr::null()) };
-        if handle.is_null() {
-            return Err(format!("sqlite_open_{status}"));
-        }
-        let connection = Connection { api: self, handle };
-        if status != 0 {
-            return Err(format!("sqlite_open_{status}"));
-        }
-        Ok(connection)
-    }
-}
-
-struct Connection<'a> {
-    api: &'a SqlCipher,
-    handle: *mut c_void,
-}
-
-impl Connection<'_> {
-    fn key(&self, key: &[u8]) -> Result<(), String> {
-        if key.len() != 32 {
-            return Err("key_must_be_32_bytes".into());
-        }
-        let apply = self.api.key.ok_or("not_sqlcipher")?;
-        // SAFETY: connection is live and owned by this thread. SQLCipher copies
-        // the key during this synchronous call; the borrowed input stays live.
-        let status = unsafe { apply(self.handle, key.as_ptr().cast(), key.len() as c_int) };
-        if status != 0 {
-            return Err(format!("key_status_{status}"));
-        }
-        Ok(())
-    }
-
-    fn query(&self, sql: &str) -> Result<Vec<Vec<String>>, String> {
-        let sql = CString::new(sql).map_err(|_| "invalid_sql")?;
-        let mut handle = std::ptr::null_mut();
-        // SAFETY: live same-thread connection, valid SQL and output pointer.
-        let status = unsafe {
-            (self.api.prepare)(
-                self.handle,
-                sql.as_ptr(),
-                -1,
-                &mut handle,
-                std::ptr::null_mut(),
-            )
-        };
-        let statement = Statement {
-            api: self.api,
-            handle,
-        };
-        if status != 0 || handle.is_null() {
-            return Err(format!("sqlite_query_{status}"));
-        }
-        let mut rows = Vec::new();
-        loop {
-            // SAFETY: statement is initialized and remains live until Drop.
-            match unsafe { (self.api.step)(statement.handle) } {
-                101 => return Ok(rows),
-                100 => {
-                    if rows.len() >= 1024 {
-                        return Err("row_limit".into());
-                    }
-                    // SAFETY: sqlite3_step returned SQLITE_ROW for this statement.
-                    let count = unsafe { (self.api.columns)(statement.handle) };
-                    if !(0..=32).contains(&count) {
-                        return Err("column_limit".into());
-                    }
-                    let mut row = Vec::new();
-                    for i in 0..count {
-                        // SAFETY: i is a valid column; SQLite owns these bytes
-                        // until the next step/finalize. Copy before that happens.
-                        let value = unsafe {
-                            let pointer = (self.api.text)(statement.handle, i);
-                            let len = (self.api.bytes)(statement.handle, i);
-                            if !(0..=8192).contains(&len) {
-                                return Err("value_limit".into());
-                            }
-                            if pointer.is_null() {
-                                String::new()
-                            } else {
-                                String::from_utf8_lossy(std::slice::from_raw_parts(
-                                    pointer,
-                                    len as usize,
-                                ))
-                                .into_owned()
-                            }
-                        };
-                        row.push(value);
-                    }
-                    rows.push(row);
-                }
-                code => return Err(format!("sqlite_query_{}", code & 255)),
-            }
-        }
-    }
-
-    fn scalar(&self, sql: &str) -> Result<String, String> {
-        Ok(self
-            .query(sql)?
-            .first()
-            .and_then(|r| r.first())
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    fn configure(&self) -> Result<(), String> {
-        for sql in [
-            "PRAGMA temp_store=MEMORY",
-            "PRAGMA secure_delete=ON",
-            "PRAGMA foreign_keys=ON",
-            "PRAGMA cache_size=-2048",
-            "PRAGMA mmap_size=0",
-        ] {
-            self.query(sql)?;
-        }
-        if self.scalar("PRAGMA temp_store")? != "2" || self.scalar("PRAGMA secure_delete")? != "1" {
-            return Err("unsafe_runtime_settings".into());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Connection<'_> {
-    fn drop(&mut self) {
-        // SAFETY: all statements have been finalized, library is still live.
-        unsafe { (self.api.close)(self.handle) };
-    }
-}
-
-struct Statement<'a> {
-    api: &'a SqlCipher,
-    handle: *mut c_void,
-}
-
-impl Drop for Statement<'_> {
-    fn drop(&mut self) {
-        // SAFETY: either a live statement or NULL (SQLite permits NULL).
-        unsafe { (self.api.finalize)(self.handle) };
-    }
-}
 
 pub struct StorageProbe;
 
@@ -251,19 +21,25 @@ impl StorageProbe {
     pub fn inspect(library: &str) -> Result<Value, String> {
         let path = Path::new(library);
         let api = SqlCipher::load(path)?;
-        // System dyld-cache libraries may have no standalone file. They can be
-        // inspected, but an absent artifact hash can never satisfy the build pin.
-        let hash = fs::read(path).ok().map(|bytes| Self::digest_hex(&bytes));
+        let pin: Value = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
+        Self::inspect_loaded(&api, &pin)
+    }
+
+    fn inspect_loaded(api: &Rc<SqlCipher>, pin: &Value) -> Result<Value, String> {
+        let hash = api.artifact_sha256();
         let db = api.connection(Path::new(":memory:"), false)?;
-        let cipher = db.scalar("PRAGMA cipher_version")?;
-        let sqlite = db.scalar("SELECT sqlite_version()")?;
-        let source = db.scalar("SELECT sqlite_source_id()")?;
+        let cipher = db.scalar_text("PRAGMA cipher_version")?;
+        let sqlite = db.scalar_text("SELECT sqlite_version()")?;
+        let source = db.scalar_text("SELECT sqlite_source_id()")?;
         let options: Vec<String> = db
-            .query("PRAGMA compile_options")?
+            .query("PRAGMA compile_options", &[])?
             .into_iter()
             .flatten()
+            .filter_map(|cell| match cell {
+                Cell::Text(text) => Some(text),
+                _ => None,
+            })
             .collect();
-        let pin: Value = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
         let version: Vec<u32> = sqlite.split('.').filter_map(|p| p.parse().ok()).collect();
         let number = match version.as_slice() {
             [a, b, c] => a * 1_000_000 + b * 1000 + c,
@@ -284,8 +60,8 @@ impl StorageProbe {
         let keyed = api.key.is_some() && db.key(Self::random_key()?.as_slice()).is_ok();
         let (provider, provider_version) = if keyed {
             (
-                db.scalar("PRAGMA cipher_provider").unwrap_or_default(),
-                db.scalar("PRAGMA cipher_provider_version")
+                db.scalar_text("PRAGMA cipher_provider").unwrap_or_default(),
+                db.scalar_text("PRAGMA cipher_provider_version")
                     .unwrap_or_default(),
             )
         } else {
@@ -294,7 +70,7 @@ impl StorageProbe {
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         let artifact = &pin["artifacts"][&platform];
         let pinned = hash.is_some()
-            && artifact["sha256"].as_str() == hash.as_deref()
+            && artifact["sha256"].as_str() == hash
             && artifact["crypto_provider"].as_str() == Some(provider.as_str())
             && artifact["crypto_provider_version"].as_str() == Some(provider_version.as_str())
             && pin["sqlite_source_id"].as_str() == Some(source.as_str())
@@ -359,23 +135,25 @@ impl StorageProbe {
         } else if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             return Err("existing_fixture_missing_no_reset".into());
         }
-        let api = SqlCipher::load(Path::new(library))?;
-        let db = api.connection(&path, !create)?;
-        db.key(key)?;
-        db.configure()?;
+        let cipher = VerifiedCipher::load(Path::new(library))?;
+        let api = &cipher.api;
+        let db: Connection = cipher.open(&path, key, !create)?;
         if create {
-            if db.scalar("PRAGMA journal_mode=WAL")? != "wal" {
+            if db.scalar_text("PRAGMA journal_mode=WAL")? != "wal" {
                 return Err("wal_not_enabled".into());
             }
-            db.query("PRAGMA wal_autocheckpoint=0")?;
-            db.query("CREATE TABLE fixture (body TEXT NOT NULL)")?;
-            db.query(&format!("INSERT INTO fixture VALUES ('{CANARY}')"))?;
-            db.query("CREATE VIRTUAL TABLE search USING fts5(body)")?;
-            db.query("INSERT INTO search(search,rank) VALUES('secure-delete',1)")?;
-            db.query("INSERT INTO search SELECT body FROM fixture")?;
+            db.execute("PRAGMA wal_autocheckpoint=0", &[])?;
+            db.execute("CREATE TABLE fixture (body TEXT NOT NULL)", &[])?;
+            db.execute("INSERT INTO fixture VALUES (?1)", &[Param::Text(CANARY)])?;
+            db.execute("CREATE VIRTUAL TABLE search USING fts5(body)", &[])?;
+            db.execute(
+                "INSERT INTO search(search,rank) VALUES('secure-delete',?1)",
+                &[Param::Integer(1)],
+            )?;
+            db.execute("INSERT INTO search SELECT body FROM fixture", &[])?;
         }
-        if db.scalar("SELECT body FROM fixture")? != CANARY
-            || db.scalar("SELECT count(*) FROM search WHERE search MATCH 'FATFISH_SYNTHETIC_ONLY_SP03_91D752C0'")? != "1" {
+        if db.scalar_text("SELECT body FROM fixture")? != CANARY
+            || db.scalar_text("SELECT count(*) FROM search WHERE search MATCH 'FATFISH_SYNTHETIC_ONLY_SP03_91D752C0'")? != "1" {
             return Err("correct_key_or_fts_read_failed".into());
         }
         Self::scan_fixture_files(directory)?;
@@ -387,7 +165,7 @@ impl StorageProbe {
         }
         let bad = api.connection(&path, true)?;
         bad.key(wrong.as_slice())?;
-        let wrong_result = bad.query("SELECT count(*) FROM sqlite_master");
+        let wrong_result = bad.query("SELECT count(*) FROM sqlite_master", &[]);
         drop(bad);
         if wrong_result != Err("sqlite_query_26".into()) {
             return Err("wrong_key_did_not_fail_with_notadb".into());
@@ -396,15 +174,13 @@ impl StorageProbe {
             return Err("wrong_key_modified_fixture".into());
         }
         let unkeyed = api.connection(&path, true)?;
-        let unkeyed_result = unkeyed.query("SELECT count(*) FROM sqlite_master");
+        let unkeyed_result = unkeyed.query("SELECT count(*) FROM sqlite_master", &[]);
         drop(unkeyed);
         if unkeyed_result != Err("sqlite_query_26".into()) {
             return Err("missing_key_did_not_fail_with_notadb".into());
         }
-        let reopened = api.connection(&path, true)?;
-        reopened.key(key)?;
-        reopened.configure()?;
-        if reopened.scalar("SELECT body FROM fixture")? != CANARY {
+        let reopened = cipher.open(&path, key, true)?;
+        if reopened.scalar_text("SELECT body FROM fixture")? != CANARY {
             return Err("correct_key_reopen_failed".into());
         }
         Self::scan_fixture_files(directory)?;

@@ -1,6 +1,6 @@
-//! In-memory journal stand-in. Bytes stay in process; nothing is written to
-//! disk. Terminal outcomes follow `contracts/journal-handoff.md` §3. The
-//! pause barrier waits on [`TestSink::quiesced`], never on a wall clock.
+//! Journal sink boundary and its in-memory stand-in. Terminal outcomes follow
+//! `contracts/journal-handoff.md` §3. The pause barrier waits on
+//! [`Sink::quiesced`], never on a wall clock.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,7 +52,8 @@ pub enum SubmitResult {
 #[derive(Debug, Eq, PartialEq)]
 pub enum DrainResult {
     Committed,
-    Revoked,
+    Revoked(GapReason),
+    WriteFailed,
     Absent,
 }
 
@@ -61,6 +62,39 @@ pub enum FailResult {
     WriteFailed,
     Revoked,
     Absent,
+}
+
+/// The runtime owns the gate and sink in one actor. A durable sink must call
+/// `live` inside its commit transaction, before making an observation durable.
+/// `StorageBlocked` is a write failure; other submit errors are rejections.
+pub trait Sink {
+    fn submit(
+        &mut self,
+        submission: Submission,
+        live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
+    ) -> Result<SubmitResult, GapReason>;
+    fn complete(
+        &mut self,
+        id: &SubmissionId,
+        live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
+    ) -> DrainResult;
+    fn request_revoke_at_or_below(&mut self, epoch: PolicyEpoch);
+    fn quiesced(&self, epoch: PolicyEpoch) -> bool;
+    fn persist_pause(&mut self, epoch: PolicyEpoch) -> Result<(), GapReason>;
+    fn persist_resume(&mut self) -> Result<(), GapReason>;
+    fn paused_flag(&self) -> Option<PolicyEpoch>;
+    fn in_flight_count(&self) -> usize;
+    fn has_in_flight(&self, source: &SourceId) -> bool;
+    fn text_in_flight(&self) -> usize;
+    fn image_in_flight(&self) -> usize;
+    fn in_flight_bytes(&self) -> usize;
+
+    /// Only the synthetic sink retains failed payloads for retry tests.
+    /// Durable sinks zeroize terminal failures and have nothing to discard.
+    fn drop_stale_retries(&mut self, _live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>) {}
+
+    /// Drop any synthetic retry buffer before fresh acquisition or discard.
+    fn drop_retry(&mut self, _id: &SubmissionId) {}
 }
 
 #[derive(Debug)]
@@ -118,6 +152,8 @@ impl Drop for InFlight {
     }
 }
 
+/// In-memory test sink. It deliberately retains write-failed payloads for the
+/// synthetic retry tests; durable sinks must zeroize them on terminal failure.
 #[derive(Default)]
 pub struct TestSink {
     in_flight: BTreeMap<SubmissionId, InFlight>,
@@ -125,6 +161,7 @@ pub struct TestSink {
     stall: bool,
     fail_write: bool,
     fail_pause: bool,
+    fail_resume: bool,
     revoke_at: Option<PolicyEpoch>,
     paused_flag: Option<PolicyEpoch>,
     open_txn: bool,
@@ -151,19 +188,32 @@ impl TestSink {
         self.fail_pause = true;
     }
 
+    pub fn fail_resume_persist(&mut self) {
+        self.fail_resume = true;
+    }
+
     /// Accept. Commit immediately unless stalled. A write failure is not a
     /// commit. The runtime-owned `submission.id` is allocated before this
     /// call so `write_failed` can retry the same identity.
-    pub fn submit(&mut self, submission: Submission) -> Result<SubmitResult, GapReason> {
+    pub fn submit(
+        &mut self,
+        submission: Submission,
+        live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
+    ) -> Result<SubmitResult, GapReason> {
         let id = submission.id.clone();
         let flight = inflight(submission);
+        live(&flight.source, flight.epochs)?;
+        if self.should_revoke(&flight.epochs) {
+            self.revoked += 1;
+            return Err(GapReason::Paused);
+        }
         if self.fail_write {
             self.fail_write = false;
             self.write_failed += 1;
             self.failed.insert(id.clone(), flight);
             return Err(GapReason::StorageBlocked);
         }
-        self.finish_submit(id, flight)
+        self.finish_submit(id, flight, live)
     }
 
     pub fn retry(&mut self, id: &SubmissionId) -> Result<SubmitResult, GapReason> {
@@ -180,7 +230,7 @@ impl TestSink {
             self.failed.insert(id.clone(), flight);
             return Err(GapReason::StorageBlocked);
         }
-        self.finish_submit(id.clone(), flight)
+        self.finish_submit(id.clone(), flight, &|_, _| Ok(()))
     }
 
     pub fn retryable(&self, id: &SubmissionId) -> Option<(SourceId, Epochs)> {
@@ -205,21 +255,40 @@ impl TestSink {
         }
     }
 
-    pub fn complete(&mut self, id: &SubmissionId) -> DrainResult {
+    pub fn complete(
+        &mut self,
+        id: &SubmissionId,
+        live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
+    ) -> DrainResult {
         if self.revoked_ids.remove(id) {
-            return DrainResult::Revoked;
+            return DrainResult::Revoked(GapReason::Paused);
         }
         let Some(flight) = self.in_flight.remove(id) else {
             return DrainResult::Absent;
         };
         if self.should_revoke(&flight.epochs) {
             self.revoked += 1;
-            return DrainResult::Revoked;
+            return DrainResult::Revoked(GapReason::Paused);
         }
         self.open_txn = true;
-        self.commit(id.clone(), flight);
+        let result = match live(&flight.source, flight.epochs) {
+            Ok(()) if self.fail_write => {
+                self.fail_write = false;
+                self.write_failed += 1;
+                self.failed.insert(id.clone(), flight);
+                DrainResult::WriteFailed
+            }
+            Ok(()) => {
+                self.commit(id.clone(), flight);
+                DrainResult::Committed
+            }
+            Err(reason) => {
+                self.revoked += 1;
+                DrainResult::Revoked(reason)
+            }
+        };
         self.open_txn = false;
-        DrainResult::Committed
+        result
     }
 
     pub fn pending(&self, id: &SubmissionId) -> Option<(SourceId, Epochs)> {
@@ -294,6 +363,10 @@ impl TestSink {
     }
 
     pub fn persist_resume(&mut self) -> Result<(), GapReason> {
+        if self.fail_resume {
+            self.fail_resume = false;
+            return Err(GapReason::StorageBlocked);
+        }
         self.paused_flag = None;
         Ok(())
     }
@@ -415,13 +488,85 @@ impl TestSink {
         &mut self,
         id: SubmissionId,
         flight: InFlight,
+        live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
     ) -> Result<SubmitResult, GapReason> {
         if self.stall {
             self.in_flight.insert(id.clone(), flight);
             return Ok(SubmitResult::Accepted(id));
         }
-        self.commit(id.clone(), flight);
-        Ok(SubmitResult::Committed(id))
+        self.open_txn = true;
+        let result = live(&flight.source, flight.epochs).map(|()| {
+            self.commit(id.clone(), flight);
+            SubmitResult::Committed(id)
+        });
+        self.open_txn = false;
+        result
+    }
+}
+
+impl Sink for TestSink {
+    fn submit(
+        &mut self,
+        submission: Submission,
+        live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
+    ) -> Result<SubmitResult, GapReason> {
+        self.submit(submission, live)
+    }
+
+    fn complete(
+        &mut self,
+        id: &SubmissionId,
+        live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>,
+    ) -> DrainResult {
+        self.complete(id, live)
+    }
+
+    fn request_revoke_at_or_below(&mut self, epoch: PolicyEpoch) {
+        self.request_revoke_at_or_below(epoch);
+    }
+
+    fn quiesced(&self, epoch: PolicyEpoch) -> bool {
+        self.quiesced(epoch)
+    }
+
+    fn persist_pause(&mut self, epoch: PolicyEpoch) -> Result<(), GapReason> {
+        self.persist_pause(epoch)
+    }
+
+    fn persist_resume(&mut self) -> Result<(), GapReason> {
+        self.persist_resume()
+    }
+
+    fn paused_flag(&self) -> Option<PolicyEpoch> {
+        self.paused_flag()
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.in_flight_count()
+    }
+
+    fn has_in_flight(&self, source: &SourceId) -> bool {
+        self.has_in_flight(source)
+    }
+
+    fn text_in_flight(&self) -> usize {
+        self.text_in_flight()
+    }
+
+    fn image_in_flight(&self) -> usize {
+        self.image_in_flight()
+    }
+
+    fn in_flight_bytes(&self) -> usize {
+        self.in_flight_bytes()
+    }
+
+    fn drop_stale_retries(&mut self, live: &dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>) {
+        self.drop_stale_retries(|source, epochs| live(source, epochs).is_ok());
+    }
+
+    fn drop_retry(&mut self, id: &SubmissionId) {
+        self.drop_retry(id);
     }
 }
 
