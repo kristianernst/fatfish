@@ -1,0 +1,74 @@
+{
+  "note": "Synthetic browse read-model references, not observation envelopes or active capture permissions. The Chrome observation is materialized in observation-rich.json. Other entries supply design-only references.",
+  "workspace_id": "personal",
+  "bucket_start_utc": "2026-09-11T08:15:00Z",
+  "bucket_end_utc": "2026-09-11T08:16:00Z",
+  "members": [
+    {
+      "observation_id": "00000000-0000-4000-8000-000000000501",
+      "bundle_id": "com.google.Chrome",
+      "approved_label": "Atlas capture experiment",
+      "approved_locator": "https://work.example.test/atlas",
+      "wall_start": "2026-09-11T08:15:48.100Z",
+      "wall_end": "2026-09-11T08:15:48.380Z",
+      "retained_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "observation_id": "00000000-0000-4000-8000-000000000602",
+      "bundle_id": "com.apple.Notes",
+      "approved_label": "Review checklist",
+      "approved_locator": "note://fixture/review-checklist",
+      "wall_start": "2026-09-11T08:15:42.100Z",
+      "wall_end": "2026-09-11T08:15:42.160Z",
+      "retained_modalities": [
+        "text"
+      ]
+    },
+    {
+      "observation_id": "00000000-0000-4000-8000-000000000603",
+      "bundle_id": "com.apple.TextEdit",
+      "approved_label": "Capture notes",
+      "approved_locator": "file:///synthetic/capture-notes.txt",
+      "wall_start": "2026-09-11T08:15:36.100Z",
+      "wall_end": "2026-09-11T08:15:36.160Z",
+      "retained_modalities": [
+        "text"
+      ]
+    },
+    {
+      "observation_id": "00000000-0000-4000-8000-000000000604",
+      "bundle_id": "com.apple.Safari",
+      "approved_label": "Capture notes",
+      "approved_locator": "file:///synthetic/capture-notes.txt",
+      "wall_start": "2026-09-11T08:15:22.100Z",
+      "wall_end": "2026-09-11T08:15:22.160Z",
+      "retained_modalities": [
+        "text"
+      ]
+    },
+    {
+      "observation_id": "00000000-0000-4000-8000-000000000605",
+      "bundle_id": "com.apple.finder",
+      "approved_label": "Capture notes",
+      "approved_locator": "file:///synthetic/capture-notes.txt",
+      "wall_start": "2026-09-11T08:15:18.100Z",
+      "wall_end": "2026-09-11T08:15:18.160Z",
+      "retained_modalities": [
+        "text"
+      ]
+    }
+  ],
+  "expected_order": [
+    "com.google.Chrome",
+    "com.apple.Notes",
+    "com.apple.TextEdit",
+    "com.apple.Safari",
+    "com.apple.finder"
+  ],
+  "expected_icon_count": 3,
+  "expected_overflow_count": 2,
+  "notes_text": "Check the saved text against the reviewed image before sharing."
+}
