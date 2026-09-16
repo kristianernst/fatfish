@@ -10,10 +10,13 @@ CREATE TABLE schema_meta (
   value TEXT NOT NULL
 ) STRICT;
 INSERT INTO schema_meta VALUES ('schema_version', '1');
+INSERT INTO schema_meta VALUES ('digest_scheme_version', '1');
 
 CREATE TABLE workspaces (
   workspace_id TEXT PRIMARY KEY,
-  label TEXT NOT NULL
+  label TEXT NOT NULL,
+  -- Opaque local custodian id for this store. Not an account, Apple ID, or sync principal.
+  owner_principal_id TEXT NOT NULL CHECK(length(owner_principal_id) BETWEEN 8 AND 128)
 ) STRICT;
 
 CREATE TABLE sources (
@@ -30,13 +33,14 @@ CREATE TABLE payloads (
   modality TEXT NOT NULL CHECK(modality IN ('text','image')),
   projection_version TEXT NOT NULL,
   encoding TEXT NOT NULL CHECK(encoding IN ('approved-text-json','image/png')),
+  digest_scheme_version INTEGER NOT NULL CHECK(digest_scheme_version>=1),
   keyed_digest BLOB NOT NULL CHECK(length(keyed_digest)=32),
   data BLOB NOT NULL,
   encoded_bytes INTEGER NOT NULL CHECK(encoded_bytes=length(data)),
   created_at_utc TEXT NOT NULL,
   CHECK((modality='text' AND encoding='approved-text-json' AND encoded_bytes BETWEEN 1 AND 524288)
      OR (modality='image' AND encoding='image/png' AND encoded_bytes BETWEEN 1 AND 4194304)),
-  UNIQUE(workspace_id, modality, projection_version, encoding, keyed_digest),
+  UNIQUE(workspace_id, modality, projection_version, encoding, digest_scheme_version, keyed_digest),
   UNIQUE(payload_id, workspace_id, modality)
 ) STRICT;
 
@@ -55,20 +59,39 @@ CREATE TABLE observations (
   wall_end_utc TEXT NOT NULL,
   monotonic_start_ns INTEGER NOT NULL CHECK(monotonic_start_ns>=0),
   monotonic_end_ns INTEGER NOT NULL CHECK(monotonic_end_ns>=monotonic_start_ns),
+  clock_domain_id TEXT NOT NULL,
   envelope_json TEXT NOT NULL CHECK(json_valid(envelope_json)),
   FOREIGN KEY(source_id,workspace_id) REFERENCES sources(source_id,workspace_id),
   UNIQUE(observation_id,workspace_id),
   UNIQUE(device_id,device_sequence),
-  UNIQUE(workspace_id,source_id,adapter_submission_id)
+  UNIQUE(workspace_id,source_id,adapter_submission_id),
+  CHECK(json_type(envelope_json,'$.observation_id') IS 'text' AND json_extract(envelope_json,'$.observation_id') IS observation_id),
+  CHECK(json_type(envelope_json,'$.workspace_id') IS 'text' AND json_extract(envelope_json,'$.workspace_id') IS workspace_id),
+  CHECK(json_type(envelope_json,'$.source.source_id') IS 'text' AND json_extract(envelope_json,'$.source.source_id') IS source_id),
+  CHECK(json_type(envelope_json,'$.device_id') IS 'text' AND json_extract(envelope_json,'$.device_id') IS device_id),
+  CHECK(json_type(envelope_json,'$.boot_id') IS 'text' AND json_extract(envelope_json,'$.boot_id') IS boot_id),
+  CHECK(json_type(envelope_json,'$.adapter.submission_id') IS 'text' AND json_extract(envelope_json,'$.adapter.submission_id') IS adapter_submission_id),
+  CHECK(json_type(envelope_json,'$.time.clock_domain_id') IS 'text' AND json_extract(envelope_json,'$.time.clock_domain_id') IS clock_domain_id),
+  CHECK(json_type(envelope_json,'$.authorization.class') IS 'text' AND json_extract(envelope_json,'$.authorization.class') IS 'capture'),
+  CHECK(json_type(envelope_json,'$.device_sequence') IS 'text' AND json_extract(envelope_json,'$.device_sequence') IS CAST(device_sequence AS TEXT)),
+  CHECK(json_type(envelope_json,'$.authorization.policy_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.policy_epoch') IS CAST(policy_epoch AS TEXT)),
+  CHECK(json_type(envelope_json,'$.authorization.source_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.source_epoch') IS CAST(source_epoch AS TEXT)),
+  CHECK(json_type(envelope_json,'$.authorization.session_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.session_epoch') IS CAST(session_epoch AS TEXT))
 ) STRICT;
 
 CREATE TABLE observation_payloads (
   observation_id TEXT NOT NULL,
   workspace_id TEXT NOT NULL,
+  representation_id TEXT NOT NULL,
   modality TEXT NOT NULL CHECK(modality IN ('text','image')),
   payload_id TEXT NOT NULL,
+  wall_start_utc TEXT NOT NULL,
+  wall_end_utc TEXT NOT NULL,
+  monotonic_start_ns INTEGER NOT NULL CHECK(monotonic_start_ns>=0),
+  monotonic_end_ns INTEGER NOT NULL CHECK(monotonic_end_ns>=monotonic_start_ns),
+  clock_domain_id TEXT NOT NULL,
   expires_at_utc TEXT NOT NULL,
-  PRIMARY KEY(observation_id,modality),
+  PRIMARY KEY(observation_id, representation_id),
   FOREIGN KEY(observation_id,workspace_id) REFERENCES observations(observation_id,workspace_id) ON DELETE CASCADE,
   FOREIGN KEY(payload_id,workspace_id,modality) REFERENCES payloads(payload_id,workspace_id,modality)
 ) STRICT;
@@ -109,3 +132,5 @@ CREATE INDEX observations_by_scope_time ON observations(workspace_id,wall_start_
 CREATE INDEX observations_by_source_time ON observations(source_id,wall_start_utc);
 CREATE INDEX payload_refs_by_expiry ON observation_payloads(expires_at_utc);
 CREATE INDEX payload_refs_by_payload ON observation_payloads(payload_id);
+-- M1 one-text+one-image validator. Identity is representation_id; drop this index to admit more than one per modality.
+CREATE UNIQUE INDEX observation_payloads_m1_one_per_modality ON observation_payloads(observation_id, modality);
