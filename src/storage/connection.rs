@@ -500,8 +500,10 @@ impl Connection {
             self.execute("PRAGMA query_only=ON", &[])?;
         } else {
             self.execute("PRAGMA max_page_count=2097152", &[])?;
-            // Empty files only: this is a no-op after tables exist.
-            self.execute("PRAGMA auto_vacuum=INCREMENTAL", &[])?;
+            // auto_vacuum can only change on an empty file; later SETs still dirty pages.
+            if self.scalar("SELECT count(*) FROM sqlite_schema", &[])? == Cell::Integer(0) {
+                self.execute("PRAGMA auto_vacuum=INCREMENTAL", &[])?;
+            }
             self.execute("PRAGMA journal_mode=WAL", &[])?;
             self.execute("PRAGMA wal_autocheckpoint=0", &[])?;
         }

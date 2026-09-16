@@ -162,6 +162,13 @@ fn wrong_and_missing_keys_never_change_or_create_a_store() {
     );
     drop(unkeyed);
     assert_eq!(StorageProbe::file_hash(&path).unwrap(), before);
+    let writer = cipher.open(&path, key.as_slice(), false).unwrap();
+    assert_eq!(
+        writer.scalar("PRAGMA auto_vacuum", &[]).unwrap(),
+        Cell::Integer(2)
+    );
+    drop(writer);
+    assert_eq!(StorageProbe::file_hash(&path).unwrap(), before);
     let nonexistent = fixture.0.join("must-not-exist.db");
     assert!(cipher.open(&nonexistent, key.as_slice(), false).is_err());
     assert!(!nonexistent.exists());
