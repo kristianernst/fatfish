@@ -69,9 +69,9 @@ fn submitted(
     paired: bool,
 ) -> JournalSubmission {
     let mut metadata: Value = serde_json::from_str(if paired {
-        include_str!("../../examples/observation-paired.json")
+        include_str!("../../examples/m12/observation-paired.json")
     } else {
-        include_str!("../../examples/observation-text.json")
+        include_str!("../../examples/m12/observation-text.json")
     })
     .unwrap();
     metadata.as_object_mut().unwrap().remove("observation_id");

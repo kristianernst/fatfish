@@ -13,7 +13,7 @@ use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::Modality;
 use crate::runtime::sink::{Submission, TEXT_ENCODING, TEXT_PROJECTION};
 
-const OBSERVATION: &str = include_str!("../../contracts/observation.schema.json");
+const OBSERVATION: &str = include_str!("../../contracts/m12/observation.schema.json");
 const TEXT: &str = include_str!("../../contracts/text-payload.schema.json");
 const WRITER_FIELDS: [&str; 5] = [
     "observation_id",

@@ -35,7 +35,7 @@ const WAL_CEILING: u64 = 64 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
 const MAX_PENDING_GAPS: usize = 32;
 const GAP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-const SCHEMA: &str = include_str!("../../contracts/001_journal.sql");
+const SCHEMA: &str = include_str!("../../contracts/m12/001_journal.sql");
 const EXTENSION: &str = include_str!("maintenance.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
 

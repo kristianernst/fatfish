@@ -8,7 +8,7 @@ use crate::runtime::adapter::approved_text;
 use crate::runtime::sink::{SYNTHETIC_BOOT, SYNTHETIC_DEVICE};
 
 fn persisted() -> Value {
-    serde_json::from_str(include_str!("../../examples/observation-text.json")).unwrap()
+    serde_json::from_str(include_str!("../../examples/m12/observation-text.json")).unwrap()
 }
 
 fn submitted(mut value: Value) -> Value {
@@ -28,7 +28,7 @@ fn submitted(mut value: Value) -> Value {
 }
 
 fn paired() -> Value {
-    serde_json::from_str(include_str!("../../examples/observation-paired.json")).unwrap()
+    serde_json::from_str(include_str!("../../examples/m12/observation-paired.json")).unwrap()
 }
 
 fn runtime_submission() -> Submission {
@@ -68,7 +68,7 @@ fn frozen_examples_validate_and_derive_the_submit_shape() {
     for value in [
         persisted(),
         paired(),
-        serde_json::from_str(include_str!("../../examples/observation-image.json")).unwrap(),
+        serde_json::from_str(include_str!("../../examples/m12/observation-image.json")).unwrap(),
     ] {
         assert_eq!(validate_envelope(&value), Ok(()));
         let submit = submitted(value);
