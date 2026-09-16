@@ -16,5 +16,5 @@ jobs:
         run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt --component clippy
       - name: Rust checks and ad-hoc native build (synthetic only)
         run: sh scripts/check.sh
-      - name: Verify handoff checksums
+      - name: Verify frozen handoff checksums
         run: shasum -a 256 -c SHA256SUMS.txt

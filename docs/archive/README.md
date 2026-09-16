@@ -11,4 +11,4 @@ Living trees stay outside this archive:
 
 Markdown diagram links were adjusted to `../../assets/` after relocation. Product prose, defaults, modalities and permission requirements are unchanged.
 
-`SHA256SUMS.txt` in this archive is the original handoff checksum list with its original paths. It is retained as historical input evidence, not a current validation command. From the repository root, run `shasum -a 256 -c SHA256SUMS.txt` against the current root manifest instead. M1.0 implementation status is in [the runbook](../../spikes/M1.0/README.md).
+`SHA256SUMS.txt` in this archive is the original handoff checksum list with its original paths. It is retained as historical input evidence, not a current validation command. From the repository root, run `shasum -a 256 -c SHA256SUMS.txt` against the current root manifest (`docs/archive/`, `assets/`, frozen `contracts/` and `examples/` originals; not live `README.md`, `acceptance/`, `decisions/`, or `m12/` copies). M1.0 implementation status is in [the runbook](../../spikes/M1.0/README.md).
