@@ -1,4 +1,4 @@
 {
   "name": "fatfish",
-  "install": "cargo fetch --locked && cargo build --locked --all-targets && npm install -g --prefix \"$(dirname \"$(dirname \"$(command -v npm)\")\")\" @withgraphite/graphite-cli@stable"
+  "install": "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libssl-dev && cargo fetch --locked && cargo build --locked --all-targets && npm install -g --prefix \"$(dirname \"$(dirname \"$(command -v npm)\")\")\" @withgraphite/graphite-cli@stable"
 }
