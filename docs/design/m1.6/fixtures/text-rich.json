@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "encoding": "UTF-8",
+  "stage": "approved_projection",
+  "offset_unit": "utf8_bytes",
+  "blocks": [
+    {
+      "block_id": "b1",
+      "order": 0,
+      "role": "heading",
+      "text": "Atlas capture experiment",
+      "visibility": "visible_estimate"
+    },
+    {
+      "block_id": "b2",
+      "order": 1,
+      "role": "paragraph",
+      "text": "Compare text-only capture with a reviewed diagram snapshot. No implementation decision has been made.",
+      "visibility": "visible_estimate"
+    },
+    {
+      "block_id": "b3",
+      "order": 2,
+      "role": "code",
+      "text": "text = approved_projection\nimage = reviewed_region\nstore(text, image)",
+      "visibility": "visible_estimate"
+    },
+    {
+      "block_id": "b4",
+      "order": 3,
+      "role": "label",
+      "text": "Review note",
+      "visibility": "visible_estimate"
+    },
+    {
+      "block_id": "b5",
+      "order": 4,
+      "role": "message",
+      "text": "Keep the first review small. One clear decision at a time.",
+      "visibility": "visible_estimate"
+    },
+    {
+      "block_id": "b6",
+      "order": 5,
+      "role": "draft",
+      "text": "Next: compare the retained text with the approved crop before changing the capture policy.",
+      "visibility": "visible_estimate"
+    }
+  ]
+}

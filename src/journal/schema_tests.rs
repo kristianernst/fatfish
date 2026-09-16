@@ -15,6 +15,10 @@ fn submitted(mut value: Value) -> Value {
     let object = value.as_object_mut().unwrap();
     object.remove("observation_id");
     object.remove("device_sequence");
+    object["authorization"]
+        .as_object_mut()
+        .unwrap()
+        .remove("class");
     for representation in object["representations"].as_array_mut().unwrap() {
         let representation = representation.as_object_mut().unwrap();
         representation.remove("representation_id");
@@ -87,6 +91,15 @@ fn derivation_removes_exactly_the_frozen_writer_properties_and_requirements() {
             .unwrap()
             .retain(|v| v != field);
     }
+    let authorization = root["properties"]["authorization"].as_object_mut().unwrap();
+    authorization["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("class");
+    authorization["required"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|v| v != "class");
     for shape in root["properties"]["representations"]["items"]["oneOf"]
         .as_array_mut()
         .unwrap()
@@ -135,6 +148,18 @@ fn writer_fields_are_rejected_at_every_injection_site() {
             );
         }
     }
+    let mut value = submitted(persisted());
+    value["authorization"]["class"] = json!("capture");
+    assert_eq!(
+        validate_submitted(&value),
+        Err("invalid_submitted_metadata")
+    );
+    value = submitted(persisted());
+    value["digest_scheme_version"] = json!(1);
+    assert_eq!(
+        validate_submitted(&value),
+        Err("invalid_submitted_metadata")
+    );
 }
 
 #[test]
@@ -409,6 +434,7 @@ fn runtime_projection_copies_native_provenance_and_rejects_missing_adapter_metad
         "Dansk æøå\n日本語\n👩‍💻".len()
     );
     assert!(value.get("observation_id").is_none());
+    assert!(value["authorization"].get("class").is_none());
     assert!(value["representations"][0].get("payload_id").is_none());
     submission.identity = SourceIdentity::Browser {
         profile_id: "fixture-profile".into(),

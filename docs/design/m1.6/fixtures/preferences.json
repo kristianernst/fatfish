@@ -1,0 +1,28 @@
+{
+  "note": "Proposed UI fixture only; usage unavailable, no real store queried or policy changed. Alternate presets and editable ranges require future validation.",
+  "workspace_id": "personal",
+  "defaults": {
+    "text_days": 30,
+    "observation_metadata_days": 30,
+    "image_days": 7,
+    "diagnostic_days": 7,
+    "store_directory_bytes": 8589934592,
+    "max_candidate_memory_bytes": 33554432,
+    "text_bytes": 262144,
+    "structured_text_bytes": 524288,
+    "image_bytes": 4194304,
+    "wal_soft_ceiling_bytes": 67108864,
+    "free_disk_reserve_bytes": 2147483648
+  },
+  "shrink_preview": {
+    "as_of": "2026-09-15T20:00:00Z",
+    "text_days": 7,
+    "cutoff_utc": "2026-09-08T20:00:00Z",
+    "text_observations": 136,
+    "image_references": 0,
+    "eligible_metadata_records": 136,
+    "estimated_reclaimable_bytes": 25165824
+  },
+  "store_scope": "this device; includes every workspace",
+  "retention_scope": "personal"
+}

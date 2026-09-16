@@ -15,7 +15,3 @@ In GitHub → Settings → Branches → rule for `main`, require these status ch
 - `probes` (from Synthetic M1.0 probes)
 
 Do not enable force-push to `main`. Kristian owns merges. Assistants may merge only after the Codex review gate passes and Kristian explicitly approves the merge.
-
-## Build-time audits
-
-Job summaries emit `*_start` / `*_end` UTC stamps. A future nightly audit can scrape Actions run timings without changing product code.

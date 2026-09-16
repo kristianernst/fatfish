@@ -16,9 +16,8 @@ impl<C: Clock + ?Sized> Clock for &C {
     }
 }
 
-/// A clock the caller advances. Tests and the synthetic runtime use it; the real
-/// monotonic clock belongs to the capture runtime, which owns the clock domain
-/// and its boot identity.
+/// A clock the caller advances. The real monotonic clock belongs to the capture
+/// runtime.
 #[derive(Debug)]
 pub struct ManualClock(AtomicU64);
 

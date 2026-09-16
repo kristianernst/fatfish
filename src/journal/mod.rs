@@ -32,6 +32,7 @@ use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
+const DIGEST_SCHEME_VERSION: i64 = 1;
 const MAX_PENDING_GAPS: usize = 32;
 const GAP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const SCHEMA: &str = include_str!("../../contracts/001_journal.sql");
@@ -43,6 +44,7 @@ pub struct Journal {
     directory: PathBuf,
     _lock: File,
     digest_key: Zeroizing<[u8; 32]>,
+    owner_principal_id: String,
     pending: BTreeMap<SubmissionId, JournalSubmission>,
     outcomes: VecDeque<(SubmissionId, Outcome)>,
     pending_gaps: Vec<(DeviceId, GapReason, String)>,
@@ -107,11 +109,17 @@ impl Journal {
             return Err("journal_writer_already_open".into());
         }
         let db = cipher.open(&path, key, false)?;
-        if create {
+        let owner_principal_id = if create {
+            let owner = random_id()?;
             transaction(&db, || {
                 execute_script(&db, SCHEMA)?;
-                execute_script(&db, EXTENSION)
+                execute_script(&db, EXTENSION)?;
+                db.execute(
+                    "INSERT INTO schema_meta VALUES('owner_principal_id', ?1)",
+                    &[Param::Text(&owner)],
+                )
             })?;
+            owner
         } else {
             // There is no shipped version to upgrade yet. Never reinterpret an
             // illustrative v1 database or overwrite an interrupted initialization.
@@ -126,7 +134,14 @@ impl Journal {
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
                 &[],
             )?;
-        }
+            match db.scalar(
+                "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
+                &[],
+            )? {
+                Cell::Text(value) if (8..=128).contains(&value.len()) => value,
+                _ => return Err("journal_schema_version_blocked".into()),
+            }
+        };
         runtime::stored_pause(&db)?;
         let digest_key = derive_key(key);
         let mut journal = Self {
@@ -134,6 +149,7 @@ impl Journal {
             directory,
             _lock: lock,
             digest_key,
+            owner_principal_id,
             pending: BTreeMap::new(),
             outcomes: VecDeque::new(),
             pending_gaps: Vec::new(),
@@ -175,8 +191,11 @@ impl Journal {
         self.cancel_where(|s| s.source == *source);
         transaction(&self.db, || {
             self.db.execute(
-                "INSERT INTO workspaces VALUES(?1,?1) ON CONFLICT DO NOTHING",
-                &[Param::Text(workspace.as_str())],
+                "INSERT INTO workspaces VALUES(?1,?1,?2) ON CONFLICT DO NOTHING",
+                &[
+                    Param::Text(workspace.as_str()),
+                    Param::Text(&self.owner_principal_id),
+                ],
             )?;
             self.db.execute("INSERT INTO sources VALUES(?1,?2,?3,?4) ON CONFLICT(source_id) DO UPDATE SET approved_identity_json=excluded.approved_identity_json WHERE sources.workspace_id=excluded.workspace_id AND sources.kind=excluded.kind",
                 &[Param::Text(source.as_str()), Param::Text(workspace.as_str()), Param::Text(kind), Param::Text(&encoded)])?;
@@ -343,8 +362,12 @@ impl Journal {
         let mut envelope = model::SensitiveJson(submission.metadata.clone());
         envelope.0["observation_id"] = json!(observation);
         envelope.0["device_sequence"] = json!(sequence.to_string());
+        envelope.0["authorization"]["class"] = json!("capture");
         let wall_end = canonical(&submission.wall_end_utc)?;
-        let mut links = Vec::new();
+        let clock_domain = submission.metadata["time"]["clock_domain_id"]
+            .as_str()
+            .ok_or(CommitError::Storage)?
+            .to_owned();
         for payload in &submission.payloads {
             let modality = modality_name(payload.modality);
             let payload_id = match self.existing_payload(&submission.workspace, payload)? {
@@ -353,13 +376,14 @@ impl Journal {
                     let digest = self.digest(&submission.workspace, payload);
                     let payload_id = random_id()?;
                     self.db.execute(
-                        "INSERT INTO payloads VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        "INSERT INTO payloads VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         &[
                             Param::Text(&payload_id),
                             Param::Text(submission.workspace.as_str()),
                             Param::Text(modality),
                             Param::Text(&payload.projection_version),
                             Param::Text(&payload.encoding),
+                            Param::Integer(DIGEST_SCHEME_VERSION),
                             Param::Blob(&digest),
                             Param::Blob(&payload.bytes),
                             Param::Integer(payload.bytes.len() as i64),
@@ -383,18 +407,13 @@ impl Journal {
                 .ok_or(CommitError::Storage)?;
             representation["payload_id"] = json!(payload_id);
             representation["representation_id"] = json!(random_id()?);
-            links.push((
-                modality,
-                payload_id,
-                expiry(&wall_end, if modality == "text" { 30 } else { 7 })?,
-            ));
         }
         self.check_fault("after_payloads")?;
         schema::validate_envelope(&envelope.0).map_err(|_| CommitError::Storage)?;
         let serialized =
             Zeroizing::new(serde_json::to_string(&envelope.0).map_err(|_| CommitError::Storage)?);
         self.db.execute(
-            "INSERT INTO observations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            "INSERT INTO observations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             &[
                 Param::Text(&observation),
                 Param::Text(submission.workspace.as_str()),
@@ -410,17 +429,37 @@ impl Journal {
                 Param::Text(&wall_end),
                 Param::Integer(submission.monotonic_start_ns as i64),
                 Param::Integer(submission.monotonic_end_ns as i64),
+                Param::Text(&clock_domain),
                 Param::Text(&serialized),
             ],
         )?;
-        for (modality, payload, expires) in links {
+        let representations = envelope.0["representations"]
+            .as_array()
+            .ok_or(CommitError::Storage)?;
+        for representation in representations {
+            let representation_id = json_text(&representation["representation_id"])?.to_owned();
+            let modality = json_text(&representation["kind"])?.to_owned();
+            let payload_id = json_text(&representation["payload_id"])?.to_owned();
+            let time = &representation["time"];
+            let wall_start = canonical(json_text(&time["wall_start"])?)?;
+            let captured_end = canonical(json_text(&time["wall_end"])?)?;
+            let monotonic_start = json_counter(&time["monotonic_start_ns"])?;
+            let monotonic_end = json_counter(&time["monotonic_end_ns"])?;
+            let captured_domain = json_text(&time["clock_domain_id"])?.to_owned();
+            let expires = expiry(&wall_end, if modality == "text" { 30 } else { 7 })?;
             self.db.execute(
-                "INSERT INTO observation_payloads VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO observation_payloads VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 &[
                     Param::Text(&observation),
                     Param::Text(submission.workspace.as_str()),
-                    Param::Text(modality),
-                    Param::Text(&payload),
+                    Param::Text(&representation_id),
+                    Param::Text(&modality),
+                    Param::Text(&payload_id),
+                    Param::Text(&wall_start),
+                    Param::Text(&captured_end),
+                    Param::Integer(monotonic_start),
+                    Param::Integer(monotonic_end),
+                    Param::Text(&captured_domain),
                     Param::Text(&expires),
                 ],
             )?;
@@ -609,8 +648,8 @@ impl Journal {
         payload: &Payload,
     ) -> Result<Option<String>, String> {
         let digest = self.digest(workspace, payload);
-        let found = self.db.query("SELECT payload_id FROM payloads WHERE workspace_id=?1 AND modality=?2 AND projection_version=?3 AND encoding=?4 AND keyed_digest=?5",
-            &[Param::Text(workspace.as_str()),Param::Text(modality_name(payload.modality)),Param::Text(&payload.projection_version),Param::Text(&payload.encoding),Param::Blob(&digest)])?;
+        let found = self.db.query("SELECT payload_id FROM payloads WHERE workspace_id=?1 AND modality=?2 AND projection_version=?3 AND encoding=?4 AND digest_scheme_version=?5 AND keyed_digest=?6",
+            &[Param::Text(workspace.as_str()),Param::Text(modality_name(payload.modality)),Param::Text(&payload.projection_version),Param::Text(&payload.encoding),Param::Integer(DIGEST_SCHEME_VERSION),Param::Blob(&digest)])?;
         found
             .first()
             .map(|row| text(&row[0]).map(str::to_owned))
@@ -741,6 +780,17 @@ fn execute_script(db: &Connection, sql: &str) -> Result<(), String> {
         db.execute(statement, &[])?;
     }
     Ok(())
+}
+
+fn json_text(value: &Value) -> Result<&str, CommitError> {
+    value.as_str().ok_or(CommitError::Storage)
+}
+
+fn json_counter(value: &Value) -> Result<i64, CommitError> {
+    value
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or(CommitError::Storage)
 }
 
 fn text(cell: &Cell) -> Result<&str, String> {

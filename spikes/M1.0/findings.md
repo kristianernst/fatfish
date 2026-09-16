@@ -1,6 +1,6 @@
 # M1.0 findings — 2026-09-14
 
-**No native release gate passed.** A runnable Rust CLI/static library and ad-hoc signed native app are implemented. All input content is synthetic; this run made no screen/AX content requests, created no Keychain item, and opened no disk database. The local changes have not been committed or published because the environment blocks those operations.
+**No native release gate passed.** A runnable Rust CLI/static library and ad-hoc signed native app are implemented. All input content is synthetic; this run made no screen/AX content requests, created no Keychain item, and opened no disk database.
 
 | Spike | What passed / was observed | What remains blocked | Required fallback |
 |---|---|---|---|
@@ -40,10 +40,6 @@ The compiled storage experiment supports a pinned library, 32-byte Keychain key,
 
 Rust formatting, Clippy with warnings denied, eight Rust tests, synthetic fixture execution, native compilation with Swift warnings denied, local code-signature verification and bounded command checks were performed. Evidence logs identify commands and exit status. No native capture fixture, physical transition, encryption success, full temp-file scan, runtime network monitoring, crash/restart/soak or release acceptance is inferred from these checks. Dependency/license metadata is recorded; a refreshed vulnerability advisory scan is blocked by network access.
 
-## Publishing and owner decisions
+## Owner decisions
 
-The requested branch is `k1997ernst/bra-27-m1-section-21-native-feasibility-spikes`. It was **not created**: `git checkout -b` failed to create `.git/HEAD.lock` with `Operation not permitted`; `git status` confirms the unborn `main` branch remains. The configured origin uses `https://origin.cursor.com/kristian-ernst/fatfish.git`; DNS resolution failed. `gh auth status` reports an invalid token, and the GitHub connector returns 404 for the repository. Linear issue lookup is also unauthenticated. No PR URL exists.
-
-Restore a writable Git session and authenticated repository access to create the branch, commit the handoff and implementation, push, and open the prepared PR against `main`. Check the remote base first: local `main` has no commits and `origin/main` is absent locally; remote state could not be verified. If the remote is truly empty, Kristian must establish the desired `main` base before a PR can target it. No commit or merge to `main` was attempted.
-
-Native decisions needed: select the signing identity and exact Keychain access/entitlement policy; select/build and pin SQLCipher Community 4.19.0 with the required SQLite fix/options; select a second physical macOS build and arrange the transition/display fixtures. Keep all three release gates blocked until their evidence is reviewed.
+Native decisions needed: select the signing identity and exact Keychain access/entitlement policy; select/build and pin SQLCipher Community 4.19.0 with the required SQLite fix/options; select a second physical macOS build and arrange the transition/display fixtures. Keep all three release gates blocked until their evidence is reviewed. BRA-48 owns remaining SP-03 native gates.

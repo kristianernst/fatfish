@@ -76,6 +76,10 @@ fn submitted(
     .unwrap();
     metadata.as_object_mut().unwrap().remove("observation_id");
     metadata.as_object_mut().unwrap().remove("device_sequence");
+    metadata["authorization"]
+        .as_object_mut()
+        .unwrap()
+        .remove("class");
     let id = SubmissionId::parse(&random_id().unwrap()).unwrap();
     let workspace = WorkspaceId::parse(workspace).unwrap();
     metadata["workspace_id"] = json!(workspace.as_str());
@@ -229,6 +233,113 @@ fn encrypted_round_trip_fts_dedup_and_workspace_isolation() {
     assert_eq!(j.search(&workspace(), CANARY, 10).unwrap().len(), 2);
     assert_eq!(j.inspect(&workspace()).unwrap().observations, 2);
     scan_encrypted(&f.directory, CANARY.as_bytes());
+}
+
+#[test]
+fn writer_stamps_capture_class_scheme_custodian_and_representation_clocks() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let mut s = submitted(&j, CANARY, "personal", DATE, true);
+    s.wall_start_utc = "2026-09-15T08:00:00.100Z".into();
+    s.wall_end_utc = "2026-09-15T08:00:00.180Z".into();
+    s.metadata["time"]["wall_start"] = json!(s.wall_start_utc);
+    s.metadata["time"]["wall_end"] = json!(s.wall_end_utc);
+    let text_time = json!({
+        "wall_start": "2026-09-15T08:00:00.100Z",
+        "wall_end": "2026-09-15T08:00:00.140Z",
+        "monotonic_start_ns": "1000000000",
+        "monotonic_end_ns": "1040000000",
+        "clock_domain_id": s.boot.as_str()
+    });
+    let image_time = json!({
+        "wall_start": "2026-09-15T08:00:00.140Z",
+        "wall_end": "2026-09-15T08:00:00.180Z",
+        "monotonic_start_ns": "1040000000",
+        "monotonic_end_ns": "1080000000",
+        "clock_domain_id": s.boot.as_str()
+    });
+    s.metadata["representations"][0]["time"] = text_time;
+    s.metadata["representations"][1]["time"] = image_time;
+    register(&mut j, &s);
+    let mut other = submitted(&j, CANARY, "other", DATE, false);
+    other.source = SourceId::parse(&random_id().unwrap()).unwrap();
+    other.metadata["source"]["source_id"] = json!(other.source.as_str());
+    register(&mut j, &other);
+    let (id, _) = commit(&mut j, s);
+    let envelope = j.search(&workspace(), CANARY, 1).unwrap();
+    assert_eq!(envelope[0].envelope["authorization"]["class"], "capture");
+    assert!(envelope[0].envelope.get("digest_scheme_version").is_none());
+    drop(envelope);
+    assert_eq!(
+        text(&j
+            .db
+            .scalar(
+                "SELECT json_extract(envelope_json,'$.authorization.class') FROM observations WHERE observation_id=?1",
+                &[Param::Text(&id)],
+            )
+            .unwrap())
+        .unwrap(),
+        "capture"
+    );
+    assert_eq!(
+        integer(
+            j.db.scalar(
+                "SELECT clock_domain_id=boot_id FROM observations WHERE observation_id=?1",
+                &[Param::Text(&id)],
+            )
+            .unwrap()
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        integer(
+            j.db.scalar("SELECT DISTINCT digest_scheme_version FROM payloads", &[])
+                .unwrap()
+        )
+        .unwrap(),
+        1
+    );
+    let owners =
+        j.db.query("SELECT DISTINCT owner_principal_id FROM workspaces", &[])
+            .unwrap();
+    assert_eq!(owners.len(), 1);
+    let owner = text(&owners[0][0]).unwrap();
+    assert!((8..=128).contains(&owner.len()));
+    let links = j
+        .db
+        .query(
+            "SELECT modality,wall_start_utc,wall_end_utc,monotonic_start_ns,monotonic_end_ns FROM observation_payloads WHERE observation_id=?1 ORDER BY modality",
+            &[Param::Text(&id)],
+        )
+        .unwrap();
+    assert_eq!(links.len(), 2);
+    assert_eq!(text(&links[0][0]).unwrap(), "image");
+    assert_eq!(
+        text(&links[0][1]).unwrap(),
+        "2026-09-15T08:00:00.140000000Z"
+    );
+    assert_eq!(
+        text(&links[0][2]).unwrap(),
+        "2026-09-15T08:00:00.180000000Z"
+    );
+    assert_eq!(integer(links[0][3].clone()).unwrap(), 1_040_000_000);
+    assert_eq!(integer(links[0][4].clone()).unwrap(), 1_080_000_000);
+    assert_eq!(text(&links[1][0]).unwrap(), "text");
+    assert_eq!(
+        text(&links[1][1]).unwrap(),
+        "2026-09-15T08:00:00.100000000Z"
+    );
+    assert_eq!(
+        text(&links[1][2]).unwrap(),
+        "2026-09-15T08:00:00.140000000Z"
+    );
+    assert_eq!(integer(links[1][3].clone()).unwrap(), 1_000_000_000);
+    assert_eq!(integer(links[1][4].clone()).unwrap(), 1_040_000_000);
+    assert_ne!(
+        text(&links[0][1]).unwrap(),
+        canonical("2026-09-15T08:00:00.100Z").unwrap()
+    );
 }
 
 #[test]
@@ -612,11 +723,14 @@ fn writer_fields_scope_and_clock_mismatches_are_rejected() {
         "device_sequence",
         "representation_id",
         "payload_id",
+        "class",
     ] {
         let mut s = submitted(&j, CANARY, "personal", DATE, false);
         register(&mut j, &s);
         if field == "observation_id" || field == "device_sequence" {
             s.metadata[field] = json!("1");
+        } else if field == "class" {
+            s.metadata["authorization"]["class"] = json!("capture");
         } else {
             s.metadata["representations"][0][field] = json!(random_id().unwrap());
         }
@@ -625,6 +739,12 @@ fn writer_fields_scope_and_clock_mismatches_are_rejected() {
             Acceptance::Terminal(Outcome::RejectedBeforeAccept(_))
         ));
     }
+    let mut s = submitted(&j, CANARY, "personal", DATE, false);
+    s.metadata["digest_scheme_version"] = json!(1);
+    assert!(matches!(
+        j.accept(s, &allow),
+        Acceptance::Terminal(Outcome::RejectedBeforeAccept(_))
+    ));
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     s.monotonic_start_ns += 1;
     assert!(matches!(

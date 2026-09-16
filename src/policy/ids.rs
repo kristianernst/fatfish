@@ -1,9 +1,4 @@
-//! Typed identifiers and the shared reason vocabulary.
-//!
-//! Every identifier is validated on construction against the pattern its JSON
-//! boundary already declares in `contracts/observation.schema.json`, so a parsed
-//! value is always representable in a persisted envelope. None of these types
-//! has a `Default`: an absent identity is a deny, not an empty string.
+//! Typed identifiers matching `contracts/observation.schema.json`. No `Default`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -88,49 +83,19 @@ macro_rules! string_id {
     };
 }
 
-string_id!(
-    /// Owner-chosen scope label. A policy boundary, not an OS sandbox (§4.2).
-    WorkspaceId,
-    "invalid_workspace_id",
-    |value| is_label(value, 64)
-);
+string_id!(WorkspaceId, "invalid_workspace_id", |value| is_label(
+    value, 64
+));
 
-string_id!(
-    /// Enrollment-assigned source identity. Assignment is an owner flow; the
-    /// authority never accepts one read back from the journal as authority.
-    SourceId,
-    "invalid_source_id",
-    is_uuid
-);
+string_id!(SourceId, "invalid_source_id", is_uuid);
 
-string_id!(
-    /// Policy-file grant identity, copied into `authorization.grant_ids`.
-    GrantId,
-    "invalid_grant_id",
-    |value| is_label(value, 80)
-);
+string_id!(GrantId, "invalid_grant_id", |value| is_label(value, 80));
 
-string_id!(
-    /// Runtime-owned idempotency key (`journal-handoff.md` §1). Persists as
-    /// `observations.adapter_submission_id`.
-    SubmissionId,
-    "invalid_submission_id",
-    is_uuid
-);
+string_id!(SubmissionId, "invalid_submission_id", is_uuid);
 
-string_id!(
-    /// Capture host identity (`journal-handoff.md` §1).
-    DeviceId,
-    "invalid_device_id",
-    is_uuid
-);
+string_id!(DeviceId, "invalid_device_id", is_uuid);
 
-string_id!(
-    /// Boot generation of the capture host (`journal-handoff.md` §1).
-    BootId,
-    "invalid_boot_id",
-    is_uuid
-);
+string_id!(BootId, "invalid_boot_id", is_uuid);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,8 +105,7 @@ pub enum SourceKind {
     Editor,
 }
 
-/// Text and images are separately authorized; enabling one never enables the
-/// other (INV-07).
+/// Text and images are separately authorized (INV-07).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Modality {
@@ -149,8 +113,7 @@ pub enum Modality {
     Image,
 }
 
-/// A class, never a date. The journal writer derives `expires_at_utc` from it so
-/// retention authority stays in one place (`contracts/journal-handoff.md` §1).
+/// A class, never a date. The writer derives `expires_at_utc`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetentionClass {
@@ -158,8 +121,6 @@ pub enum RetentionClass {
     Image,
 }
 
-/// The coarse reasons `coverage_gaps.reason` accepts in
-/// `contracts/001_journal.sql`. A gap carries no title, URL, text or path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapReason {

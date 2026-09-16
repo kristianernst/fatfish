@@ -15,11 +15,12 @@ use crate::runtime::sink::{Submission, TEXT_ENCODING, TEXT_PROJECTION};
 
 const OBSERVATION: &str = include_str!("../../contracts/observation.schema.json");
 const TEXT: &str = include_str!("../../contracts/text-payload.schema.json");
-const WRITER_FIELDS: [&str; 4] = [
+const WRITER_FIELDS: [&str; 5] = [
     "observation_id",
     "device_sequence",
     "representation_id",
     "payload_id",
+    "class",
 ];
 const TEXT_LIMIT: usize = 256 * 1024;
 const TEXT_ENCODED_LIMIT: usize = 512 * 1024;
