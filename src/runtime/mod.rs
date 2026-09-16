@@ -2,7 +2,8 @@
 //!
 //! The adapter reads only after a lease is claimed. Denied capture never
 //! reaches acquisition. Delivery uses [`sink::Sink`], defaulting to the
-//! in-memory [`sink::TestSink`].
+//! in-memory [`sink::TestSink`]. The gate is [`crate::policy::gate::Gate`]:
+//! live [`crate::policy::authority::PolicyAuthority`] or the scripted stand-in.
 //! [`CaptureRuntime::begin_pause`] is the barrier: queued work is discarded,
 //! admitted work is drained or cancelled, and acknowledgment waits on
 //! `quiesced`. A timeout or sink failure is not a successful pause.
@@ -15,6 +16,7 @@ use crate::policy::admission::{
     Allowance, Decision, DenyReason, ImageCaptureMode, Request, Ticket, Want,
 };
 use crate::policy::epoch::PolicyEpoch;
+use crate::policy::gate::Gate;
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{
     BootId, DeviceId, GapReason, Modality, SourceId, SubmissionId, WorkspaceId,
@@ -29,6 +31,7 @@ use self::sink::{
 };
 
 pub mod adapter;
+pub mod native_text;
 pub mod sink;
 
 /// §7.3 hint channel.
@@ -124,8 +127,8 @@ struct TrackedSubmission {
     retryable: bool,
 }
 
-pub struct CaptureRuntime<S = TestSink> {
-    gate: ScriptedGate,
+pub struct CaptureRuntime<S = TestSink, G = ScriptedGate> {
+    gate: G,
     adapter: FakeAdapter,
     sink: S,
     queued: VecDeque<Hint>,
@@ -139,11 +142,13 @@ pub struct CaptureRuntime<S = TestSink> {
     accounts: Accounts,
 }
 
-impl CaptureRuntime<TestSink> {
+impl CaptureRuntime<TestSink, ScriptedGate> {
     pub fn new(gate: ScriptedGate) -> Self {
         Self::with_sink(gate, TestSink::new())
     }
+}
 
+impl<G: Gate> CaptureRuntime<TestSink, G> {
     pub fn fail_accepted(&mut self, id: &SubmissionId) -> CaptureOutcome {
         if let Some((source, epochs)) = self.sink.pending(id)
             && let Err(reason) = self.gate.recheck(&source, epochs)
@@ -178,8 +183,8 @@ impl CaptureRuntime<TestSink> {
     }
 }
 
-impl<S: Sink> CaptureRuntime<S> {
-    pub fn with_sink(mut gate: ScriptedGate, mut sink: S) -> Self {
+impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
+    pub fn with_sink(mut gate: G, mut sink: S) -> Self {
         let pause = if sink.paused_flag().is_some() {
             // Persisted state can only deny; it never supplies live epochs.
             let epoch = gate.pause();
@@ -214,11 +219,11 @@ impl<S: Sink> CaptureRuntime<S> {
         }
     }
 
-    pub fn gate(&self) -> &ScriptedGate {
+    pub fn gate(&self) -> &G {
         &self.gate
     }
 
-    pub fn gate_mut(&mut self) -> &mut ScriptedGate {
+    pub fn gate_mut(&mut self) -> &mut G {
         &mut self.gate
     }
 
