@@ -1,10 +1,4 @@
-//! The policy authority: the only component that can turn a request into a
-//! lease, and the only one that can take it away.
-//!
-//! Every answer comes from live inputs — the policy active now, the session
-//! state now, the identity presented now. Nothing read back from the journal is
-//! an input, and no state exists in which an absent or unreadable policy
-//! permits capture.
+//! Live policy authority: the only component that issues or revokes a lease.
 
 use std::collections::BTreeMap;
 
@@ -15,15 +9,14 @@ use super::epoch::{Epochs, PolicyEpoch, SessionEpoch, SourceEpoch};
 use super::identity::SourceIdentity;
 use super::ids::{SourceId, SourceKind};
 
-/// OS permissions, as last observed. Both default to absent, which denies.
+/// Last-observed OS permissions. Both default absent, which denies.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Permissions {
     pub accessibility: bool,
     pub screen_recording: bool,
 }
 
-/// The owner-visible state of §6.1. `capturing` and `degraded` are the capture
-/// runtime's view of its own adapters and are not authority states.
+/// Owner-visible authority state. `capturing`/`degraded` belong to the runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaptureState {
     Disabled,
@@ -58,9 +51,6 @@ pub struct PolicyAuthority<C: Clock> {
 }
 
 impl<C: Clock> PolicyAuthority<C> {
-    /// Starts with no policy, no verified session, no permissions, and paused.
-    /// Before enrollment and after a restart the answer is deny, and resuming is
-    /// an explicit act (§17: a persisted pause stays paused).
     pub fn new(clock: C) -> Self {
         Self {
             clock,
@@ -78,8 +68,7 @@ impl<C: Clock> PolicyAuthority<C> {
         }
     }
 
-    /// Compiles and activates. On failure the previously active policy is left
-    /// exactly as it was, and an authority that never had one still has none.
+    /// On failure the previously active policy is unchanged.
     pub fn activate_policy(&mut self, json: &str) -> Result<(), PolicyError> {
         let compiled = CompiledPolicy::compile(json)?;
         self.policy = Some(compiled);
@@ -87,17 +76,15 @@ impl<C: Clock> PolicyAuthority<C> {
         Ok(())
     }
 
-    /// Closes admission and retires the generation. The returned epoch is the
-    /// one the runtime drains and the writer reports `quiesced` for; the pause
-    /// is acknowledged after that, not here.
+    /// Closes admission and retires the generation. The runtime drains; this
+    /// call does not acknowledge pause.
     pub fn pause(&mut self) -> PolicyEpoch {
         self.paused = true;
         self.bump_policy_epoch();
         self.policy_epoch
     }
 
-    /// Requires a session verified after the transition that blocked capture.
-    /// Nothing queued before the pause is replayed (§6.5).
+    /// Requires a session verified after the blocking transition.
     pub fn resume(&mut self) -> Result<(), DenyReason> {
         if self.exhausted {
             return Err(DenyReason::EpochExhausted);
@@ -110,14 +97,12 @@ impl<C: Clock> PolicyAuthority<C> {
         Ok(())
     }
 
-    /// Any observed session transition: lock, sleep, switch, wake, or an
-    /// unknown state. Apparent resume is also a transition (§6.5).
+    /// Any observed session transition, including apparent resume.
     pub fn session_transition(&mut self) {
         self.session_verified = false;
         self.bump_session_epoch();
     }
 
-    /// A freshly verified session. Leases issued before it do not survive.
     pub fn verify_session(&mut self) {
         self.session_verified = true;
         self.bump_session_epoch();
@@ -136,10 +121,8 @@ impl<C: Clock> PolicyAuthority<C> {
         self.bump_policy_epoch();
     }
 
-    /// The writer cannot accept work. Entering the blocked state revokes
-    /// outstanding leases (§6.1): a capture that started before the block must
-    /// not commit once storage recovers, and "the writer would have rejected it
-    /// anyway" is a property of the writer, not an authorization.
+    /// Entering blocked revokes outstanding leases so a pre-block capture cannot
+    /// commit after recovery.
     pub fn set_storage_blocked(&mut self, blocked: bool) {
         if blocked && !self.storage_blocked {
             self.bump_policy_epoch();
@@ -147,9 +130,6 @@ impl<C: Clock> PolicyAuthority<C> {
         self.storage_blocked = blocked;
     }
 
-    /// A source change the authority cannot see in a presented identity: window
-    /// replacement, workspace reassignment, or an adapter's own notification.
-    /// Changes visible in the identity are detected at admission.
     pub fn source_changed(&mut self, source: &SourceId) {
         if let Some(state) = self.sources.get_mut(source) {
             match state.epoch.next() {
@@ -181,8 +161,6 @@ impl<C: Clock> PolicyAuthority<C> {
         }
     }
 
-    /// Whether a new request can be admitted at all. Per-modality permission is
-    /// still checked per request.
     pub fn admission_open(&self) -> bool {
         !self.exhausted
             && !self.paused
@@ -213,14 +191,9 @@ impl<C: Clock> PolicyAuthority<C> {
         }
     }
 
-    /// Spends the one read a lease authorizes, and answers whether that read may
-    /// begin. `identity` is the identity the runtime is about to read: it must
-    /// be the one the lease was admitted for, not merely the same enrolled
-    /// source, because a source epoch only moves once the authority has observed
-    /// the change.
-    ///
-    /// A second claim of the same lease is refused even when nothing about the
-    /// policy has changed. That is what makes a lease one read.
+    /// Spends the one read. `identity` must be the admitted identity, not merely
+    /// the same enrollment: a source epoch only moves once the authority has
+    /// observed the change. A second claim is refused even if policy is unchanged.
     pub fn claim(&mut self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
         self.validate(ticket, identity)?;
         match self.outstanding.remove(&ticket.lease()) {
@@ -229,10 +202,8 @@ impl<C: Clock> PolicyAuthority<C> {
         }
     }
 
-    /// The recheck after reading and projection (§6.2), and the answer a late
-    /// callback gets. Validity is the admitted identity, the live epoch triple
-    /// and an unexpired ticket: there is no partial validity and no grace
-    /// window. Idempotent, and it does not spend the lease.
+    /// Recheck after read/projection, and the late-callback answer. Idempotent;
+    /// does not spend the lease.
     pub fn validate(&self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
         if self.exhausted {
             return Err(DenyReason::EpochExhausted);
@@ -264,7 +235,6 @@ impl<C: Clock> PolicyAuthority<C> {
         Ok(())
     }
 
-    /// §5.2 in order. The first stop wins.
     fn evaluate(&mut self, request: &Request<'_>) -> Result<Ticket, DenyReason> {
         if let Err(reason) = self.global_state(request.identity, request.want) {
             // A global permission stop skipped bind; a changed identity still retires.
@@ -370,12 +340,8 @@ impl<C: Clock> PolicyAuthority<C> {
         }
     }
 
-    /// Resolves the source epoch this request would be admitted under. Any
-    /// difference from the identity last seen under this `source_id` — a new
-    /// document, tab, window or process — is a new generation: the epoch moves,
-    /// which invalidates every ticket already issued for the source. A
-    /// difference in the enrolled part is an identity swap: the generation is
-    /// retired and the request is refused.
+    /// Any difference from the last identity under this `source_id` is a new
+    /// generation. A difference in the enrolled part is an identity swap: refuse.
     fn bind(
         &mut self,
         source: &SourceId,

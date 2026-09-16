@@ -1,27 +1,15 @@
-//! The policy document and its compilation (§5.2). A document that does not
-//! compile never activates: the previous valid policy stays in force, and an
-//! authority that has none stays blocked. There is no allow-all fallback and no
-//! partial activation.
-//!
-//! This document is the authorization half of the owner's policy: version,
-//! enabled, grants, denies. The timing, queue, image cadence and retention knobs
-//! in `examples/policy.example.toml` are runtime and writer configuration and
-//! are not admission inputs. The dispositions there — `unknown_source`,
-//! `unknown_session`, `private_browsing`, `native_browser_fallback` — have no
-//! field here because the authority enforces them unconditionally; there is
-//! nothing to weaken.
+//! Policy document compilation. A document that does not compile never activates.
 
 use super::admission::{DenyReason, ImageCaptureMode, MAX_AUTHORIZING_GRANTS, Want};
 use super::identity::{EditorResource, Origin, SourceIdentity, bounded, traversal_free};
 use super::ids::{GrantId, SourceKind, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
-/// The only policy vocabulary this build understands. Another version is
-/// refused, not reinterpreted (§17).
+/// Only vocabulary this build understands. Another version is refused, not
+/// reinterpreted.
 pub const SUPPORTED_POLICY_VERSION: u32 = 1;
 
-/// Built-in exclusions (§5.4). Policy cannot grant them: a document that tries
-/// fails to compile. A safeguard, not a catalogue of sensitive software.
+/// Policy cannot grant these.
 const HARD_EXCLUDED_BUNDLES: [&str; 6] = [
     "com.apple.loginwindow",
     "com.apple.SecurityAgent",
@@ -31,13 +19,10 @@ const HARD_EXCLUDED_BUNDLES: [&str; 6] = [
     "sh.fatfish.inspector",
 ];
 
-/// Path segments and file names that are excluded before a buffer is read
-/// (§5.4). Prefix matching here is deliberately broad: over-denial is the safe
-/// direction.
 const HARD_EXCLUDED_SEGMENTS: [&str; 4] = ["/.ssh/", "/.aws/", "/.gnupg/", "/secrets/"];
 
-/// Generic native capture of these is routed to the browser adapter and never
-/// allowed to fall back to window text (ADR-007, §8.3).
+/// Generic native capture of these is AdapterRouting, never window-text
+/// fallback.
 const BROWSER_BUNDLES: [&str; 5] = [
     "com.google.Chrome",
     "org.chromium.Chromium",
@@ -46,11 +31,7 @@ const BROWSER_BUNDLES: [&str; 5] = [
     "com.apple.Safari",
 ];
 
-/// The editor the reference adapter targets (§11). Generic native capture of it
-/// is never available: §5.4 and §11 make `.env`, key material and secrets
-/// directories file-level exclusions that apply to every editor buffer, so a
-/// coarser adapter — window text, or a whole-window screenshot — must not be
-/// able to read the window those rules are excluding from (INV-03, §10.5).
+/// Generic native capture of the reference editor is AdapterRouting (INV-03).
 const EDITOR_BUNDLES: [&str; 1] = ["com.microsoft.VSCode"];
 
 /// Content-free compilation failure. The parser's own message is discarded
@@ -182,8 +163,6 @@ impl CompiledPolicy {
         self.capture_enabled
     }
 
-    /// Checks that run before any rule: built-in exclusions, private browsing,
-    /// and adapter routing. None of them can be granted away.
     pub(super) fn preflight(&self, identity: &SourceIdentity) -> Result<(), DenyReason> {
         match identity {
             SourceIdentity::Native { bundle_id, .. } => {
@@ -218,10 +197,8 @@ impl CompiledPolicy {
             .any(|rule| rule.matches(identity, Case::Folded))
     }
 
-    /// Every matching grant has to permit the read: the most restrictive
-    /// applicable result wins, and capabilities are intersected, never unioned
-    /// (§5.2). All of them are named, because `authorization.grant_ids` is a
-    /// list of what had to agree.
+    /// Matching grants must all permit the read. Capabilities intersect, never
+    /// union.
     pub(super) fn authorize(
         &self,
         identity: &SourceIdentity,
@@ -375,7 +352,7 @@ enum Case {
     Folded,
 }
 
-/// Boundary-aware: `/a/b` covers `/a/b` and `/a/b/c`, never `/a/bc` (§5.1).
+/// Boundary-aware: `/a/b` covers `/a/b` and `/a/b/c`, never `/a/bc`.
 fn path_within(prefix: &str, path: &str, case: Case) -> bool {
     let (prefix, path) = match case {
         Case::Exact => (prefix.to_owned(), path.to_owned()),

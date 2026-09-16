@@ -1,5 +1,5 @@
-//! Normalized source identity (§5.1). Policy compares parsed values. A window
-//! title is descriptive metadata and is never an identity here.
+//! Normalized source identity. Policy compares parsed values; window titles are
+//! not identity.
 
 use super::ids::{InvalidId, SourceKind};
 use serde::Deserialize;
@@ -27,9 +27,7 @@ impl Scheme {
     }
 }
 
-/// Scheme, host and port: never a URL prefix. Comparison is exact equality, so
-/// `trusted.example.evil.test` cannot match a grant for `trusted.example`. M1.1
-/// has no wildcard or suffix form; a subdomain needs its own grant.
+/// Scheme, host and port. Comparison is exact; no wildcard or suffix match.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "String")]
 pub struct Origin {
@@ -84,18 +82,12 @@ impl fmt::Display for Origin {
     }
 }
 
-/// An editor resource is either a canonical local file path or nothing policy
-/// can reason about. Untitled buffers, remote and virtual URIs, and unresolved
-/// symlinks are [`EditorResource::Unresolved`], which denies (§11).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EditorResource {
     CanonicalFile(String),
     Unresolved,
 }
 
-/// The identity an adapter presents at admission. Volatile parts (process,
-/// window, document, path) are present because a change in them is a source
-/// epoch change, not because they are stable identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceIdentity {
     Native {
@@ -105,14 +97,12 @@ pub enum SourceIdentity {
     },
     Browser {
         profile_id: String,
-        /// Browser-supplied tab identity, from the sender metadata the extension
-        /// service worker reads, never from the page (§9.3). Without it two
-        /// same-origin tabs are one source.
+        /// Sender tab id, never from the page. Without it same-origin tabs
+        /// collide.
         tab_id: u32,
         origin: Origin,
         document_id: String,
-        /// Path component only. Query, fragment and credentials are filtered
-        /// out before policy sees a locator (§9.3).
+        /// Path only; query, fragment and credentials are stripped before policy.
         path: String,
         private_mode: bool,
     },
@@ -131,8 +121,6 @@ impl SourceIdentity {
         }
     }
 
-    /// Shape and extent limits from `observation.schema.json`. Passing this does
-    /// not make an identity trustworthy; it makes it comparable.
     pub fn validate(&self) -> Result<(), InvalidId> {
         const INVALID: InvalidId = InvalidId::new("invalid_source_identity");
         let ok = match self {
@@ -174,14 +162,8 @@ impl SourceIdentity {
         if ok { Ok(()) } else { Err(INVALID) }
     }
 
-    /// Whether both identities are the same enrolled source: the stable part
-    /// only, which is what a `source_id` is assigned against. A request
-    /// presenting a known `source_id` for which this is false is an identity
-    /// swap, not a new generation of the same source.
-    ///
-    /// Everything not compared here is volatile. A difference in any of it is a
-    /// new generation (§6.2), and generation comparison is equality of the whole
-    /// value: there is no key string for two identities to collide in.
+    /// Stable enrollment only (bundle / profile+origin / workspace root).
+    /// Volatile fields are a new generation, compared by full-value equality.
     pub fn same_enrollment(&self, other: &Self) -> bool {
         match (self, other) {
             (
