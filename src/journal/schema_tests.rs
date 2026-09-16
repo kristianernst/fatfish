@@ -282,10 +282,10 @@ fn modality_presence_and_pairing_are_consistent() {
     value = submitted(paired());
     value["time"]["monotonic_end_ns"] = json!("2000000000");
     value["representations"][1]["time"]["monotonic_start_ns"] = json!("1500000001");
-    value["representations"][1]["time"]["monotonic_end_ns"] = json!("1580000001");
+    value["representations"][1]["time"]["monotonic_end_ns"] = json!("1540000001");
     assert_eq!(validate_submitted(&value), Err("invalid_capture_pair"));
     value["representations"][1]["time"]["monotonic_start_ns"] = json!("1500000000");
-    value["representations"][1]["time"]["monotonic_end_ns"] = json!("1580000000");
+    value["representations"][1]["time"]["monotonic_end_ns"] = json!("1540000000");
     assert_eq!(validate_submitted(&value), Ok(()));
 }
 
