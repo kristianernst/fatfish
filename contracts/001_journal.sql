@@ -65,18 +65,18 @@ CREATE TABLE observations (
   UNIQUE(observation_id,workspace_id),
   UNIQUE(device_id,device_sequence),
   UNIQUE(workspace_id,source_id,adapter_submission_id),
-  CHECK(json_extract(envelope_json,'$.observation_id') = observation_id),
-  CHECK(json_extract(envelope_json,'$.workspace_id') = workspace_id),
-  CHECK(json_extract(envelope_json,'$.source.source_id') = source_id),
-  CHECK(json_extract(envelope_json,'$.device_id') = device_id),
-  CHECK(json_extract(envelope_json,'$.boot_id') = boot_id),
-  CHECK(json_extract(envelope_json,'$.adapter.submission_id') = adapter_submission_id),
-  CHECK(json_extract(envelope_json,'$.time.clock_domain_id') = clock_domain_id),
-  CHECK(json_extract(envelope_json,'$.authorization.class') = 'capture'),
-  CHECK(CAST(json_extract(envelope_json,'$.device_sequence') AS INTEGER) = device_sequence),
-  CHECK(CAST(json_extract(envelope_json,'$.authorization.policy_epoch') AS INTEGER) = policy_epoch),
-  CHECK(CAST(json_extract(envelope_json,'$.authorization.source_epoch') AS INTEGER) = source_epoch),
-  CHECK(CAST(json_extract(envelope_json,'$.authorization.session_epoch') AS INTEGER) = session_epoch)
+  CHECK(json_type(envelope_json,'$.observation_id') IS 'text' AND json_extract(envelope_json,'$.observation_id') IS observation_id),
+  CHECK(json_type(envelope_json,'$.workspace_id') IS 'text' AND json_extract(envelope_json,'$.workspace_id') IS workspace_id),
+  CHECK(json_type(envelope_json,'$.source.source_id') IS 'text' AND json_extract(envelope_json,'$.source.source_id') IS source_id),
+  CHECK(json_type(envelope_json,'$.device_id') IS 'text' AND json_extract(envelope_json,'$.device_id') IS device_id),
+  CHECK(json_type(envelope_json,'$.boot_id') IS 'text' AND json_extract(envelope_json,'$.boot_id') IS boot_id),
+  CHECK(json_type(envelope_json,'$.adapter.submission_id') IS 'text' AND json_extract(envelope_json,'$.adapter.submission_id') IS adapter_submission_id),
+  CHECK(json_type(envelope_json,'$.time.clock_domain_id') IS 'text' AND json_extract(envelope_json,'$.time.clock_domain_id') IS clock_domain_id),
+  CHECK(json_type(envelope_json,'$.authorization.class') IS 'text' AND json_extract(envelope_json,'$.authorization.class') IS 'capture'),
+  CHECK(json_type(envelope_json,'$.device_sequence') IS 'text' AND json_extract(envelope_json,'$.device_sequence') IS CAST(device_sequence AS TEXT)),
+  CHECK(json_type(envelope_json,'$.authorization.policy_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.policy_epoch') IS CAST(policy_epoch AS TEXT)),
+  CHECK(json_type(envelope_json,'$.authorization.source_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.source_epoch') IS CAST(source_epoch AS TEXT)),
+  CHECK(json_type(envelope_json,'$.authorization.session_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.session_epoch') IS CAST(session_epoch AS TEXT))
 ) STRICT;
 
 CREATE TABLE observation_payloads (

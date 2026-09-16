@@ -58,19 +58,28 @@ fn envelope(class: &str, workspace: &str) -> String {
     )
 }
 
-fn seed() -> String {
-    let env = envelope("capture", "personal").replace('\'', "''");
+fn observe(seq: i64, env: &str) -> String {
+    let env = env.replace('\'', "''");
     format!(
         "
 INSERT INTO workspaces VALUES('personal','personal','local-custodian-01');
 INSERT INTO sources VALUES('s1','personal','native','{{}}');
-INSERT INTO payloads VALUES('p-text','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z');
-INSERT INTO payloads VALUES('p-image','personal','image','window-png/1','image/png',1,{ONE32},X'69',1,'2026-09-11T08:15:00Z');
 INSERT INTO observations VALUES(
-  'o1','personal','s1','d1',1,'b1','sub1',4,7,2,
+  'o1','personal','s1','d1',{seq},'b1','sub1',4,7,2,
   '2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.180Z',1000000000,1080000000,'b1',
   '{env}');
 "
+    )
+}
+
+fn seed() -> String {
+    format!(
+        "
+{}
+INSERT INTO payloads VALUES('p-text','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z');
+INSERT INTO payloads VALUES('p-image','personal','image','window-png/1','image/png',1,{ONE32},X'69',1,'2026-09-11T08:15:00Z');
+",
+        observe(1, &envelope("capture", "personal"))
     )
 }
 
@@ -178,27 +187,32 @@ INSERT INTO observation_payloads VALUES('o1','personal','r-text','text','p-text'
         env = envelope("capture", "personal").replace('\'', "''")
     ));
 
-    fails(&format!(
-        "
-INSERT INTO workspaces VALUES('personal','personal','local-custodian-01');
-INSERT INTO sources VALUES('s1','personal','native','{{}}');
-INSERT INTO observations VALUES(
-  'o1','personal','s1','d1',1,'b1','sub1',4,7,2,
-  '2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.180Z',1000000000,1080000000,'b1',
-  '{env}');
-",
-        env = envelope("publish", "personal").replace('\'', "''")
+    fails(&observe(1, &envelope("publish", "personal")));
+    fails(&observe(1, &envelope("capture", "other")));
+}
+
+#[test]
+fn envelope_agreement_rejects_missing_null_and_lossy_counters() {
+    fails(&observe(1, "{}"));
+    fails(&observe(
+        1,
+        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":"1","boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
     ));
-    fails(&format!(
-        "
-INSERT INTO workspaces VALUES('personal','personal','local-custodian-01');
-INSERT INTO sources VALUES('s1','personal','native','{{}}');
-INSERT INTO observations VALUES(
-  'o1','personal','s1','d1',1,'b1','sub1',4,7,2,
-  '2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.180Z',1000000000,1080000000,'b1',
-  '{env}');
-",
-        env = envelope("capture", "other").replace('\'', "''")
+    fails(&observe(
+        1,
+        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":"1","boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"class":null,"policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
+    ));
+    fails(&observe(
+        1,
+        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":1,"boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"class":"capture","policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
+    ));
+    fails(&observe(
+        1,
+        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":"1abc","boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"class":"capture","policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
+    ));
+    fails(&observe(
+        9223372036854775807,
+        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":"9223372036854775808","boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"class":"capture","policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
     ));
 }
 
@@ -237,7 +251,13 @@ fn handoff_states_the_seams() {
         "fatfish/journal/payload-digest/v{n}",
         "owner_principal_id",
         "Copying `observation.time`",
+        "payload-row metadata",
+        "not an `observation.schema.json` field",
     ] {
         assert!(HANDOFF.contains(needle), "missing {needle}");
     }
+    assert!(
+        !HANDOFF.contains("`digest_scheme_version`, and\n`authorization.class`"),
+        "digest_scheme_version must not be listed as an envelope field"
+    );
 }

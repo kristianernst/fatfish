@@ -37,7 +37,8 @@ persisted envelope, and the two are kept apart deliberately.
 | `submitted_metadata` | runtime | The approved projection, minus every writer-allocated field. See below. |
 | payload handles | runtime | Per representation: `modality`, `encoding`, `projection_version`, `keyed_digest`, both clock domains, and the byte buffer. |
 | `retention_class` | policy authority | A class, not a date. The writer derives `expires_at_utc`, so retention authority stays in one place. |
-| `observation_id`, `device_sequence`, representation and payload identifiers, `digest_scheme_version`, `authorization.class` | **writer** | Allocated or resolved by the writer. A submission carrying any of them is rejected. M1 stamps `digest_scheme_version` 1 and `authorization.class` `capture`. |
+| `observation_id`, `device_sequence`, representation and payload identifiers, `authorization.class` | **writer** | Allocated or resolved by the writer. A submission carrying any of them is rejected. M1 stamps `authorization.class` `capture`. |
+| `digest_scheme_version` | **writer** | Payload-row metadata on `payloads` (and `schema_meta`), not an envelope field. A submission carrying it is rejected. M1 stamps 1. |
 
 Never crosses the boundary: the lease or ticket handle itself, rejected candidates, the
 database key, and any value that would let a later reader reconstruct capture authority.
@@ -46,10 +47,11 @@ database key, and any value that would let a later reader reconstruct capture au
 
 `observation.schema.json` describes the **persisted** envelope, and it requires fields the
 runtime is not allowed to choose: `observation_id`, `device_sequence`, each
-representation's `representation_id` and `payload_id`, `digest_scheme_version`, and
-`authorization.class`. Submitted metadata is the same structure with exactly those fields
-absent, and with `modality_status` stating what the runtime intended rather than what
-survived.
+representation's `representation_id` and `payload_id`, and `authorization.class`. Submitted
+metadata is the same structure with exactly those fields absent, and with `modality_status`
+stating what the runtime intended rather than what survived. `digest_scheme_version` is
+writer-owned payload-row metadata, not an envelope property; additionalProperties on the
+schema would reject it if copied into `envelope_json`.
 
 The writer validates submitted metadata against the submit shape, admits each modality,
 and then constructs the persisted envelope itself. It allocates `observation_id` and the
@@ -236,6 +238,8 @@ The MAC key is derived from the store key with domain label
 `fatfish/journal/payload-digest/v{n}` where `n` is `digest_scheme_version`. The MAC input is
 length-prefixed `workspace_id`, modality, `projection_version`, encoding, and payload bytes.
 An unkeyed hash of concatenated fields is not domain separation. M1 stamps scheme version 1.
+`digest_scheme_version` is not an `observation.schema.json` field and must not be written
+into `envelope_json`.
 
 **Per-representation timing.** `observation_payloads` stores wall start/end, monotonic
 start/end, and `clock_domain_id` for that representation. Fill them from the representation's
