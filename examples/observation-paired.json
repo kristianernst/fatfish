@@ -23,7 +23,6 @@
     "approved_locator": null
   },
   "authorization": {
-    "class": "capture",
     "policy_version": 1,
     "policy_epoch": "4",
     "session_epoch": "2",
@@ -50,9 +49,9 @@
       "payload_id": "00000000-0000-4000-8000-000000000014",
       "time": {
         "wall_start": "2026-09-11T08:15:00.100Z",
-        "wall_end": "2026-09-11T08:15:00.140Z",
+        "wall_end": "2026-09-11T08:15:00.180Z",
         "monotonic_start_ns": "1000000000",
-        "monotonic_end_ns": "1040000000",
+        "monotonic_end_ns": "1080000000",
         "clock_domain_id": "00000000-0000-4000-8000-000000000003"
       },
       "projection_version": "native-ax/1",
@@ -71,9 +70,9 @@
       "representation_id": "00000000-0000-4000-8000-000000000020",
       "payload_id": "00000000-0000-4000-8000-000000000015",
       "time": {
-        "wall_start": "2026-09-11T08:15:00.140Z",
+        "wall_start": "2026-09-11T08:15:00.100Z",
         "wall_end": "2026-09-11T08:15:00.180Z",
-        "monotonic_start_ns": "1040000000",
+        "monotonic_start_ns": "1000000000",
         "monotonic_end_ns": "1080000000",
         "clock_domain_id": "00000000-0000-4000-8000-000000000003"
       },

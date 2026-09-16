@@ -2,12 +2,41 @@
 //! per-representation clocks, and local custodian id.
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-const JOURNAL_SQL: &str = include_str!("../contracts/001_journal.sql");
-const OBSERVATION_SCHEMA: &str = include_str!("../contracts/observation.schema.json");
+const JOURNAL_SQL: &str = include_str!("../contracts/m12/001_journal.sql");
+const OBSERVATION_SCHEMA: &str = include_str!("../contracts/m12/observation.schema.json");
 const HANDOFF: &str = include_str!("../contracts/journal-handoff.md");
+
+/// Original handoff hashes. Do not update these to match live `m12/` copies.
+const FROZEN_HANDOFF: &[(&str, &str)] = &[
+    (
+        "contracts/001_journal.sql",
+        "25ce9a1bb662e490e453b8541a28a5f143b8918341066c1f67455ed76f38e78e",
+    ),
+    (
+        "contracts/README.md",
+        "6b7cee135dd1505744f6036b3bc75361af91e016fa96bbb90712423fccdbc1e9",
+    ),
+    (
+        "contracts/observation.schema.json",
+        "7160cdc5ecd6a35558c2cd50d251bb8ff887601c9d4e9075913175000875a58a",
+    ),
+    (
+        "examples/observation-image.json",
+        "025aba1d5b8c3dba0035384684db74a0c342b19a9844d3a278e4e6bc7416c86c",
+    ),
+    (
+        "examples/observation-paired.json",
+        "74709285eb7e9857b9e98558f7bed5049ef926e5475ede7aa4e9cbb47d8288b2",
+    ),
+    (
+        "examples/observation-text.json",
+        "f145b236b94463c01fdfa4fe434bf42f8cb8d2836b27d2ffd19daef46a23f3e0",
+    ),
+];
 
 const ZERO32: &str = "X'0000000000000000000000000000000000000000000000000000000000000000'";
 const ONE32: &str = "X'0000000000000000000000000000000000000000000000000000000000000001'";
@@ -90,6 +119,16 @@ fn link(representation: &str, modality: &str, payload: &str, start: i64, end: i6
 }
 
 #[test]
+fn live_observation_schema_id_is_distinct_from_frozen() {
+    let live: Value = serde_json::from_str(OBSERVATION_SCHEMA).unwrap();
+    let frozen: Value =
+        serde_json::from_str(include_str!("../contracts/observation.schema.json")).unwrap();
+    assert_eq!(live["$id"], "urn:fatfish:m12:observation:1");
+    assert_eq!(frozen["$id"], "urn:fatfish:m1:observation:1");
+    assert_ne!(live["$id"], frozen["$id"]);
+}
+
+#[test]
 fn envelope_requires_capture_class_only() {
     let schema: Value = serde_json::from_str(OBSERVATION_SCHEMA).unwrap();
     let auth = &schema["properties"]["authorization"];
@@ -97,9 +136,9 @@ fn envelope_requires_capture_class_only() {
     let required = auth["required"].as_array().unwrap();
     assert!(required.iter().any(|v| v == "class"));
     for example in [
-        include_str!("../examples/observation-text.json"),
-        include_str!("../examples/observation-image.json"),
-        include_str!("../examples/observation-paired.json"),
+        include_str!("../examples/m12/observation-text.json"),
+        include_str!("../examples/m12/observation-image.json"),
+        include_str!("../examples/m12/observation-paired.json"),
     ] {
         let value: Value = serde_json::from_str(example).unwrap();
         assert_eq!(value["authorization"]["class"], "capture");
@@ -113,7 +152,7 @@ fn representation_id_is_identity_and_modality_uniqueness_is_removable() {
     assert!(!JOURNAL_SQL.contains("PRIMARY KEY(observation_id,modality)"));
 
     let paired: Value =
-        serde_json::from_str(include_str!("../examples/observation-paired.json")).unwrap();
+        serde_json::from_str(include_str!("../examples/m12/observation-paired.json")).unwrap();
     let reps = paired["representations"].as_array().unwrap();
     assert_ne!(reps[0]["representation_id"], reps[1]["representation_id"]);
     assert_ne!(reps[0]["time"], paired["time"]);
@@ -260,4 +299,44 @@ fn handoff_states_the_seams() {
         !HANDOFF.contains("`digest_scheme_version`, and\n`authorization.class`"),
         "digest_scheme_version must not be listed as an envelope field"
     );
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut out, &b| {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+            out
+        })
+}
+
+#[test]
+fn frozen_handoff_checksums_match_protected_contracts() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = std::fs::read_to_string(root.join("SHA256SUMS.txt")).unwrap();
+    let listed: std::collections::HashMap<&str, &str> = manifest
+        .lines()
+        .map(|line| {
+            let (hash, path) = line.split_once("  ").expect(line);
+            (path, hash)
+        })
+        .collect();
+    for (path, want) in FROZEN_HANDOFF {
+        assert_eq!(
+            listed.get(path),
+            Some(want),
+            "{path} hash rewritten in SHA256SUMS.txt"
+        );
+        let got = sha256_hex(&std::fs::read(root.join(path)).unwrap());
+        assert_eq!(
+            got, *want,
+            "{path} bytes drifted from the frozen handoff hash"
+        );
+    }
+    for (path, want) in &listed {
+        let got = sha256_hex(&std::fs::read(root.join(path)).unwrap());
+        assert_eq!(got, *want, "{path}");
+    }
 }
