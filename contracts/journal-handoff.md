@@ -4,9 +4,10 @@ Status: agreed boundary for M1.1 and M1.2. Not an implementation, and not part o
 checksummed original handoff package. It fixes only what the policy authority
 ([BRA-41](https://linear.app/brainf/issue/BRA-41)), the capture runtime
 ([BRA-43](https://linear.app/brainf/issue/BRA-43)) and the encrypted journal writer (M1.2)
-must agree on before any of them is written. Storage layout stays in
-[`001_journal.sql`](001_journal.sql); the persisted envelope stays in
-[`observation.schema.json`](observation.schema.json).
+must agree on before any of them is written. Live M1.2 storage layout stays in
+[`m12/001_journal.sql`](m12/001_journal.sql); the persisted envelope stays in
+[`m12/observation.schema.json`](m12/observation.schema.json). Frozen M1 originals
+remain at the unversioned checksummed paths.
 
 ## Parties
 
@@ -45,7 +46,7 @@ database key, and any value that would let a later reader reconstruct capture au
 
 ### Submitted metadata versus the persisted envelope
 
-`observation.schema.json` describes the **persisted** envelope, and it requires fields the
+`m12/observation.schema.json` describes the **persisted** envelope, and it requires fields the
 runtime is not allowed to choose: `observation_id`, `device_sequence`, each
 representation's `representation_id` and `payload_id`, and `authorization.class`. Submitted
 metadata is the same structure with exactly those fields absent, and with `modality_status`
@@ -58,16 +59,16 @@ and then constructs the persisted envelope itself. It allocates `observation_id`
 representation identifiers, allocates `device_sequence` inside the commit transaction,
 resolves each surviving payload to a `payload_id` by inserting or reusing it, and recomputes
 `modality_status` to match the representations it is actually storing. Only that constructed
-value is checked against `observation.schema.json`, and only it is written to
+value is checked against `m12/observation.schema.json`, and only it is written to
 `observations.envelope_json`.
 
-This is the rule `contracts/README.md` already states for browser intake, applied to every
+This is the rule `contracts/m12/README.md` already states for browser intake, applied to every
 adapter: the core constructs the persisted envelope and never forwards a client's. A
 submission that supplies a writer-allocated field is rejected rather than trusted or
 silently overwritten, and `adapter.submission_id` in the submitted metadata must equal the
 submission's own `submission_id`.
 
-M1.2 owns the submit shape. Derive it from `observation.schema.json` by removing exactly the
+M1.2 owns the submit shape. Derive it from `m12/observation.schema.json` by removing exactly the
 writer-allocated fields; do not maintain a second hand-written schema that can drift.
 
 ## 2. Accepted versus committed

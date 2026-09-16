@@ -231,12 +231,8 @@
     },
     "authorization": {
       "type": "object",
-      "description": "Capture-time authorization. class=capture is the only M1 value; it never implies sync, export, or publish.",
       "additionalProperties": false,
       "properties": {
-        "class": {
-          "const": "capture"
-        },
         "policy_version": {
           "type": "integer",
           "minimum": 1
@@ -265,7 +261,6 @@
         }
       },
       "required": [
-        "class",
         "policy_version",
         "policy_epoch",
         "session_epoch",
@@ -341,7 +336,6 @@
     },
     "representations": {
       "type": "array",
-      "description": "Identity is representation_id. M1 admits at most one text and one image; that uniqueness is a versioned validator, not identity.",
       "minItems": 1,
       "maxItems": 2,
       "items": {

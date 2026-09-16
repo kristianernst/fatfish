@@ -23,7 +23,6 @@
     "approved_locator": null
   },
   "authorization": {
-    "class": "capture",
     "policy_version": 1,
     "policy_epoch": "4",
     "session_epoch": "2",
