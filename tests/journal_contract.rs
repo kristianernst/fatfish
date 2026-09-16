@@ -119,6 +119,16 @@ fn link(representation: &str, modality: &str, payload: &str, start: i64, end: i6
 }
 
 #[test]
+fn live_observation_schema_id_is_distinct_from_frozen() {
+    let live: Value = serde_json::from_str(OBSERVATION_SCHEMA).unwrap();
+    let frozen: Value =
+        serde_json::from_str(include_str!("../contracts/observation.schema.json")).unwrap();
+    assert_eq!(live["$id"], "urn:fatfish:m12:observation:1");
+    assert_eq!(frozen["$id"], "urn:fatfish:m1:observation:1");
+    assert_ne!(live["$id"], frozen["$id"]);
+}
+
+#[test]
 fn envelope_requires_capture_class_only() {
     let schema: Value = serde_json::from_str(OBSERVATION_SCHEMA).unwrap();
     let auth = &schema["properties"]["authorization"];

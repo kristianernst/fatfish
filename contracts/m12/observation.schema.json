@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:fatfish:m1:observation:1",
+  "$id": "urn:fatfish:m12:observation:1",
   "title": "FatFish M1 persisted observation envelope",
   "description": "Approved persisted metadata only. Not a privileged browser command or a raw capture request.",
   "type": "object",
