@@ -32,6 +32,7 @@ fn cloexec_inherited(cmd: &mut Command) {
 }
 
 mod adversarial;
+mod blackbox;
 mod deletion;
 mod gaps;
 mod maintenance;
