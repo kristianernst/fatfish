@@ -2,8 +2,13 @@
 
 ## Workflows
 
-- `probes.yml` — synthetic M1.0 native/Rust probe path (existing)
-- `ci.yml` — rustfmt, clippy, and test as separate jobs with cargo cache and step-summary timing breadcrumbs
+- `ci.yml` — one workflow, Rust checks once:
+  - `rustfmt` / `clippy` on `ubuntu-24.04` (portable; pin from `rust-toolchain.toml`)
+  - `test` on `macos-14` (SQLCipher test fixture + Cargo tests, including CommonCrypto)
+  - `probes` on `macos-14` (fixtures, ad-hoc native probe, frozen checksums — not a second fmt/clippy/test)
+- `scripts/check.sh` remains the local full loop (fmt, clippy, test, fixtures, Darwin native). CI does not invoke it.
+
+Concurrency: cancel-in-progress per ref. Hosted Actions billing is BRA-55 and is not a workflow-correctness gate.
 
 ## Branch protection (owner)
 
@@ -12,6 +17,6 @@ In GitHub → Settings → Branches → rule for `main`, require these status ch
 - `rustfmt`
 - `clippy`
 - `test`
-- `probes` (from Synthetic M1.0 probes)
+- `probes`
 
 Do not enable force-push to `main`. Kristian owns merges. Assistants may merge only after the Codex review gate passes and Kristian explicitly approves the merge.

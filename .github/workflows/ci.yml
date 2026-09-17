@@ -4,48 +4,41 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   fmt:
     name: rustfmt
-    runs-on: macos-14
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
-      - name: Timing start
-        run: echo "fmt_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
       - name: cargo fmt
         run: cargo fmt --all -- --check
-      - name: Timing end
-        if: always()
-        run: echo "fmt_end=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
 
   clippy:
     name: clippy
-    runs-on: macos-14
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.91.1 --profile minimal --component clippy
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
       - name: Cache cargo
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: fatfish-clippy
-      - name: Timing start
-        run: echo "clippy_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
       - name: cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Timing end
-        if: always()
-        run: echo "clippy_end=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
 
   test:
     name: test
@@ -55,18 +48,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
       - name: Cache cargo
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: fatfish-test
-      - name: Timing start
-        run: echo "test_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+          shared-key: fatfish-macos
       - name: Build SQLCipher test fixture
         run: sh scripts/build-sqlcipher-test.sh
       - name: cargo test
         run: cargo test --locked
-      - name: Timing end
-        if: always()
-        run: echo "test_end=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+
+  probes:
+    name: probes
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: fatfish-macos
+      - name: Synthetic fixtures
+        run: cargo run --locked -- fixtures
+      - name: Ad-hoc native probe
+        run: sh scripts/build-probe.sh
+      - name: Verify frozen handoff checksums
+        run: shasum -a 256 -c SHA256SUMS.txt
