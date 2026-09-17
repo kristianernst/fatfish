@@ -15,4 +15,4 @@ Keeping #40 Graphite-parented on `c4ff67bb` locks UI proofs to a dead SHA.
 Adapter-on-main vs restack the existing `OwnerControls` wrap onto the Ready tip. Public API did not change; revoke-before-persist and distinct source IDs stay in Ryan’s crate.
 
 ## Recommended next step
-#40 is restacked on `57d1b6b9`. Do not edit `src/owner.rs`. Do not merge. George Astras #36 first on CLEAR.
+#36 squash-merged as `1e40645`. Restack #40 onto `origin/main`. Do not edit `src/owner.rs`. Do not merge.
