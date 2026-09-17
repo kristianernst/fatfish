@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -210,7 +211,7 @@ impl LiveAxSlice {
                 .len()
                 == 2;
         drop(session);
-        let mut journal = Journal::open_with(cipher, &cleanup.0, key.as_ref(), false)?;
+        let mut journal = open_existing(cipher, &cleanup.0, key.as_ref())?;
         let affected = journal.preview_forget(&Forget::Source {
             workspace: workspace.clone(),
             source: source.clone(),
@@ -362,7 +363,7 @@ impl Session {
         key: &[u8],
         tree: Option<crate::runtime::ax::AxNode>,
     ) -> Result<Self, String> {
-        let journal = Journal::open_with(cipher, directory, key, false)?;
+        let journal = open_existing(cipher, directory, key)?;
         let mut authority = PolicyAuthority::new(ManualClock::new(0));
         if let Ok(json) = journal.approved_policy() {
             let _ = authority.activate_policy(&json);
@@ -519,6 +520,18 @@ fn ax_source(tree: Option<crate::runtime::ax::AxNode>) -> Result<LiveAx, String>
     Ok(LiveAx::tree(tree.unwrap_or_else(document)))
 }
 
+fn open_existing(cipher: &VerifiedCipher, directory: &Path, key: &[u8]) -> Result<Journal, String> {
+    for spin in 0..32 {
+        match Journal::open_with(cipher, directory, key, false) {
+            Err(err) if err == "journal_writer_already_open" && spin < 31 => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => return other,
+        }
+    }
+    Err("journal_writer_already_open".into())
+}
+
 fn document() -> crate::runtime::ax::AxNode {
     app_tree(
         PID,
@@ -540,11 +553,17 @@ impl Drop for FixtureDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn directory(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         fs::canonicalize(std::env::temp_dir())
             .unwrap()
-            .join(format!("fatfish-m13-live-ax-{tag}-{}", std::process::id()))
+            .join(format!(
+                "fatfish-m13-live-ax-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
     }
 
     #[test]
