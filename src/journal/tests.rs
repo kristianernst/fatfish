@@ -12,23 +12,49 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
 fn cloexec_inherited(cmd: &mut Command) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: mark every inherited fd CLOEXEC so a lock-probe child cannot
-        // keep another test's writer.lock OFD (flock stays held after Drop).
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = libc::close_range(
-                    3,
-                    libc::c_uint::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
-                );
-                Ok(())
-            });
-        }
+    use std::os::unix::process::CommandExt;
+    // SAFETY: child after fork; async-signal-safe only. Darwin's default
+    // NOFILE is 256 — a parallel suite can fill the table so execve fails
+    // (WIFEXITED, signal None). Linux-only close_range left macOS children
+    // holding other tests' lock OFDs (flock stays held after Drop).
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && (lim.rlim_cur as u64) < 1024 {
+                let hard = lim.rlim_max as u64;
+                let next = if hard == libc::RLIM_INFINITY as u64 {
+                    4096
+                } else {
+                    4096u64.min(hard)
+                };
+                if next > lim.rlim_cur as u64 {
+                    lim.rlim_cur = next as libc::rlim_t;
+                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            let _ = libc::close_range(
+                3,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+            );
+            #[cfg(not(target_os = "linux"))]
+            {
+                let max = if (lim.rlim_cur as u64) > 3 && (lim.rlim_cur as u64) <= 1_048_576 {
+                    lim.rlim_cur as libc::c_int
+                } else {
+                    4096
+                };
+                for fd in 3..max {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            Ok(())
+        });
     }
-    let _ = cmd;
 }
 
 mod adversarial;
@@ -1320,12 +1346,17 @@ fn process_crash_before_during_after_commit_recovers_atomically() {
         register(&mut j, &s);
         drop(j);
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "journal::tests::crash_child", "--nocapture"])
-            .env("FATFISH_CRASH_DIRECTORY", &f.directory)
-            .env("FATFISH_CRASH_POINT", point)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.args([
+            "--exact",
+            "journal::tests::crash_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FATFISH_CRASH_DIRECTORY", &f.directory)
+        .env("FATFISH_CRASH_POINT", point)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
         cloexec_inherited(&mut cmd);
         let mut child = cmd.spawn().unwrap();
         child
@@ -1334,7 +1365,15 @@ fn process_crash_before_during_after_commit_recovers_atomically() {
             .unwrap()
             .write_all(f.key.as_ref())
             .unwrap();
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGKILL),
+            "point={point} code={:?} signal={:?} stderr={}",
+            output.status.code(),
+            output.status.signal(),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let j = f.reopen();
         assert!(j.is_paused());
         if point == "resume_after_commit" {
