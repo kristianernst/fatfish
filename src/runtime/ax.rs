@@ -446,6 +446,7 @@ pub fn text_area(text: &str) -> AxNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::identity::SourceIdentity;
 
     const PID: i32 = 4242;
     const TOKEN: &str = "w1";
@@ -618,5 +619,40 @@ mod tests {
     fn macos_ax_api_is_linked() {
         let _ = macos::process_trusted();
         assert_eq!(macos_ax_status()["api"], "AXUIElement");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_live_textedit_reads_bound_window() {
+        let status = macos_ax_status();
+        assert_eq!(status["api"], "AXUIElement");
+        assert_eq!(status["first_supported_app"], FIRST_SUPPORTED_BUNDLE);
+        if status["operator_gate"] != true {
+            assert!(
+                status["macos_ax"] == "NOT_RUN" || status["macos_ax"] == "trusted",
+                "{status}"
+            );
+            return;
+        }
+        assert_eq!(status["macos_ax"], "trusted");
+        let pid = std::env::var("FATFISH_LIVE_AX_PID").expect("FATFISH_LIVE_AX_PID");
+        let window_token = std::env::var("FATFISH_LIVE_AX_WINDOW").expect("FATFISH_LIVE_AX_WINDOW");
+        let got = LiveAx::macos()
+            .acquire(
+                &AxTarget {
+                    bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
+                    process_instance_id: pid,
+                    window_token,
+                },
+                0,
+            )
+            .expect("live TextEdit AX");
+        match &got.identity {
+            SourceIdentity::Native { bundle_id, .. } => {
+                assert_eq!(bundle_id, FIRST_SUPPORTED_BUNDLE)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!got.bytes().is_empty());
     }
 }

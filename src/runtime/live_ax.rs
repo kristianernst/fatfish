@@ -566,6 +566,8 @@ mod tests {
                 status["macos_ax"] == "NOT_RUN" || status["macos_ax"] == "trusted",
                 "{status}"
             );
+            return;
         }
+        assert_eq!(status["macos_ax"], "trusted");
     }
 }
