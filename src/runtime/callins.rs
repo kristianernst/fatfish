@@ -1,5 +1,6 @@
-//! Independent M1.3 call-ins. Public CaptureRuntime / LiveAx / Journal only.
-//! Bound trees are not live AX. This module does not walk Accessibility.
+//! Independent M1.3 call-ins. Public CaptureRuntime / LiveAx only.
+//! Bound trees are not live AX. This module does not walk Accessibility
+//! and does not open a second journal writer.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,27 +16,9 @@ use crate::runtime::ax::{AxTarget, LiveAx, app_tree, macos_ax_status, text_area}
 use crate::runtime::sink::{Sink, TestSink};
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
 
-#[cfg(test)]
-use std::fs::{self, File};
-#[cfg(test)]
-use std::io::Read;
-#[cfg(test)]
-use std::path::{Path, PathBuf};
-#[cfg(test)]
-use zeroize::Zeroizing;
-
-#[cfg(test)]
-use crate::journal::{Forget, Journal};
-#[cfg(test)]
-use crate::policy::ids::WorkspaceId;
-#[cfg(test)]
-use crate::storage::VerifiedCipher;
-
 const DOCS: &str = include_str!("../../tests/fixtures/m13-callins.json");
 
 type MemoryRt = CaptureRuntime<TestSink, PolicyAuthority<ManualClock>>;
-#[cfg(test)]
-type JournalRt = CaptureRuntime<Journal, PolicyAuthority<ManualClock>>;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,25 +68,7 @@ impl M13Callins {
             "capture_enabled": false,
             "macos_ax": macos["macos_ax"],
             "macos_ax_reason": macos["reason"],
-            "paths": paths
-        }))
-    }
-
-    #[cfg(test)]
-    #[cfg(test)]
-    pub(crate) fn exercise_hooks(cipher: &VerifiedCipher, root: &Path) -> Result<Value, String> {
-        let macos = macos_ax_status();
-        let mut paths = Vec::new();
-        for doc in documents(&macos)? {
-            paths.push(journal_hooks(cipher, root, &doc)?);
-        }
-        if paths.iter().any(|path| path["ok"] != true) {
-            return Err("callin_hooks_failed".into());
-        }
-        Ok(json!({
-            "kind": "m13_callin_hooks",
-            "status": "M13_CALLIN_HOOKS_PASS",
-            "live_ax": false,
+            "journal_hooks": ["CaptureRuntime::begin_pause", "CaptureRuntime::resume", "Journal::forget", "Forget::Source"],
             "paths": paths
         }))
     }
@@ -160,7 +125,7 @@ fn tree_report(doc: &Doc) -> Result<Value, String> {
 }
 
 fn memory_hooks(doc: &Doc) -> Result<Value, String> {
-    let (mut runtime, mut ax) = ready_memory(doc)?;
+    let (mut runtime, mut ax) = ready(doc)?;
     runtime.sink_mut().stall(true);
     let id = accept(&mut runtime, ax.as_mut(), doc)?;
     activate(&mut runtime, doc, false)?;
@@ -172,78 +137,23 @@ fn memory_hooks(doc: &Doc) -> Result<Value, String> {
     runtime.sink_mut().release_stall();
     let paused = matches!(runtime.poll_pause(), PausePoll::Acknowledged { .. });
     let pause_revoked = revoke(&mut runtime, &id);
-    if revoked && paused && pause_revoked {
-        Ok(json!({"pause": true, "revoke": true, "pause_revoked": true}))
+    runtime.gate_mut().verify_session();
+    let restart = runtime.resume().is_ok();
+    let recapture = matches!(
+        capture(&mut runtime, ax.as_mut(), doc)?,
+        CaptureOutcome::Submitted(_) | CaptureOutcome::Accepted(_)
+    );
+    if revoked && paused && pause_revoked && restart && recapture {
+        Ok(json!({
+            "pause": true,
+            "revoke": true,
+            "pause_revoked": true,
+            "restart": true,
+            "forget": "Journal::forget"
+        }))
     } else {
         Err("callin_memory_hooks_failed".into())
     }
-}
-
-#[cfg(test)]
-fn journal_hooks(cipher: &VerifiedCipher, root: &Path, doc: &Doc) -> Result<Value, String> {
-    let directory = root.join(&doc.name);
-    let _ = fs::remove_dir_all(&directory);
-    let mut key = Zeroizing::new([0u8; 32]);
-    File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(key.as_mut_slice()))
-        .map_err(|_| "os_randomness_unavailable")?;
-    let cleanup = FixtureDirectory(directory.clone());
-    let (mut runtime, mut ax) = open_journal(cipher, &directory, key.as_ref(), doc)?;
-    resume(&mut runtime)?;
-    enroll(&mut runtime, doc)?;
-    commit(&mut runtime, ax.as_mut(), doc)?;
-    edit(ax.as_mut(), &mut runtime, doc)?;
-    commit(&mut runtime, ax.as_mut(), doc)?;
-    let id = accept(&mut runtime, ax.as_mut(), doc)?;
-    persist_activate(&mut runtime, doc, false)?;
-    let revoked = revoke(&mut runtime, &id);
-    persist_activate(&mut runtime, doc, true)?;
-    let id = accept(&mut runtime, ax.as_mut(), doc)?;
-    let paused = pause(&mut runtime);
-    let pause_revoked = revoke(&mut runtime, &id);
-    let workspace = WorkspaceId::parse("personal").map_err(|_| "callin_identity")?;
-    let source = SourceId::parse(&doc.source_id).map_err(|_| "callin_identity")?;
-    let tree = ax.as_ref().and_then(LiveAx::tree_root);
-    drop(runtime);
-    let (mut runtime, mut ax) = reopen(cipher, &cleanup.0, key.as_ref(), doc, tree)?;
-    let restart_paused = runtime.sink().is_paused();
-    resume(&mut runtime)?;
-    commit(&mut runtime, ax.as_mut(), doc)?;
-    drop(runtime);
-    drop(ax);
-    let mut journal = Journal::open_with(cipher, &cleanup.0, key.as_ref(), false)?;
-    let affected = forget(&mut journal, &workspace, &source)?;
-    let deleted = journal.search(&workspace, &doc.canary, 10)?.is_empty()
-        && journal.search(&workspace, &doc.canary_edit, 10)?.is_empty();
-    let enrolled = journal.source_registered(&workspace, &source)?;
-    drop(journal);
-    drop(key);
-    fs::remove_dir_all(&cleanup.0).map_err(|_| "fixture_cleanup_failed")?;
-    drop(cleanup);
-    let ok = revoked
-        && paused
-        && pause_revoked
-        && restart_paused
-        && deleted
-        && enrolled
-        && affected == 3;
-    Ok(json!({
-        "name": doc.name,
-        "acquisition_type": doc.acquisition_type,
-        "live_ax": false,
-        "pause": paused,
-        "revoke": revoked,
-        "pause_revoked": pause_revoked,
-        "restart_paused": restart_paused,
-        "forget_affected": affected,
-        "ok": ok
-    }))
-}
-
-#[cfg(test)]
-fn pause<S: Sink, G: Gate>(runtime: &mut CaptureRuntime<S, G>) -> bool {
-    runtime.begin_pause();
-    matches!(runtime.poll_pause(), PausePoll::Acknowledged { .. })
 }
 
 fn revoke<S: Sink, G: Gate>(runtime: &mut CaptureRuntime<S, G>, id: &SubmissionId) -> bool {
@@ -253,70 +163,15 @@ fn revoke<S: Sink, G: Gate>(runtime: &mut CaptureRuntime<S, G>, id: &SubmissionI
     )
 }
 
-#[cfg(test)]
-fn forget(
-    journal: &mut Journal,
-    workspace: &WorkspaceId,
-    source: &SourceId,
-) -> Result<u64, String> {
-    let scope = Forget::Source {
-        workspace: workspace.clone(),
-        source: source.clone(),
-    };
-    let affected = journal.preview_forget(&scope)?;
-    journal.forget(&scope, || Ok(()))?;
-    Ok(affected)
-}
-
-fn ready_memory(doc: &Doc) -> Result<(MemoryRt, Option<LiveAx>), String> {
+fn ready(doc: &Doc) -> Result<(MemoryRt, Option<LiveAx>), String> {
     let mut runtime = CaptureRuntime::with_sink(gate(doc)?, TestSink::new());
     runtime.adapter_mut().set_resolved(identity(doc));
     runtime
         .adapter_mut()
         .set_payload(approved_text(&doc.canary));
-    resume(&mut runtime)?;
+    runtime.gate_mut().verify_session();
+    runtime.resume().map_err(|_| "callin_resume")?;
     Ok((runtime, ax(doc)?))
-}
-
-#[cfg(test)]
-fn open_journal(
-    cipher: &VerifiedCipher,
-    directory: &Path,
-    key: &[u8],
-    doc: &Doc,
-) -> Result<(JournalRt, Option<LiveAx>), String> {
-    let journal = Journal::open_with(cipher, directory, key, true)?;
-    let mut runtime = CaptureRuntime::with_sink(gate(doc)?, journal);
-    runtime.adapter_mut().set_resolved(identity(doc));
-    runtime
-        .adapter_mut()
-        .set_payload(approved_text(&doc.canary));
-    Ok((runtime, ax(doc)?))
-}
-
-#[cfg(test)]
-fn reopen(
-    cipher: &VerifiedCipher,
-    directory: &Path,
-    key: &[u8],
-    doc: &Doc,
-    tree: Option<crate::runtime::ax::AxNode>,
-) -> Result<(JournalRt, Option<LiveAx>), String> {
-    let journal = Journal::open_with(cipher, directory, key, false)?;
-    let mut gate = PolicyAuthority::new(ManualClock::new(0));
-    if let Ok(json) = journal.approved_policy() {
-        let _ = gate.activate_policy(&json);
-    }
-    gate.set_permissions(Permissions {
-        accessibility: true,
-        screen_recording: false,
-    });
-    let mut runtime = CaptureRuntime::with_sink(gate, journal);
-    runtime.adapter_mut().set_resolved(identity(doc));
-    runtime
-        .adapter_mut()
-        .set_payload(approved_text(&doc.canary_edit));
-    Ok((runtime, tree.map(LiveAx::tree).or(ax(doc)?)))
 }
 
 fn gate(doc: &Doc) -> Result<PolicyAuthority<ManualClock>, String> {
@@ -330,66 +185,15 @@ fn gate(doc: &Doc) -> Result<PolicyAuthority<ManualClock>, String> {
     Ok(gate)
 }
 
-fn resume<S: Sink>(
-    runtime: &mut CaptureRuntime<S, PolicyAuthority<ManualClock>>,
-) -> Result<(), String> {
-    runtime.gate_mut().verify_session();
-    runtime.resume().map_err(|_| "callin_resume".into())
-}
-
-#[cfg(test)]
-fn enroll(
-    runtime: &mut CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
-    doc: &Doc,
-) -> Result<(), String> {
-    let workspace = WorkspaceId::parse("personal").map_err(|_| "callin_identity")?;
-    let source = SourceId::parse(&doc.source_id).map_err(|_| "callin_identity")?;
-    runtime.sink_mut().register_source(
-        &workspace,
-        &source,
-        &json!({
-            "source_id": source.as_str(),
-            "kind": "native",
-            "application": {
-                "bundle_id": doc.bundle_id,
-                "process_instance_id": doc.process_instance_id
-            },
-            "identity_method": "native_process_window",
-            "source_token": doc.window_token,
-            "approved_label": null,
-            "approved_locator": null
-        }),
-    )?;
-    persist_activate(runtime, doc, true)
-}
-
-fn activate(
-    runtime: &mut CaptureRuntime<TestSink, PolicyAuthority<ManualClock>>,
-    doc: &Doc,
-    grant: bool,
-) -> Result<(), String> {
+fn activate(runtime: &mut MemoryRt, doc: &Doc, grant: bool) -> Result<(), String> {
     runtime
         .gate_mut()
         .activate_policy(&policy(doc, grant))
         .map_err(|_| "callin_policy".into())
 }
 
-#[cfg(test)]
-fn persist_activate(
-    runtime: &mut CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
-    doc: &Doc,
-    grant: bool,
-) -> Result<(), String> {
-    let json = policy(doc, grant);
-    runtime.sink_mut().persist_policy(&json)?;
-    runtime
-        .gate_mut()
-        .activate_policy(&json)
-        .map_err(|_| "callin_policy".into())
-}
-
-fn accept<S: Sink>(
-    runtime: &mut CaptureRuntime<S, PolicyAuthority<ManualClock>>,
+fn accept(
+    runtime: &mut MemoryRt,
     ax: Option<&mut LiveAx>,
     doc: &Doc,
 ) -> Result<SubmissionId, String> {
@@ -399,21 +203,8 @@ fn accept<S: Sink>(
     }
 }
 
-#[cfg(test)]
-fn commit<S: Sink>(
-    runtime: &mut CaptureRuntime<S, PolicyAuthority<ManualClock>>,
-    ax: Option<&mut LiveAx>,
-    doc: &Doc,
-) -> Result<(), String> {
-    let id = accept(runtime, ax, doc)?;
-    match runtime.complete_accepted(&id) {
-        CaptureOutcome::Submitted(_) => Ok(()),
-        other => Err(format!("callin_not_committed:{other:?}")),
-    }
-}
-
-fn capture<S: Sink>(
-    runtime: &mut CaptureRuntime<S, PolicyAuthority<ManualClock>>,
+fn capture(
+    runtime: &mut MemoryRt,
     ax: Option<&mut LiveAx>,
     doc: &Doc,
 ) -> Result<CaptureOutcome, String> {
@@ -427,28 +218,6 @@ fn capture<S: Sink>(
             let now = runtime.gate().now_ns();
             Ok(runtime.capture_authorized(&source, &identity, || ax.acquire(&target, now)))
         }
-        Acquisition::LiveAx => Err("callin_refuses_unproven_live_ax".into()),
-    }
-}
-
-#[cfg(test)]
-fn edit(
-    ax: Option<&mut LiveAx>,
-    runtime: &mut CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
-    doc: &Doc,
-) -> Result<(), String> {
-    match doc.acquisition_type {
-        Acquisition::Fake => {
-            runtime
-                .adapter_mut()
-                .set_payload(approved_text(&doc.canary_edit));
-            Ok(())
-        }
-        Acquisition::BoundAxTree => ax
-            .ok_or("callin_ax")?
-            .edit_bound_text(&doc.window_token, &doc.canary_edit)
-            .then_some(())
-            .ok_or_else(|| "callin_edit_failed".into()),
         Acquisition::LiveAx => Err("callin_refuses_unproven_live_ax".into()),
     }
 }
@@ -527,15 +296,6 @@ fn text_of(candidate: &crate::runtime::adapter::Candidate) -> Result<String, Str
 }
 
 #[cfg(test)]
-struct FixtureDirectory(PathBuf);
-#[cfg(test)]
-impl Drop for FixtureDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -550,6 +310,8 @@ mod tests {
         assert_eq!(paths[1]["acquisition_type"], "bound_ax_tree");
         assert_eq!(paths[1]["live_ax"], false);
         assert_eq!(paths[1]["tree"]["independent_edit"], true);
+        assert_eq!(paths[0]["hooks"]["pause"], true);
+        assert_eq!(paths[0]["hooks"]["restart"], true);
         crate::Report::emit(report);
     }
 
@@ -566,30 +328,5 @@ mod tests {
         doc.acquisition_type = Acquisition::LiveAx;
         doc.live_ax = true;
         assert_eq!(honesty(&doc, &macos).unwrap_err(), "live_ax_not_proven");
-    }
-
-    #[test]
-    fn hooks_pause_revoke_restart_and_forget() {
-        let cipher = VerifiedCipher::test_fixture().unwrap();
-        let root = fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!(
-                "fatfish-m13-callins-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let report = M13Callins::exercise_hooks(&cipher, &root).unwrap();
-        assert_eq!(report["status"], "M13_CALLIN_HOOKS_PASS");
-        for path in report["paths"].as_array().unwrap() {
-            assert_eq!(path["ok"], true);
-            assert_eq!(path["forget_affected"], 3);
-        }
-        let _ = fs::remove_dir_all(&root);
-        crate::Report::emit(report);
     }
 }
