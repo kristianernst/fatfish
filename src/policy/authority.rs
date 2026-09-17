@@ -37,6 +37,7 @@ pub struct PolicyAuthority<C: Clock> {
     policy: Option<CompiledPolicy>,
     paused: bool,
     session_verified: bool,
+    session_deadline_ns: Option<u64>,
     permissions: Permissions,
     storage_blocked: bool,
     policy_epoch: PolicyEpoch,
@@ -57,6 +58,7 @@ impl<C: Clock> PolicyAuthority<C> {
             policy: None,
             paused: true,
             session_verified: false,
+            session_deadline_ns: None,
             permissions: Permissions::default(),
             storage_blocked: false,
             policy_epoch: PolicyEpoch::ZERO,
@@ -97,7 +99,7 @@ impl<C: Clock> PolicyAuthority<C> {
         if self.exhausted {
             return Err(DenyReason::EpochExhausted);
         }
-        if !self.session_verified {
+        if !self.session_verified() {
             return Err(DenyReason::SessionUnverified);
         }
         if self.paused {
@@ -118,6 +120,16 @@ impl<C: Clock> PolicyAuthority<C> {
 
     pub fn verify_session(&mut self) {
         self.session_verified = true;
+        self.bump_session_epoch();
+    }
+
+    /// Bound a session in this authority's monotonic clock domain. A later call
+    /// can shorten the bound, never extend it or revive an expired session.
+    pub fn restrict_session_deadline(&mut self, deadline_ns: u64) {
+        self.session_deadline_ns = Some(
+            self.session_deadline_ns
+                .map_or(deadline_ns, |previous| previous.min(deadline_ns)),
+        );
         self.bump_session_epoch();
     }
 
@@ -161,7 +173,7 @@ impl<C: Clock> PolicyAuthority<C> {
             CaptureState::Disabled
         } else if self.paused {
             CaptureState::Paused
-        } else if !self.session_verified {
+        } else if !self.session_verified() {
             CaptureState::SessionBlocked
         } else if self.storage_blocked {
             CaptureState::StorageBlocked
@@ -177,7 +189,7 @@ impl<C: Clock> PolicyAuthority<C> {
     pub fn admission_open(&self) -> bool {
         !self.exhausted
             && !self.paused
-            && self.session_verified
+            && self.session_verified()
             && !self.storage_blocked
             && self
                 .policy
@@ -199,6 +211,9 @@ impl<C: Clock> PolicyAuthority<C> {
 
     pub fn session_verified(&self) -> bool {
         self.session_verified
+            && self
+                .session_deadline_ns
+                .is_none_or(|deadline| self.clock.monotonic_ns() < deadline)
     }
 
     pub fn now_ns(&self) -> u64 {
@@ -217,7 +232,7 @@ impl<C: Clock> PolicyAuthority<C> {
         if self.paused {
             return Err(DenyReason::Paused);
         }
-        if !self.session_verified {
+        if !self.session_verified() {
             return Err(DenyReason::SessionUnverified);
         }
         if self.storage_blocked {
@@ -262,7 +277,7 @@ impl<C: Clock> PolicyAuthority<C> {
         if self.paused {
             return Err(DenyReason::Paused);
         }
-        if !self.session_verified {
+        if !self.session_verified() {
             return Err(DenyReason::SessionUnverified);
         }
         if ticket.identity() != identity {
@@ -358,7 +373,7 @@ impl<C: Clock> PolicyAuthority<C> {
         if self.paused {
             return Err(DenyReason::Paused);
         }
-        if !self.session_verified {
+        if !self.session_verified() {
             return Err(DenyReason::SessionUnverified);
         }
         if self.storage_blocked {

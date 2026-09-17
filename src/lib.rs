@@ -46,6 +46,7 @@ pub extern "C" fn ff_session_event(code: u32) -> u64 {
         9 => "lock_or_session_unverified",
         10 => "key_access_unavailable",
         11 => "will_power_off",
+        12 => "owner_rehearsal_blocked",
         _ => "startup_or_unknown",
     };
     OWNER.with(|slot| {
@@ -269,6 +270,119 @@ pub unsafe extern "C" fn ff_owner_open(
     key: *const u8,
     create: bool,
 ) -> i32 {
+    // SAFETY: this function's borrowed path/key contract is forwarded unchanged.
+    unsafe { owner_open(library, directory, key, create, None) }
+}
+
+/// # Safety
+/// Same borrowed path/key contract as `ff_owner_open`; `token` is a live
+/// NUL-terminated UTF-8 AXIdentifier. Only synthetic rehearsal content is allowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_owner_ax_open(
+    library: *const std::ffi::c_char,
+    directory: *const std::ffi::c_char,
+    key: *const u8,
+    create: bool,
+    pid: i32,
+    start_ns: u64,
+    token: *const std::ffi::c_char,
+    seconds: u64,
+) -> i32 {
+    // SAFETY: the native caller owns the token for this synchronous call.
+    let Ok(config) = (unsafe { owner_ax_config(pid, start_ns, token, seconds) }) else {
+        return 2;
+    };
+    // SAFETY: this function's borrowed path/key contract is forwarded unchanged.
+    unsafe { owner_open(library, directory, key, create, Some(config)) }
+}
+
+unsafe fn owner_ax_config(
+    pid: i32,
+    start_ns: u64,
+    token: *const std::ffi::c_char,
+    seconds: u64,
+) -> Result<owner::RehearsalConfig, String> {
+    if token.is_null() {
+        return Err("rehearsal_bind_invalid".into());
+    }
+    // SAFETY: the caller owns a live NUL-terminated UTF-8 string.
+    let token = unsafe { std::ffi::CStr::from_ptr(token) }
+        .to_str()
+        .map_err(|_| "rehearsal_bind_invalid")?;
+    owner::RehearsalConfig::textedit(pid, start_ns, token, seconds)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ff_owner_ax_discover(pid: i32) -> i32 {
+    let mut report = match runtime::ax::discover_textedit(pid) {
+        Ok(report) => report,
+        Err(error) => json!({"reason":format!("{error:?}")}),
+    };
+    let available = report["unique_identifiers"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty());
+    report["kind"] = json!("owner_ax_discovery");
+    report["status"] = json!(if available {
+        "IDENTIFIERS_AVAILABLE"
+    } else {
+        "BLOCKED"
+    });
+    report["content_read"] = json!(false);
+    report["capture_enabled"] = json!(false);
+    report["release_approved"] = json!(false);
+    Report::emit(report);
+    i32::from(!available)
+}
+
+/// # Safety
+/// `token` is a live NUL-terminated UTF-8 AXIdentifier. This command reads only
+/// binding metadata; it does not read AXValue, open a journal, or request trust.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_owner_ax_check(
+    pid: i32,
+    start_ns: u64,
+    token: *const std::ffi::c_char,
+) -> i32 {
+    // SAFETY: the borrowed token contract is forwarded unchanged.
+    let result = unsafe { owner_ax_config(pid, start_ns, token, 1) }
+        .and_then(|config| config.check_binding());
+    Report::emit(json!({"kind":"owner_ax_binding", "bound":result.is_ok(),
+        "status":if result.is_ok() {"BOUND"} else {"BLOCKED"},
+        "reason":result.as_ref().err(), "content_read":false,
+        "capture_enabled":false,"release_approved":false}));
+    i32::from(result.is_err())
+}
+
+/// The callback runs on the AppKit thread while OWNER is borrowed. It must be
+/// side-effect-free: no signals, owner commands, event pumping, or reentrant FFI.
+#[unsafe(no_mangle)]
+pub extern "C" fn ff_owner_ax_tick(
+    epoch: u64,
+    native_allowed: Option<extern "C" fn() -> bool>,
+) -> i32 {
+    let Some(native_allowed) = native_allowed else {
+        return 2;
+    };
+    OWNER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(panel) = slot.as_mut() else { return 2 };
+        let report =
+            panel.rehearsal_tick(|| ff_epoch() == epoch && native_allowed() && ff_epoch() == epoch);
+        let blocked = report["status"] == "BLOCKED";
+        if !report.is_null() {
+            Report::emit(report);
+        }
+        i32::from(blocked)
+    })
+}
+
+unsafe fn owner_open(
+    library: *const std::ffi::c_char,
+    directory: *const std::ffi::c_char,
+    key: *const u8,
+    create: bool,
+    rehearsal: Option<owner::RehearsalConfig>,
+) -> i32 {
     if library.is_null() || directory.is_null() || key.is_null() {
         return 2;
     }
@@ -278,12 +392,17 @@ pub unsafe extern "C" fn ff_owner_open(
             std::ffi::CStr::from_ptr(library).to_str(),
             std::ffi::CStr::from_ptr(directory).to_str(),
         ) {
-            (Ok(library), Ok(directory)) => owner_ui::OwnerPanel::open_with_key(
-                std::path::Path::new(library),
-                std::path::Path::new(directory),
-                std::slice::from_raw_parts(key, 32),
-                create,
-            ),
+            (Ok(library), Ok(directory)) => {
+                let library = std::path::Path::new(library);
+                let directory = std::path::Path::new(directory);
+                let key = std::slice::from_raw_parts(key, 32);
+                match rehearsal {
+                    Some(config) => owner_ui::OwnerPanel::open_rehearsal(
+                        library, directory, key, create, config,
+                    ),
+                    None => owner_ui::OwnerPanel::open_with_key(library, directory, key, create),
+                }
+            }
             _ => Err("invalid_path".into()),
         }
     };

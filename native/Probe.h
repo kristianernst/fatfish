@@ -18,3 +18,9 @@ int32_t ff_owner_open(const char *library, const char *directory,
                       const uint8_t *key, bool create);
 int32_t ff_owner_cmd(const char *command, const char *arg);
 int32_t ff_owner_view(uint8_t *buf, size_t cap);
+int32_t ff_owner_ax_open(const char *library, const char *directory,
+                         const uint8_t *key, bool create, int32_t pid,
+                         uint64_t start_ns, const char *token, uint64_t seconds);
+int32_t ff_owner_ax_check(int32_t pid, uint64_t start_ns, const char *token);
+int32_t ff_owner_ax_discover(int32_t pid);
+int32_t ff_owner_ax_tick(uint64_t epoch, bool (*native_allowed)(void));

@@ -191,6 +191,31 @@ are released; this is not a guarantee that every framework or allocator copy
 has been erased. Re-sign and repeat continuity/physical evidence for the new
 exact executable; results from its parent executable do not transfer.
 
+### BRA-73 bounded native owner AX rehearsal
+
+The explicit `owner-ax-rehearsal create|reopen` command connects one immutable
+TextEdit process/window binding to the owner's keyed journal and control
+barrier. It is a synthetic-only rehearsal path, default off; ordinary
+`owner-controls` remains the marker fixture. Follow the
+[bounded rehearsal runbook](../../../docs/test-plans/bra73-owner-ax-rehearsal.md).
+`owner-ax-discover PID` reads only existing-trust process/window metadata and
+returns operational binding identifiers; it never reads text, titles or paths.
+Missing unique TextEdit AX identifiers block the trial, with no fallback.
+The metadata-only `owner-ax-check PID START_NS AX_IDENTIFIER` checks an already
+known binding without reading text. Missing/duplicate identifiers deny; never
+replace AXIdentifier with a title/frontmost fallback.
+
+```sh
+env -u FATFISH_LIVE_AX cargo test --locked --lib rehearsal -- --nocapture
+```
+
+Require `OWNER_AX_REHEARSAL_SYNTHETIC_PASS`, `live_ax=false`, and
+`capture_enabled=false`. These tests inject AX trees only; the native timer and
+postflight callback still need exact-build proof. Re-sign and repeat applicable
+signed/physical evidence for this new executable. George's build/scope gate and
+Kristian's personal authorization remain separate. No permissions or live AX
+may be enabled as part of this software feedback loop.
+
 ### M1.3 live AX (one enrolled app)
 
 Bound Accessibility path for `com.apple.TextEdit`. FakeAdapter is not the
