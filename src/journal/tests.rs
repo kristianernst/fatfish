@@ -23,15 +23,15 @@ fn cloexec_inherited(cmd: &mut Command) {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && (lim.rlim_cur as u64) < 1024 {
-                let hard = lim.rlim_max as u64;
-                let next = if hard == libc::RLIM_INFINITY as u64 {
-                    4096
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < 1024 {
+                let want: libc::rlim_t = 4096;
+                let next = if lim.rlim_max == libc::RLIM_INFINITY {
+                    want
                 } else {
-                    4096u64.min(hard)
+                    want.min(lim.rlim_max)
                 };
-                if next > lim.rlim_cur as u64 {
-                    lim.rlim_cur = next as libc::rlim_t;
+                if next > lim.rlim_cur {
+                    lim.rlim_cur = next;
                     let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
                 }
             }
@@ -43,8 +43,8 @@ fn cloexec_inherited(cmd: &mut Command) {
             );
             #[cfg(not(target_os = "linux"))]
             {
-                let max = if (lim.rlim_cur as u64) > 3 && (lim.rlim_cur as u64) <= 1_048_576 {
-                    lim.rlim_cur as libc::c_int
+                let max = if lim.rlim_cur > 3 && lim.rlim_cur <= 1_048_576 {
+                    libc::c_int::try_from(lim.rlim_cur).unwrap_or(4096)
                 } else {
                     4096
                 };
