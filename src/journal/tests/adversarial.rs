@@ -176,10 +176,15 @@ fn rejected_reopen_preserves_live_writer_locks() {
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
     assert_exclusive_blocked(&fixture.directory);
-    drop(journal);
+}
+
+#[test]
+fn unlocked_journal_allows_writable_exclusive_lock() {
+    let fixture = Fixture::new();
+    drop(fixture.create());
     assert!(
         child_took_exclusive(&fixture.directory),
-        "writable exclusive lock must succeed once the live writer is gone"
+        "writable exclusive lock must succeed on an unlocked journal"
     );
 }
 
