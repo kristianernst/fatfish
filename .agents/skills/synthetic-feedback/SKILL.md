@@ -70,6 +70,29 @@ cargo run --locked -- enrolled-app-exercise /absolute/pinned/library /absolute/n
 
 On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
 
+### BRA-63 owner controls (Rust interface)
+
+Library `fatfish_spikes::owner::OwnerControls` plus CLI. No UI. Synthetic
+adapter and encrypted journal. Enrollment, recording (requested vs confirmed),
+and journal availability are separate snapshot fields. Pause is `Pausing`
+until `poll` acks; `stop` is an independent stop path; `close`/`Drop` also
+stop the recorder. Inspect/search read the journal.
+
+```sh
+cargo test --locked --lib owner -- --nocapture
+```
+
+Require `status: OWNER_CONTROLS_PASS`, `ui: false`, `live_ax: false`,
+`requested_pause_not_confirmed: true`, `independent_stop: true`,
+`close_stops_recorder: true`, `inspect_from_journal: true`,
+`capture_enabled: false`. The fixture directory is removed.
+
+```sh
+cargo run --locked -- owner-controls-exercise /absolute/pinned/library /absolute/new/fixture-directory
+```
+
+On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
+
 For a short fixture iteration:
 
 ```sh

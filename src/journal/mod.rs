@@ -246,16 +246,28 @@ impl Journal {
         workspace: &WorkspaceId,
         source: &SourceId,
     ) -> Result<bool, String> {
-        Ok(!self
-            .db
-            .query(
-                "SELECT 1 FROM sources WHERE source_id=?1 AND workspace_id=?2",
-                &[
-                    Param::Text(source.as_str()),
-                    Param::Text(workspace.as_str()),
-                ],
-            )?
-            .is_empty())
+        Ok(self.approved_identity(workspace, source)?.is_some())
+    }
+
+    pub fn approved_identity(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+    ) -> Result<Option<Value>, String> {
+        let rows = Zeroizing::new(self.db.query(
+            "SELECT approved_identity_json FROM sources WHERE source_id=?1 AND workspace_id=?2",
+            &[
+                Param::Text(source.as_str()),
+                Param::Text(workspace.as_str()),
+            ],
+        )?);
+        match rows.first().and_then(|row| row.first()) {
+            Some(Cell::Text(json)) => Ok(Some(
+                serde_json::from_str(json).map_err(|_| "stored_identity_invalid")?,
+            )),
+            None => Ok(None),
+            Some(_) => Err("journal_column_type".into()),
+        }
     }
 
     pub fn accept(&mut self, mut submission: JournalSubmission, live: Live<'_>) -> Acceptance {
