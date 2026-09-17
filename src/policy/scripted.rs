@@ -104,6 +104,13 @@ impl ScriptedGate {
         self.policy_epoch
     }
 
+    pub fn retire_generation(&mut self) -> PolicyEpoch {
+        if let Some(next) = self.policy_epoch.next() {
+            self.policy_epoch = next;
+        }
+        self.policy_epoch
+    }
+
     pub fn session_verified(&self) -> bool {
         self.session_verified
     }
@@ -303,6 +310,9 @@ impl super::gate::Gate for ScriptedGate {
     }
     fn pause(&mut self) -> PolicyEpoch {
         ScriptedGate::pause(self)
+    }
+    fn retire_generation(&mut self) -> PolicyEpoch {
+        ScriptedGate::retire_generation(self)
     }
     fn resume(&mut self) -> Result<(), DenyReason> {
         ScriptedGate::resume(self)

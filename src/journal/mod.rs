@@ -98,18 +98,30 @@ impl Journal {
                 .mode(0o600)
                 .open(&path)
                 .map_err(|_| "journal_file_reservation_failed")?;
+        } else {
+            refuse_missing_or_empty_journal(&path)?;
         }
-        let lock = OpenOptions::new()
+        let lock = match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(create)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(directory.join("writer.lock"))
-            .map_err(|_| "journal_file_unavailable_no_reset")?;
+        {
+            Ok(lock) => lock,
+            Err(_) => return Err("journal_file_unavailable_no_reset".into()),
+        };
+        // SAFETY: set FD_CLOEXEC so a lock-probe child cannot inherit this fd.
+        unsafe {
+            libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        }
         // SAFETY: the file descriptor stays open for the journal's entire lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("journal_writer_already_open".into());
+        }
+        if !create {
+            refuse_plaintext_journal(&path)?;
         }
         let db = cipher.open(&path, key, false)?;
         let owner_principal_id = if create {
@@ -482,6 +494,7 @@ impl Journal {
                             schema::text_body(&payload.bytes).map_err(|_| CommitError::Storage)?;
                         self.db.execute("INSERT INTO text_search(payload_id,workspace_id,body) VALUES(?1,?2,?3)",
                             &[Param::Text(&payload_id),Param::Text(submission.workspace.as_str()),Param::Text(&body)])?;
+                        self.check_fault("index")?;
                     }
                     payload_id
                 }
@@ -843,6 +856,27 @@ impl From<String> for CommitError {
     fn from(_: String) -> Self {
         Self::Storage
     }
+}
+
+/// Stat only. Opening the DB file would drop a live writer's POSIX locks.
+fn refuse_missing_or_empty_journal(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "journal_missing_no_reset")?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("journal_missing_no_reset".into());
+    }
+    Ok(())
+}
+
+/// Call only when no live writer holds this store, or after taking `writer.lock`.
+fn refuse_plaintext_journal(path: &Path) -> Result<(), String> {
+    let mut header = [0u8; 16];
+    let read = File::open(path)
+        .and_then(|mut file| file.read(&mut header))
+        .map_err(|_| "journal_file_unavailable_no_reset")?;
+    if header[..read].starts_with(b"SQLite format 3") {
+        return Err("journal_plaintext_refused".into());
+    }
+    Ok(())
 }
 
 fn derive_key(key: &[u8]) -> Zeroizing<[u8; 32]> {

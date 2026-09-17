@@ -138,6 +138,7 @@ impl Journal {
             selected.contains(&submission.id)
         });
         self.outcomes.extend(cancelled);
+        self.check_fault("delete")?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         transaction(&self.db, || {
             self.db.execute(
