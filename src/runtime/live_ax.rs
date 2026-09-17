@@ -47,8 +47,7 @@ impl LiveAxSlice {
         File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(key.as_mut_slice()))
             .map_err(|_| "os_randomness_unavailable")?;
-        let mut session =
-            Session::open(cipher, directory, key.as_ref()).map_err(|err| format!("open:{err}"))?;
+        let mut session = Session::open(cipher, directory, key.as_ref())?;
         let cleanup = FixtureDirectory(session.directory.clone());
         session.expect_denied(&session.notes.clone(), DenyReason::Paused)?;
         session.runtime.gate_mut().verify_session();
@@ -181,8 +180,7 @@ impl LiveAxSlice {
         let source = session.source.clone();
         let tree = session.ax.tree_root();
         drop(session);
-        let mut session = Session::restore(cipher, &cleanup.0, key.as_ref(), tree)
-            .map_err(|err| format!("restore:{err}"))?;
+        let mut session = Session::restore(cipher, &cleanup.0, key.as_ref(), tree)?;
         let restart_paused = session.runtime.sink().is_paused();
         let source_survived = session
             .runtime
@@ -213,8 +211,7 @@ impl LiveAxSlice {
                 .len()
                 == 2;
         drop(session);
-        let mut journal = open_existing(cipher, &cleanup.0, key.as_ref())
-            .map_err(|err| format!("forget:{err}"))?;
+        let mut journal = open_existing(cipher, &cleanup.0, key.as_ref())?;
         let affected = journal.preview_forget(&Forget::Source {
             workspace: workspace.clone(),
             source: source.clone(),
@@ -524,9 +521,9 @@ fn ax_source(tree: Option<crate::runtime::ax::AxNode>) -> Result<LiveAx, String>
 }
 
 fn open_existing(cipher: &VerifiedCipher, directory: &Path, key: &[u8]) -> Result<Journal, String> {
-    for spin in 0..250 {
+    for spin in 0..32 {
         match Journal::open_with(cipher, directory, key, false) {
-            Err(err) if err == "journal_writer_already_open" && spin < 249 => {
+            Err(err) if err == "journal_writer_already_open" && spin < 31 => {
                 std::thread::sleep(Duration::from_millis(1));
             }
             other => return other,
