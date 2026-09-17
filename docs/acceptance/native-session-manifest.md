@@ -36,8 +36,9 @@ adapter returning synthetic text.
 
 | `acquisition_type` | `content_type` | Allowed class |
 |---|---|---|
-| `fake` | `synthetic` | `fake_acquisition` (journal payload in `signed_fixture` may also be synthetic) |
+| `fake` | `synthetic` | `fake_acquisition` |
 | `none` | `none` | `signed_fixture` or `physical` with no capture |
+| `none` | `synthetic` | `signed_fixture` that wrote a synthetic journal payload |
 | `live_ax` | `synthetic` | `live_ax` |
 | `live_screencapture` | `synthetic` | only if that adapter actually ran; keep `live_screencapture=false` otherwise |
 | `live_ax` | `personal` | `personal_authz` only, after George + Kristian |
