@@ -573,7 +573,14 @@ mod tests {
         let cipher = VerifiedCipher::test_fixture().unwrap();
         let root = fs::canonicalize(std::env::temp_dir())
             .unwrap()
-            .join(format!("fatfish-m13-callins-{}", std::process::id()));
+            .join(format!(
+                "fatfish-m13-callins-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let report = M13Callins::exercise_hooks(&cipher, &root).unwrap();
