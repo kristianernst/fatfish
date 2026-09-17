@@ -10,7 +10,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-pub use keyed_probe::exercise as keyed_probe;
+pub use keyed_probe::{exercise as keyed_probe, hold_close, hold_open, hold_sample};
 pub use model::{Acceptance, Forget, Inspection, JournalSubmission, Outcome, Payload, Record};
 pub use probe::exercise;
 

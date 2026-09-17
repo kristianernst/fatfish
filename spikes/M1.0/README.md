@@ -53,7 +53,9 @@ Every invocation is a bounded one-shot fixture. It creates its own borderless gr
 
 The current signed macOS journal flow, provisioning commands and remaining gates
 are in [BRA-48's evidence/runbook](../../acceptance/sp03-macos-signed-harness.md).
-It supersedes the missing macOS pin/profile observations below. Explicit
+Physical transitions, independently signed second-app isolation, and profile
+renewal are [the BRA-60 runbook](../../docs/test-plans/sp03-physical-lifecycle.md)
+and stay **NOT_RUN** until Kristian executes them. It supersedes the missing macOS pin/profile observations below. Explicit
 `keychain-delete-fixture` is now available solely for synthetic cleanup; storage
 startup never creates, replaces or deletes a key.
 

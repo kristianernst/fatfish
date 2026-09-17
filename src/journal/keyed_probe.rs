@@ -5,6 +5,7 @@ use crate::policy::scripted::ScriptedGate;
 use crate::runtime::adapter::approved_text;
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
 use sha2::Digest;
+use std::cell::RefCell;
 
 const CANARY: &str = "fatfishkeychainjournalcanary48";
 
@@ -85,6 +86,68 @@ pub(super) fn exercise_with(
         "wrong_key":"SQLITE_NOTADB","files_unchanged_by_wrong_key":true,
         "fixture_files_plaintext_scan":"pass","capture_enabled":false,
         "physical_lock":"NOT_RUN","release_approved":false}))
+}
+
+thread_local! {
+    static HELD: RefCell<Option<Journal>> = const { RefCell::new(None) };
+}
+
+fn workspace() -> Result<WorkspaceId, String> {
+    WorkspaceId::parse("personal").map_err(|_| "fixture_identity".into())
+}
+
+/// Keep one keyed journal open for physical-transition sampling. Harness only.
+pub fn hold_open(library: &Path, directory: &Path, key: &[u8]) -> Result<Value, String> {
+    let cipher = VerifiedCipher::load(library)?;
+    hold_open_with(&cipher, directory, key)
+}
+
+pub(super) fn hold_open_with(
+    cipher: &VerifiedCipher,
+    directory: &Path,
+    key: &[u8],
+) -> Result<Value, String> {
+    HELD.with(|slot| {
+        if slot.borrow().is_some() {
+            return Err("journal_hold_already_open".into());
+        }
+        let journal = Journal::open_with(cipher, directory, key, false)?;
+        let workspace = workspace()?;
+        check_record(&journal, &workspace)?;
+        if !journal.is_paused() {
+            return Err("journal_reopen_not_paused".into());
+        }
+        let report = hold_report(&journal, "opened");
+        *slot.borrow_mut() = Some(journal);
+        Ok(report)
+    })
+}
+
+pub fn hold_sample() -> Result<Value, String> {
+    HELD.with(|slot| {
+        let journal = slot.borrow();
+        let Some(journal) = journal.as_ref() else {
+            return Err("journal_hold_not_open".into());
+        };
+        check_record(journal, &workspace()?)?;
+        Ok(hold_report(journal, "sampled"))
+    })
+}
+
+pub fn hold_close() -> Result<Value, String> {
+    HELD.with(|slot| {
+        let Some(journal) = slot.borrow_mut().take() else {
+            return Err("journal_hold_not_open".into());
+        };
+        Ok(hold_report(&journal, "closed"))
+    })
+}
+
+fn hold_report(journal: &Journal, phase: &str) -> Value {
+    json!({"spike":"SP-03","kind":"keyed_journal_hold","phase":phase,
+        "status":"OPEN_HANDLE_LOCK_UNVERIFIED","open_handle":true,
+        "restart_paused":journal.is_paused(),"capture_enabled":false,
+        "physical_lock":"NOT_RUN","release_approved":false})
 }
 
 fn check_record(journal: &Journal, workspace: &WorkspaceId) -> Result<(), String> {

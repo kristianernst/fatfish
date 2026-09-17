@@ -2,18 +2,23 @@
 # Request a development profile through the existing Xcode account, without keys.
 set -eu
 cd "$(dirname "$0")/.."
-test "$#" = 1 || { echo "Usage: sh scripts/provision-probe.sh TEAM_ID" >&2; exit 2; }
-python3 - "$1" <<'PY'
+test "$#" -ge 1 -a "$#" -le 2 || { echo "Usage: sh scripts/provision-probe.sh TEAM_ID [BUNDLE_ID]" >&2; exit 2; }
+bundle=${2:-org.fatfish.m1.probe}
+case "$bundle" in
+  org.fatfish.m1.probe) root=target/sp03-provisioning ;;
+  org.fatfish.m1.isolation) root=target/sp03-provisioning-isolation ;;
+  *) echo "BLOCKED: bundle must be org.fatfish.m1.probe or org.fatfish.m1.isolation" >&2; exit 2 ;;
+esac
+python3 - "$1" "$bundle" "$root" <<'PY'
 import plistlib, re, sys
 from pathlib import Path
 
-team = sys.argv[1]
+team, bundle, root_name = sys.argv[1:]
 if not re.fullmatch(r'[A-Z0-9]{10}', team):
     sys.exit('BLOCKED: expected the certificate TeamIdentifier')
-root = Path('target/sp03-provisioning')
+root = Path(root_name)
 project = root / 'Probe.xcodeproj'
 project.mkdir(parents=True, exist_ok=True)
-bundle = plistlib.loads(Path('native/Info.plist').read_bytes())['CFBundleIdentifier']
 objects = {}
 def add(number, kind, **fields):
     identifier = f'{number:024X}'
@@ -42,7 +47,7 @@ root_id = add(10, 'PBXProject', buildConfigurationList=configs, compatibilityVer
 (root / 'main.swift').write_text('print("fatfish provisioning fixture")\n')
 (root / 'Probe.entitlements').write_bytes(plistlib.dumps({'keychain-access-groups': ['$(AppIdentifierPrefix)' + bundle]}))
 PY
-xcodebuild -project target/sp03-provisioning/Probe.xcodeproj -scheme Probe \
+xcodebuild -project "$root/Probe.xcodeproj" -scheme Probe \
   -configuration Debug -destination "platform=macOS,arch=$(uname -m)" \
-  -allowProvisioningUpdates -derivedDataPath target/sp03-provisioning/build build
-printf '%s\n' "Profile: target/sp03-provisioning/build/Build/Products/Debug/Probe.app/Contents/embedded.provisionprofile"
+  -allowProvisioningUpdates -derivedDataPath "$root/build" build
+printf '%s\n' "Profile: $root/build/Build/Products/Debug/Probe.app/Contents/embedded.provisionprofile"

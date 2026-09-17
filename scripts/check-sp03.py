@@ -90,4 +90,5 @@ if new_directory.exists() or before != snapshot():
 shutil.rmtree(directory)
 print(json.dumps({"status": "SIGNED_KEYCHAIN_JOURNAL_SMOKE_PASS", "fixture_key_removed": True,
                   "fixture_directory_removed": True, "capture_enabled": False,
-                  "physical_lock": "NOT_RUN", "release_approved": False}))
+                  "physical_lock": "NOT_RUN", "second_app_isolation": "NOT_RUN",
+                  "profile_renewal": "NOT_RENEWED", "release_approved": False}))

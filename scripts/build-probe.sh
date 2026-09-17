@@ -3,6 +3,8 @@ set -eu
 cd "$(dirname "$0")/.."
 identity=${1:--}
 profile=${2:-}
+info=${3:-native/Info.plist}
+app=${4:-target/native/FatFishProbe.app}
 sdk=${FATFISH_SDK:-/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk}
 test -d "$sdk" || { echo "BLOCKED: set FATFISH_SDK to a valid macOS SDK" >&2; exit 2; }
 mkdir -p target/swift-cache target/native
@@ -15,15 +17,15 @@ case "$host_arch" in
   *) echo "BLOCKED: unsupported host arch $host_arch" >&2; exit 2 ;;
 esac
 SDKROOT="$sdk" MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release
-app=target/native/FatFishProbe.app
 mkdir -p "$app/Contents/MacOS"
-cp native/Info.plist "$app/Contents/Info.plist"
+cp "$info" "$app/Contents/Info.plist"
 rm -f "$app/Contents/embedded.provisionprofile"
+if [ "$app" = target/native/FatFishProbe.app ]; then prefix=; else prefix="$(basename "$app" .app)-"; fi
 if [ -n "$profile" ]; then
   [ "$identity" != - ] || { echo "BLOCKED: profile requires a certificate identity" >&2; exit 2; }
-  security cms -D -i "$profile" > target/native/profile.plist
-  python3 scripts/probe-entitlements.py target/native/profile.plist "$identity" \
-    native/Info.plist target/native/entitlements.plist
+  security cms -D -i "$profile" > "target/native/${prefix}profile.plist"
+  python3 scripts/probe-entitlements.py "target/native/${prefix}profile.plist" "$identity" \
+    "$info" "target/native/${prefix}entitlements.plist"
   cp "$profile" "$app/Contents/embedded.provisionprofile"
 fi
 xcrun swiftc -sdk "$sdk" -target "$swift_target" -swift-version 5 \
@@ -33,12 +35,12 @@ xcrun swiftc -sdk "$sdk" -target "$swift_target" -swift-version 5 \
   -framework Security -framework LocalAuthentication -o "$app/Contents/MacOS/FatFishProbe"
 if [ -n "$profile" ]; then
   codesign --force --sign "$identity" --options runtime --timestamp=none \
-    --entitlements target/native/entitlements.plist "$app"
+    --entitlements "target/native/${prefix}entitlements.plist" "$app"
 else
   codesign --force --sign "$identity" --options runtime --timestamp=none "$app"
 fi
 codesign --verify --strict --verbose=2 "$app"
-codesign -d --verbose=4 "$app" 2> target/native/signature.txt
-otool -L "$app/Contents/MacOS/FatFishProbe" > target/native/libraries.txt
-shasum -a 256 "$app/Contents/MacOS/FatFishProbe" > target/native/executable.sha256
+codesign -d --verbose=4 "$app" 2> "target/native/${prefix}signature.txt"
+otool -L "$app/Contents/MacOS/FatFishProbe" > "target/native/${prefix}libraries.txt"
+shasum -a 256 "$app/Contents/MacOS/FatFishProbe" > "target/native/${prefix}executable.sha256"
 printf '%s\n' "Built $app (identity=$identity). Run the signed fixture; a successful build alone does not pass native gates."

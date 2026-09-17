@@ -77,14 +77,18 @@ final class SessionSignals {
 }
 
 final class KeychainProbe {
-    // Data Protection Keychain candidate: explicit device-local accessibility,
-    // no synchronization, and a dedicated probe namespace. No login-keychain
-    // fallback or automatic replacement. Deletion is explicit fixture cleanup only.
-    static func query() -> [String: Any]? {
-        guard let group = accessGroup() else { return nil }
+    // Data Protection Keychain (kSecUseDataProtectionKeychain), not the file-based
+    // login keychain. Device-local WhenUnlockedThisDeviceOnly, sync false, private
+    // application-identifier group. No login-keychain fallback or silent replace.
+    static let account = "fixture-key-v1"
+    static let fatfishService = "org.fatfish.m1.sp03.synthetic"
+    static let isolationService = "org.fatfish.m1.sp03.isolation"
+
+    static func query(service: String? = nil, group: String? = nil) -> [String: Any]? {
+        guard let group = group ?? accessGroup() else { return nil }
         var attributes: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.fatfish.m1.sp03.synthetic",
-         kSecAttrAccount as String: "fixture-key-v1",
+         kSecAttrService as String: service ?? ownService(),
+         kSecAttrAccount as String: account,
          kSecUseDataProtectionKeychain as String: true,
          kSecAttrSynchronizable as String: false]
         attributes[kSecAttrAccessGroup as String] = group
@@ -94,7 +98,7 @@ final class KeychainProbe {
         return attributes
     }
 
-    static func accessGroup() -> String? {
+    static func signedApplicationIdentifier() -> String? {
         var code: SecCode?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
         var staticCode: SecStaticCode?
@@ -105,9 +109,36 @@ final class KeychainProbe {
                                            &information) == errSecSuccess,
               let fields = information as? [String: Any],
               let entitlements = fields[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
-              let identifier = entitlements["com.apple.application-identifier"] as? String,
-              identifier.hasSuffix(".org.fatfish.m1.probe") else { return nil }
+              let identifier = entitlements["com.apple.application-identifier"] as? String else { return nil }
         return identifier
+    }
+
+    static func isIsolation() -> Bool {
+        signedApplicationIdentifier()?.hasSuffix(".org.fatfish.m1.isolation") == true
+    }
+
+    static func ownService() -> String {
+        isIsolation() ? isolationService : fatfishService
+    }
+
+    static func accessGroup() -> String? {
+        guard let identifier = signedApplicationIdentifier(),
+              identifier.hasSuffix(".org.fatfish.m1.probe")
+                || identifier.hasSuffix(".org.fatfish.m1.isolation") else { return nil }
+        return identifier
+    }
+
+    static func fatfishGroup() -> String? {
+        guard let identifier = signedApplicationIdentifier(),
+              identifier.hasSuffix(".org.fatfish.m1.isolation") else { return nil }
+        return String(identifier.dropLast("org.fatfish.m1.isolation".count)) + "org.fatfish.m1.probe"
+    }
+
+    static func policyFields() -> [String: Any] {
+        ["backend": "data_protection", "file_based_login_keychain": false,
+         "use_data_protection_keychain": true, "accessibility": "WhenUnlockedThisDeviceOnly",
+         "synchronizable": false, "service": ownService(), "account": account,
+         "isolation_app": isIsolation(), "signing_access_group_valid": accessGroup() != nil]
     }
 
     static func create() -> OSStatus {
@@ -158,7 +189,10 @@ final class KeychainProbe {
                      "key_length_valid": key?.count == 32, "epoch": ff_epoch(),
                      "stored_policy_valid": status == errSecSuccess,
                      "signing_access_group_valid": accessGroup() != nil,
-                     "backend": "data_protection", "physical_lock_state": "operator_must_correlate"])
+                     "backend": "data_protection", "file_based_login_keychain": false,
+                     "use_data_protection_keychain": true, "accessibility": "WhenUnlockedThisDeviceOnly",
+                     "synchronizable": false, "service": ownService(),
+                     "physical_lock_state": "operator_must_correlate"])
         return status == errSecSuccess && key?.count != 32 ? errSecDecode : status
     }
 
@@ -177,6 +211,88 @@ final class KeychainProbe {
                     let key = buffer.bindMemory(to: UInt8.self).baseAddress!
                     return journal ? ff_journal_probe(library, directory, key, create)
                         : ff_storage_probe(library, directory, key, create)
+                }
+            }
+        }
+    }
+
+    static func fatfishQuery(namedGroup: Bool) -> [String: Any]? {
+        guard isIsolation() else { return nil }
+        var attributes: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: fatfishService, kSecAttrAccount as String: account,
+         kSecUseDataProtectionKeychain as String: true, kSecAttrSynchronizable as String: false]
+        if namedGroup {
+            guard let group = fatfishGroup() else { return nil }
+            attributes[kSecAttrAccessGroup as String] = group
+        }
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        attributes[kSecUseAuthenticationContext as String] = context
+        return attributes
+    }
+
+    static func crossCopy(namedGroup: Bool) -> OSStatus {
+        guard var attributes = fatfishQuery(namedGroup: namedGroup) else { return errSecMissingEntitlement }
+        attributes[kSecReturnData as String] = true
+        attributes[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &item)
+        if var data = item as? Data { data.resetBytes(in: 0..<data.count) }
+        return status
+    }
+
+    static func cross() -> Int32 {
+        guard isIsolation() else {
+            Output.emit(["spike": "SP-03", "kind": "keychain_cross", "status": "BLOCKED",
+                         "reason": "cross_item_requires_isolation_app", "reset_attempted": false])
+            return 2
+        }
+        let readDefault = crossCopy(namedGroup: false)
+        let readNamed = crossCopy(namedGroup: true)
+        Output.emit(["spike": "SP-03", "kind": "keychain_cross", "operation": "read_default_group",
+                     "os_status": readDefault, "named_foreign_group": false])
+        Output.emit(["spike": "SP-03", "kind": "keychain_cross", "operation": "read_named_foreign_group",
+                     "os_status": readNamed, "named_foreign_group": true])
+        if readDefault == errSecSuccess || readNamed == errSecSuccess {
+            Output.emit(["spike": "SP-03", "kind": "keychain_cross_summary",
+                         "status": "ISOLATION_BROKEN_READ_SUCCEEDED", "reset_attempted": false,
+                         "physical_lock": "NOT_RUN"])
+            return 2
+        }
+        guard let updateQuery = fatfishQuery(namedGroup: true) else { return 2 }
+        var junk = Data(count: 32)
+        defer { junk.resetBytes(in: 0..<junk.count) }
+        _ = junk.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
+        let updated = SecItemUpdate(updateQuery as CFDictionary, [kSecValueData as String: junk] as CFDictionary)
+        let deleted = SecItemDelete(updateQuery as CFDictionary)
+        Output.emit(["spike": "SP-03", "kind": "keychain_cross", "operation": "update_named_foreign_group",
+                     "os_status": updated])
+        Output.emit(["spike": "SP-03", "kind": "keychain_cross", "operation": "delete_named_foreign_group",
+                     "os_status": deleted])
+        let broken = updated == errSecSuccess || deleted == errSecSuccess
+        Output.emit(["spike": "SP-03", "kind": "keychain_cross_summary",
+                     "status": broken ? "ISOLATION_BROKEN" : "CROSS_ITEM_DENIED",
+                     "cross_read_default_group_os_status": readDefault,
+                     "cross_read_named_group_os_status": readNamed,
+                     "cross_update_os_status": updated, "cross_delete_os_status": deleted,
+                     "missing_entitlement_only": false, "physical_lock": "NOT_RUN",
+                     "release_approved": false])
+        return broken ? 2 : 0
+    }
+
+    static func holdOpen(library: String, directory: String) -> Int32 {
+        var (status, key) = read()
+        defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
+        guard status == errSecSuccess, key?.count == 32 else {
+            Output.emit(["spike": "SP-03", "status": "BLOCKED", "keychain_status": status,
+                         "reason": "key_unavailable_no_database_opened", "disk_database_opened": false,
+                         "reset_attempted": false, "physical_lock": "NOT_RUN"])
+            return 2
+        }
+        return library.withCString { library in
+            directory.withCString { directory in
+                key!.withUnsafeBytes { buffer in
+                    ff_journal_hold_open(library, directory, buffer.bindMemory(to: UInt8.self).baseAddress!)
                 }
             }
         }
@@ -359,6 +475,41 @@ final class Probe {
         }
         if ["storage-create", "storage-reopen"].contains(command), args.count == 3 {
             exit(KeychainProbe.storage(library: args[1], directory: args[2], create: command == "storage-create"))
+        }
+        if command == "keychain-policy", args.count == 1 {
+            var fields = KeychainProbe.policyFields()
+            fields["spike"] = "SP-03"
+            fields["kind"] = "keychain_policy"
+            fields["physical_lock_state"] = "operator_must_correlate"
+            Output.emit(fields)
+            exit(KeychainProbe.accessGroup() != nil ? 0 : 2)
+        }
+        if command == "keychain-cross", args.count == 1 {
+            exit(KeychainProbe.cross())
+        }
+        if command == "journal-hold", args.count == 4,
+           let seconds = Double(args[3]), seconds.isFinite, (1...600).contains(seconds) {
+            guard KeychainProbe.holdOpen(library: args[1], directory: args[2]) == 0 else { exit(2) }
+            if SessionSignals.guiAvailable() {
+                _ = NSApplication.shared
+                NSApp.setActivationPolicy(.accessory)
+                SessionSignals.install()
+            }
+            KeychainProbe.sample()
+            _ = ff_journal_hold_sample()
+            Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+                KeychainProbe.sample()
+                _ = ff_journal_hold_sample()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+                _ = ff_journal_hold_sample()
+                _ = ff_journal_hold_close()
+                Output.emit(["kind": "journal_hold_complete", "duration_seconds": seconds,
+                             "physical_lock": "NOT_RUN", "release_approved": false])
+                exit(0)
+            }
+            if SessionSignals.guiAvailable() { NSApp.run() } else { RunLoop.main.run() }
+            return
         }
         guard SessionSignals.guiAvailable() else {
             Output.blocked("console_session_unavailable_no_appkit_or_capture"); exit(2)

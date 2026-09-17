@@ -51,11 +51,27 @@ byte-reproducible signed distribution builds.
 
 The missing-entitlement control returns the harness's `errSecMissingEntitlement`
 guard (`signing_access_group_valid: false`), not a claimed OS access-control test
-against a second provisioned app. Before adding the profile, the original harness
+against a second provisioned app. BRA-60 adds `keychain-cross` on a separately
+provisioned `org.fatfish.m1.isolation` app; that OS isolation row stays **NOT_RUN**
+until Kristian provisions the second identity. Before adding the profile, the original harness
 also received **OSStatus -34018 from SecItemAdd**; certificate signing alone was
 insufficient. All key operations forbid interaction. Keys cross the Swift/Rust ABI
 only as a borrowed in-memory buffer; no argument, environment, log or key file is
 used. Buffer clearing does not claim elimination of every framework/OS memory copy.
+
+## Physical matrix and Keychain implementation (BRA-60)
+
+The harness uses the **Data Protection Keychain** (`kSecUseDataProtectionKeychain`),
+not the file-based login keychain. Item access is `WhenUnlockedThisDeviceOnly`,
+synchronization false, private application-identifier group, interaction forbidden.
+Operator runbook, isolation driver, and the honest **NOT_RUN** matrix:
+
+- [Physical lifecycle runbook](../docs/test-plans/sp03-physical-lifecycle.md)
+- [Physical matrix template](sp03-physical-matrix.json)
+
+`journal-hold` keeps one keyed journal open for lock/sleep/fast-user-switch sampling.
+Logout/reboot cannot keep that handle. `check-sp03.py` still deletes its own smoke
+fixture and still reports `physical_lock: NOT_RUN`.
 
 ## Reproduce
 
@@ -100,9 +116,9 @@ provisioning worked. No framework patch, entitlement bypass or key fallback was 
 
 | Gate | Prerequisite owner / next evidence |
 |---|---|
-| Physical lock, user switching, sleep, logout and reboot | **Kristian** operates/timestamps the physical transitions; a scoped lifecycle stream must test already-open keyed handles and fresh retrieval before resume. This harness closes each connection before returning. |
-| Isolation from another provisioned app | **Kristian / signing owner** provisions a second private app identity; test direct cross-group retrieval against the real OS. The early harness guard is not this test. |
-| Profile renewal / distribution identity | **Kristian / signing owner** renews the seven-day development profile or selects and proves the intended distribution identity. Do not treat this profile as permanent enrollment. |
+| Physical lock, user switching, sleep, logout and reboot | **Kristian** operates/timestamps the physical transitions using [the BRA-60 runbook](../docs/test-plans/sp03-physical-lifecycle.md). `journal-hold` covers already-open handles; logout/reboot are reopen-only. Matrix rows stay **NOT_RUN** until executed. |
+| Isolation from another provisioned app | **Kristian** provisions `org.fatfish.m1.isolation` and runs `check-sp03-lifecycle.py isolation`. Missing-entitlement is not this test. |
+| Profile renewal / distribution identity | **Kristian via Al before 2026-09-22**. Record `expires_utc_after_renewal`. Prove pre-existing key/journal after re-sign (`-25299` on create, no silent replace). This repo does not implement Apple Developer portal steps. |
 | Full temp/swap and physical durability evidence | Separate acceptance work; the scoped canary scan and existing fault tests do not establish absence of OS spill or real power-loss behavior. |
 
 Apple references: [Data Protection Keychain and profile authorization](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains),

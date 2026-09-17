@@ -162,5 +162,12 @@ The smoke owns only a newly created synthetic Keychain item and fixture director
 removes both on success, and leaves them for diagnosis on failure. Never delete a
 pre-existing item to make this test green. Process reopen does not prove physical
 lock/logout/reboot; keep those native gates blocked and name their owner.
+Physical matrix scaffolding and the Keychain Data Protection / isolation runbook
+are in [docs/test-plans/sp03-physical-lifecycle.md](../../../docs/test-plans/sp03-physical-lifecycle.md).
+`python3 -B scripts/sp03_evidence.py` rejects invented physical PASS. Isolation
+from a second independently signed app is `check-sp03-lifecycle.py isolation` on
+Kristian’s Mac; missing-entitlement is not that test. Profile renewal is owner
+action via Al before 2026-09-22 — record `expires_utc_after_renewal`; do not
+automate the Apple Developer portal.
 
 Report the commit, platform/toolchain, commands and exit codes, fixture assertions, and unresolved native gates to the owning Fleet issue. Store useful new findings under `docs/reflections/`. [BRA-31](https://linear.app/brainf/issue/BRA-31/holding-agent-feedback-simulator-post-m10-basics) tracks a later simulator; documentation and green synthetic probes alone do not promote it to Working or pass SP-01/02/03.
