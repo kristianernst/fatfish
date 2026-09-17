@@ -85,7 +85,6 @@ impl Cli {
             [] | ["help"] | ["--help"] => {
                 println!(
                     "fatfish synthetic probes\n  cargo run -- fixtures\n  cargo run -- sqlcipher-inspect /absolute/library\n  cargo run -- sqlcipher-exercise /absolute/library /absolute/new/fixture-directory\n  cargo run -- journal-exercise /absolute/library /absolute/new/fixture-directory\n  cargo run -- native-text-exercise /absolute/library /absolute/new/fixture-directory\n  cargo run -- enrolled-app-exercise /absolute/library /absolute/new/fixture-directory\n  cargo run -- owner-controls-exercise /absolute/library /absolute/new/fixture-directory\n  cargo run -- owner-ui exercise /absolute/library /absolute/new/fixture-directory [html-directory]\n  cargo run -- owner-ui serve /absolute/library /absolute/new/fixture-directory [port]\n  cargo run -- live-ax-exercise /absolute/library /absolute/new/fixture-directory\n  scripts/build-sqlcipher.sh\n  scripts/build-probe.sh [signing identity]\nSee spikes/M1.0/README.md and docs/test-plans/m1.2-storage.md."
-
                 );
             }
             _ => return Err("unknown_command".into()),
