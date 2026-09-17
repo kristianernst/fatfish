@@ -1,5 +1,8 @@
 use super::*;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::process::{Command, Stdio};
 
 fn reserve_empty(directory: &Path) {
     DirBuilder::new().mode(0o700).create(directory).unwrap();
@@ -16,6 +19,41 @@ fn open_err(fixture: &Fixture, key: &[u8], create: bool) -> String {
         Err(reason) => reason,
         Ok(_) => panic!("journal open succeeded"),
     }
+}
+
+fn child_took_exclusive(directory: &Path) -> bool {
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "journal::tests::adversarial::exclusive_db_lock_child",
+            "--nocapture",
+        ])
+        .env("FATFISH_LOCK_PROBE", directory.join("journal.db"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .code()
+        == Some(0)
+}
+
+#[test]
+fn exclusive_db_lock_child() {
+    let Ok(path) = std::env::var("FATFISH_LOCK_PROBE") else {
+        return;
+    };
+    let file = File::open(path).unwrap();
+    let mut lock = libc::flock {
+        l_type: libc::F_WRLCK as i16,
+        l_whence: libc::SEEK_SET as i16,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: `file` stays open for the fcntl call.
+    let got = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) } == 0;
+    std::process::exit(i32::from(!got) * 2);
 }
 
 #[test]
@@ -124,6 +162,33 @@ fn second_open_is_the_single_instance_contract() {
     );
     drop(journal);
     assert!(fixture.reopen().is_paused());
+}
+
+#[test]
+fn rejected_reopen_preserves_live_writer_locks() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.create();
+    let submission = submitted(&journal, CANARY, "personal", DATE, false);
+    register(&mut journal, &submission);
+    commit(&mut journal, submission);
+    assert!(
+        !child_took_exclusive(&fixture.directory),
+        "live writer must hold database locks"
+    );
+    let db = fixture.directory.join("journal.db");
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
+    // Probe-before-lock would File::open the unreadable DB and return
+    // journal_file_unavailable_no_reset. Lock-first must reject on writer.lock.
+    assert_eq!(
+        open_err(&fixture, fixture.key.as_ref(), false),
+        "journal_writer_already_open"
+    );
+    assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        !child_took_exclusive(&fixture.directory),
+        "rejected reopen must not drop live POSIX locks"
+    );
 }
 
 #[test]

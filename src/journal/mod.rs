@@ -99,19 +99,31 @@ impl Journal {
                 .open(&path)
                 .map_err(|_| "journal_file_reservation_failed")?;
         } else {
-            refuse_uninitialized_journal(&path)?;
+            refuse_missing_or_empty_journal(&path)?;
         }
-        let lock = OpenOptions::new()
+        let lock = match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(create)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(directory.join("writer.lock"))
-            .map_err(|_| "journal_file_unavailable_no_reset")?;
+        {
+            Ok(lock) => lock,
+            Err(_) => {
+                // No live writer holds this store. Header probe cannot drop SQLCipher locks.
+                if !create {
+                    refuse_plaintext_journal(&path)?;
+                }
+                return Err("journal_file_unavailable_no_reset".into());
+            }
+        };
         // SAFETY: the file descriptor stays open for the journal's entire lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("journal_writer_already_open".into());
+        }
+        if !create {
+            refuse_plaintext_journal(&path)?;
         }
         let db = cipher.open(&path, key, false)?;
         let owner_principal_id = if create {
@@ -848,12 +860,17 @@ impl From<String> for CommitError {
     }
 }
 
-/// Open never keys an empty or plaintext file: SQLCipher would create a new store.
-fn refuse_uninitialized_journal(path: &Path) -> Result<(), String> {
+/// Stat only. Opening the DB file would drop a live writer's POSIX locks.
+fn refuse_missing_or_empty_journal(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|_| "journal_missing_no_reset")?;
     if !meta.is_file() || meta.len() == 0 {
         return Err("journal_missing_no_reset".into());
     }
+    Ok(())
+}
+
+/// Call only when no live writer holds this store, or after taking `writer.lock`.
+fn refuse_plaintext_journal(path: &Path) -> Result<(), String> {
     let mut header = [0u8; 16];
     let read = File::open(path)
         .and_then(|mut file| file.read(&mut header))
