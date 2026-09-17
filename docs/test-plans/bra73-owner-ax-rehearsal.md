@@ -5,8 +5,8 @@ continues to use manually entered synthetic markers. No environment variable
 turns that command into live acquisition. This rehearsal is not personal
 authorization or an M1 release gate pass.
 
-After George approves the exact signed build and synthetic scope, the operator
-uses a dedicated TextEdit document and a new disposable journal directory. Keep
+For an authorized supervised synthetic run, use a dedicated TextEdit document
+and a new disposable journal directory. Keep
 the established signed fixture and original journal untouched. The native
 owner reads the existing Data Protection Keychain fixture key; it never creates
 or replaces a key/store to recover a failure. No command requests AX permission.
@@ -38,6 +38,44 @@ TextEdit build remains a native prerequisite. There is no frontmost/title/tree
 fallback. Neither metadata command certifies document identity or capture approval.
 A different process/window requires a new launch and explicit enrollment;
 stored enrollment cannot silently authorize the newly bound source.
+
+### TextEdit builds with reused identifiers (BRA-74)
+
+TextEdit can expose distinct document windows with identical `AXIdentifier`
+values, plus separate dialog elements. The identifier commands above still
+deny ambiguous bindings. Use this separate explicit launch mode on such builds:
+
+```sh
+"$PROBE" owner-ax-new-window create "$LIBRARY" "$NEW_DIRECTORY" \
+  "$TEXTEDIT_PID" "$PROCESS_START_NS" 600
+# After WAITING_FOR_NEW_WINDOW, open exactly one dedicated synthetic document.
+# Close the owner before starting a fresh selection for the same journal:
+"$PROBE" owner-ax-new-window reopen "$LIBRARY" "$EXISTING_DIRECTORY" \
+  "$TEXTEDIT_PID" "$PROCESS_START_NS" 600
+```
+
+Selection runs inside the owner process. It retains all baseline AX window
+objects, then waits at most 60 seconds for exactly one new `AXWindow` with
+`AXStandardWindow` subrole. Existing windows and new dialogs are not candidates;
+two distinct new standard windows deny. Do not open the trial document before
+the waiting event. Other documents can remain open. Discovery supplies the
+process start time even when its identifier result is blocked.
+
+During selection, the native run loop handles session notifications between
+bounded metadata polls. Session/epoch, trust, process, timeout, and ambiguity
+failures cancel selection. No text, Keychain key, or journal is read before a
+window is bound. The owner retains that AX element and assigns a random token
+for this session; the token is never interpreted as an AXIdentifier or reused
+to locate a window. Every metadata check and acquisition uses `CFEqual` against
+the retained element, including checks after acquisition and while paused.
+Closing or replacing it blocks the session even if another window has the same
+identifier. There is no title, focus, window-number, or hash fallback.
+
+The owner opens Paused after binding. Enroll and Start remain explicit. Reopen
+requires another new-window selection and Enroll; earlier enrollment cannot
+authorize the new session token. Existing journal text remains searchable;
+Forget applies to the current enrolled source. Pending AX references are dropped
+on cancellation, failure, expiry, or transfer to the owner.
 
 Enroll grants only that native window. Start permits a common-mode timer to
 request a sample every 0.5 seconds. Add marker is unavailable. Pause stays

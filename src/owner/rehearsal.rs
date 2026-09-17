@@ -118,22 +118,39 @@ impl OwnerControls {
     ) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
-            let cipher = VerifiedCipher::load(library)?;
-            Self::rehearsal_with(
-                &cipher,
-                directory,
-                key,
-                create,
-                config,
-                LiveAx::macos(),
-                OwnerClock::Monotonic(Instant::now()),
-            )
+            Self::open_rehearsal_with_ax(library, directory, key, create, config, LiveAx::macos())
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (library, directory, key, create, config);
             Err("rehearsal_platform_unavailable".into())
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_rehearsal_with_ax(
+        library: &Path,
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+        config: RehearsalConfig,
+        ax: LiveAx,
+    ) -> Result<Self, String> {
+        ax.validate_target(&config.target)
+            .map_err(|_| "rehearsal_binding_unavailable")?;
+        let cipher = VerifiedCipher::load(library)?;
+        // Loading the cipher may take time; check again before opening a journal.
+        ax.validate_target(&config.target)
+            .map_err(|_| "rehearsal_binding_unavailable")?;
+        Self::rehearsal_with(
+            &cipher,
+            directory,
+            key,
+            create,
+            config,
+            ax,
+            OwnerClock::Monotonic(Instant::now()),
+        )
     }
 
     #[cfg(any(target_os = "macos", test))]

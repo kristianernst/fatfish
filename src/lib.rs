@@ -1,6 +1,8 @@
 pub mod fixtures;
 pub mod journal;
 pub mod owner;
+#[cfg(any(test, target_os = "macos"))]
+mod owner_selection;
 pub mod owner_ui;
 pub mod policy;
 pub mod runtime;
@@ -28,11 +30,15 @@ impl Report {
 
 static NATIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
+#[cfg(test)]
+static NATIVE_EPOCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Called synchronously on the AppKit main thread. Only integers cross the ABI.
 #[unsafe(no_mangle)]
 pub extern "C" fn ff_session_event(code: u32) -> u64 {
     let epoch = NATIVE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    #[cfg(any(test, target_os = "macos"))]
+    owner_selection::cancel();
     let received_ns = CLOCK.get_or_init(Instant::now).elapsed().as_nanos() as u64;
     let event = match code {
         1 => "session_resign",
@@ -293,7 +299,7 @@ pub unsafe extern "C" fn ff_owner_ax_open(
         return 2;
     };
     // SAFETY: this function's borrowed path/key contract is forwarded unchanged.
-    unsafe { owner_open(library, directory, key, create, Some(config)) }
+    unsafe { owner_open(library, directory, key, create, Some((config, None))) }
 }
 
 unsafe fn owner_ax_config(
@@ -381,7 +387,7 @@ unsafe fn owner_open(
     directory: *const std::ffi::c_char,
     key: *const u8,
     create: bool,
-    rehearsal: Option<owner::RehearsalConfig>,
+    rehearsal: Option<(owner::RehearsalConfig, Option<runtime::ax::LiveAx>)>,
 ) -> i32 {
     if library.is_null() || directory.is_null() || key.is_null() {
         return 2;
@@ -397,8 +403,8 @@ unsafe fn owner_open(
                 let directory = std::path::Path::new(directory);
                 let key = std::slice::from_raw_parts(key, 32);
                 match rehearsal {
-                    Some(config) => owner_ui::OwnerPanel::open_rehearsal(
-                        library, directory, key, create, config,
+                    Some((config, ax)) => owner_ui::OwnerPanel::open_rehearsal_with_ax(
+                        library, directory, key, create, config, ax,
                     ),
                     None => owner_ui::OwnerPanel::open_with_key(library, directory, key, create),
                 }

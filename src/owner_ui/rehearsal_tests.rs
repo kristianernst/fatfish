@@ -136,7 +136,11 @@ fn rehearsal_controls_use_bound_ax_journal_and_reopen_paused() {
 
 #[test]
 fn rehearsal_reopen_with_changed_binding_requires_new_enrollment() {
-    for (name, pid, token) in [("process", PID + 1, "w1"), ("window", PID, "w2")] {
+    for (name, pid, token) in [
+        ("process", PID + 1, "w1"),
+        ("window", PID, "w2"),
+        ("selection", PID, "ax-session-new-selection"),
+    ] {
         let fixture = Fixture::new(&format!("rebind-{name}"));
         let mut panel = fixture.panel(true, clock(), 600, fixture.tree());
         start(&mut panel);
@@ -158,6 +162,18 @@ fn rehearsal_reopen_with_changed_binding_requires_new_enrollment() {
         )
         .unwrap();
         let mut reopened = OwnerPanel::wrap(controls);
+        assert_eq!(
+            reopened
+                .controls
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .recording
+                .confirmed,
+            Confirmed::Paused
+        );
+        reopened.command("inspect", ALLOWED).unwrap();
+        assert_eq!(reopened.hits.len(), 1);
         assert_eq!(reopened.command("start", ""), Err("not_enrolled".into()));
         assert_eq!(reopened.rehearsal_tick(|| true)["acquired"], 0);
         reopened.command("enroll", "").unwrap();
@@ -336,6 +352,7 @@ fn rehearsal_missing_or_duplicate_window_never_falls_back_to_frontmost() {
 
 #[test]
 fn rehearsal_native_session_event_clears_views_without_wake_resume() {
+    let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
     let fixture = Fixture::new("session");
     let mut panel = fixture.panel(true, clock(), 600, fixture.tree());
     start(&mut panel);
