@@ -12,7 +12,7 @@ use crate::policy::gate::Gate;
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{GapReason, SourceId, SubmissionId};
 use crate::runtime::adapter::approved_text;
-use crate::runtime::ax::{AxTarget, LiveAx, app_tree, macos_ax_status, text_area};
+use crate::runtime::ax::{AxTarget, LiveAx, app_tree, macos_ax_status, parse_process_bind, text_area};
 use crate::runtime::sink::{Sink, TestSink};
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
 
@@ -279,7 +279,9 @@ fn neighbor(doc: &Doc) -> Result<AxTarget, String> {
 
 fn tree(doc: &Doc) -> Result<crate::runtime::ax::AxNode, String> {
     Ok(app_tree(
-        doc.process_instance_id.parse().map_err(|_| "callin_pid")?,
+        parse_process_bind(&doc.process_instance_id)
+            .ok_or("callin_pid")?
+            .pid,
         &doc.bundle_id,
         vec![
             (doc.window_token.clone(), false, text_area(&doc.canary)),
