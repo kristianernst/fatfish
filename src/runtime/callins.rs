@@ -12,7 +12,9 @@ use crate::policy::gate::Gate;
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{GapReason, SourceId, SubmissionId};
 use crate::runtime::adapter::approved_text;
-use crate::runtime::ax::{AxTarget, LiveAx, app_tree, macos_ax_status, parse_process_bind, text_area};
+use crate::runtime::ax::{
+    AxTarget, LiveAx, app_tree, macos_ax_status, parse_process_bind, text_area,
+};
 use crate::runtime::sink::{Sink, TestSink};
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
 
