@@ -1,0 +1,720 @@
+//! Thin owner chrome over [`crate::owner::OwnerControls`].
+//! Happening is one phrase from requested≠confirmed; pause stays “Pausing…” until poll.
+
+mod html;
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::owner::{Confirmed, Enrollment, JournalAvailability, OwnerControls, SessionLife};
+use crate::runtime::PauseFailure;
+use crate::storage::VerifiedCipher;
+
+pub use html::serve;
+
+const BUNDLE: &str = "com.fixture.notes";
+const CANARY: &str = "bra63ownercanary";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Last {
+    None,
+    Pause,
+    Stop,
+}
+
+pub struct Hit {
+    pub source: String,
+    pub wall_start: String,
+    pub wall_end: String,
+    pub text: Zeroizing<String>,
+}
+
+pub struct View<'a> {
+    pub permitted: &'static str,
+    pub happening: &'static str,
+    pub retained: String,
+    pub journal_available: bool,
+    pub failure: Option<&'static str>,
+    pub closed: bool,
+    pub stop_completed: bool,
+    pub hits: &'a [Hit],
+}
+
+pub struct OwnerPanel {
+    controls: Option<OwnerControls>,
+    last: Last,
+    failure: Option<String>,
+    closed: bool,
+    stop_completed: bool,
+    hits: Vec<Hit>,
+}
+
+impl OwnerPanel {
+    pub fn open(library: &Path, directory: &Path) -> Result<Self, String> {
+        let cipher = VerifiedCipher::load(library)?;
+        let key = random_key()?;
+        match OwnerControls::open_with(&cipher, directory, key.as_ref(), true) {
+            Ok(controls) => Ok(Self::wrap(controls)),
+            Err(_) => Ok(Self::unavailable()),
+        }
+    }
+
+    pub fn open_with_key(
+        library: &Path,
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+    ) -> Result<Self, String> {
+        let cipher = VerifiedCipher::load(library)?;
+        match OwnerControls::open_with(&cipher, directory, key, create) {
+            Ok(controls) => Ok(Self::wrap(controls)),
+            Err(_) => Ok(Self::unavailable()),
+        }
+    }
+
+    fn wrap(controls: OwnerControls) -> Self {
+        Self {
+            controls: Some(controls),
+            last: Last::None,
+            failure: None,
+            closed: false,
+            stop_completed: false,
+            hits: Vec::new(),
+        }
+    }
+
+    pub fn unavailable() -> Self {
+        Self {
+            controls: None,
+            last: Last::None,
+            failure: None,
+            closed: false,
+            stop_completed: false,
+            hits: Vec::new(),
+        }
+    }
+
+    pub fn command(&mut self, command: &str, arg: &str) -> Result<(), String> {
+        match command {
+            "enroll" => self.enroll(),
+            "start" => self.start(),
+            "pause" => self.pause(),
+            "poll" => self.poll(),
+            "stop" => self.stop(),
+            "revoke" => self.revoke(),
+            "forget" => self.forget(),
+            "inspect" => self.inspect(if arg.is_empty() { CANARY } else { arg }),
+            "close" => self.close(),
+            _ => Err("unknown_command".into()),
+        }
+    }
+
+    pub fn view(&self) -> View<'_> {
+        let snap = self.controls.as_ref().map(OwnerControls::snapshot);
+        View {
+            permitted: match snap.as_ref().map(|s| &s.enrollment) {
+                None | Some(Enrollment::Absent) => "none",
+                Some(Enrollment::Present {
+                    grant_active: true, ..
+                }) => "Notes",
+                Some(Enrollment::Present {
+                    grant_active: false,
+                    ..
+                }) => "revoked",
+            },
+            happening: happening(
+                snap.as_ref().map(|s| s.recording.confirmed),
+                self.last,
+                self.closed,
+            ),
+            retained: match snap.as_ref().map(|s| &s.journal) {
+                None | Some(JournalAvailability::Unavailable { .. }) => {
+                    "journal unavailable".into()
+                }
+                Some(JournalAvailability::Available { observations, .. }) => {
+                    format!("journal available · {observations}")
+                }
+            },
+            journal_available: matches!(
+                snap.as_ref().map(|s| &s.journal),
+                Some(JournalAvailability::Available { .. })
+            ),
+            failure: self.failure_label(snap.as_ref().map(|s| s.recording.confirmed)),
+            closed: self.closed
+                || snap
+                    .as_ref()
+                    .is_some_and(|s| s.recording.session == SessionLife::Closed),
+            stop_completed: self.stop_completed,
+            hits: &self.hits,
+        }
+    }
+
+    pub fn html(&self) -> String {
+        html::render(&self.view())
+    }
+
+    pub fn view_json(&self) -> Value {
+        let view = self.view();
+        json!({
+            "permitted": view.permitted,
+            "happening": view.happening,
+            "retained": view.retained,
+            "failure": view.failure,
+            "closed": view.closed,
+            "stop_completed": view.stop_completed,
+            "hits": view.hits.iter().map(|hit| json!({
+                "source": hit.source,
+                "wall_start": hit.wall_start,
+                "wall_end": hit.wall_end,
+                "text": hit.text.as_str()
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    fn enroll(&mut self) -> Result<(), String> {
+        self.require_live()?.enroll(BUNDLE)?;
+        self.last = Last::None;
+        self.failure = None;
+        Ok(())
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        if !matches!(
+            self.require_live()?.snapshot().enrollment,
+            Enrollment::Present {
+                grant_active: true,
+                ..
+            }
+        ) {
+            return self.fail("not_enrolled");
+        }
+        self.require_live()?.start()?;
+        self.last = Last::None;
+        self.stop_completed = false;
+        self.failure = None;
+        if let Err(reason) = self.require_live()?.capture_text(CANARY) {
+            self.failure = Some(reason);
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        self.require_live()?.pause()?;
+        self.last = Last::Pause;
+        self.failure = None;
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<(), String> {
+        let Some(controls) = self.controls.as_mut() else {
+            return self.fail("journal_unavailable");
+        };
+        let snap = controls.poll();
+        if self.last == Last::Stop && snap.recording.confirmed == Confirmed::Paused {
+            self.stop_completed = true;
+        }
+        if let Confirmed::Failed { reason } = snap.recording.confirmed {
+            self.failure = Some(pause_reason(reason).into());
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        let Some(controls) = self.controls.as_mut() else {
+            self.last = Last::Stop;
+            self.stop_completed = true;
+            return Ok(());
+        };
+        self.last = Last::Stop;
+        self.failure = None;
+        match controls.stop() {
+            Ok(_) => {
+                self.stop_completed = true;
+                Ok(())
+            }
+            Err(reason) if reason == "pause_pending" => Ok(()),
+            Err(reason) => self.fail_owned(reason),
+        }
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        if let Some(controls) = self.controls.as_mut() {
+            let snap = controls.close();
+            self.closed = true;
+            self.last = Last::Stop;
+            if snap.recording.confirmed == Confirmed::Paused {
+                self.stop_completed = true;
+                Ok(())
+            } else {
+                self.fail("stop_not_confirmed")
+            }
+        } else {
+            self.closed = true;
+            self.stop_completed = true;
+            Ok(())
+        }
+    }
+
+    fn revoke(&mut self) -> Result<(), String> {
+        self.require_live()?.revoke()?;
+        self.failure = None;
+        Ok(())
+    }
+
+    fn forget(&mut self) -> Result<(), String> {
+        self.require_live()?.forget_enrolled_source()?;
+        self.hits.clear();
+        self.failure = None;
+        Ok(())
+    }
+
+    fn inspect(&mut self, query: &str) -> Result<(), String> {
+        let Some(controls) = self.controls.as_ref() else {
+            self.hits.clear();
+            return self.fail("journal_unavailable");
+        };
+        match controls.search(query) {
+            Ok(rows) => {
+                self.failure = None;
+                self.hits = rows
+                    .into_iter()
+                    .map(|row| Hit {
+                        source: row.bundle_id,
+                        wall_start: row.wall_start_utc,
+                        wall_end: row.wall_end_utc,
+                        text: Zeroizing::new(row.text),
+                    })
+                    .collect();
+                Ok(())
+            }
+            Err(reason) => {
+                self.hits.clear();
+                self.fail_owned(reason)
+            }
+        }
+    }
+
+    fn require_live(&mut self) -> Result<&mut OwnerControls, String> {
+        if self.closed {
+            return Err("session_closed".into());
+        }
+        self.controls
+            .as_mut()
+            .ok_or_else(|| "journal_unavailable".into())
+    }
+
+    fn fail(&mut self, reason: &'static str) -> Result<(), String> {
+        self.failure = Some(reason.into());
+        Err(reason.into())
+    }
+
+    fn fail_owned(&mut self, reason: String) -> Result<(), String> {
+        self.failure = Some(reason.clone());
+        Err(reason)
+    }
+
+    fn failure_label(&self, confirmed: Option<Confirmed>) -> Option<&'static str> {
+        if let Some(Confirmed::Failed { reason }) = confirmed {
+            return Some(pause_reason(reason));
+        }
+        match self.failure.as_deref() {
+            Some("not_enrolled") => Some("not_enrolled"),
+            Some("journal_unavailable") => Some("journal_unavailable"),
+            Some("session_closed") => Some("session_closed"),
+            Some("stop_not_confirmed") => Some("stop_not_confirmed"),
+            Some("adapter_held") => Some("adapter_unresponsive"),
+            Some("pause_pending") => Some("pause_pending"),
+            Some("pause_failed") => Some("pause_failed"),
+            Some(_) => Some("transition_failed"),
+            None => None,
+        }
+    }
+
+    pub fn exercise(library: &Path, directory: &Path) -> Result<Value, String> {
+        Self::exercise_to(library, directory, None)
+    }
+
+    pub fn exercise_to(
+        library: &Path,
+        directory: &Path,
+        html_dir: Option<&Path>,
+    ) -> Result<Value, String> {
+        let cipher = VerifiedCipher::load(library)?;
+        Self::exercise_with(&cipher, directory, html_dir)
+    }
+
+    fn exercise_with(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+        html_dir: Option<&Path>,
+    ) -> Result<Value, String> {
+        if let Some(dir) = html_dir {
+            std::fs::create_dir_all(dir).map_err(|_| "html_directory_unavailable")?;
+        }
+        let write = |name: &str, session: &OwnerPanel| -> Result<(), String> {
+            if let Some(dir) = html_dir {
+                std::fs::write(dir.join(name), session.html()).map_err(|_| "html_write_failed")?;
+            }
+            Ok(())
+        };
+        let key = random_key()?;
+        let mut session = Self::wrap(OwnerControls::open_with(
+            cipher,
+            directory,
+            key.as_ref(),
+            true,
+        )?);
+        write("01-idle.html", &session)?;
+        let idle_separated = session.view().permitted == "none"
+            && session.view().happening == "Idle"
+            && session.view().retained.starts_with("journal available");
+
+        session.command("enroll", "")?;
+        write("02-enrolled.html", &session)?;
+        session.command("start", "")?;
+        write("03-recording.html", &session)?;
+        session.command("inspect", CANARY)?;
+        let inspected = session.hits.len() == 1
+            && session.hits[0].source == BUNDLE
+            && session.hits[0].text.as_str() == CANARY
+            && session.hits[0].wall_start.ends_with('Z')
+            && session.hits[0].wall_end.ends_with('Z');
+        write("04-inspect.html", &session)?;
+
+        session.command("pause", "")?;
+        let pausing = session.view().happening == "Pausing…";
+        write("05-pausing.html", &session)?;
+        session.command("poll", "")?;
+        let paused = session.view().happening == "Paused";
+        write("06-paused.html", &session)?;
+
+        session.command("revoke", "")?;
+        let revoked = session.view().permitted == "revoked" && session.view().happening == "Paused";
+        write("07-revoked.html", &session)?;
+        session.command("forget", "")?;
+        session.command("inspect", CANARY)?;
+        let forgotten = session.hits.is_empty();
+        write("08-forgotten.html", &session)?;
+        drop(session);
+
+        let mut session = Self::wrap(OwnerControls::open_with(
+            cipher,
+            &sibling(directory, "stop"),
+            random_key()?.as_ref(),
+            true,
+        )?);
+        session.command("enroll", "")?;
+        session.command("start", "")?;
+        session.command("stop", "")?;
+        let independent_stop =
+            session.view().happening == "Stopped" && session.stop_completed && !session.closed;
+        write("09-independent-stop.html", &session)?;
+        session.command("close", "")?;
+        let close_keeps_stop = session.closed && session.stop_completed;
+        write("10-closed.html", &session)?;
+        let closed_blocks = session.command("start", "").is_err();
+        drop(session);
+
+        let mut denied = Self::wrap(OwnerControls::open_with(
+            cipher,
+            &sibling(directory, "denied"),
+            random_key()?.as_ref(),
+            true,
+        )?);
+        let start_blocked = denied.command("start", "") == Err("not_enrolled".into())
+            && denied.view().happening == "Idle";
+        write("11-not-enrolled.html", &denied)?;
+        drop(denied);
+
+        let mut missing = Self::unavailable();
+        let journal_missing = missing.command("inspect", CANARY)
+            == Err("journal_unavailable".into())
+            && missing.view().retained == "journal unavailable"
+            && missing.view().happening == "Idle"
+            && missing.view().permitted == "none";
+        write("12-journal-unavailable.html", &missing)?;
+
+        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir_all(sibling(directory, "stop"));
+        let _ = std::fs::remove_dir_all(sibling(directory, "denied"));
+
+        if !(idle_separated
+            && inspected
+            && pausing
+            && paused
+            && revoked
+            && forgotten
+            && independent_stop
+            && close_keeps_stop
+            && closed_blocks
+            && start_blocked
+            && journal_missing)
+        {
+            return Err("owner_ui_oracle_failed".into());
+        }
+        Ok(json!({
+            "milestone": "M1.6",
+            "kind": "owner_ui",
+            "status": "OWNER_UI_PASS",
+            "backend": "owner_controls",
+            "permitted_happening_retained_separate": true,
+            "search_from_journal": true,
+            "pausing_until_ack": true,
+            "start_without_enroll_not_success": true,
+            "journal_unavailable_not_success": true,
+            "independent_stop": true,
+            "close_stops": true,
+            "capture_enabled": false,
+            "native_gates": "NOT_ESTABLISHED",
+            "release_approved": false
+        }))
+    }
+}
+
+fn happening(confirmed: Option<Confirmed>, last: Last, closed: bool) -> &'static str {
+    match confirmed {
+        None => "Idle",
+        Some(Confirmed::Running) => "Recording",
+        Some(Confirmed::Pausing) => match last {
+            Last::Stop => "Stopping…",
+            Last::Pause | Last::None => "Pausing…",
+        },
+        Some(Confirmed::Paused) => match (last, closed) {
+            (_, true) | (Last::Stop, _) => "Stopped",
+            (Last::Pause, false) => "Paused",
+            (Last::None, false) => "Idle",
+        },
+        Some(Confirmed::Failed { .. }) => "Pause failed",
+    }
+}
+
+fn pause_reason(reason: PauseFailure) -> &'static str {
+    match reason {
+        PauseFailure::NotQuiesced => "pause_not_quiesced",
+        PauseFailure::SinkFailed => "pause_persist_failed",
+    }
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push("-");
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn random_key() -> Result<Zeroizing<[u8; 32]>, String> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(key.as_mut_slice()))
+        .map_err(|_| "os_randomness_unavailable")?;
+    Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp(name: &str) -> PathBuf {
+        fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("fatfish-bra63-ui-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn owner_ui_shows_pausing_until_ack_and_stop_paths() {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = temp("exercise");
+        let html = temp("html");
+        let _ = fs::remove_dir_all(&directory);
+        let _ = fs::remove_dir_all(&html);
+        let report = OwnerPanel::exercise_with(&cipher, &directory, Some(&html)).unwrap();
+        assert_eq!(report["status"], "OWNER_UI_PASS");
+        assert_eq!(report["backend"], "owner_controls");
+        let pausing = fs::read_to_string(html.join("05-pausing.html")).unwrap();
+        assert!(pausing.contains("id=happening>Pausing…"));
+        assert!(!happening_is(&pausing, "Paused"));
+        let paused = fs::read_to_string(html.join("06-paused.html")).unwrap();
+        assert!(paused.contains("id=happening>Paused"));
+        assert!(!happening_is(&paused, "Pausing…"));
+        assert!(paused.contains("<form method=post action=\"/start\">"));
+        let revoked = fs::read_to_string(html.join("07-revoked.html")).unwrap();
+        assert!(revoked.contains("<form method=post action=\"/enroll\">"));
+        let inspect = fs::read_to_string(html.join("04-inspect.html")).unwrap();
+        assert!(inspect.contains(CANARY));
+        assert!(inspect.contains(BUNDLE));
+        let missing = fs::read_to_string(html.join("12-journal-unavailable.html")).unwrap();
+        assert!(missing.contains("journal unavailable"));
+        assert!(!missing.contains("journal available · 0"));
+        if let Ok(out) = std::env::var("FATFISH_OWNER_UI_HTML") {
+            let out = PathBuf::from(out);
+            let _ = fs::create_dir_all(&out);
+            for name in [
+                "01-idle.html",
+                "02-enrolled.html",
+                "03-recording.html",
+                "04-inspect.html",
+                "05-pausing.html",
+                "06-paused.html",
+                "07-revoked.html",
+                "08-forgotten.html",
+                "09-independent-stop.html",
+                "10-closed.html",
+                "11-not-enrolled.html",
+                "12-journal-unavailable.html",
+            ] {
+                let _ = fs::copy(html.join(name), out.join(name));
+            }
+        }
+        let _ = fs::remove_dir_all(&html);
+        assert!(!directory.exists());
+        crate::Report::emit(report);
+    }
+
+    fn happening_is(html: &str, label: &str) -> bool {
+        html.contains(&format!("id=happening>{label}<"))
+    }
+
+    fn panel(name: &str) -> (OwnerPanel, PathBuf) {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = temp(name);
+        let _ = fs::remove_dir_all(&directory);
+        let key = random_key().unwrap();
+        let session = OwnerPanel::wrap(
+            OwnerControls::open_with(&cipher, &directory, key.as_ref(), true).unwrap(),
+        );
+        (session, directory)
+    }
+
+    #[test]
+    fn foreign_origin_post_cannot_forget_enroll_or_start() {
+        let (mut session, directory) = panel("csrf");
+        let port = 17463;
+        let local = Some("http://127.0.0.1:17463");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/enroll", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().permitted, "none");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/start", "", None, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Idle");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/enroll", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/start", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "GET",
+                "/inspect",
+                "q=bra63%6Fwnercanary",
+                None,
+                port
+            ),
+            html::Status::Ok
+        );
+        assert_eq!(session.hits.len(), 1);
+        assert!(session.view().retained.contains("journal available · 1"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forget", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forget", "", None, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.hits.len(), 1);
+        assert!(session.view().retained.contains("journal available · 1"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forget", "", local, port),
+            html::Status::Redirect
+        );
+        session.command("inspect", CANARY).unwrap();
+        assert!(session.hits.is_empty());
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn start_clears_stop_completed() {
+        let (mut session, directory) = panel("restart");
+        session.enroll().unwrap();
+        session.start().unwrap();
+        session.stop().unwrap();
+        assert!(session.stop_completed);
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(
+            session
+                .html()
+                .contains("<form method=post action=\"/start\">")
+        );
+        session.start().unwrap();
+        assert!(!session.stop_completed);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn close_stops_even_while_recording() {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = temp("close");
+        let _ = fs::remove_dir_all(&directory);
+        let key = random_key().unwrap();
+        let mut session = OwnerPanel::wrap(
+            OwnerControls::open_with(&cipher, &directory, key.as_ref(), true).unwrap(),
+        );
+        session.enroll().unwrap();
+        session.start().unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.close().unwrap();
+        assert!(session.closed);
+        assert!(session.stop_completed);
+        assert_eq!(session.view().happening, "Stopped");
+        assert_eq!(session.command("start", ""), Err("session_closed".into()));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn failed_confirmed_is_not_paused() {
+        assert_eq!(
+            happening(
+                Some(Confirmed::Failed {
+                    reason: PauseFailure::NotQuiesced
+                }),
+                Last::Pause,
+                false
+            ),
+            "Pause failed"
+        );
+        assert_ne!(
+            happening(
+                Some(Confirmed::Failed {
+                    reason: PauseFailure::SinkFailed
+                }),
+                Last::Pause,
+                false
+            ),
+            "Paused"
+        );
+    }
+}

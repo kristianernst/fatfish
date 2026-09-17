@@ -30,7 +30,7 @@ if [ -n "$profile" ]; then
 fi
 xcrun swiftc -sdk "$sdk" -target "$swift_target" -swift-version 5 \
   -module-cache-path target/swift-cache -parse-as-library -warnings-as-errors \
-  -import-objc-header native/Probe.h native/Probe.swift \
+  -import-objc-header native/Probe.h native/Probe.swift native/Owner.swift \
   target/release/libfatfish_spikes.a -framework AppKit -framework ScreenCaptureKit \
   -framework Security -framework LocalAuthentication -o "$app/Contents/MacOS/FatFishProbe"
 if [ -n "$profile" ]; then
