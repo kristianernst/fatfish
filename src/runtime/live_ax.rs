@@ -510,14 +510,6 @@ fn open_existing(cipher: &VerifiedCipher, directory: &Path, key: &[u8]) -> Resul
     Err("journal_writer_already_open".into())
 }
 
-fn texts_contain<I, S>(texts: I, needle: &str) -> bool
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    texts.into_iter().any(|text| text.as_ref().contains(needle))
-}
-
 fn records_contain(records: &[crate::journal::Record], needle: &str) -> bool {
     records.iter().any(|record| {
         record
@@ -525,11 +517,6 @@ fn records_contain(records: &[crate::journal::Record], needle: &str) -> bool {
             .as_deref()
             .is_some_and(|text| text.contains(needle))
     })
-}
-
-fn canary_and_edit_evidence(canary_texts: &[&str], edit_texts: &[&str]) -> bool {
-    texts_contain(canary_texts.iter().copied(), CANARY)
-        && texts_contain(edit_texts.iter().copied(), CANARY_EDIT)
 }
 
 fn document() -> crate::runtime::ax::AxNode {
@@ -566,6 +553,14 @@ mod tests {
             ))
     }
 
+    fn texts_contain(texts: &[&str], needle: &str) -> bool {
+        texts.iter().any(|text| text.contains(needle))
+    }
+
+    fn canary_and_edit_evidence(canary_texts: &[&str], edit_texts: &[&str]) -> bool {
+        texts_contain(canary_texts, CANARY) && texts_contain(edit_texts, CANARY_EDIT)
+    }
+
     #[test]
     fn slice_pass_requires_canary_and_independent_edit_hits() {
         assert!(!canary_and_edit_evidence(&[], &[]));
@@ -575,7 +570,7 @@ mod tests {
             &["committed-without-canary"],
             &[CANARY_EDIT]
         ));
-        assert!(!texts_contain(["one observation"], CANARY));
+        assert!(!texts_contain(&["one observation"], CANARY));
         assert!(canary_and_edit_evidence(&[CANARY], &[CANARY_EDIT]));
     }
 

@@ -16,6 +16,7 @@ pub const FIRST_SUPPORTED_BUNDLE: &str = "com.apple.TextEdit";
 pub const MAX_VISITED_NODES: usize = 2_000;
 pub const MAX_DEPTH: usize = 24;
 pub const MAX_APPROVED_UTF8: usize = 256 * 1024;
+#[cfg(any(test, target_os = "macos"))]
 pub const MAX_ATTR_UTF8: usize = 4 * 1024;
 pub const TRAVERSAL_BUDGET_NS: u64 = 250_000_000;
 pub const AX_CALL_TIMEOUT_SEC: f32 = 0.05;
@@ -80,6 +81,7 @@ impl AxTarget {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) enum FieldAccess {
     Read,
     Suppress,
@@ -88,6 +90,7 @@ pub(crate) enum FieldAccess {
 
 /// AXTextField values are read only when AXSubrole is a non-secure string.
 /// Missing or non-string subrole is uncertain and is not read.
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn classify_field_access(role: AxRole, subrole: Option<&str>) -> FieldAccess {
     match role {
         AxRole::SecureTextField => FieldAccess::Secure,
@@ -109,6 +112,7 @@ pub(crate) fn classify_field_access(role: AxRole, subrole: Option<&str>) -> Fiel
 
 /// Refuse a CFString convert when the UTF-8 ceiling exceeds remaining budget.
 /// Callers must not allocate when this returns None.
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn convert_buffer_len(cap: usize, remaining: usize) -> Option<usize> {
     (cap <= remaining).then_some(cap.saturating_add(1))
 }
@@ -716,7 +720,7 @@ mod tests {
 
     #[test]
     fn convert_budget_rejects_before_alloc() {
-        let sixteen_mib = 16 * 1024 * 1024;
+        let sixteen_mib: usize = 16 * 1024 * 1024;
         let utf8_worst = sixteen_mib.saturating_mul(3);
         assert!(convert_buffer_len(utf8_worst, MAX_APPROVED_UTF8).is_none());
         assert!(convert_buffer_len(MAX_APPROVED_UTF8 + 1, MAX_APPROVED_UTF8).is_none());
@@ -726,6 +730,7 @@ mod tests {
         );
         assert_eq!(convert_buffer_len(16, 32), Some(17));
         assert!(convert_buffer_len(1, 0).is_none());
+        assert!(convert_buffer_len(MAX_ATTR_UTF8 + 1, MAX_ATTR_UTF8).is_none());
     }
 
     #[test]
@@ -768,7 +773,7 @@ mod tests {
             Ok(_) | Err(BoundAcquireError::Empty) | Err(BoundAcquireError::SecureOnly) => {
                 assert_eq!(ax.acquire_count(), 1);
             }
-            other => panic!("did not acquire bound TextEdit window: {other:?}"),
+            Err(error) => panic!("did not acquire bound TextEdit window: {error:?}"),
         }
     }
 }
