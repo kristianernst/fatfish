@@ -2,7 +2,7 @@
 
 use fatfish_spikes::journal::Journal;
 use fatfish_spikes::policy::admission::{Decision, DenyReason, Request, Ticket, Want};
-use fatfish_spikes::policy::authority::PolicyAuthority;
+use fatfish_spikes::policy::authority::{Permissions, PolicyAuthority};
 use fatfish_spikes::policy::clock::ManualClock;
 use fatfish_spikes::policy::identity::{Origin, SourceIdentity};
 use fatfish_spikes::policy::ids::SourceId;
@@ -46,6 +46,10 @@ fn source() -> SourceId {
 fn ready(clock: &ManualClock) -> PolicyAuthority<&ManualClock> {
     let mut authority = PolicyAuthority::new(clock);
     authority.activate_policy(&grant()).unwrap();
+    authority.set_permissions(Permissions {
+        accessibility: true,
+        screen_recording: false,
+    });
     authority.verify_session();
     authority.resume().unwrap();
     authority
@@ -158,7 +162,7 @@ fn permission_change_revokes_the_generation() {
     let mut authority = ready(&clock);
     let ticket = admit(&mut authority);
     let epochs = ticket.epochs();
-    authority.set_permissions(Default::default());
+    authority.set_permissions(Permissions::default());
     assert_eq!(
         authority.recheck(&source(), epochs),
         Err(DenyReason::EpochChanged)
