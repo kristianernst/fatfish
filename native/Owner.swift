@@ -196,7 +196,9 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
     @objc func inspect() { send("inspect", arg: search.stringValue) }
 
     private func send(_ command: String, arg: String = "") {
-        guard checkSession() else { return }
+        let safety = ["pause", "stop", "poll"].contains(command)
+        guard safety || checkSession() else { return }
+        let epoch = ff_epoch()
         guard !arg.utf8.contains(0) else {
             failure.stringValue = "Text cannot contain a NUL character"
             return
@@ -204,11 +206,25 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         _ = command.withCString { command in
             arg.withCString { ff_owner_cmd(command, $0) }
         }
-        refresh()
+        refresh(protectedEpoch: safety ? nil : epoch)
     }
 
-    private func refresh() {
+    private func refresh(protectedEpoch: UInt64? = nil) {
         guard let fields = snapshot() else { return }
+        var body = ""
+        if let epoch = protectedEpoch {
+            if let hits = fields["hits"] as? [[String: Any]] {
+                for hit in hits {
+                    body += "\(hit["source"] as? String ?? "") · \(hit["wall_start"] as? String ?? "") – \(hit["wall_end"] as? String ?? "")\n"
+                    body += "\(hit["text"] as? String ?? "")\n\n"
+                }
+            }
+            guard checkSession() else { return }
+            guard ff_epoch() == epoch else {
+                SessionSignals.signal(9)
+                return
+            }
+        }
         permitted.stringValue = "Permitted    \(fields["permitted"] as? String ?? "")"
         happening.stringValue = "Happening    \(fields["happening"] as? String ?? "")"
         retained.stringValue = "Retained     \(fields["retained"] as? String ?? "")"
@@ -218,13 +234,6 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
                 : "Blocked; stop unconfirmed. Close and reopen."
         } else {
             failure.stringValue = fields["failure"] as? String ?? ""
-        }
-        var body = ""
-        if let hits = fields["hits"] as? [[String: Any]] {
-            for hit in hits {
-                body += "\(hit["source"] as? String ?? "") · \(hit["wall_start"] as? String ?? "") – \(hit["wall_end"] as? String ?? "")\n"
-                body += "\(hit["text"] as? String ?? "")\n\n"
-            }
         }
         hits.string = body
         let happening = fields["happening"] as? String ?? ""

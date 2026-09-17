@@ -157,12 +157,15 @@ then explicitly run `owner-controls reopen` with the same library and directory.
 Reopen reads the existing Keychain item again and starts Paused. No signal
 automatically reopens, resumes, creates a key, or replaces a failed store.
 
-Before each owner operation and on a 0.5-second common-mode timer, the panel
-checks console/login availability, a fresh noninteractive Keychain read, and
-the root IORegistry Boolean `IOConsoleLocked`. A true, missing, or malformed
-lock hint blocks. The undocumented `com.apple.screenIsLocked` notification is
-also deny-only. A false hint or successful key read never resumes a blocked
-panel. These hints are **not** a supported universal or immediate lock detector;
+Before protected owner operations, before publishing their retained results,
+and on a 0.5-second common-mode timer, the panel checks console/login availability,
+a fresh noninteractive Keychain read, and the root IORegistry Boolean
+`IOConsoleLocked`. Protected results must still match the operation's epoch.
+Pause, Stop and Wait for ack bypass these checks and publish status without
+retained text, so safety actions do not depend on key availability. Close is
+also unconditional. A true, missing, or malformed lock hint blocks. A false
+hint or successful key read never resumes a blocked panel. The hint is **not**
+a supported universal or immediate lock detector;
 event delivery, polling and the operation itself have timing gaps. Public
 [session resignation notifications](https://developer.apple.com/documentation/appkit/nsworkspace/sessiondidresignactivenotification)
 cover session switching. SP-01 coverage and any real-work/unattended capture

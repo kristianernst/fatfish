@@ -82,10 +82,6 @@ final class SessionSignals {
                 }
             })
         }
-        // This name is undocumented. It can only block; it never resumes.
-        tokens.append(DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-        ) { _ in MainActor.assumeIsolated { _ = signal(9) } })
         // Neither polling nor event delivery establishes immediate lock coverage.
         let timer = Timer(timeInterval: 0.5, repeats: true) { _ in
             MainActor.assumeIsolated {
