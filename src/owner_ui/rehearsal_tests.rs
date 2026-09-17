@@ -217,6 +217,98 @@ fn rehearsal_permission_loss_before_or_after_acquire_blocks_without_commit() {
 }
 
 #[test]
+fn rehearsal_binding_retained_across_pause_and_stop() {
+    let fixture = Fixture::new("bind-retain");
+    let mut panel = fixture.panel(true, clock(), 600, fixture.tree());
+    start(&mut panel);
+    assert_eq!(panel.rehearsal_tick(|| true)["committed"], 1);
+    panel.command("pause", "").unwrap();
+    let pausing = panel.rehearsal_tick(|| true);
+    assert_eq!(pausing["status"], "REHEARSAL_SAMPLE");
+    assert_eq!(pausing["committed"], 1);
+    assert!(!panel.blocked);
+    panel.command("poll", "").unwrap();
+    assert_eq!(panel.rehearsal_tick(|| true)["committed"], 1);
+    panel.command("start", "").unwrap();
+    assert_eq!(panel.rehearsal_tick(|| true)["committed"], 2);
+    panel.command("stop", "").unwrap();
+    let stopped = panel.rehearsal_tick(|| true);
+    assert_eq!(stopped["status"], "REHEARSAL_SAMPLE");
+    assert_eq!(stopped["committed"], 2);
+    assert!(!panel.blocked && panel.controls.is_some());
+    panel.command("start", "").unwrap();
+    assert_eq!(panel.rehearsal_tick(|| true)["committed"], 3);
+    panel.command("inspect", ALLOWED).unwrap();
+    assert_eq!(panel.hits.len(), 3);
+    panel.command("inspect", FORBIDDEN).unwrap();
+    assert!(panel.hits.is_empty());
+}
+
+#[test]
+fn rehearsal_paused_or_stopped_binding_loss_blocks_before_same_token_replacement() {
+    for (name, stop) in [("pause", false), ("stop", true)] {
+        let fixture = Fixture::new(&format!("bind-loss-{name}"));
+        let mut panel = fixture.panel(true, clock(), 600, fixture.tree());
+        start(&mut panel);
+        assert_eq!(panel.rehearsal_tick(|| true)["committed"], 1);
+        if stop {
+            panel.command("stop", "").unwrap();
+        } else {
+            panel.command("pause", "").unwrap();
+            panel.command("poll", "").unwrap();
+        }
+        panel
+            .controls
+            .as_mut()
+            .unwrap()
+            .replace_rehearsal_tree(app_tree(
+                PID,
+                FIRST_SUPPORTED_BUNDLE,
+                vec![("w2".into(), true, text_area(FORBIDDEN))],
+            ));
+        let report = panel.rehearsal_tick(|| true);
+        assert_eq!(report["reason"], "rehearsal_binding_lost");
+        assert!(panel.blocked && panel.controls.is_none());
+        assert_eq!(panel.command("start", ""), Err("session_blocked".into()));
+        let mut reopened = fixture.panel(
+            false,
+            clock(),
+            600,
+            app_tree(
+                PID,
+                FIRST_SUPPORTED_BUNDLE,
+                vec![("w1".into(), true, text_area("bra73replacementwindow"))],
+            ),
+        );
+        reopened.command("inspect", ALLOWED).unwrap();
+        assert_eq!(reopened.hits.len(), 1);
+        reopened
+            .command("inspect", "bra73replacementwindow")
+            .unwrap();
+        assert!(reopened.hits.is_empty());
+        reopened.command("inspect", FORBIDDEN).unwrap();
+        assert!(reopened.hits.is_empty());
+    }
+}
+
+#[test]
+fn rehearsal_close_ack_survives_later_deadline_expiry() {
+    let fixture = Fixture::new("close-deadline");
+    let clock = clock();
+    let mut panel = fixture.panel(true, clock.clone(), 1, fixture.tree());
+    start(&mut panel);
+    assert_eq!(panel.rehearsal_tick(|| true)["committed"], 1);
+    clock.advance(1_000_000_000);
+    assert_eq!(panel.command("close", ""), Ok(()));
+    assert!(panel.closed && panel.stop_completed);
+    assert_ne!(panel.view().failure, Some("stop_not_confirmed"));
+    assert!(panel.controls.is_none());
+    assert_eq!(panel.command("start", ""), Err("session_blocked".into()));
+    assert_eq!(panel.command("close", ""), Ok(()));
+    assert!(panel.stop_completed);
+}
+
+#[test]
 fn rehearsal_missing_or_duplicate_window_never_falls_back_to_frontmost() {
     for duplicate in [false, true] {
         let fixture = Fixture::new(if duplicate { "duplicate" } else { "missing" });

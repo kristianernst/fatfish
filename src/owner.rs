@@ -288,6 +288,14 @@ impl OwnerControls {
     pub(crate) fn block_session(mut self) -> Result<(), String> {
         self.runtime.gate_mut().session_transition();
         // Consuming the controls closes the journal even if the barrier fails.
+        if self.closed {
+            return match self.recording().confirmed {
+                Confirmed::Paused => Ok(()),
+                Confirmed::Pausing | Confirmed::Running | Confirmed::Failed { .. } => {
+                    Err("stop_not_confirmed".into())
+                }
+            };
+        }
         self.stop().map(|_| ())
     }
 

@@ -292,6 +292,11 @@ impl LiveAx {
             Source::Macos => None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn replace_tree(&mut self, root: AxNode) {
+        self.source = Source::Tree(root);
+    }
 }
 
 pub fn live_macos_requested() -> bool {

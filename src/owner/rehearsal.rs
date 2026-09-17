@@ -200,6 +200,7 @@ impl OwnerControls {
             return Err("rehearsal_authority_lost".into());
         }
         if self.recording().confirmed != Confirmed::Running {
+            self.rehearsal_binding()?;
             return Ok(());
         }
         let start = self.runtime.gate().now_ns();
@@ -247,13 +248,9 @@ impl OwnerControls {
                 _ => Ok(()),
             };
         };
-        let rehearsal = self.rehearsal.as_ref().ok_or("rehearsal_disabled")?;
         // This check reads metadata only. Native session/key/permission checks
         // follow it, because AX may have blocked the AppKit event queue.
-        rehearsal
-            .ax
-            .validate_target(&rehearsal.config.target)
-            .map_err(|_| "rehearsal_binding_lost")?;
+        self.rehearsal_binding()?;
         if !native_allowed() {
             return Err("rehearsal_authority_lost".into());
         }
@@ -269,6 +266,14 @@ impl OwnerControls {
             CaptureOutcome::WriteFailed(id) => self.discard_write_failed(id),
             _ => Err("rehearsal_commit_denied".into()),
         }
+    }
+
+    fn rehearsal_binding(&self) -> Result<(), String> {
+        let rehearsal = self.rehearsal.as_ref().ok_or("rehearsal_disabled")?;
+        rehearsal
+            .ax
+            .validate_target(&rehearsal.config.target)
+            .map_err(|_| "rehearsal_binding_lost".into())
     }
 
     pub(crate) fn rehearsal_report(&self) -> Value {
@@ -311,6 +316,13 @@ impl OwnerControls {
             LiveAx::tree(tree),
             OwnerClock::Test(clock),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_rehearsal_tree(&mut self, tree: crate::runtime::ax::AxNode) {
+        if let Some(rehearsal) = self.rehearsal.as_mut() {
+            rehearsal.ax.replace_tree(tree);
+        }
     }
 }
 

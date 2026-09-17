@@ -164,8 +164,11 @@ impl OwnerPanel {
             .as_ref()
             .is_some_and(|c| c.check_deadline().is_err())
         {
+            let preserve_close = command == "close" && result.is_ok();
             self.block_session();
-            return Err("rehearsal_deadline".into());
+            if !preserve_close {
+                return Err("rehearsal_deadline".into());
+            }
         }
         result
     }
