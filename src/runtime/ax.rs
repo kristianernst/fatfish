@@ -43,6 +43,8 @@ pub struct AxNode {
     pub window_token: String,
     pub focused: bool,
     pub secure: bool,
+    pub suppress: bool,
+    pub truncated: bool,
     pub text: Option<String>,
     pub visit_cost_ns: u64,
     pub children: Vec<AxNode>,
@@ -110,11 +112,17 @@ pub(crate) fn classify_field_access(role: AxRole, subrole: Option<&str>) -> Fiel
     }
 }
 
-/// Refuse a CFString convert when the UTF-8 ceiling exceeds remaining budget.
-/// Callers must not allocate when this returns None.
+/// Size a CFString convert buffer. Refuse when even 1-byte/char ASCII cannot
+/// fit. If the UTF-8 worst-case ceiling exceeds remaining but `chars` fits,
+/// allocate `remaining + 1` so valid ASCII is not dropped; GetCString fails
+/// closed when the actual encoding does not fit.
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) fn convert_buffer_len(cap: usize, remaining: usize) -> Option<usize> {
-    (cap <= remaining).then_some(cap.saturating_add(1))
+pub(crate) fn convert_buffer_len(
+    chars: usize,
+    worst_utf8: usize,
+    remaining: usize,
+) -> Option<usize> {
+    (chars <= remaining).then_some(worst_utf8.min(remaining).saturating_add(1))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -417,6 +425,13 @@ impl Walk {
             self.limit = Some("depth");
             return;
         }
+        if node.truncated {
+            self.limit = Some("node_count");
+            return;
+        }
+        if node.suppress {
+            return;
+        }
         if node.secure || node.role == AxRole::SecureTextField {
             self.saw_secure = true;
             return;
@@ -484,6 +499,8 @@ pub fn app_tree(pid: i32, bundle: &str, windows: Vec<(String, bool, AxNode)>) ->
         window_token: "app".into(),
         focused: false,
         secure: false,
+        suppress: false,
+        truncated: false,
         text: None,
         visit_cost_ns: 1_000_000,
         children: windows
@@ -495,6 +512,8 @@ pub fn app_tree(pid: i32, bundle: &str, windows: Vec<(String, bool, AxNode)>) ->
                 window_token: token,
                 focused,
                 secure: false,
+                suppress: false,
+                truncated: false,
                 text: None,
                 visit_cost_ns: 1_000_000,
                 children: vec![body],
@@ -511,6 +530,8 @@ pub fn text_area(text: &str) -> AxNode {
         window_token: String::new(),
         focused: false,
         secure: false,
+        suppress: false,
+        truncated: false,
         text: Some(text.into()),
         visit_cost_ns: 1_000_000,
         children: Vec::new(),
@@ -676,6 +697,8 @@ mod tests {
                 window_token: TOKEN.into(),
                 focused: false,
                 secure: false,
+                suppress: false,
+                truncated: false,
                 text: None,
                 visit_cost_ns: 1,
                 children: vec![node],
@@ -691,6 +714,22 @@ mod tests {
         assert!(matches!(got, Err(BoundAcquireError::Empty) | Ok(_)));
         if let Ok(candidate) = got {
             assert_eq!(candidate.limits_reached, &["depth"] as &[&str]);
+        }
+    }
+
+    fn field(role: AxRole, text: &str, suppress: bool, children: Vec<AxNode>) -> AxNode {
+        AxNode {
+            role,
+            pid: PID,
+            bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
+            window_token: TOKEN.into(),
+            focused: false,
+            secure: false,
+            suppress,
+            truncated: false,
+            text: Some(text.into()),
+            visit_cost_ns: 1,
+            children,
         }
     }
 
@@ -719,18 +758,101 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_text_field_does_not_read_descendant_static_text() {
+        let leak = field(AxRole::StaticText, "secret-child-value", false, Vec::new());
+        let suppressed = field(AxRole::TextField, "parent-value", true, vec![leak]);
+        let root = app_tree(
+            PID,
+            FIRST_SUPPORTED_BUNDLE,
+            vec![(TOKEN.into(), false, suppressed)],
+        );
+        let mut ax = LiveAx::tree(root);
+        assert_eq!(
+            ax.acquire(&target(), 0).err(),
+            Some(BoundAcquireError::Empty)
+        );
+
+        let leak = field(AxRole::StaticText, "secret-child-value", false, Vec::new());
+        let open = field(AxRole::TextField, "parent-value", false, vec![leak]);
+        let root = app_tree(
+            PID,
+            FIRST_SUPPORTED_BUNDLE,
+            vec![(TOKEN.into(), false, open)],
+        );
+        let mut ax = LiveAx::tree(root);
+        let got = ax.acquire(&target(), 0).unwrap();
+        let value: Value = serde_json::from_slice(got.bytes()).unwrap();
+        let texts: Vec<&str> = value["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert!(texts.contains(&"secret-child-value"));
+        assert!(texts.contains(&"parent-value"));
+    }
+
+    #[test]
     fn convert_budget_rejects_before_alloc() {
         let sixteen_mib: usize = 16 * 1024 * 1024;
         let utf8_worst = sixteen_mib.saturating_mul(3);
-        assert!(convert_buffer_len(utf8_worst, MAX_APPROVED_UTF8).is_none());
-        assert!(convert_buffer_len(MAX_APPROVED_UTF8 + 1, MAX_APPROVED_UTF8).is_none());
+        assert!(convert_buffer_len(sixteen_mib, utf8_worst, MAX_APPROVED_UTF8).is_none());
+        assert!(
+            convert_buffer_len(
+                MAX_APPROVED_UTF8 + 1,
+                MAX_APPROVED_UTF8 + 1,
+                MAX_APPROVED_UTF8
+            )
+            .is_none()
+        );
         assert_eq!(
-            convert_buffer_len(MAX_APPROVED_UTF8, MAX_APPROVED_UTF8),
+            convert_buffer_len(MAX_APPROVED_UTF8, MAX_APPROVED_UTF8, MAX_APPROVED_UTF8),
             Some(MAX_APPROVED_UTF8 + 1)
         );
-        assert_eq!(convert_buffer_len(16, 32), Some(17));
-        assert!(convert_buffer_len(1, 0).is_none());
-        assert!(convert_buffer_len(MAX_ATTR_UTF8 + 1, MAX_ATTR_UTF8).is_none());
+        assert_eq!(convert_buffer_len(16, 16, 32), Some(17));
+        assert_eq!(convert_buffer_len(100, 300, 200), Some(201));
+        assert!(convert_buffer_len(1, 3, 0).is_none());
+        assert!(convert_buffer_len(MAX_ATTR_UTF8 + 1, MAX_ATTR_UTF8 + 1, MAX_ATTR_UTF8).is_none());
+    }
+
+    #[test]
+    fn node_limit_stub_marks_truncated() {
+        let kept = field(AxRole::TextArea, "kept-before-limit", false, Vec::new());
+        let stub = AxNode {
+            role: AxRole::Other,
+            pid: PID,
+            bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
+            window_token: TOKEN.into(),
+            focused: false,
+            secure: false,
+            suppress: false,
+            truncated: true,
+            text: None,
+            visit_cost_ns: 1,
+            children: Vec::new(),
+        };
+        let body = AxNode {
+            role: AxRole::Other,
+            pid: PID,
+            bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
+            window_token: TOKEN.into(),
+            focused: false,
+            secure: false,
+            suppress: false,
+            truncated: false,
+            text: None,
+            visit_cost_ns: 1,
+            children: vec![kept, stub],
+        };
+        let root = app_tree(
+            PID,
+            FIRST_SUPPORTED_BUNDLE,
+            vec![(TOKEN.into(), false, body)],
+        );
+        let mut ax = LiveAx::tree(root);
+        let got = ax.acquire(&target(), 0).unwrap();
+        assert_eq!(got.limits_reached, &["node_count"] as &[&str]);
+        assert_eq!(text_of(&got), "kept-before-limit");
     }
 
     #[test]

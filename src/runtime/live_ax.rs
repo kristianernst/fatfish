@@ -1,6 +1,7 @@
 //! M1.3 live-AX vertical slice: bound AX read → policy → encrypted journal.
 //! FakeAdapter is not the acquisition path. macOS AX is cfg-gated.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -43,11 +44,19 @@ impl LiveAxSlice {
         cipher: &VerifiedCipher,
         directory: &Path,
     ) -> Result<Value, String> {
+        Self::exercise_on(cipher, directory, document())
+    }
+
+    fn exercise_on(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+        tree: crate::runtime::ax::AxNode,
+    ) -> Result<Value, String> {
         let mut key = Zeroizing::new([0u8; 32]);
         File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(key.as_mut_slice()))
             .map_err(|_| "os_randomness_unavailable")?;
-        let mut session = Session::open(cipher, directory, key.as_ref())?;
+        let mut session = Session::open(cipher, directory, key.as_ref(), tree)?;
         let cleanup = FixtureDirectory(session.directory.clone());
         session.expect_denied(&session.notes.clone(), DenyReason::Paused)?;
         session.runtime.gate_mut().verify_session();
@@ -112,12 +121,19 @@ impl LiveAxSlice {
             .sink()
             .search(&session.workspace, CANARY, 10)?;
         let searched = records_contain(&first, CANARY);
+        let first_edit = session
+            .runtime
+            .sink()
+            .search(&session.workspace, CANARY_EDIT, 10)?;
+        let first_ids = observation_ids(&first, &first_edit);
+        let edit_absent = !records_contain(&first_edit, CANARY_EDIT);
         let forbidden_absent = session
             .runtime
             .sink()
             .search(&session.workspace, FORBIDDEN, 10)?
             .is_empty();
         drop(first);
+        drop(first_edit);
         if !live && !session.ax.edit_bound_text(&bound_token(), CANARY_EDIT) {
             return Err("fixture_edit_failed".into());
         }
@@ -130,13 +146,15 @@ impl LiveAxSlice {
         ) {
             return Err("fixture_edit_not_committed".into());
         }
-        let edited = records_contain(
-            &session
-                .runtime
-                .sink()
-                .search(&session.workspace, CANARY_EDIT, 10)?,
-            CANARY_EDIT,
-        );
+        let edited = edit_absent
+            && edit_in_new_observation(
+                &first_ids,
+                &session
+                    .runtime
+                    .sink()
+                    .search(&session.workspace, CANARY_EDIT, 10)?,
+                CANARY_EDIT,
+            );
         let CaptureOutcome::Accepted(id) = session.capture()? else {
             return Err("fixture_not_accepted".into());
         };
@@ -326,12 +344,17 @@ struct Session {
 }
 
 impl Session {
-    fn open(cipher: &VerifiedCipher, directory: &Path, key: &[u8]) -> Result<Self, String> {
+    fn open(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+        key: &[u8],
+        tree: crate::runtime::ax::AxNode,
+    ) -> Result<Self, String> {
         let journal = Journal::open_with(cipher, directory, key, true)?;
         Self::from_journal(
             journal,
             PolicyAuthority::new(ManualClock::new(0)),
-            Some(document()),
+            Some(tree),
         )
     }
 
@@ -519,6 +542,36 @@ fn records_contain(records: &[crate::journal::Record], needle: &str) -> bool {
     })
 }
 
+fn observation_id(record: &crate::journal::Record) -> Option<&str> {
+    record.envelope["observation_id"].as_str()
+}
+
+fn observation_ids(
+    first: &[crate::journal::Record],
+    extra: &[crate::journal::Record],
+) -> HashSet<String> {
+    first
+        .iter()
+        .chain(extra)
+        .filter_map(observation_id)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn edit_in_new_observation(
+    before_ids: &HashSet<String>,
+    after: &[crate::journal::Record],
+    needle: &str,
+) -> bool {
+    after.iter().any(|record| {
+        observation_id(record).is_some_and(|id| !before_ids.contains(id))
+            && record
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains(needle))
+    })
+}
+
 fn document() -> crate::runtime::ax::AxNode {
     app_tree(
         PID,
@@ -561,6 +614,15 @@ mod tests {
         texts_contain(canary_texts, CANARY) && texts_contain(edit_texts, CANARY_EDIT)
     }
 
+    fn rec(id: &str, text: &str) -> crate::journal::Record {
+        crate::journal::Record {
+            envelope: json!({ "observation_id": id }),
+            text: Some(Zeroizing::new(text.into())),
+            text_availability: "retained",
+            image_availability: "unavailable",
+        }
+    }
+
     #[test]
     fn slice_pass_requires_canary_and_independent_edit_hits() {
         assert!(!canary_and_edit_evidence(&[], &[]));
@@ -572,6 +634,65 @@ mod tests {
         ));
         assert!(!texts_contain(&["one observation"], CANARY));
         assert!(canary_and_edit_evidence(&[CANARY], &[CANARY_EDIT]));
+    }
+
+    #[test]
+    fn slice_pass_requires_edit_token_absent_then_new_observation() {
+        let first = rec("obs-1", CANARY);
+        let both = rec("obs-1", &format!("{CANARY} {CANARY_EDIT}"));
+        let later = rec("obs-2", CANARY_EDIT);
+        let first_ids = observation_ids(&[first], &[]);
+        let seeded_ids = observation_ids(&[both], &[]);
+        assert!(!edit_absent_then_new(true, &first_ids, &[], CANARY_EDIT));
+        assert!(!edit_absent_then_new(
+            false,
+            &seeded_ids,
+            &[rec("obs-1", &format!("{CANARY} {CANARY_EDIT}"))],
+            CANARY_EDIT
+        ));
+        assert!(!edit_absent_then_new(
+            false,
+            &seeded_ids,
+            &[rec("obs-2", CANARY_EDIT)],
+            CANARY_EDIT
+        ));
+        assert!(edit_absent_then_new(
+            true,
+            &first_ids,
+            &[later],
+            CANARY_EDIT
+        ));
+    }
+
+    fn edit_absent_then_new(
+        edit_absent: bool,
+        before_ids: &HashSet<String>,
+        after: &[crate::journal::Record],
+        needle: &str,
+    ) -> bool {
+        edit_absent && edit_in_new_observation(before_ids, after, needle)
+    }
+
+    #[test]
+    fn slice_fails_when_edit_token_already_in_first_observation() {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = directory("preseeded");
+        let _ = fs::remove_dir_all(&directory);
+        let tree = app_tree(
+            PID,
+            BUNDLE,
+            vec![
+                (
+                    TOKEN.into(),
+                    false,
+                    text_area(&format!("{CANARY} {CANARY_EDIT}")),
+                ),
+                ("w2".into(), true, text_area(FORBIDDEN)),
+            ],
+        );
+        let err = LiveAxSlice::exercise_on(&cipher, &directory, tree).unwrap_err();
+        assert_eq!(err, "live_ax_oracle_failed");
+        assert!(!directory.exists());
     }
 
     #[test]
@@ -606,7 +727,7 @@ mod tests {
             .read_exact(key.as_mut_slice())
             .unwrap();
         let cleanup = FixtureDirectory(directory.clone());
-        let mut session = Session::open(&cipher, &directory, key.as_ref()).unwrap();
+        let mut session = Session::open(&cipher, &directory, key.as_ref(), document()).unwrap();
         session.runtime.gate_mut().verify_session();
         session.runtime.resume().unwrap();
         session.enroll(&LiveAxSlice::grant_window_policy()).unwrap();

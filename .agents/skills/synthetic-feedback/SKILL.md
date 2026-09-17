@@ -128,7 +128,8 @@ cargo test --locked --lib runtime::live_ax -- --nocapture
 
 Require `status: LIVE_AX_SLICE_PASS`, `first_supported_app: com.apple.TextEdit`,
 `macos_ax: NOT_RUN` on Linux, `frontmost_text_absent: true`,
-`independent_edit_searched: true`, and `capture_enabled: false`. See
+`independent_edit_searched: true` (edit token absent on the first
+observation, then present on a later one), and `capture_enabled: false`. See
 [live-AX evidence](../../../acceptance/m1.3-live-ax-evidence.md).
 
 ```sh

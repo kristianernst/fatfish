@@ -213,12 +213,12 @@ fn copy_element(
         return Err(BoundAcquireError::Timeout);
     }
     if budget.visited >= super::MAX_VISITED_NODES {
-        return Ok(stub(AxRole::Other, pid, bundle, token));
+        return Ok(stub(AxRole::Other, pid, bundle, token, true));
     }
     budget.visited += 1;
     set_timeout(element);
     if depth > super::MAX_DEPTH {
-        return Ok(stub(AxRole::Other, pid, bundle, token));
+        return Ok(stub(AxRole::Other, pid, bundle, token, false));
     }
     let role_name =
         string_attr(element, "AXRole", super::MAX_ATTR_UTF8, budget)?.unwrap_or_default();
@@ -234,6 +234,7 @@ fn copy_element(
     let subrole = string_attr(element, "AXSubrole", super::MAX_ATTR_UTF8, budget)?;
     let access = super::classify_field_access(role, subrole.as_deref());
     let secure = role == AxRole::SecureTextField || access == super::FieldAccess::Secure;
+    let suppress = access == super::FieldAccess::Suppress;
     let text = if access == super::FieldAccess::Read
         && matches!(
             role,
@@ -251,6 +252,7 @@ fn copy_element(
     };
     let mut children = Vec::new();
     if !secure
+        && !suppress
         && let Some(array) = ax_copy(element, "AXChildren", budget)?
         && cf_type(array.as_ptr()) == array_type()
     {
@@ -261,6 +263,7 @@ fn copy_element(
                 return Err(BoundAcquireError::Timeout);
             }
             if budget.visited >= super::MAX_VISITED_NODES {
+                children.push(stub(AxRole::Other, pid, bundle, token, true));
                 break;
             }
             // SAFETY: child pointer is borrowed from the AXChildren array.
@@ -278,13 +281,15 @@ fn copy_element(
         window_token: token.into(),
         focused: false,
         secure,
+        suppress,
+        truncated: false,
         text,
         visit_cost_ns: 0,
         children,
     })
 }
 
-fn stub(role: AxRole, pid: i32, bundle: &str, token: &str) -> AxNode {
+fn stub(role: AxRole, pid: i32, bundle: &str, token: &str, truncated: bool) -> AxNode {
     AxNode {
         role,
         pid,
@@ -292,6 +297,8 @@ fn stub(role: AxRole, pid: i32, bundle: &str, token: &str) -> AxNode {
         window_token: token.into(),
         focused: false,
         secure: false,
+        suppress: false,
+        truncated,
         text: None,
         visit_cost_ns: 0,
         children: Vec::new(),
@@ -361,7 +368,7 @@ fn cfstring_owned(ptr: *const c_void, remaining: usize) -> Option<String> {
     if cap <= 0 {
         return Some(String::new());
     }
-    let n = super::convert_buffer_len(cap as usize, remaining)?;
+    let n = super::convert_buffer_len(chars as usize, cap as usize, remaining)?;
     let mut buf = vec![0u8; n];
     // SAFETY: buffer is a writable C string destination for this CFString.
     let ok = unsafe {
