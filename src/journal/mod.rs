@@ -110,13 +110,7 @@ impl Journal {
             .open(directory.join("writer.lock"))
         {
             Ok(lock) => lock,
-            Err(_) => {
-                // No live writer holds this store. Header probe cannot drop SQLCipher locks.
-                if !create {
-                    refuse_plaintext_journal(&path)?;
-                }
-                return Err("journal_file_unavailable_no_reset".into());
-            }
+            Err(_) => return Err("journal_file_unavailable_no_reset".into()),
         };
         // SAFETY: the file descriptor stays open for the journal's entire lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {

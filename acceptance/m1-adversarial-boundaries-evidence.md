@@ -25,6 +25,7 @@ cargo test --locked --lib runtime::adversarial -- --nocapture
 | Plaintext SQLite header | `journal_plaintext_refused`; file unchanged. |
 | Concurrent second writer | `journal_writer_already_open`. |
 | Rejected reopen while a writer is live | Writer lock is taken before any `journal.db` open. Unreadable live DB still returns `journal_writer_already_open` (probe-first would be `journal_file_unavailable_no_reset`). Subprocess exclusive fcntl stays blocked; live search still works. |
+| Unreadable `writer.lock` while a writer is live | Open returns `journal_file_unavailable_no_reset` without opening `journal.db`. Subprocess exclusive fcntl stays blocked; live search still works. After drop, writable `F_WRLCK` succeeds. |
 | `Fault` `index` / `delete` | Write/delete is an explicit failure; no partial observation; delete fault leaves the row until a successful forget. |
 
 No plaintext fallback. No silent journal replacement.

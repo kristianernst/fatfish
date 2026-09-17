@@ -1,5 +1,4 @@
 use super::*;
-use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::process::{Command, Stdio};
@@ -21,7 +20,7 @@ fn open_err(fixture: &Fixture, key: &[u8], create: bool) -> String {
     }
 }
 
-fn child_took_exclusive(directory: &Path) -> bool {
+fn child_exclusive_code(directory: &Path) -> i32 {
     Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -35,7 +34,17 @@ fn child_took_exclusive(directory: &Path) -> bool {
         .status()
         .unwrap()
         .code()
-        == Some(0)
+        .unwrap_or(-1)
+}
+
+fn child_took_exclusive(directory: &Path) -> bool {
+    child_exclusive_code(directory) == 0
+}
+
+fn assert_exclusive_blocked(directory: &Path) {
+    let code = child_exclusive_code(directory);
+    assert_ne!(code, 0, "child took exclusive");
+    assert_ne!(code, 3, "F_WRLCK EBADF — oracle fd is not writable");
 }
 
 #[test]
@@ -43,7 +52,11 @@ fn exclusive_db_lock_child() {
     let Ok(path) = std::env::var("FATFISH_LOCK_PROBE") else {
         return;
     };
-    let file = File::open(path).unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
     let mut lock = libc::flock {
         l_type: libc::c_short::try_from(libc::F_WRLCK).unwrap(),
         l_whence: libc::c_short::try_from(libc::SEEK_SET).unwrap(),
@@ -52,8 +65,17 @@ fn exclusive_db_lock_child() {
         l_pid: 0,
     };
     // SAFETY: `file` stays open for the fcntl call.
-    let got = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) } == 0;
-    std::process::exit(i32::from(!got) * 2);
+    let got = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) };
+    if got == 0 {
+        std::process::exit(0);
+    }
+    std::process::exit(
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
+            3
+        } else {
+            2
+        },
+    );
 }
 
 #[test]
@@ -132,6 +154,12 @@ fn interrupted_first_create_and_plaintext_never_initialize_a_replacement() {
         0
     );
 
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(fixture.directory.join("writer.lock"))
+        .unwrap();
     fs::write(
         fixture.directory.join("journal.db"),
         b"SQLite format 3\0plaintext-canary",
@@ -171,10 +199,7 @@ fn rejected_reopen_preserves_live_writer_locks() {
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
     register(&mut journal, &submission);
     commit(&mut journal, submission);
-    assert!(
-        !child_took_exclusive(&fixture.directory),
-        "live writer must hold database locks"
-    );
+    assert_exclusive_blocked(&fixture.directory);
     let db = fixture.directory.join("journal.db");
     fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
     // Probe-before-lock would File::open the unreadable DB and return
@@ -185,9 +210,31 @@ fn rejected_reopen_preserves_live_writer_locks() {
     );
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_exclusive_blocked(&fixture.directory);
+}
+
+#[test]
+fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.create();
+    let submission = submitted(&journal, CANARY, "personal", DATE, false);
+    register(&mut journal, &submission);
+    commit(&mut journal, submission);
+    assert_exclusive_blocked(&fixture.directory);
+    let lock = fixture.directory.join("writer.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+    // Probe-on-lock-open-fail would File::open journal.db and drop POSIX locks.
+    assert_eq!(
+        open_err(&fixture, fixture.key.as_ref(), false),
+        "journal_file_unavailable_no_reset"
+    );
+    assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_exclusive_blocked(&fixture.directory);
+    drop(journal);
     assert!(
-        !child_took_exclusive(&fixture.directory),
-        "rejected reopen must not drop live POSIX locks"
+        child_took_exclusive(&fixture.directory),
+        "writable F_WRLCK must succeed once the live writer is gone"
     );
 }
 
