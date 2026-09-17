@@ -126,7 +126,11 @@ impl OwnerPanel {
                     ..
                 }) => "revoked",
             },
-            happening: happening(snap.as_ref().map(|s| s.recording.confirmed), self.last, self.closed),
+            happening: happening(
+                snap.as_ref().map(|s| s.recording.confirmed),
+                self.last,
+                self.closed,
+            ),
             retained: match snap.as_ref().map(|s| &s.journal) {
                 None | Some(JournalAvailability::Unavailable { .. }) => {
                     "journal unavailable".into()
@@ -289,7 +293,9 @@ impl OwnerPanel {
         if self.closed {
             return Err("session_closed".into());
         }
-        self.controls.as_mut().ok_or_else(|| "journal_unavailable".into())
+        self.controls
+            .as_mut()
+            .ok_or_else(|| "journal_unavailable".into())
     }
 
     fn fail(&mut self, reason: &'static str) -> Result<(), String> {
@@ -415,8 +421,9 @@ impl OwnerPanel {
         write("11-not-enrolled.html", &denied)?;
         drop(denied);
 
-        let missing = Self::unavailable();
-        let journal_missing = missing.command("inspect", CANARY) == Err("journal_unavailable".into())
+        let mut missing = Self::unavailable();
+        let journal_missing = missing.command("inspect", CANARY)
+            == Err("journal_unavailable".into())
             && missing.view().retained == "journal unavailable"
             && missing.view().happening == "Idle"
             && missing.view().permitted == "none";
@@ -520,10 +527,10 @@ mod tests {
         assert_eq!(report["status"], "OWNER_UI_PASS");
         assert_eq!(report["backend"], "owner_controls");
         let pausing = fs::read_to_string(html.join("05-pausing.html")).unwrap();
-        assert!(pausing.contains("id=\"happening\">Pausing…"));
+        assert!(pausing.contains("id=happening>Pausing…"));
         assert!(!happening_is(&pausing, "Paused"));
         let paused = fs::read_to_string(html.join("06-paused.html")).unwrap();
-        assert!(paused.contains("id=\"happening\">Paused"));
+        assert!(paused.contains("id=happening>Paused"));
         assert!(!happening_is(&paused, "Pausing…"));
         let inspect = fs::read_to_string(html.join("04-inspect.html")).unwrap();
         assert!(inspect.contains(CANARY));
@@ -531,13 +538,33 @@ mod tests {
         let missing = fs::read_to_string(html.join("12-journal-unavailable.html")).unwrap();
         assert!(missing.contains("journal unavailable"));
         assert!(!missing.contains("journal available · 0"));
+        if let Ok(out) = std::env::var("FATFISH_OWNER_UI_HTML") {
+            let out = PathBuf::from(out);
+            let _ = fs::create_dir_all(&out);
+            for name in [
+                "01-idle.html",
+                "02-enrolled.html",
+                "03-recording.html",
+                "04-inspect.html",
+                "05-pausing.html",
+                "06-paused.html",
+                "07-revoked.html",
+                "08-forgotten.html",
+                "09-independent-stop.html",
+                "10-closed.html",
+                "11-not-enrolled.html",
+                "12-journal-unavailable.html",
+            ] {
+                let _ = fs::copy(html.join(name), out.join(name));
+            }
+        }
         let _ = fs::remove_dir_all(&html);
         assert!(!directory.exists());
         crate::Report::emit(report);
     }
 
     fn happening_is(html: &str, label: &str) -> bool {
-        html.contains(&format!("id=\"happening\">{label}<"))
+        html.contains(&format!("id=happening>{label}<"))
     }
 
     #[test]

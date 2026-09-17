@@ -1,4 +1,4 @@
-# HOLD consume PR #36 moving tip
+# Bound owner UI to OwnerControls Ready tip
 
 - Date: 2026-09-17
 - Session: bc-2a75a307-b605-528b-91dd-19954c99b929
@@ -6,13 +6,13 @@
 - Area: owner UI
 
 ## What we hit
-George put Ryan’s OwnerControls PR #36 on HOLD to restack onto main after #35. Tip `5a747d4` will move.
+George had put #36 on HOLD to restack after #35. Tip `5a747d4` moved. Ryan’s Ready tip is now `6ec2246` on main `b0b1db15`.
 
 ## Why it matters
-Hard-depending on that SHA would leave the UI branch dirty against a rewritten iface history.
+The temporary runtime/journal adapter on #40 would drift from the settled iface.
 
 ## Options / tradeoffs
-Stack on #36 now vs stay on main with a thin runtime/journal adapter named like OwnerControls.
+Keep the stub vs rebase #40 onto #36 and wrap `OwnerControls` only.
 
 ## Recommended next step
-Stay on main. Re-point `OwnerPanel` command bodies to `OwnerControls` when Ryan pings a new Ready SHA. Do not rewrite his stream.
+Stack #40 on #36. Do not edit `src/owner.rs`.
