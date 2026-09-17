@@ -3,6 +3,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use super::{
     AX_CALL_TIMEOUT_SEC, AxNode, AxRole, AxTarget, BoundAcquireError, TRAVERSAL_BUDGET_NS,
@@ -10,7 +11,6 @@ use super::{
 use crate::runtime::adapter::Candidate;
 
 #[link(name = "ApplicationServices", kind = "framework")]
-#[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
@@ -21,6 +21,10 @@ unsafe extern "C" {
     ) -> i32;
     fn AXUIElementSetMessagingTimeout(element: *mut c_void, timeout_in_seconds: f32) -> i32;
     fn AXUIElementGetPid(element: *mut c_void, pid: *mut i32) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
     fn CFStringCreateWithCString(
         alloc: *const c_void,
@@ -33,6 +37,8 @@ unsafe extern "C" {
         buffer_size: isize,
         encoding: u32,
     ) -> bool;
+    fn CFStringGetLength(string: *const c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
     fn CFGetTypeID(cf: *const c_void) -> usize;
@@ -50,6 +56,10 @@ unsafe extern "C" {
 
 const UTF8: u32 = 0x0800_0100;
 const AX_OK: i32 = 0;
+const AX_CANNOT_COMPLETE: i32 = -25204;
+const AX_ATTR_UNSUPPORTED: i32 = -25205;
+const AX_API_DISABLED: i32 = -25211;
+const AX_NO_VALUE: i32 = -25212;
 const PATH_CAP: usize = 4096;
 
 struct Cf(*const c_void);
@@ -73,17 +83,36 @@ impl Drop for Cf {
     }
 }
 
+struct Budget {
+    deadline: Instant,
+}
+
+impl Budget {
+    fn start() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_nanos(TRAVERSAL_BUDGET_NS),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
 pub fn process_trusted() -> bool {
     // SAFETY: AXIsProcessTrusted is a boolean preflight and does not prompt.
     unsafe { AXIsProcessTrusted() }
 }
 
 pub fn snapshot(target: &AxTarget, now_ns: u64) -> Result<Candidate, BoundAcquireError> {
-    let window = copy_bound_window(target, now_ns)?;
+    let window = copy_bound_window(target)?;
     super::snapshot(&window, target, now_ns)
 }
 
-fn copy_bound_window(target: &AxTarget, now_ns: u64) -> Result<AxNode, BoundAcquireError> {
+fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
+    if target.window_token.is_empty() || target.bundle_id.is_empty() {
+        return Err(BoundAcquireError::UncertainAttribution);
+    }
     if !process_trusted() {
         return Err(BoundAcquireError::Untrusted);
     }
@@ -98,22 +127,18 @@ fn copy_bound_window(target: &AxTarget, now_ns: u64) -> Result<AxNode, BoundAcqu
     // SAFETY: AXUIElementCreateApplication returns a +1 AXUIElement or null.
     let app = Cf::from_owned(unsafe { AXUIElementCreateApplication(pid) } as *const c_void)
         .ok_or(BoundAcquireError::TargetMissing)?;
-    // SAFETY: messaging timeout is set on our application element only.
-    unsafe {
-        AXUIElementSetMessagingTimeout(app.as_ptr() as *mut c_void, AX_CALL_TIMEOUT_SEC);
-    }
-    let windows =
-        attr(app.as_ptr() as *mut c_void, "AXWindows").ok_or(BoundAcquireError::TargetMissing)?;
+    set_timeout(app.as_ptr() as *mut c_void);
+    let windows = ax_copy(app.as_ptr() as *mut c_void, "AXWindows")?
+        .ok_or(BoundAcquireError::TargetMissing)?;
     if cf_type(windows.as_ptr()) != array_type() {
         return Err(BoundAcquireError::UncertainAttribution);
     }
     // SAFETY: windows is a CFArray produced by AXWindows.
     let count = unsafe { CFArrayGetCount(windows.as_ptr()) };
-    let deadline = now_ns.saturating_add(TRAVERSAL_BUDGET_NS);
-    let mut now = now_ns;
+    let budget = Budget::start();
+    let mut matches = Vec::new();
     for index in 0..count {
-        now = now.saturating_add(1_000_000);
-        if now >= deadline {
+        if budget.expired() {
             return Err(BoundAcquireError::Timeout);
         }
         // SAFETY: index is in range for this AXWindows array.
@@ -121,24 +146,41 @@ fn copy_bound_window(target: &AxTarget, now_ns: u64) -> Result<AxNode, BoundAcqu
         if window_ptr.is_null() {
             continue;
         }
+        set_timeout(window_ptr);
         let mut window_pid = 0i32;
         // SAFETY: pid out-parameter for this element.
-        if unsafe { AXUIElementGetPid(window_ptr, &mut window_pid) } != AX_OK || window_pid != pid {
+        let pid_status = unsafe { AXUIElementGetPid(window_ptr, &mut window_pid) };
+        if pid_status == AX_CANNOT_COMPLETE {
+            return Err(BoundAcquireError::Timeout);
+        }
+        if pid_status != AX_OK || window_pid != pid {
             return Err(BoundAcquireError::UncertainAttribution);
         }
-        let identifier = string_attr(window_ptr, "AXIdentifier");
-        let token = identifier.unwrap_or_else(|| format!("ax:{index}"));
-        if token != target.window_token {
+        let Some(token) = stable_window_token(window_ptr)? else {
             continue;
+        };
+        if token == target.window_token {
+            matches.push(window_ptr);
         }
-        let mut node = copy_element(window_ptr, pid, &bundle, &token, 0, &mut now, deadline)?;
-        node.role = AxRole::Window;
-        node.pid = pid;
-        node.bundle_id = bundle;
-        node.window_token = token;
-        return Ok(node);
     }
-    Err(BoundAcquireError::TargetMissing)
+    let window_ptr = match matches.as_slice() {
+        [window] => *window,
+        [] => return Err(BoundAcquireError::TargetMissing),
+        _ => return Err(BoundAcquireError::UncertainAttribution),
+    };
+    let mut node = copy_element(window_ptr, pid, &bundle, &target.window_token, 0, &budget)?;
+    node.role = AxRole::Window;
+    node.pid = pid;
+    node.bundle_id = bundle;
+    node.window_token = target.window_token.clone();
+    Ok(node)
+}
+
+fn stable_window_token(window: *mut c_void) -> Result<Option<String>, BoundAcquireError> {
+    match string_attr(window, "AXIdentifier")? {
+        Some(token) if !token.is_empty() => Ok(Some(token)),
+        Some(_) | None => Ok(None),
+    }
 }
 
 fn copy_element(
@@ -147,17 +189,16 @@ fn copy_element(
     bundle: &str,
     token: &str,
     depth: usize,
-    now: &mut u64,
-    deadline: u64,
+    budget: &Budget,
 ) -> Result<AxNode, BoundAcquireError> {
-    *now = now.saturating_add(1_000_000);
-    if *now >= deadline {
+    if budget.expired() {
         return Err(BoundAcquireError::Timeout);
     }
+    set_timeout(element);
     if depth > super::MAX_DEPTH {
         return Ok(stub(AxRole::Other, pid, bundle, token));
     }
-    let role_name = string_attr(element, "AXRole").unwrap_or_default();
+    let role_name = string_attr(element, "AXRole")?.unwrap_or_default();
     let role = match role_name.as_str() {
         "AXWindow" => AxRole::Window,
         "AXTextArea" => AxRole::TextArea,
@@ -167,42 +208,37 @@ fn copy_element(
         "AXApplication" => AxRole::Application,
         _ => AxRole::Other,
     };
-    let secure = role == AxRole::SecureTextField
-        || string_attr(element, "AXSubrole").as_deref() == Some("AXSecureTextField");
+    let secure = role == AxRole::SecureTextField || subrole_secure(element, role)?;
     let text = if secure {
         None
     } else if matches!(
         role,
         AxRole::TextArea | AxRole::TextField | AxRole::StaticText
     ) {
-        string_attr(element, "AXValue")
+        string_attr(element, "AXValue")?
     } else {
         None
     };
     let mut children = Vec::new();
-    if !secure && let Some(array) = attr(element, "AXChildren") {
-        if cf_type(array.as_ptr()) == array_type() {
-            // SAFETY: array is a CFArray from AXChildren.
-            let count = unsafe { CFArrayGetCount(array.as_ptr()) };
-            for index in 0..count {
-                if children.len() + 1 > super::MAX_VISITED_NODES {
-                    break;
-                }
-                // SAFETY: child pointer is borrowed from the AXChildren array.
-                let child = unsafe { CFArrayGetValueAtIndex(array.as_ptr(), index) as *mut c_void };
-                if child.is_null() {
-                    continue;
-                }
-                children.push(copy_element(
-                    child,
-                    pid,
-                    bundle,
-                    token,
-                    depth + 1,
-                    now,
-                    deadline,
-                )?);
+    if !secure
+        && let Some(array) = ax_copy(element, "AXChildren")?
+        && cf_type(array.as_ptr()) == array_type()
+    {
+        // SAFETY: array is a CFArray from AXChildren.
+        let count = unsafe { CFArrayGetCount(array.as_ptr()) };
+        for index in 0..count {
+            if budget.expired() {
+                return Err(BoundAcquireError::Timeout);
             }
+            if children.len() + 1 > super::MAX_VISITED_NODES {
+                break;
+            }
+            // SAFETY: child pointer is borrowed from the AXChildren array.
+            let child = unsafe { CFArrayGetValueAtIndex(array.as_ptr(), index) as *mut c_void };
+            if child.is_null() {
+                continue;
+            }
+            children.push(copy_element(child, pid, bundle, token, depth + 1, budget)?);
         }
     }
     Ok(AxNode {
@@ -213,9 +249,23 @@ fn copy_element(
         focused: false,
         secure,
         text,
-        visit_cost_ns: 1_000_000,
+        visit_cost_ns: 0,
         children,
     })
+}
+
+fn subrole_secure(element: *mut c_void, role: AxRole) -> Result<bool, BoundAcquireError> {
+    if !matches!(
+        role,
+        AxRole::TextArea | AxRole::TextField | AxRole::StaticText | AxRole::Other
+    ) {
+        return Ok(false);
+    }
+    match string_attr(element, "AXSubrole") {
+        Ok(Some(subrole)) => Ok(subrole == "AXSecureTextField"),
+        Ok(None) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn stub(role: AxRole, pid: i32, bundle: &str, token: &str) -> AxNode {
@@ -227,25 +277,38 @@ fn stub(role: AxRole, pid: i32, bundle: &str, token: &str) -> AxNode {
         focused: false,
         secure: false,
         text: None,
-        visit_cost_ns: 1,
+        visit_cost_ns: 0,
         children: Vec::new(),
     }
 }
 
-fn attr(element: *mut c_void, name: &str) -> Option<Cf> {
-    let key = cfstring(name)?;
+fn set_timeout(element: *mut c_void) {
+    // SAFETY: timeout applies to this element before any later AX call.
+    unsafe {
+        AXUIElementSetMessagingTimeout(element, AX_CALL_TIMEOUT_SEC);
+    }
+}
+
+fn ax_copy(element: *mut c_void, name: &str) -> Result<Option<Cf>, BoundAcquireError> {
+    set_timeout(element);
+    let key = cfstring(name).ok_or(BoundAcquireError::UncertainAttribution)?;
     let mut value = ptr::null();
     // SAFETY: CopyAttributeValue writes a +1 object or leaves value null.
     let status = unsafe { AXUIElementCopyAttributeValue(element, key.as_ptr(), &mut value) };
-    if status != AX_OK {
-        return None;
+    match status {
+        AX_OK => Ok(Cf::from_owned(value)),
+        AX_NO_VALUE | AX_ATTR_UNSUPPORTED => Ok(None),
+        AX_CANNOT_COMPLETE => Err(BoundAcquireError::Timeout),
+        AX_API_DISABLED => Err(BoundAcquireError::Untrusted),
+        _ => Err(BoundAcquireError::UncertainAttribution),
     }
-    Cf::from_owned(value)
 }
 
-fn string_attr(element: *mut c_void, name: &str) -> Option<String> {
-    let value = attr(element, name)?;
-    cfstring_lossy(value.as_ptr())
+fn string_attr(element: *mut c_void, name: &str) -> Result<Option<String>, BoundAcquireError> {
+    match ax_copy(element, name)? {
+        Some(value) => Ok(cfstring_owned(value.as_ptr())),
+        None => Ok(None),
+    }
 }
 
 fn cfstring(name: &str) -> Option<Cf> {
@@ -256,11 +319,21 @@ fn cfstring(name: &str) -> Option<Cf> {
     )
 }
 
-fn cfstring_lossy(ptr: *const c_void) -> Option<String> {
+fn cfstring_owned(ptr: *const c_void) -> Option<String> {
     if ptr.is_null() || cf_type(ptr) != string_type() {
         return None;
     }
-    let mut buf = [0u8; 4096];
+    // SAFETY: ptr is a live CFString.
+    let chars = unsafe { CFStringGetLength(ptr) };
+    if chars < 0 {
+        return None;
+    }
+    // SAFETY: length is the CFString character count.
+    let cap = unsafe { CFStringGetMaximumSizeForEncoding(chars, UTF8) };
+    if cap <= 0 {
+        return Some(String::new());
+    }
+    let mut buf = vec![0u8; cap as usize + 1];
     // SAFETY: buffer is a writable C string destination for this CFString.
     let ok = unsafe {
         CFStringGetCString(
@@ -318,5 +391,5 @@ fn bundle_id_for_pid(pid: i32) -> Option<String> {
         Cf::from_owned(unsafe { CFBundleCreate(ptr::null(), url.as_ptr()) } as *const c_void)?;
     // SAFETY: identifier is borrowed from the bundle; not released here.
     let ident = unsafe { CFBundleGetIdentifier(bundle.as_ptr()) };
-    cfstring_lossy(ident)
+    cfstring_owned(ident)
 }

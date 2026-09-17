@@ -20,6 +20,7 @@ pub const TRAVERSAL_BUDGET_NS: u64 = 250_000_000;
 pub const AX_CALL_TIMEOUT_SEC: f32 = 0.05;
 const MAX_OUTSTANDING: u8 = 1;
 const TIMEOUT_TRIPS: u8 = 3;
+const BREAKER_COOLDOWN: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AxRole {
@@ -154,13 +155,26 @@ impl LiveAx {
         self.acquires
     }
 
+    pub fn is_macos(&self) -> bool {
+        match self.source {
+            Source::Tree(_) => false,
+            #[cfg(target_os = "macos")]
+            Source::Macos => true,
+        }
+    }
+
     pub fn acquire(
         &mut self,
         target: &AxTarget,
         now_ns: u64,
     ) -> Result<Candidate, BoundAcquireError> {
         if self.breaker {
-            return Err(BoundAcquireError::CircuitOpen);
+            self.timeouts = self.timeouts.saturating_add(1);
+            if self.timeouts < TIMEOUT_TRIPS.saturating_add(BREAKER_COOLDOWN) {
+                return Err(BoundAcquireError::CircuitOpen);
+            }
+            self.breaker = false;
+            self.timeouts = 0;
         }
         if self.outstanding >= MAX_OUTSTANDING {
             return Err(BoundAcquireError::Busy);
@@ -181,6 +195,9 @@ impl LiveAx {
             if self.timeouts >= TIMEOUT_TRIPS {
                 self.breaker = true;
             }
+        } else {
+            self.timeouts = 0;
+            self.breaker = false;
         }
         result
     }
@@ -202,6 +219,21 @@ impl LiveAx {
     }
 }
 
+pub fn live_macos_requested() -> bool {
+    std::env::var("FATFISH_LIVE_AX").ok().as_deref() == Some("1")
+}
+
+pub fn live_macos_ready() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        live_macos_requested() && macos::process_trusted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub fn macos_ax_status() -> Value {
     #[cfg(target_os = "macos")]
     {
@@ -211,7 +243,7 @@ pub fn macos_ax_status() -> Value {
             "reason": if trusted { Value::Null } else { json!("accessibility_untrusted") },
             "api": "AXUIElement",
             "first_supported_app": FIRST_SUPPORTED_BUNDLE,
-            "operator_gate": std::env::var("FATFISH_LIVE_AX").ok().as_deref() == Some("1")
+            "operator_gate": live_macos_requested()
         })
     }
     #[cfg(not(target_os = "macos"))]
@@ -228,6 +260,9 @@ pub fn macos_ax_status() -> Value {
 }
 
 fn snapshot(root: &AxNode, target: &AxTarget, now_ns: u64) -> Result<Candidate, BoundAcquireError> {
+    if target.window_token.is_empty() || target.bundle_id.is_empty() {
+        return Err(BoundAcquireError::UncertainAttribution);
+    }
     let pid = target
         .process_instance_id
         .parse::<i32>()
@@ -574,6 +609,21 @@ mod tests {
             ax.acquire(&target(), 0).err(),
             Some(BoundAcquireError::CircuitOpen)
         );
+        assert_eq!(
+            ax.acquire(&target(), 0).err(),
+            Some(BoundAcquireError::Timeout)
+        );
+    }
+
+    #[test]
+    fn empty_window_token_is_uncertain() {
+        let mut ax = LiveAx::tree(notes("a", "b"));
+        let mut target = target();
+        target.window_token.clear();
+        assert_eq!(
+            ax.acquire(&target, 0).err(),
+            Some(BoundAcquireError::UncertainAttribution)
+        );
     }
 
     #[test]
@@ -632,27 +682,6 @@ mod tests {
                 status["macos_ax"] == "NOT_RUN" || status["macos_ax"] == "trusted",
                 "{status}"
             );
-            return;
         }
-        assert_eq!(status["macos_ax"], "trusted");
-        let pid = std::env::var("FATFISH_LIVE_AX_PID").expect("FATFISH_LIVE_AX_PID");
-        let window_token = std::env::var("FATFISH_LIVE_AX_WINDOW").expect("FATFISH_LIVE_AX_WINDOW");
-        let got = LiveAx::macos()
-            .acquire(
-                &AxTarget {
-                    bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
-                    process_instance_id: pid,
-                    window_token,
-                },
-                0,
-            )
-            .expect("live TextEdit AX");
-        match &got.identity {
-            SourceIdentity::Native { bundle_id, .. } => {
-                assert_eq!(bundle_id, FIRST_SUPPORTED_BUNDLE)
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(!got.bytes().is_empty());
     }
 }

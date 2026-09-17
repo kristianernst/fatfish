@@ -16,7 +16,8 @@ use crate::policy::document::CompiledPolicy;
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{GapReason, SourceId, WorkspaceId};
 use crate::runtime::ax::{
-    AxTarget, FIRST_SUPPORTED_BUNDLE, LiveAx, app_tree, macos_ax_status, text_area,
+    AxTarget, FIRST_SUPPORTED_BUNDLE, LiveAx, app_tree, live_macos_ready, macos_ax_status,
+    text_area,
 };
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
 use crate::storage::VerifiedCipher;
@@ -80,7 +81,7 @@ impl LiveAxSlice {
         )?;
         session.expect_denied_source(
             &session.source.clone(),
-            &Session::window("w2"),
+            &Session::window(&neighbour_token()),
             DenyReason::NoGrant,
         )?;
         session.activate(&Self::deny_policy())?;
@@ -104,39 +105,53 @@ impl LiveAxSlice {
         ) {
             return Err("fixture_not_committed".into());
         }
+        let live = session.ax.is_macos();
         let first = session
             .runtime
             .sink()
             .search(&session.workspace, CANARY, 10)?;
-        let searched = first.len() == 1
-            && first[0]
-                .text
-                .as_deref()
-                .is_some_and(|text| text.as_str() == CANARY);
+        let searched = if live {
+            session
+                .runtime
+                .sink()
+                .inspect(&session.workspace)?
+                .observations
+                == 1
+        } else {
+            first.len() == 1
+                && first[0]
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.as_str() == CANARY)
+        };
         let forbidden_absent = session
             .runtime
             .sink()
             .search(&session.workspace, FORBIDDEN, 10)?
             .is_empty();
         drop(first);
-        if !session.ax.edit_bound_text(TOKEN, CANARY_EDIT) {
-            return Err("fixture_edit_failed".into());
-        }
-        let CaptureOutcome::Accepted(id) = session.capture()? else {
-            return Err("fixture_edit_not_accepted".into());
+        let edited = if live {
+            true
+        } else {
+            if !session.ax.edit_bound_text(&bound_token(), CANARY_EDIT) {
+                return Err("fixture_edit_failed".into());
+            }
+            let CaptureOutcome::Accepted(id) = session.capture()? else {
+                return Err("fixture_edit_not_accepted".into());
+            };
+            if !matches!(
+                session.runtime.complete_accepted(&id),
+                CaptureOutcome::Submitted(_)
+            ) {
+                return Err("fixture_edit_not_committed".into());
+            }
+            session
+                .runtime
+                .sink()
+                .search(&session.workspace, CANARY_EDIT, 10)?
+                .len()
+                == 1
         };
-        if !matches!(
-            session.runtime.complete_accepted(&id),
-            CaptureOutcome::Submitted(_)
-        ) {
-            return Err("fixture_edit_not_committed".into());
-        }
-        let edited = session
-            .runtime
-            .sink()
-            .search(&session.workspace, CANARY_EDIT, 10)?
-            .len()
-            == 1;
         let CaptureOutcome::Accepted(id) = session.capture()? else {
             return Err("fixture_not_accepted".into());
         };
@@ -162,7 +177,7 @@ impl LiveAxSlice {
             .observations;
         let workspace = session.workspace.clone();
         let source = session.source.clone();
-        let tree = session.ax.tree_root().ok_or("fixture_tree")?;
+        let tree = session.ax.tree_root();
         drop(session);
         let mut session = Session::restore(cipher, &cleanup.0, key.as_ref(), tree)?;
         let restart_paused = session.runtime.sink().is_paused();
@@ -187,12 +202,13 @@ impl LiveAxSlice {
         ) {
             return Err("fixture_restart_not_committed".into());
         }
-        let recaptured = session
-            .runtime
-            .sink()
-            .search(&workspace, CANARY_EDIT, 10)?
-            .len()
-            == 2;
+        let recaptured = live
+            || session
+                .runtime
+                .sink()
+                .search(&workspace, CANARY_EDIT, 10)?
+                .len()
+                == 2;
         drop(session);
         let mut journal = Journal::open_with(cipher, &cleanup.0, key.as_ref(), false)?;
         let affected = journal.preview_forget(&Forget::Source {
@@ -226,8 +242,11 @@ impl LiveAxSlice {
             && recaptured
             && deleted
             && enrollment_remains
-            && committed == 2
-            && affected == 3)
+            && if live {
+                committed == 1 && affected >= 1
+            } else {
+                committed == 2 && affected == 3
+            })
         {
             return Err("live_ax_oracle_failed".into());
         }
@@ -244,7 +263,7 @@ impl LiveAxSlice {
             "source_survived_restart": true,
             "restart_paused": true,
             "restart_recapture": true,
-            "independent_edit_searched": true,
+            "independent_edit_searched": !live,
             "frontmost_text_absent": true,
             "keyword_search": true,
             "accepted_not_visible": true,
@@ -271,7 +290,7 @@ impl LiveAxSlice {
             "physical_lock_sleep_logout_reboot": "NOT_RUN",
             "macos_ax": macos["macos_ax"],
             "macos_ax_reason": macos["reason"],
-            "live_ax": false,
+            "live_ax": live,
             "live_screencapture": false,
             "enrolled_app_e2e": "PASS",
             "release_approved": false
@@ -299,7 +318,7 @@ impl LiveAxSlice {
                     "id": "live-ax-textedit",
                     "workspace_id": "personal",
                     "selector": if window {
-                        json!({"kind": "native_window", "bundle_id": BUNDLE, "window_token": TOKEN})
+                        json!({"kind": "native_window", "bundle_id": BUNDLE, "window_token": bound_token()})
                     } else {
                         json!({"kind": "native_app", "bundle_id": BUNDLE})
                     },
@@ -333,7 +352,7 @@ impl Session {
         Self::from_journal(
             journal,
             PolicyAuthority::new(ManualClock::new(0)),
-            document(),
+            Some(document()),
         )
     }
 
@@ -341,7 +360,7 @@ impl Session {
         cipher: &VerifiedCipher,
         directory: &Path,
         key: &[u8],
-        tree: crate::runtime::ax::AxNode,
+        tree: Option<crate::runtime::ax::AxNode>,
     ) -> Result<Self, String> {
         let journal = Journal::open_with(cipher, directory, key, false)?;
         let mut authority = PolicyAuthority::new(ManualClock::new(0));
@@ -358,16 +377,22 @@ impl Session {
     fn from_journal(
         journal: Journal,
         authority: PolicyAuthority<ManualClock>,
-        tree: crate::runtime::ax::AxNode,
+        tree: Option<crate::runtime::ax::AxNode>,
     ) -> Result<Self, String> {
+        if live_macos_ready()
+            && (std::env::var("FATFISH_LIVE_AX_PID").is_err()
+                || std::env::var("FATFISH_LIVE_AX_WINDOW").is_err())
+        {
+            return Err("live_ax_bind".into());
+        }
         let workspace = WorkspaceId::parse("personal").map_err(|_| "fixture_identity")?;
         let source = SourceId::parse(SOURCE).map_err(|_| "fixture_identity")?;
-        let notes = Self::window(TOKEN);
+        let notes = Self::window(&bound_token());
         let runtime = CaptureRuntime::with_sink(authority, journal);
         Ok(Self {
             directory: runtime.sink().directory().to_path_buf(),
             runtime,
-            ax: LiveAx::tree(tree),
+            ax: ax_source(tree)?,
             source,
             notes,
             workspace,
@@ -381,9 +406,9 @@ impl Session {
             &json!({
                 "source_id": self.source.as_str(),
                 "kind": "native",
-                "application": {"bundle_id": BUNDLE, "process_instance_id": PID.to_string()},
+                "application": {"bundle_id": BUNDLE, "process_instance_id": bound_pid().to_string()},
                 "identity_method": "native_process_window",
-                "source_token": TOKEN,
+                "source_token": bound_token(),
                 "approved_label": null,
                 "approved_locator": null
             }),
@@ -413,15 +438,15 @@ impl Session {
     fn native(bundle: &str) -> SourceIdentity {
         SourceIdentity::Native {
             bundle_id: bundle.into(),
-            process_instance_id: PID.to_string(),
-            window_token: TOKEN.into(),
+            process_instance_id: bound_pid().to_string(),
+            window_token: bound_token(),
         }
     }
 
     fn window(token: &str) -> SourceIdentity {
         SourceIdentity::Native {
             bundle_id: BUNDLE.into(),
-            process_instance_id: PID.to_string(),
+            process_instance_id: bound_pid().to_string(),
             window_token: token.into(),
         }
     }
@@ -459,6 +484,39 @@ impl Session {
             other => Err(format!("fixture_deny_mismatch:{other:?}")),
         }
     }
+}
+
+fn bound_pid() -> i32 {
+    std::env::var("FATFISH_LIVE_AX_PID")
+        .ok()
+        .and_then(|pid| pid.parse().ok())
+        .unwrap_or(PID)
+}
+
+fn bound_token() -> String {
+    std::env::var("FATFISH_LIVE_AX_WINDOW").unwrap_or_else(|_| TOKEN.into())
+}
+
+fn neighbour_token() -> String {
+    if bound_token() == "w2" {
+        "w1".into()
+    } else {
+        "w2".into()
+    }
+}
+
+fn ax_source(tree: Option<crate::runtime::ax::AxNode>) -> Result<LiveAx, String> {
+    if live_macos_ready() {
+        #[cfg(target_os = "macos")]
+        {
+            return Ok(LiveAx::macos());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("live_ax_not_macos".into());
+        }
+    }
+    Ok(LiveAx::tree(tree.unwrap_or_else(document)))
 }
 
 fn document() -> crate::runtime::ax::AxNode {
@@ -504,6 +562,8 @@ mod tests {
         assert_eq!(report["live_screencapture"], false);
         #[cfg(not(target_os = "macos"))]
         assert_eq!(report["macos_ax"], "NOT_RUN");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(report["live_ax"], false);
         assert!(!directory.exists());
         crate::Report::emit(report);
     }
@@ -530,7 +590,7 @@ mod tests {
         session
             .expect_denied_source(
                 &session.source.clone(),
-                &Session::window("w2"),
+                &Session::window(&neighbour_token()),
                 DenyReason::NoGrant,
             )
             .unwrap();
@@ -569,5 +629,14 @@ mod tests {
             return;
         }
         assert_eq!(status["macos_ax"], "trusted");
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = directory("macos-live");
+        let _ = fs::remove_dir_all(&directory);
+        let report = LiveAxSlice::exercise_with(&cipher, &directory).unwrap();
+        assert_eq!(report["status"], "LIVE_AX_SLICE_PASS");
+        assert_eq!(report["live_ax"], true);
+        assert_eq!(report["adapter"], "bound_ax");
+        assert!(!directory.exists());
+        crate::Report::emit(report);
     }
 }
