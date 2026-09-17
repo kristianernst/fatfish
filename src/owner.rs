@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::journal::{Forget, Journal};
@@ -19,7 +20,7 @@ use crate::policy::admission::{DenyReason, Want};
 use crate::policy::authority::{Permissions, PolicyAuthority};
 use crate::policy::clock::ManualClock;
 use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::{SourceId, WorkspaceId};
+use crate::policy::ids::{SourceId, SubmissionId, WorkspaceId};
 use crate::runtime::adapter::approved_text;
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PauseFailure, PausePoll};
 use crate::storage::VerifiedCipher;
@@ -127,7 +128,10 @@ impl OwnerControls {
     ) -> Result<Self, String> {
         let journal = Journal::open_with(cipher, directory, key, create)?;
         let workspace = WorkspaceId::parse(WORKSPACE).map_err(|err| err.code().to_string())?;
-        let source = SourceId::parse(SOURCE).map_err(|err| err.code().to_string())?;
+        let source = match journal.latest_source(&workspace)? {
+            Some(id) => id,
+            None => SourceId::parse(SOURCE).map_err(|err| err.code().to_string())?,
+        };
         let stored = journal.approved_identity(&workspace, &source)?;
         let identity = stored
             .as_ref()
@@ -161,6 +165,7 @@ impl OwnerControls {
         self.require_open()?;
         let identity = native(bundle_id);
         identity.validate().map_err(|err| err.code().to_string())?;
+        let source = source_for_bundle(bundle_id)?;
         let policy = grant_policy(bundle_id);
         self.runtime.sink_mut().persist_policy(&policy)?;
         self.runtime
@@ -169,9 +174,9 @@ impl OwnerControls {
             .map_err(|_| "policy_not_activatable")?;
         self.runtime.sink_mut().register_source(
             &self.workspace,
-            &self.source,
+            &source,
             &json!({
-                "source_id": self.source.as_str(),
+                "source_id": source.as_str(),
                 "kind": "native",
                 "application": {"bundle_id": bundle_id, "process_instance_id": "p1"},
                 "identity_method": "native_process_window",
@@ -180,6 +185,7 @@ impl OwnerControls {
                 "approved_locator": null
             }),
         )?;
+        self.source = source;
         self.identity = identity;
         self.runtime
             .adapter_mut()
@@ -241,11 +247,11 @@ impl OwnerControls {
             return Err("not_enrolled".into());
         }
         let policy = empty_policy();
-        self.runtime.sink_mut().persist_policy(&policy)?;
         self.runtime
             .gate_mut()
             .activate_policy(&policy)
             .map_err(|_| "policy_not_activatable")?;
+        self.runtime.sink_mut().persist_policy(&policy)?;
         Ok(self.snapshot())
     }
 
@@ -279,12 +285,12 @@ impl OwnerControls {
                 CaptureOutcome::Denied(reason) => Err(deny_code(reason)),
                 CaptureOutcome::Held => Err("adapter_held".into()),
                 CaptureOutcome::Gap(reason) => Err(gap_code(reason)),
-                CaptureOutcome::WriteFailed(_) => Err("storage_blocked".into()),
+                CaptureOutcome::WriteFailed(id) => self.discard_write_failed(id),
             },
             CaptureOutcome::Denied(reason) => Err(deny_code(reason)),
             CaptureOutcome::Held => Err("adapter_held".into()),
             CaptureOutcome::Gap(reason) => Err(gap_code(reason)),
-            CaptureOutcome::WriteFailed(_) => Err("storage_blocked".into()),
+            CaptureOutcome::WriteFailed(id) => self.discard_write_failed(id),
         }
     }
 
@@ -428,6 +434,11 @@ impl OwnerControls {
         }))
     }
 
+    fn discard_write_failed(&mut self, id: SubmissionId) -> Result<(), String> {
+        self.runtime.discard_retry(&id);
+        Err("storage_blocked".into())
+    }
+
     fn request_pause(&mut self) {
         self.requested = Requested::Paused;
         let _ = self.runtime.begin_pause();
@@ -548,6 +559,18 @@ fn confirmed(requested: Requested, poll: PausePoll) -> Confirmed {
         (Requested::Paused, PausePoll::Acknowledged { .. }) => Confirmed::Paused,
         (_, PausePoll::Failed { reason, .. }) => Confirmed::Failed { reason },
     }
+}
+
+fn source_for_bundle(bundle_id: &str) -> Result<SourceId, String> {
+    if bundle_id == BUNDLE_DEFAULT {
+        return SourceId::parse(SOURCE).map_err(|err| err.code().to_string());
+    }
+    let digest = Sha256::digest(bundle_id.as_bytes());
+    SourceId::parse(&format!(
+        "00000000-0000-4000-8000-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    ))
+    .map_err(|err| err.code().to_string())
 }
 
 fn native(bundle_id: &str) -> SourceIdentity {
@@ -814,6 +837,64 @@ mod tests {
                 ..
             }
         ));
+        drop(session);
+        drop(cleanup);
+    }
+
+    #[test]
+    fn revoke_persist_fail_does_not_leave_capture_admitted() {
+        let (mut session, cleanup, _) = session("revoke-persist");
+        session.enroll(BUNDLE_DEFAULT).unwrap();
+        session.start().unwrap();
+        session.capture_text(CANARY).unwrap();
+        session.runtime.sink_mut().inject_storage_fault("persist");
+        assert_eq!(session.revoke().unwrap_err(), "injected_storage_fault");
+        assert_eq!(session.capture_text(CANARY).unwrap_err(), "no_grant");
+        drop(session);
+        drop(cleanup);
+    }
+
+    #[test]
+    fn enroll_uses_distinct_source_ids() {
+        let (mut session, cleanup, _) = session("sources");
+        session.enroll(BUNDLE_DEFAULT).unwrap();
+        session.start().unwrap();
+        session.capture_text(CANARY).unwrap();
+        session.enroll("com.other.app").unwrap();
+        session.start().unwrap();
+        session.capture_text("other-canary").unwrap();
+        match session.snapshot().enrollment {
+            Enrollment::Present {
+                source_id,
+                bundle_id,
+                ..
+            } => {
+                assert_eq!(bundle_id, "com.other.app");
+                assert_ne!(source_id, SOURCE);
+            }
+            Enrollment::Absent => panic!("expected present"),
+        }
+        assert_eq!(session.search(CANARY).unwrap().len(), 1);
+        assert_eq!(session.forget_enrolled_source().unwrap(), 1);
+        assert!(session.search("other-canary").unwrap().is_empty());
+        assert_eq!(session.search(CANARY).unwrap()[0].source_id, SOURCE);
+        drop(session);
+        drop(cleanup);
+    }
+
+    #[test]
+    fn write_failed_discards_retry_slot() {
+        let (mut session, cleanup, _) = session("write-fail");
+        session.enroll(BUNDLE_DEFAULT).unwrap();
+        session.start().unwrap();
+        for _ in 0..crate::runtime::MAX_TRACKED_SUBMISSIONS {
+            session
+                .runtime
+                .sink_mut()
+                .inject_storage_fault("before_commit");
+            assert_eq!(session.capture_text(CANARY).unwrap_err(), "storage_blocked");
+        }
+        session.capture_text(CANARY).unwrap();
         drop(session);
         drop(cleanup);
     }

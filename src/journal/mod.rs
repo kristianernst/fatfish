@@ -215,6 +215,7 @@ impl Journal {
     /// Trusted enrollment/control input. Only an activatable document is stored;
     /// provenance in this column never grants a live lease by itself.
     pub fn persist_policy(&mut self, json: &str) -> Result<(), String> {
+        self.check_fault("persist")?;
         CompiledPolicy::compile(json).map_err(|_| "policy_not_activatable")?;
         transaction(&self.db, || {
             self.db.execute(
@@ -229,6 +230,27 @@ impl Journal {
                 _ => Err("journal_control_write_not_applied".into()),
             }
         })
+    }
+
+    pub fn latest_source(&self, workspace: &WorkspaceId) -> Result<Option<SourceId>, String> {
+        match self.db.scalar(
+            "SELECT source_id FROM sources WHERE workspace_id=?1 ORDER BY rowid DESC LIMIT 1",
+            &[Param::Text(workspace.as_str())],
+        )? {
+            Cell::Text(id) => Ok(Some(
+                SourceId::parse(&id).map_err(|err| err.code().to_string())?,
+            )),
+            Cell::Null => Ok(None),
+            _ => Err("journal_column_type".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_storage_fault(&mut self, point: &'static str) {
+        self.fault = Some(Fault {
+            point,
+            crash: false,
+        });
     }
 
     pub fn approved_policy(&self) -> Result<String, String> {
