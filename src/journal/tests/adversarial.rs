@@ -1,4 +1,5 @@
 use super::*;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::process::{Command, Stdio};
 
@@ -20,12 +21,15 @@ fn open_err(fixture: &Fixture, key: &[u8], create: bool) -> String {
 }
 
 fn child_exclusive_code(directory: &Path) -> i32 {
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args([
-        "-c",
-        "import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDWR)\ntry:\n fcntl.lockf(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n sys.exit(0)\nexcept BlockingIOError:\n sys.exit(2)\nexcept OSError as e:\n sys.exit(3 if e.errno==9 else 2)",
-        directory.join("journal.db").to_str().unwrap(),
+        "--exact",
+        "journal::tests::adversarial::exclusive_db_lock_child",
+        "--nocapture",
+        "--test-threads",
+        "1",
     ])
+    .env("FATFISH_LOCK_PROBE", directory.join("journal.db"))
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
@@ -41,6 +45,37 @@ fn assert_exclusive_blocked(directory: &Path) {
     let code = child_exclusive_code(directory);
     assert_ne!(code, 0, "child took exclusive");
     assert_ne!(code, 3, "F_WRLCK EBADF — oracle fd is not writable");
+}
+
+#[test]
+fn exclusive_db_lock_child() {
+    let Ok(path) = std::env::var("FATFISH_LOCK_PROBE") else {
+        return;
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut lock = libc::flock {
+        l_type: libc::c_short::try_from(libc::F_WRLCK).unwrap(),
+        l_whence: libc::c_short::try_from(libc::SEEK_SET).unwrap(),
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: `file` stays open for the fcntl call.
+    let got = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) };
+    if got == 0 {
+        std::process::exit(0);
+    }
+    std::process::exit(
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
+            3
+        } else {
+            2
+        },
+    );
 }
 
 #[test]
@@ -195,6 +230,7 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
     register(&mut journal, &submission);
     commit(&mut journal, submission);
+    assert_exclusive_blocked(&fixture.directory);
     let lock = fixture.directory.join("writer.lock");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
     // Probe-on-lock-open-fail would File::open journal.db and drop POSIX locks.
@@ -202,6 +238,7 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
         open_err(&fixture, fixture.key.as_ref(), false),
         "journal_file_unavailable_no_reset"
     );
+    assert_exclusive_blocked(&fixture.directory);
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
 }
