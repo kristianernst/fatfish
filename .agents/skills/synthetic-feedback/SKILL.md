@@ -32,7 +32,7 @@ sh scripts/check.sh
 shasum -a 256 -c SHA256SUMS.txt
 ```
 
-The check script runs formatting, Clippy with warnings denied, tests, fixtures, and, on macOS, an ad-hoc signed native build. Require exit 0 from both commands. A checksum failure needs investigation; do not regenerate the archive checksum manifest as a workaround.
+The check script runs formatting, Clippy with warnings denied, tests, fixtures, and, on macOS, an ad-hoc signed native build. Require exit 0 from both commands. A checksum failure needs investigation; do not regenerate the archive checksum manifest as a workaround. Root `SHA256SUMS.txt` lists frozen handoff artifacts only (`docs/archive/`, `assets/`, frozen `contracts/` and `examples/` originals). Do not add live trees (`README.md`, `acceptance/`, `decisions/`, `contracts/m12/`, `examples/m12/`).
 
 For a short fixture iteration:
 

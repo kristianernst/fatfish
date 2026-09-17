@@ -336,6 +336,13 @@ fn frozen_handoff_checksums_match_protected_contracts() {
         );
     }
     for (path, want) in &listed {
+        let frozen = (path.starts_with("docs/archive/")
+            || path.starts_with("assets/")
+            || path.starts_with("contracts/")
+            || path.starts_with("examples/"))
+            && !path.starts_with("contracts/m12/")
+            && !path.starts_with("examples/m12/");
+        assert!(frozen, "{path} is live and must not be in SHA256SUMS.txt");
         let got = sha256_hex(&std::fs::read(root.join(path)).unwrap());
         assert_eq!(got, *want, "{path}");
     }
