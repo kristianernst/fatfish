@@ -6,6 +6,7 @@ Living trees stay outside this archive:
 
 - `contracts/`, `examples/`, `acceptance/`, `assets/` — current product contracts and fixtures
 - `docs/test-plans/`, `docs/changelog/`, `docs/ci/` — current plans and notes
+- `docs/acceptance/` — native-session acceptance gate (living; not a release pass)
 - `docs/reflections/` — agent tradeoff notes
 - `docs/oracle/` — oracle context packages (not checksummed)
 
