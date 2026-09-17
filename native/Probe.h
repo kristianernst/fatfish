@@ -10,3 +10,7 @@ int32_t ff_storage_probe(const char *library, const char *directory,
 int32_t ff_sqlcipher_inspect(const char *library);
 int32_t ff_journal_probe(const char *library, const char *directory,
                         const uint8_t *key, bool create);
+int32_t ff_journal_hold_open(const char *library, const char *directory,
+                             const uint8_t *key);
+int32_t ff_journal_hold_sample(void);
+int32_t ff_journal_hold_close(void);

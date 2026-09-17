@@ -180,3 +180,58 @@ pub unsafe extern "C" fn ff_journal_probe(
         }
     }
 }
+
+fn emit_hold(result: Result<Value, String>) -> i32 {
+    match result {
+        Ok(report) => {
+            Report::emit(report);
+            0
+        }
+        Err(reason) => {
+            Report::emit(json!({"spike":"SP-03","status":"BLOCKED","reason":reason,
+                "capture_enabled":false,"reset_attempted":false,"release_approved":false,
+                "physical_lock":"NOT_RUN"}));
+            2
+        }
+    }
+}
+
+/// Keep a keyed journal open for operator-correlated physical sampling.
+///
+/// # Safety
+/// Same borrowed library/directory/key contract as `ff_journal_probe`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_journal_hold_open(
+    library: *const std::ffi::c_char,
+    directory: *const std::ffi::c_char,
+    key: *const u8,
+) -> i32 {
+    if library.is_null() || directory.is_null() || key.is_null() {
+        return 2;
+    }
+    // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
+    let result = unsafe {
+        match (
+            std::ffi::CStr::from_ptr(library).to_str(),
+            std::ffi::CStr::from_ptr(directory).to_str(),
+        ) {
+            (Ok(library), Ok(directory)) => journal::hold_open(
+                std::path::Path::new(library),
+                std::path::Path::new(directory),
+                std::slice::from_raw_parts(key, 32),
+            ),
+            _ => Err("invalid_path".into()),
+        }
+    };
+    emit_hold(result)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ff_journal_hold_sample() -> i32 {
+    emit_hold(journal::hold_sample())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ff_journal_hold_close() -> i32 {
+    emit_hold(journal::hold_close())
+}

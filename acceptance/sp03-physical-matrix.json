@@ -1,0 +1,142 @@
+{
+  "kind": "sp03_physical_matrix",
+  "spike": "SP-03",
+  "issue": "BRA-60",
+  "status": "NOT_RUN",
+  "capture_enabled": false,
+  "release_approved": false,
+  "harness_keychain": {
+    "implementation": "data_protection",
+    "file_based_login_keychain": false,
+    "use_data_protection_keychain": true,
+    "accessibility": "WhenUnlockedThisDeviceOnly",
+    "synchronizable": false,
+    "access_group": "private_application_identifier",
+    "access_group_form": "TEAMID.org.fatfish.m1.probe",
+    "service": "org.fatfish.m1.sp03.synthetic",
+    "account": "fixture-key-v1",
+    "interaction_not_allowed": true,
+    "no_login_keychain_fallback": true,
+    "no_silent_replace": true
+  },
+  "profile_renewal": {
+    "owner": "Kristian",
+    "via": "Al",
+    "deadline_utc": "2026-09-22T21:08:47Z",
+    "status": "NOT_RENEWED",
+    "previous_expires_utc": "2026-09-22T21:08:47Z",
+    "expires_utc_after_renewal": null,
+    "apple_portal_steps_in_repo": false,
+    "note": "Owner renews the development profile via Al before 2026-09-22. Do not wait on AX. Record the exact expiry timestamp after renewal. This repo does not drive the Apple Developer portal."
+  },
+  "software_proven": {
+    "wrong_key_fail_closed": "src/journal/tests.rs::wrong_missing_key_and_second_writer_never_reset_the_store",
+    "missing_key_fail_closed": "src/journal/tests.rs::keyed_native_fixture_creates_reopens_and_preserves_existing_store",
+    "open_handle_without_physical_transition": "src/journal/tests.rs::keyed_hold_samples_open_handle_and_releases_for_reopen",
+    "missing_entitlement_guard": "acceptance/sp03-macos-evidence.jsonl missing_entitlement_* — weaker than independently signed second-app isolation",
+    "physical_transitions": "NOT_RUN"
+  },
+  "rows": [
+    {
+      "id": "lock_unlock",
+      "transition": "lock/unlock",
+      "status": "NOT_RUN",
+      "operator": null,
+      "operator_utc": null,
+      "already_open_handle": null,
+      "keychain_os_status_during": null,
+      "reopen_after": null,
+      "journal_unchanged": null,
+      "resume_paused": null
+    },
+    {
+      "id": "sleep_wake",
+      "transition": "sleep/wake",
+      "status": "NOT_RUN",
+      "operator": null,
+      "operator_utc": null,
+      "already_open_handle": null,
+      "keychain_os_status_during": null,
+      "reopen_after": null,
+      "journal_unchanged": null,
+      "resume_paused": null
+    },
+    {
+      "id": "logout_login",
+      "transition": "logout/login",
+      "status": "NOT_RUN",
+      "operator": null,
+      "operator_utc": null,
+      "already_open_handle": "n/a_process_does_not_survive",
+      "keychain_os_status_during": null,
+      "reopen_after": null,
+      "journal_unchanged": null,
+      "resume_paused": null
+    },
+    {
+      "id": "reboot",
+      "transition": "reboot",
+      "status": "NOT_RUN",
+      "operator": null,
+      "operator_utc": null,
+      "already_open_handle": "n/a_process_does_not_survive",
+      "keychain_os_status_during": null,
+      "reopen_after": null,
+      "journal_unchanged": null,
+      "resume_paused": null
+    },
+    {
+      "id": "fast_user_switching",
+      "transition": "fast user switching",
+      "status": "NOT_RUN",
+      "operator": null,
+      "operator_utc": null,
+      "already_open_handle": null,
+      "keychain_os_status_during": null,
+      "reopen_after": null,
+      "journal_unchanged": null,
+      "resume_paused": null
+    },
+    {
+      "id": "open_handle_then_reopen",
+      "transition": "already-open journal then subsequent reopen",
+      "status": "NOT_RUN",
+      "operator": null,
+      "operator_utc": null,
+      "already_open_handle": null,
+      "keychain_os_status_during": null,
+      "reopen_after": null,
+      "journal_unchanged": null,
+      "resume_paused": null
+    },
+    {
+      "id": "second_app_isolation",
+      "transition": "independently signed second app",
+      "status": "NOT_RUN",
+      "operator": null,
+      "operator_utc": null,
+      "independently_signed": null,
+      "missing_entitlement_only": true,
+      "own_item_os_status": null,
+      "cross_read_named_group_os_status": null,
+      "cross_read_default_group_os_status": null,
+      "cross_update_os_status": null,
+      "cross_delete_os_status": null,
+      "fatfish_item_retained": null,
+      "journal_unchanged": null
+    },
+    {
+      "id": "resign_preexisting_key_and_journal",
+      "transition": "profile renewal / re-sign, pre-existing key and journal",
+      "status": "NOT_RUN",
+      "operator": null,
+      "operator_utc": null,
+      "duplicate_create_os_status": null,
+      "key_read_os_status": null,
+      "reopen_after": null,
+      "journal_unchanged": null,
+      "silent_replace": false,
+      "expires_utc_after_renewal": null
+    }
+  ]
+}
