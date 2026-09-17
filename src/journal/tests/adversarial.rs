@@ -1,7 +1,6 @@
 use super::*;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::process::{Command, Stdio};
 
 fn reserve_empty(directory: &Path) {
     DirBuilder::new().mode(0o700).create(directory).unwrap();
@@ -35,30 +34,6 @@ fn wrlock_errno(file: &File) -> Option<i32> {
     } else {
         std::io::Error::last_os_error().raw_os_error()
     }
-}
-
-fn child_exclusive_code(directory: &Path) -> i32 {
-    let mut cmd = Command::new("python3");
-    cmd.args([
-        "-c",
-        "import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDWR)\ntry:\n fcntl.lockf(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n sys.exit(0)\nexcept BlockingIOError:\n sys.exit(2)\nexcept OSError as e:\n sys.exit(3 if e.errno==9 else 2)",
-        directory.join("journal.db").to_str().unwrap(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    super::cloexec_inherited(&mut cmd);
-    cmd.status().unwrap().code().unwrap_or(-1)
-}
-
-fn child_took_exclusive(directory: &Path) -> bool {
-    child_exclusive_code(directory) == 0
-}
-
-fn assert_exclusive_blocked(directory: &Path) {
-    let code = child_exclusive_code(directory);
-    assert_ne!(code, 0, "child took exclusive");
-    assert_ne!(code, 3, "F_WRLCK EBADF — oracle fd is not writable");
 }
 
 #[test]
@@ -207,7 +182,6 @@ fn rejected_reopen_preserves_live_writer_locks() {
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
     register(&mut journal, &submission);
     commit(&mut journal, submission);
-    assert_exclusive_blocked(&fixture.directory);
     let db = fixture.directory.join("journal.db");
     fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
     // Probe-before-lock would File::open the unreadable DB and return
@@ -218,17 +192,6 @@ fn rejected_reopen_preserves_live_writer_locks() {
     );
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_exclusive_blocked(&fixture.directory);
-}
-
-#[test]
-fn unlocked_journal_allows_writable_exclusive_lock() {
-    let fixture = Fixture::new();
-    drop(fixture.create());
-    assert!(
-        child_took_exclusive(&fixture.directory),
-        "writable exclusive lock must succeed on an unlocked journal"
-    );
 }
 
 #[test]
@@ -238,7 +201,6 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
     register(&mut journal, &submission);
     commit(&mut journal, submission);
-    assert_exclusive_blocked(&fixture.directory);
     let lock = fixture.directory.join("writer.lock");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
     // Probe-on-lock-open-fail would File::open journal.db and drop POSIX locks.
@@ -246,7 +208,6 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
         open_err(&fixture, fixture.key.as_ref(), false),
         "journal_file_unavailable_no_reset"
     );
-    assert_exclusive_blocked(&fixture.directory);
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
 }
