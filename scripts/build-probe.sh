@@ -34,7 +34,7 @@ xcrun swiftc -sdk "$sdk" -target "$swift_target" -swift-version 5 \
   -module-cache-path target/swift-cache -parse-as-library -warnings-as-errors \
   -import-objc-header native/Probe.h native/Probe.swift native/Owner.swift \
   target/release/libfatfish_spikes.a -framework AppKit -framework ScreenCaptureKit \
-  -framework Security -framework LocalAuthentication -o "$app/Contents/MacOS/FatFishProbe"
+  -framework Security -framework LocalAuthentication -framework IOKit -o "$app/Contents/MacOS/FatFishProbe"
 if [ -n "$profile" ]; then
   codesign --force --sign "$identity" --options runtime --timestamp=none \
     --entitlements "target/native/${prefix}entitlements.plist" "$app"

@@ -14,15 +14,23 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
     private var marker: NSTextField!
     private var search: NSTextField!
     private var statusItem: NSStatusItem?
+    private var sessionBlocked = false
 
     static func run(library: String, directory: String, create: Bool) {
         guard SessionSignals.guiAvailable() else {
             Output.blocked("console_session_unavailable_no_appkit_or_capture")
             exit(2)
         }
-        guard open(library: library, directory: directory, create: create) == 0 else { exit(2) }
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
+        SessionSignals.install()
+        let openingEpoch = ff_epoch()
+        guard open(library: library, directory: directory, create: create) == 0 else { exit(2) }
+        guard ff_epoch() == openingEpoch, SessionSignals.ownerSessionNotDenied() else {
+            SessionSignals.signal(9)
+            Output.blocked("owner_session_changed_journal_closed")
+            exit(2)
+        }
         let panel = OwnerPanel()
         OwnerPanel.shared = panel
         panel.show()
@@ -30,11 +38,19 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
     }
 
     private static func open(library: String, directory: String, create: Bool) -> Int32 {
+        guard SessionSignals.ownerSessionNotDenied() else {
+            Output.blocked("owner_session_unverified_no_database_opened")
+            return 2
+        }
         var (status, key) = KeychainProbe.read()
         defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
         guard status == errSecSuccess, key?.count == 32 else {
             Output.emit(["kind": "owner_controls", "status": "BLOCKED",
                          "reason": "key_unavailable_no_database_opened"])
+            return 2
+        }
+        guard SessionSignals.ownerSessionNotDenied() else {
+            Output.blocked("owner_session_changed_no_database_opened")
             return 2
         }
         return library.withCString { library in
@@ -114,7 +130,7 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         item.button?.target = self
         item.button?.action = #selector(stop)
         statusItem = item
-        refresh()
+        if checkSession() { refresh() }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -123,6 +139,49 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         Output.emit(["kind": "owner_controls", "event": "window_closed_stop",
                      "stop_completed": snapshot()?["stop_completed"] as? Bool ?? false])
         NSApp.terminate(nil)
+        return true
+    }
+
+    func sessionChanged() {
+        guard !sessionBlocked else { return }
+        sessionBlocked = true
+        for field in [marker, search].compactMap({ $0 }) {
+            field.currentEditor()?.undoManager?.removeAllActions()
+            field.currentEditor()?.string = ""
+            field.stringValue = ""
+            field.isEnabled = false
+        }
+        hits?.string = ""
+        window?.undoManager?.removeAllActions()
+        for button in window?.contentView?.subviews.compactMap({ $0 as? NSButton }) ?? [] {
+            button.isEnabled = false
+        }
+        refresh()
+        let state = snapshot()
+        Output.emit(["kind": "owner_controls", "event": "session_blocked",
+                     "barrier_confirmed": state?["stop_completed"] as? Bool ?? false,
+                     "journal_open": state?["journal_open"] as? Bool ?? true,
+                     "native_views_cleared": true, "resume_requires_reopen": true])
+    }
+
+    func checkSession() -> Bool {
+        guard !sessionBlocked else { return false }
+        let checkingEpoch = ff_epoch()
+        guard SessionSignals.ownerSessionNotDenied() else {
+            SessionSignals.signal(9)
+            return false
+        }
+        var (status, key) = KeychainProbe.read()
+        defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
+        guard !sessionBlocked else { return false }
+        guard status == errSecSuccess, key?.count == 32 else {
+            SessionSignals.signal(10)
+            return false
+        }
+        guard ff_epoch() == checkingEpoch, SessionSignals.ownerSessionNotDenied() else {
+            SessionSignals.signal(9)
+            return false
+        }
         return true
     }
 
@@ -137,6 +196,7 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
     @objc func inspect() { send("inspect", arg: search.stringValue) }
 
     private func send(_ command: String, arg: String = "") {
+        guard checkSession() else { return }
         guard !arg.utf8.contains(0) else {
             failure.stringValue = "Text cannot contain a NUL character"
             return
@@ -152,7 +212,13 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         permitted.stringValue = "Permitted    \(fields["permitted"] as? String ?? "")"
         happening.stringValue = "Happening    \(fields["happening"] as? String ?? "")"
         retained.stringValue = "Retained     \(fields["retained"] as? String ?? "")"
-        failure.stringValue = fields["failure"] as? String ?? ""
+        if sessionBlocked {
+            failure.stringValue = fields["stop_completed"] as? Bool == true
+                ? "Blocked. Close and reopen this journal."
+                : "Blocked; stop unconfirmed. Close and reopen."
+        } else {
+            failure.stringValue = fields["failure"] as? String ?? ""
+        }
         var body = ""
         if let hits = fields["hits"] as? [[String: Any]] {
             for hit in hits {
@@ -162,11 +228,13 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         }
         hits.string = body
         let happening = fields["happening"] as? String ?? ""
-        statusItem?.button?.title = happening == "Stopped" ? "Stopped" : "Stop"
+        statusItem?.button?.title = sessionBlocked ? "Blocked" : happening == "Stopped" ? "Stopped" : "Stop"
+        statusItem?.button?.isEnabled = !sessionBlocked
     }
 
     private func snapshot() -> [String: Any]? {
         var buf = [UInt8](repeating: 0, count: 16_384)
+        defer { _ = buf.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) } }
         let n = buf.withUnsafeMutableBytes { ff_owner_view($0.bindMemory(to: UInt8.self).baseAddress!, $0.count) }
         guard n > 0 else { return nil }
         return try? JSONSerialization.jsonObject(with: Data(buf.prefix(Int(n)))) as? [String: Any]

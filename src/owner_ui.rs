@@ -49,6 +49,7 @@ pub struct OwnerPanel {
     last: Last,
     failure: Option<String>,
     closed: bool,
+    blocked: bool,
     stop_completed: bool,
     hits: Vec<Hit>,
 }
@@ -89,6 +90,7 @@ impl OwnerPanel {
             last: Last::None,
             failure: None,
             closed: false,
+            blocked: false,
             stop_completed: false,
             hits: Vec::new(),
         }
@@ -100,12 +102,16 @@ impl OwnerPanel {
             last: Last::None,
             failure: None,
             closed: false,
+            blocked: false,
             stop_completed: false,
             hits: Vec::new(),
         }
     }
 
     pub fn command(&mut self, command: &str, arg: &str) -> Result<(), String> {
+        if self.blocked && command != "close" {
+            return Err("session_blocked".into());
+        }
         match command {
             "enroll" => self.enroll(),
             "start" => self.start(),
@@ -121,6 +127,24 @@ impl OwnerPanel {
         }
     }
 
+    pub fn block_session(&mut self) -> bool {
+        if !self.blocked {
+            self.blocked = true;
+            self.hits.clear();
+            self.last = Last::Stop;
+            self.stop_completed = self
+                .controls
+                .take()
+                .is_none_or(|controls| controls.block_session().is_ok());
+            self.failure = Some(if self.stop_completed {
+                "session_blocked".into()
+            } else {
+                "stop_not_confirmed".into()
+            });
+        }
+        self.stop_completed
+    }
+
     pub fn view(&self) -> View<'_> {
         let snap = self.controls.as_ref().map(OwnerControls::snapshot);
         View {
@@ -134,11 +158,15 @@ impl OwnerPanel {
                     ..
                 }) => "revoked",
             },
-            happening: happening(
-                snap.as_ref().map(|s| s.recording.confirmed),
-                self.last,
-                self.closed,
-            ),
+            happening: if self.blocked {
+                "Blocked"
+            } else {
+                happening(
+                    snap.as_ref().map(|s| s.recording.confirmed),
+                    self.last,
+                    self.closed,
+                )
+            },
             retained: match snap.as_ref().map(|s| &s.journal) {
                 None | Some(JournalAvailability::Unavailable { .. }) => {
                     "journal unavailable".into()
@@ -173,6 +201,8 @@ impl OwnerPanel {
             "retained": view.retained,
             "failure": view.failure,
             "closed": view.closed,
+            "session_blocked": self.blocked,
+            "journal_open": self.controls.is_some(),
             "stop_completed": view.stop_completed,
             "hits": view.hits.iter().map(|hit| json!({
                 "source": hit.source,
@@ -257,6 +287,14 @@ impl OwnerPanel {
     }
 
     fn close(&mut self) -> Result<(), String> {
+        if self.blocked {
+            self.closed = true;
+            return if self.stop_completed {
+                Ok(())
+            } else {
+                Err("stop_not_confirmed".into())
+            };
+        }
         if let Some(controls) = self.controls.as_mut() {
             let snap = controls.close();
             self.closed = true;
@@ -346,6 +384,7 @@ impl OwnerPanel {
             Some("capture_text_invalid") => Some("marker_requires_1_to_512_utf8_bytes"),
             Some("journal_unavailable") => Some("journal_unavailable"),
             Some("session_closed") => Some("session_closed"),
+            Some("session_blocked") => Some("session_blocked_close_and_reopen"),
             Some("stop_not_confirmed") => Some("stop_not_confirmed"),
             Some("adapter_held") => Some("adapter_unresponsive"),
             Some("pause_pending") => Some("pause_pending"),
@@ -736,6 +775,75 @@ mod tests {
         assert_eq!(session.command("start", ""), Err("session_closed".into()));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn native_session_event_closes_owner_until_explicit_keyed_reopen() {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = temp("native-session-block");
+        let _ = fs::remove_dir_all(&directory);
+        let key = random_key().unwrap();
+        let mut panel = OwnerPanel::open_with(&cipher, &directory, key.as_ref(), true).unwrap();
+        panel.command("enroll", "").unwrap();
+        panel.command("start", "").unwrap();
+        panel.command("record", "beforeblockmarker").unwrap();
+        panel.command("inspect", "").unwrap();
+        assert_eq!(panel.hits.len(), 1);
+        crate::OWNER.with(|slot| *slot.borrow_mut() = Some(panel));
+
+        crate::ff_session_event(3);
+        let blocked_bytes = fs::read(directory.join("journal.db")).unwrap();
+        crate::ff_session_event(4); // Apparent wake must not reopen or resume.
+        crate::OWNER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let panel = slot.as_mut().unwrap();
+            assert!(panel.stop_completed);
+            assert!(panel.controls.is_none());
+            assert!(panel.hits.is_empty());
+            assert_eq!(panel.view().happening, "Blocked");
+            for command in [
+                "enroll", "start", "record", "inspect", "revoke", "forget", "poll", "stop",
+            ] {
+                assert_eq!(
+                    panel.command(command, "forbiddenmarker"),
+                    Err("session_blocked".into())
+                );
+            }
+        });
+        assert_eq!(
+            fs::read(directory.join("journal.db")).unwrap(),
+            blocked_bytes
+        );
+        assert!(OwnerPanel::open_with(&cipher, &directory, &[], false).is_err());
+        assert_eq!(
+            fs::read(directory.join("journal.db")).unwrap(),
+            blocked_bytes
+        );
+
+        // The blocked panel still exists: successful reopen proves its writer was released.
+        let mut reopened = OwnerPanel::open_with(&cipher, &directory, key.as_ref(), false).unwrap();
+        assert_eq!(reopened.view().happening, "Paused");
+        reopened.command("inspect", "beforeblockmarker").unwrap();
+        assert_eq!(reopened.hits.len(), 1);
+        assert!(reopened.command("record", "beforestartmarker").is_err());
+        reopened.command("start", "").unwrap();
+        reopened.command("record", "afterblockmarker").unwrap();
+        crate::OWNER.with(|slot| *slot.borrow_mut() = Some(reopened));
+        crate::ff_session_event(99); // Unknown state also closes the new session.
+        let mut reopened = OwnerPanel::open_with(&cipher, &directory, key.as_ref(), false).unwrap();
+        reopened.command("inspect", "").unwrap();
+        assert_eq!(reopened.hits.len(), 2);
+        assert_eq!(reopened.hits[0].text.as_str(), "afterblockmarker");
+        assert_eq!(reopened.hits[1].text.as_str(), "beforeblockmarker");
+        drop(reopened);
+        crate::OWNER.with(|slot| *slot.borrow_mut() = None);
+        fs::remove_dir_all(directory).unwrap();
+        crate::Report::emit(json!({
+            "status":"NATIVE_OWNER_SESSION_BLOCK_PASS", "barrier_confirmed":true,
+            "writer_released":true, "views_cleared":true, "reopens_paused":true,
+            "retained_markers":2, "capture_enabled":false, "live_ax":false,
+            "physical_lifecycle":"NOT_RUN", "release_approved":false
+        }));
     }
 
     #[test]

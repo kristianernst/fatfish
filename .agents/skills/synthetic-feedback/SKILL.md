@@ -146,6 +146,48 @@ passing wrong/missing-key, corrupt-store, and bounded-input cases. This is
 synthetic Rust evidence; native, profile renewal, and physical rows remain
 separate operator evidence.
 
+### Native owner session block (BRA-71)
+
+The native owner panel installs session/sleep/display/power-off observers before
+opening its journal. Every observed transition, including apparent wake, calls
+the Rust owner barrier, clears retained views, and drops the journal. A failed
+barrier still releases the handle but reports `barrier_confirmed: false`; it
+must not be recorded as a confirmed stop. The panel stays Blocked. Close it,
+then explicitly run `owner-controls reopen` with the same library and directory.
+Reopen reads the existing Keychain item again and starts Paused. No signal
+automatically reopens, resumes, creates a key, or replaces a failed store.
+
+Before each owner operation and on a 0.5-second common-mode timer, the panel
+checks console/login availability, a fresh noninteractive Keychain read, and
+the root IORegistry Boolean `IOConsoleLocked`. A true, missing, or malformed
+lock hint blocks. The undocumented `com.apple.screenIsLocked` notification is
+also deny-only. A false hint or successful key read never resumes a blocked
+panel. These hints are **not** a supported universal or immediate lock detector;
+event delivery, polling and the operation itself have timing gaps. Public
+[session resignation notifications](https://developer.apple.com/documentation/appkit/nsworkspace/sessiondidresignactivenotification)
+cover session switching. SP-01 coverage and any real-work/unattended capture
+approval remain unestablished. This repair supports supervised synthetic owner
+testing only; it does not explain an observed delay in Keychain denial.
+
+```sh
+cargo test --locked --lib session_ -- --nocapture
+```
+
+Require `NATIVE_OWNER_SESSION_BLOCK_PASS`: pending work revoked, writer released
+while the blocked panel still exists, retained views cleared, no wake resume,
+and two markers preserved across explicit keyed reopen. The pause-failure test
+must report failure and still release the writer. Existing `owner_ui` denial
+tests cover wrong/missing keys and corrupt stores without replacement.
+
+For separately authorized physical proof, retain both `owner_session_block`
+(Rust barrier result, receipt/completion monotonic times, `journal_open: false`)
+and `owner_controls` / `session_blocked` (native views cleared) events. Correlate
+them with operator timestamps; `native_signal` or a raw Keychain OSStatus alone
+does not prove the owner barrier. App-owned references and zeroizing buffers
+are released; this is not a guarantee that every framework or allocator copy
+has been erased. Re-sign and repeat continuity/physical evidence for the new
+exact executable; results from its parent executable do not transfer.
+
 ### M1.3 live AX (one enrolled app)
 
 Bound Accessibility path for `com.apple.TextEdit`. FakeAdapter is not the
