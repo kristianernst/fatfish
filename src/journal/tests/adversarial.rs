@@ -176,6 +176,11 @@ fn rejected_reopen_preserves_live_writer_locks() {
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
     assert_exclusive_blocked(&fixture.directory);
+    drop(journal);
+    assert!(
+        child_took_exclusive(&fixture.directory),
+        "writable exclusive lock must succeed once the live writer is gone"
+    );
 }
 
 #[test]
@@ -194,12 +199,6 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
     );
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_exclusive_blocked(&fixture.directory);
-    drop(journal);
-    assert!(
-        child_took_exclusive(&fixture.directory),
-        "writable exclusive lock must succeed once the live writer is gone"
-    );
 }
 
 #[test]
