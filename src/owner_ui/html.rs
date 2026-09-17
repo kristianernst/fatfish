@@ -8,7 +8,7 @@ use super::View;
 const CSS: &str = "
 :root{--canvas:#101113;--ink:#F5F6F7;--muted:#BFC2C9;--warn:#E8BF7A;--control:rgb(255 255 255 / 8%);--axis:#4D525A}
 *{box-sizing:border-box}
-html,body{margin:0;background:var(--canvas);color:var(--ink);font:15px/22px -apple-system,'Helvetica Neue',sans-serif}
+html,body{margin:0;background:var(--canvas);color:var(--ink);font:15px/22px ui-sans-serif,system-ui,sans-serif}
 .window{width:420px;margin:48px auto;padding:18px 22px 22px}
 .status{margin-bottom:18px}
 .title{font-size:13px;margin:0 0 18px;letter-spacing:-.02em}
