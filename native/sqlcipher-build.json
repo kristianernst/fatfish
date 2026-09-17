@@ -18,7 +18,7 @@
       "note": "OpenSSL is linked statically, so this sha256 covers the crypto provider. Cloud Agent synthetic probe host, not a distribution target."
     },
     "macos/aarch64": {
-      "sha256": "03cb17560b78cb11cbf3b92c585131701a624b5a533971550a99edfa5a2c0b64",
+      "sha256": "3c2a165a7a42c866c5f6b54a0e15f2a2d7893e4e68cee77db67da81859d8524e",
       "crypto_provider": "commoncrypto",
       "crypto_provider_version": "unknown",
       "os_build": "26A428",
