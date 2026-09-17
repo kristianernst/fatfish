@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::time::Duration;
 
 use super::View;
 
@@ -52,7 +53,7 @@ pub fn render(view: &View<'_>) -> String {
         &mut page,
         "/enroll",
         "Enroll",
-        !view.closed && view.permitted == "none",
+        !view.closed && matches!(view.permitted, "none" | "revoked"),
         false,
         true,
     );
@@ -60,7 +61,9 @@ pub fn render(view: &View<'_>) -> String {
         &mut page,
         "/start",
         "Start",
-        !view.closed && view.permitted == "Notes" && view.happening == "Idle",
+        !view.closed
+            && view.permitted == "Notes"
+            && matches!(view.happening, "Idle" | "Paused" | "Stopped"),
         view.happening == "Recording",
         true,
     );
@@ -175,10 +178,19 @@ fn esc(value: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Status {
+    Ok,
+    Redirect,
+    Forbidden,
+    Close,
+}
+
 pub fn serve(session: &mut super::OwnerPanel, port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "bind_failed")?;
     for incoming in listener.incoming() {
         let mut stream = incoming.map_err(|_| "accept_failed")?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).unwrap_or(0);
         let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
@@ -187,29 +199,137 @@ pub fn serve(session: &mut super::OwnerPanel, port: u16) -> Result<(), String> {
         let method = parts.next().unwrap_or("");
         let path = parts.next().unwrap_or("/");
         let (route, query) = path.split_once('?').unwrap_or((path, ""));
-        if method == "POST" {
-            let _ = session.command(route.trim_start_matches('/'), "");
-            let _ = stream
-                .write_all(b"HTTP/1.1 303 See Other\r\nLocation: /\r\nConnection: close\r\n\r\n");
-            if route == "/close" {
-                break;
+        let status = dispatch(session, method, route, query, header(req, "Origin"), port);
+        match status {
+            Status::Forbidden => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                );
             }
-        } else {
-            if route == "/inspect" {
-                let q = query
-                    .strip_prefix("q=")
-                    .unwrap_or(super::CANARY)
-                    .replace('+', " ");
-                let _ = session.command("inspect", &q);
+            Status::Redirect | Status::Close => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 303 See Other\r\nLocation: /\r\nConnection: close\r\n\r\n",
+                );
             }
-            let body = render(&session.view());
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
+            Status::Ok => {
+                let body = render(&session.view());
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        }
+        if status == Status::Close {
+            break;
         }
     }
     Ok(())
+}
+
+pub(crate) fn dispatch(
+    session: &mut super::OwnerPanel,
+    method: &str,
+    route: &str,
+    query: &str,
+    origin: Option<&str>,
+    port: u16,
+) -> Status {
+    if method == "POST" {
+        if !local_origin(origin, port) {
+            return Status::Forbidden;
+        }
+        let _ = session.command(route.trim_start_matches('/'), "");
+        return if route == "/close" {
+            Status::Close
+        } else {
+            Status::Redirect
+        };
+    }
+    if route == "/inspect" {
+        let q = form_q(query);
+        let _ = session.command("inspect", &q);
+    }
+    Status::Ok
+}
+
+fn local_origin(origin: Option<&str>, port: u16) -> bool {
+    let Some(origin) = origin else {
+        return false;
+    };
+    let rest = origin
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| origin.strip_prefix("http://localhost:"))
+        .or_else(|| origin.strip_prefix("http://[::1]:"));
+    rest.is_some_and(|value| value.parse::<u16>() == Ok(port))
+}
+
+fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+    req.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+fn form_q(query: &str) -> String {
+    query
+        .split('&')
+        .find_map(|part| part.strip_prefix("q="))
+        .map(percent_decode)
+        .unwrap_or_else(|| super::CANARY.to_string())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex(hi), hex(lo)) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_plus_and_hex() {
+        assert_eq!(percent_decode("C%2B%2B"), "C++");
+        assert_eq!(percent_decode("a+b"), "a b");
+        assert_eq!(percent_decode("%20ok"), " ok");
+        assert_eq!(percent_decode("plain"), "plain");
+    }
+
+    #[test]
+    fn local_origin_accepts_loopback_only() {
+        assert!(local_origin(Some("http://127.0.0.1:17463"), 17463));
+        assert!(local_origin(Some("http://localhost:17463"), 17463));
+        assert!(local_origin(Some("http://[::1]:17463"), 17463));
+        assert!(!local_origin(None, 17463));
+        assert!(!local_origin(Some("https://evil.example"), 17463));
+        assert!(!local_origin(Some("http://127.0.0.1:9"), 17463));
+        assert!(!local_origin(Some("http://127.0.0.1:17463.evil"), 17463));
+        assert!(!local_origin(Some("null"), 17463));
+    }
 }

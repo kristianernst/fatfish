@@ -194,6 +194,7 @@ impl OwnerPanel {
         }
         self.require_live()?.start()?;
         self.last = Last::None;
+        self.stop_completed = false;
         self.failure = None;
         if let Err(reason) = self.require_live()?.capture_text(CANARY) {
             self.failure = Some(reason);
@@ -273,20 +274,28 @@ impl OwnerPanel {
 
     fn inspect(&mut self, query: &str) -> Result<(), String> {
         let Some(controls) = self.controls.as_ref() else {
+            self.hits.clear();
             return self.fail("journal_unavailable");
         };
-        self.failure = None;
-        self.hits = controls
-            .search(query)?
-            .into_iter()
-            .map(|row| Hit {
-                source: row.bundle_id,
-                wall_start: row.wall_start_utc,
-                wall_end: row.wall_end_utc,
-                text: Zeroizing::new(row.text),
-            })
-            .collect();
-        Ok(())
+        match controls.search(query) {
+            Ok(rows) => {
+                self.failure = None;
+                self.hits = rows
+                    .into_iter()
+                    .map(|row| Hit {
+                        source: row.bundle_id,
+                        wall_start: row.wall_start_utc,
+                        wall_end: row.wall_end_utc,
+                        text: Zeroizing::new(row.text),
+                    })
+                    .collect();
+                Ok(())
+            }
+            Err(reason) => {
+                self.hits.clear();
+                self.fail_owned(reason)
+            }
+        }
     }
 
     fn require_live(&mut self) -> Result<&mut OwnerControls, String> {
@@ -532,6 +541,9 @@ mod tests {
         let paused = fs::read_to_string(html.join("06-paused.html")).unwrap();
         assert!(paused.contains("id=happening>Paused"));
         assert!(!happening_is(&paused, "Pausing…"));
+        assert!(paused.contains("<form method=post action=\"/start\">"));
+        let revoked = fs::read_to_string(html.join("07-revoked.html")).unwrap();
+        assert!(revoked.contains("<form method=post action=\"/enroll\">"));
         let inspect = fs::read_to_string(html.join("04-inspect.html")).unwrap();
         assert!(inspect.contains(CANARY));
         assert!(inspect.contains(BUNDLE));
@@ -565,6 +577,100 @@ mod tests {
 
     fn happening_is(html: &str, label: &str) -> bool {
         html.contains(&format!("id=happening>{label}<"))
+    }
+
+    fn panel(name: &str) -> (OwnerPanel, PathBuf) {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = temp(name);
+        let _ = fs::remove_dir_all(&directory);
+        let key = random_key().unwrap();
+        let session = OwnerPanel::wrap(
+            OwnerControls::open_with(&cipher, &directory, key.as_ref(), true).unwrap(),
+        );
+        (session, directory)
+    }
+
+    #[test]
+    fn foreign_origin_post_cannot_forget_enroll_or_start() {
+        let (mut session, directory) = panel("csrf");
+        let port = 17463;
+        let local = Some("http://127.0.0.1:17463");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/enroll", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().permitted, "none");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/start", "", None, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Idle");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/enroll", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/start", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "GET",
+                "/inspect",
+                "q=bra63%6Fwnercanary",
+                None,
+                port
+            ),
+            html::Status::Ok
+        );
+        assert_eq!(session.hits.len(), 1);
+        assert!(session.view().retained.contains("journal available · 1"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forget", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forget", "", None, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.hits.len(), 1);
+        assert!(session.view().retained.contains("journal available · 1"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forget", "", local, port),
+            html::Status::Redirect
+        );
+        session.command("inspect", CANARY).unwrap();
+        assert!(session.hits.is_empty());
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn start_clears_stop_completed() {
+        let (mut session, directory) = panel("restart");
+        session.enroll().unwrap();
+        session.start().unwrap();
+        session.stop().unwrap();
+        assert!(session.stop_completed);
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(
+            session
+                .html()
+                .contains("<form method=post action=\"/start\">")
+        );
+        session.start().unwrap();
+        assert!(!session.stop_completed);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

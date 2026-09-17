@@ -133,9 +133,8 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
             }
         }
         hits.string = body
-        if fields["happening"] as? String == "Stopped" {
-            statusItem?.button?.title = "Stopped"
-        }
+        let happening = fields["happening"] as? String ?? ""
+        statusItem?.button?.title = happening == "Stopped" ? "Stopped" : "Stop"
     }
 
     private func snapshot() -> [String: Any]? {
