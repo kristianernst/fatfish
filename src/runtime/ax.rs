@@ -16,6 +16,7 @@ pub const FIRST_SUPPORTED_BUNDLE: &str = "com.apple.TextEdit";
 pub const MAX_VISITED_NODES: usize = 2_000;
 pub const MAX_DEPTH: usize = 24;
 pub const MAX_APPROVED_UTF8: usize = 256 * 1024;
+pub const MAX_ATTR_UTF8: usize = 4 * 1024;
 pub const TRAVERSAL_BUDGET_NS: u64 = 250_000_000;
 pub const AX_CALL_TIMEOUT_SEC: f32 = 0.05;
 const MAX_OUTSTANDING: u8 = 1;
@@ -76,6 +77,40 @@ impl AxTarget {
             window_token: self.window_token.clone(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FieldAccess {
+    Read,
+    Suppress,
+    Secure,
+}
+
+/// AXTextField values are read only when AXSubrole is a non-secure string.
+/// Missing or non-string subrole is uncertain and is not read.
+pub(crate) fn classify_field_access(role: AxRole, subrole: Option<&str>) -> FieldAccess {
+    match role {
+        AxRole::SecureTextField => FieldAccess::Secure,
+        AxRole::TextField => match subrole {
+            Some("AXSecureTextField") => FieldAccess::Secure,
+            Some(_) => FieldAccess::Read,
+            None => FieldAccess::Suppress,
+        },
+        AxRole::TextArea
+        | AxRole::StaticText
+        | AxRole::Other
+        | AxRole::Window
+        | AxRole::Application => match subrole {
+            Some("AXSecureTextField") => FieldAccess::Secure,
+            Some(_) | None => FieldAccess::Read,
+        },
+    }
+}
+
+/// Refuse a CFString convert when the UTF-8 ceiling exceeds remaining budget.
+/// Callers must not allocate when this returns None.
+pub(crate) fn convert_buffer_len(cap: usize, remaining: usize) -> Option<usize> {
+    (cap <= remaining).then_some(cap.saturating_add(1))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -656,6 +691,44 @@ mod tests {
     }
 
     #[test]
+    fn text_field_missing_subrole_is_not_read() {
+        assert_eq!(
+            classify_field_access(AxRole::TextField, None),
+            FieldAccess::Suppress
+        );
+        assert_eq!(
+            classify_field_access(AxRole::TextField, Some("AXSecureTextField")),
+            FieldAccess::Secure
+        );
+        assert_eq!(
+            classify_field_access(AxRole::TextField, Some("AXSearchField")),
+            FieldAccess::Read
+        );
+        assert_eq!(
+            classify_field_access(AxRole::TextArea, None),
+            FieldAccess::Read
+        );
+        assert_eq!(
+            classify_field_access(AxRole::StaticText, None),
+            FieldAccess::Read
+        );
+    }
+
+    #[test]
+    fn convert_budget_rejects_before_alloc() {
+        let sixteen_mib = 16 * 1024 * 1024;
+        let utf8_worst = sixteen_mib.saturating_mul(3);
+        assert!(convert_buffer_len(utf8_worst, MAX_APPROVED_UTF8).is_none());
+        assert!(convert_buffer_len(MAX_APPROVED_UTF8 + 1, MAX_APPROVED_UTF8).is_none());
+        assert_eq!(
+            convert_buffer_len(MAX_APPROVED_UTF8, MAX_APPROVED_UTF8),
+            Some(MAX_APPROVED_UTF8 + 1)
+        );
+        assert_eq!(convert_buffer_len(16, 32), Some(17));
+        assert!(convert_buffer_len(1, 0).is_none());
+    }
+
+    #[test]
     fn linux_host_marks_macos_ax_not_run() {
         let status = macos_ax_status();
         assert_eq!(status["api"], "AXUIElement");
@@ -682,6 +755,20 @@ mod tests {
                 status["macos_ax"] == "NOT_RUN" || status["macos_ax"] == "trusted",
                 "{status}"
             );
+            return;
+        }
+        assert_eq!(status["macos_ax"], "trusted");
+        let target = AxTarget {
+            bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
+            process_instance_id: std::env::var("FATFISH_LIVE_AX_PID").expect("live pid"),
+            window_token: std::env::var("FATFISH_LIVE_AX_WINDOW").expect("live window"),
+        };
+        let mut ax = LiveAx::macos();
+        match ax.acquire(&target, 0) {
+            Ok(_) | Err(BoundAcquireError::Empty) | Err(BoundAcquireError::SecureOnly) => {
+                assert_eq!(ax.acquire_count(), 1);
+            }
+            other => panic!("did not acquire bound TextEdit window: {other:?}"),
         }
     }
 }

@@ -111,48 +111,32 @@ impl LiveAxSlice {
             .runtime
             .sink()
             .search(&session.workspace, CANARY, 10)?;
-        let searched = if live {
-            session
-                .runtime
-                .sink()
-                .inspect(&session.workspace)?
-                .observations
-                == 1
-        } else {
-            first.len() == 1
-                && first[0]
-                    .text
-                    .as_deref()
-                    .is_some_and(|text| text.as_str() == CANARY)
-        };
+        let searched = records_contain(&first, CANARY);
         let forbidden_absent = session
             .runtime
             .sink()
             .search(&session.workspace, FORBIDDEN, 10)?
             .is_empty();
         drop(first);
-        let edited = if live {
-            true
-        } else {
-            if !session.ax.edit_bound_text(&bound_token(), CANARY_EDIT) {
-                return Err("fixture_edit_failed".into());
-            }
-            let CaptureOutcome::Accepted(id) = session.capture()? else {
-                return Err("fixture_edit_not_accepted".into());
-            };
-            if !matches!(
-                session.runtime.complete_accepted(&id),
-                CaptureOutcome::Submitted(_)
-            ) {
-                return Err("fixture_edit_not_committed".into());
-            }
-            session
+        if !live && !session.ax.edit_bound_text(&bound_token(), CANARY_EDIT) {
+            return Err("fixture_edit_failed".into());
+        }
+        let CaptureOutcome::Accepted(id) = session.capture()? else {
+            return Err("fixture_edit_not_accepted".into());
+        };
+        if !matches!(
+            session.runtime.complete_accepted(&id),
+            CaptureOutcome::Submitted(_)
+        ) {
+            return Err("fixture_edit_not_committed".into());
+        }
+        let edited = records_contain(
+            &session
                 .runtime
                 .sink()
-                .search(&session.workspace, CANARY_EDIT, 10)?
-                .len()
-                == 1
-        };
+                .search(&session.workspace, CANARY_EDIT, 10)?,
+            CANARY_EDIT,
+        );
         let CaptureOutcome::Accepted(id) = session.capture()? else {
             return Err("fixture_not_accepted".into());
         };
@@ -203,13 +187,10 @@ impl LiveAxSlice {
         ) {
             return Err("fixture_restart_not_committed".into());
         }
-        let recaptured = live
-            || session
-                .runtime
-                .sink()
-                .search(&workspace, CANARY_EDIT, 10)?
-                .len()
-                == 2;
+        let recaptured = records_contain(
+            &session.runtime.sink().search(&workspace, CANARY_EDIT, 10)?,
+            CANARY_EDIT,
+        );
         drop(session);
         let mut journal = open_existing(cipher, &cleanup.0, key.as_ref())?;
         let affected = journal.preview_forget(&Forget::Source {
@@ -243,11 +224,8 @@ impl LiveAxSlice {
             && recaptured
             && deleted
             && enrollment_remains
-            && if live {
-                committed == 1 && affected >= 1
-            } else {
-                committed == 2 && affected == 3
-            })
+            && committed == 2
+            && affected == 3)
         {
             return Err("live_ax_oracle_failed".into());
         }
@@ -264,9 +242,9 @@ impl LiveAxSlice {
             "source_survived_restart": true,
             "restart_paused": true,
             "restart_recapture": true,
-            "independent_edit_searched": !live,
+            "independent_edit_searched": edited,
             "frontmost_text_absent": true,
-            "keyword_search": true,
+            "keyword_search": searched,
             "accepted_not_visible": true,
             "denials": {
                 "paused": true,
@@ -532,6 +510,28 @@ fn open_existing(cipher: &VerifiedCipher, directory: &Path, key: &[u8]) -> Resul
     Err("journal_writer_already_open".into())
 }
 
+fn texts_contain<I, S>(texts: I, needle: &str) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    texts.into_iter().any(|text| text.as_ref().contains(needle))
+}
+
+fn records_contain(records: &[crate::journal::Record], needle: &str) -> bool {
+    records.iter().any(|record| {
+        record
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains(needle))
+    })
+}
+
+fn canary_and_edit_evidence(canary_texts: &[&str], edit_texts: &[&str]) -> bool {
+    texts_contain(canary_texts.iter().copied(), CANARY)
+        && texts_contain(edit_texts.iter().copied(), CANARY_EDIT)
+}
+
 fn document() -> crate::runtime::ax::AxNode {
     app_tree(
         PID,
@@ -564,6 +564,19 @@ mod tests {
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ))
+    }
+
+    #[test]
+    fn slice_pass_requires_canary_and_independent_edit_hits() {
+        assert!(!canary_and_edit_evidence(&[], &[]));
+        assert!(!canary_and_edit_evidence(&[CANARY], &[]));
+        assert!(!canary_and_edit_evidence(&[], &[CANARY_EDIT]));
+        assert!(!canary_and_edit_evidence(
+            &["committed-without-canary"],
+            &[CANARY_EDIT]
+        ));
+        assert!(!texts_contain(["one observation"], CANARY));
+        assert!(canary_and_edit_evidence(&[CANARY], &[CANARY_EDIT]));
     }
 
     #[test]

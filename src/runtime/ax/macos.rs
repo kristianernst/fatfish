@@ -85,17 +85,25 @@ impl Drop for Cf {
 
 struct Budget {
     deadline: Instant,
+    visited: usize,
+    utf8: usize,
 }
 
 impl Budget {
     fn start() -> Self {
         Self {
             deadline: Instant::now() + Duration::from_nanos(TRAVERSAL_BUDGET_NS),
+            visited: 0,
+            utf8: 0,
         }
     }
 
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline
+    }
+
+    fn remaining_text(&self) -> usize {
+        super::MAX_APPROVED_UTF8.saturating_sub(self.utf8)
     }
 }
 
@@ -128,14 +136,14 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
     let app = Cf::from_owned(unsafe { AXUIElementCreateApplication(pid) } as *const c_void)
         .ok_or(BoundAcquireError::TargetMissing)?;
     set_timeout(app.as_ptr() as *mut c_void);
-    let windows = ax_copy(app.as_ptr() as *mut c_void, "AXWindows")?
+    let mut budget = Budget::start();
+    let windows = ax_copy(app.as_ptr() as *mut c_void, "AXWindows", &budget)?
         .ok_or(BoundAcquireError::TargetMissing)?;
     if cf_type(windows.as_ptr()) != array_type() {
         return Err(BoundAcquireError::UncertainAttribution);
     }
     // SAFETY: windows is a CFArray produced by AXWindows.
     let count = unsafe { CFArrayGetCount(windows.as_ptr()) };
-    let budget = Budget::start();
     let mut matches = Vec::new();
     for index in 0..count {
         if budget.expired() {
@@ -156,7 +164,7 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
         if pid_status != AX_OK || window_pid != pid {
             return Err(BoundAcquireError::UncertainAttribution);
         }
-        let Some(token) = stable_window_token(window_ptr)? else {
+        let Some(token) = stable_window_token(window_ptr, &budget)? else {
             continue;
         };
         if token == target.window_token {
@@ -168,7 +176,14 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
         [] => return Err(BoundAcquireError::TargetMissing),
         _ => return Err(BoundAcquireError::UncertainAttribution),
     };
-    let mut node = copy_element(window_ptr, pid, &bundle, &target.window_token, 0, &budget)?;
+    let mut node = copy_element(
+        window_ptr,
+        pid,
+        &bundle,
+        &target.window_token,
+        0,
+        &mut budget,
+    )?;
     node.role = AxRole::Window;
     node.pid = pid;
     node.bundle_id = bundle;
@@ -176,8 +191,11 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
     Ok(node)
 }
 
-fn stable_window_token(window: *mut c_void) -> Result<Option<String>, BoundAcquireError> {
-    match string_attr(window, "AXIdentifier")? {
+fn stable_window_token(
+    window: *mut c_void,
+    budget: &Budget,
+) -> Result<Option<String>, BoundAcquireError> {
+    match string_attr(window, "AXIdentifier", super::MAX_ATTR_UTF8, budget)? {
         Some(token) if !token.is_empty() => Ok(Some(token)),
         Some(_) | None => Ok(None),
     }
@@ -189,16 +207,21 @@ fn copy_element(
     bundle: &str,
     token: &str,
     depth: usize,
-    budget: &Budget,
+    budget: &mut Budget,
 ) -> Result<AxNode, BoundAcquireError> {
     if budget.expired() {
         return Err(BoundAcquireError::Timeout);
     }
+    if budget.visited >= super::MAX_VISITED_NODES {
+        return Ok(stub(AxRole::Other, pid, bundle, token));
+    }
+    budget.visited += 1;
     set_timeout(element);
     if depth > super::MAX_DEPTH {
         return Ok(stub(AxRole::Other, pid, bundle, token));
     }
-    let role_name = string_attr(element, "AXRole")?.unwrap_or_default();
+    let role_name =
+        string_attr(element, "AXRole", super::MAX_ATTR_UTF8, budget)?.unwrap_or_default();
     let role = match role_name.as_str() {
         "AXWindow" => AxRole::Window,
         "AXTextArea" => AxRole::TextArea,
@@ -208,20 +231,27 @@ fn copy_element(
         "AXApplication" => AxRole::Application,
         _ => AxRole::Other,
     };
-    let secure = role == AxRole::SecureTextField || subrole_secure(element, role)?;
-    let text = if secure {
-        None
-    } else if matches!(
-        role,
-        AxRole::TextArea | AxRole::TextField | AxRole::StaticText
-    ) {
-        string_attr(element, "AXValue")?
+    let subrole = string_attr(element, "AXSubrole", super::MAX_ATTR_UTF8, budget)?;
+    let access = super::classify_field_access(role, subrole.as_deref());
+    let secure = role == AxRole::SecureTextField || access == super::FieldAccess::Secure;
+    let text = if access == super::FieldAccess::Read
+        && matches!(
+            role,
+            AxRole::TextArea | AxRole::TextField | AxRole::StaticText
+        ) {
+        match string_attr(element, "AXValue", budget.remaining_text(), budget)? {
+            Some(value) => {
+                budget.utf8 = budget.utf8.saturating_add(value.len());
+                Some(value)
+            }
+            None => None,
+        }
     } else {
         None
     };
     let mut children = Vec::new();
     if !secure
-        && let Some(array) = ax_copy(element, "AXChildren")?
+        && let Some(array) = ax_copy(element, "AXChildren", budget)?
         && cf_type(array.as_ptr()) == array_type()
     {
         // SAFETY: array is a CFArray from AXChildren.
@@ -230,7 +260,7 @@ fn copy_element(
             if budget.expired() {
                 return Err(BoundAcquireError::Timeout);
             }
-            if children.len() + 1 > super::MAX_VISITED_NODES {
+            if budget.visited >= super::MAX_VISITED_NODES {
                 break;
             }
             // SAFETY: child pointer is borrowed from the AXChildren array.
@@ -254,20 +284,6 @@ fn copy_element(
     })
 }
 
-fn subrole_secure(element: *mut c_void, role: AxRole) -> Result<bool, BoundAcquireError> {
-    if !matches!(
-        role,
-        AxRole::TextArea | AxRole::TextField | AxRole::StaticText | AxRole::Other
-    ) {
-        return Ok(false);
-    }
-    match string_attr(element, "AXSubrole") {
-        Ok(Some(subrole)) => Ok(subrole == "AXSecureTextField"),
-        Ok(None) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 fn stub(role: AxRole, pid: i32, bundle: &str, token: &str) -> AxNode {
     AxNode {
         role,
@@ -289,7 +305,14 @@ fn set_timeout(element: *mut c_void) {
     }
 }
 
-fn ax_copy(element: *mut c_void, name: &str) -> Result<Option<Cf>, BoundAcquireError> {
+fn ax_copy(
+    element: *mut c_void,
+    name: &str,
+    budget: &Budget,
+) -> Result<Option<Cf>, BoundAcquireError> {
+    if budget.expired() {
+        return Err(BoundAcquireError::Timeout);
+    }
     set_timeout(element);
     let key = cfstring(name).ok_or(BoundAcquireError::UncertainAttribution)?;
     let mut value = ptr::null();
@@ -304,9 +327,14 @@ fn ax_copy(element: *mut c_void, name: &str) -> Result<Option<Cf>, BoundAcquireE
     }
 }
 
-fn string_attr(element: *mut c_void, name: &str) -> Result<Option<String>, BoundAcquireError> {
-    match ax_copy(element, name)? {
-        Some(value) => Ok(cfstring_owned(value.as_ptr())),
+fn string_attr(
+    element: *mut c_void,
+    name: &str,
+    remaining: usize,
+    budget: &Budget,
+) -> Result<Option<String>, BoundAcquireError> {
+    match ax_copy(element, name, budget)? {
+        Some(value) => Ok(cfstring_owned(value.as_ptr(), remaining)),
         None => Ok(None),
     }
 }
@@ -319,7 +347,7 @@ fn cfstring(name: &str) -> Option<Cf> {
     )
 }
 
-fn cfstring_owned(ptr: *const c_void) -> Option<String> {
+fn cfstring_owned(ptr: *const c_void, remaining: usize) -> Option<String> {
     if ptr.is_null() || cf_type(ptr) != string_type() {
         return None;
     }
@@ -333,7 +361,8 @@ fn cfstring_owned(ptr: *const c_void) -> Option<String> {
     if cap <= 0 {
         return Some(String::new());
     }
-    let mut buf = vec![0u8; cap as usize + 1];
+    let n = super::convert_buffer_len(cap as usize, remaining)?;
+    let mut buf = vec![0u8; n];
     // SAFETY: buffer is a writable C string destination for this CFString.
     let ok = unsafe {
         CFStringGetCString(
@@ -391,5 +420,5 @@ fn bundle_id_for_pid(pid: i32) -> Option<String> {
         Cf::from_owned(unsafe { CFBundleCreate(ptr::null(), url.as_ptr()) } as *const c_void)?;
     // SAFETY: identifier is borrowed from the bundle; not released here.
     let ident = unsafe { CFBundleGetIdentifier(bundle.as_ptr()) };
-    cfstring_owned(ident)
+    cfstring_owned(ident, super::MAX_ATTR_UTF8)
 }
