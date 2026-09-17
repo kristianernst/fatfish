@@ -2,11 +2,16 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use crate::owner::RehearsalConfig;
-use crate::runtime::ax::{AxTarget, LiveAx, parse_process_bind};
+use crate::runtime::ax::{AxTarget, BoundAcquireError, LiveAx, parse_process_bind};
+
+#[cfg(test)]
+type WindowPoll = dyn Fn() -> Result<Option<(AxTarget, LiveAx)>, BoundAcquireError>;
 
 enum State {
     #[cfg(target_os = "macos")]
     Waiting(crate::runtime::ax::NewWindowEnrollment),
+    #[cfg(test)]
+    ScriptedWaiting(Box<WindowPoll>),
     Ready(AxTarget, LiveAx),
 }
 
@@ -34,6 +39,8 @@ impl Selection {
             State::Ready(target, ax) => (target, ax),
             #[cfg(target_os = "macos")]
             State::Waiting(_) => return Err("selection_not_ready"),
+            #[cfg(test)]
+            State::ScriptedWaiting(_) => return Err("selection_not_ready"),
         };
         ax.validate_target(&target)
             .map_err(|_| "selection_binding_lost")?;
@@ -104,31 +111,40 @@ pub extern "C" fn ff_owner_ax_select_begin(
     0
 }
 
-#[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn ff_owner_ax_select_poll(epoch: u64) -> i32 {
+    poll(epoch, Instant::now)
+}
+
+fn poll(epoch: u64, now: impl Fn() -> Instant) -> i32 {
     let Some(mut selection) = PENDING.with(|slot| slot.borrow_mut().take()) else {
         return blocked("selection_missing");
     };
     if epoch != crate::ff_epoch() {
         return blocked("selection_session_changed");
     }
-    if let Err(reason) = selection.check(epoch, Instant::now()) {
+    if let Err(reason) = selection.check(epoch, now()) {
         return blocked(reason);
     }
-    match &selection.state {
-        State::Waiting(waiting) => match waiting.poll() {
-            Ok(Some((target, ax))) => selection.state = State::Ready(target, ax),
-            Ok(None) => (),
-            Err(_) => return blocked("selection_binding_unavailable_or_ambiguous"),
-        },
+    let attempt = match &selection.state {
+        #[cfg(target_os = "macos")]
+        State::Waiting(waiting) => Some(waiting.poll()),
+        #[cfg(test)]
+        State::ScriptedWaiting(attempt) => Some(attempt()),
         State::Ready(target, ax) => {
             if ax.validate_target(target).is_err() {
                 return blocked("selection_binding_lost");
             }
+            None
         }
+    };
+    match attempt {
+        Some(Ok(Some((target, ax)))) => selection.state = State::Ready(target, ax),
+        // Retry only complete, unbound attempts against the original baseline.
+        Some(Ok(None) | Err(BoundAcquireError::Timeout)) | None => (),
+        Some(Err(_)) => return blocked("selection_binding_unavailable_or_ambiguous"),
     }
-    if let Err(reason) = selection.check(crate::ff_epoch(), Instant::now()) {
+    if let Err(reason) = selection.check(crate::ff_epoch(), now()) {
         return blocked(reason);
     }
     let ready = matches!(selection.state, State::Ready(..));
@@ -176,6 +192,8 @@ pub unsafe extern "C" fn ff_owner_ax_new_open(
 mod tests {
     use super::*;
     use crate::runtime::ax::{FIRST_SUPPORTED_BUNDLE, app_tree, text_area};
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::time::Duration;
 
     fn ready(deadline: Instant) -> Selection {
@@ -197,6 +215,155 @@ mod tests {
         }
     }
 
+    fn waiting(
+        deadline: Instant,
+        attempt: impl Fn() -> Result<Option<(AxTarget, LiveAx)>, BoundAcquireError> + 'static,
+    ) {
+        PENDING.with(|slot| {
+            *slot.borrow_mut() = Some(Selection {
+                epoch: crate::ff_epoch(),
+                deadline,
+                seconds: 60,
+                state: State::ScriptedWaiting(Box::new(attempt)),
+            });
+        });
+    }
+
+    fn assert_open_denied_without_journal(name: &str) {
+        let directory =
+            std::env::temp_dir().join(format!("fatfish-selection-{name}-{}", std::process::id()));
+        assert!(!directory.exists());
+        let path = std::ffi::CString::new(directory.to_str().unwrap()).unwrap();
+        let library = std::ffi::CString::new("/fatfish/must-not-load.dylib").unwrap();
+        assert_eq!(
+            // SAFETY: paths and the synthetic key are live for this call.
+            unsafe {
+                ff_owner_ax_new_open(
+                    library.as_ptr(),
+                    path.as_ptr(),
+                    [74u8; 32].as_ptr(),
+                    true,
+                    crate::ff_epoch(),
+                )
+            },
+            2
+        );
+        assert!(PENDING.with(|slot| slot.borrow().is_none()));
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn waiting_timeout_preserves_baseline_deadline_and_epoch_until_binding() {
+        let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
+        let epoch = crate::ff_epoch();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(60);
+        let calls = Rc::new(Cell::new(0));
+        let attempt_calls = calls.clone();
+        let baseline = Rc::new(vec![1, 2]);
+        let held_baseline = Rc::downgrade(&baseline);
+        waiting(deadline, move || {
+            assert_eq!(*baseline, [1, 2]);
+            let call = attempt_calls.get() + 1;
+            attempt_calls.set(call);
+            match call {
+                1 => Err(BoundAcquireError::Timeout),
+                2 => Ok(None),
+                3 => match ready(deadline).state {
+                    State::Ready(target, ax) => Ok(Some((target, ax))),
+                    _ => unreachable!(),
+                },
+                _ => panic!("binding must not retry selection"),
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(poll(epoch, || now), 1);
+            PENDING.with(|slot| {
+                let pending = slot.borrow();
+                let selection = pending.as_ref().unwrap();
+                assert_eq!(selection.epoch, epoch);
+                assert_eq!(selection.deadline, deadline);
+                assert!(matches!(selection.state, State::ScriptedWaiting(_)));
+            });
+            assert!(held_baseline.upgrade().is_some());
+        }
+        assert_eq!(ff_owner_ax_select_poll(epoch), 0);
+        assert_eq!(ff_owner_ax_select_poll(epoch), 0);
+        assert_eq!(calls.get(), 3);
+        assert!(held_baseline.upgrade().is_none());
+        PENDING.with(|slot| {
+            let selection = slot.borrow_mut().take().unwrap();
+            let (_, ax) = selection.consume(epoch, now).unwrap();
+            assert_eq!(ax.acquire_count(), 0);
+        });
+    }
+
+    #[test]
+    fn waiting_timeout_does_not_permit_journal_open() {
+        let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
+        waiting(Instant::now() + Duration::from_secs(60), || {
+            Err(BoundAcquireError::Timeout)
+        });
+        assert_eq!(ff_owner_ax_select_poll(crate::ff_epoch()), 1);
+        assert_open_denied_without_journal("retry-unbound");
+    }
+
+    #[test]
+    fn timed_out_attempt_is_discarded_on_original_deadline_or_session_change() {
+        let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
+        for change_session in [false, true] {
+            let epoch = crate::ff_epoch();
+            let now = Instant::now();
+            let deadline = now + Duration::from_secs(60);
+            let clock = Rc::new(Cell::new(now));
+            let attempt_clock = clock.clone();
+            let calls = Rc::new(Cell::new(0));
+            let attempt_calls = calls.clone();
+            waiting(deadline, move || {
+                attempt_calls.set(attempt_calls.get() + 1);
+                if change_session {
+                    crate::ff_session_event(8);
+                } else {
+                    attempt_clock.set(deadline);
+                }
+                Err(BoundAcquireError::Timeout)
+            });
+            assert_eq!(poll(epoch, || clock.get()), 2);
+            assert_eq!(calls.get(), 1);
+            assert!(PENDING.with(|slot| slot.borrow().is_none()));
+            assert_eq!(ff_owner_ax_select_poll(crate::ff_epoch()), 2);
+            assert_open_denied_without_journal("retry-invalidated");
+        }
+    }
+
+    #[test]
+    fn non_timeout_selection_errors_and_lost_ready_binding_are_terminal() {
+        let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
+        for error in [
+            BoundAcquireError::UncertainAttribution,
+            BoundAcquireError::TargetMissing,
+            BoundAcquireError::Untrusted,
+            BoundAcquireError::CircuitOpen,
+            BoundAcquireError::Busy,
+            BoundAcquireError::PlatformUnavailable,
+            BoundAcquireError::SecureOnly,
+            BoundAcquireError::Empty,
+        ] {
+            waiting(Instant::now() + Duration::from_secs(60), move || Err(error));
+            assert_eq!(ff_owner_ax_select_poll(crate::ff_epoch()), 2);
+            assert!(PENDING.with(|slot| slot.borrow().is_none()));
+        }
+        let mut selection = ready(Instant::now() + Duration::from_secs(60));
+        selection.epoch = crate::ff_epoch();
+        match &mut selection.state {
+            State::Ready(target, _) => target.process_instance_id = "74002:1".into(),
+            _ => unreachable!(),
+        }
+        PENDING.with(|slot| *slot.borrow_mut() = Some(selection));
+        assert_eq!(ff_owner_ax_select_poll(crate::ff_epoch()), 2);
+        assert_open_denied_without_journal("retry-terminal");
+    }
+
     #[test]
     fn selected_window_requires_current_epoch_deadline_and_process() {
         let now = Instant::now();
@@ -210,6 +377,7 @@ mod tests {
             State::Ready(target, _) => target.process_instance_id = "74002:1".into(),
             #[cfg(target_os = "macos")]
             State::Waiting(_) => unreachable!(),
+            State::ScriptedWaiting(_) => unreachable!(),
         }
         assert_eq!(
             selection.consume(74, now).err(),
