@@ -458,6 +458,10 @@ mod tests {
         let mut runtime =
             CaptureRuntime::with_sink(PolicyAuthority::new(ManualClock::new(0)), TestSink::new());
         runtime.adapter_mut().set_resolved(identity.clone());
+        assert_eq!(
+            runtime.sink().paused_flag(),
+            Some(runtime.gate().policy_epoch())
+        );
         assert_eq!(runtime.resume(), Err(DenyReason::SessionUnverified));
         assert!(matches!(
             runtime.capture(&source(), &identity, Want::Text),

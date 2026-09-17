@@ -99,11 +99,68 @@ fn an_unpaused_store_does_not_open_a_closed_gate() {
     let identity = notes("w1");
     let mut runtime = CaptureRuntime::with_sink(ScriptedGate::closed(), TestSink::new());
     runtime.adapter_mut().set_resolved(identity.clone());
+    let epoch = runtime.gate().policy_epoch();
+    assert_eq!(runtime.sink().paused_flag(), Some(epoch));
+    assert_eq!(runtime.poll_pause(), PausePoll::Acknowledged { epoch });
     assert!(matches!(
         runtime.capture(&source(), &identity, Want::Text),
         CaptureOutcome::Denied(DenyReason::Paused)
     ));
     assert_eq!(runtime.adapter().acquire_count(), 0);
+}
+
+#[test]
+fn initial_paused_gate_drains_a_stalled_sink_before_ack() {
+    let identity = notes("w1");
+    let mut live = ready(&identity);
+    live.sink_mut().stall(true);
+    assert!(matches!(
+        live.capture(&source(), &identity, Want::Text),
+        CaptureOutcome::Accepted(_)
+    ));
+    let bytes = live.accounts().reserved_bytes;
+    assert!(bytes > 0);
+    let sink = std::mem::replace(live.sink_mut(), TestSink::new());
+    assert!(sink.paused_flag().is_none());
+
+    let mut runtime = CaptureRuntime::with_sink(ScriptedGate::closed(), sink);
+    let epoch = runtime.gate().policy_epoch();
+    assert_eq!(runtime.poll_pause(), PausePoll::Pending { epoch });
+    assert!(runtime.sink().paused_flag().is_none());
+    assert_eq!(runtime.accounts().reserved_bytes, bytes);
+    assert_eq!(runtime.begin_pause(), epoch);
+    assert_eq!(runtime.poll_pause(), PausePoll::Pending { epoch });
+
+    runtime.sink_mut().release_stall();
+    assert_eq!(runtime.poll_pause(), PausePoll::Acknowledged { epoch });
+    assert_eq!(runtime.sink().paused_flag(), Some(epoch));
+    assert_eq!(runtime.accounts().reserved_bytes, 0);
+    assert_eq!(runtime.sink().revoked_count(), 1);
+    assert!(runtime.sink().is_empty());
+}
+
+#[test]
+fn initial_paused_gate_does_not_ack_if_persist_fails() {
+    let mut sink = TestSink::new();
+    sink.fail_pause_persist();
+    let mut runtime = CaptureRuntime::with_sink(ScriptedGate::closed(), sink);
+    let epoch = runtime.gate().policy_epoch();
+    assert_eq!(
+        runtime.poll_pause(),
+        PausePoll::Failed {
+            epoch,
+            reason: PauseFailure::SinkFailed,
+        }
+    );
+    assert!(runtime.sink().paused_flag().is_none());
+    assert_eq!(runtime.begin_pause(), epoch);
+    assert_eq!(
+        runtime.poll_pause(),
+        PausePoll::Failed {
+            epoch,
+            reason: PauseFailure::SinkFailed,
+        }
+    );
 }
 
 #[test]

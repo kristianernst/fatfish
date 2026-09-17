@@ -203,8 +203,18 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
                 PauseState::Acknowledged { epoch }
             }
         } else if gate.paused() {
-            PauseState::Acknowledged {
-                epoch: gate.policy_epoch(),
+            // Admission is already closed. Ack only after revoke, quiesce, persist.
+            let epoch = gate.policy_epoch();
+            sink.request_revoke_at_or_below(epoch);
+            if !sink.quiesced(epoch) {
+                PauseState::Draining { epoch }
+            } else if sink.persist_pause(epoch).is_err() {
+                PauseState::Failed {
+                    epoch,
+                    reason: PauseFailure::SinkFailed,
+                }
+            } else {
+                PauseState::Acknowledged { epoch }
             }
         } else {
             PauseState::Running
