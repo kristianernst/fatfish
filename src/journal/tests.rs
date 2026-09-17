@@ -15,15 +15,15 @@ fn cloexec_inherited(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: only sets FD_CLOEXEC on already-open fds before exec.
+        // SAFETY: mark every inherited fd CLOEXEC so a lock-probe child cannot
+        // keep another test's writer.lock OFD (flock stays held after Drop).
         unsafe {
             cmd.pre_exec(|| {
-                for fd in 3..1024 {
-                    let flags = libc::fcntl(fd, libc::F_GETFD);
-                    if flags >= 0 {
-                        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-                    }
-                }
+                let _ = libc::close_range(
+                    3,
+                    libc::c_uint::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+                );
                 Ok(())
             });
         }
