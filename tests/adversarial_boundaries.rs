@@ -43,7 +43,7 @@ fn source() -> SourceId {
     SourceId::parse(SOURCE).unwrap()
 }
 
-fn ready<'c>(clock: &'c ManualClock) -> PolicyAuthority<&'c ManualClock> {
+fn ready(clock: &ManualClock) -> PolicyAuthority<&ManualClock> {
     let mut authority = PolicyAuthority::new(clock);
     authority.activate_policy(&grant()).unwrap();
     authority.verify_session();
