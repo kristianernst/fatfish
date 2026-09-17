@@ -202,6 +202,10 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
             } else {
                 PauseState::Acknowledged { epoch }
             }
+        } else if gate.paused() {
+            PauseState::Acknowledged {
+                epoch: gate.policy_epoch(),
+            }
         } else {
             PauseState::Running
         };

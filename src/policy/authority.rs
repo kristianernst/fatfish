@@ -468,6 +468,12 @@ impl<C: Clock> super::gate::Gate for PolicyAuthority<C> {
     fn resume(&mut self) -> Result<(), DenyReason> {
         PolicyAuthority::resume(self)
     }
+    fn paused(&self) -> bool {
+        self.paused
+    }
+    fn policy_epoch(&self) -> PolicyEpoch {
+        PolicyAuthority::policy_epoch(self)
+    }
     fn session_verified(&self) -> bool {
         PolicyAuthority::session_verified(self)
     }

@@ -15,6 +15,8 @@ pub trait Gate {
     fn recheck(&self, source: &SourceId, epochs: Epochs) -> Result<(), DenyReason>;
     fn pause(&mut self) -> PolicyEpoch;
     fn resume(&mut self) -> Result<(), DenyReason>;
+    fn paused(&self) -> bool;
+    fn policy_epoch(&self) -> PolicyEpoch;
     fn session_verified(&self) -> bool;
     fn now_ns(&self) -> u64;
 }

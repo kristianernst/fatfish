@@ -307,6 +307,12 @@ impl super::gate::Gate for ScriptedGate {
     fn resume(&mut self) -> Result<(), DenyReason> {
         ScriptedGate::resume(self)
     }
+    fn paused(&self) -> bool {
+        self.paused
+    }
+    fn policy_epoch(&self) -> PolicyEpoch {
+        ScriptedGate::policy_epoch(self)
+    }
     fn session_verified(&self) -> bool {
         ScriptedGate::session_verified(self)
     }

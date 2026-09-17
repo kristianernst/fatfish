@@ -403,6 +403,12 @@ mod tests {
         runtime.adapter_mut().set_resolved(identity.clone());
         assert!(matches!(
             runtime.capture(&source(), &identity, Want::Text),
+            CaptureOutcome::Denied(DenyReason::Paused)
+        ));
+        runtime.gate_mut().verify_session();
+        runtime.resume().unwrap();
+        assert!(matches!(
+            runtime.capture(&source(), &identity, Want::Text),
             CaptureOutcome::Denied(DenyReason::NoActivePolicy)
         ));
         assert_eq!(runtime.adapter().acquire_count(), 0);
@@ -418,6 +424,8 @@ mod tests {
             .unwrap();
         let mut runtime = CaptureRuntime::with_sink(authority, TestSink::new());
         runtime.adapter_mut().set_resolved(identity.clone());
+        runtime.gate_mut().verify_session();
+        runtime.resume().unwrap();
         assert!(matches!(
             runtime.capture(&source(), &identity, Want::Text),
             CaptureOutcome::Denied(DenyReason::CaptureDisabled)
@@ -442,6 +450,25 @@ mod tests {
         runtime.adapter_mut().set_resolved(identity.clone());
         runtime.adapter_mut().set_payload(approved_text(CANARY));
         runtime
+    }
+
+    #[test]
+    fn live_runtime_honors_initial_authority_pause() {
+        let identity = Session::native(BUNDLE);
+        let mut runtime =
+            CaptureRuntime::with_sink(PolicyAuthority::new(ManualClock::new(0)), TestSink::new());
+        runtime.adapter_mut().set_resolved(identity.clone());
+        assert_eq!(runtime.resume(), Err(DenyReason::SessionUnverified));
+        assert!(matches!(
+            runtime.capture(&source(), &identity, Want::Text),
+            CaptureOutcome::Denied(DenyReason::Paused)
+        ));
+        runtime.gate_mut().verify_session();
+        runtime.resume().unwrap();
+        assert!(matches!(
+            runtime.capture(&source(), &identity, Want::Text),
+            CaptureOutcome::Denied(DenyReason::NoActivePolicy)
+        ));
     }
 
     #[test]

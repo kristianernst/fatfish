@@ -40,7 +40,7 @@ fn a_fresh_gate_never_reaches_the_adapter() {
     runtime.adapter_mut().set_resolved(identity.clone());
 
     match runtime.capture(&source(), &identity, Want::Text) {
-        CaptureOutcome::Denied(DenyReason::NoActivePolicy) => {}
+        CaptureOutcome::Denied(DenyReason::Paused) => {}
         other => panic!("{other:?}"),
     }
     assert_eq!(runtime.adapter().acquire_count(), 0);

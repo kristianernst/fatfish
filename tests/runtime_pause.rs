@@ -101,7 +101,7 @@ fn an_unpaused_store_does_not_open_a_closed_gate() {
     runtime.adapter_mut().set_resolved(identity.clone());
     assert!(matches!(
         runtime.capture(&source(), &identity, Want::Text),
-        CaptureOutcome::Denied(DenyReason::NoActivePolicy)
+        CaptureOutcome::Denied(DenyReason::Paused)
     ));
     assert_eq!(runtime.adapter().acquire_count(), 0);
 }
