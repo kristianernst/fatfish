@@ -140,17 +140,17 @@ fn memory_hooks(doc: &Doc) -> Result<Value, String> {
     let paused = matches!(runtime.poll_pause(), PausePoll::Acknowledged { .. });
     let pause_revoked = revoke(&mut runtime, &id);
     runtime.gate_mut().verify_session();
-    let restart = runtime.resume().is_ok();
+    let resume = runtime.resume().is_ok();
     let recapture = matches!(
         capture(&mut runtime, ax.as_mut(), doc)?,
         CaptureOutcome::Submitted(_) | CaptureOutcome::Accepted(_)
     );
-    if revoked && paused && pause_revoked && restart && recapture {
+    if revoked && paused && pause_revoked && resume && recapture {
         Ok(json!({
             "pause": true,
             "revoke": true,
             "pause_revoked": true,
-            "restart": true,
+            "resume": true,
             "forget": "Journal::forget"
         }))
     } else {
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(paths[1]["live_ax"], false);
         assert_eq!(paths[1]["tree"]["independent_edit"], true);
         assert_eq!(paths[0]["hooks"]["pause"], true);
-        assert_eq!(paths[0]["hooks"]["restart"], true);
+        assert_eq!(paths[0]["hooks"]["resume"], true);
         crate::Report::emit(report);
     }
 
@@ -331,6 +331,7 @@ mod tests {
         let mut doc = documents(&macos).unwrap().remove(0);
         doc.acquisition_type = Acquisition::LiveAx;
         doc.live_ax = true;
-        assert_eq!(honesty(&doc, &macos).unwrap_err(), "live_ax_not_proven");
+        let untrusted = json!({"macos_ax": "NOT_RUN", "reason": "host_not_macos"});
+        assert_eq!(honesty(&doc, &untrusted).unwrap_err(), "live_ax_not_proven");
     }
 }
