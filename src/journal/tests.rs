@@ -50,6 +50,44 @@ fn keyed_native_fixture_creates_reopens_and_preserves_existing_store() {
     );
 }
 
+#[test]
+fn persist_policy_survives_reopen_and_refuses_unactivatable_documents() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.create();
+    assert_eq!(
+        journal.approved_policy().unwrap(),
+        r#"{"capture_enabled":false}"#
+    );
+    assert!(
+        journal
+            .persist_policy(r#"{"capture_enabled":false}"#)
+            .is_err()
+    );
+    assert!(
+        journal
+            .persist_policy(
+                r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"x","workspace_id":"personal","selector":{"kind":"native_app","bundle_id":"com.apple.Terminal"},"text":true}]}"#
+            )
+            .is_err()
+    );
+    let grant = json!({
+        "schema_version": 1,
+        "capture_enabled": true,
+        "grants": [{
+            "id": "enrolled-notes-text",
+            "workspace_id": "personal",
+            "selector": {"kind": "native_app", "bundle_id": "com.fixture.notes"},
+            "text": true
+        }]
+    })
+    .to_string();
+    journal.persist_policy(&grant).unwrap();
+    drop(journal);
+    let journal = fixture.reopen();
+    assert_eq!(journal.approved_policy().unwrap(), grant);
+    assert!(journal.is_paused());
+}
+
 struct Fixture {
     directory: PathBuf,
     cipher: VerifiedCipher,
