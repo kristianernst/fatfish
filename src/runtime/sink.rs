@@ -16,6 +16,7 @@ use zeroize::Zeroize;
 
 pub const TEXT_ENCODING: &str = "approved-text-json";
 pub const TEXT_PROJECTION: &str = "synthetic-text/1";
+pub const AX_TEXT_PROJECTION: &str = "ax-text/1";
 pub const IMAGE_ENCODING: &str = "image/png";
 pub const IMAGE_PROJECTION: &str = "synthetic-png/1";
 pub const SYNTHETIC_DEVICE: &str = "00000000-0000-4000-8000-000000000001";
@@ -41,6 +42,7 @@ pub struct Submission {
     pub monotonic_end_ns: u64,
     pub bytes: Vec<u8>,
     pub image: bool,
+    pub limits_reached: &'static [&'static str],
 }
 
 #[derive(Debug, Eq, PartialEq)]

@@ -60,6 +60,7 @@ fn runtime_submission() -> Submission {
         monotonic_end_ns: 180_000_000,
         bytes: approved_text("Dansk æøå\n日本語\n👩‍💻"),
         image: false,
+        limits_reached: &[],
     }
 }
 
@@ -456,6 +457,18 @@ fn runtime_projection_copies_native_provenance_and_rejects_missing_adapter_metad
     assert_eq!(
         from_runtime(&submission),
         Err("runtime_projection_unsupported")
+    );
+    submission = runtime_submission();
+    submission.projection_version = AX_TEXT_PROJECTION;
+    submission.limits_reached = &["time"];
+    let ax = from_runtime(&submission).unwrap();
+    assert_eq!(validate_submitted(&ax), Ok(()));
+    assert_eq!(ax["adapter"]["name"], "live-ax");
+    assert_eq!(ax["trigger"], "source_changed");
+    assert_eq!(ax["representations"][0]["quality"]["status"], "truncated");
+    assert_eq!(
+        ax["representations"][0]["editable_state"],
+        "draft_unsubmitted"
     );
 }
 

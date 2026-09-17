@@ -6,10 +6,14 @@ use crate::policy::identity::SourceIdentity;
 use serde_json::json;
 use zeroize::Zeroize;
 
+use super::sink::{AX_TEXT_PROJECTION, TEXT_PROJECTION};
+
 pub struct Candidate {
     pub identity: SourceIdentity,
     bytes: Vec<u8>,
     input_pixels: u64,
+    pub(super) projection: &'static str,
+    pub(super) limits_reached: &'static [&'static str],
 }
 
 pub fn approved_text(text: &str) -> Vec<u8> {
@@ -61,6 +65,22 @@ impl Candidate {
             identity,
             bytes,
             input_pixels,
+            projection: TEXT_PROJECTION,
+            limits_reached: &[],
+        }
+    }
+
+    pub fn ax_text(
+        identity: SourceIdentity,
+        bytes: Vec<u8>,
+        limits_reached: &'static [&'static str],
+    ) -> Self {
+        Self {
+            identity,
+            bytes,
+            input_pixels: 0,
+            projection: AX_TEXT_PROJECTION,
+            limits_reached,
         }
     }
 

@@ -1,0 +1,571 @@
+//! M1.3 live-AX vertical slice: bound AX read → policy → encrypted journal.
+//! FakeAdapter is not the acquisition path. macOS AX is cfg-gated.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::journal::{Forget, Journal};
+use crate::policy::admission::DenyReason;
+use crate::policy::authority::{Permissions, PolicyAuthority};
+use crate::policy::clock::ManualClock;
+use crate::policy::document::CompiledPolicy;
+use crate::policy::identity::SourceIdentity;
+use crate::policy::ids::{GapReason, SourceId, WorkspaceId};
+use crate::runtime::ax::{
+    AxTarget, FIRST_SUPPORTED_BUNDLE, LiveAx, app_tree, macos_ax_status, text_area,
+};
+use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
+use crate::storage::VerifiedCipher;
+
+const BUNDLE: &str = FIRST_SUPPORTED_BUNDLE;
+const CANARY: &str = "m13axcanaryalpha";
+const CANARY_EDIT: &str = "m13axcanarybravo";
+const FORBIDDEN: &str = "m13axforbiddenfrontmost";
+const SOURCE: &str = "00000000-0000-4000-8000-000000000061";
+const PID: i32 = 61003;
+const TOKEN: &str = "w1";
+
+pub struct LiveAxSlice;
+
+impl LiveAxSlice {
+    pub fn exercise(library: &Path, directory: &Path) -> Result<Value, String> {
+        let cipher = VerifiedCipher::load(library)?;
+        Self::exercise_with(&cipher, directory)
+    }
+
+    pub(crate) fn exercise_with(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+    ) -> Result<Value, String> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(key.as_mut_slice()))
+            .map_err(|_| "os_randomness_unavailable")?;
+        let mut session = Session::open(cipher, directory, key.as_ref())?;
+        let cleanup = FixtureDirectory(session.directory.clone());
+        session.expect_denied(&session.notes.clone(), DenyReason::Paused)?;
+        session.runtime.gate_mut().verify_session();
+        session
+            .runtime
+            .resume()
+            .map_err(|_| "fixture_resume_failed")?;
+        session.expect_denied(&session.notes.clone(), DenyReason::NoActivePolicy)?;
+        session.enroll(&Self::grant_window_policy())?;
+        session.expect_denied(&session.notes.clone(), DenyReason::PermissionMissing)?;
+        session.runtime.gate_mut().set_permissions(Permissions {
+            accessibility: true,
+            screen_recording: false,
+        });
+        session.expect_denied_source(
+            &SourceId::parse("00000000-0000-4000-8000-000000000062")
+                .map_err(|_| "fixture_identity")?,
+            &Session::native("com.google.Chrome"),
+            DenyReason::AdapterRouting,
+        )?;
+        session.expect_denied_source(
+            &SourceId::parse("00000000-0000-4000-8000-000000000063")
+                .map_err(|_| "fixture_identity")?,
+            &Session::native("com.apple.Terminal"),
+            DenyReason::HardExcluded,
+        )?;
+        session.expect_denied_source(
+            &SourceId::parse("00000000-0000-4000-8000-000000000064")
+                .map_err(|_| "fixture_identity")?,
+            &Session::native("com.fixture.unknown"),
+            DenyReason::NoGrant,
+        )?;
+        session.expect_denied_source(
+            &session.source.clone(),
+            &Session::window("w2"),
+            DenyReason::NoGrant,
+        )?;
+        session.activate(&Self::deny_policy())?;
+        session.expect_denied(&session.notes.clone(), DenyReason::ExplicitDeny)?;
+        session.activate(&Self::grant_window_policy())?;
+        if session.ax.acquire_count() != 0 {
+            return Err("denied_capture_acquired".into());
+        }
+        let CaptureOutcome::Accepted(id) = session.capture()? else {
+            return Err("fixture_not_accepted".into());
+        };
+        let accepted_not_visible = session
+            .runtime
+            .sink()
+            .inspect(&session.workspace)?
+            .observations
+            == 0;
+        if !matches!(
+            session.runtime.complete_accepted(&id),
+            CaptureOutcome::Submitted(_)
+        ) {
+            return Err("fixture_not_committed".into());
+        }
+        let first = session
+            .runtime
+            .sink()
+            .search(&session.workspace, CANARY, 10)?;
+        let searched = first.len() == 1
+            && first[0]
+                .text
+                .as_deref()
+                .is_some_and(|text| text.as_str() == CANARY);
+        let forbidden_absent = session
+            .runtime
+            .sink()
+            .search(&session.workspace, FORBIDDEN, 10)?
+            .is_empty();
+        drop(first);
+        if !session.ax.edit_bound_text(TOKEN, CANARY_EDIT) {
+            return Err("fixture_edit_failed".into());
+        }
+        let CaptureOutcome::Accepted(id) = session.capture()? else {
+            return Err("fixture_edit_not_accepted".into());
+        };
+        if !matches!(
+            session.runtime.complete_accepted(&id),
+            CaptureOutcome::Submitted(_)
+        ) {
+            return Err("fixture_edit_not_committed".into());
+        }
+        let edited = session
+            .runtime
+            .sink()
+            .search(&session.workspace, CANARY_EDIT, 10)?
+            .len()
+            == 1;
+        let CaptureOutcome::Accepted(id) = session.capture()? else {
+            return Err("fixture_not_accepted".into());
+        };
+        session.activate(&Self::empty_policy())?;
+        let revoked = matches!(
+            session.runtime.complete_accepted(&id),
+            CaptureOutcome::Gap(GapReason::PolicyExcluded)
+        );
+        session.activate(&Self::grant_window_policy())?;
+        let CaptureOutcome::Accepted(id) = session.capture()? else {
+            return Err("fixture_not_accepted".into());
+        };
+        session.runtime.begin_pause();
+        let paused = matches!(session.runtime.poll_pause(), PausePoll::Acknowledged { .. });
+        let pause_revoked = matches!(
+            session.runtime.complete_accepted(&id),
+            CaptureOutcome::Gap(GapReason::Paused)
+        );
+        let committed = session
+            .runtime
+            .sink()
+            .inspect(&session.workspace)?
+            .observations;
+        let workspace = session.workspace.clone();
+        let source = session.source.clone();
+        let tree = session.ax.tree_root().ok_or("fixture_tree")?;
+        drop(session);
+        let mut session = Session::restore(cipher, &cleanup.0, key.as_ref(), tree)?;
+        let restart_paused = session.runtime.sink().is_paused();
+        let source_survived = session
+            .runtime
+            .sink()
+            .source_registered(&workspace, &source)?;
+        let policy_restored =
+            CompiledPolicy::compile(&session.runtime.sink().approved_policy()?).is_ok();
+        session.expect_denied(&session.notes.clone(), DenyReason::Paused)?;
+        session.runtime.gate_mut().verify_session();
+        session
+            .runtime
+            .resume()
+            .map_err(|_| "fixture_restart_resume_failed")?;
+        let CaptureOutcome::Accepted(id) = session.capture()? else {
+            return Err("fixture_restart_not_accepted".into());
+        };
+        if !matches!(
+            session.runtime.complete_accepted(&id),
+            CaptureOutcome::Submitted(_)
+        ) {
+            return Err("fixture_restart_not_committed".into());
+        }
+        let recaptured = session
+            .runtime
+            .sink()
+            .search(&workspace, CANARY_EDIT, 10)?
+            .len()
+            == 2;
+        drop(session);
+        let mut journal = Journal::open_with(cipher, &cleanup.0, key.as_ref(), false)?;
+        let affected = journal.preview_forget(&Forget::Source {
+            workspace: workspace.clone(),
+            source: source.clone(),
+        })?;
+        journal.forget(
+            &Forget::Source {
+                workspace: workspace.clone(),
+                source: source.clone(),
+            },
+            || Ok(()),
+        )?;
+        let deleted = journal.search(&workspace, CANARY, 10)?.is_empty()
+            && journal.search(&workspace, CANARY_EDIT, 10)?.is_empty();
+        let enrollment_remains = journal.source_registered(&workspace, &source)?;
+        drop(journal);
+        drop(key);
+        fs::remove_dir_all(&cleanup.0).map_err(|_| "fixture_cleanup_failed")?;
+        drop(cleanup);
+        if !(accepted_not_visible
+            && searched
+            && forbidden_absent
+            && edited
+            && revoked
+            && paused
+            && pause_revoked
+            && restart_paused
+            && source_survived
+            && policy_restored
+            && recaptured
+            && deleted
+            && enrollment_remains
+            && committed == 2
+            && affected == 3)
+        {
+            return Err("live_ax_oracle_failed".into());
+        }
+        let macos = macos_ax_status();
+        Ok(json!({
+            "milestone": "M1.3",
+            "kind": "live_ax_native_text",
+            "status": "LIVE_AX_SLICE_PASS",
+            "policy_authority": "live",
+            "adapter": "bound_ax",
+            "writer": "encrypted_journal",
+            "first_supported_app": BUNDLE,
+            "policy_persisted": true,
+            "source_survived_restart": true,
+            "restart_paused": true,
+            "restart_recapture": true,
+            "independent_edit_searched": true,
+            "frontmost_text_absent": true,
+            "keyword_search": true,
+            "accepted_not_visible": true,
+            "denials": {
+                "paused": true,
+                "no_active_policy": true,
+                "permission_missing": true,
+                "adapter_routing": true,
+                "hard_excluded": true,
+                "no_grant": true,
+                "neighbour_window": true,
+                "explicit_deny": true,
+                "acquire_count": 0
+            },
+            "revoked_in_flight": true,
+            "pause_revoked_accepted": true,
+            "committed_before_restart": committed,
+            "forget_affected": affected,
+            "deleted_search_absent": true,
+            "enrollment_remains_after_forget": true,
+            "fixture_removed": true,
+            "capture_enabled": false,
+            "native_gates": "NOT_ESTABLISHED",
+            "physical_lock_sleep_logout_reboot": "NOT_RUN",
+            "macos_ax": macos["macos_ax"],
+            "macos_ax_reason": macos["reason"],
+            "live_ax": false,
+            "live_screencapture": false,
+            "enrolled_app_e2e": "PASS",
+            "release_approved": false
+        }))
+    }
+
+    fn grant_window_policy() -> String {
+        Self::policy(true, true, false, true)
+    }
+
+    fn empty_policy() -> String {
+        Self::policy(true, false, false, false)
+    }
+
+    fn deny_policy() -> String {
+        Self::policy(true, true, true, false)
+    }
+
+    fn policy(capture_enabled: bool, grant: bool, deny: bool, window: bool) -> String {
+        json!({
+            "schema_version": 1,
+            "capture_enabled": capture_enabled,
+            "grants": if grant {
+                json!([{
+                    "id": "live-ax-textedit",
+                    "workspace_id": "personal",
+                    "selector": if window {
+                        json!({"kind": "native_window", "bundle_id": BUNDLE, "window_token": TOKEN})
+                    } else {
+                        json!({"kind": "native_app", "bundle_id": BUNDLE})
+                    },
+                    "text": true
+                }])
+            } else {
+                json!([])
+            },
+            "denies": if deny {
+                json!([{"kind": "native_app", "bundle_id": BUNDLE}])
+            } else {
+                json!([])
+            }
+        })
+        .to_string()
+    }
+}
+
+struct Session {
+    runtime: CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
+    ax: LiveAx,
+    source: SourceId,
+    notes: SourceIdentity,
+    workspace: WorkspaceId,
+    directory: PathBuf,
+}
+
+impl Session {
+    fn open(cipher: &VerifiedCipher, directory: &Path, key: &[u8]) -> Result<Self, String> {
+        let journal = Journal::open_with(cipher, directory, key, true)?;
+        Self::from_journal(
+            journal,
+            PolicyAuthority::new(ManualClock::new(0)),
+            document(),
+        )
+    }
+
+    fn restore(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+        key: &[u8],
+        tree: crate::runtime::ax::AxNode,
+    ) -> Result<Self, String> {
+        let journal = Journal::open_with(cipher, directory, key, false)?;
+        let mut authority = PolicyAuthority::new(ManualClock::new(0));
+        if let Ok(json) = journal.approved_policy() {
+            let _ = authority.activate_policy(&json);
+        }
+        authority.set_permissions(Permissions {
+            accessibility: true,
+            screen_recording: false,
+        });
+        Self::from_journal(journal, authority, tree)
+    }
+
+    fn from_journal(
+        journal: Journal,
+        authority: PolicyAuthority<ManualClock>,
+        tree: crate::runtime::ax::AxNode,
+    ) -> Result<Self, String> {
+        let workspace = WorkspaceId::parse("personal").map_err(|_| "fixture_identity")?;
+        let source = SourceId::parse(SOURCE).map_err(|_| "fixture_identity")?;
+        let notes = Self::window(TOKEN);
+        let runtime = CaptureRuntime::with_sink(authority, journal);
+        Ok(Self {
+            directory: runtime.sink().directory().to_path_buf(),
+            runtime,
+            ax: LiveAx::tree(tree),
+            source,
+            notes,
+            workspace,
+        })
+    }
+
+    fn enroll(&mut self, policy: &str) -> Result<(), String> {
+        self.runtime.sink_mut().register_source(
+            &self.workspace,
+            &self.source,
+            &json!({
+                "source_id": self.source.as_str(),
+                "kind": "native",
+                "application": {"bundle_id": BUNDLE, "process_instance_id": PID.to_string()},
+                "identity_method": "native_process_window",
+                "source_token": TOKEN,
+                "approved_label": null,
+                "approved_locator": null
+            }),
+        )?;
+        self.activate(policy)
+    }
+
+    fn activate(&mut self, policy: &str) -> Result<(), String> {
+        self.runtime.sink_mut().persist_policy(policy)?;
+        self.runtime
+            .gate_mut()
+            .activate_policy(policy)
+            .map_err(|_| "fixture_policy")?;
+        Ok(())
+    }
+
+    fn capture(&mut self) -> Result<CaptureOutcome, String> {
+        let target = AxTarget::from_identity(&self.notes).ok_or("fixture_identity")?;
+        let now = self.runtime.gate().now_ns();
+        let source = self.source.clone();
+        let notes = self.notes.clone();
+        Ok(self
+            .runtime
+            .capture_authorized(&source, &notes, || self.ax.acquire(&target, now)))
+    }
+
+    fn native(bundle: &str) -> SourceIdentity {
+        SourceIdentity::Native {
+            bundle_id: bundle.into(),
+            process_instance_id: PID.to_string(),
+            window_token: TOKEN.into(),
+        }
+    }
+
+    fn window(token: &str) -> SourceIdentity {
+        SourceIdentity::Native {
+            bundle_id: BUNDLE.into(),
+            process_instance_id: PID.to_string(),
+            window_token: token.into(),
+        }
+    }
+
+    fn expect_denied(
+        &mut self,
+        identity: &SourceIdentity,
+        reason: DenyReason,
+    ) -> Result<(), String> {
+        self.expect_denied_source(&self.source.clone(), identity, reason)
+    }
+
+    fn expect_denied_source(
+        &mut self,
+        source: &SourceId,
+        identity: &SourceIdentity,
+        reason: DenyReason,
+    ) -> Result<(), String> {
+        let before = self.ax.acquire_count();
+        let target = AxTarget::from_identity(identity).ok_or("fixture_identity")?;
+        let now = self.runtime.gate().now_ns();
+        let source = source.clone();
+        let identity = identity.clone();
+        match self
+            .runtime
+            .capture_authorized(&source, &identity, || self.ax.acquire(&target, now))
+        {
+            CaptureOutcome::Denied(actual) if actual == reason => {
+                if self.ax.acquire_count() == before {
+                    Ok(())
+                } else {
+                    Err("denied_capture_acquired".into())
+                }
+            }
+            other => Err(format!("fixture_deny_mismatch:{other:?}")),
+        }
+    }
+}
+
+fn document() -> crate::runtime::ax::AxNode {
+    app_tree(
+        PID,
+        BUNDLE,
+        vec![
+            (TOKEN.into(), false, text_area(CANARY)),
+            ("w2".into(), true, text_area(FORBIDDEN)),
+        ],
+    )
+}
+
+struct FixtureDirectory(PathBuf);
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory(tag: &str) -> PathBuf {
+        fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("fatfish-m13-live-ax-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn live_ax_slice_commits_independent_edits_pauses_and_forgets() {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = directory("e2e");
+        let _ = fs::remove_dir_all(&directory);
+        let report = LiveAxSlice::exercise_with(&cipher, &directory).unwrap();
+        assert_eq!(report["status"], "LIVE_AX_SLICE_PASS");
+        assert_eq!(report["first_supported_app"], FIRST_SUPPORTED_BUNDLE);
+        assert_eq!(report["adapter"], "bound_ax");
+        assert_eq!(report["frontmost_text_absent"], true);
+        assert_eq!(report["independent_edit_searched"], true);
+        assert_eq!(report["physical_lock_sleep_logout_reboot"], "NOT_RUN");
+        assert_eq!(report["live_screencapture"], false);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(report["macos_ax"], "NOT_RUN");
+        assert!(!directory.exists());
+        crate::Report::emit(report);
+    }
+
+    #[test]
+    fn capture_authorized_does_not_acquire_on_policy_deny() {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = directory("deny");
+        let _ = fs::remove_dir_all(&directory);
+        let mut key = Zeroizing::new([0u8; 32]);
+        File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(key.as_mut_slice())
+            .unwrap();
+        let cleanup = FixtureDirectory(directory.clone());
+        let mut session = Session::open(&cipher, &directory, key.as_ref()).unwrap();
+        session.runtime.gate_mut().verify_session();
+        session.runtime.resume().unwrap();
+        session.enroll(&LiveAxSlice::grant_window_policy()).unwrap();
+        session.runtime.gate_mut().set_permissions(Permissions {
+            accessibility: true,
+            screen_recording: false,
+        });
+        session
+            .expect_denied_source(
+                &session.source.clone(),
+                &Session::window("w2"),
+                DenyReason::NoGrant,
+            )
+            .unwrap();
+        assert_eq!(session.ax.acquire_count(), 0);
+        drop(session);
+        drop(key);
+        drop(cleanup);
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn missing_library_does_not_create_the_journal_directory() {
+        let directory = std::env::temp_dir().join(format!(
+            "fatfish-m13-live-ax-missing-{}",
+            std::process::id()
+        ));
+        assert!(!directory.exists());
+        assert!(
+            LiveAxSlice::exercise(Path::new("/fatfish/nonexistent/library.dylib"), &directory)
+                .is_err()
+        );
+        assert!(!directory.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_live_textedit_is_operator_gated() {
+        let status = macos_ax_status();
+        assert_eq!(status["api"], "AXUIElement");
+        assert_eq!(status["first_supported_app"], FIRST_SUPPORTED_BUNDLE);
+        if status["operator_gate"] != true {
+            assert!(
+                status["macos_ax"] == "NOT_RUN" || status["macos_ax"] == "trusted",
+                "{status}"
+            );
+        }
+    }
+}
