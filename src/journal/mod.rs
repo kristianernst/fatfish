@@ -27,6 +27,7 @@ use sha2::Sha256;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::policy::document::CompiledPolicy;
 use crate::policy::epoch::{Epochs, PolicyEpoch};
 use crate::policy::ids::{DeviceId, GapReason, Modality, SourceId, SubmissionId, WorkspaceId};
 use crate::storage::{Cell, Connection, Param, VerifiedCipher};
@@ -209,6 +210,52 @@ impl Journal {
                 .then_some(())
                 .ok_or_else(|| "journal_scope_mismatch".into())
         })
+    }
+
+    /// Trusted enrollment/control input. Only an activatable document is stored;
+    /// provenance in this column never grants a live lease by itself.
+    pub fn persist_policy(&mut self, json: &str) -> Result<(), String> {
+        CompiledPolicy::compile(json).map_err(|_| "policy_not_activatable")?;
+        transaction(&self.db, || {
+            self.db.execute(
+                "UPDATE control_state SET approved_policy_json=?1 WHERE singleton=1",
+                &[Param::Text(json)],
+            )?;
+            match self.db.scalar(
+                "SELECT approved_policy_json FROM control_state WHERE singleton=1",
+                &[],
+            )? {
+                Cell::Text(stored) if stored == json => Ok(()),
+                _ => Err("journal_control_write_not_applied".into()),
+            }
+        })
+    }
+
+    pub fn approved_policy(&self) -> Result<String, String> {
+        match self.db.scalar(
+            "SELECT approved_policy_json FROM control_state WHERE singleton=1",
+            &[],
+        )? {
+            Cell::Text(json) => Ok(json),
+            _ => Err("journal_control_state_invalid".into()),
+        }
+    }
+
+    pub fn source_registered(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+    ) -> Result<bool, String> {
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM sources WHERE source_id=?1 AND workspace_id=?2",
+                &[
+                    Param::Text(source.as_str()),
+                    Param::Text(workspace.as_str()),
+                ],
+            )?
+            .is_empty())
     }
 
     pub fn accept(&mut self, mut submission: JournalSubmission, live: Live<'_>) -> Acceptance {

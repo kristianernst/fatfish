@@ -31,6 +31,7 @@ use self::sink::{
 };
 
 pub mod adapter;
+pub mod enrolled_app;
 pub mod native_text;
 pub mod sink;
 

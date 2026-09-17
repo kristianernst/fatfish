@@ -50,6 +50,26 @@ cargo run --locked -- native-text-exercise /absolute/pinned/library /absolute/ne
 
 On this host the production pin is unset, so the CLI exits 2 before creating a journal directory. The passing scenario uses the test-only SQLCipher loader.
 
+### M1.3 enrolled-app E2E
+
+One native app enrolled through live policy + encrypted journal. Fake adapter
+still supplies text. No AX or ScreenCapture. Physical lock/sleep/logout/reboot
+gates remain NOT RUN and do not block this path.
+
+```sh
+cargo test --locked --lib runtime::enrolled_app -- --nocapture
+```
+
+Require `status: ENROLLED_APP_E2E_PASS`, `enrolled_app_e2e: PASS`,
+`physical_lock_sleep_logout_reboot: NOT_RUN`, and `capture_enabled: false`.
+The fixture directory is removed. See [enrolled-app evidence](../../../acceptance/m1.3-enrolled-app-evidence.md).
+
+```sh
+cargo run --locked -- enrolled-app-exercise /absolute/pinned/library /absolute/new/fixture-directory
+```
+
+On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
+
 For a short fixture iteration:
 
 ```sh
