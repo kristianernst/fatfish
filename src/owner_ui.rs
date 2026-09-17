@@ -84,10 +84,29 @@ impl OwnerPanel {
         create: bool,
         config: RehearsalConfig,
     ) -> Result<Self, String> {
-        let mut panel = Self::wrap(OwnerControls::open_rehearsal(
-            library, directory, key, create, config,
-        )?);
-        if !create {
+        Self::open_rehearsal_with_ax(library, directory, key, create, config, None)
+    }
+
+    pub(crate) fn open_rehearsal_with_ax(
+        library: &Path,
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+        config: RehearsalConfig,
+        ax: Option<crate::runtime::ax::LiveAx>,
+    ) -> Result<Self, String> {
+        let selected = ax.is_some();
+        let controls = match ax {
+            #[cfg(target_os = "macos")]
+            Some(ax) => {
+                OwnerControls::open_rehearsal_with_ax(library, directory, key, create, config, ax)
+            }
+            #[cfg(not(target_os = "macos"))]
+            Some(_) => Err("rehearsal_platform_unavailable".into()),
+            None => OwnerControls::open_rehearsal(library, directory, key, create, config),
+        }?;
+        let mut panel = Self::wrap(controls);
+        if !create || selected {
             panel.last = Last::Pause;
         }
         Ok(panel)
@@ -871,6 +890,7 @@ mod tests {
 
     #[test]
     fn native_session_event_closes_owner_until_explicit_keyed_reopen() {
+        let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
         let cipher = VerifiedCipher::test_fixture().unwrap();
         let directory = temp("native-session-block");
         let _ = fs::remove_dir_all(&directory);

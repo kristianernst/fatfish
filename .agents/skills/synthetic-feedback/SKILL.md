@@ -205,6 +205,25 @@ The metadata-only `owner-ax-check PID START_NS AX_IDENTIFIER` checks an already
 known binding without reading text. Missing/duplicate identifiers deny; never
 replace AXIdentifier with a title/frontmost fallback.
 
+Some TextEdit builds reuse AXIdentifier across distinct standard windows and
+dialogs. `CFEqual` distinguishes the objects; deduplicating identifier strings
+or using CFHash as a transferable identity is unsafe. BRA-74 adds the separate
+`owner-ax-new-window create|reopen LIBRARY DIRECTORY PID START_NS SECONDS` mode:
+wait for `WAITING_FOR_NEW_WINDOW`, then open exactly one synthetic standard
+window within 60 seconds. Baseline and selected AX references remain owned in
+the same process; the selected reference is revalidated before/after acquisition.
+Selection reads metadata only and precedes Keychain/journal opening. Reopen
+selects again and requires Enroll. See the bounded rehearsal runbook above.
+
+```sh
+env -u FATFISH_LIVE_AX cargo test --locked --lib selection -- --nocapture
+env -u FATFISH_LIVE_AX cargo test --locked --lib runtime::ax -- --nocapture
+```
+
+The selection tests cover aliases, ambiguity, old-window role changes, removed
+or replaced references, session cancellation, expiry, and no journal opening on
+failed selection. These synthetic and CF object tests do not read native text.
+
 ```sh
 env -u FATFISH_LIVE_AX cargo test --locked --lib rehearsal -- --nocapture
 ```

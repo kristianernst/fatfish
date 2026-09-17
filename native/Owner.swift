@@ -7,7 +7,7 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
     struct AxRehearsal {
         let pid: Int32
         let start: UInt64
-        let token: String
+        let token: String?
         let seconds: UInt64
     }
     static var shared: OwnerPanel?
@@ -34,7 +34,11 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         SessionSignals.install()
         let openingEpoch = ff_epoch()
         if let rehearsal {
-            guard rehearsal.token.withCString({ ff_owner_ax_check(rehearsal.pid, rehearsal.start, $0) }) == 0 else { exit(2) }
+            if let token = rehearsal.token {
+                guard token.withCString({ ff_owner_ax_check(rehearsal.pid, rehearsal.start, $0) }) == 0 else { exit(2) }
+            } else {
+                guard selectNewWindow(rehearsal, epoch: openingEpoch) else { exit(2) }
+            }
         }
         guard open(library: library, directory: directory, create: create, rehearsal: rehearsal) == 0 else { exit(2) }
         guard ff_epoch() == openingEpoch, SessionSignals.ownerSessionNotDenied() else {
@@ -56,10 +60,38 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         NSApp.run()
     }
 
+    private static func selectNewWindow(_ rehearsal: AxRehearsal, epoch: UInt64) -> Bool {
+        var ready = false
+        defer { if !ready { ff_owner_ax_select_cancel() } }
+        guard SessionSignals.ownerSessionNotDenied(), AXIsProcessTrusted(), ff_epoch() == epoch,
+              ff_owner_ax_select_begin(rehearsal.pid, rehearsal.start, rehearsal.seconds, epoch) == 0 else { return false }
+        while true {
+            guard SessionSignals.ownerSessionNotDenied(), AXIsProcessTrusted(), ff_epoch() == epoch else {
+                Output.blocked("selection_session_or_permission_changed")
+                return false
+            }
+            let status = ff_owner_ax_select_poll(epoch)
+            if status == 0 {
+                ready = SessionSignals.ownerSessionNotDenied() && AXIsProcessTrusted() && ff_epoch() == epoch
+                return ready
+            }
+            guard status == 1 else { return false }
+            // Rust holds no borrow while the run loop delivers session notifications.
+            _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+        }
+    }
+
     private static func open(library: String, directory: String, create: Bool, rehearsal: AxRehearsal?) -> Int32 {
+        let selected = rehearsal != nil && rehearsal?.token == nil
+        defer { if selected { ff_owner_ax_select_cancel() } }
+        let epoch = ff_epoch()
         guard SessionSignals.ownerSessionNotDenied() else {
             Output.blocked("owner_session_unverified_no_database_opened")
             return 2
+        }
+        if selected {
+            guard AXIsProcessTrusted(), ff_owner_ax_select_poll(epoch) == 0,
+                  ff_epoch() == epoch, SessionSignals.ownerSessionNotDenied() else { return 2 }
         }
         var (status, key) = KeychainProbe.read()
         defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
@@ -68,7 +100,7 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
                          "reason": "key_unavailable_no_database_opened"])
             return 2
         }
-        guard SessionSignals.ownerSessionNotDenied() else {
+        guard ff_epoch() == epoch, SessionSignals.ownerSessionNotDenied() else {
             Output.blocked("owner_session_changed_no_database_opened")
             return 2
         }
@@ -76,7 +108,11 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
             directory.withCString { directory in
                 key!.withUnsafeBytes { buffer in
                     if let rehearsal {
-                        return rehearsal.token.withCString { token in
+                        guard let token = rehearsal.token else {
+                            return ff_owner_ax_new_open(library, directory,
+                                buffer.bindMemory(to: UInt8.self).baseAddress!, create, epoch)
+                        }
+                        return token.withCString { token in
                             ff_owner_ax_open(library, directory,
                                 buffer.bindMemory(to: UInt8.self).baseAddress!, create,
                                 rehearsal.pid, rehearsal.start, token, rehearsal.seconds)

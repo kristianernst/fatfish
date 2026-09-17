@@ -24,3 +24,8 @@ int32_t ff_owner_ax_open(const char *library, const char *directory,
 int32_t ff_owner_ax_check(int32_t pid, uint64_t start_ns, const char *token);
 int32_t ff_owner_ax_discover(int32_t pid);
 int32_t ff_owner_ax_tick(uint64_t epoch, bool (*native_allowed)(void));
+int32_t ff_owner_ax_select_begin(int32_t pid, uint64_t start_ns, uint64_t seconds, uint64_t epoch);
+int32_t ff_owner_ax_select_poll(uint64_t epoch);
+void ff_owner_ax_select_cancel(void);
+int32_t ff_owner_ax_new_open(const char *library, const char *directory,
+                             const uint8_t *key, bool create, uint64_t epoch);

@@ -575,6 +575,14 @@ final class Probe {
             }
             exit(args[3].withCString { ff_owner_ax_check(pid, start, $0) })
         }
+        if command == "owner-ax-new-window", args.count == 7,
+           ["create", "reopen"].contains(args[1]),
+           let pid = Int32(args[4]), pid > 0, let start = UInt64(args[5]), start > 0,
+           let seconds = UInt64(args[6]), (1...600).contains(seconds) {
+            OwnerPanel.run(library: args[2], directory: args[3], create: args[1] == "create",
+                rehearsal: .init(pid: pid, start: start, token: nil, seconds: seconds))
+            return
+        }
         if command == "owner-ax-rehearsal", args.count == 8,
            ["create", "reopen"].contains(args[1]),
            let pid = Int32(args[4]), pid > 0, let start = UInt64(args[5]), start > 0,
