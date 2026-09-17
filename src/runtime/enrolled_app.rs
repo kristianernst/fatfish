@@ -437,9 +437,18 @@ mod tests {
     use super::*;
 
     fn directory() -> PathBuf {
+        let mut nonce = [0u8; 8];
+        File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut nonce)
+            .unwrap();
         fs::canonicalize(std::env::temp_dir())
             .unwrap()
-            .join(format!("fatfish-m13-enrolled-e2e-{}", std::process::id()))
+            .join(format!(
+                "fatfish-m13-enrolled-e2e-{}-{:x}",
+                std::process::id(),
+                u64::from_le_bytes(nonce)
+            ))
     }
 
     #[test]
