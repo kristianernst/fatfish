@@ -106,12 +106,16 @@ impl Journal {
             .write(true)
             .create_new(create)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(directory.join("writer.lock"))
         {
             Ok(lock) => lock,
             Err(_) => return Err("journal_file_unavailable_no_reset".into()),
         };
+        // SAFETY: set FD_CLOEXEC so a lock-probe child cannot inherit this fd.
+        unsafe {
+            libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        }
         // SAFETY: the file descriptor stays open for the journal's entire lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("journal_writer_already_open".into());
