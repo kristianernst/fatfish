@@ -86,7 +86,11 @@ the transition, then `after`. `already_open_handle` is `n/a_process_does_not_sur
 
 Copy observed JSON into `acceptance/sp03-physical-matrix.json` with `operator`,
 `operator_utc` (RFC3339 `Z`), reopen status, journal hash equality, and
-`resume_paused: true`. The evidence checker rejects PASS without those fields.
+`resume_paused: true`. For lock/sleep/FUS/`open_handle_then_reopen`, PASS also
+needs `already_open_handle: true` and an integer `keychain_os_status_during`
+from the hold sample. Logout/reboot keep `already_open_handle:
+n/a_process_does_not_survive`. The checker accepts completed evidence; it does
+not require the committed file to stay `NOT_RUN`.
 
 Expected privacy: capture stays paused after reopen; failed key retrieval must not
 create a replacement journal or change fixture bytes.
@@ -98,10 +102,12 @@ python3 -B scripts/check-sp03-lifecycle.py isolation \
   266FD1FCDF092478FD87E76F8B7E49018858E634 "$LIBRARY" "$DIR"
 ```
 
-PASS requires: isolation app creates/reads **its own** item; `keychain-cross`
-cannot read/update/delete fatfish’s item (named foreign group); fatfish can still
-read its item; journal hashes unchanged. Missing isolation.app is `NOT_RUN`, not
-FAIL. Missing-entitlement-only results must not be recorded as isolation PASS.
+PASS requires: isolation app creates/reads **its own** item (`own_item_os_status:
+0`); default-group cross-read `-25300` (`errSecItemNotFound`); named-foreign-group
+read/update/delete `-34018` (`errSecMissingEntitlement`); fatfish can still read
+its item; journal hashes unchanged. Any other nonzero OSStatus is not isolation.
+Missing isolation.app is `NOT_RUN`, not FAIL. Missing-entitlement-only results
+must not be recorded as isolation PASS.
 
 ### Profile renewal (via Al; record exact expiry)
 
@@ -115,8 +121,10 @@ python3 -B scripts/check-sp03-lifecycle.py resign "$LIBRARY" "$DIR"
 ```
 
 `after` must show `duplicate_create_os_status: -25299` (no silent replace),
-`key_read_os_status: 0`, journal reopen PASS, hashes unchanged. Put
-`expires_utc_after_renewal` on both the renewal object and the resign row.
+`key_read_os_status: 0`, journal reopen PASS, hashes unchanged. Set
+`profile_renewal.status` to `RENEWED` and put the same
+`expires_utc_after_renewal` on the renewal object and the resign row. A
+row-only timestamp without `RENEWED` is not resign PASS.
 If access fails, leave the journal untouched; do not `keychain-create` a new key
 as recovery.
 

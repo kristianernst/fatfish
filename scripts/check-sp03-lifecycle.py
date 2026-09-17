@@ -95,6 +95,8 @@ def isolation(identity, library, directory):
     fatfish = run_probe(PROBE, ["keychain-read"])
     reopen = run_probe(PROBE, ["journal-reopen", library, directory])
     after_hashes = snapshot(directory)
+    summary = next((item for item in reports if item.get("kind") == "keychain_cross_summary"),
+                   reports[-1] if reports else {})
     row = {
         "id": "second_app_isolation",
         "status": "NOT_RUN",
@@ -103,7 +105,11 @@ def isolation(identity, library, directory):
         "missing_entitlement_only": False,
         "own_item_os_status": 0,
         "cross_exit_code": code,
-        "cross": reports[-1] if reports else {},
+        "cross_read_default_group_os_status": summary.get("cross_read_default_group_os_status"),
+        "cross_read_named_group_os_status": summary.get("cross_read_named_group_os_status"),
+        "cross_update_os_status": summary.get("cross_update_os_status"),
+        "cross_delete_os_status": summary.get("cross_delete_os_status"),
+        "cross": summary,
         "fatfish_item_retained": fatfish[0] == 0,
         "reopen_after": (reopen[1][-1].get("status") if reopen[1] else None),
         "journal_unchanged": before == after_hashes,
@@ -160,8 +166,13 @@ def after(library, directory, try_duplicate=False):
 
 def hold(library, directory, seconds):
     code, reports = run_probe(PROBE, ["journal-hold", library, directory, seconds])
+    keychain = next((item.get("os_status") for item in reversed(reports)
+                     if item.get("kind") == "keychain_read"), None)
+    handle = next((item.get("open_handle") for item in reversed(reports)
+                   if item.get("kind") == "keyed_journal_hold"), None)
     print(json.dumps({"kind": "journal_hold", "exit_code": code, "physical_lock": "NOT_RUN",
-                      "release_approved": False, "reports_tail": reports[-3:]}))
+                      "release_approved": False, "already_open_handle": handle,
+                      "keychain_os_status_during": keychain, "reports_tail": reports[-3:]}))
     sys.exit(code)
 
 
