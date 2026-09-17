@@ -89,7 +89,7 @@ impl Cf {
     }
 
     fn retain(ptr: *const c_void) -> Self {
-        // SAFETY: callers supply a live element borrowed from an owned AX array.
+        // SAFETY: callers supply a live borrowed Core Foundation object.
         Self(unsafe { CFRetain(ptr) })
     }
 }
@@ -605,11 +605,19 @@ fn ax_copy(
     let mut value = ptr::null();
     // SAFETY: CopyAttributeValue writes a +1 object or leaves value null.
     let status = unsafe { AXUIElementCopyAttributeValue(element, key.as_ptr(), &mut value) };
+    copy_result(status, Cf::from_owned(value), budget)
+}
+
+fn copy_result(
+    status: i32,
+    value: Option<Cf>,
+    budget: &Budget,
+) -> Result<Option<Cf>, BoundAcquireError> {
     if budget.expired() {
         return Err(BoundAcquireError::Timeout);
     }
     match status {
-        AX_OK => Ok(Cf::from_owned(value)),
+        AX_OK => Ok(value),
         AX_NO_VALUE | AX_ATTR_UNSUPPORTED => Ok(None),
         AX_CANNOT_COMPLETE => Err(BoundAcquireError::Timeout),
         AX_API_DISABLED => Err(BoundAcquireError::Untrusted),
@@ -754,6 +762,49 @@ fn bundle_id_for_pid(pid: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayCreateMutable(
+            allocator: *const c_void,
+            capacity: isize,
+            callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFGetRetainCount(value: *const c_void) -> isize;
+    }
+
+    #[test]
+    fn copied_values_release_on_post_call_timeout_and_error() {
+        // A mutable array is a heap object, unlike possibly tagged CF strings.
+        // SAFETY: null allocator/callbacks create an owned empty CF array.
+        let original =
+            Cf::from_owned(unsafe { CFArrayCreateMutable(ptr::null(), 0, ptr::null()) }).unwrap();
+        // SAFETY: original remains live throughout this ownership-only test.
+        let retain_count = || unsafe { CFGetRetainCount(original.as_ptr()) };
+        let baseline = retain_count();
+        for (status, expired, expected) in [
+            (AX_OK, true, BoundAcquireError::Timeout),
+            (AX_CANNOT_COMPLETE, false, BoundAcquireError::Timeout),
+            (AX_API_DISABLED, false, BoundAcquireError::Untrusted),
+        ] {
+            let copied = Cf::retain(original.as_ptr());
+            assert_eq!(retain_count(), baseline + 1);
+            let mut budget = Budget::start();
+            if expired {
+                budget.deadline = Instant::now();
+            }
+            assert_eq!(
+                copy_result(status, Some(copied), &budget).err(),
+                Some(expected)
+            );
+            assert_eq!(retain_count(), baseline);
+        }
+        let result =
+            copy_result(AX_OK, Some(Cf::retain(original.as_ptr())), &Budget::start()).unwrap();
+        assert_eq!(retain_count(), baseline + 1);
+        drop(result);
+        assert_eq!(retain_count(), baseline);
+    }
 
     #[test]
     fn ax_equal_compares_elements_and_retains_survive_original_wrapper() {

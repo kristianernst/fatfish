@@ -210,7 +210,10 @@ dialogs. `CFEqual` distinguishes the objects; deduplicating identifier strings
 or using CFHash as a transferable identity is unsafe. BRA-74 adds the separate
 `owner-ax-new-window create|reopen LIBRARY DIRECTORY PID START_NS SECONDS` mode:
 wait for `WAITING_FOR_NEW_WINDOW`, then open exactly one synthetic standard
-window within 60 seconds. Baseline and selected AX references remain owned in
+window within 60 seconds. TextEdit can return `AXCannotComplete` for `AXWindows`
+while its Open dialog closes. Retry complete metadata polls only while waiting,
+using the fixed baseline and deadline; a selected binding still fails closed.
+Baseline and selected AX references remain owned in
 the same process; the selected reference is revalidated before/after acquisition.
 Selection reads metadata only and precedes Keychain/journal opening. Reopen
 selects again and requires Enroll. See the bounded rehearsal runbook above.

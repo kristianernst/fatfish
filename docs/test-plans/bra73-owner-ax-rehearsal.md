@@ -62,7 +62,10 @@ the waiting event. Other documents can remain open. Discovery supplies the
 process start time even when its identifier result is blocked.
 
 During selection, the native run loop handles session notifications between
-bounded metadata polls. Session/epoch, trust, process, timeout, and ambiguity
+bounded metadata polls. A metadata timeout while waiting retries the whole poll
+against the same baseline and original 60-second deadline. This accommodates
+TextEdit's transient `AXWindows` timeout while an Open dialog closes. Timeout
+after binding, deadline expiry, and session/epoch, trust, process, or ambiguity
 failures cancel selection. No text, Keychain key, or journal is read before a
 window is bound. The owner retains that AX element and assigns a random token
 for this session; the token is never interpreted as an AXIdentifier or reused
