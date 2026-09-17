@@ -11,24 +11,46 @@ use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
-fn cloexec_inherited(cmd: &mut Command) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: mark every inherited fd CLOEXEC so a lock-probe child cannot
-        // keep another test's writer.lock OFD (flock stays held after Drop).
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = libc::close_range(
-                    3,
-                    libc::c_uint::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
-                );
-                Ok(())
-            });
-        }
+fn close_inherited(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: child after fork; async-signal-safe only. Close fds ≥ 3
+    // before any NOFILE bump. CLOEXEC keeps Darwin flock until exec; a
+    // concurrent journal Drop then fails reopen (journal_writer_already_open).
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim);
+            #[cfg(target_os = "linux")]
+            let _ = libc::close_range(3, libc::c_uint::MAX, 0);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let max = if lim.rlim_cur > 3 && lim.rlim_cur <= 1_048_576 {
+                    libc::c_int::try_from(lim.rlim_cur).unwrap_or(4096)
+                } else {
+                    4096
+                };
+                for fd in 3..max {
+                    libc::close(fd);
+                }
+            }
+            if lim.rlim_cur > 0 && lim.rlim_cur < 1024 {
+                let want: libc::rlim_t = 4096;
+                let next = if lim.rlim_max == libc::RLIM_INFINITY {
+                    want
+                } else {
+                    want.min(lim.rlim_max)
+                };
+                if next > lim.rlim_cur {
+                    lim.rlim_cur = next;
+                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                }
+            }
+            Ok(())
+        });
     }
-    let _ = cmd;
 }
 
 mod adversarial;
@@ -1320,13 +1342,18 @@ fn process_crash_before_during_after_commit_recovers_atomically() {
         register(&mut j, &s);
         drop(j);
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "journal::tests::crash_child", "--nocapture"])
-            .env("FATFISH_CRASH_DIRECTORY", &f.directory)
-            .env("FATFISH_CRASH_POINT", point)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cloexec_inherited(&mut cmd);
+        cmd.args([
+            "--exact",
+            "journal::tests::crash_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FATFISH_CRASH_DIRECTORY", &f.directory)
+        .env("FATFISH_CRASH_POINT", point)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        close_inherited(&mut cmd);
         let mut child = cmd.spawn().unwrap();
         child
             .stdin
@@ -1334,7 +1361,15 @@ fn process_crash_before_during_after_commit_recovers_atomically() {
             .unwrap()
             .write_all(f.key.as_ref())
             .unwrap();
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGKILL),
+            "point={point} code={:?} signal={:?} stderr={}",
+            output.status.code(),
+            output.status.signal(),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let j = f.reopen();
         assert!(j.is_paused());
         if point == "resume_after_commit" {
