@@ -33,6 +33,7 @@ static CLOCK: OnceLock<Instant> = OnceLock::new();
 #[unsafe(no_mangle)]
 pub extern "C" fn ff_session_event(code: u32) -> u64 {
     let epoch = NATIVE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    let received_ns = CLOCK.get_or_init(Instant::now).elapsed().as_nanos() as u64;
     let event = match code {
         1 => "session_resign",
         2 => "session_active",
@@ -42,10 +43,25 @@ pub extern "C" fn ff_session_event(code: u32) -> u64 {
         6 => "screens_wake",
         7 => "permission_changed",
         8 => "fixture_source_changed",
+        9 => "lock_or_session_unverified",
+        10 => "key_access_unavailable",
+        11 => "will_power_off",
         _ => "startup_or_unknown",
     };
+    OWNER.with(|slot| {
+        if let Some(owner) = slot.borrow_mut().as_mut() {
+            let confirmed = owner.block_session();
+            Report::emit(
+                json!({"kind":"owner_session_block","event":event,"epoch":epoch,
+                "barrier_confirmed":confirmed,"journal_open":false,"rust_views_cleared":true,
+                "received_monotonic_ns":received_ns,
+                "blocked_monotonic_ns":CLOCK.get_or_init(Instant::now).elapsed().as_nanos() as u64,
+                "resume_requires_reopen":true,"capture_enabled":false}),
+            );
+        }
+    });
     Report::emit(json!({"spike":"SP-01","kind":"native_signal","event":event,
-        "epoch":epoch,"received_monotonic_ns":CLOCK.get_or_init(Instant::now).elapsed().as_nanos() as u64,
+        "epoch":epoch,"received_monotonic_ns":received_ns,
         "capture_enabled":false,"note":"receipt time is not OS lock time"}));
     epoch
 }
@@ -322,7 +338,7 @@ pub unsafe extern "C" fn ff_owner_view(buf: *mut u8, cap: usize) -> i32 {
         let Some(session) = slot.as_ref() else {
             return -1;
         };
-        let json = session.view_json().to_string();
+        let json = zeroize::Zeroizing::new(session.view_json().to_string());
         let bytes = json.as_bytes();
         if bytes.len() >= cap {
             return -1;
