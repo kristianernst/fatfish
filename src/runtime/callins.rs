@@ -1,28 +1,41 @@
 //! Independent M1.3 call-ins. Public CaptureRuntime / LiveAx / Journal only.
 //! Bound trees are not live AX. This module does not walk Accessibility.
 
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zeroize::Zeroizing;
 
-use crate::journal::{Forget, Journal};
 use crate::policy::admission::Want;
 use crate::policy::authority::{Permissions, PolicyAuthority};
 use crate::policy::clock::ManualClock;
 use crate::policy::gate::Gate;
 use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::{GapReason, SourceId, SubmissionId, WorkspaceId};
+use crate::policy::ids::{GapReason, SourceId, SubmissionId};
 use crate::runtime::adapter::approved_text;
 use crate::runtime::ax::{AxTarget, LiveAx, app_tree, macos_ax_status, text_area};
 use crate::runtime::sink::{Sink, TestSink};
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
+
+#[cfg(test)]
+use std::fs::{self, File};
+#[cfg(test)]
+use std::io::Read;
+#[cfg(test)]
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+use crate::journal::{Forget, Journal};
+#[cfg(test)]
+use crate::policy::ids::WorkspaceId;
+#[cfg(test)]
 use crate::storage::VerifiedCipher;
 
 const DOCS: &str = include_str!("../../tests/fixtures/m13-callins.json");
+
+type MemoryRt = CaptureRuntime<TestSink, PolicyAuthority<ManualClock>>;
+#[cfg(test)]
+type JournalRt = CaptureRuntime<Journal, PolicyAuthority<ManualClock>>;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +89,8 @@ impl M13Callins {
         }))
     }
 
+    #[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn exercise_hooks(cipher: &VerifiedCipher, root: &Path) -> Result<Value, String> {
         let macos = macos_ax_status();
         let mut paths = Vec::new();
@@ -153,7 +168,9 @@ fn memory_hooks(doc: &Doc) -> Result<Value, String> {
     activate(&mut runtime, doc, true)?;
     runtime.sink_mut().stall(true);
     let id = accept(&mut runtime, ax.as_mut(), doc)?;
-    let paused = pause(&mut runtime);
+    runtime.begin_pause();
+    runtime.sink_mut().release_stall();
+    let paused = matches!(runtime.poll_pause(), PausePoll::Acknowledged { .. });
     let pause_revoked = revoke(&mut runtime, &id);
     if revoked && paused && pause_revoked {
         Ok(json!({"pause": true, "revoke": true, "pause_revoked": true}))
@@ -162,6 +179,7 @@ fn memory_hooks(doc: &Doc) -> Result<Value, String> {
     }
 }
 
+#[cfg(test)]
 fn journal_hooks(cipher: &VerifiedCipher, root: &Path, doc: &Doc) -> Result<Value, String> {
     let directory = root.join(&doc.name);
     let _ = fs::remove_dir_all(&directory);
@@ -222,6 +240,7 @@ fn journal_hooks(cipher: &VerifiedCipher, root: &Path, doc: &Doc) -> Result<Valu
     }))
 }
 
+#[cfg(test)]
 fn pause<S: Sink, G: Gate>(runtime: &mut CaptureRuntime<S, G>) -> bool {
     runtime.begin_pause();
     matches!(runtime.poll_pause(), PausePoll::Acknowledged { .. })
@@ -234,6 +253,7 @@ fn revoke<S: Sink, G: Gate>(runtime: &mut CaptureRuntime<S, G>, id: &SubmissionI
     )
 }
 
+#[cfg(test)]
 fn forget(
     journal: &mut Journal,
     workspace: &WorkspaceId,
@@ -248,15 +268,7 @@ fn forget(
     Ok(affected)
 }
 
-fn ready_memory(
-    doc: &Doc,
-) -> Result<
-    (
-        CaptureRuntime<TestSink, PolicyAuthority<ManualClock>>,
-        Option<LiveAx>,
-    ),
-    String,
-> {
+fn ready_memory(doc: &Doc) -> Result<(MemoryRt, Option<LiveAx>), String> {
     let mut runtime = CaptureRuntime::with_sink(gate(doc)?, TestSink::new());
     runtime.adapter_mut().set_resolved(identity(doc));
     runtime
@@ -266,18 +278,13 @@ fn ready_memory(
     Ok((runtime, ax(doc)?))
 }
 
+#[cfg(test)]
 fn open_journal(
     cipher: &VerifiedCipher,
     directory: &Path,
     key: &[u8],
     doc: &Doc,
-) -> Result<
-    (
-        CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
-        Option<LiveAx>,
-    ),
-    String,
-> {
+) -> Result<(JournalRt, Option<LiveAx>), String> {
     let journal = Journal::open_with(cipher, directory, key, true)?;
     let mut runtime = CaptureRuntime::with_sink(gate(doc)?, journal);
     runtime.adapter_mut().set_resolved(identity(doc));
@@ -287,19 +294,14 @@ fn open_journal(
     Ok((runtime, ax(doc)?))
 }
 
+#[cfg(test)]
 fn reopen(
     cipher: &VerifiedCipher,
     directory: &Path,
     key: &[u8],
     doc: &Doc,
     tree: Option<crate::runtime::ax::AxNode>,
-) -> Result<
-    (
-        CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
-        Option<LiveAx>,
-    ),
-    String,
-> {
+) -> Result<(JournalRt, Option<LiveAx>), String> {
     let journal = Journal::open_with(cipher, directory, key, false)?;
     let mut gate = PolicyAuthority::new(ManualClock::new(0));
     if let Ok(json) = journal.approved_policy() {
@@ -335,6 +337,7 @@ fn resume<S: Sink>(
     runtime.resume().map_err(|_| "callin_resume".into())
 }
 
+#[cfg(test)]
 fn enroll(
     runtime: &mut CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
     doc: &Doc,
@@ -371,6 +374,7 @@ fn activate(
         .map_err(|_| "callin_policy".into())
 }
 
+#[cfg(test)]
 fn persist_activate(
     runtime: &mut CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
     doc: &Doc,
@@ -395,6 +399,7 @@ fn accept<S: Sink>(
     }
 }
 
+#[cfg(test)]
 fn commit<S: Sink>(
     runtime: &mut CaptureRuntime<S, PolicyAuthority<ManualClock>>,
     ax: Option<&mut LiveAx>,
@@ -426,6 +431,7 @@ fn capture<S: Sink>(
     }
 }
 
+#[cfg(test)]
 fn edit(
     ax: Option<&mut LiveAx>,
     runtime: &mut CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
@@ -520,7 +526,9 @@ fn text_of(candidate: &crate::runtime::adapter::Candidate) -> Result<String, Str
         .ok_or_else(|| "callin_text".into())
 }
 
+#[cfg(test)]
 struct FixtureDirectory(PathBuf);
+#[cfg(test)]
 impl Drop for FixtureDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
