@@ -11,6 +11,26 @@ use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
+fn cloexec_inherited(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only sets FD_CLOEXEC on already-open fds before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                for fd in 3..1024 {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    let _ = cmd;
+}
+
 mod adversarial;
 mod deletion;
 mod gaps;
@@ -1298,15 +1318,15 @@ fn process_crash_before_during_after_commit_recovers_atomically() {
         let s = submitted(&j, CANARY, "personal", DATE, false);
         register(&mut j, &s);
         drop(j);
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "journal::tests::crash_child", "--nocapture"])
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "journal::tests::crash_child", "--nocapture"])
             .env("FATFISH_CRASH_DIRECTORY", &f.directory)
             .env("FATFISH_CRASH_POINT", point)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        cloexec_inherited(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
         child
             .stdin
             .take()

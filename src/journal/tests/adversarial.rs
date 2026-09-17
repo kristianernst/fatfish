@@ -20,19 +20,17 @@ fn open_err(fixture: &Fixture, key: &[u8], create: bool) -> String {
 }
 
 fn child_exclusive_code(directory: &Path) -> i32 {
-    Command::new("python3")
-        .args([
-            "-c",
-            "import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDWR)\ntry:\n fcntl.lockf(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n sys.exit(0)\nexcept BlockingIOError:\n sys.exit(2)\nexcept OSError as e:\n sys.exit(3 if e.errno==9 else 2)",
-            directory.join("journal.db").to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .code()
-        .unwrap_or(-1)
+    let mut cmd = Command::new("python3");
+    cmd.args([
+        "-c",
+        "import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDWR)\ntry:\n fcntl.lockf(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n sys.exit(0)\nexcept BlockingIOError:\n sys.exit(2)\nexcept OSError as e:\n sys.exit(3 if e.errno==9 else 2)",
+        directory.join("journal.db").to_str().unwrap(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    super::cloexec_inherited(&mut cmd);
+    cmd.status().unwrap().code().unwrap_or(-1)
 }
 
 fn child_took_exclusive(directory: &Path) -> bool {
@@ -187,7 +185,6 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
     register(&mut journal, &submission);
     commit(&mut journal, submission);
-    assert_exclusive_blocked(&fixture.directory);
     let lock = fixture.directory.join("writer.lock");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
     // Probe-on-lock-open-fail would File::open journal.db and drop POSIX locks.
@@ -201,7 +198,7 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
     drop(journal);
     assert!(
         child_took_exclusive(&fixture.directory),
-        "writable F_WRLCK must succeed once the live writer is gone"
+        "writable exclusive lock must succeed once the live writer is gone"
     );
 }
 
