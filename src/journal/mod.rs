@@ -17,6 +17,7 @@ pub use probe::exercise;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -106,7 +107,6 @@ impl Journal {
             .custom_flags(libc::O_NOFOLLOW)
             .open(directory.join("writer.lock"))
             .map_err(|_| "journal_file_unavailable_no_reset")?;
-        use std::os::fd::AsRawFd;
         // SAFETY: the file descriptor stays open for the journal's entire lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("journal_writer_already_open".into());
@@ -807,6 +807,15 @@ impl Journal {
         }
         let _ = point;
         Ok(())
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // SAFETY: this fd holds the exclusive writer lock for the journal lifetime.
+        unsafe {
+            libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN);
+        }
     }
 }
 
