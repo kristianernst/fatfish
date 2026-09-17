@@ -113,6 +113,39 @@ cargo run --locked -- owner-ui exercise /absolute/pinned/library /absolute/new/f
 
 On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
 
+### Native owner marker continuity (BRA-70)
+
+The signed native panel reads the existing synthetic fixture key from Data
+Protection Keychain. It never creates a key or replaces a failed journal. The
+Rust `owner-ui serve` command still uses an ephemeral process key; use the native
+panel for pre/post-renewal continuity. After the separately authorized signing
+setup below:
+
+```sh
+PROBE=target/native/FatFishProbe.app/Contents/MacOS/FatFishProbe
+"$PROBE" owner-controls create "$LIBRARY" "$NEW_DIRECTORY"
+# Close the panel before reopening the same absolute directory.
+"$PROBE" owner-controls reopen "$LIBRARY" "$NEW_DIRECTORY"
+```
+
+`create` requires a new directory; `reopen` requires an existing intact journal
+and starts Paused. Enroll, Start, enter a synthetic marker (1–512 UTF-8 bytes),
+then Add marker. Start alone adds no text. Pause stays Pausing until Wait for
+ack; Stop is also available from the menu bar. Inspect searches the entered
+query, or shows recent markers when empty. Close stops and terminates the
+native process, releasing the journal. On reopen, inspect the first marker
+before Start and Add marker for the second one. Do not use `journal-reopen` on
+an owner journal: that command validates a different fixed SP-03 fixture.
+
+```sh
+cargo test --locked --lib owner_ui -- --nocapture
+```
+
+Require `OWNER_MARKER_REOPEN_PASS`, two retained markers, reopens paused, and
+passing wrong/missing-key, corrupt-store, and bounded-input cases. This is
+synthetic Rust evidence; native, profile renewal, and physical rows remain
+separate operator evidence.
+
 ### M1.3 live AX (one enrolled app)
 
 Bound Accessibility path for `com.apple.TextEdit`. FakeAdapter is not the
@@ -211,6 +244,14 @@ Expect exit 2 with `console_session_unavailable_no_appkit_or_capture`. Record th
 
 The native build needs Xcode and a valid macOS SDK. `scripts/build-probe.sh` accepts `FATFISH_SDK`; its default Xcode SDK can differ from `xcrun --show-sdk-path`. Preserve the working default unless an actual SDK error requires another installed SDK. Other Unix hosts skip the native build and macOS SQLite test; report that reduced coverage. This run verified macOS arm64 only. The storage module uses Unix APIs; do not claim Windows support.
 
+On macOS 27, Rust 1.91.1 release proc macros can fail with `E0463` because dyld
+rejects a `mis-aligned LINKEDIT string pool`. This matches
+[rust-lang/rust#157750](https://github.com/rust-lang/rust/issues/157750).
+Verified with Xcode 27.0 (27A266a): `build-probe.sh` defaults
+`CARGO_PROFILE_RELEASE_STRIP=none`, preserving an explicit caller override.
+Plain `sh scripts/check.sh` and later signed builds use this setting; release
+optimization, the Rust pin, dependencies, and signing checks stay unchanged.
+
 ## Report the result
 
 ### Separately authorized SP-03 signed harness
@@ -233,10 +274,19 @@ pre-existing item to make this test green. Process reopen does not prove physica
 lock/logout/reboot; keep those native gates blocked and name their owner.
 Physical matrix scaffolding and the Keychain Data Protection / isolation runbook
 are in [docs/test-plans/sp03-physical-lifecycle.md](../../../docs/test-plans/sp03-physical-lifecycle.md).
-`python3 -B scripts/sp03_evidence.py` rejects invented physical PASS. Isolation
+`python3 -B scripts/sp03_evidence.py` validates operator evidence fields; it does
+not establish physical PASS. Isolation
 from a second independently signed app is `check-sp03-lifecycle.py isolation` on
 Kristian’s Mac; missing-entitlement is not that test. Profile renewal is owner
 action via Al before 2026-09-22 — record `expires_utc_after_renewal`; do not
 automate the Apple Developer portal.
+
+When preserving a baseline key, the separately provisioned isolation app can
+run `keychain-cross-read`: it attempts only default/named foreign-group reads,
+requires exact `-25300` / `-34018` denials, and never updates/deletes an item.
+First prove that app can read its own fixture key. This read-only result does
+not satisfy the full matrix row's update/delete requirements. Keep raw samples
+and operator timestamps for physical rows; the hold summary's final sample
+alone does not establish locked-state denial.
 
 Report the commit, platform/toolchain, commands and exit codes, fixture assertions, and unresolved native gates to the owning Fleet issue. Store useful new findings under `docs/reflections/`. [BRA-31](https://linear.app/brainf/issue/BRA-31/holding-agent-feedback-simulator-post-m10-basics) tracks a later simulator; documentation and green synthetic probes alone do not promote it to Working or pass SP-01/02/03.

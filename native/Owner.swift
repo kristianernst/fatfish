@@ -11,29 +11,16 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
     private var retained: NSTextField!
     private var failure: NSTextField!
     private var hits: NSTextView!
+    private var marker: NSTextField!
+    private var search: NSTextField!
     private var statusItem: NSStatusItem?
 
-    static func run(library: String, directory: String) {
+    static func run(library: String, directory: String, create: Bool) {
         guard SessionSignals.guiAvailable() else {
             Output.blocked("console_session_unavailable_no_appkit_or_capture")
             exit(2)
         }
-        var (status, key) = KeychainProbe.read()
-        defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
-        guard status == errSecSuccess, key?.count == 32 else {
-            Output.emit(["kind": "owner_controls", "status": "BLOCKED",
-                         "reason": "key_unavailable_no_database_opened"])
-            exit(2)
-        }
-        let opened = library.withCString { library in
-            directory.withCString { directory in
-                key!.withUnsafeBytes { buffer in
-                    ff_owner_open(library, directory,
-                                  buffer.bindMemory(to: UInt8.self).baseAddress!, true)
-                }
-            }
-        }
-        guard opened == 0 else { exit(2) }
+        guard open(library: library, directory: directory, create: create) == 0 else { exit(2) }
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
         let panel = OwnerPanel()
@@ -42,9 +29,27 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         NSApp.run()
     }
 
+    private static func open(library: String, directory: String, create: Bool) -> Int32 {
+        var (status, key) = KeychainProbe.read()
+        defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
+        guard status == errSecSuccess, key?.count == 32 else {
+            Output.emit(["kind": "owner_controls", "status": "BLOCKED",
+                         "reason": "key_unavailable_no_database_opened"])
+            return 2
+        }
+        return library.withCString { library in
+            directory.withCString { directory in
+                key!.withUnsafeBytes { buffer in
+                    ff_owner_open(library, directory,
+                                  buffer.bindMemory(to: UInt8.self).baseAddress!, create)
+                }
+            }
+        }
+    }
+
     func show() {
         let window = NSWindow(
-            contentRect: NSRect(x: 120, y: 120, width: 420, height: 560),
+            contentRect: NSRect(x: 120, y: 120, width: 420, height: 640),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered, defer: false)
         window.title = "fatfish"
@@ -53,10 +58,10 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         window.delegate = self
         let content = NSView(frame: window.contentView!.bounds)
         content.autoresizingMask = [.width, .height]
-        permitted = label(y: 500)
-        happening = label(y: 470)
-        retained = label(y: 440)
-        failure = label(y: 410)
+        permitted = label(y: 580)
+        happening = label(y: 550)
+        retained = label(y: 520)
+        failure = label(y: 490)
         failure.textColor = NSColor(srgbRed: 232/255, green: 191/255, blue: 122/255, alpha: 1)
         content.addSubview(permitted)
         content.addSubview(happening)
@@ -68,23 +73,38 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
                                 ("Forget", #selector(forget))] {
             let button = NSButton(title: title, target: self, action: action)
             button.bezelStyle = .flexiblePush
-            button.frame = NSRect(x: x, y: 360, width: 72, height: 32)
+            button.frame = NSRect(x: x, y: 440, width: 72, height: 32)
             x += 76
             content.addSubview(button)
         }
-        let search = NSButton(title: "Inspect", target: self, action: #selector(inspect))
-        search.bezelStyle = .flexiblePush
-        search.frame = NSRect(x: 20, y: 318, width: 80, height: 32)
+        marker = NSTextField(string: "")
+        marker.placeholderString = "Synthetic marker (1–512 UTF-8 bytes)"
+        marker.setAccessibilityLabel("Synthetic marker")
+        marker.frame = NSRect(x: 20, y: 400, width: 268, height: 24)
+        content.addSubview(marker)
+        let record = NSButton(title: "Add marker", target: self, action: #selector(record))
+        record.bezelStyle = .flexiblePush
+        record.frame = NSRect(x: 296, y: 396, width: 104, height: 32)
+        content.addSubview(record)
+        search = NSTextField(string: "")
+        search.placeholderString = "Search journal; empty shows recent"
+        search.setAccessibilityLabel("Search journal")
+        search.frame = NSRect(x: 20, y: 360, width: 268, height: 24)
         content.addSubview(search)
+        let inspect = NSButton(title: "Inspect", target: self, action: #selector(inspect))
+        inspect.bezelStyle = .flexiblePush
+        inspect.frame = NSRect(x: 296, y: 356, width: 104, height: 32)
+        content.addSubview(inspect)
         let poll = NSButton(title: "Wait for ack", target: self, action: #selector(poll))
         poll.bezelStyle = .flexiblePush
-        poll.frame = NSRect(x: 108, y: 318, width: 110, height: 32)
+        poll.frame = NSRect(x: 20, y: 316, width: 110, height: 32)
         content.addSubview(poll)
         hits = NSTextView(frame: NSRect(x: 20, y: 20, width: 380, height: 280))
         hits.isEditable = false
         hits.drawsBackground = false
         hits.textColor = NSColor(srgbRed: 245/255, green: 246/255, blue: 247/255, alpha: 1)
         hits.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        hits.setAccessibilityLabel("Retained synthetic markers")
         content.addSubview(hits)
         window.contentView = content
         window.orderFrontRegardless()
@@ -102,6 +122,7 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
         refresh()
         Output.emit(["kind": "owner_controls", "event": "window_closed_stop",
                      "stop_completed": snapshot()?["stop_completed"] as? Bool ?? false])
+        NSApp.terminate(nil)
         return true
     }
 
@@ -112,10 +133,17 @@ final class OwnerPanel: NSObject, NSWindowDelegate {
     @objc func stop() { send("stop") }
     @objc func revoke() { send("revoke") }
     @objc func forget() { send("forget") }
-    @objc func inspect() { send("inspect") }
+    @objc func record() { send("record", arg: marker.stringValue) }
+    @objc func inspect() { send("inspect", arg: search.stringValue) }
 
-    private func send(_ command: String) {
-        _ = command.withCString { ff_owner_cmd($0, nil) }
+    private func send(_ command: String, arg: String = "") {
+        guard !arg.utf8.contains(0) else {
+            failure.stringValue = "Text cannot contain a NUL character"
+            return
+        }
+        _ = command.withCString { command in
+            arg.withCString { ff_owner_cmd(command, $0) }
+        }
         refresh()
     }
 

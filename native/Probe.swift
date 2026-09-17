@@ -280,6 +280,22 @@ final class KeychainProbe {
         return broken ? 2 : 0
     }
 
+    static func crossRead() -> Int32 {
+        guard isIsolation() else {
+            Output.blocked("cross_item_requires_isolation_app")
+            return 2
+        }
+        let readDefault = crossCopy(namedGroup: false)
+        let readNamed = crossCopy(namedGroup: true)
+        let denied = readDefault == errSecItemNotFound && readNamed == errSecMissingEntitlement
+        Output.emit(["spike": "SP-03", "kind": "keychain_cross_read",
+                     "status": denied ? "CROSS_READ_DENIED" : "UNEXPECTED_CROSS_READ_RESULT",
+                     "cross_read_default_group_os_status": readDefault,
+                     "cross_read_named_group_os_status": readNamed,
+                     "mutation_attempted": false, "physical_lock": "NOT_RUN"])
+        return denied ? 0 : 2
+    }
+
     static func holdOpen(library: String, directory: String) -> Int32 {
         var (status, key) = read()
         defer { if key != nil { key!.resetBytes(in: 0..<key!.count) } }
@@ -487,6 +503,9 @@ final class Probe {
         if command == "keychain-cross", args.count == 1 {
             exit(KeychainProbe.cross())
         }
+        if command == "keychain-cross-read", args.count == 1 {
+            exit(KeychainProbe.crossRead())
+        }
         if command == "journal-hold", args.count == 4,
            let seconds = Double(args[3]), seconds.isFinite, (1...600).contains(seconds) {
             guard KeychainProbe.holdOpen(library: args[1], directory: args[2]) == 0 else { exit(2) }
@@ -511,8 +530,8 @@ final class Probe {
             if SessionSignals.guiAvailable() { NSApp.run() } else { RunLoop.main.run() }
             return
         }
-        if command == "owner-controls", args.count == 3 {
-            OwnerPanel.run(library: args[1], directory: args[2]); return
+        if command == "owner-controls", args.count == 4, ["create", "reopen"].contains(args[1]) {
+            OwnerPanel.run(library: args[2], directory: args[3], create: args[1] == "create"); return
         }
         guard SessionSignals.guiAvailable() else {
             Output.blocked("console_session_unavailable_no_appkit_or_capture"); exit(2)

@@ -67,6 +67,14 @@ pub fn render(view: &View<'_>) -> String {
         view.happening == "Recording",
         true,
     );
+    action(
+        &mut page,
+        &format!("/record?q={}", super::CANARY),
+        "Add synthetic sample",
+        !view.closed && view.happening == "Recording",
+        false,
+        true,
+    );
     if view.happening == "Pausing…" || view.happening == "Stopping…" {
         action(&mut page, "/poll", "Wait for ack", true, false, false);
     } else {
@@ -240,7 +248,12 @@ pub(crate) fn dispatch(
         if !local_origin(origin, port) {
             return Status::Forbidden;
         }
-        let _ = session.command(route.trim_start_matches('/'), "");
+        let arg = if route == "/record" {
+            form_q(query)
+        } else {
+            String::new()
+        };
+        let _ = session.command(route.trim_start_matches('/'), &arg);
         return if route == "/close" {
             Status::Close
         } else {

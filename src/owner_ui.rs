@@ -57,10 +57,7 @@ impl OwnerPanel {
     pub fn open(library: &Path, directory: &Path) -> Result<Self, String> {
         let cipher = VerifiedCipher::load(library)?;
         let key = random_key()?;
-        match OwnerControls::open_with(&cipher, directory, key.as_ref(), true) {
-            Ok(controls) => Ok(Self::wrap(controls)),
-            Err(_) => Ok(Self::unavailable()),
-        }
+        Self::open_with(&cipher, directory, key.as_ref(), true)
     }
 
     pub fn open_with_key(
@@ -70,10 +67,20 @@ impl OwnerPanel {
         create: bool,
     ) -> Result<Self, String> {
         let cipher = VerifiedCipher::load(library)?;
-        match OwnerControls::open_with(&cipher, directory, key, create) {
-            Ok(controls) => Ok(Self::wrap(controls)),
-            Err(_) => Ok(Self::unavailable()),
+        Self::open_with(&cipher, directory, key, create)
+    }
+
+    fn open_with(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+    ) -> Result<Self, String> {
+        let mut panel = Self::wrap(OwnerControls::open_with(cipher, directory, key, create)?);
+        if !create {
+            panel.last = Last::Pause;
         }
+        Ok(panel)
     }
 
     fn wrap(controls: OwnerControls) -> Self {
@@ -102,12 +109,13 @@ impl OwnerPanel {
         match command {
             "enroll" => self.enroll(),
             "start" => self.start(),
+            "record" => self.record(arg),
             "pause" => self.pause(),
             "poll" => self.poll(),
             "stop" => self.stop(),
             "revoke" => self.revoke(),
             "forget" => self.forget(),
-            "inspect" => self.inspect(if arg.is_empty() { CANARY } else { arg }),
+            "inspect" => self.inspect(arg),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
         }
@@ -196,10 +204,17 @@ impl OwnerPanel {
         self.last = Last::None;
         self.stop_completed = false;
         self.failure = None;
-        if let Err(reason) = self.require_live()?.capture_text(CANARY) {
-            self.failure = Some(reason);
-        }
         Ok(())
+    }
+
+    fn record(&mut self, text: &str) -> Result<(), String> {
+        match self.require_live()?.capture_text(text) {
+            Ok(()) => {
+                self.failure = None;
+                Ok(())
+            }
+            Err(reason) => self.fail_owned(reason),
+        }
     }
 
     fn pause(&mut self) -> Result<(), String> {
@@ -277,7 +292,12 @@ impl OwnerPanel {
             self.hits.clear();
             return self.fail("journal_unavailable");
         };
-        match controls.search(query) {
+        let records = if query.is_empty() {
+            controls.inspect()
+        } else {
+            controls.search(query)
+        };
+        match records {
             Ok(rows) => {
                 self.failure = None;
                 self.hits = rows
@@ -323,6 +343,7 @@ impl OwnerPanel {
         }
         match self.failure.as_deref() {
             Some("not_enrolled") => Some("not_enrolled"),
+            Some("capture_text_invalid") => Some("marker_requires_1_to_512_utf8_bytes"),
             Some("journal_unavailable") => Some("journal_unavailable"),
             Some("session_closed") => Some("session_closed"),
             Some("stop_not_confirmed") => Some("stop_not_confirmed"),
@@ -376,6 +397,7 @@ impl OwnerPanel {
         session.command("enroll", "")?;
         write("02-enrolled.html", &session)?;
         session.command("start", "")?;
+        session.command("record", CANARY)?;
         write("03-recording.html", &session)?;
         session.command("inspect", CANARY)?;
         let inspected = session.hits.len() == 1
@@ -621,6 +643,28 @@ mod tests {
         assert_eq!(
             html::dispatch(
                 &mut session,
+                "POST",
+                "/record",
+                "q=bra63ownercanary",
+                evil,
+                port
+            ),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/record",
+                "q=bra63ownercanary",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(
+                &mut session,
                 "GET",
                 "/inspect",
                 "q=bra63%6Fwnercanary",
@@ -692,6 +736,140 @@ mod tests {
         assert_eq!(session.command("start", ""), Err("session_closed".into()));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn owner_ui_markers_survive_separate_reopens() {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = temp("durable-markers");
+        let _ = fs::remove_dir_all(&directory);
+        let key = random_key().unwrap();
+        let first = "renewalmarkeralpha synthetic before";
+        let second = "renewalmarkerbeta synthetic after";
+        {
+            let mut panel = OwnerPanel::open_with(&cipher, &directory, key.as_ref(), true).unwrap();
+            panel.command("enroll", "").unwrap();
+            panel.command("start", "").unwrap();
+            panel.command("inspect", "").unwrap();
+            assert!(panel.hits.is_empty());
+            panel.command("record", first).unwrap();
+            panel.command("pause", "").unwrap();
+            assert_eq!(panel.view().happening, "Pausing…");
+            panel.command("poll", "").unwrap();
+            assert_eq!(panel.view().happening, "Paused");
+            panel.command("stop", "").unwrap();
+            panel.command("close", "").unwrap();
+        }
+        {
+            let mut panel =
+                OwnerPanel::open_with(&cipher, &directory, key.as_ref(), false).unwrap();
+            assert_eq!(panel.view().happening, "Paused");
+            assert_eq!(panel.view().permitted, "Notes");
+            panel.command("inspect", "renewalmarkeralpha").unwrap();
+            assert_eq!(panel.hits.len(), 1);
+            assert_eq!(panel.hits[0].text.as_str(), first);
+            assert!(panel.command("record", second).is_err());
+            panel.command("start", "").unwrap();
+            panel.command("record", second).unwrap();
+            panel.command("stop", "").unwrap();
+        }
+        {
+            let mut panel =
+                OwnerPanel::open_with(&cipher, &directory, key.as_ref(), false).unwrap();
+            assert_eq!(panel.view().happening, "Paused");
+            panel.command("inspect", "").unwrap();
+            assert_eq!(panel.hits.len(), 2);
+            assert_eq!(panel.hits[0].text.as_str(), second);
+            assert_eq!(panel.hits[1].text.as_str(), first);
+            panel.command("inspect", "renewalmarkerbeta").unwrap();
+            assert_eq!(panel.hits.len(), 1);
+            assert_eq!(panel.hits[0].text.as_str(), second);
+        }
+        fs::remove_dir_all(&directory).unwrap();
+        crate::Report::emit(json!({
+            "status": "OWNER_MARKER_REOPEN_PASS", "retained_markers": 2,
+            "reopens_paused": true, "key_source": "synthetic_in_memory_test_key",
+            "live_ax": false, "physical_lifecycle": "NOT_RUN", "profile_renewal": "NOT_RUN",
+            "capture_enabled": false, "release_approved": false
+        }));
+    }
+
+    #[test]
+    fn owner_ui_denied_opens_preserve_journal_and_never_create_replacement() {
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let directory = temp("denied-open");
+        let missing = temp("missing-open");
+        let _ = fs::remove_dir_all(&directory);
+        assert!(!missing.exists());
+        let key = random_key().unwrap();
+        {
+            let mut panel = OwnerPanel::open_with(&cipher, &directory, key.as_ref(), true).unwrap();
+            panel.command("enroll", "").unwrap();
+            panel.command("start", "").unwrap();
+            panel.command("record", "preservedmarker").unwrap();
+            panel.command("stop", "").unwrap();
+        }
+        let snapshot = || {
+            let mut files = fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), fs::read(entry.path()).unwrap())
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        };
+        let before = snapshot();
+        let mut wrong = Zeroizing::new([0u8; 32]);
+        wrong.copy_from_slice(key.as_ref());
+        wrong[0] ^= 1;
+        for denied_key in [&[][..], wrong.as_ref()] {
+            assert!(OwnerPanel::open_with(&cipher, &directory, denied_key, false).is_err());
+            assert_eq!(snapshot(), before);
+            assert!(OwnerPanel::open_with(&cipher, &missing, denied_key, false).is_err());
+            assert!(!missing.exists());
+        }
+        assert!(OwnerPanel::open_with(&cipher, &directory, key.as_ref(), true).is_err());
+        assert_eq!(snapshot(), before);
+        assert!(OwnerPanel::open_with(&cipher, &missing, key.as_ref(), false).is_err());
+        assert!(!missing.exists());
+        assert!(OwnerPanel::open_with(&cipher, &missing, &[], true).is_err());
+        assert!(!missing.exists());
+        {
+            let mut panel =
+                OwnerPanel::open_with(&cipher, &directory, key.as_ref(), false).unwrap();
+            panel.command("inspect", "preservedmarker").unwrap();
+            assert_eq!(panel.hits.len(), 1);
+        }
+        fs::write(directory.join("journal.db"), b"corrupt synthetic store").unwrap();
+        let corrupt = snapshot();
+        assert!(OwnerPanel::open_with(&cipher, &directory, key.as_ref(), false).is_err());
+        assert_eq!(snapshot(), corrupt);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn owner_ui_marker_input_is_bounded_and_cannot_bypass_pause() {
+        let (mut panel, directory) = panel("marker-limits");
+        panel.command("enroll", "").unwrap();
+        assert!(panel.command("record", "beforestart").is_err());
+        panel.command("start", "").unwrap();
+        for invalid in [String::new(), "x".repeat(513), "ø".repeat(257)] {
+            assert_eq!(
+                panel.command("record", &invalid),
+                Err("capture_text_invalid".into())
+            );
+        }
+        let marker = "ø".repeat(256);
+        panel.command("record", &marker).unwrap();
+        panel.command("stop", "").unwrap();
+        assert!(panel.command("record", "afterstop").is_err());
+        panel.command("inspect", "").unwrap();
+        assert_eq!(panel.hits.len(), 1);
+        assert_eq!(panel.hits[0].text.as_str(), marker);
+        drop(panel);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

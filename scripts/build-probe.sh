@@ -16,7 +16,9 @@ case "$host_arch" in
   x86_64) swift_target=x86_64-apple-macosx14.0 ;;
   *) echo "BLOCKED: unsupported host arch $host_arch" >&2; exit 2 ;;
 esac
-SDKROOT="$sdk" MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release
+# Rust's stripped proc-macro dylibs fail on macOS 27: rust-lang/rust#157750.
+CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-none} \
+  SDKROOT="$sdk" MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release
 mkdir -p "$app/Contents/MacOS"
 cp "$info" "$app/Contents/Info.plist"
 rm -f "$app/Contents/embedded.provisionprofile"
