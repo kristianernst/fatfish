@@ -2,6 +2,10 @@
 
 Status: NOT RUN. This template does not establish release readiness.
 
+Native-session class bookkeeping (fake vs live vs physical vs personal-authz)
+lives in [`docs/acceptance/`](../docs/acceptance/). It is not this release
+report and does not pass SP-01/02/03.
+
 ## Build and environment
 Record app commit, toolchains, signed identity (no private keys), dependency/source IDs, macOS/browser/app versions, hardware, battery/power mode, capture grants, fixture versions and configuration digest.
 
