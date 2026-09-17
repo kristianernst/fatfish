@@ -20,16 +20,30 @@ fn open_err(fixture: &Fixture, key: &[u8], create: bool) -> String {
     }
 }
 
+fn wrlock_errno(file: &File) -> Option<i32> {
+    let mut lock = libc::flock {
+        l_type: libc::c_short::try_from(libc::F_WRLCK).unwrap(),
+        l_whence: libc::c_short::try_from(libc::SEEK_SET).unwrap(),
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: `file` stays open for the fcntl call.
+    let got = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) };
+    if got == 0 {
+        None
+    } else {
+        std::io::Error::last_os_error().raw_os_error()
+    }
+}
+
 fn child_exclusive_code(directory: &Path) -> i32 {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    let mut cmd = Command::new("python3");
     cmd.args([
-        "--exact",
-        "journal::tests::adversarial::exclusive_db_lock_child",
-        "--nocapture",
-        "--test-threads",
-        "1",
+        "-c",
+        "import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDWR)\ntry:\n fcntl.lockf(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n sys.exit(0)\nexcept BlockingIOError:\n sys.exit(2)\nexcept OSError as e:\n sys.exit(3 if e.errno==9 else 2)",
+        directory.join("journal.db").to_str().unwrap(),
     ])
-    .env("FATFISH_LOCK_PROBE", directory.join("journal.db"))
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
@@ -48,34 +62,28 @@ fn assert_exclusive_blocked(directory: &Path) {
 }
 
 #[test]
-fn exclusive_db_lock_child() {
-    let Ok(path) = std::env::var("FATFISH_LOCK_PROBE") else {
-        return;
-    };
-    let file = OpenOptions::new()
+fn exclusive_lock_fd_must_be_writable() {
+    let path = std::env::temp_dir().join(format!(
+        "fatfish-lock-oracle-{}",
+        super::super::random_id().unwrap()
+    ));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let ro = File::open(&path).unwrap();
+    assert_eq!(wrlock_errno(&ro), Some(libc::EBADF));
+    drop(ro);
+    let rw = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(path)
+        .open(&path)
         .unwrap();
-    let mut lock = libc::flock {
-        l_type: libc::c_short::try_from(libc::F_WRLCK).unwrap(),
-        l_whence: libc::c_short::try_from(libc::SEEK_SET).unwrap(),
-        l_start: 0,
-        l_len: 0,
-        l_pid: 0,
-    };
-    // SAFETY: `file` stays open for the fcntl call.
-    let got = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) };
-    if got == 0 {
-        std::process::exit(0);
-    }
-    std::process::exit(
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
-            3
-        } else {
-            2
-        },
-    );
+    assert_eq!(wrlock_errno(&rw), None);
+    drop(rw);
+    let _ = fs::remove_file(&path);
 }
 
 #[test]
