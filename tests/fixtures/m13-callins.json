@@ -1,0 +1,30 @@
+[
+  {
+    "name": "enrolled-notes-fake",
+    "acquisition_type": "fake",
+    "content_type": "synthetic",
+    "live_ax": false,
+    "bundle_id": "com.fixture.notes",
+    "process_instance_id": "51001",
+    "window_token": "w1",
+    "neighbor_token": "w2",
+    "canary": "m13callinfakecanary",
+    "canary_edit": "m13callinfakecanaryedit",
+    "forbidden": "m13callinfakeforbidden",
+    "source_id": "00000000-0000-4000-8000-000000000071"
+  },
+  {
+    "name": "textedit-bound-tree",
+    "acquisition_type": "bound_ax_tree",
+    "content_type": "synthetic",
+    "live_ax": false,
+    "bundle_id": "com.apple.TextEdit",
+    "process_instance_id": "61071",
+    "window_token": "w1",
+    "neighbor_token": "w2",
+    "canary": "m13callinaxcanary",
+    "canary_edit": "m13callinaxcanaryedit",
+    "forbidden": "m13callinaxforbidden",
+    "source_id": "00000000-0000-4000-8000-000000000072"
+  }
+]

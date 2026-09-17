@@ -11,6 +11,9 @@ fn all_declared_synthetic_fixtures_pass() {
     let report = FixtureRunner::run().unwrap();
     assert_eq!(report["session_trace"].as_array().unwrap().len(), 13);
     assert_eq!(report["geometry"].as_array().unwrap().len(), 8);
+    assert_eq!(report["m13_callins"]["status"], "M13_CALLINS_PASS");
+    assert_eq!(report["m13_callins"]["live_ax"], false);
+    assert_eq!(report["m13_callins"]["paths"].as_array().unwrap().len(), 2);
 }
 
 #[test]

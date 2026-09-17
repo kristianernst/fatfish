@@ -1,4 +1,5 @@
 use crate::{
+    runtime::callins::M13Callins,
     session::{SessionProbe, Signal},
     window::{Geometry, WindowProbe},
 };
@@ -65,7 +66,8 @@ impl FixtureRunner {
         }
         Ok(
             json!({"kind":"synthetic_fixture_report","session_trace":trace,"geometry":windows,
-            "a_b_a_old_ticket":"rejected","capture_enabled":false,"native_gates":"NOT_ESTABLISHED"}),
+            "a_b_a_old_ticket":"rejected","capture_enabled":false,"native_gates":"NOT_ESTABLISHED",
+            "m13_callins": M13Callins::fixtures()?}),
         )
     }
 }

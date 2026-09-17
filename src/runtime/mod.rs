@@ -35,6 +35,7 @@ pub mod adapter;
 #[cfg(test)]
 mod adversarial;
 pub mod ax;
+pub mod callins;
 pub mod enrolled_app;
 pub mod live_ax;
 pub mod native_text;
