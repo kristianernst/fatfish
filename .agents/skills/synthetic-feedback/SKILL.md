@@ -34,6 +34,22 @@ shasum -a 256 -c SHA256SUMS.txt
 
 The check script runs formatting, Clippy with warnings denied, tests, fixtures, and, on macOS, an ad-hoc signed native build. Require exit 0 from both commands. A checksum failure needs investigation; do not regenerate the archive checksum manifest as a workaround. Root `SHA256SUMS.txt` lists frozen handoff artifacts only (`docs/archive/`, `assets/`, frozen `contracts/` and `examples/` originals). Do not add live trees (`README.md`, `acceptance/`, `decisions/`, `contracts/m12/`, `examples/m12/`).
 
+### M1.3 synthetic native text
+
+Live policy authority + fake adapter + encrypted journal. No AX or ScreenCapture.
+
+```sh
+cargo test --locked --lib runtime::native_text -- --nocapture
+```
+
+Require `status: SYNTHETIC_NATIVE_TEXT_PASS`, `enrolled_app_e2e: NOT_STARTED`, and `capture_enabled: false`. The fixture directory is removed. See [M1.3 evidence](../../../acceptance/m1.3-native-text-evidence.md).
+
+```sh
+cargo run --locked -- native-text-exercise /absolute/pinned/library /absolute/new/fixture-directory
+```
+
+On this host the production pin is unset, so the CLI exits 2 before creating a journal directory. The passing scenario uses the test-only SQLCipher loader.
+
 For a short fixture iteration:
 
 ```sh

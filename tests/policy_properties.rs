@@ -1016,9 +1016,10 @@ fn a_late_callback_from_the_previous_generation_is_rejected() {
     authority.pause();
     authority.verify_session();
     authority.resume().unwrap();
+    assert_eq!(authority.source_epoch(&source).unwrap().get(), 8);
     let navigated = page("/atlas/report");
     let fresh = ticket_for(&mut authority, &navigated);
-    assert_eq!(fresh.epochs().source.get(), 8);
+    assert_eq!(fresh.epochs().source.get(), 9);
 
     // The pause moved the policy epoch, so that is the reason the old lease
     // fails; the source-generation half is pinned separately, below, because a

@@ -284,3 +284,39 @@ impl ScriptedGate {
         }
     }
 }
+
+impl super::gate::Gate for ScriptedGate {
+    fn admit(&mut self, request: &Request<'_>) -> Decision {
+        ScriptedGate::admit(self, request)
+    }
+    fn claim(&mut self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
+        ScriptedGate::claim(self, ticket, identity)
+    }
+    fn cancel_lease(&mut self, ticket: &Ticket) {
+        ScriptedGate::cancel_lease(self, ticket)
+    }
+    fn validate(&self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
+        ScriptedGate::validate(self, ticket, identity)
+    }
+    fn recheck(&self, source: &SourceId, epochs: Epochs) -> Result<(), DenyReason> {
+        ScriptedGate::recheck(self, source, epochs)
+    }
+    fn pause(&mut self) -> PolicyEpoch {
+        ScriptedGate::pause(self)
+    }
+    fn resume(&mut self) -> Result<(), DenyReason> {
+        ScriptedGate::resume(self)
+    }
+    fn paused(&self) -> bool {
+        self.paused
+    }
+    fn policy_epoch(&self) -> PolicyEpoch {
+        ScriptedGate::policy_epoch(self)
+    }
+    fn session_verified(&self) -> bool {
+        ScriptedGate::session_verified(self)
+    }
+    fn now_ns(&self) -> u64 {
+        ScriptedGate::now_ns(self)
+    }
+}

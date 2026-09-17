@@ -70,7 +70,7 @@ impl Journal {
         Self::open_with(&cipher, directory, key, false)
     }
 
-    fn open_with(
+    pub(crate) fn open_with(
         cipher: &VerifiedCipher,
         directory: &Path,
         key: &[u8],
@@ -172,6 +172,10 @@ impl Journal {
             journal.write_failed += 1;
         }
         Ok(journal)
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
     }
 
     /// Trusted enrollment/control input, never called by a submission or a reader.

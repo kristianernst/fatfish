@@ -80,6 +80,7 @@ impl<C: Clock> PolicyAuthority<C> {
     /// call does not acknowledge pause.
     pub fn pause(&mut self) -> PolicyEpoch {
         self.paused = true;
+        self.session_verified = false;
         self.bump_policy_epoch();
         self.policy_epoch
     }
@@ -92,7 +93,12 @@ impl<C: Clock> PolicyAuthority<C> {
         if !self.session_verified {
             return Err(DenyReason::SessionUnverified);
         }
-        self.paused = false;
+        if self.paused {
+            if !self.retire_sources() {
+                return Err(DenyReason::EpochExhausted);
+            }
+            self.paused = false;
+        }
         self.bump_policy_epoch();
         Ok(())
     }
@@ -182,6 +188,44 @@ impl<C: Clock> PolicyAuthority<C> {
 
     pub fn source_epoch(&self, source: &SourceId) -> Option<SourceEpoch> {
         self.sources.get(source).map(|state| state.epoch)
+    }
+
+    pub fn session_verified(&self) -> bool {
+        self.session_verified
+    }
+
+    pub fn now_ns(&self) -> u64 {
+        self.clock.monotonic_ns()
+    }
+
+    pub fn cancel_lease(&mut self, ticket: &Ticket) {
+        self.outstanding.remove(&ticket.lease());
+    }
+
+    /// Writer recheck at commit. The lease was already spent at claim.
+    pub fn recheck(&self, source: &SourceId, epochs: Epochs) -> Result<(), DenyReason> {
+        if self.exhausted {
+            return Err(DenyReason::EpochExhausted);
+        }
+        if self.paused {
+            return Err(DenyReason::Paused);
+        }
+        if !self.session_verified {
+            return Err(DenyReason::SessionUnverified);
+        }
+        if self.storage_blocked {
+            return Err(DenyReason::StorageBlocked);
+        }
+        if epochs.session != self.session_epoch {
+            return Err(DenyReason::SessionUnverified);
+        }
+        if epochs.policy != self.policy_epoch {
+            return Err(DenyReason::EpochChanged);
+        }
+        match self.sources.get(source) {
+            Some(state) if state.epoch == epochs.source => Ok(()),
+            _ => Err(DenyReason::SourceChanged),
+        }
     }
 
     pub fn admit(&mut self, request: &Request<'_>) -> Decision {
@@ -370,6 +414,23 @@ impl<C: Clock> PolicyAuthority<C> {
         }
     }
 
+    fn retire_sources(&mut self) -> bool {
+        let mut nexts = Vec::with_capacity(self.sources.len());
+        for state in self.sources.values() {
+            match state.epoch.next() {
+                Some(next) => nexts.push(next),
+                None => {
+                    self.exhausted = true;
+                    return false;
+                }
+            }
+        }
+        for (state, next) in self.sources.values_mut().zip(nexts) {
+            state.epoch = next;
+        }
+        true
+    }
+
     fn bump_policy_epoch(&mut self) {
         match self.policy_epoch.next() {
             Some(next) => self.policy_epoch = next,
@@ -382,5 +443,41 @@ impl<C: Clock> PolicyAuthority<C> {
             Some(next) => self.session_epoch = next,
             None => self.exhausted = true,
         }
+    }
+}
+
+impl<C: Clock> super::gate::Gate for PolicyAuthority<C> {
+    fn admit(&mut self, request: &Request<'_>) -> Decision {
+        PolicyAuthority::admit(self, request)
+    }
+    fn claim(&mut self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
+        PolicyAuthority::claim(self, ticket, identity)
+    }
+    fn cancel_lease(&mut self, ticket: &Ticket) {
+        PolicyAuthority::cancel_lease(self, ticket)
+    }
+    fn validate(&self, ticket: &Ticket, identity: &SourceIdentity) -> Result<(), DenyReason> {
+        PolicyAuthority::validate(self, ticket, identity)
+    }
+    fn recheck(&self, source: &SourceId, epochs: Epochs) -> Result<(), DenyReason> {
+        PolicyAuthority::recheck(self, source, epochs)
+    }
+    fn pause(&mut self) -> PolicyEpoch {
+        PolicyAuthority::pause(self)
+    }
+    fn resume(&mut self) -> Result<(), DenyReason> {
+        PolicyAuthority::resume(self)
+    }
+    fn paused(&self) -> bool {
+        self.paused
+    }
+    fn policy_epoch(&self) -> PolicyEpoch {
+        PolicyAuthority::policy_epoch(self)
+    }
+    fn session_verified(&self) -> bool {
+        PolicyAuthority::session_verified(self)
+    }
+    fn now_ns(&self) -> u64 {
+        PolicyAuthority::now_ns(self)
     }
 }
