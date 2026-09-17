@@ -215,6 +215,7 @@ impl Journal {
     /// Trusted enrollment/control input. Only an activatable document is stored;
     /// provenance in this column never grants a live lease by itself.
     pub fn persist_policy(&mut self, json: &str) -> Result<(), String> {
+        self.check_fault("persist")?;
         CompiledPolicy::compile(json).map_err(|_| "policy_not_activatable")?;
         transaction(&self.db, || {
             self.db.execute(
@@ -229,6 +230,27 @@ impl Journal {
                 _ => Err("journal_control_write_not_applied".into()),
             }
         })
+    }
+
+    pub fn latest_source(&self, workspace: &WorkspaceId) -> Result<Option<SourceId>, String> {
+        match self.db.scalar(
+            "SELECT source_id FROM sources WHERE workspace_id=?1 ORDER BY rowid DESC LIMIT 1",
+            &[Param::Text(workspace.as_str())],
+        )? {
+            Cell::Text(id) => Ok(Some(
+                SourceId::parse(&id).map_err(|err| err.code().to_string())?,
+            )),
+            Cell::Null => Ok(None),
+            _ => Err("journal_column_type".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_storage_fault(&mut self, point: &'static str) {
+        self.fault = Some(Fault {
+            point,
+            crash: false,
+        });
     }
 
     pub fn approved_policy(&self) -> Result<String, String> {
@@ -246,16 +268,28 @@ impl Journal {
         workspace: &WorkspaceId,
         source: &SourceId,
     ) -> Result<bool, String> {
-        Ok(!self
-            .db
-            .query(
-                "SELECT 1 FROM sources WHERE source_id=?1 AND workspace_id=?2",
-                &[
-                    Param::Text(source.as_str()),
-                    Param::Text(workspace.as_str()),
-                ],
-            )?
-            .is_empty())
+        Ok(self.approved_identity(workspace, source)?.is_some())
+    }
+
+    pub fn approved_identity(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+    ) -> Result<Option<Value>, String> {
+        let rows = Zeroizing::new(self.db.query(
+            "SELECT approved_identity_json FROM sources WHERE source_id=?1 AND workspace_id=?2",
+            &[
+                Param::Text(source.as_str()),
+                Param::Text(workspace.as_str()),
+            ],
+        )?);
+        match rows.first().and_then(|row| row.first()) {
+            Some(Cell::Text(json)) => Ok(Some(
+                serde_json::from_str(json).map_err(|_| "stored_identity_invalid")?,
+            )),
+            None => Ok(None),
+            Some(_) => Err("journal_column_type".into()),
+        }
     }
 
     pub fn accept(&mut self, mut submission: JournalSubmission, live: Live<'_>) -> Acceptance {

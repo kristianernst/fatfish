@@ -72,7 +72,8 @@ pub enum CaptureOutcome {
     WriteFailed(SubmissionId),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PauseFailure {
     SinkFailed,
     NotQuiesced,
@@ -516,6 +517,16 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
         self.sink.request_revoke_at_or_below(epoch);
         self.pause = PauseState::Draining { epoch };
         epoch
+    }
+
+    /// Read-only pause view. Does not persist; [`Self::poll_pause`] confirms.
+    pub fn pause_view(&self) -> PausePoll {
+        match self.pause {
+            PauseState::Running => PausePoll::Idle,
+            PauseState::Draining { epoch } => PausePoll::Pending { epoch },
+            PauseState::Acknowledged { epoch } => PausePoll::Acknowledged { epoch },
+            PauseState::Failed { epoch, reason } => PausePoll::Failed { epoch, reason },
+        }
     }
 
     pub fn poll_pause(&mut self) -> PausePoll {
