@@ -32,9 +32,9 @@ use self::sink::{
 };
 
 pub mod adapter;
-pub mod ax;
 #[cfg(test)]
 mod adversarial;
+pub mod ax;
 pub mod enrolled_app;
 pub mod live_ax;
 pub mod native_text;
