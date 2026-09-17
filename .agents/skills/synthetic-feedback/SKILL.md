@@ -93,6 +93,26 @@ cargo run --locked -- owner-controls-exercise /absolute/pinned/library /absolute
 
 On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
 
+### BRA-63 owner UI (thin inspector)
+
+Local HTML inspector + Darwin panel over `OwnerControls`. Pause stays
+`Pausing…` until `poll` acks. Inspect/search read the journal.
+
+```sh
+cargo test --locked --lib owner_ui -- --nocapture
+```
+
+Require `status: OWNER_UI_PASS`, `backend: owner_controls`,
+`pausing_until_ack: true`, `independent_stop: true`, `close_stops: true`,
+`search_from_journal: true`, `capture_enabled: false`. HTML snapshots show
+Pausing… then Paused. Native AppKit is NOT_ESTABLISHED on Linux.
+
+```sh
+cargo run --locked -- owner-ui exercise /absolute/pinned/library /absolute/new/fixture-directory [html-directory]
+```
+
+On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
+
 For a short fixture iteration:
 
 ```sh

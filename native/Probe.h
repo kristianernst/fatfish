@@ -14,3 +14,7 @@ int32_t ff_journal_hold_open(const char *library, const char *directory,
                              const uint8_t *key);
 int32_t ff_journal_hold_sample(void);
 int32_t ff_journal_hold_close(void);
+int32_t ff_owner_open(const char *library, const char *directory,
+                      const uint8_t *key, bool create);
+int32_t ff_owner_cmd(const char *command, const char *arg);
+int32_t ff_owner_view(uint8_t *buf, size_t cap);

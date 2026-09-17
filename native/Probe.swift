@@ -511,6 +511,9 @@ final class Probe {
             if SessionSignals.guiAvailable() { NSApp.run() } else { RunLoop.main.run() }
             return
         }
+        if command == "owner-controls", args.count == 3 {
+            OwnerPanel.run(library: args[1], directory: args[2]); return
+        }
         guard SessionSignals.guiAvailable() else {
             Output.blocked("console_session_unavailable_no_appkit_or_capture"); exit(2)
         }

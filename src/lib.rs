@@ -1,6 +1,7 @@
 pub mod fixtures;
 pub mod journal;
 pub mod owner;
+pub mod owner_ui;
 pub mod policy;
 pub mod runtime;
 pub mod session;
@@ -8,6 +9,7 @@ pub mod storage;
 pub mod window;
 
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::io::{self, Write};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -235,4 +237,101 @@ pub extern "C" fn ff_journal_hold_sample() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ff_journal_hold_close() -> i32 {
     emit_hold(journal::hold_close())
+}
+
+thread_local! {
+    static OWNER: RefCell<Option<owner_ui::OwnerPanel>> = const { RefCell::new(None) };
+}
+
+/// # Safety
+/// Paths are NUL-terminated UTF-8 strings and `key` points to 32 initialized
+/// bytes, all live for this synchronous call. Synthetic fixtures only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_owner_open(
+    library: *const std::ffi::c_char,
+    directory: *const std::ffi::c_char,
+    key: *const u8,
+    create: bool,
+) -> i32 {
+    if library.is_null() || directory.is_null() || key.is_null() {
+        return 2;
+    }
+    // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
+    let result = unsafe {
+        match (
+            std::ffi::CStr::from_ptr(library).to_str(),
+            std::ffi::CStr::from_ptr(directory).to_str(),
+        ) {
+            (Ok(library), Ok(directory)) => owner_ui::OwnerPanel::open_with_key(
+                std::path::Path::new(library),
+                std::path::Path::new(directory),
+                std::slice::from_raw_parts(key, 32),
+                create,
+            ),
+            _ => Err("invalid_path".into()),
+        }
+    };
+    match result {
+        Ok(session) => {
+            OWNER.with(|slot| *slot.borrow_mut() = Some(session));
+            0
+        }
+        Err(reason) => {
+            Report::emit(json!({"kind":"owner_ui","status":"BLOCKED","reason":reason,
+                "capture_enabled":false}));
+            2
+        }
+    }
+}
+
+/// # Safety
+/// `command` and `arg` are NUL-terminated UTF-8 strings live for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_owner_cmd(
+    command: *const std::ffi::c_char,
+    arg: *const std::ffi::c_char,
+) -> i32 {
+    if command.is_null() {
+        return 2;
+    }
+    // SAFETY: the native caller owns the strings for the duration of this call.
+    let (command, arg) = unsafe {
+        let command = std::ffi::CStr::from_ptr(command).to_str().unwrap_or("");
+        let arg = if arg.is_null() {
+            ""
+        } else {
+            std::ffi::CStr::from_ptr(arg).to_str().unwrap_or("")
+        };
+        (command, arg)
+    };
+    OWNER.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(session) => i32::from(session.command(command, arg).is_err()),
+        None => 2,
+    })
+}
+
+/// # Safety
+/// `buf` is writable for `cap` bytes for this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ff_owner_view(buf: *mut u8, cap: usize) -> i32 {
+    if buf.is_null() || cap == 0 {
+        return -1;
+    }
+    OWNER.with(|slot| {
+        let slot = slot.borrow();
+        let Some(session) = slot.as_ref() else {
+            return -1;
+        };
+        let json = session.view_json().to_string();
+        let bytes = json.as_bytes();
+        if bytes.len() >= cap {
+            return -1;
+        }
+        // SAFETY: buf has cap bytes; len < cap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+            *buf.add(bytes.len()) = 0;
+        }
+        bytes.len() as i32
+    })
 }
