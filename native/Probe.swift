@@ -2,6 +2,7 @@ import AppKit
 import ScreenCaptureKit
 import Security
 import LocalAuthentication
+import IOKit
 
 // Probe-only native boundary. All AppKit/ScreenCaptureKit objects stay on main.
 // Rust receives synchronous integers or borrowed buffers; no native pointers
@@ -32,36 +33,64 @@ final class SessionSignals {
             && session[kCGSessionLoginDoneKey as String] as? Bool == true
     }
 
+    // An undocumented deny hint, not proof that capture is safe when false.
+    static func consoleLockHint() -> Bool? {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        guard let value = IORegistryEntryCreateCFProperty(
+            root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return (value as! NSNumber).boolValue
+    }
+
+    static func ownerSessionNotDenied() -> Bool {
+        // Only for manually invoked synthetic owner operations, not capture authority.
+        guiAvailable() && consoleLockHint() == false
+    }
+
+    @discardableResult
+    static func signal(_ code: UInt32) -> UInt64 {
+        let epoch = ff_session_event(code)
+        OwnerPanel.shared?.sessionChanged()
+        return epoch
+    }
+
     static func install() {
-        ff_session_event(0)
+        signal(0)
         let names: [(Notification.Name, UInt32)] = [
             (NSWorkspace.sessionDidResignActiveNotification, 1),
             (NSWorkspace.sessionDidBecomeActiveNotification, 2),
             (NSWorkspace.willSleepNotification, 3),
             (NSWorkspace.didWakeNotification, 4),
             (NSWorkspace.screensDidSleepNotification, 5),
-            (NSWorkspace.screensDidWakeNotification, 6)
+            (NSWorkspace.screensDidWakeNotification, 6),
+            (NSWorkspace.willPowerOffNotification, 11)
         ]
         for (name, code) in names {
             tokens.append(NSWorkspace.shared.notificationCenter.addObserver(
                 forName: name, object: nil, queue: .main
             ) { _ in
-                let staleEpoch = ff_epoch()
-                let newEpoch = ff_session_event(code)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    Output.emit(["spike": "SP-01", "kind": "synthetic_late_callback",
-                                 "ticket_epoch": staleEpoch, "block_epoch": newEpoch,
-                                 "discarded": staleEpoch != ff_epoch()])
+                MainActor.assumeIsolated {
+                    let staleEpoch = ff_epoch()
+                    let newEpoch = signal(code)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        Output.emit(["spike": "SP-01", "kind": "synthetic_late_callback",
+                                     "ticket_epoch": staleEpoch, "block_epoch": newEpoch,
+                                     "discarded": staleEpoch != ff_epoch()])
+                    }
                 }
             })
         }
-        // Preflight does not request permission. Polling is not a lock detector.
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+        // Neither polling nor event delivery establishes immediate lock coverage.
+        let timer = Timer(timeInterval: 0.5, repeats: true) { _ in
             MainActor.assumeIsolated {
                 let current = CGPreflightScreenCaptureAccess()
-                if current != permission { permission = current; ff_session_event(7) }
+                if current != permission { permission = current; signal(7) }
+                _ = OwnerPanel.shared?.checkSession()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     static func preflight() {

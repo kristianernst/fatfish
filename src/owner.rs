@@ -241,6 +241,12 @@ impl OwnerControls {
         self.snapshot()
     }
 
+    pub(crate) fn block_session(mut self) -> Result<(), String> {
+        self.runtime.gate_mut().session_transition();
+        // Consuming the controls closes the journal even if the barrier fails.
+        self.stop().map(|_| ())
+    }
+
     pub fn revoke(&mut self) -> Result<OwnerSnapshot, String> {
         self.require_open()?;
         if matches!(self.enrollment(), Enrollment::Absent) {
@@ -896,6 +902,52 @@ mod tests {
         }
         session.capture_text(CANARY).unwrap();
         drop(session);
+        drop(cleanup);
+    }
+
+    #[test]
+    fn session_block_revokes_pending_work_and_releases_writer() {
+        let (mut session, cleanup, key) = session("session-block-pending");
+        session.enroll(BUNDLE_DEFAULT).unwrap();
+        session.start().unwrap();
+        session.capture_text("committedbeforeblock").unwrap();
+        session
+            .runtime
+            .adapter_mut()
+            .set_payload(approved_text("pendingatblock"));
+        assert!(matches!(
+            session
+                .runtime
+                .capture(&session.source, &session.identity, Want::Text),
+            CaptureOutcome::Accepted(_)
+        ));
+        session.block_session().unwrap();
+
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let reopened = OwnerControls::open_with(&cipher, &cleanup.0, key.as_ref(), false).unwrap();
+        assert_eq!(reopened.snapshot().recording.confirmed, Confirmed::Paused);
+        assert!(reopened.search("pendingatblock").unwrap().is_empty());
+        assert_eq!(reopened.search("committedbeforeblock").unwrap().len(), 1);
+        drop(reopened);
+        drop(cleanup);
+    }
+
+    #[test]
+    fn failed_session_barrier_still_releases_writer_and_reopens_paused() {
+        let (mut session, cleanup, key) = session("session-block-failure");
+        session.enroll(BUNDLE_DEFAULT).unwrap();
+        session.start().unwrap();
+        session.capture_text(CANARY).unwrap();
+        session.runtime.sink_mut().inject_storage_fault("pause");
+        assert_eq!(session.block_session(), Err("pause_failed".into()));
+
+        let cipher = VerifiedCipher::test_fixture().unwrap();
+        let mut reopened =
+            OwnerControls::open_with(&cipher, &cleanup.0, key.as_ref(), false).unwrap();
+        assert_eq!(reopened.snapshot().recording.confirmed, Confirmed::Paused);
+        assert!(reopened.capture_text("afterfailedbarrier").is_err());
+        assert_eq!(reopened.search(CANARY).unwrap().len(), 1);
+        drop(reopened);
         drop(cleanup);
     }
 
