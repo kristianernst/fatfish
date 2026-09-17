@@ -85,6 +85,13 @@ impl<C: Clock> PolicyAuthority<C> {
         self.policy_epoch
     }
 
+    /// Retire live tickets without pausing. Admission stays open for a fresh
+    /// generation; outstanding epochs no longer recheck.
+    pub fn retire_generation(&mut self) -> PolicyEpoch {
+        self.bump_policy_epoch();
+        self.policy_epoch
+    }
+
     /// Requires a session verified after the blocking transition.
     pub fn resume(&mut self) -> Result<(), DenyReason> {
         if self.exhausted {
@@ -464,6 +471,9 @@ impl<C: Clock> super::gate::Gate for PolicyAuthority<C> {
     }
     fn pause(&mut self) -> PolicyEpoch {
         PolicyAuthority::pause(self)
+    }
+    fn retire_generation(&mut self) -> PolicyEpoch {
+        PolicyAuthority::retire_generation(self)
     }
     fn resume(&mut self) -> Result<(), DenyReason> {
         PolicyAuthority::resume(self)

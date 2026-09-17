@@ -11,6 +11,7 @@ use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
+mod adversarial;
 mod deletion;
 mod gaps;
 mod maintenance;

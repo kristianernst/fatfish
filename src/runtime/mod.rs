@@ -33,6 +33,8 @@ use self::sink::{
 
 pub mod adapter;
 pub mod ax;
+#[cfg(test)]
+mod adversarial;
 pub mod enrolled_app;
 pub mod live_ax;
 pub mod native_text;
@@ -579,6 +581,22 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
             return epoch;
         }
         let epoch = self.gate.pause();
+        self.discard_uncommitted(epoch);
+        self.pause = PauseState::Draining { epoch };
+        epoch
+    }
+
+    /// Stop-at-boundary drain: retire the live generation without persisting
+    /// pause. Late native callbacks, queued hints, and accepted work from
+    /// the previous generation cannot commit.
+    pub fn revoke_uncommitted(&mut self) -> PolicyEpoch {
+        let previous = self.gate.policy_epoch();
+        let epoch = self.gate.retire_generation();
+        self.discard_uncommitted(previous);
+        epoch
+    }
+
+    fn discard_uncommitted(&mut self, epoch: PolicyEpoch) {
         self.accounts.discarded += self.queued.len() as u64;
         self.queued.clear();
         self.submissions.clear();
@@ -591,8 +609,6 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
             self.late = Some(held);
         }
         self.sink.request_revoke_at_or_below(epoch);
-        self.pause = PauseState::Draining { epoch };
-        epoch
     }
 
     /// Read-only pause view. Does not persist; [`Self::poll_pause`] confirms.

@@ -98,6 +98,8 @@ impl Journal {
                 .mode(0o600)
                 .open(&path)
                 .map_err(|_| "journal_file_reservation_failed")?;
+        } else {
+            refuse_uninitialized_journal(&path)?;
         }
         let lock = OpenOptions::new()
             .read(true)
@@ -482,6 +484,7 @@ impl Journal {
                             schema::text_body(&payload.bytes).map_err(|_| CommitError::Storage)?;
                         self.db.execute("INSERT INTO text_search(payload_id,workspace_id,body) VALUES(?1,?2,?3)",
                             &[Param::Text(&payload_id),Param::Text(submission.workspace.as_str()),Param::Text(&body)])?;
+                        self.check_fault("index")?;
                     }
                     payload_id
                 }
@@ -843,6 +846,22 @@ impl From<String> for CommitError {
     fn from(_: String) -> Self {
         Self::Storage
     }
+}
+
+/// Open never keys an empty or plaintext file: SQLCipher would create a new store.
+fn refuse_uninitialized_journal(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "journal_missing_no_reset")?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("journal_missing_no_reset".into());
+    }
+    let mut header = [0u8; 16];
+    let read = File::open(path)
+        .and_then(|mut file| file.read(&mut header))
+        .map_err(|_| "journal_file_unavailable_no_reset")?;
+    if header[..read].starts_with(b"SQLite format 3") {
+        return Err("journal_plaintext_refused".into());
+    }
+    Ok(())
 }
 
 fn derive_key(key: &[u8]) -> Zeroizing<[u8; 32]> {
