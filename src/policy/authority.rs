@@ -80,6 +80,7 @@ impl<C: Clock> PolicyAuthority<C> {
     /// call does not acknowledge pause.
     pub fn pause(&mut self) -> PolicyEpoch {
         self.paused = true;
+        self.session_verified = false;
         self.bump_policy_epoch();
         self.policy_epoch
     }
@@ -92,7 +93,12 @@ impl<C: Clock> PolicyAuthority<C> {
         if !self.session_verified {
             return Err(DenyReason::SessionUnverified);
         }
-        self.paused = false;
+        if self.paused {
+            if !self.retire_sources() {
+                return Err(DenyReason::EpochExhausted);
+            }
+            self.paused = false;
+        }
         self.bump_policy_epoch();
         Ok(())
     }
@@ -406,6 +412,23 @@ impl<C: Clock> PolicyAuthority<C> {
         } else {
             Err(DenyReason::SourceRebound)
         }
+    }
+
+    fn retire_sources(&mut self) -> bool {
+        let mut nexts = Vec::with_capacity(self.sources.len());
+        for state in self.sources.values() {
+            match state.epoch.next() {
+                Some(next) => nexts.push(next),
+                None => {
+                    self.exhausted = true;
+                    return false;
+                }
+            }
+        }
+        for (state, next) in self.sources.values_mut().zip(nexts) {
+            state.epoch = next;
+        }
+        true
     }
 
     fn bump_policy_epoch(&mut self) {

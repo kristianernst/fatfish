@@ -388,6 +388,7 @@ impl Drop for FixtureDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::epoch::SourceEpoch;
     use crate::runtime::sink::TestSink;
 
     fn source() -> SourceId {
@@ -424,9 +425,9 @@ mod tests {
         assert_eq!(runtime.adapter().acquire_count(), 0);
     }
 
-    #[test]
-    fn granted_native_text_commits_through_live_authority() {
-        let identity = Session::native(BUNDLE);
+    fn ready_live(
+        identity: &SourceIdentity,
+    ) -> CaptureRuntime<TestSink, PolicyAuthority<ManualClock>> {
         let mut authority = PolicyAuthority::new(ManualClock::new(0));
         authority
             .activate_policy(&SyntheticNativeText::grant_policy())
@@ -440,6 +441,58 @@ mod tests {
         let mut runtime = CaptureRuntime::with_sink(authority, TestSink::new());
         runtime.adapter_mut().set_resolved(identity.clone());
         runtime.adapter_mut().set_payload(approved_text(CANARY));
+        runtime
+    }
+
+    #[test]
+    fn live_pause_requires_fresh_session_before_resume() {
+        let identity = Session::native(BUNDLE);
+        let mut runtime = ready_live(&identity);
+        runtime.begin_pause();
+        assert!(matches!(
+            runtime.poll_pause(),
+            PausePoll::Acknowledged { .. }
+        ));
+        assert!(!runtime.gate().session_verified());
+        assert_eq!(runtime.resume(), Err(DenyReason::SessionUnverified));
+        runtime.gate_mut().verify_session();
+        runtime.resume().unwrap();
+        assert!(matches!(
+            runtime.capture(&source(), &identity, Want::Text),
+            CaptureOutcome::Submitted(_)
+        ));
+    }
+
+    #[test]
+    fn live_resume_advances_enrolled_source_epochs() {
+        let identity = Session::native(BUNDLE);
+        let mut runtime = ready_live(&identity);
+        assert!(matches!(
+            runtime.capture(&source(), &identity, Want::Text),
+            CaptureOutcome::Submitted(_)
+        ));
+        let before = runtime.gate().source_epoch(&source()).unwrap();
+        runtime.begin_pause();
+        assert!(matches!(
+            runtime.poll_pause(),
+            PausePoll::Acknowledged { .. }
+        ));
+        runtime.gate_mut().verify_session();
+        runtime.resume().unwrap();
+        let after = before.next().unwrap();
+        assert_eq!(runtime.gate().source_epoch(&source()).unwrap(), after);
+        assert_ne!(after, SourceEpoch::ZERO);
+        assert!(matches!(
+            runtime.capture(&source(), &identity, Want::Text),
+            CaptureOutcome::Submitted(_)
+        ));
+        assert_eq!(runtime.sink().count(), 2);
+    }
+
+    #[test]
+    fn granted_native_text_commits_through_live_authority() {
+        let identity = Session::native(BUNDLE);
+        let mut runtime = ready_live(&identity);
         assert!(matches!(
             runtime.capture(&source(), &identity, Want::Text),
             CaptureOutcome::Submitted(_)
