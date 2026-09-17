@@ -113,6 +113,32 @@ cargo run --locked -- owner-ui exercise /absolute/pinned/library /absolute/new/f
 
 On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
 
+### M1.3 live AX (one enrolled app)
+
+Bound Accessibility path for `com.apple.TextEdit`. FakeAdapter is not the
+acquisition path. On Linux, `macos_ax` is `NOT_RUN`; Mac-gated tests still
+compile behind `cfg(macos)`. A Mac operator on a dedicated test account can
+promote live AX with `FATFISH_LIVE_AX=1`, `FATFISH_LIVE_AX_PID`,
+`FATFISH_LIVE_AX_WINDOW`, and optional `FATFISH_LIVE_AX_START`
+(synthetic TextEdit document only).
+
+```sh
+cargo test --locked --lib runtime::ax -- --nocapture
+cargo test --locked --lib runtime::live_ax -- --nocapture
+```
+
+Require `status: LIVE_AX_SLICE_PASS`, `first_supported_app: com.apple.TextEdit`,
+`macos_ax: NOT_RUN` on Linux, `frontmost_text_absent: true`,
+`independent_edit_searched: true` (edit token absent on the first
+observation, then present on a later one), and `capture_enabled: false`. See
+[live-AX evidence](../../../acceptance/m1.3-live-ax-evidence.md).
+
+```sh
+cargo run --locked -- live-ax-exercise /absolute/pinned/library /absolute/new/fixture-directory
+```
+
+On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
+
 For a short fixture iteration:
 
 ```sh

@@ -166,13 +166,8 @@ impl CompiledPolicy {
     pub(super) fn preflight(&self, identity: &SourceIdentity) -> Result<(), DenyReason> {
         match identity {
             SourceIdentity::Native { bundle_id, .. } => {
-                if HARD_EXCLUDED_BUNDLES.contains(&bundle_id.as_str()) {
-                    return Err(DenyReason::HardExcluded);
-                }
-                if BROWSER_BUNDLES.contains(&bundle_id.as_str())
-                    || EDITOR_BUNDLES.contains(&bundle_id.as_str())
-                {
-                    return Err(DenyReason::AdapterRouting);
+                if let Some(reason) = native_bundle_deny(bundle_id) {
+                    return Err(reason);
                 }
             }
             SourceIdentity::Browser { private_mode, .. } => {
@@ -373,4 +368,15 @@ fn excluded_path(path: &str) -> bool {
 
 fn valid_prefix(prefix: &str) -> bool {
     prefix.starts_with('/') && bounded(prefix, 2048) && traversal_free(prefix)
+}
+
+/// Browser, Terminal, and hard-excluded bundles never reach generic AX.
+pub(crate) fn native_bundle_deny(bundle_id: &str) -> Option<DenyReason> {
+    if HARD_EXCLUDED_BUNDLES.contains(&bundle_id) {
+        Some(DenyReason::HardExcluded)
+    } else if BROWSER_BUNDLES.contains(&bundle_id) || EDITOR_BUNDLES.contains(&bundle_id) {
+        Some(DenyReason::AdapterRouting)
+    } else {
+        None
+    }
 }

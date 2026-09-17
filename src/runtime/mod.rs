@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 
 use crate::policy::admission::{
-    Allowance, Decision, DenyReason, ImageCaptureMode, Request, Ticket, Want,
+    Allowance, Decision, DenyReason, ImageCaptureMode, MAX_STRUCTURED_TEXT_BYTES, Request, Ticket,
+    Want,
 };
 use crate::policy::epoch::PolicyEpoch;
 use crate::policy::gate::Gate;
@@ -24,14 +25,16 @@ use crate::policy::ids::{
 use crate::policy::scripted::ScriptedGate;
 
 use self::adapter::{AcquireStart, Candidate, FakeAdapter, approved_text_utf8_bytes};
+use self::ax::BoundAcquireError;
 use self::sink::{
     DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE,
-    Sink, Submission, SubmitResult, TEXT_ENCODING, TEXT_PROJECTION, TestSink, payload_digest,
-    wall_now_ns, wall_utc,
+    Sink, Submission, SubmitResult, TEXT_ENCODING, TestSink, payload_digest, wall_now_ns, wall_utc,
 };
 
 pub mod adapter;
+pub mod ax;
 pub mod enrolled_app;
+pub mod live_ax;
 pub mod native_text;
 pub mod sink;
 
@@ -318,6 +321,79 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
         want: Want,
     ) -> CaptureOutcome {
         self.capture_with_id(source, identity, want, None)
+    }
+
+    /// Admit the authorized identity, claim that same identity, then acquire.
+    /// The closure must read the bound process/window; it must not sample
+    /// frontmost and stamp the approved identity afterward.
+    pub fn capture_authorized<F>(
+        &mut self,
+        source: &SourceId,
+        identity: &SourceIdentity,
+        acquire: F,
+    ) -> CaptureOutcome
+    where
+        F: FnOnce() -> Result<Candidate, BoundAcquireError>,
+    {
+        self.accounts.attempts += 1;
+        if !matches!(self.pause, PauseState::Running) {
+            self.accounts.denied += 1;
+            return CaptureOutcome::Denied(DenyReason::Paused);
+        }
+        let reserved = MAX_STRUCTURED_TEXT_BYTES;
+        if self.submissions.len() >= MAX_TRACKED_SUBMISSIONS
+            || !self.can_start(source, Want::Text, reserved)
+        {
+            self.accounts.queue_full += 1;
+            return CaptureOutcome::Gap(GapReason::QueueFull);
+        }
+        let ticket = match self.gate.admit(&Request {
+            source,
+            identity,
+            want: Want::Text,
+        }) {
+            Decision::Deny(reason) => {
+                self.accounts.denied += 1;
+                return CaptureOutcome::Denied(reason);
+            }
+            Decision::Admit(ticket) => ticket,
+        };
+        self.accounts.admitted += 1;
+        if let Err(reason) = self.gate.claim(&ticket, identity) {
+            self.gate.cancel_lease(&ticket);
+            self.accounts.denied += 1;
+            return CaptureOutcome::Denied(reason);
+        }
+        self.reserved_bytes += reserved;
+        let id = mint_submission_id();
+        self.submissions.insert(
+            id.clone(),
+            TrackedSubmission {
+                workspace: ticket.workspace().clone(),
+                source: source.clone(),
+                want: Want::Text,
+                retryable: false,
+            },
+        );
+        let op = HeldOp {
+            id,
+            ticket,
+            reserved,
+            monotonic_start_ns: self.gate.now_ns(),
+            wall_start_ns: wall_now_ns(),
+        };
+        match acquire() {
+            Ok(candidate) => {
+                self.accounts.acquired += 1;
+                self.finish(op, candidate)
+            }
+            Err(error) => {
+                self.submissions.remove(&op.id);
+                self.release(op.reserved);
+                self.accounts.discarded += 1;
+                error.into_outcome()
+            }
+        }
     }
 
     /// Retry only a write failure, acquiring new content under a fresh ticket.
@@ -624,8 +700,9 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
         let projection_version = if image {
             IMAGE_PROJECTION
         } else {
-            TEXT_PROJECTION
+            candidate.projection
         };
+        let limits_reached = candidate.limits_reached;
         let modality = if image {
             Modality::Image
         } else {
@@ -657,6 +734,7 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
                 monotonic_end_ns,
                 bytes,
                 image,
+                limits_reached,
             },
             &|source, epochs| {
                 self.gate

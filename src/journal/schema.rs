@@ -11,7 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::Modality;
-use crate::runtime::sink::{Submission, TEXT_ENCODING, TEXT_PROJECTION};
+use crate::runtime::sink::{AX_TEXT_PROJECTION, Submission, TEXT_ENCODING, TEXT_PROJECTION};
 
 const OBSERVATION: &str = include_str!("../../contracts/m12/observation.schema.json");
 const TEXT: &str = include_str!("../../contracts/text-payload.schema.json");
@@ -396,15 +396,31 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
     if submission.modality != Modality::Text
         || submission.image
         || submission.encoding != TEXT_ENCODING
-        || submission.projection_version != TEXT_PROJECTION
+        || (submission.projection_version != TEXT_PROJECTION
+            && submission.projection_version != AX_TEXT_PROJECTION)
     {
         return Err("runtime_projection_unsupported");
     }
+    let (adapter_name, trigger, reason) = if submission.projection_version == AX_TEXT_PROJECTION {
+        ("live-ax", "source_changed", "ax_window_text")
+    } else {
+        ("synthetic-runtime", "fallback", "synthetic_projection")
+    };
     submission
         .identity
         .validate()
         .map_err(|_| "runtime_identity_invalid")?;
     let utf8_bytes = text_utf8_bytes(&submission.bytes)?;
+    let quality_status = if submission.limits_reached.is_empty() {
+        "partial"
+    } else {
+        "truncated"
+    };
+    let editable_state = if submission.projection_version == AX_TEXT_PROJECTION {
+        "draft_unsubmitted"
+    } else {
+        "unknown"
+    };
     let captured = json!({
         "wall_start": submission.wall_start_utc,
         "wall_end": submission.wall_end_utc,
@@ -418,7 +434,7 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
         "boot_id": submission.boot.as_str(),
         "workspace_id": submission.workspace.as_str(),
         "adapter": {
-            "name": "synthetic-runtime",
+            "name": adapter_name,
             "version": env!("CARGO_PKG_VERSION"),
             "submission_id": submission.id.as_str()
         },
@@ -439,7 +455,7 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
             "grant_ids": submission.grants.iter().map(|id| id.as_str()).collect::<Vec<_>>()
         },
         "time": captured,
-        "trigger": "fallback",
+        "trigger": trigger,
         "actor": "unknown",
         "capture_group_id": null,
         "temporal_relation": "single_modality",
@@ -447,15 +463,15 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
             "time": captured,
             "projection_version": submission.projection_version,
             "quality": {
-                "status": "partial",
-                "reasons": ["synthetic_projection"],
+                "status": quality_status,
+                "reasons": [reason],
                 "redacted_regions": 0,
-                "limits_reached": []
+                "limits_reached": submission.limits_reached
             },
             "kind": "text",
             "extent": "window_text",
             "approved_text_utf8_bytes": utf8_bytes,
-            "editable_state": "unknown"
+            "editable_state": editable_state
         }],
         "modality_status": {"text": "available", "image": "not_enabled"}
     });
