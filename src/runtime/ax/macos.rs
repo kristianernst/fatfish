@@ -5,6 +5,8 @@ use std::ffi::{CString, c_char, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+
 use super::{
     AX_CALL_TIMEOUT_SEC, AxNode, AxRole, AxTarget, BoundAcquireError, TRAVERSAL_BUDGET_NS,
 };
@@ -161,23 +163,95 @@ fn verify_process_bind(pid: i32, start_ns: u64) -> Result<(), BoundAcquireError>
 }
 
 pub fn snapshot(target: &AxTarget, now_ns: u64) -> Result<Candidate, BoundAcquireError> {
-    let window = copy_bound_window(target)?;
+    let window = with_bound_window(target, |window, pid, bundle, budget| {
+        let mut node = copy_element(window, pid, bundle, &target.window_token, 0, budget)?;
+        let bind = super::parse_process_bind(&target.process_instance_id)
+            .ok_or(BoundAcquireError::UncertainAttribution)?;
+        verify_process_bind(pid, bind.start_ns)?;
+        node.role = AxRole::Window;
+        node.pid = pid;
+        node.start_ns = bind.start_ns;
+        node.bundle_id = bundle.into();
+        node.window_token = target.window_token.clone();
+        Ok(node)
+    })?;
     super::snapshot(&window, target, now_ns)
 }
 
-fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
+pub fn validate_target(target: &AxTarget) -> Result<(), BoundAcquireError> {
+    with_bound_window(target, |_, _, _, _| Ok(()))
+}
+
+fn with_bound_window<T>(
+    target: &AxTarget,
+    read: impl FnOnce(*mut c_void, i32, &str, &mut Budget) -> Result<T, BoundAcquireError>,
+) -> Result<T, BoundAcquireError> {
     if target.window_token.is_empty() || target.bundle_id.is_empty() {
         return Err(BoundAcquireError::UncertainAttribution);
     }
+    let bind = super::parse_process_bind(&target.process_instance_id)
+        .ok_or(BoundAcquireError::UncertainAttribution)?;
+    with_windows(
+        bind.pid,
+        bind.start_ns,
+        &target.bundle_id,
+        |windows, budget| {
+            let matches: Vec<_> = windows
+                .iter()
+                .filter(|(token, _)| token.as_deref() == Some(target.window_token.as_str()))
+                .map(|(_, window)| *window)
+                .collect();
+            let window = match matches.as_slice() {
+                [window] => *window,
+                [] => return Err(BoundAcquireError::TargetMissing),
+                _ => return Err(BoundAcquireError::UncertainAttribution),
+            };
+            read(window, bind.pid, &target.bundle_id, budget)
+        },
+    )
+}
+
+pub fn discover_textedit(pid: i32) -> Result<Value, BoundAcquireError> {
+    let start_ns = process_start_ns(pid).ok_or(BoundAcquireError::UncertainAttribution)?;
+    with_windows(
+        pid,
+        start_ns,
+        super::FIRST_SUPPORTED_BUNDLE,
+        |windows, _| {
+            if windows.len() > 32 {
+                return Err(BoundAcquireError::Busy);
+            }
+            let mut counts = std::collections::BTreeMap::new();
+            for (token, _) in &windows {
+                if let Some(token) = token {
+                    *counts.entry(token.clone()).or_insert(0usize) += 1;
+                }
+            }
+            let missing = windows.iter().filter(|(token, _)| token.is_none()).count();
+            let duplicate = counts.values().filter(|count| **count > 1).count();
+            let unique: Vec<_> = counts
+                .into_iter()
+                .filter_map(|(token, count)| (count == 1).then_some(token))
+                .collect();
+            Ok(json!({"pid":pid, "process_start_ns":start_ns.to_string(),
+            "window_count":windows.len(), "missing_identifier_count":missing,
+            "duplicate_identifier_count":duplicate, "unique_identifiers":unique}))
+        },
+    )
+}
+
+fn with_windows<T>(
+    pid: i32,
+    start_ns: u64,
+    expected_bundle: &str,
+    read: impl FnOnce(Vec<(Option<String>, *mut c_void)>, &mut Budget) -> Result<T, BoundAcquireError>,
+) -> Result<T, BoundAcquireError> {
     if !process_trusted() {
         return Err(BoundAcquireError::Untrusted);
     }
-    let bind = super::parse_process_bind(&target.process_instance_id)
-        .ok_or(BoundAcquireError::UncertainAttribution)?;
-    verify_process_bind(bind.pid, bind.start_ns)?;
-    let pid = bind.pid;
+    verify_process_bind(pid, start_ns)?;
     let bundle = bundle_id_for_pid(pid).ok_or(BoundAcquireError::UncertainAttribution)?;
-    if bundle != target.bundle_id {
+    if bundle != expected_bundle {
         return Err(BoundAcquireError::UncertainAttribution);
     }
     // SAFETY: AXUIElementCreateApplication returns a +1 AXUIElement or null.
@@ -192,7 +266,10 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
     }
     // SAFETY: windows is a CFArray produced by AXWindows.
     let count = unsafe { CFArrayGetCount(windows.as_ptr()) };
-    let mut matches = Vec::new();
+    if count < 0 || count > super::MAX_VISITED_NODES as isize {
+        return Err(BoundAcquireError::Busy);
+    }
+    let mut bindings = Vec::new();
     for index in 0..count {
         if budget.expired() {
             return Err(BoundAcquireError::Timeout);
@@ -212,36 +289,13 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
         if pid_status != AX_OK || window_pid != pid {
             return Err(BoundAcquireError::UncertainAttribution);
         }
-        let Some(token) = stable_window_token(window_ptr, &budget)? else {
-            continue;
-        };
-        if token == target.window_token {
-            matches.push(window_ptr);
-        }
+        bindings.push((stable_window_token(window_ptr, &budget)?, window_ptr));
     }
-    let window_ptr = match matches.as_slice() {
-        [window] => *window,
-        [] => return Err(BoundAcquireError::TargetMissing),
-        _ => return Err(BoundAcquireError::UncertainAttribution),
-    };
-    verify_process_bind(pid, bind.start_ns)?;
+    verify_process_bind(pid, start_ns)?;
     if budget.expired() {
         return Err(BoundAcquireError::Timeout);
     }
-    let mut node = copy_element(
-        window_ptr,
-        pid,
-        &bundle,
-        &target.window_token,
-        0,
-        &mut budget,
-    )?;
-    node.role = AxRole::Window;
-    node.pid = pid;
-    node.start_ns = bind.start_ns;
-    node.bundle_id = bundle;
-    node.window_token = target.window_token.clone();
-    Ok(node)
+    read(bindings, &mut budget)
 }
 
 fn stable_window_token(

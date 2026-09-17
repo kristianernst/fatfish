@@ -2,6 +2,8 @@
 //! Happening is one phrase from requested≠confirmed; pause stays “Pausing…” until poll.
 
 mod html;
+#[cfg(test)]
+mod rehearsal_tests;
 
 use std::fs::File;
 use std::io::Read;
@@ -10,7 +12,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::owner::{Confirmed, Enrollment, JournalAvailability, OwnerControls, SessionLife};
+use crate::owner::{
+    Confirmed, Enrollment, JournalAvailability, OwnerControls, RehearsalConfig, SessionLife,
+};
 use crate::runtime::PauseFailure;
 use crate::storage::VerifiedCipher;
 
@@ -31,6 +35,7 @@ pub struct Hit {
     pub wall_start: String,
     pub wall_end: String,
     pub text: Zeroizing<String>,
+    pub truncated: bool,
 }
 
 pub struct View<'a> {
@@ -52,6 +57,7 @@ pub struct OwnerPanel {
     blocked: bool,
     stop_completed: bool,
     hits: Vec<Hit>,
+    rehearsal: bool,
 }
 
 impl OwnerPanel {
@@ -71,6 +77,22 @@ impl OwnerPanel {
         Self::open_with(&cipher, directory, key, create)
     }
 
+    pub fn open_rehearsal(
+        library: &Path,
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+        config: RehearsalConfig,
+    ) -> Result<Self, String> {
+        let mut panel = Self::wrap(OwnerControls::open_rehearsal(
+            library, directory, key, create, config,
+        )?);
+        if !create {
+            panel.last = Last::Pause;
+        }
+        Ok(panel)
+    }
+
     fn open_with(
         cipher: &VerifiedCipher,
         directory: &Path,
@@ -85,6 +107,7 @@ impl OwnerPanel {
     }
 
     fn wrap(controls: OwnerControls) -> Self {
+        let rehearsal = controls.is_rehearsal();
         Self {
             controls: Some(controls),
             last: Last::None,
@@ -93,6 +116,7 @@ impl OwnerPanel {
             blocked: false,
             stop_completed: false,
             hits: Vec::new(),
+            rehearsal,
         }
     }
 
@@ -105,6 +129,7 @@ impl OwnerPanel {
             blocked: false,
             stop_completed: false,
             hits: Vec::new(),
+            rehearsal: false,
         }
     }
 
@@ -112,7 +137,16 @@ impl OwnerPanel {
         if self.blocked && command != "close" {
             return Err("session_blocked".into());
         }
-        match command {
+        if !matches!(command, "pause" | "poll" | "stop" | "close")
+            && self
+                .controls
+                .as_ref()
+                .is_some_and(|c| c.check_deadline().is_err())
+        {
+            self.block_session();
+            return Err("rehearsal_deadline".into());
+        }
+        let result = match command {
             "enroll" => self.enroll(),
             "start" => self.start(),
             "record" => self.record(arg),
@@ -124,7 +158,40 @@ impl OwnerPanel {
             "inspect" => self.inspect(arg),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
+        };
+        if self
+            .controls
+            .as_ref()
+            .is_some_and(|c| c.check_deadline().is_err())
+        {
+            let preserve_close = command == "close" && result.is_ok();
+            self.block_session();
+            if !preserve_close {
+                return Err("rehearsal_deadline".into());
+            }
         }
+        result
+    }
+
+    pub fn rehearsal_tick(&mut self, native_allowed: impl FnMut() -> bool) -> Value {
+        let Some(controls) = self.controls.as_mut() else {
+            return Value::Null;
+        };
+        if !self.rehearsal || self.closed || self.blocked {
+            return Value::Null;
+        }
+        let result = controls.rehearsal_tick(native_allowed);
+        let mut report = controls.rehearsal_report();
+        if let Err(reason) = result {
+            self.block_session();
+            report["status"] = json!("BLOCKED");
+            report["reason"] = json!(reason);
+        } else {
+            report["status"] = json!("REHEARSAL_SAMPLE");
+        }
+        report["journal_open"] = json!(self.controls.is_some());
+        report["barrier_confirmed"] = json!(self.stop_completed);
+        report
     }
 
     pub fn block_session(&mut self) -> bool {
@@ -152,7 +219,13 @@ impl OwnerPanel {
                 None | Some(Enrollment::Absent) => "none",
                 Some(Enrollment::Present {
                     grant_active: true, ..
-                }) => "Notes",
+                }) => {
+                    if self.rehearsal {
+                        "TextEdit window"
+                    } else {
+                        "Notes"
+                    }
+                }
                 Some(Enrollment::Present {
                     grant_active: false,
                     ..
@@ -202,19 +275,21 @@ impl OwnerPanel {
             "failure": view.failure,
             "closed": view.closed,
             "session_blocked": self.blocked,
+            "rehearsal": self.rehearsal,
             "journal_open": self.controls.is_some(),
             "stop_completed": view.stop_completed,
             "hits": view.hits.iter().map(|hit| json!({
                 "source": hit.source,
                 "wall_start": hit.wall_start,
                 "wall_end": hit.wall_end,
-                "text": hit.text.as_str()
+                "text": hit.text.as_str(),
+                "truncated": hit.truncated
             })).collect::<Vec<_>>()
         })
     }
 
     fn enroll(&mut self) -> Result<(), String> {
-        self.require_live()?.enroll(BUNDLE)?;
+        self.require_live()?.enroll_configured()?;
         self.last = Last::None;
         self.failure = None;
         Ok(())
@@ -314,6 +389,10 @@ impl OwnerPanel {
 
     fn revoke(&mut self) -> Result<(), String> {
         self.require_live()?.revoke()?;
+        if self.rehearsal {
+            self.hits.clear();
+            self.last = Last::Pause;
+        }
         self.failure = None;
         Ok(())
     }
@@ -340,11 +419,24 @@ impl OwnerPanel {
                 self.failure = None;
                 self.hits = rows
                     .into_iter()
-                    .map(|row| Hit {
-                        source: row.bundle_id,
-                        wall_start: row.wall_start_utc,
-                        wall_end: row.wall_end_utc,
-                        text: Zeroizing::new(row.text),
+                    .map(|row| {
+                        let mut text = Zeroizing::new(row.text);
+                        let truncated = self.rehearsal && text.len() > 512;
+                        if truncated {
+                            let mut end = 512;
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            let preview = Zeroizing::new(text[..end].to_owned());
+                            text = preview;
+                        }
+                        Hit {
+                            source: row.bundle_id,
+                            wall_start: row.wall_start_utc,
+                            wall_end: row.wall_end_utc,
+                            text,
+                            truncated,
+                        }
                     })
                     .collect();
                 Ok(())

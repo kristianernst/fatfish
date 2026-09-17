@@ -562,6 +562,27 @@ final class Probe {
         if command == "owner-controls", args.count == 4, ["create", "reopen"].contains(args[1]) {
             OwnerPanel.run(library: args[2], directory: args[3], create: args[1] == "create"); return
         }
+        if command == "owner-ax-discover", args.count == 2, let pid = Int32(args[1]), pid > 0 {
+            guard SessionSignals.ownerSessionNotDenied() else {
+                Output.blocked("owner_session_unverified_no_binding_read"); exit(2)
+            }
+            exit(ff_owner_ax_discover(pid))
+        }
+        if command == "owner-ax-check", args.count == 4,
+           let pid = Int32(args[1]), pid > 0, let start = UInt64(args[2]), start > 0 {
+            guard SessionSignals.ownerSessionNotDenied() else {
+                Output.blocked("owner_session_unverified_no_binding_read"); exit(2)
+            }
+            exit(args[3].withCString { ff_owner_ax_check(pid, start, $0) })
+        }
+        if command == "owner-ax-rehearsal", args.count == 8,
+           ["create", "reopen"].contains(args[1]),
+           let pid = Int32(args[4]), pid > 0, let start = UInt64(args[5]), start > 0,
+           let seconds = UInt64(args[7]), (1...600).contains(seconds) {
+            OwnerPanel.run(library: args[2], directory: args[3], create: args[1] == "create",
+                rehearsal: .init(pid: pid, start: start, token: args[6], seconds: seconds))
+            return
+        }
         guard SessionSignals.guiAvailable() else {
             Output.blocked("console_session_unavailable_no_appkit_or_capture"); exit(2)
         }
