@@ -230,6 +230,14 @@ impl LiveAx {
         }
     }
 
+    pub fn validate_target(&self, target: &AxTarget) -> Result<(), BoundAcquireError> {
+        match &self.source {
+            Source::Tree(root) => bound_tree_window(root, target).map(|_| ()),
+            #[cfg(target_os = "macos")]
+            Source::Macos => macos::validate_target(target),
+        }
+    }
+
     pub fn acquire(
         &mut self,
         target: &AxTarget,
@@ -295,6 +303,19 @@ pub fn macos_process_start_ns(pid: i32) -> Option<u64> {
     macos::process_start_ns(pid)
 }
 
+/// Explicit metadata discovery for a TextEdit rehearsal. No AXValue/title reads.
+pub fn discover_textedit(pid: i32) -> Result<Value, BoundAcquireError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::discover_textedit(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        Err(BoundAcquireError::PlatformUnavailable)
+    }
+}
+
 pub fn live_macos_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -331,7 +352,10 @@ pub fn macos_ax_status() -> Value {
     }
 }
 
-fn snapshot(root: &AxNode, target: &AxTarget, now_ns: u64) -> Result<Candidate, BoundAcquireError> {
+fn bound_tree_window<'a>(
+    root: &'a AxNode,
+    target: &AxTarget,
+) -> Result<&'a AxNode, BoundAcquireError> {
     if target.window_token.is_empty() || target.bundle_id.is_empty() {
         return Err(BoundAcquireError::UncertainAttribution);
     }
@@ -354,6 +378,11 @@ fn snapshot(root: &AxNode, target: &AxTarget, now_ns: u64) -> Result<Candidate, 
     {
         return Err(BoundAcquireError::UncertainAttribution);
     }
+    Ok(window)
+}
+
+fn snapshot(root: &AxNode, target: &AxTarget, now_ns: u64) -> Result<Candidate, BoundAcquireError> {
+    let window = bound_tree_window(root, target)?;
     let mut walk = Walk {
         now_ns,
         deadline_ns: now_ns.saturating_add(TRAVERSAL_BUDGET_NS),

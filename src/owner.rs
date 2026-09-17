@@ -1,4 +1,4 @@
-//! Thin owner-control surface over live policy, synthetic adapter, encrypted journal.
+//! Thin owner-control surface over live policy, bounded acquisition, encrypted journal.
 //!
 //! Enrollment, recording, and journal availability are separate fields. Pause is
 //! requested by [`OwnerControls::pause`]; it is confirmed only after
@@ -18,12 +18,15 @@ use zeroize::Zeroizing;
 use crate::journal::{Forget, Journal};
 use crate::policy::admission::{DenyReason, Want};
 use crate::policy::authority::{Permissions, PolicyAuthority};
-use crate::policy::clock::ManualClock;
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{SourceId, SubmissionId, WorkspaceId};
 use crate::runtime::adapter::approved_text;
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PauseFailure, PausePoll};
 use crate::storage::VerifiedCipher;
+
+mod rehearsal;
+pub use rehearsal::RehearsalConfig;
+use rehearsal::{OwnerClock, Rehearsal};
 
 const BUNDLE_DEFAULT: &str = "com.fixture.notes";
 const SOURCE: &str = "00000000-0000-4000-8000-000000000063";
@@ -101,12 +104,13 @@ pub struct RetainedText {
 }
 
 pub struct OwnerControls {
-    runtime: CaptureRuntime<Journal, PolicyAuthority<ManualClock>>,
+    runtime: CaptureRuntime<Journal, PolicyAuthority<OwnerClock>>,
     workspace: WorkspaceId,
     source: SourceId,
     identity: SourceIdentity,
     requested: Requested,
     closed: bool,
+    rehearsal: Option<Rehearsal>,
 }
 
 impl OwnerControls {
@@ -127,17 +131,30 @@ impl OwnerControls {
         create: bool,
     ) -> Result<Self, String> {
         let journal = Journal::open_with(cipher, directory, key, create)?;
+        Self::from_journal(journal, OwnerClock::Fixture, None)
+    }
+
+    fn from_journal(
+        journal: Journal,
+        clock: OwnerClock,
+        rehearsal: Option<Rehearsal>,
+    ) -> Result<Self, String> {
         let workspace = WorkspaceId::parse(WORKSPACE).map_err(|err| err.code().to_string())?;
-        let source = match journal.latest_source(&workspace)? {
+        let mut source = match journal.latest_source(&workspace)? {
             Some(id) => id,
             None => SourceId::parse(SOURCE).map_err(|err| err.code().to_string())?,
         };
         let stored = journal.approved_identity(&workspace, &source)?;
-        let identity = stored
+        let mut identity = stored
             .as_ref()
             .and_then(identity_from_approved)
             .unwrap_or_else(|| native(BUNDLE_DEFAULT));
-        let mut authority = PolicyAuthority::new(ManualClock::new(0));
+        let mut authority = PolicyAuthority::new(clock);
+        if let Some(rehearsal) = &rehearsal {
+            identity = rehearsal.config.target.identity();
+            source = rehearsal.config.source()?;
+            authority.restrict_session_deadline(rehearsal.config.seconds * 1_000_000_000);
+        }
         if let Ok(policy) = journal.approved_policy() {
             let _ = authority.activate_policy(&policy);
         }
@@ -150,6 +167,7 @@ impl OwnerControls {
             identity,
             requested: Requested::Paused,
             closed: false,
+            rehearsal,
         })
     }
 
@@ -163,14 +181,36 @@ impl OwnerControls {
 
     pub fn enroll(&mut self, bundle_id: &str) -> Result<OwnerSnapshot, String> {
         self.require_open()?;
+        if self.rehearsal.is_some() {
+            return Err("rehearsal_target_fixed".into());
+        }
         let identity = native(bundle_id);
         identity.validate().map_err(|err| err.code().to_string())?;
         let source = source_for_bundle(bundle_id)?;
         let policy = grant_policy(bundle_id);
-        self.runtime.sink_mut().persist_policy(&policy)?;
+        self.enroll_identity(source, identity, &policy)
+    }
+
+    fn enroll_identity(
+        &mut self,
+        source: SourceId,
+        identity: SourceIdentity,
+        policy: &str,
+    ) -> Result<OwnerSnapshot, String> {
+        self.require_open()?;
+        self.check_deadline()?;
+        let SourceIdentity::Native {
+            bundle_id,
+            process_instance_id,
+            window_token,
+        } = &identity
+        else {
+            return Err("invalid_identity".into());
+        };
+        self.runtime.sink_mut().persist_policy(policy)?;
         self.runtime
             .gate_mut()
-            .activate_policy(&policy)
+            .activate_policy(policy)
             .map_err(|_| "policy_not_activatable")?;
         self.runtime.sink_mut().register_source(
             &self.workspace,
@@ -178,9 +218,12 @@ impl OwnerControls {
             &json!({
                 "source_id": source.as_str(),
                 "kind": "native",
-                "application": {"bundle_id": bundle_id, "process_instance_id": "p1"},
+                "application": {
+                    "bundle_id": bundle_id,
+                    "process_instance_id": process_instance_id
+                },
                 "identity_method": "native_process_window",
-                "source_token": "w1",
+                "source_token": window_token,
                 "approved_label": null,
                 "approved_locator": null
             }),
@@ -195,6 +238,7 @@ impl OwnerControls {
 
     pub fn start(&mut self) -> Result<OwnerSnapshot, String> {
         self.require_open()?;
+        self.check_deadline()?;
         self.requested = Requested::Running;
         self.runtime.gate_mut().set_permissions(Permissions {
             accessibility: true,
@@ -252,6 +296,9 @@ impl OwnerControls {
         if matches!(self.enrollment(), Enrollment::Absent) {
             return Err("not_enrolled".into());
         }
+        if self.rehearsal.is_some() {
+            self.stop()?;
+        }
         let policy = empty_policy();
         self.runtime
             .gate_mut()
@@ -274,6 +321,9 @@ impl OwnerControls {
 
     pub fn capture_text(&mut self, text: &str) -> Result<(), String> {
         self.require_open()?;
+        if self.rehearsal.is_some() {
+            return Err("rehearsal_marker_disabled".into());
+        }
         if text.is_empty() || text.len() > 512 {
             return Err("capture_text_invalid".into());
         }
@@ -475,7 +525,13 @@ impl OwnerControls {
             .sink()
             .approved_policy()
             .ok()
-            .is_some_and(|policy| grant_covers(&policy, &bundle_id));
+            .is_some_and(|policy| match &self.rehearsal {
+                Some(rehearsal) => {
+                    rehearsal.config.granted(&policy)
+                        && identity_from_approved(&approved).as_ref() == Some(&self.identity)
+                }
+                None => grant_covers(&policy, &bundle_id),
+            });
         Enrollment::Present {
             source_id: self.source.as_str().into(),
             bundle_id,
