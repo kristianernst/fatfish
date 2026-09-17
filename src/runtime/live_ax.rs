@@ -137,6 +137,9 @@ impl LiveAxSlice {
         if !live && !session.ax.edit_bound_text(&bound_token(), CANARY_EDIT) {
             return Err("fixture_edit_failed".into());
         }
+        if live {
+            wait_live_edit(&mut session)?;
+        }
         let CaptureOutcome::Accepted(id) = session.capture()? else {
             return Err("fixture_edit_not_accepted".into());
         };
@@ -383,7 +386,8 @@ impl Session {
     ) -> Result<Self, String> {
         if live_macos_ready()
             && (std::env::var("FATFISH_LIVE_AX_PID").is_err()
-                || std::env::var("FATFISH_LIVE_AX_WINDOW").is_err())
+                || std::env::var("FATFISH_LIVE_AX_WINDOW").is_err()
+                || bound_start() == 0)
         {
             return Err("live_ax_bind".into());
         }
@@ -408,7 +412,7 @@ impl Session {
             &json!({
                 "source_id": self.source.as_str(),
                 "kind": "native",
-                "application": {"bundle_id": BUNDLE, "process_instance_id": bound_pid().to_string()},
+                "application": {"bundle_id": BUNDLE, "process_instance_id": bound_instance()},
                 "identity_method": "native_process_window",
                 "source_token": bound_token(),
                 "approved_label": null,
@@ -440,7 +444,7 @@ impl Session {
     fn native(bundle: &str) -> SourceIdentity {
         SourceIdentity::Native {
             bundle_id: bundle.into(),
-            process_instance_id: bound_pid().to_string(),
+            process_instance_id: bound_instance(),
             window_token: bound_token(),
         }
     }
@@ -448,7 +452,7 @@ impl Session {
     fn window(token: &str) -> SourceIdentity {
         SourceIdentity::Native {
             bundle_id: BUNDLE.into(),
-            process_instance_id: bound_pid().to_string(),
+            process_instance_id: bound_instance(),
             window_token: token.into(),
         }
     }
@@ -493,6 +497,49 @@ fn bound_pid() -> i32 {
         .ok()
         .and_then(|pid| pid.parse().ok())
         .unwrap_or(PID)
+}
+
+fn bound_instance() -> String {
+    crate::runtime::ax::format_process_bind(bound_pid(), bound_start())
+}
+
+fn bound_start() -> u64 {
+    if let Some(start) = std::env::var("FATFISH_LIVE_AX_START")
+        .ok()
+        .and_then(|start| start.parse().ok())
+        .filter(|start| *start > 0)
+    {
+        return start;
+    }
+    #[cfg(target_os = "macos")]
+    if live_macos_ready() {
+        return crate::runtime::ax::macos_process_start_ns(bound_pid()).unwrap_or(0);
+    }
+    crate::runtime::ax::TREE_PROCESS_START_NS
+}
+
+fn wait_live_edit(session: &mut Session) -> Result<(), String> {
+    let target = AxTarget::from_identity(&session.notes).ok_or("fixture_identity")?;
+    for _ in 0..16 {
+        match session.ax.acquire(&target, session.runtime.gate().now_ns()) {
+            Ok(candidate)
+                if std::str::from_utf8(candidate.bytes())
+                    .is_ok_and(|text| text.contains(CANARY_EDIT)) =>
+            {
+                return Ok(());
+            }
+            Ok(_)
+            | Err(crate::runtime::ax::BoundAcquireError::Empty)
+            | Err(crate::runtime::ax::BoundAcquireError::SecureOnly) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(crate::runtime::ax::BoundAcquireError::UncertainAttribution) => {
+                return Err("live_ax_identity".into());
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 fn bound_token() -> String {

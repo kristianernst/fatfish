@@ -39,12 +39,13 @@ pub enum AxRole {
 pub struct AxNode {
     pub role: AxRole,
     pub pid: i32,
+    pub start_ns: u64,
     pub bundle_id: String,
     pub window_token: String,
     pub focused: bool,
     pub secure: bool,
     pub suppress: bool,
-    pub truncated: bool,
+    pub limit: Option<&'static str>,
     pub text: Option<String>,
     pub visit_cost_ns: u64,
     pub children: Vec<AxNode>,
@@ -114,7 +115,7 @@ pub(crate) fn classify_field_access(role: AxRole, subrole: Option<&str>) -> Fiel
 
 /// Size a CFString convert buffer. Refuse when even 1-byte/char ASCII cannot
 /// fit. If the UTF-8 worst-case ceiling exceeds remaining but `chars` fits,
-/// allocate `remaining + 1` so valid ASCII is not dropped; GetCString fails
+/// allocate `remaining + 1` so valid ASCII is not dropped; GetBytes fails
 /// closed when the actual encoding does not fit.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn convert_buffer_len(
@@ -124,6 +125,25 @@ pub(crate) fn convert_buffer_len(
 ) -> Option<usize> {
     (chars <= remaining).then_some(worst_utf8.min(remaining).saturating_add(1))
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProcessBind {
+    pub pid: i32,
+    pub start_ns: u64,
+}
+
+pub(crate) fn parse_process_bind(id: &str) -> Option<ProcessBind> {
+    let (pid, start) = id.split_once(':')?;
+    let pid = pid.parse().ok()?;
+    let start_ns = start.parse().ok()?;
+    (pid > 0 && start_ns > 0).then_some(ProcessBind { pid, start_ns })
+}
+
+pub(crate) fn format_process_bind(pid: i32, start_ns: u64) -> String {
+    format!("{pid}:{start_ns}")
+}
+
+pub const TREE_PROCESS_START_NS: u64 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BoundAcquireError {
@@ -270,6 +290,11 @@ pub fn live_macos_requested() -> bool {
     std::env::var("FATFISH_LIVE_AX").ok().as_deref() == Some("1")
 }
 
+#[cfg(target_os = "macos")]
+pub fn macos_process_start_ns(pid: i32) -> Option<u64> {
+    macos::process_start_ns(pid)
+}
+
 pub fn live_macos_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -310,22 +335,22 @@ fn snapshot(root: &AxNode, target: &AxTarget, now_ns: u64) -> Result<Candidate, 
     if target.window_token.is_empty() || target.bundle_id.is_empty() {
         return Err(BoundAcquireError::UncertainAttribution);
     }
-    let pid = target
-        .process_instance_id
-        .parse::<i32>()
-        .map_err(|_| BoundAcquireError::UncertainAttribution)?;
+    let bind = parse_process_bind(&target.process_instance_id)
+        .ok_or(BoundAcquireError::UncertainAttribution)?;
     let mut matches = Vec::new();
-    find_windows(root, pid, &target.window_token, &mut matches);
+    find_windows(root, bind, &target.window_token, &mut matches);
     let window = match matches.as_slice() {
         [window] => *window,
         [] => return Err(BoundAcquireError::TargetMissing),
         _ => return Err(BoundAcquireError::UncertainAttribution),
     };
-    if window.pid != pid
+    if window.pid != bind.pid
+        || window.start_ns != bind.start_ns
         || window.bundle_id != target.bundle_id
         || window.window_token != target.window_token
         || window.bundle_id.is_empty()
         || window.window_token.is_empty()
+        || window.start_ns == 0
     {
         return Err(BoundAcquireError::UncertainAttribution);
     }
@@ -358,18 +383,18 @@ fn snapshot(root: &AxNode, target: &AxTarget, now_ns: u64) -> Result<Candidate, 
     };
     let identity = SourceIdentity::Native {
         bundle_id: window.bundle_id.clone(),
-        process_instance_id: window.pid.to_string(),
+        process_instance_id: format_process_bind(window.pid, window.start_ns),
         window_token: window.window_token.clone(),
     };
     Ok(Candidate::ax_text(identity, payload(&walk.blocks), limits))
 }
 
-fn find_windows<'a>(node: &'a AxNode, pid: i32, token: &str, out: &mut Vec<&'a AxNode>) {
-    if node.role == AxRole::Window && node.pid == pid && node.window_token == token {
+fn find_windows<'a>(node: &'a AxNode, bind: ProcessBind, token: &str, out: &mut Vec<&'a AxNode>) {
+    if node.role == AxRole::Window && node.pid == bind.pid && node.window_token == token {
         out.push(node);
     }
     for child in &node.children {
-        find_windows(child, pid, token, out);
+        find_windows(child, bind, token, out);
     }
 }
 
@@ -425,8 +450,8 @@ impl Walk {
             self.limit = Some("depth");
             return;
         }
-        if node.truncated {
-            self.limit = Some("node_count");
+        if let Some(limit) = node.limit {
+            self.limit = Some(limit);
             return;
         }
         if node.suppress {
@@ -495,12 +520,13 @@ pub fn app_tree(pid: i32, bundle: &str, windows: Vec<(String, bool, AxNode)>) ->
     AxNode {
         role: AxRole::Application,
         pid,
+        start_ns: TREE_PROCESS_START_NS,
         bundle_id: bundle.into(),
         window_token: "app".into(),
         focused: false,
         secure: false,
         suppress: false,
-        truncated: false,
+        limit: None,
         text: None,
         visit_cost_ns: 1_000_000,
         children: windows
@@ -508,12 +534,13 @@ pub fn app_tree(pid: i32, bundle: &str, windows: Vec<(String, bool, AxNode)>) ->
             .map(|(token, focused, body)| AxNode {
                 role: AxRole::Window,
                 pid,
+                start_ns: TREE_PROCESS_START_NS,
                 bundle_id: bundle.into(),
                 window_token: token,
                 focused,
                 secure: false,
                 suppress: false,
-                truncated: false,
+                limit: None,
                 text: None,
                 visit_cost_ns: 1_000_000,
                 children: vec![body],
@@ -526,12 +553,13 @@ pub fn text_area(text: &str) -> AxNode {
     AxNode {
         role: AxRole::TextArea,
         pid: 0,
+        start_ns: 0,
         bundle_id: String::new(),
         window_token: String::new(),
         focused: false,
         secure: false,
         suppress: false,
-        truncated: false,
+        limit: None,
         text: Some(text.into()),
         visit_cost_ns: 1_000_000,
         children: Vec::new(),
@@ -549,7 +577,7 @@ mod tests {
     fn target() -> AxTarget {
         AxTarget {
             bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
-            process_instance_id: PID.to_string(),
+            process_instance_id: format_process_bind(PID, TREE_PROCESS_START_NS),
             window_token: TOKEN.into(),
         }
     }
@@ -693,12 +721,13 @@ mod tests {
             node = AxNode {
                 role: AxRole::Other,
                 pid: PID,
+                start_ns: TREE_PROCESS_START_NS,
                 bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
                 window_token: TOKEN.into(),
                 focused: false,
                 secure: false,
                 suppress: false,
-                truncated: false,
+                limit: None,
                 text: None,
                 visit_cost_ns: 1,
                 children: vec![node],
@@ -721,12 +750,13 @@ mod tests {
         AxNode {
             role,
             pid: PID,
+            start_ns: TREE_PROCESS_START_NS,
             bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
             window_token: TOKEN.into(),
             focused: false,
             secure: false,
             suppress,
-            truncated: false,
+            limit: None,
             text: Some(text.into()),
             visit_cost_ns: 1,
             children,
@@ -821,12 +851,13 @@ mod tests {
         let stub = AxNode {
             role: AxRole::Other,
             pid: PID,
+            start_ns: TREE_PROCESS_START_NS,
             bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
             window_token: TOKEN.into(),
             focused: false,
             secure: false,
             suppress: false,
-            truncated: true,
+            limit: Some("node_count"),
             text: None,
             visit_cost_ns: 1,
             children: Vec::new(),
@@ -834,12 +865,13 @@ mod tests {
         let body = AxNode {
             role: AxRole::Other,
             pid: PID,
+            start_ns: TREE_PROCESS_START_NS,
             bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
             window_token: TOKEN.into(),
             focused: false,
             secure: false,
             suppress: false,
-            truncated: false,
+            limit: None,
             text: None,
             visit_cost_ns: 1,
             children: vec![kept, stub],
@@ -853,6 +885,87 @@ mod tests {
         let got = ax.acquire(&target(), 0).unwrap();
         assert_eq!(got.limits_reached, &["node_count"] as &[&str]);
         assert_eq!(text_of(&got), "kept-before-limit");
+    }
+
+    #[test]
+    fn process_bind_rejects_pid_only_reuse_and_missing_start() {
+        assert_eq!(
+            parse_process_bind(&PID.to_string()),
+            None,
+            "pid-only bind is unavailable"
+        );
+        assert_eq!(parse_process_bind("0:1"), None);
+        assert_eq!(parse_process_bind("4242:0"), None);
+        assert_eq!(
+            parse_process_bind("4242:1"),
+            Some(ProcessBind {
+                pid: 4242,
+                start_ns: 1
+            })
+        );
+
+        let mut ax = LiveAx::tree(notes("bound-canary", "front"));
+        assert!(ax.acquire(&target(), 0).is_ok());
+
+        let mut reused = notes("other-document", "front");
+        reused.start_ns = 9_999;
+        for child in &mut reused.children {
+            child.start_ns = 9_999;
+        }
+        let mut ax = LiveAx::tree(reused);
+        assert_eq!(
+            ax.acquire(&target(), 0).err(),
+            Some(BoundAcquireError::UncertainAttribution)
+        );
+
+        let mut pid_only = target();
+        pid_only.process_instance_id = PID.to_string();
+        assert_eq!(
+            ax.acquire(&pid_only, 0).err(),
+            Some(BoundAcquireError::UncertainAttribution)
+        );
+    }
+
+    #[test]
+    fn byte_budget_limit_is_truncated() {
+        let kept = field(AxRole::TextArea, "kept-before-bytes", false, Vec::new());
+        let stub = AxNode {
+            role: AxRole::Other,
+            pid: PID,
+            start_ns: TREE_PROCESS_START_NS,
+            bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
+            window_token: TOKEN.into(),
+            focused: false,
+            secure: false,
+            suppress: false,
+            limit: Some("text_bytes"),
+            text: None,
+            visit_cost_ns: 1,
+            children: Vec::new(),
+        };
+        let body = AxNode {
+            role: AxRole::Other,
+            pid: PID,
+            start_ns: TREE_PROCESS_START_NS,
+            bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
+            window_token: TOKEN.into(),
+            focused: false,
+            secure: false,
+            suppress: false,
+            limit: None,
+            text: None,
+            visit_cost_ns: 1,
+            children: vec![kept, stub],
+        };
+        let root = app_tree(
+            PID,
+            FIRST_SUPPORTED_BUNDLE,
+            vec![(TOKEN.into(), false, body)],
+        );
+        let mut ax = LiveAx::tree(root);
+        let got = ax.acquire(&target(), 0).unwrap();
+        assert_eq!(got.limits_reached, &["text_bytes"] as &[&str]);
+        assert_eq!(text_of(&got), "kept-before-bytes");
     }
 
     #[test]
@@ -885,9 +998,16 @@ mod tests {
             return;
         }
         assert_eq!(status["macos_ax"], "trusted");
+        let pid = std::env::var("FATFISH_LIVE_AX_PID").expect("live pid");
+        let start = std::env::var("FATFISH_LIVE_AX_START").ok().or_else(|| {
+            pid.parse()
+                .ok()
+                .and_then(macos::process_start_ns)
+                .map(|start| start.to_string())
+        });
         let target = AxTarget {
             bundle_id: FIRST_SUPPORTED_BUNDLE.into(),
-            process_instance_id: std::env::var("FATFISH_LIVE_AX_PID").expect("live pid"),
+            process_instance_id: format!("{}:{}", pid, start.expect("live process start")),
             window_token: std::env::var("FATFISH_LIVE_AX_WINDOW").expect("live window"),
         };
         let mut ax = LiveAx::macos();

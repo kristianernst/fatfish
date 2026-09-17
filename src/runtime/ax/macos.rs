@@ -1,7 +1,7 @@
 //! Real macOS Accessibility reads. Start from the bound application pid,
 //! never from the system-wide focused element.
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -31,12 +31,16 @@ unsafe extern "C" {
         c_str: *const c_char,
         encoding: u32,
     ) -> *mut c_void;
-    fn CFStringGetCString(
+    fn CFStringGetBytes(
         string: *const c_void,
-        buffer: *mut c_char,
-        buffer_size: isize,
+        range: CFRange,
         encoding: u32,
-    ) -> bool;
+        loss_byte: u8,
+        is_external: bool,
+        buffer: *mut u8,
+        max_buf: isize,
+        used: *mut isize,
+    ) -> isize;
     fn CFStringGetLength(string: *const c_void) -> isize;
     fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringGetTypeID() -> usize;
@@ -52,6 +56,12 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn CFBundleCreate(alloc: *const c_void, bundle_url: *const c_void) -> *mut c_void;
     fn CFBundleGetIdentifier(bundle: *const c_void) -> *const c_void;
+}
+
+#[repr(C)]
+struct CFRange {
+    location: isize,
+    length: isize,
 }
 
 const UTF8: u32 = 0x0800_0100;
@@ -112,6 +122,44 @@ pub fn process_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+pub fn process_start_ns(pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: proc_pidinfo writes proc_bsdinfo for this pid or fails.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo filled the whole proc_bsdinfo.
+    let info = unsafe { info.assume_init() };
+    if info.pbi_pid != pid as u32 || info.pbi_start_tvsec == 0 {
+        return None;
+    }
+    Some(
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(info.pbi_start_tvusec.saturating_mul(1_000)),
+    )
+}
+
+fn verify_process_bind(pid: i32, start_ns: u64) -> Result<(), BoundAcquireError> {
+    match process_start_ns(pid) {
+        Some(actual) if actual == start_ns => Ok(()),
+        _ => Err(BoundAcquireError::UncertainAttribution),
+    }
+}
+
 pub fn snapshot(target: &AxTarget, now_ns: u64) -> Result<Candidate, BoundAcquireError> {
     let window = copy_bound_window(target)?;
     super::snapshot(&window, target, now_ns)
@@ -124,10 +172,10 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
     if !process_trusted() {
         return Err(BoundAcquireError::Untrusted);
     }
-    let pid = target
-        .process_instance_id
-        .parse::<i32>()
-        .map_err(|_| BoundAcquireError::UncertainAttribution)?;
+    let bind = super::parse_process_bind(&target.process_instance_id)
+        .ok_or(BoundAcquireError::UncertainAttribution)?;
+    verify_process_bind(bind.pid, bind.start_ns)?;
+    let pid = bind.pid;
     let bundle = bundle_id_for_pid(pid).ok_or(BoundAcquireError::UncertainAttribution)?;
     if bundle != target.bundle_id {
         return Err(BoundAcquireError::UncertainAttribution);
@@ -176,6 +224,10 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
         [] => return Err(BoundAcquireError::TargetMissing),
         _ => return Err(BoundAcquireError::UncertainAttribution),
     };
+    verify_process_bind(pid, bind.start_ns)?;
+    if budget.expired() {
+        return Err(BoundAcquireError::Timeout);
+    }
     let mut node = copy_element(
         window_ptr,
         pid,
@@ -186,6 +238,7 @@ fn copy_bound_window(target: &AxTarget) -> Result<AxNode, BoundAcquireError> {
     )?;
     node.role = AxRole::Window;
     node.pid = pid;
+    node.start_ns = bind.start_ns;
     node.bundle_id = bundle;
     node.window_token = target.window_token.clone();
     Ok(node)
@@ -235,17 +288,22 @@ fn copy_element(
     let access = super::classify_field_access(role, subrole.as_deref());
     let secure = role == AxRole::SecureTextField || access == super::FieldAccess::Secure;
     let suppress = access == super::FieldAccess::Suppress;
+    let mut limit = None;
     let text = if access == super::FieldAccess::Read
         && matches!(
             role,
             AxRole::TextArea | AxRole::TextField | AxRole::StaticText
         ) {
-        match string_attr(element, "AXValue", budget.remaining_text(), budget)? {
-            Some(value) => {
+        match string_value(element, "AXValue", budget.remaining_text(), budget)? {
+            Converted::Text(value) => {
                 budget.utf8 = budget.utf8.saturating_add(value.len());
                 Some(value)
             }
-            None => None,
+            Converted::OverBudget => {
+                limit = Some("text_bytes");
+                None
+            }
+            Converted::None => None,
         }
     } else {
         None
@@ -277,12 +335,13 @@ fn copy_element(
     Ok(AxNode {
         role,
         pid,
+        start_ns: 0,
         bundle_id: bundle.into(),
         window_token: token.into(),
         focused: false,
         secure,
         suppress,
-        truncated: false,
+        limit,
         text,
         visit_cost_ns: 0,
         children,
@@ -293,12 +352,13 @@ fn stub(role: AxRole, pid: i32, bundle: &str, token: &str, truncated: bool) -> A
     AxNode {
         role,
         pid,
+        start_ns: 0,
         bundle_id: bundle.into(),
         window_token: token.into(),
         focused: false,
         secure: false,
         suppress: false,
-        truncated,
+        limit: truncated.then_some("node_count"),
         text: None,
         visit_cost_ns: 0,
         children: Vec::new(),
@@ -325,6 +385,9 @@ fn ax_copy(
     let mut value = ptr::null();
     // SAFETY: CopyAttributeValue writes a +1 object or leaves value null.
     let status = unsafe { AXUIElementCopyAttributeValue(element, key.as_ptr(), &mut value) };
+    if budget.expired() {
+        return Err(BoundAcquireError::Timeout);
+    }
     match status {
         AX_OK => Ok(Cf::from_owned(value)),
         AX_NO_VALUE | AX_ATTR_UNSUPPORTED => Ok(None),
@@ -334,15 +397,33 @@ fn ax_copy(
     }
 }
 
+enum Converted {
+    None,
+    Text(String),
+    OverBudget,
+}
+
 fn string_attr(
     element: *mut c_void,
     name: &str,
     remaining: usize,
     budget: &Budget,
 ) -> Result<Option<String>, BoundAcquireError> {
+    match string_value(element, name, remaining, budget)? {
+        Converted::Text(text) => Ok(Some(text)),
+        Converted::None | Converted::OverBudget => Ok(None),
+    }
+}
+
+fn string_value(
+    element: *mut c_void,
+    name: &str,
+    remaining: usize,
+    budget: &Budget,
+) -> Result<Converted, BoundAcquireError> {
     match ax_copy(element, name, budget)? {
         Some(value) => Ok(cfstring_owned(value.as_ptr(), remaining)),
-        None => Ok(None),
+        None => Ok(Converted::None),
     }
 }
 
@@ -354,38 +435,55 @@ fn cfstring(name: &str) -> Option<Cf> {
     )
 }
 
-fn cfstring_owned(ptr: *const c_void, remaining: usize) -> Option<String> {
+fn cfstring_owned(ptr: *const c_void, remaining: usize) -> Converted {
     if ptr.is_null() || cf_type(ptr) != string_type() {
-        return None;
+        return Converted::None;
     }
     // SAFETY: ptr is a live CFString.
     let chars = unsafe { CFStringGetLength(ptr) };
     if chars < 0 {
-        return None;
+        return Converted::None;
+    }
+    if chars == 0 {
+        return Converted::Text(String::new());
     }
     // SAFETY: length is the CFString character count.
     let cap = unsafe { CFStringGetMaximumSizeForEncoding(chars, UTF8) };
     if cap <= 0 {
-        return Some(String::new());
+        return Converted::None;
     }
-    let n = super::convert_buffer_len(chars as usize, cap as usize, remaining)?;
+    let Some(n) = super::convert_buffer_len(chars as usize, cap as usize, remaining) else {
+        return Converted::OverBudget;
+    };
     let mut buf = vec![0u8; n];
-    // SAFETY: buffer is a writable C string destination for this CFString.
-    let ok = unsafe {
-        CFStringGetCString(
+    let mut used = 0isize;
+    // SAFETY: buffer is a writable UTF-8 destination for this CFString range.
+    let converted = unsafe {
+        CFStringGetBytes(
             ptr,
-            buf.as_mut_ptr() as *mut c_char,
-            buf.len() as isize,
+            CFRange {
+                location: 0,
+                length: chars,
+            },
             UTF8,
+            0,
+            false,
+            buf.as_mut_ptr(),
+            buf.len() as isize,
+            &mut used,
         )
     };
-    if !ok {
-        return None;
+    if converted != chars || used < 0 {
+        return Converted::None;
     }
-    CStr::from_bytes_until_nul(&buf)
-        .ok()
-        .and_then(|s| s.to_str().ok())
-        .map(str::to_owned)
+    let used = used as usize;
+    if used > remaining {
+        return Converted::OverBudget;
+    }
+    match std::str::from_utf8(&buf[..used]) {
+        Ok(text) => Converted::Text(text.to_owned()),
+        Err(_) => Converted::None,
+    }
 }
 
 fn cf_type(ptr: *const c_void) -> usize {
@@ -427,5 +525,8 @@ fn bundle_id_for_pid(pid: i32) -> Option<String> {
         Cf::from_owned(unsafe { CFBundleCreate(ptr::null(), url.as_ptr()) } as *const c_void)?;
     // SAFETY: identifier is borrowed from the bundle; not released here.
     let ident = unsafe { CFBundleGetIdentifier(bundle.as_ptr()) };
-    cfstring_owned(ident, super::MAX_ATTR_UTF8)
+    match cfstring_owned(ident, super::MAX_ATTR_UTF8) {
+        Converted::Text(id) => Some(id),
+        Converted::None | Converted::OverBudget => None,
+    }
 }

@@ -118,8 +118,9 @@ On this host the production pin is unset, so the CLI exits 2 before creating a j
 Bound Accessibility path for `com.apple.TextEdit`. FakeAdapter is not the
 acquisition path. On Linux, `macos_ax` is `NOT_RUN`; Mac-gated tests still
 compile behind `cfg(macos)`. A Mac operator on a dedicated test account can
-promote live AX with `FATFISH_LIVE_AX=1`, `FATFISH_LIVE_AX_PID`, and
-`FATFISH_LIVE_AX_WINDOW` (synthetic TextEdit document only).
+promote live AX with `FATFISH_LIVE_AX=1`, `FATFISH_LIVE_AX_PID`,
+`FATFISH_LIVE_AX_WINDOW`, and optional `FATFISH_LIVE_AX_START`
+(synthetic TextEdit document only).
 
 ```sh
 cargo test --locked --lib runtime::ax -- --nocapture
