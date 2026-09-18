@@ -2,7 +2,7 @@
 
 This is a synthetic experiment harness. **SP-01, SP-02 and SP-03 remain BLOCKED for real-work capture.** There is no recording command, policy enrollment, production journal, model, relay, sync or network client. The supported OS-build set is empty.
 
-The specification is in `docs/archive/`, with contracts/examples/acceptance/assets at the repository root. Its default/modality/permission rules are unchanged. M1.1 and later implementations are not part of this change.
+The specification is in `docs/archive/`, with contracts/examples/acceptance/assets at the repository root. Its default/modality/permission rules are unchanged. Later slices (M1.1 policy/runtime, M1.2 journal, M1.3 native-text) are in tree; this README is the M1.0 native probe runbook.
 
 ## Run the checks
 
@@ -66,7 +66,7 @@ startup never creates, replaces or deletes a key.
 "$probe" watch-keychain 60
 ```
 
-The candidate backend is the Data Protection Keychain, `WhenUnlockedThisDeviceOnly`, synchronization disabled, service `org.fatfish.m1.sp03.synthetic`, account `fixture-key-v1`. Reads forbid interaction through `LAContext`. No key is printed, passed through process arguments/environment, or written to a file. Creation uses Security framework randomness. The code has no item deletion, replacement or login-keychain fallback. Only use creation during the signed synthetic validation session; this run performed reads only.
+The candidate backend is the Data Protection Keychain, `WhenUnlockedThisDeviceOnly`, synchronization disabled, service `org.fatfish.m1.sp03.synthetic`, account `fixture-key-v1`. Reads forbid interaction through `LAContext`. No key is printed, passed through process arguments/environment, or written to a file. Creation uses Security framework randomness. Explicit `keychain-delete-fixture` exists for synthetic cleanup only; there is no replacement path or login-keychain fallback. Only use creation during the signed synthetic validation session; this run performed reads only.
 
 The exact signed-app access group/entitlements are **not yet validated**. Do not treat the accessibility constant as a verified macOS screen-lock guarantee. Test keyboard/menu/idle lock, user switching, sleep/wake, logout/restart, and another signed app's inability to read the item. Record OSStatus with an external operator transition timestamp. Failed key retrieval leaves storage closed. The harness closes each SQLCipher connection before returning and retains no key across commands; holding a database across native session transitions is an M1.2 gate, not a completed test here.
 
@@ -78,7 +78,7 @@ cargo run --locked -- sqlcipher-inspect /usr/lib/libsqlite3.dylib
 
 Inspection loads only the explicit local library and opens an in-memory connection, keyed with throwaway OS randomness so the codec reports its provider. It reports the artifact hash, cipher/SQLite version, SQLite source ID, compile options and the runtime crypto provider and version. Nothing reaches disk. A dylib in Apple's shared cache may have no standalone file/hash; it cannot pass the pin gate. The library is executable code and must come from the owner's trusted build, never captured content.
 
-[The build pin](../../native/sqlcipher-build.json) now fixes the source: SQLCipher Community 4.19.0, its commit, its tarball hash, the embedded SQLite source ID, and the required compile options. Artifact hashes are per platform, and each artifact entry also pins the crypto provider name and version that must be observed at runtime. `linux/x86_64` is recorded from the BRA-42 run, with OpenSSL linked statically so the artifact hash covers the provider; `macos/aarch64` is still null, so macOS stays blocked. `sh scripts/build-sqlcipher.sh` builds the pinned source with the platform crypto provider and prints the hash to record. A hash, provider, source, option or version mismatch stays blocked. See [the pin and its Linux evidence](sp-03-pin.md).
+[The build pin](../../native/sqlcipher-build.json) now fixes the source: SQLCipher Community 4.19.0, its commit, its tarball hash, the embedded SQLite source ID, and the required compile options. Artifact hashes are per platform, and each artifact entry also pins the crypto provider name and version that must be observed at runtime. `linux/x86_64` is recorded from the BRA-42 run, with OpenSSL linked statically so the artifact hash covers the provider; `macos/aarch64` is recorded in the same pin (signed CommonCrypto artifact; see [BRA-48 harness](../../acceptance/sp03-macos-signed-harness.md)). A host that does not match that artifact stays blocked. `sh scripts/build-sqlcipher.sh` builds the pinned source with the platform crypto provider and prints the hash to record. A hash, provider, source, option or version mismatch stays blocked. See [the pin and its Linux evidence](sp-03-pin.md).
 
 On a host with a recorded artifact, the platform-neutral round trip is:
 
@@ -107,4 +107,4 @@ The parent of the new directory must exist. Creation uses exclusive directory/fi
 - [Collected content-free evidence](evidence/)
 - [Implementation decision](../../decisions/ADR-M1.0-probe-boundary.md)
 
-Before distribution Kristian must select a consistent signing identity and verify the Keychain access policy, supply a pinned SQLCipher build, and arrange the owner's physical macOS build plus a second tested build. No supported build can be declared from the present sandbox observations.
+Before distribution Kristian must select a consistent signing identity and verify the Keychain access policy, and arrange the owner's physical macOS build plus a second tested build (BRA-60). The SQLCipher pin is recorded. No supported build can be declared from sandbox observations.

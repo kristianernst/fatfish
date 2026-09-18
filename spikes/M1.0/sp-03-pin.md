@@ -5,8 +5,9 @@ records the macOS artifact, provisioned Keychain round trip and journal failures
 The Linux run below is historical; its missing-certificate/artifact observations
 are superseded there. Physical native release gates remain blocked.
 
-Resolves the SQLCipher source/build half of SP-03. The Keychain, signing and physical-lock
-half is unchanged and still blocked; see [Still blocked](#still-blocked).
+Resolves the SQLCipher source/build half of SP-03. Signed Keychain/journal harness
+landed in [BRA-48](../../acceptance/sp03-macos-signed-harness.md); physical lock/sleep/logout/reboot
+stay BRA-60 Holding. See [Still blocked](#still-blocked).
 
 The M1.0 candidate, SQLCipher Community 4.19.0, is still current: it is the newest tag on
 `sqlcipher/sqlcipher` as of this run, published 2026-09-08. No change of candidate is
@@ -32,9 +33,10 @@ not immutable by contract: if its hash ever stops matching, the build fails clos
 operator re-verifies against the commit before touching the pin.
 
 Artifact hashes are per platform, because a shared library is not portable between hosts.
-`artifacts["linux/x86_64"]` is recorded from this run. `artifacts["macos/aarch64"]` is still
-`null`, so the gate stays closed on the release platform. The probe resolves the entry from
-`std::env::consts::OS` and `ARCH`; a host with no recorded artifact cannot open a store.
+`artifacts["linux/x86_64"]` is recorded from this run. `artifacts["macos/aarch64"]` is now
+recorded in the same pin (signed CommonCrypto artifact; [BRA-48 harness](../../acceptance/sp03-macos-signed-harness.md)).
+The probe resolves the entry from `std::env::consts::OS` and `ARCH`; a host that does not
+match a recorded artifact cannot open a store.
 
 ## Pinning the crypto provider
 
@@ -47,7 +49,7 @@ different OpenSSL build did the actual encryption. Both halves of that hole are 
 code. Rebuilding against a different OpenSSL changes the hash and fails the pin. macOS
 cannot do this: CommonCrypto is a system framework in the dyld shared cache, so there the
 provider's identity is the OS build and Apple's signing, not our hash. That is a stated
-boundary, not a claim, and it is one more reason the macOS artifact entry stays `null`.
+boundary, not a claim. The macOS artifact is now recorded; eligibility also pins the kernel OS build.
 
 **Eligibility checks the provider at runtime.** `inspect` keys an in-memory database, which
 is what creates the codec context, then reads `PRAGMA cipher_provider` and
@@ -86,7 +88,7 @@ Content-free JSON lines are in [`evidence/sqlcipher-linux.jsonl`](evidence/sqlci
 | No plaintext on disk | same run | Encrypted file has no `SQLite format 3\0` header and no canary in `.db`, `-wal`, `-shm` or `-journal` |
 | Reject plaintext backend | `cargo run --locked -- sqlcipher-inspect /usr/lib/x86_64-linux-gnu/libsqlite3.so.0` | Exit 2, `BLOCKED`; system SQLite 3.45.1 lacks `HAS_CODEC`, `TEMP_STORE=3`, `OMIT_LOAD_EXTENSION`; no directory or file created |
 | Reject missing library | `cargo run --locked -- sqlcipher-inspect /fatfish/nonexistent/library.so` | Exit 2, `library_unavailable`, before any path is reserved |
-| Repository checks | `sh scripts/check.sh`, `shasum -a 256 -c SHA256SUMS.txt` | Exit 0; 8 Rust tests, 31 checksums |
+| Repository checks | `sh scripts/check.sh`, `shasum -a 256 -c SHA256SUMS.txt` | Exit 0 on this BRA-42 Linux run (then 8 Rust tests, 31 checksums; current tree is larger) |
 
 The plaintext oracle is discriminating, not vacuous. The same library with no key writes
 `53 51 4c 69 74 65 20 66 6f 72 6d 61 74 20 33 00` ("SQLite format 3\0") and stores the
@@ -104,13 +106,13 @@ build.
 
 | Blocked item | Owner action |
 |---|---|
-| macOS artifact entry | Build the same pinned source with `SQLCIPHER_CRYPTO_CC`, review it, record `artifacts["macos/aarch64"]`. Until then macOS stays `BLOCKED`. |
-| CommonCrypto provider behavior | The provider is unverified: only OpenSSL 3.0.13 has been exercised. KDF cost, FIPS posture and error codes may differ, and CommonCrypto cannot be pulled inside the artifact hash the way OpenSSL is on Linux. |
-| Keychain key lifecycle | Create, read, update and delete under a certificate-backed identity; confirm the access group and entitlements; confirm another signed app cannot read the item. Only a scoped read returning `-25291` exists today. |
+| CommonCrypto provider behavior | The provider is unverified beyond the BRA-48 signed-harness smoke: KDF cost, FIPS posture and error codes may differ, and CommonCrypto cannot be pulled inside the artifact hash the way OpenSSL is on Linux. |
+| Keychain key lifecycle | Signed create/read/delete and journal round trip landed ([BRA-48 harness](../../acceptance/sp03-macos-signed-harness.md)). Independently signed second-app isolation and physical lock/sleep/logout/reboot stay BRA-60 Holding. |
 | Lock, logout and restart | Hold a keyed database across keyboard, menu, idle and switch-user lock, sleep/wake, logout and restart. Record OSStatus with an external transition timestamp. |
 | Signing identity | `security find-identity -v -p codesigning` still reports zero valid identities, so every signed-app claim is untested. |
 | Crash and power-loss durability | `synchronous=FULL` recovery, WAL checkpoint behavior and migration rollback under fault injection. |
 | Full temp-file and swap scan | `TEMP_STORE=3` is verified as a compile option, not as an absence of OS-level spill. |
 
 Do not promote SP-03 to passed on the strength of this document. The storage release gate
-stays blocked until the macOS artifact and Keychain evidence exist.
+stays blocked until BRA-60 physical and isolation evidence exists. The macOS artifact and
+signed Keychain/journal harness are recorded.

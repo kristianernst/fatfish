@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const SOURCE: &str = "00000000-0000-4000-8000-000000000004";
-const MISSING_LIBRARY: &str = "/workspace/no-sqlcipher-bra62-fixtures.so";
+const MISSING_LIBRARY: &str = "/fatfish/nonexistent/library.so";
 
 fn grant() -> String {
     json!({

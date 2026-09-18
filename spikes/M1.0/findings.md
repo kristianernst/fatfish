@@ -6,7 +6,7 @@
 |---|---|---|---|
 | SP-01 | Synthetic generation/race tests; native permission/session preflight; app build/signature verification | Certificate-backed signing, accessible GUI session, all physical lock/switch/sleep/wake/remote paths and second OS build | Unattended real-work capture absent; every unverified build/state blocked |
 | SP-02 | Synthetic geometry bounds, foreign-pixel oracle and A→B→A invalidation; native ScreenCaptureKit harness compiles | Screen permission/session unavailable; no physical fixture images acquired; occlusion/menu/display/source-transition behavior unverified | Automatic visuals unavailable; no reviewed real-work path with unproven provenance |
-| SP-03 | In-memory system SQLite negative control rejected; missing library rejected before file creation; scoped Keychain read returns -25291 | No chosen SQLCipher artifact/hash/source pin; no signed Keychain create/lock/restart test; wrong-key/encrypted-file tests unrun | Storage remains closed; no plaintext fallback, journal reset or replacement key |
+| SP-03 | Linux pin (BRA-42); signed macOS Keychain/journal harness (BRA-48); earlier negative SQLite/Keychain-read observations | Physical lock/sleep/logout/reboot and second-app isolation (BRA-60 Holding) | Storage release stays closed; no plaintext fallback, journal reset or replacement key |
 
 ## SP-01 evidence and interpretation
 
@@ -27,14 +27,16 @@ The portable fixtures demonstrate arithmetic and fail-closed validation only. Th
 ## SP-03 evidence and interpretation
 
 **Superseded in part.** BRA-42 pinned the SQLCipher source and closed the cipher-level
-checks on Linux. The Keychain, signing and physical-lock items below are unchanged. See
+checks on Linux. BRA-48 recorded the macOS artifact and signed Keychain/journal harness
+([acceptance/sp03-macos-signed-harness.md](../../acceptance/sp03-macos-signed-harness.md)).
+Physical lock/sleep/logout/reboot stay BRA-60 Holding. See
 [the pin and its evidence](sp-03-pin.md).
 
 The system dylib reports SQLite 3.54.0 and an empty `cipher_version`; its `TEMP_STORE=1`, `THREADSAFE=2` and lack of the required SQLCipher build options fail the gate. Apple's internal codec-related options do not establish a SQLCipher build. The probe inspects this library in memory, rejects it before reserving any directory/database, and tests that no fixture directory appears. The exact manifest is in [the evidence](evidence/sqlite-negative.jsonl).
 
 The Keychain read was scoped to the probe's dedicated service/account and used the Data Protection backend. OSStatus -25291 is the observed result, with no key data. It cannot establish the behavior of a configured certificate-backed app. No create, update, delete, login-keychain lock, system lock, logout or restart was performed by the worker.
 
-The compiled storage experiment supports a pinned library, 32-byte Keychain key, exclusive synthetic DB creation, correct/wrong-key reads, FTS5, WAL/canary checks and reopen. The gate prevented entering that path here. Treat it as compiled but unvalidated until the exact SQLCipher artifact is available. The null build pin is intentional and must not be replaced with a version-only bypass. No production journal or production key is involved.
+The compiled storage experiment supports a pinned library, 32-byte Keychain key, exclusive synthetic DB creation, correct/wrong-key reads, FTS5, WAL/canary checks and reopen. The living pin is [native/sqlcipher-build.json](../../native/sqlcipher-build.json); signed-harness evidence is [acceptance/sp03-macos-signed-harness.md](../../acceptance/sp03-macos-signed-harness.md). Do not replace the pin with a version-only bypass. No production journal or production key is involved.
 
 ## Validation scope
 
@@ -42,4 +44,4 @@ Rust formatting, Clippy with warnings denied, eight Rust tests, synthetic fixtur
 
 ## Owner decisions
 
-Native decisions needed: select the signing identity and exact Keychain access/entitlement policy; select/build and pin SQLCipher Community 4.19.0 with the required SQLite fix/options; select a second physical macOS build and arrange the transition/display fixtures. Keep all three release gates blocked until their evidence is reviewed. BRA-48 owns remaining SP-03 native gates.
+Native decisions still needed: physical lock/sleep/logout/reboot and independently signed second-app isolation (BRA-60 Holding). SQLCipher Community 4.19.0 is pinned; signed-harness evidence is [acceptance/sp03-macos-signed-harness.md](../../acceptance/sp03-macos-signed-harness.md). Keep release gates blocked until that physical evidence is reviewed.
