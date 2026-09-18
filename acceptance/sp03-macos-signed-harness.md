@@ -14,7 +14,7 @@ No AX, ScreenCaptureKit or browser capture command is run.
 
 | Item | Observed value |
 |---|---|
-| Base | BRA-45/#22 `ebe37db8f57a8e37e63402d48b0cf90bd77f6bde`; main has no journal implementation |
+| Base | BRA-45/#22 `ebe37db8f57a8e37e63402d48b0cf90bd77f6bde` |
 | Worktree | `/private/tmp/fatfish-bra48`, separate from BRA-45 and BRA-50 |
 | Host | macOS 27.0, build `26A428`, arm64 |
 | Signing certificate SHA-1 | `266FD1FCDF092478FD87E76F8B7E49018858E634` |
