@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -518,10 +518,27 @@ fn bound_start() -> u64 {
     crate::runtime::ax::TREE_PROCESS_START_NS
 }
 
+const LIVE_EDIT_POLL: Duration = Duration::from_millis(25);
+const LIVE_EDIT_WAIT: Duration = Duration::from_secs(8);
+
 fn wait_live_edit(session: &mut Session) -> Result<(), String> {
     let target = AxTarget::from_identity(&session.notes).ok_or("fixture_identity")?;
-    for _ in 0..16 {
-        match session.ax.acquire(&target, session.runtime.gate().now_ns()) {
+    wait_acquired_edit(
+        || session.ax.acquire(&target, session.runtime.gate().now_ns()),
+        LIVE_EDIT_WAIT,
+    )
+}
+
+fn wait_acquired_edit(
+    mut acquire: impl FnMut() -> Result<
+        crate::runtime::adapter::Candidate,
+        crate::runtime::ax::BoundAcquireError,
+    >,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match acquire() {
             Ok(candidate)
                 if std::str::from_utf8(candidate.bytes())
                     .is_ok_and(|text| text.contains(CANARY_EDIT)) =>
@@ -531,15 +548,18 @@ fn wait_live_edit(session: &mut Session) -> Result<(), String> {
             Ok(_)
             | Err(crate::runtime::ax::BoundAcquireError::Empty)
             | Err(crate::runtime::ax::BoundAcquireError::SecureOnly) => {
-                std::thread::sleep(Duration::from_millis(25));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("live_ax_edit_timeout".into());
+                }
+                std::thread::sleep(remaining.min(LIVE_EDIT_POLL));
             }
             Err(crate::runtime::ax::BoundAcquireError::UncertainAttribution) => {
                 return Err("live_ax_identity".into());
             }
-            Err(_) => break,
+            Err(_) => return Err("live_ax_edit_timeout".into()),
         }
     }
-    Ok(())
 }
 
 fn bound_token() -> String {
@@ -808,6 +828,40 @@ mod tests {
                 .is_err()
         );
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn live_edit_wait_covers_operator_inject() {
+        assert!(LIVE_EDIT_WAIT >= Duration::from_secs(5));
+        assert!(LIVE_EDIT_WAIT <= Duration::from_secs(10));
+        assert_eq!(LIVE_EDIT_POLL, Duration::from_millis(25));
+    }
+
+    #[test]
+    fn wait_acquired_edit_times_out_closed() {
+        let mut ax = LiveAx::tree(document());
+        let target = AxTarget::from_identity(&Session::window(TOKEN)).unwrap();
+        let err = wait_acquired_edit(|| ax.acquire(&target, 0), Duration::ZERO).unwrap_err();
+        assert_eq!(err, "live_ax_edit_timeout");
+    }
+
+    #[test]
+    fn wait_acquired_edit_ok_when_edit_arrives_within_budget() {
+        let mut ax = LiveAx::tree(document());
+        let target = AxTarget::from_identity(&Session::window(TOKEN)).unwrap();
+        let mut polls = 0u8;
+        wait_acquired_edit(
+            || {
+                polls += 1;
+                if polls == 3 {
+                    assert!(ax.edit_bound_text(TOKEN, CANARY_EDIT));
+                }
+                ax.acquire(&target, 0)
+            },
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(polls >= 3);
     }
 
     #[cfg(target_os = "macos")]
