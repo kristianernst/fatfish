@@ -12,7 +12,7 @@ enum State {
     Waiting(crate::runtime::ax::NewWindowEnrollment),
     #[cfg(test)]
     ScriptedWaiting(Box<WindowPoll>),
-    Ready(AxTarget, LiveAx),
+    Ready(AxTarget, Box<LiveAx>),
 }
 
 struct Selection {
@@ -36,7 +36,7 @@ impl Selection {
     fn consume(self, epoch: u64, now: Instant) -> Result<(RehearsalConfig, LiveAx), &'static str> {
         self.check(epoch, now)?;
         let (target, ax) = match self.state {
-            State::Ready(target, ax) => (target, ax),
+            State::Ready(target, ax) => (target, *ax),
             #[cfg(target_os = "macos")]
             State::Waiting(_) => return Err("selection_not_ready"),
             #[cfg(test)]
@@ -139,7 +139,7 @@ fn poll(epoch: u64, now: impl Fn() -> Instant) -> i32 {
         }
     };
     match attempt {
-        Some(Ok(Some((target, ax)))) => selection.state = State::Ready(target, ax),
+        Some(Ok(Some((target, ax)))) => selection.state = State::Ready(target, Box::new(ax)),
         // Retry only complete, unbound attempts against the original baseline.
         Some(Ok(None) | Err(BoundAcquireError::Timeout)) | None => (),
         Some(Err(_)) => return blocked("selection_binding_unavailable_or_ambiguous"),
@@ -211,7 +211,7 @@ mod tests {
             epoch: 74,
             deadline,
             seconds: 60,
-            state: State::Ready(target, ax),
+            state: State::Ready(target, Box::new(ax)),
         }
     }
 
@@ -270,7 +270,7 @@ mod tests {
                 1 => Err(BoundAcquireError::Timeout),
                 2 => Ok(None),
                 3 => match ready(deadline).state {
-                    State::Ready(target, ax) => Ok(Some((target, ax))),
+                    State::Ready(target, ax) => Ok(Some((target, *ax))),
                     _ => unreachable!(),
                 },
                 _ => panic!("binding must not retry selection"),
