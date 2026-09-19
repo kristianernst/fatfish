@@ -13940,7 +13940,7 @@ mod tests {
         let stopped_actions = &stopped[..stopped.find("<details class=demo>").unwrap()];
         assert!(stopped_actions.contains(">Done<"));
         assert!(!stopped_actions.contains(">Stop<"));
-        assert!(!stopped_actions.contains(">Stop all<"));
+        assert!(!stopped_actions.contains("action=\"/stopall"));
         assert_eq!(
             html::dispatch(&mut session, "POST", "/home", "", local, port),
             html::Status::Redirect
