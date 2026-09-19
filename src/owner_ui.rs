@@ -3165,6 +3165,7 @@ mod tests {
         assert!(failed.contains("<form method=post action=\"/stop\">"));
         assert!(!failed.contains("mailto:") && !failed.contains("smtp"));
 
+        session.command("session", "").unwrap();
         for command in ["pending", "whatsnew", "feedback"] {
             session.command(command, "").unwrap();
             let html = session.html();
