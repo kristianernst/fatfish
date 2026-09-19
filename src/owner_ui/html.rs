@@ -2042,31 +2042,7 @@ pub(crate) fn dispatch(
             let _ = session.command("close", "");
             return Status::Close;
         }
-        let arg = if route == "/record" {
-            form_q(query)
-        } else if matches!(
-            route,
-            "/journal"
-                | "/settings"
-                | "/about"
-                | "/help"
-                | "/denied"
-                | "/update"
-                | "/shortcuts"
-                | "/welcome"
-                | "/account"
-                | "/privacy"
-                | "/restart"
-                | "/search"
-                | "/sync"
-                | "/export"
-                | "/cache"
-                | "/notify"
-        ) {
-            form_arg(query)
-        } else {
-            String::new()
-        };
+        let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
         return Status::Redirect;
     }
@@ -2102,27 +2078,7 @@ pub(crate) fn dispatch(
             | "/cache"
             | "/notify"
     ) {
-        let arg = if matches!(
-            route,
-            "/journal"
-                | "/settings"
-                | "/about"
-                | "/help"
-                | "/denied"
-                | "/update"
-                | "/shortcuts"
-                | "/welcome"
-                | "/account"
-                | "/privacy"
-                | "/search"
-                | "/sync"
-                | "/export"
-                | "/notify"
-        ) {
-            form_arg(query)
-        } else {
-            String::new()
-        };
+        let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
     }
     Status::Ok
@@ -2152,6 +2108,43 @@ fn form_q(query: &str) -> String {
         .find_map(|part| part.strip_prefix("q="))
         .map(percent_decode)
         .unwrap_or_else(|| super::CANARY.to_string())
+}
+
+fn execute_on_go(route: &str) -> bool {
+    matches!(route, "/cache" | "/restart" | "/backup" | "/disk")
+}
+
+fn routed_arg(method: &str, route: &str, query: &str) -> String {
+    if route == "/record" {
+        return form_q(query);
+    }
+    if !matches!(
+        route,
+        "/journal"
+            | "/settings"
+            | "/about"
+            | "/help"
+            | "/denied"
+            | "/update"
+            | "/shortcuts"
+            | "/welcome"
+            | "/account"
+            | "/privacy"
+            | "/restart"
+            | "/search"
+            | "/sync"
+            | "/export"
+            | "/cache"
+            | "/notify"
+            | "/backup"
+            | "/disk"
+    ) {
+        return String::new();
+    }
+    if method != "POST" && execute_on_go(route) {
+        return String::new();
+    }
+    form_arg(query)
 }
 
 fn form_arg(query: &str) -> String {
@@ -2212,5 +2205,19 @@ mod tests {
         assert!(!local_origin(Some("http://127.0.0.1:9"), 17463));
         assert!(!local_origin(Some("http://127.0.0.1:17463.evil"), 17463));
         assert!(!local_origin(Some("null"), 17463));
+    }
+
+    #[test]
+    fn get_does_not_forward_execute_go() {
+        assert_eq!(routed_arg("GET", "/cache", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/restart", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/backup", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/disk", "q=go"), "");
+        assert_eq!(routed_arg("POST", "/cache", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/restart", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/backup", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/disk", "q=go"), "go");
+        assert_eq!(routed_arg("GET", "/sync", "q=syncing"), "syncing");
+        assert_eq!(routed_arg("GET", "/search", "q=empty"), "empty");
     }
 }

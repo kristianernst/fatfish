@@ -15,4 +15,4 @@ Cross-site navigation can Stop capture without the confirm button. POST already 
 Keep GET on the plate (empty arg) so confirm / Demo UI still renders. Execute only via origin-checked POST. Do not split a second command.
 
 ## Recommended next step
-#64 remedi: drop `/cache` from GET `form_arg`. Sibling tips #65 `GET /backup?q=go` and #66 `GET /disk?q=go` still forward `go` — fold the same GET-empty / POST-execute split on those PRs, do not open a new stream.
+#64: `routed_arg` — GET never forwards execute-on-go (`/cache` `/restart` `/backup` `/disk`); POST still does after `local_origin`. Sibling #65/#66 should use this helper when they restack; do not open a new stream.
