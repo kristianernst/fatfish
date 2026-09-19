@@ -75,6 +75,10 @@ pub(crate) enum Glance {
     Pending,
     WhatsNew,
     Feedback,
+    Reconnect,
+    Crash,
+    SignOut,
+    Login,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -255,6 +259,29 @@ pub(crate) enum FeedbackDemo {
     Sent,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReconnectDemo {
+    Waiting,
+    Recording,
+    Restored,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CrashDemo {
+    Offer,
+    Resumed,
+    Started,
+    DiscardConfirm,
+    Discarded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SignOutDemo {
+    Confirm,
+    SigningOut,
+    SignedOut,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -308,6 +335,11 @@ pub struct View<'a> {
     pub(crate) pending_demo: PendingDemo,
     pub(crate) whatsnew_demo: WhatsNewDemo,
     pub(crate) feedback_demo: FeedbackDemo,
+    pub(crate) reconnect_demo: ReconnectDemo,
+    pub(crate) crash_demo: CrashDemo,
+    pub(crate) signout_demo: SignOutDemo,
+    pub(crate) login_on: bool,
+    pub(crate) login_saved: bool,
     pub hits: &'a [Hit],
 }
 
@@ -364,6 +396,11 @@ pub struct OwnerPanel {
     pending_demo: PendingDemo,
     whatsnew_demo: WhatsNewDemo,
     feedback_demo: FeedbackDemo,
+    reconnect_demo: ReconnectDemo,
+    crash_demo: CrashDemo,
+    signout_demo: SignOutDemo,
+    login_on: bool,
+    login_saved: bool,
     forget_return: Glance,
 }
 
@@ -480,6 +517,11 @@ impl OwnerPanel {
             pending_demo: PendingDemo::Pending,
             whatsnew_demo: WhatsNewDemo::Notes,
             feedback_demo: FeedbackDemo::Compose,
+            reconnect_demo: ReconnectDemo::Waiting,
+            crash_demo: CrashDemo::Offer,
+            signout_demo: SignOutDemo::Confirm,
+            login_on: false,
+            login_saved: false,
             forget_return: Glance::Home,
         }
     }
@@ -529,6 +571,11 @@ impl OwnerPanel {
             pending_demo: PendingDemo::Pending,
             whatsnew_demo: WhatsNewDemo::Notes,
             feedback_demo: FeedbackDemo::Compose,
+            reconnect_demo: ReconnectDemo::Waiting,
+            crash_demo: CrashDemo::Offer,
+            signout_demo: SignOutDemo::Confirm,
+            login_on: false,
+            login_saved: false,
             forget_return: Glance::Home,
         }
     }
@@ -599,6 +646,10 @@ impl OwnerPanel {
             "pending" => self.pending(arg),
             "whatsnew" => self.whatsnew(arg),
             "feedback" => self.feedback(arg),
+            "reconnect" => self.reconnect(arg),
+            "crash" => self.crash(arg),
+            "signout" => self.signout(arg),
+            "login" => self.login(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -740,6 +791,11 @@ impl OwnerPanel {
             pending_demo: self.pending_demo,
             whatsnew_demo: self.whatsnew_demo,
             feedback_demo: self.feedback_demo,
+            reconnect_demo: self.reconnect_demo,
+            crash_demo: self.crash_demo,
+            signout_demo: self.signout_demo,
+            login_on: self.login_on,
+            login_saved: self.login_saved,
             hits: &self.hits,
         }
     }
@@ -1487,6 +1543,95 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn reconnect(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.reconnect_demo = match arg {
+            "live" => ReconnectDemo::Recording,
+            "restored" | "go" => ReconnectDemo::Restored,
+            _ => ReconnectDemo::Waiting,
+        };
+        self.glance = Glance::Reconnect;
+        Ok(())
+    }
+
+    fn crash(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        match arg {
+            "resume" | "again" => {
+                let again = arg == "again";
+                if !self.view().live_capture() {
+                    let _ = self.start();
+                }
+                self.crash_demo = if again {
+                    CrashDemo::Started
+                } else {
+                    CrashDemo::Resumed
+                };
+            }
+            "discard" => self.crash_demo = CrashDemo::DiscardConfirm,
+            "go" => {
+                if self.crash_demo == CrashDemo::DiscardConfirm && !self.view().live_capture() {
+                    self.crash_demo = CrashDemo::Discarded;
+                } else if !self.view().live_capture() {
+                    self.crash_demo = CrashDemo::DiscardConfirm;
+                }
+            }
+            _ => self.crash_demo = CrashDemo::Offer,
+        }
+        self.glance = Glance::Crash;
+        Ok(())
+    }
+
+    fn signout(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::SignOut, arg == "signing") {
+            return Ok(());
+        }
+        match arg {
+            "go" => {
+                if self.view().live_capture() {
+                    self.stop()?;
+                }
+                if self.view().live_capture() {
+                    self.glance = Glance::SignOut;
+                    return Ok(());
+                }
+                self.signout_demo = SignOutDemo::SignedOut;
+                self.account_demo = AccountDemo::SignedOut;
+            }
+            "signing" => self.signout_demo = SignOutDemo::SigningOut,
+            _ => self.signout_demo = SignOutDemo::Confirm,
+        }
+        self.glance = Glance::SignOut;
+        Ok(())
+    }
+
+    fn login(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        match arg {
+            "on" => {
+                self.login_on = true;
+                self.login_saved = false;
+            }
+            "off" => {
+                self.login_on = false;
+                self.login_saved = false;
+            }
+            "done" => self.login_saved = true,
+            _ => {}
+        }
+        self.glance = Glance::Login;
+        Ok(())
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -1500,7 +1645,7 @@ impl OwnerPanel {
     }
 
     fn reject_demo_preview(&mut self, glance: Glance, preview: bool) -> bool {
-        // Backup backing/done, Disk freeing/freed, Failed stopped.
+        // Backup backing/done, Disk freeing/freed, Failed stopped, Sign out signing.
         if !preview || !self.view().live_capture() {
             return false;
         }
@@ -4203,6 +4348,331 @@ mod tests {
         assert!(after_actions.contains("<form method=post action=\"/pause\">"));
         assert!(after_actions.contains("<form method=post action=\"/stop\">"));
         assert!(!after_freed.contains("Space freed · Demo"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore12_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore12-plates");
+        let port = 17480;
+        let local = Some("http://127.0.0.1:17480");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/reconnect", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/reconnect", "", local, port),
+            html::Status::Redirect
+        );
+        let reconnect = session.html();
+        assert!(reconnect.contains("id=surface>reconnect"));
+        assert!(reconnect.contains("id=title>Reconnecting"));
+        assert!(reconnect.contains("id=badge>Waiting"));
+        assert!(reconnect.contains("Brief network interruption"));
+        let reconnect_actions = &reconnect[..reconnect.find("<details class=demo>").unwrap()];
+        assert!(reconnect_actions.contains(">Dismiss<"));
+        assert!(!reconnect_actions.contains(">Pause<"));
+        assert!(!reconnect_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "", local, port),
+            html::Status::Redirect
+        );
+        let crash = session.html();
+        assert!(crash.contains("id=surface>crash"));
+        assert!(crash.contains("id=title>Crash recovered"));
+        assert!(crash.contains("id=badge>Recoverable"));
+        assert!(crash.contains("Last session can be restored"));
+        let crash_actions = &crash[..crash.find("<details class=demo>").unwrap()];
+        assert!(crash_actions.contains(">Resume<"));
+        assert!(crash_actions.contains("Start again"));
+        assert!(crash_actions.contains(">Discard<"));
+        assert!(crash_actions.contains("/crash?q=resume"));
+        assert!(crash_actions.contains("/crash?q=again"));
+        assert_eq!(crash_actions.matches("class=primary").count(), 1);
+        assert!(!crash_actions.contains("action=\"/start\""));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=discard", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().crash_demo, CrashDemo::DiscardConfirm);
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm discard"));
+        assert!(
+            confirm.contains("Requested ≠ confirmed")
+                || confirm.contains("Requested &ne; confirmed")
+        );
+        assert!(!session.view().forgotten);
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Discard<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/signout", "", local, port),
+            html::Status::Redirect
+        );
+        let signout = session.html();
+        assert!(signout.contains("id=surface>signout"));
+        assert!(signout.contains("id=title>Sign out"));
+        assert!(signout.contains("id=badge>Confirm"));
+        assert!(signout.contains("Local journal stays"));
+        let signout_actions = &signout[..signout.find("<details class=demo>").unwrap()];
+        assert!(signout_actions.contains(">Sign out<"));
+        assert!(signout_actions.contains(">Cancel<"));
+        assert!(!signout_actions.contains("Sign out &amp; stop"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/login", "", local, port),
+            html::Status::Redirect
+        );
+        let login = session.html();
+        assert!(login.contains("id=surface>login"));
+        assert!(login.contains("id=title>Open at login"));
+        assert!(login.contains("id=badge>Demo"));
+        assert!(login.contains("Launch Owner at login"));
+        assert!(login.contains("no live login-item"));
+        let login_actions = &login[..login.find("<details class=demo>").unwrap()];
+        assert!(login_actions.contains(">Done<"));
+        assert_eq!(login_actions.matches("class=primary").count(), 1);
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        for command in ["login"] {
+            session.command(command, "").unwrap();
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+        }
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn reconnecting_keeps_pause_stop_while_recording() {
+        let (mut session, directory) = panel("explore12-reconnect");
+        let port = 17481;
+        let local = Some("http://127.0.0.1:17481");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/reconnect", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>reconnect"));
+        assert!(live.contains("id=badge>Recording"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(">Pause<"));
+        assert!(live_actions.contains(">Stop<"));
+        assert!(live_actions.contains(">Dismiss<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/reconnect", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().reconnect_demo, ReconnectDemo::Restored);
+        let restored = session.html();
+        let restored_actions = &restored[..restored.find("<details class=demo>").unwrap()];
+        assert!(restored_actions.contains(">Pause<"));
+        assert!(restored_actions.contains(">Stop<"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn crash_discard_does_not_forget() {
+        let (mut session, directory) = panel("explore12-crash-discard");
+        let port = 17482;
+        let local = Some("http://127.0.0.1:17482");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(session.view().journal_available);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().crash_demo, CrashDemo::DiscardConfirm);
+        assert!(!session.view().forgotten);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().crash_demo, CrashDemo::Discarded);
+        assert!(!session.view().forgotten);
+        assert!(!session.view().forget_unacked);
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(session.view().journal_available);
+        assert!(!session.view().revoke_unacked);
+        let discarded = session.html();
+        assert!(discarded.contains("Journal and enroll stay"));
+        assert!(!discarded.contains("Forget forever"));
+        session.command("crash", "").unwrap();
+        session.command("enroll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=resume", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().crash_demo, CrashDemo::Resumed);
+        assert_eq!(session.view().happening, "Recording");
+        session.command("poll", "").unwrap();
+        let resumed = session.html();
+        assert!(resumed.contains("Last session restored"));
+        assert!(resumed.contains("<form method=post action=\"/pause\">"));
+        session.command("stop", "").unwrap();
+        session.command("crash", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=again", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().crash_demo, CrashDemo::Started);
+        assert_ne!(session.view().crash_demo, CrashDemo::Resumed);
+        let started = session.html();
+        assert!(started.contains("Earlier crash snapshot was left alone"));
+        assert!(!started.contains("Last session restored"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn sign_out_post_only() {
+        let (mut session, directory) = panel("explore12-signout");
+        let port = 17483;
+        let local = Some("http://127.0.0.1:17483");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/signout", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+        }
+        let shown = session.html();
+        assert!(shown.contains("id=surface>signout"));
+        assert!(shown.contains("Sign out &amp; stop") || shown.contains("Sign out & stop"));
+        assert!(shown.contains("<form method=post action=\"/pause\">"));
+        assert!(shown.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/signout", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/signout", "q=signing", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().signout_demo, SignOutDemo::SigningOut);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/signout", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert!(session.view().stop_completed);
+        assert_ne!(session.view().happening, "Recording");
+        assert_eq!(session.view().signout_demo, SignOutDemo::SignedOut);
+        assert!(!session.view().forgotten);
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(session.view().journal_available);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_open_at_login_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore12-login-mask");
+        let port = 17484;
+        let local = Some("http://127.0.0.1:17484");
+        session.command("login", "on").unwrap();
+        assert!(session.view().login_on);
+        assert_eq!(session.view().glance, Glance::Login);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("login", "off").unwrap();
+        assert!(session.view().login_on);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>login"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/login", "q=off", local, port),
+            html::Status::Ok
+        );
+        assert!(session.view().login_on);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/login", "q=off", local, port),
+            html::Status::Redirect
+        );
+        assert!(session.view().login_on);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_explore12_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore12-get-stop");
+        let port = 17485;
+        let local = Some("http://127.0.0.1:17485");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for route in ["/reconnect", "/crash", "/signout", "/login"] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+                assert!(!session.view().forgotten, "{route}");
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+        assert_eq!(session.view().crash_demo, CrashDemo::Offer);
+        assert_eq!(session.view().signout_demo, SignOutDemo::Confirm);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
