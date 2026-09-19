@@ -846,7 +846,9 @@ fn history_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static
 }
 
 fn failed_kind(view: &View<'_>) -> FailedDemo {
-    if view.happening == "Stopped" && !view.live_capture() {
+    if view.live_capture() && view.failed_demo == FailedDemo::Stopped {
+        FailedDemo::Failed
+    } else if view.happening == "Stopped" && !view.live_capture() {
         FailedDemo::Stopped
     } else {
         view.failed_demo

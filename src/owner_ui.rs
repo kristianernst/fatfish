@@ -1421,6 +1421,10 @@ impl OwnerPanel {
         if self.closed {
             return self.fail("session_closed");
         }
+        if arg == "stopped" && self.view().live_capture() {
+            self.glance = Glance::Failed;
+            return Ok(());
+        }
         self.failed_demo = match arg {
             "retry" | "retrying" => {
                 if !self.view().live_capture()
@@ -3190,6 +3194,83 @@ mod tests {
         assert_eq!(session.view().feedback_demo, FeedbackDemo::Compose);
         assert!(!session.html().contains("mailto:"));
         assert_eq!(session.view().permitted, "Notes");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stale_failed_stopped_cannot_mask_recording() {
+        let (mut session, directory) = panel("failed-stale-stopped");
+        let port = 17474;
+        let local = Some("http://127.0.0.1:17474");
+        let evil = Some("https://evil.example");
+        session.command("failed", "").unwrap();
+        let idle = session.html();
+        assert!(idle.contains("id=surface>failed"));
+        assert!(idle.contains("id=badge>Failed"));
+        assert!(idle.contains("/failed?q=stopped"));
+        session.command("failed", "stopped").unwrap();
+        assert_eq!(session.view().failed_demo, FailedDemo::Stopped);
+        let stopped = session.html();
+        assert!(stopped.contains("id=badge>Stopped"));
+        assert!(stopped.contains(">Ended<"));
+        let stopped_actions = &stopped[..stopped.find("<details class=demo>").unwrap()];
+        assert!(stopped_actions.contains(">Done<"));
+        assert!(!stopped_actions.contains("<form method=post action=\"/pause\">"));
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().failed_demo, FailedDemo::Stopped);
+        session.command("failed", "stopped").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().failed_demo, FailedDemo::Stopped);
+        assert_eq!(session.view().glance, Glance::Failed);
+        let leftover = session.html();
+        assert!(leftover.contains("id=surface>failed"));
+        assert!(leftover.contains("Capture may still be live."));
+        assert!(leftover.contains("id=badge>Failed"));
+        assert!(!leftover.contains("id=badge>Stopped"));
+        assert!(!leftover.contains(">Ended<"));
+        let leftover_actions = &leftover[..leftover.find("<details class=demo>").unwrap()];
+        assert!(leftover_actions.contains("Retry"));
+        assert!(leftover_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(leftover_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!leftover_actions.contains(">Done<"));
+        session.command("failed", "").unwrap();
+        assert_eq!(session.view().failed_demo, FailedDemo::Failed);
+        session.command("failed", "stopped").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().failed_demo, FailedDemo::Stopped);
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/failed", "q=stopped", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().failed_demo, FailedDemo::Stopped);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "q=stopped", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "q=stopped", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().closed);
+        assert_ne!(session.view().failed_demo, FailedDemo::Stopped);
+        let shown = session.html();
+        assert!(shown.contains("id=surface>failed"));
+        assert!(shown.contains("Capture may still be live."));
+        assert!(shown.contains("Retry"));
+        let actions = &shown[..shown.find("<details class=demo>").unwrap()];
+        assert!(actions.contains("<form method=post action=\"/pause\">"));
+        assert!(actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!shown.contains("id=badge>Stopped"));
+        assert!(!shown.contains(">Ended<"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
