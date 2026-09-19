@@ -95,6 +95,10 @@ pub(crate) enum Glance {
     SourceGone,
     DiagnosticsReport,
     Move,
+    Timezone,
+    ExportFailed,
+    Clipboard,
+    ResetSettings,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -395,6 +399,33 @@ pub(crate) enum MoveDemo {
     Moved,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TimezoneDemo {
+    Idle,
+    Recording,
+    Kept,
+    StopFocus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExportFailedDemo {
+    Idle,
+    Retried,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClipboardDemo {
+    Idle,
+    Opened,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResetSettingsDemo {
+    Request,
+    Confirm,
+    Reset,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -469,6 +500,10 @@ pub struct View<'a> {
     pub(crate) source_gone_demo: SourceGoneDemo,
     pub(crate) diagnostics_report_demo: DiagnosticsReportDemo,
     pub(crate) move_demo: MoveDemo,
+    pub(crate) timezone_demo: TimezoneDemo,
+    pub(crate) export_failed_demo: ExportFailedDemo,
+    pub(crate) clipboard_demo: ClipboardDemo,
+    pub(crate) reset_settings_demo: ResetSettingsDemo,
     pub(crate) device_name: &'a str,
     pub(crate) rename_draft: &'a str,
     pub(crate) journal_path: &'a str,
@@ -549,6 +584,10 @@ pub struct OwnerPanel {
     source_gone_demo: SourceGoneDemo,
     diagnostics_report_demo: DiagnosticsReportDemo,
     move_demo: MoveDemo,
+    timezone_demo: TimezoneDemo,
+    export_failed_demo: ExportFailedDemo,
+    clipboard_demo: ClipboardDemo,
+    reset_settings_demo: ResetSettingsDemo,
     device_name: String,
     rename_draft: String,
     journal_path: String,
@@ -690,6 +729,10 @@ impl OwnerPanel {
             source_gone_demo: SourceGoneDemo::Default,
             diagnostics_report_demo: DiagnosticsReportDemo::Idle,
             move_demo: MoveDemo::Request,
+            timezone_demo: TimezoneDemo::Idle,
+            export_failed_demo: ExportFailedDemo::Idle,
+            clipboard_demo: ClipboardDemo::Idle,
+            reset_settings_demo: ResetSettingsDemo::Request,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             journal_path,
@@ -763,6 +806,10 @@ impl OwnerPanel {
             source_gone_demo: SourceGoneDemo::Default,
             diagnostics_report_demo: DiagnosticsReportDemo::Idle,
             move_demo: MoveDemo::Request,
+            timezone_demo: TimezoneDemo::Idle,
+            export_failed_demo: ExportFailedDemo::Idle,
+            clipboard_demo: ClipboardDemo::Idle,
+            reset_settings_demo: ResetSettingsDemo::Request,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             journal_path: String::new(),
@@ -856,6 +903,10 @@ impl OwnerPanel {
             "sourcegone" => self.source_gone(arg),
             "diagnosticsdemo" => self.diagnostics_report(arg),
             "move" => self.move_journal(arg),
+            "timezone" => self.timezone(arg),
+            "exportfailed" => self.export_failed(arg),
+            "clipboard" => self.clipboard(arg),
+            "resetsettings" => self.reset_settings(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -1018,6 +1069,10 @@ impl OwnerPanel {
             source_gone_demo: self.source_gone_demo,
             diagnostics_report_demo: self.diagnostics_report_demo,
             move_demo: self.move_demo,
+            timezone_demo: self.timezone_demo,
+            export_failed_demo: self.export_failed_demo,
+            clipboard_demo: self.clipboard_demo,
+            reset_settings_demo: self.reset_settings_demo,
             device_name: &self.device_name,
             rename_draft: &self.rename_draft,
             journal_path: &self.journal_path,
@@ -2227,6 +2282,102 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn timezone(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.timezone_demo = match arg {
+            "live" => TimezoneDemo::Recording,
+            "stop" => TimezoneDemo::StopFocus,
+            "keep" | "kept" | "go" => TimezoneDemo::Kept,
+            _ => TimezoneDemo::Idle,
+        };
+        self.glance = Glance::Timezone;
+        Ok(())
+    }
+
+    fn export_failed(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(
+            Glance::ExportFailed,
+            matches!(arg, "retry" | "retried" | "done"),
+        ) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.export_failed_demo = match arg {
+            "retry" | "retried" => ExportFailedDemo::Retried,
+            _ => ExportFailedDemo::Idle,
+        };
+        self.glance = Glance::ExportFailed;
+        Ok(())
+    }
+
+    fn clipboard(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::Clipboard, matches!(arg, "opened" | "done")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.clipboard_demo = if arg == "opened" {
+            ClipboardDemo::Opened
+        } else {
+            ClipboardDemo::Idle
+        };
+        self.glance = Glance::Clipboard;
+        Ok(())
+    }
+
+    fn reset_settings(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        match arg {
+            "go" => {
+                if self.reset_settings_demo == ResetSettingsDemo::Confirm {
+                    if self.view().live_capture() {
+                        self.stop()?;
+                    }
+                    if !self.view().live_capture() {
+                        self.apply_pref_defaults();
+                        self.reset_settings_demo = ResetSettingsDemo::Reset;
+                    }
+                }
+            }
+            "ask" | "confirm" => {
+                if self.reset_settings_demo != ResetSettingsDemo::Reset {
+                    self.reset_settings_demo = ResetSettingsDemo::Confirm;
+                }
+            }
+            _ if self.reset_settings_demo != ResetSettingsDemo::Reset => {
+                self.reset_settings_demo = ResetSettingsDemo::Request;
+            }
+            _ => {}
+        }
+        self.glance = Glance::ResetSettings;
+        Ok(())
+    }
+
+    fn apply_pref_defaults(&mut self) {
+        self.settings_launch = false;
+        self.settings_keep = true;
+        self.login_on = false;
+        self.login_saved = false;
+        self.quiet_on = true;
+        self.quiet_saved = false;
+        self.notify_demo = NotifyDemo::Quiet;
+        self.device_name = String::from("Studio NUC");
+        self.rename_draft = String::from("Studio NUC");
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -2242,7 +2393,8 @@ impl OwnerPanel {
     fn reject_demo_preview(&mut self, glance: Glance, preview: bool) -> bool {
         // Backup backing/done, Disk freeing/freed, Failed stopped, Sign out signing, Wipe wiping,
         // Thermal noted/done, Rename renamed/renaming/done, ExportDone saved/done,
-        // UpdateInstall done/ready, Share copied, DiagnosticsReport sent/copied.
+        // UpdateInstall done/ready, Share copied, DiagnosticsReport sent/copied,
+        // ExportFailed retry/retried/done, Clipboard opened/done.
         if !preview || !self.view().live_capture() {
             return false;
         }
@@ -7756,6 +7908,732 @@ mod tests {
             DiagnosticsReportDemo::Idle
         );
         assert_eq!(session.view().move_demo, MoveDemo::Request);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore17_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore17-plates");
+        let port = 17540;
+        let local = Some("http://127.0.0.1:17540");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/timezone", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/timezone", "", local, port),
+            html::Status::Redirect
+        );
+        let timezone = session.html();
+        assert!(timezone.contains("id=surface>timezone"));
+        assert!(timezone.contains("id=title>Timezone changed"));
+        assert!(timezone.contains("id=badge>Idle"));
+        assert!(timezone.contains("System timezone changed"));
+        assert!(timezone.contains("Timestamps may look off"));
+        assert!(timezone.contains("restart fatfish"));
+        assert!(!timezone.contains("restart Owner"));
+        let timezone_actions = &timezone[..timezone.find("<details class=demo>").unwrap()];
+        assert!(timezone_actions.contains(">Acknowledge<"));
+        assert!(!timezone_actions.contains(">Pause<"));
+        assert!(!timezone_actions.contains(">Stop<"));
+        assert!(!timezone_actions.contains("Keep capturing"));
+        assert!(!timezone.contains("id=badge>Demo"));
+        assert!(!permission_line(&timezone).contains("paused"));
+        assert!(!permission_line(&timezone).contains("restored"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/exportfailed", "", local, port),
+            html::Status::Redirect
+        );
+        let failed = session.html();
+        assert!(failed.contains("id=surface>exportfailed"));
+        assert!(failed.contains("id=title>Export failed"));
+        assert!(failed.contains("id=badge>Demo"));
+        assert!(failed.contains("Retry is presentation only"));
+        assert!(failed.contains("nothing is written"));
+        let failed_actions = &failed[..failed.find("<details class=demo>").unwrap()];
+        assert!(failed_actions.contains(">Dismiss<"));
+        assert!(failed_actions.contains(">Retry<"));
+        assert_eq!(failed_actions.matches("class=primary").count(), 1);
+        assert!(!failed_actions.contains(">Pause<"));
+        assert!(!failed_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/clipboard", "", local, port),
+            html::Status::Redirect
+        );
+        let clip = session.html();
+        assert!(clip.contains("id=surface>clipboard"));
+        assert!(clip.contains("id=title>Clipboard blocked"));
+        assert!(clip.contains("id=badge>Demo"));
+        assert!(clip.contains("clipboard access looks blocked"));
+        assert!(clip.contains("navigation fiction only"));
+        let clip_actions = &clip[..clip.find("<details class=demo>").unwrap()];
+        assert!(clip_actions.contains(">Dismiss<"));
+        assert!(clip_actions.contains("Open settings"));
+        assert!(clip_actions.contains("action=\"/settings\""));
+        assert_eq!(clip_actions.matches("class=primary").count(), 1);
+        assert!(!clip_actions.contains(">Pause<"));
+        assert!(!clip_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "", local, port),
+            html::Status::Redirect
+        );
+        let reset = session.html();
+        assert!(reset.contains("id=surface>resetsettings"));
+        assert!(reset.contains("id=title>Reset settings"));
+        assert!(reset.contains("id=badge>Request"));
+        assert!(reset.contains("Local settings only"));
+        assert!(reset.contains("journal and enroll stay"));
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Request
+        );
+        let reset_actions = &reset[..reset.find("<details class=demo>").unwrap()];
+        assert!(reset_actions.contains(">Reset<"));
+        assert!(reset_actions.contains(">Cancel<"));
+        assert!(!reset_actions.contains("Reset &amp; stop"));
+        assert!(!reset_actions.contains(">Pause<"));
+        assert!(!reset_actions.contains(">Stop<"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        session.command("exportfailed", "").unwrap();
+        let failed_live = session.html();
+        assert!(failed_live.contains("id=surface>session"));
+        assert!(failed_live.contains("<form method=post action=\"/pause\">"));
+        assert!(failed_live.contains("<form method=post action=\"/stop\">"));
+
+        session.command("clipboard", "").unwrap();
+        let clip_live = session.html();
+        assert!(clip_live.contains("id=surface>session"));
+        assert!(clip_live.contains("<form method=post action=\"/pause\">"));
+        assert!(clip_live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn timezone_keeps_pause_stop() {
+        let (mut session, directory) = panel("explore17-timezone");
+        let port = 17541;
+        let local = Some("http://127.0.0.1:17541");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/timezone", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>timezone"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(live.contains("System timezone changed mid-session"));
+        assert!(!permission_line(&live).contains("paused"));
+        assert!(!permission_line(&live).contains("restored"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(">Pause<"));
+        assert!(live_actions.contains(">Stop<"));
+        assert!(live_actions.contains("Keep capturing"));
+        assert!(live_actions.contains(">Dismiss<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(live_actions.contains("<form method=post action=\"/session\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn timezone_keep_capturing_does_not_stop() {
+        let (mut session, directory) = panel("explore17-timezone-keep");
+        let port = 17542;
+        let local = Some("http://127.0.0.1:17542");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/timezone", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/timezone", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::Idle);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/timezone", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::Kept);
+        let kept = session.html();
+        let kept_actions = &kept[..kept.find("<details class=demo>").unwrap()];
+        assert!(kept_actions.contains(">Pause<"));
+        assert!(kept_actions.contains(">Stop<"));
+        assert!(!kept.contains("id=badge>Idle"));
+        assert!(!permission_line(&kept).contains("paused"));
+        assert!(!permission_line(&kept).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().glance, Glance::Session);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn timezone_kept_follows_live_capture() {
+        let (mut session, directory) = panel("explore17-timezone-kept-live");
+        let port = 17553;
+        let local = Some("http://127.0.0.1:17553");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/timezone", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::Kept);
+        assert_eq!(session.view().happening, "Recording");
+        let kept = session.html();
+        assert!(kept.contains("id=badge>Capturing"));
+        assert!(kept.contains("Still writing to this session"));
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::Kept);
+        let paused = session.html();
+        assert!(!paused.contains("id=badge>Capturing"));
+        assert!(!paused.contains("Still writing to this session"));
+        assert!(paused.contains("id=badge>Idle") || paused.contains("id=badge>Paused"));
+        session.command("stop", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert!(!session.view().live_capture());
+        let stopped = session.html();
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("Still writing to this session"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn timezone_copy_is_truthful() {
+        let (mut session, directory) = panel("explore17-timezone-copy");
+        let port = 17543;
+        let local = Some("http://127.0.0.1:17543");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/timezone", "q=stop", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::StopFocus);
+        let focused = session.html();
+        let focused_actions = &focused[..focused.find("<details class=demo>").unwrap()];
+        assert!(focused_actions.contains(">Stop<"));
+        assert!(focused_actions.contains(">Pause<"));
+        assert!(focused.contains("Keep capturing dismisses this notice"));
+        assert!(!permission_line(&focused).contains("paused"));
+        assert!(!permission_line(&focused).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/timezone", "q=stop", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::Idle);
+        assert!(!session.view().stop_completed);
+        let get = session.html();
+        assert!(!permission_line(&get).contains("paused"));
+        assert!(!permission_line(&get).contains("restored"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_export_failed_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore17-export-mask");
+        let port = 17544;
+        let local = Some("http://127.0.0.1:17544");
+        session.command("exportfailed", "").unwrap();
+        assert_eq!(session.view().export_failed_demo, ExportFailedDemo::Idle);
+        assert_eq!(session.view().glance, Glance::ExportFailed);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("exportfailed", "retry").unwrap();
+        assert_eq!(session.view().export_failed_demo, ExportFailedDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>exportfailed"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/exportfailed", "q=retry", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().export_failed_demo, ExportFailedDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/exportfailed",
+                "q=retry",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().export_failed_demo, ExportFailedDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_export_failed_retry_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore17-export-mutate");
+        let port = 17545;
+        let local = Some("http://127.0.0.1:17545");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/exportfailed", "q=retry", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().export_demo, ExportDemo::Ready);
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/exportfailed",
+                "q=retry",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().export_failed_demo, ExportFailedDemo::Retried);
+        assert_eq!(session.view().export_demo, ExportDemo::Ready);
+        let retried = session.html();
+        assert!(retried.contains("does not write files"));
+        assert!(retried.contains("does not") && retried.contains("change capture"));
+        let retried_actions = &retried[..retried.find("<details class=demo>").unwrap()];
+        assert!(retried_actions.contains(">Done<"));
+        assert!(!retried_actions.contains(">Retry<"));
+        assert_eq!(retried_actions.matches("class=primary").count(), 1);
+        session.command("exportfailed", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/exportfailed",
+                "q=retry",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().export_failed_demo, ExportFailedDemo::Retried);
+        assert_eq!(session.view().export_demo, ExportDemo::Ready);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_clipboard_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore17-clip-mask");
+        let port = 17546;
+        let local = Some("http://127.0.0.1:17546");
+        session.command("clipboard", "").unwrap();
+        assert_eq!(session.view().clipboard_demo, ClipboardDemo::Idle);
+        assert_eq!(session.view().glance, Glance::Clipboard);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("clipboard", "opened").unwrap();
+        assert_eq!(session.view().clipboard_demo, ClipboardDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>clipboard"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/clipboard", "q=opened", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().clipboard_demo, ClipboardDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/clipboard", "q=opened", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().clipboard_demo, ClipboardDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn clipboard_open_settings_is_navigation() {
+        let (mut session, directory) = panel("explore17-clip-nav");
+        let port = 17547;
+        let local = Some("http://127.0.0.1:17547");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/clipboard", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/settings", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().glance, Glance::Settings);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.html().contains("granted"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_clipboard_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore17-clip-mutate");
+        let port = 17548;
+        let local = Some("http://127.0.0.1:17548");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/clipboard", "q=opened", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/clipboard", "q=opened", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().clipboard_demo, ClipboardDemo::Opened);
+        let opened = session.html();
+        assert!(opened.contains("does not grant clipboard or paste"));
+        session.command("clipboard", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/clipboard", "q=opened", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().clipboard_demo, ClipboardDemo::Opened);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn reset_settings_post_only() {
+        let (mut session, directory) = panel("explore17-reset-post");
+        let port = 17549;
+        let local = Some("http://127.0.0.1:17549");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/resetsettings", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+            assert_eq!(
+                session.view().reset_settings_demo,
+                ResetSettingsDemo::Request
+            );
+        }
+        let shown = session.html();
+        assert!(shown.contains("id=surface>resetsettings"));
+        assert!(shown.contains("<form method=post action=\"/pause\">"));
+        assert!(shown.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Request
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Request
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Confirm
+        );
+        assert_eq!(session.view().happening, "Recording");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Pause<"));
+        assert!(confirm_actions.contains(">Stop<"));
+        assert!(confirm_actions.contains("Reset &amp; stop"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_ne!(session.view().happening, "Recording");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().reset_settings_demo, ResetSettingsDemo::Reset);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn reset_settings_cancel_until_confirmed() {
+        let (mut session, directory) = panel("explore17-reset-cancel");
+        let port = 17550;
+        let local = Some("http://127.0.0.1:17550");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Request
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Confirm
+        );
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(confirm.contains("fatfish preferences"));
+        assert!(!confirm.contains("Owner preferences"));
+        assert!(
+            confirm.contains("Requested ≠ confirmed")
+                || confirm.contains("Requested &ne; confirmed")
+        );
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Reset<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Request
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/resetsettings", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Request
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().reset_settings_demo, ResetSettingsDemo::Reset);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn reset_settings_preserves_journal_and_enroll() {
+        let (mut session, directory) = panel("explore17-reset-enroll");
+        let port = 17551;
+        let local = Some("http://127.0.0.1:17551");
+        session.command("enroll", "").unwrap();
+        session.command("settings", "launch").unwrap();
+        session.command("settings", "nokeep").unwrap();
+        session.command("login", "on").unwrap();
+        session.command("quiet", "off").unwrap();
+        session.command("notify", "alerts").unwrap();
+        session.command("rename", "Desk Mac").unwrap();
+        session.command("rename", "go").unwrap();
+        assert!(session.view().settings_launch);
+        assert!(!session.view().settings_keep);
+        assert!(session.view().login_on);
+        assert!(!session.view().quiet_on);
+        assert_eq!(session.view().notify_demo, NotifyDemo::Alerts);
+        assert_eq!(session.view().device_name, "Desk Mac");
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let path = session.view().journal_path.to_string();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/resetsettings", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().reset_settings_demo, ResetSettingsDemo::Reset);
+        assert!(!session.view().settings_launch);
+        assert!(session.view().settings_keep);
+        assert!(!session.view().login_on);
+        assert!(session.view().quiet_on);
+        assert_eq!(session.view().notify_demo, NotifyDemo::Quiet);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(!session.view().forgotten);
+        assert!(session.view().journal_available);
+        assert_eq!(session.view().journal_path, path);
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let reset = session.html();
+        assert!(reset.contains(">Enroll<"));
+        assert!(reset.contains("Stays"));
+        assert!(reset.contains("defaults"));
+        assert!(!reset.contains("Forget forever"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn reset_settings_form_body_ask() {
+        let (mut session, directory) = panel("explore17-reset-body");
+        let port = 17552;
+        let local = Some("http://127.0.0.1:17552");
+        let evil = Some("https://evil.example");
+        let head = concat!(
+            "POST /resetsettings HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17552\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Length: 6\r\n",
+            "\r\n",
+        );
+        let req = html::read_chunks(&[head.as_bytes(), b"q=ask"]);
+        let (method, route, query) = html::routed_request(&req);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Request
+        );
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Confirm
+        );
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_explore17_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore17-get-stop");
+        let port = 17553;
+        let local = Some("http://127.0.0.1:17553");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for route in ["/timezone", "/exportfailed", "/clipboard", "/resetsettings"] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+                assert_eq!(
+                    session.view().reset_settings_demo,
+                    ResetSettingsDemo::Request,
+                    "{route}"
+                );
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::Idle);
+        assert_eq!(session.view().export_failed_demo, ExportFailedDemo::Idle);
+        assert_eq!(session.view().clipboard_demo, ClipboardDemo::Idle);
+        assert_eq!(
+            session.view().reset_settings_demo,
+            ResetSettingsDemo::Request
+        );
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
