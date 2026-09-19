@@ -2912,7 +2912,6 @@ fn feedback_body(page: &mut String) {
     kv(page, "Telemetry", "Off");
 }
 
-
 fn switch(page: &mut String, href: &str, on: bool) {
     page.push_str("<form method=post action=\"");
     page.push_str(href);
@@ -3325,6 +3324,7 @@ mod tests {
         assert_eq!(routed_arg("GET", "/migrate", "q=ready"), "ready");
         assert_eq!(routed_arg("GET", "/a11y", "q=motion"), "motion");
         assert_eq!(routed_arg("GET", "/failed", "q=retry"), "");
+        assert_eq!(routed_arg("GET", "/failed", "q=retrying"), "");
         assert_eq!(routed_arg("GET", "/failed", "q=go"), "");
         assert_eq!(routed_arg("GET", "/pending", "q=confirmed"), "");
         assert_eq!(routed_arg("GET", "/pending", "q=go"), "");
@@ -3333,6 +3333,7 @@ mod tests {
         assert_eq!(routed_arg("GET", "/feedback", "q=sent"), "");
         assert_eq!(routed_arg("GET", "/feedback", "q=go"), "");
         assert_eq!(routed_arg("POST", "/failed", "q=retry"), "retry");
+        assert_eq!(routed_arg("POST", "/failed", "q=retrying"), "retrying");
         assert_eq!(routed_arg("POST", "/failed", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/pending", "q=confirmed"), "confirmed");
         assert_eq!(routed_arg("POST", "/whatsnew", "q=dismissed"), "dismissed");

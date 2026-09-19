@@ -1421,12 +1421,11 @@ impl OwnerPanel {
         if self.closed {
             return self.fail("session_closed");
         }
-        if arg == "stopped" && self.view().live_capture() {
-            self.glance = Glance::Failed;
+        if self.reject_demo_preview(Glance::Failed, arg == "stopped") {
             return Ok(());
         }
         self.failed_demo = match arg {
-            "retry" | "retrying" => {
+            "retry" => {
                 if !self.view().live_capture()
                     && matches!(self.view().permitted, "Notes" | "TextEdit window")
                 {
@@ -1434,6 +1433,7 @@ impl OwnerPanel {
                 }
                 FailedDemo::Retrying
             }
+            "retrying" => FailedDemo::Retrying,
             "live" => FailedDemo::Live,
             "stopped" => FailedDemo::Stopped,
             _ => FailedDemo::Failed,
@@ -3271,6 +3271,90 @@ mod tests {
         assert!(actions.contains("<form method=post action=\"/stop\">"));
         assert!(!shown.contains("id=badge>Stopped"));
         assert!(!shown.contains(">Ended<"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_failed_retrying_cannot_start_capture() {
+        let (mut session, directory) = panel("failed-demo-retrying");
+        let port = 17475;
+        let local = Some("http://127.0.0.1:17475");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/failed", "q=retrying", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().failed_demo, FailedDemo::Failed);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "q=retrying", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Idle");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "q=retrying", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().failed_demo, FailedDemo::Retrying);
+        assert_eq!(session.view().glance, Glance::Failed);
+        let retrying = session.html();
+        assert!(retrying.contains("id=surface>failed"));
+        assert!(retrying.contains("id=badge>Retrying…"));
+        assert!(retrying.contains("Restarting…"));
+        let retrying_actions = &retrying[..retrying.find("<details class=demo>").unwrap()];
+        assert!(!retrying_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(!retrying_actions.contains("<form method=post action=\"/start\">"));
+
+        session.command("failed", "").unwrap();
+        session.command("failed", "retrying").unwrap();
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().failed_demo, FailedDemo::Retrying);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "q=retry", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.view().live_capture());
+        session.command("poll", "").unwrap();
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().live_capture());
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "q=retrying", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().failed_demo, FailedDemo::Retrying);
+        let paused = session.html();
+        assert!(paused.contains("id=badge>Retrying…"));
+        let paused_actions = &paused[..paused.find("<details class=demo>").unwrap()];
+        assert!(!paused_actions.contains("<form method=post action=\"/start\">"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "q=retry", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.view().live_capture());
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
