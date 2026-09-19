@@ -2920,6 +2920,16 @@ mod tests {
         assert!(backup.contains("Backup Demo"));
         assert!(!backup.contains("Backup &amp; stop") && !backup.contains("Backup & stop"));
         assert!(!backup.contains("icloud") && !backup.contains("off-Mac"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/backup", "q=go", local, port),
+            html::Status::Ok
+        );
+        let idle_get = session.html();
+        assert!(idle_get.contains("id=surface>backup"));
+        assert!(idle_get.contains("id=badge>Due · Demo"));
+        assert!(!idle_get.contains("id=badge>Backing up… · Demo"));
+        let idle_get_actions = &idle_get[..idle_get.find("<details class=demo>").unwrap()];
+        assert!(!idle_get_actions.contains("Backing up…"));
 
         assert_eq!(
             html::dispatch(&mut session, "POST", "/history", "", local, port),
@@ -3031,6 +3041,17 @@ mod tests {
 
         session.command("backup", "").unwrap();
         assert_eq!(
+            html::dispatch(&mut session, "GET", "/backup", "q=go", evil, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let sneak = session.html();
+        assert!(sneak.contains("id=surface>backup"));
+        assert!(sneak.contains("Still capturing") || sneak.contains("Backup stops capture first"));
+        assert!(sneak.contains("Backup &amp; stop") || sneak.contains("Backup & stop"));
+        assert!(!sneak.contains("Backing up…"));
+        assert_eq!(
             html::dispatch(&mut session, "POST", "/backup", "q=go", local, port),
             html::Status::Redirect
         );
@@ -3081,6 +3102,31 @@ mod tests {
         let stopped = session.html();
         assert!(stopped.contains("id=surface>interrupted"));
         assert!(stopped.contains("enrollment was not cleared"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_backup_cannot_stop_recording() {
+        let (mut session, directory) = panel("backup-get-stop");
+        let port = 17475;
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/backup", "q=go", None, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().closed);
+        assert_ne!(session.view().backup_demo, BackupDemo::Backing);
+        let shown = session.html();
+        assert!(shown.contains("id=surface>backup"));
+        assert!(shown.contains("Still capturing") || shown.contains("Backup stops capture first"));
+        assert!(shown.contains("Backup &amp; stop") || shown.contains("Backup & stop"));
+        assert!(!shown.contains("Backing up…"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
