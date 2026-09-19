@@ -321,6 +321,14 @@ impl OwnerControls {
         self.runtime.sink_mut().forget(&Forget::All, || Ok(()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn source_registered(&self, bundle_id: &str) -> Result<bool, String> {
+        let source = source_for_bundle(bundle_id)?;
+        self.runtime
+            .sink()
+            .source_registered(&self.workspace, &source)
+    }
+
     pub(crate) fn directory(&self) -> &Path {
         self.runtime.sink().directory()
     }

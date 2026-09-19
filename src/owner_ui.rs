@@ -107,6 +107,10 @@ pub(crate) enum Glance {
     Vpn,
     FocusAssist,
     ForgetDevice,
+    Locale,
+    LowMemory,
+    ScreenSharing,
+    RemoveEnroll,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -488,6 +492,33 @@ pub(crate) enum ForgetDeviceDemo {
     Forgotten,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocaleDemo {
+    Idle,
+    Recording,
+    Kept,
+    StopFocus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LowMemoryDemo {
+    Idle,
+    Freed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ScreenSharingDemo {
+    Idle,
+    Opened,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RemoveEnrollDemo {
+    Request,
+    Confirm,
+    Removed,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -576,6 +607,11 @@ pub struct View<'a> {
     pub(crate) focus_assist_demo: FocusAssistDemo,
     pub(crate) forget_device_demo: ForgetDeviceDemo,
     pub(crate) device_forgotten: bool,
+    pub(crate) locale_demo: LocaleDemo,
+    pub(crate) low_memory_demo: LowMemoryDemo,
+    pub(crate) screen_sharing_demo: ScreenSharingDemo,
+    pub(crate) remove_enroll_demo: RemoveEnrollDemo,
+    pub(crate) enroll_removed: bool,
     pub(crate) device_name: &'a str,
     pub(crate) rename_draft: &'a str,
     pub(crate) journal_path: &'a str,
@@ -670,6 +706,11 @@ pub struct OwnerPanel {
     focus_assist_demo: FocusAssistDemo,
     forget_device_demo: ForgetDeviceDemo,
     device_forgotten: bool,
+    locale_demo: LocaleDemo,
+    low_memory_demo: LowMemoryDemo,
+    screen_sharing_demo: ScreenSharingDemo,
+    remove_enroll_demo: RemoveEnrollDemo,
+    enroll_removed: bool,
     device_name: String,
     rename_draft: String,
     journal_path: String,
@@ -825,6 +866,11 @@ impl OwnerPanel {
             focus_assist_demo: FocusAssistDemo::Idle,
             forget_device_demo: ForgetDeviceDemo::Request,
             device_forgotten: false,
+            locale_demo: LocaleDemo::Idle,
+            low_memory_demo: LowMemoryDemo::Idle,
+            screen_sharing_demo: ScreenSharingDemo::Idle,
+            remove_enroll_demo: RemoveEnrollDemo::Request,
+            enroll_removed: false,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             journal_path,
@@ -912,6 +958,11 @@ impl OwnerPanel {
             focus_assist_demo: FocusAssistDemo::Idle,
             forget_device_demo: ForgetDeviceDemo::Request,
             device_forgotten: false,
+            locale_demo: LocaleDemo::Idle,
+            low_memory_demo: LowMemoryDemo::Idle,
+            screen_sharing_demo: ScreenSharingDemo::Idle,
+            remove_enroll_demo: RemoveEnrollDemo::Request,
+            enroll_removed: false,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             journal_path: String::new(),
@@ -1017,6 +1068,10 @@ impl OwnerPanel {
             "vpn" => self.vpn(arg),
             "focusassist" => self.focus_assist(arg),
             "forgetdevice" => self.forget_device(arg),
+            "locale" => self.locale(arg),
+            "lowmemory" => self.low_memory(arg),
+            "screensharing" => self.screen_sharing(arg),
+            "removeenroll" => self.remove_enroll(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -1088,6 +1143,11 @@ impl OwnerPanel {
         View {
             permitted: match snap.as_ref().map(|s| &s.enrollment) {
                 None | Some(Enrollment::Absent) => "none",
+                Some(Enrollment::Present {
+                    grant_active: true,
+                    bundle_id,
+                    ..
+                }) if self.enroll_removed && bundle_id == BUNDLE => "none",
                 Some(Enrollment::Present {
                     grant_active: true, ..
                 }) => {
@@ -1193,6 +1253,11 @@ impl OwnerPanel {
             focus_assist_demo: self.focus_assist_demo,
             forget_device_demo: self.forget_device_demo,
             device_forgotten: self.device_forgotten,
+            locale_demo: self.locale_demo,
+            low_memory_demo: self.low_memory_demo,
+            screen_sharing_demo: self.screen_sharing_demo,
+            remove_enroll_demo: self.remove_enroll_demo,
+            enroll_removed: self.enroll_removed,
             device_name: &self.device_name,
             rename_draft: &self.rename_draft,
             journal_path: &self.journal_path,
@@ -1230,13 +1295,23 @@ impl OwnerPanel {
         self.require_live()?.enroll_configured()?;
         self.last = Last::None;
         self.forgotten = false;
+        self.enroll_removed = false;
         self.failure = None;
         Ok(())
     }
 
     fn start(&mut self) -> Result<(), String> {
+        let enrollment = self.require_live()?.snapshot().enrollment;
+        if self.enroll_removed
+            && matches!(
+                &enrollment,
+                Enrollment::Present { bundle_id, .. } if bundle_id == BUNDLE
+            )
+        {
+            return self.fail("not_enrolled");
+        }
         if !matches!(
-            self.require_live()?.snapshot().enrollment,
+            enrollment,
             Enrollment::Present {
                 grant_active: true,
                 ..
@@ -2650,6 +2725,88 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn locale(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.locale_demo = match arg {
+            "live" => LocaleDemo::Recording,
+            "stop" => LocaleDemo::StopFocus,
+            "keep" | "kept" | "go" => LocaleDemo::Kept,
+            _ => LocaleDemo::Idle,
+        };
+        self.glance = Glance::Locale;
+        Ok(())
+    }
+
+    fn low_memory(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::LowMemory, matches!(arg, "free" | "freed" | "done")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.low_memory_demo = if matches!(arg, "free" | "freed") {
+            LowMemoryDemo::Freed
+        } else {
+            LowMemoryDemo::Idle
+        };
+        self.glance = Glance::LowMemory;
+        Ok(())
+    }
+
+    fn screen_sharing(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::ScreenSharing, matches!(arg, "opened" | "done")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.screen_sharing_demo = if arg == "opened" {
+            ScreenSharingDemo::Opened
+        } else {
+            ScreenSharingDemo::Idle
+        };
+        self.glance = Glance::ScreenSharing;
+        Ok(())
+    }
+
+    fn remove_enroll(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        match arg {
+            "go" => {
+                if self.remove_enroll_demo == RemoveEnrollDemo::Confirm {
+                    if self.view().live_capture() {
+                        self.stop()?;
+                    }
+                    if !self.view().live_capture() {
+                        self.enroll_removed = true;
+                        self.remove_enroll_demo = RemoveEnrollDemo::Removed;
+                    }
+                }
+            }
+            "ask" | "confirm" => {
+                if self.remove_enroll_demo != RemoveEnrollDemo::Removed {
+                    self.remove_enroll_demo = RemoveEnrollDemo::Confirm;
+                }
+            }
+            _ if self.remove_enroll_demo != RemoveEnrollDemo::Removed => {
+                self.remove_enroll_demo = RemoveEnrollDemo::Request;
+            }
+            _ => {}
+        }
+        self.glance = Glance::RemoveEnroll;
+        Ok(())
+    }
+
     fn apply_pref_defaults(&mut self) {
         self.settings_launch = false;
         self.settings_keep = true;
@@ -2680,7 +2837,8 @@ impl OwnerPanel {
         // UpdateInstall done/ready, Share copied, DiagnosticsReport sent/copied,
         // ExportFailed retry/retried/done, Clipboard opened/done,
         // Metered anyway/used/done, DeviceBusy opened/done,
-        // Vpn more/learn/done, FocusAssist opened/done.
+        // Vpn more/learn/done, FocusAssist opened/done,
+        // LowMemory free/freed/done, ScreenSharing opened/done.
         if !preview || !self.view().live_capture() {
             return false;
         }
@@ -2702,8 +2860,19 @@ impl OwnerPanel {
         self.require_live()?.enroll(bundle)?;
         self.last = Last::None;
         self.forgotten = false;
+        if bundle == BUNDLE {
+            self.enroll_removed = false;
+        }
         self.failure = None;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn source_registered(&self, bundle: &str) -> bool {
+        self.controls
+            .as_ref()
+            .and_then(|controls| controls.source_registered(bundle).ok())
+            .unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -10277,6 +10446,726 @@ mod tests {
         assert_eq!(session.view().vpn_demo, VpnDemo::Idle);
         assert_eq!(session.view().focus_assist_demo, FocusAssistDemo::Idle);
         assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore20_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore20-plates");
+        let port = 17600;
+        let local = Some("http://127.0.0.1:17600");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locale", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locale", "", local, port),
+            html::Status::Redirect
+        );
+        let locale = session.html();
+        assert!(locale.contains("id=surface>locale"));
+        assert!(locale.contains("id=title>Locale changed"));
+        assert!(locale.contains("id=badge>Idle"));
+        assert!(locale.contains("System locale or region format changed"));
+        assert!(locale.contains("Dates and numbers may look off"));
+        assert!(locale.contains("restart fatfish"));
+        assert!(!locale.contains("id=badge>Demo"));
+        assert!(!permission_line(&locale).contains("paused"));
+        assert!(!permission_line(&locale).contains("restored"));
+        let locale_actions = &locale[..locale.find("<details class=demo>").unwrap()];
+        assert!(locale_actions.contains(">Acknowledge<"));
+        assert!(!locale_actions.contains(">Pause<"));
+        assert!(!locale_actions.contains(">Stop<"));
+        assert!(!locale_actions.contains("Keep capturing"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/lowmemory", "", local, port),
+            html::Status::Redirect
+        );
+        let memory = session.html();
+        assert!(memory.contains("id=surface>lowmemory"));
+        assert!(memory.contains("id=title>Low memory"));
+        assert!(memory.contains("id=badge>Demo"));
+        assert!(memory.contains("Memory pressure"));
+        assert!(memory.contains("fiction only"));
+        assert!(memory.contains("nothing is reclaimed"));
+        let memory_actions = &memory[..memory.find("<details class=demo>").unwrap()];
+        assert!(memory_actions.contains(">Dismiss<"));
+        assert!(memory_actions.contains("Free memory"));
+        assert!(memory_actions.contains("action=\"/lowmemory?q=free\""));
+        assert_eq!(memory_actions.matches("class=primary").count(), 1);
+        assert!(!memory_actions.contains(">Pause<"));
+        assert!(!memory_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/screensharing", "", local, port),
+            html::Status::Redirect
+        );
+        let share = session.html();
+        assert!(share.contains("id=surface>screensharing"));
+        assert!(share.contains("id=title>Screen sharing"));
+        assert!(share.contains("id=badge>Demo"));
+        assert!(share.contains("screen-sharing") || share.contains("remote desktop"));
+        assert!(share.contains("navigation fiction only"));
+        let share_actions = &share[..share.find("<details class=demo>").unwrap()];
+        assert!(share_actions.contains(">Dismiss<"));
+        assert!(share_actions.contains("Open apps"));
+        assert!(share_actions.contains("action=\"/sources\""));
+        assert_eq!(share_actions.matches("class=primary").count(), 1);
+        assert!(!share_actions.contains(">Pause<"));
+        assert!(!share_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "", local, port),
+            html::Status::Redirect
+        );
+        let remove = session.html();
+        assert!(remove.contains("id=surface>removeenroll"));
+        assert!(remove.contains("id=title>Remove enroll"));
+        assert!(remove.contains("id=badge>Request"));
+        assert!(remove.contains("Owner list"));
+        assert!(remove.contains("That enroll entry only"));
+        assert!(remove.contains("other sources stay"));
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
+        let remove_actions = &remove[..remove.find("<details class=demo>").unwrap()];
+        assert!(remove_actions.contains(">Remove<"));
+        assert!(remove_actions.contains(">Cancel<"));
+        assert!(!remove_actions.contains("Remove &amp; stop"));
+        assert!(!remove_actions.contains(">Pause<"));
+        assert!(!remove_actions.contains(">Stop<"));
+        assert!(!remove_actions.contains("Wipe"));
+        assert!(!remove_actions.contains("Unenroll"));
+        assert!(!remove_actions.contains("Forget device"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        session.command("lowmemory", "").unwrap();
+        let memory_live = session.html();
+        assert!(memory_live.contains("id=surface>session"));
+        assert!(memory_live.contains("<form method=post action=\"/pause\">"));
+        assert!(memory_live.contains("<form method=post action=\"/stop\">"));
+
+        session.command("screensharing", "").unwrap();
+        let share_live = session.html();
+        assert!(share_live.contains("id=surface>session"));
+        assert!(share_live.contains("<form method=post action=\"/pause\">"));
+        assert!(share_live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn locale_keeps_pause_stop() {
+        let (mut session, directory) = panel("explore20-locale");
+        let port = 17601;
+        let local = Some("http://127.0.0.1:17601");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locale", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>locale"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(live.contains("System locale or region format changed mid-session"));
+        assert!(!permission_line(&live).contains("paused"));
+        assert!(!permission_line(&live).contains("restored"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(">Pause<"));
+        assert!(live_actions.contains(">Stop<"));
+        assert!(live_actions.contains("Keep capturing"));
+        assert!(live_actions.contains(">Dismiss<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(live_actions.contains("<form method=post action=\"/session\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn locale_keep_capturing_does_not_stop() {
+        let (mut session, directory) = panel("explore20-locale-keep");
+        let port = 17602;
+        let local = Some("http://127.0.0.1:17602");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locale", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/locale", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().locale_demo, LocaleDemo::Idle);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locale", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().locale_demo, LocaleDemo::Kept);
+        let kept = session.html();
+        let kept_actions = &kept[..kept.find("<details class=demo>").unwrap()];
+        assert!(kept_actions.contains(">Pause<"));
+        assert!(kept_actions.contains(">Stop<"));
+        assert!(!kept.contains("id=badge>Idle"));
+        assert!(!permission_line(&kept).contains("paused"));
+        assert!(!permission_line(&kept).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().glance, Glance::Session);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn locale_kept_follows_live_capture() {
+        let (mut session, directory) = panel("explore20-locale-kept-live");
+        let port = 17603;
+        let local = Some("http://127.0.0.1:17603");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locale", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().locale_demo, LocaleDemo::Kept);
+        assert_eq!(session.view().happening, "Recording");
+        let kept = session.html();
+        assert!(kept.contains("id=badge>Capturing"));
+        assert!(kept.contains("Still writing to this session"));
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert_eq!(session.view().locale_demo, LocaleDemo::Kept);
+        let paused = session.html();
+        assert!(!paused.contains("id=badge>Capturing"));
+        assert!(!paused.contains("Still writing to this session"));
+        assert!(paused.contains("id=badge>Idle") || paused.contains("id=badge>Paused"));
+        session.command("stop", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert!(!session.view().live_capture());
+        let stopped = session.html();
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("Still writing to this session"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn locale_copy_is_truthful() {
+        let (mut session, directory) = panel("explore20-locale-copy");
+        let port = 17604;
+        let local = Some("http://127.0.0.1:17604");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locale", "q=stop", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().locale_demo, LocaleDemo::StopFocus);
+        let focused = session.html();
+        let focused_actions = &focused[..focused.find("<details class=demo>").unwrap()];
+        assert!(focused_actions.contains(">Stop<"));
+        assert!(focused_actions.contains(">Pause<"));
+        assert!(focused.contains("Keep capturing dismisses this notice"));
+        assert!(!permission_line(&focused).contains("paused"));
+        assert!(!permission_line(&focused).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/locale", "q=stop", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().locale_demo, LocaleDemo::Idle);
+        assert!(!session.view().stop_completed);
+        let get = session.html();
+        assert!(!permission_line(&get).contains("paused"));
+        assert!(!permission_line(&get).contains("restored"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_low_memory_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore20-memory-mask");
+        let port = 17605;
+        let local = Some("http://127.0.0.1:17605");
+        session.command("lowmemory", "").unwrap();
+        assert_eq!(session.view().low_memory_demo, LowMemoryDemo::Idle);
+        assert_eq!(session.view().glance, Glance::LowMemory);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("lowmemory", "free").unwrap();
+        assert_eq!(session.view().low_memory_demo, LowMemoryDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>lowmemory"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/lowmemory", "q=free", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().low_memory_demo, LowMemoryDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/lowmemory", "q=free", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().low_memory_demo, LowMemoryDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_low_memory_free_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore20-memory-mutate");
+        let port = 17606;
+        let local = Some("http://127.0.0.1:17606");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/lowmemory", "q=free", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/lowmemory", "q=free", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().low_memory_demo, LowMemoryDemo::Freed);
+        let freed = session.html();
+        assert!(freed.contains("does not free memory"));
+        assert!(freed.contains("does not") && freed.contains("change capture"));
+        let freed_actions = &freed[..freed.find("<details class=demo>").unwrap()];
+        assert!(freed_actions.contains(">Done<"));
+        assert!(!freed_actions.contains("Free memory"));
+        assert_eq!(freed_actions.matches("class=primary").count(), 1);
+        session.command("lowmemory", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/lowmemory", "q=free", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().low_memory_demo, LowMemoryDemo::Freed);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_screen_sharing_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore20-share-mask");
+        let port = 17607;
+        let local = Some("http://127.0.0.1:17607");
+        session.command("screensharing", "").unwrap();
+        assert_eq!(session.view().screen_sharing_demo, ScreenSharingDemo::Idle);
+        assert_eq!(session.view().glance, Glance::ScreenSharing);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("screensharing", "opened").unwrap();
+        assert_eq!(session.view().screen_sharing_demo, ScreenSharingDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>screensharing"));
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "GET",
+                "/screensharing",
+                "q=opened",
+                local,
+                port
+            ),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().screen_sharing_demo, ScreenSharingDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/screensharing",
+                "q=opened",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().screen_sharing_demo, ScreenSharingDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn screen_sharing_open_apps_is_navigation() {
+        let (mut session, directory) = panel("explore20-share-nav");
+        let port = 17608;
+        let local = Some("http://127.0.0.1:17608");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/screensharing", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/sources", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().glance, Glance::Sources);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_screen_sharing_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore20-share-mutate");
+        let port = 17609;
+        let local = Some("http://127.0.0.1:17609");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/screensharing",
+                "q=opened",
+                evil,
+                port
+            ),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/screensharing",
+                "q=opened",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(
+            session.view().screen_sharing_demo,
+            ScreenSharingDemo::Opened
+        );
+        let opened = session.html();
+        assert!(opened.contains("does not start screen share"));
+        session.command("screensharing", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/screensharing",
+                "q=opened",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(
+            session.view().screen_sharing_demo,
+            ScreenSharingDemo::Opened
+        );
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn remove_enroll_post_only() {
+        let (mut session, directory) = panel("explore20-remove-post");
+        let port = 17610;
+        let local = Some("http://127.0.0.1:17610");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/removeenroll", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+            assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
+            assert!(!session.view().enroll_removed);
+        }
+        let shown = session.html();
+        assert!(shown.contains("id=surface>removeenroll"));
+        assert!(shown.contains("<form method=post action=\"/pause\">"));
+        assert!(shown.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Confirm);
+        assert_eq!(session.view().happening, "Recording");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Pause<"));
+        assert!(confirm_actions.contains(">Stop<"));
+        assert!(confirm_actions.contains("Remove &amp; stop"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_ne!(session.view().happening, "Recording");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Removed);
+        assert!(session.view().enroll_removed);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn remove_enroll_cancel_until_confirmed() {
+        let (mut session, directory) = panel("explore20-remove-cancel");
+        let port = 17611;
+        let local = Some("http://127.0.0.1:17611");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Confirm);
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(confirm.contains("Owner list"));
+        assert!(
+            confirm.contains("Requested ≠ confirmed")
+                || confirm.contains("Requested &ne; confirmed")
+        );
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Remove<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
+        assert!(!session.view().enroll_removed);
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/removeenroll", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Removed);
+        assert!(session.view().enroll_removed);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn remove_enroll_that_entry_only() {
+        let (mut session, directory) = panel("explore20-remove-one");
+        let port = 17612;
+        let local = Some("http://127.0.0.1:17612");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.enroll_bundle("com.other.app").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", "other-canary").unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        assert!(session.source_registered(BUNDLE));
+        assert!(session.source_registered("com.other.app"));
+        let path = session.view().journal_path.to_string();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/removeenroll", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Removed);
+        assert!(session.view().enroll_removed);
+        assert!(session.source_registered(BUNDLE));
+        assert!(session.source_registered("com.other.app"));
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(!session.view().forgotten);
+        assert!(!session.view().device_forgotten);
+        assert!(!session.view().revoke_unacked);
+        assert!(session.view().journal_available);
+        assert_eq!(session.view().journal_path, path);
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        session.command("inspect", "other-canary").unwrap();
+        assert!(!session.view().hits.is_empty());
+        let removed = session.html();
+        assert!(removed.contains("This enroll"));
+        assert!(removed.contains("Removed"));
+        assert!(removed.contains("Other sources"));
+        assert!(removed.contains("Stay"));
+        assert!(removed.contains("Journal"));
+        assert!(!removed.contains("Wipe local data"));
+        assert!(!removed.contains("Unenroll Notes"));
+        assert!(!removed.contains("Forget device"));
+        assert!(!removed.contains("Forget forever"));
+        assert!(!removed.contains("wiped"));
+        session.command("home", "").unwrap();
+        session.command("context", "").unwrap();
+        let context = session.html();
+        assert!(context.contains("id=journal-rows") || context.contains(CANARY));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn remove_enroll_form_body_ask() {
+        let (mut session, directory) = panel("explore20-remove-body");
+        let port = 17613;
+        let local = Some("http://127.0.0.1:17613");
+        let evil = Some("https://evil.example");
+        let head = concat!(
+            "POST /removeenroll HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17613\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Length: 6\r\n",
+            "\r\n",
+        );
+        let req = html::read_chunks(&[head.as_bytes(), b"q=ask"]);
+        let (method, route, query) = html::routed_request(&req);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Confirm);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_explore20_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore20-get-stop");
+        let port = 17614;
+        let local = Some("http://127.0.0.1:17614");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for route in ["/locale", "/lowmemory", "/screensharing", "/removeenroll"] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+                assert_eq!(
+                    session.view().remove_enroll_demo,
+                    RemoveEnrollDemo::Request,
+                    "{route}"
+                );
+                assert!(!session.view().enroll_removed, "{route}");
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+        assert_eq!(session.view().locale_demo, LocaleDemo::Idle);
+        assert_eq!(session.view().low_memory_demo, LowMemoryDemo::Idle);
+        assert_eq!(session.view().screen_sharing_demo, ScreenSharingDemo::Idle);
+        assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Request);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }

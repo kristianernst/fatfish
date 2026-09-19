@@ -9,11 +9,12 @@ use super::{
     ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo, DiagnosticsDemo,
     DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo, ExportFailedDemo,
     FailedDemo, FeedbackDemo, FocusAssistDemo, ForgetDeviceDemo, Glance, HelpDemo, HistoryDemo,
-    JournalDemo, LanguageDemo, LockedDemo, MeteredDemo, MicDemo, MigrateDemo, MoveDemo, NotifyDemo,
-    OfflineKind, PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RenameDemo, ResetSettingsDemo,
-    SearchDemo, ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo,
-    ThermalDemo, TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo,
-    WhatsNewDemo, WipeDemo,
+    JournalDemo, LanguageDemo, LocaleDemo, LockedDemo, LowMemoryDemo, MeteredDemo, MicDemo,
+    MigrateDemo, MoveDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
+    ReconnectDemo, RemoveEnrollDemo, RenameDemo, ResetSettingsDemo, ScreenSharingDemo, SearchDemo,
+    ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo,
+    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo,
+    WipeDemo,
 };
 
 const CSS: &str = "
@@ -239,6 +240,10 @@ enum Screen {
     Vpn,
     FocusAssist,
     ForgetDevice,
+    Locale,
+    LowMemory,
+    Sharing,
+    RemoveEnroll,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -329,6 +334,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::ForgetDevice {
         return Screen::ForgetDevice;
     }
+    if view.glance == Glance::Locale {
+        return Screen::Locale;
+    }
+    if view.glance == Glance::RemoveEnroll {
+        return Screen::RemoveEnroll;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -402,6 +413,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Vpn => Screen::Vpn,
         Glance::FocusAssist => Screen::FocusAssist,
         Glance::ForgetDevice => Screen::ForgetDevice,
+        Glance::Locale => Screen::Locale,
+        Glance::LowMemory => Screen::LowMemory,
+        Glance::ScreenSharing => Screen::Sharing,
+        Glance::RemoveEnroll => Screen::RemoveEnroll,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -558,6 +573,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Vpn => vpn_plate(view),
         Screen::FocusAssist => focus_assist_plate(view),
         Screen::ForgetDevice => forget_device_plate(view),
+        Screen::Locale => locale_plate(view),
+        Screen::LowMemory => low_memory_plate(view),
+        Screen::Sharing => screen_sharing_plate(view),
+        Screen::RemoveEnroll => remove_enroll_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -2116,6 +2135,112 @@ fn forget_device_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'
     }
 }
 
+fn locale_kind(view: &View<'_>) -> LocaleDemo {
+    if view.locale_demo == LocaleDemo::Kept && view.live_capture() {
+        LocaleDemo::Kept
+    } else if view.live_capture() && view.locale_demo == LocaleDemo::StopFocus {
+        LocaleDemo::StopFocus
+    } else if view.live_capture() {
+        LocaleDemo::Recording
+    } else {
+        LocaleDemo::Idle
+    }
+}
+
+fn locale_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match locale_kind(view) {
+        LocaleDemo::StopFocus => (
+            "Locale changed",
+            "Recording",
+            Tone::Warn,
+            "Locale jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        LocaleDemo::Recording => (
+            "Locale changed",
+            "Recording",
+            Tone::Warn,
+            "System locale or region format changed mid-session. Dates and numbers may look off until restart. Pause and Stop stay available.",
+        ),
+        LocaleDemo::Kept => (
+            "Locale changed",
+            "Capturing",
+            Tone::Ok,
+            "Locale change noted. Still writing to this session.",
+        ),
+        LocaleDemo::Idle => (
+            "Locale changed",
+            "Idle",
+            Tone::Muted,
+            "System locale or region format changed. Dates and numbers may look off until you restart fatfish.",
+        ),
+    }
+}
+
+fn low_memory_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.low_memory_demo == LowMemoryDemo::Freed {
+        (
+            "Low memory",
+            "Freed · Demo",
+            Tone::Ok,
+            "Sample reclaim shown. This Demo does not free memory or change capture.",
+        )
+    } else {
+        (
+            "Low memory",
+            "Demo",
+            Tone::Warn,
+            "Memory pressure appears high. Free memory is fiction only — nothing is reclaimed or written.",
+        )
+    }
+}
+
+fn screen_sharing_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.screen_sharing_demo == ScreenSharingDemo::Opened {
+        (
+            "Screen sharing",
+            "Apps · Demo",
+            Tone::Ok,
+            "Sample apps path shown. This Demo does not start screen share or change capture.",
+        )
+    } else {
+        (
+            "Screen sharing",
+            "Demo",
+            Tone::Warn,
+            "Another app appears to be screen-sharing or using remote desktop. Open apps is navigation fiction only — nothing is written.",
+        )
+    }
+}
+
+fn remove_enroll_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.remove_enroll_demo {
+        RemoveEnrollDemo::Removed if !view.live_capture() => (
+            "Remove enroll",
+            "Removed",
+            Tone::Ok,
+            "That enroll entry is gone. Other sources and journal stay.",
+        ),
+        RemoveEnrollDemo::Confirm if !view.live_capture() => (
+            "Remove enroll",
+            "Confirm",
+            Tone::Danger,
+            "Remove this enrolled source from the fatfish Owner list? Requested ≠ confirmed. That enroll entry only — other sources and journal stay.",
+        ),
+        _ if view.live_capture() => (
+            "Remove enroll",
+            "Recording",
+            Tone::Warn,
+            "Removing stops capture, then removes this enroll entry only. Other sources and journal stay as-is.",
+        ),
+        _ => (
+            "Remove enroll",
+            "Request",
+            Tone::Muted,
+            "Remove this enrolled source from the fatfish Owner list. That enroll entry only — other sources stay.",
+        ),
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -2695,6 +2820,24 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             );
             kv(page, "Journal", "Stays");
             kv(page, "Enroll", "Stays");
+            return;
+        }
+        Screen::Locale => return,
+        Screen::LowMemory => return,
+        Screen::Sharing => return,
+        Screen::RemoveEnroll => {
+            let removed = view.enroll_removed && !view.live_capture();
+            kv(
+                page,
+                "This enroll",
+                if removed {
+                    "Removed"
+                } else {
+                    "Removes on confirm"
+                },
+            );
+            kv(page, "Other sources", "Stay");
+            kv(page, "Journal", "Stays");
             return;
         }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
@@ -3628,6 +3771,82 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::Locale => {
+            if view.live_capture() {
+                if locale_kind(view) == LocaleDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match locale_kind(view) {
+                LocaleDemo::Recording | LocaleDemo::StopFocus => {
+                    action(page, "/locale?q=go", "Keep capturing", true, "quiet");
+                    action(page, "/session", "Dismiss", true, "quiet");
+                }
+                LocaleDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                LocaleDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
+        Screen::LowMemory => {
+            if view.low_memory_demo == LowMemoryDemo::Freed {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/lowmemory?q=free", "Free memory", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::Sharing => {
+            if view.screen_sharing_demo == ScreenSharingDemo::Opened {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/sources", "Open apps", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::RemoveEnroll => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.remove_enroll_demo {
+                RemoveEnrollDemo::Removed if !view.live_capture() => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                RemoveEnrollDemo::Confirm => {
+                    if view.live_capture() {
+                        action(
+                            page,
+                            "/removeenroll?q=go",
+                            "Remove &amp; stop",
+                            true,
+                            "danger",
+                        );
+                    } else {
+                        action(page, "/removeenroll?q=go", "Remove", true, "danger");
+                    }
+                    action(page, "/removeenroll", "Cancel", true, "quiet");
+                }
+                _ => {
+                    action(page, "/removeenroll?q=ask", "Remove", true, "danger");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::Metered => {
             if view.metered_demo == MeteredDemo::Anyway {
                 action(page, "/home", "Done", true, "primary");
@@ -3864,6 +4083,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/vpn", "VPN connected Demo", true, "");
             action(page, "/focusassist", "Focus assist Demo", true, "");
             action(page, "/forgetdevice", "Forget device", !view.closed, "");
+            action(page, "/locale", "Locale changed", !view.closed, "");
+            action(page, "/lowmemory", "Low memory Demo", true, "");
+            action(page, "/screensharing", "Screen sharing Demo", true, "");
+            action(page, "/removeenroll", "Remove enroll", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -3932,6 +4155,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Vpn
         | Screen::FocusAssist
         | Screen::ForgetDevice
+        | Screen::Locale
+        | Screen::LowMemory
+        | Screen::Sharing
+        | Screen::RemoveEnroll
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -4295,6 +4522,29 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     }
                     action(page, "/forgetdevice", "Recording", true, "");
                 }
+                Screen::Locale => {
+                    if !view.live_capture() {
+                        action(page, "/locale", "Idle", true, "");
+                    }
+                    action(page, "/locale?q=live", "Recording", true, "");
+                    action(page, "/locale?q=stop", "Stop-focused", true, "");
+                    action(page, "/locale?q=kept", "Kept", true, "");
+                }
+                Screen::LowMemory => {
+                    action(page, "/lowmemory", "Idle", true, "");
+                    action(page, "/lowmemory?q=free", "Free memory", true, "");
+                }
+                Screen::Sharing => {
+                    action(page, "/screensharing", "Idle", true, "");
+                    action(page, "/screensharing?q=opened", "Opened", true, "");
+                }
+                Screen::RemoveEnroll => {
+                    if !view.live_capture() {
+                        action(page, "/removeenroll", "Request", true, "");
+                        action(page, "/removeenroll?q=ask", "Confirm", true, "");
+                    }
+                    action(page, "/removeenroll", "Recording", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -4459,6 +4709,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Vpn => "vpn",
         Screen::FocusAssist => "focusassist",
         Screen::ForgetDevice => "forgetdevice",
+        Screen::Locale => "locale",
+        Screen::LowMemory => "lowmemory",
+        Screen::Sharing => "screensharing",
+        Screen::RemoveEnroll => "removeenroll",
     });
     page.push_str("</span>");
 }
@@ -5268,6 +5522,10 @@ pub(crate) fn dispatch(
             | "/vpn"
             | "/focusassist"
             | "/forgetdevice"
+            | "/locale"
+            | "/lowmemory"
+            | "/screensharing"
+            | "/removeenroll"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -5413,6 +5671,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/resetsettings"
             | "/clearrecent"
             | "/forgetdevice"
+            | "/removeenroll"
     )
 }
 
@@ -5451,6 +5710,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/vpn"
                 | "/focusassist"
                 | "/forgetdevice"
+                | "/locale"
+                | "/lowmemory"
+                | "/screensharing"
+                | "/removeenroll"
         )
 }
 
@@ -5522,6 +5785,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/vpn"
             | "/focusassist"
             | "/forgetdevice"
+            | "/locale"
+            | "/lowmemory"
+            | "/screensharing"
+            | "/removeenroll"
     ) {
         return String::new();
     }
@@ -5746,6 +6013,20 @@ mod tests {
         assert_eq!(routed_arg("POST", "/focusassist", "q=opened"), "opened");
         assert_eq!(routed_arg("POST", "/forgetdevice", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/forgetdevice", "q=ask"), "ask");
+        assert_eq!(routed_arg("GET", "/locale", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/locale", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/locale", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/lowmemory", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/lowmemory", "q=free"), "");
+        assert_eq!(routed_arg("GET", "/screensharing", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/screensharing", "q=opened"), "");
+        assert_eq!(routed_arg("GET", "/removeenroll", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/removeenroll", "q=ask"), "");
+        assert_eq!(routed_arg("POST", "/locale", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/lowmemory", "q=free"), "free");
+        assert_eq!(routed_arg("POST", "/screensharing", "q=opened"), "opened");
+        assert_eq!(routed_arg("POST", "/removeenroll", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/removeenroll", "q=ask"), "ask");
     }
 
     #[test]
