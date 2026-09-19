@@ -558,6 +558,9 @@ impl OwnerPanel {
         if self.closed {
             return self.fail("session_closed");
         }
+        if self.view().live_capture() {
+            return Ok(());
+        }
         self.forget_return = match self.glance {
             Glance::Forget => Glance::Stopped,
             other => other,
@@ -1219,7 +1222,19 @@ mod tests {
             html::Status::Redirect
         );
         assert_eq!(session.hits.len(), 1);
-        assert!(session.html().contains("id=badge>Confirm"));
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.html().contains("id=surface>session"));
+        assert!(
+            session
+                .html()
+                .contains("<form method=post action=\"/pause\">")
+        );
+        assert!(
+            session
+                .html()
+                .contains("<form method=post action=\"/stop\">")
+        );
+        assert!(!session.html().contains("id=badge>Confirm"));
         assert_eq!(
             html::dispatch(&mut session, "POST", "/forget", "", local, port),
             html::Status::Redirect
