@@ -8485,6 +8485,7 @@ mod tests {
         session.command("start", "").unwrap();
         session.command("poll", "").unwrap();
         session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
         assert!(!session.view().hits.is_empty());
         let path = session.view().journal_path.to_string();
         assert_eq!(
@@ -8506,6 +8507,7 @@ mod tests {
         assert!(!session.view().forgotten);
         assert!(session.view().journal_available);
         assert_eq!(session.view().journal_path, path);
+        session.command("inspect", CANARY).unwrap();
         assert!(!session.view().hits.is_empty());
         let reset = session.html();
         assert!(reset.contains(">Enroll<"));
