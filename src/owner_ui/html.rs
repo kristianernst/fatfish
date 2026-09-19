@@ -9,13 +9,14 @@ use super::{
     ClearRecentDemo, ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo,
     DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo,
     ExportFailedDemo, ExtDisplayDemo, FailedDemo, FeedbackDemo, FocusAssistDemo, ForgetDeviceDemo,
-    Glance, HelpDemo, HistoryDemo, HotspotDemo, JournalDemo, LanguageDemo, LocaleDemo, LockedDemo,
-    LowMemoryDemo, MeteredDemo, MicDemo, MigrateDemo, MoveDemo, NotifyDemo, OfflineKind,
-    OrientationDemo, PauseAllDemo, PendingDemo, PrinterDemo, PrivacyDemo, RateDemo, ReconnectDemo,
-    RemoveEnrollDemo, RenameDemo, ResetSettingsDemo, ResumeAllDemo, ScaleDemo, ScreenSharingDemo,
-    SearchDemo, ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo,
-    ThermalDemo, TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo,
-    WhatsNewDemo, WipeDemo,
+    Glance, HelpDemo, HistoryDemo, HotspotDemo, InputLanguageDemo, JournalDemo, LanguageDemo,
+    LocaleDemo, LockedDemo, LowMemoryDemo, MeteredDemo, MicDemo, MigrateDemo, MoveDemo,
+    NightLightDemo, NotifyDemo, OfflineKind, OrientationDemo, PauseAllDemo, PendingDemo,
+    PowerSaveDemo, PrinterDemo, PrivacyDemo, RateDemo, ReconnectDemo, RemoveEnrollDemo, RenameDemo,
+    ResetSettingsDemo, ResumeAllDemo, ScaleDemo, ScreenSharingDemo, SearchDemo, ShareDemo,
+    ShortcutsDemo, SignOutDemo, SourceGoneDemo, StopAllDemo, SuspendDemo, SyncDemo, ThermalDemo,
+    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo,
+    WipeDemo,
 };
 
 const CSS: &str = "
@@ -253,6 +254,10 @@ enum Screen {
     Printer,
     Hotspot,
     ResumeAll,
+    NightLight,
+    InputLanguage,
+    PowerSave,
+    StopAll,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -361,6 +366,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::ResumeAll {
         return Screen::ResumeAll;
     }
+    if view.glance == Glance::InputLanguage {
+        return Screen::InputLanguage;
+    }
+    if view.glance == Glance::StopAll {
+        return Screen::StopAll;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -446,6 +457,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Printer => Screen::Printer,
         Glance::Hotspot => Screen::Hotspot,
         Glance::ResumeAll => Screen::ResumeAll,
+        Glance::NightLight => Screen::NightLight,
+        Glance::InputLanguage => Screen::InputLanguage,
+        Glance::PowerSave => Screen::PowerSave,
+        Glance::StopAll => Screen::StopAll,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -614,6 +629,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Printer => printer_plate(view),
         Screen::Hotspot => hotspot_plate(view),
         Screen::ResumeAll => resume_all_plate(view),
+        Screen::NightLight => night_light_plate(view),
+        Screen::InputLanguage => input_language_plate(view),
+        Screen::PowerSave => power_save_plate(view),
+        Screen::StopAll => stop_all_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -2516,6 +2535,130 @@ fn resume_all_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'sta
     }
 }
 
+fn night_light_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.night_light_demo == NightLightDemo::Opened {
+        (
+            "Night light",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample display path shown. This Demo does not change night light, warm filter, or capture.",
+        )
+    } else {
+        (
+            "Night light",
+            "Demo",
+            Tone::Warn,
+            "Night light or a warm blue-light filter appears on. Open display is navigation fiction only — nothing is written.",
+        )
+    }
+}
+
+fn input_language_kind(view: &View<'_>) -> InputLanguageDemo {
+    if view.input_language_demo == InputLanguageDemo::Kept && view.live_capture() {
+        InputLanguageDemo::Kept
+    } else if view.live_capture() && view.input_language_demo == InputLanguageDemo::StopFocus {
+        InputLanguageDemo::StopFocus
+    } else if view.live_capture() {
+        InputLanguageDemo::Recording
+    } else {
+        InputLanguageDemo::Idle
+    }
+}
+
+fn input_language_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match input_language_kind(view) {
+        InputLanguageDemo::StopFocus => (
+            "Input language changed",
+            "Recording",
+            Tone::Warn,
+            "Input language jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        InputLanguageDemo::Recording => (
+            "Input language changed",
+            "Recording",
+            Tone::Warn,
+            "Keyboard or input method language jumped mid-session. Typing may look off until restart. Pause and Stop stay available.",
+        ),
+        InputLanguageDemo::Kept => (
+            "Input language changed",
+            "Capturing",
+            Tone::Ok,
+            "Input language change noted. Still writing to this session — typing may look off until restart.",
+        ),
+        InputLanguageDemo::Idle => (
+            "Input language changed",
+            "Idle",
+            Tone::Muted,
+            "Keyboard or input method language changed. Typing may look off until you restart fatfish Owner.",
+        ),
+    }
+}
+
+fn power_save_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.power_save_demo == PowerSaveDemo::Kept {
+        (
+            "Power save",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample keep-capturing path shown. This Demo does not change power saver, battery saver, or capture.",
+        )
+    } else {
+        (
+            "Power save",
+            "Demo",
+            Tone::Warn,
+            "Power saver or battery saver appears on. Keep capturing is Demo presentation only — nothing is written.",
+        )
+    }
+}
+
+fn stop_all_terminal(view: &View<'_>) -> bool {
+    view.stop_all_demo == StopAllDemo::Stopped && !view.live_capture() && view.happening != "Paused"
+}
+
+fn stop_all_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.stop_all_demo == StopAllDemo::Stopped {
+        if view.happening == "Stopping…" {
+            return (
+                "Stop all",
+                "Stopping…",
+                Tone::Warn,
+                "Stop requested. Waiting for ack. Enroll and the journal stay.",
+            );
+        }
+        if stop_all_terminal(view) {
+            return (
+                "Stop all",
+                "Stopped",
+                Tone::Muted,
+                "All active capture sessions are stopped. Enroll and the journal are unchanged.",
+            );
+        }
+    }
+    if view.stop_all_demo == StopAllDemo::Confirm && !view.live_capture() {
+        (
+            "Stop all",
+            "Confirm",
+            Tone::Danger,
+            "Stop all active capture sessions? Stops capture only — enroll is not revoked and the journal is not wiped.",
+        )
+    } else if view.live_capture() {
+        (
+            "Stop all",
+            "Recording",
+            Tone::Warn,
+            "Stop all will end every active capture session. Enroll and the journal stay as-is. Pause and Stop stay available until you confirm.",
+        )
+    } else {
+        (
+            "Stop all",
+            "Request",
+            Tone::Muted,
+            "Stop all active capture sessions in fatfish Owner. Capture only — enroll and journal stay.",
+        )
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -3138,6 +3281,9 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
         Screen::Orientation => return,
         Screen::Printer => return,
         Screen::Hotspot => return,
+        Screen::NightLight => return,
+        Screen::InputLanguage => return,
+        Screen::PowerSave => return,
         Screen::ResumeAll => {
             let resumed = view.resume_all_demo == ResumeAllDemo::Resumed && view.live_capture();
             kv(
@@ -3152,6 +3298,23 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
                 },
             );
             kv(page, "Enroll", "Stays");
+            return;
+        }
+        Screen::StopAll => {
+            let stopped = stop_all_terminal(view);
+            kv(
+                page,
+                "Capture",
+                if stopped {
+                    "Stopped"
+                } else if view.stop_all_demo == StopAllDemo::Stopped {
+                    "Stopping"
+                } else {
+                    "Stops on confirm"
+                },
+            );
+            kv(page, "Enroll", "Stays");
+            kv(page, "Journal", "Stays");
             return;
         }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
@@ -4307,6 +4470,76 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::NightLight => {
+            if view.night_light_demo == NightLightDemo::Opened {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/settings", "Open display", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::InputLanguage => {
+            if view.live_capture() {
+                if input_language_kind(view) == InputLanguageDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match input_language_kind(view) {
+                InputLanguageDemo::Recording | InputLanguageDemo::StopFocus => {
+                    action(page, "/inputlanguage?q=go", "Keep capturing", true, "quiet");
+                    action(page, "/session", "Dismiss", true, "quiet");
+                }
+                InputLanguageDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                InputLanguageDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
+        Screen::PowerSave => {
+            if view.power_save_demo == PowerSaveDemo::Kept {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/powersave?q=kept", "Keep capturing", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::StopAll => {
+            if view.live_capture() && view.stop_all_demo != StopAllDemo::Stopped {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.stop_all_demo {
+                StopAllDemo::Stopped if stop_all_terminal(view) => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                StopAllDemo::Stopped => {
+                    action(page, "/pause", "Pause", true, "quiet");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+                StopAllDemo::Confirm => {
+                    action(page, "/stopall?q=go", "Stop all", true, "danger");
+                    action(page, "/stopall", "Cancel", true, "quiet");
+                }
+                StopAllDemo::Request => {
+                    action(page, "/stopall?q=ask", "Stop all", true, "danger");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::Metered => {
             if view.metered_demo == MeteredDemo::Anyway {
                 action(page, "/home", "Done", true, "primary");
@@ -4561,6 +4794,16 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/printer", "Printer available Demo", true, "");
             action(page, "/hotspot", "Hotspot active Demo", true, "");
             action(page, "/resumeall", "Resume all", !view.closed, "");
+            action(page, "/nightlight", "Night light Demo", true, "");
+            action(
+                page,
+                "/inputlanguage",
+                "Input language changed",
+                !view.closed,
+                "",
+            );
+            action(page, "/powersave", "Power save Demo", true, "");
+            action(page, "/stopall", "Stop all", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -4641,6 +4884,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Printer
         | Screen::Hotspot
         | Screen::ResumeAll
+        | Screen::NightLight
+        | Screen::InputLanguage
+        | Screen::PowerSave
+        | Screen::StopAll
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -5074,6 +5321,32 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     }
                     action(page, "/resumeall", "Recording", true, "");
                 }
+                Screen::NightLight => {
+                    action(page, "/nightlight", "Idle", true, "");
+                    action(page, "/nightlight?q=opened", "Opened", true, "");
+                }
+                Screen::InputLanguage => {
+                    if !view.live_capture() {
+                        action(page, "/inputlanguage", "Idle", true, "");
+                    }
+                    action(page, "/inputlanguage?q=live", "Recording", true, "");
+                    action(page, "/inputlanguage?q=stop", "Stop-focused", true, "");
+                    action(page, "/inputlanguage?q=kept", "Kept", true, "");
+                }
+                Screen::PowerSave => {
+                    action(page, "/powersave", "Idle", true, "");
+                    action(page, "/powersave?q=kept", "Keep capturing", true, "");
+                }
+                Screen::StopAll => {
+                    if !view.live_capture() {
+                        action(page, "/stopall", "Request", true, "");
+                        action(page, "/stopall?q=ask", "Confirm", true, "");
+                        if view.happening != "Paused" {
+                            action(page, "/stopall?q=stopped", "Stopped", true, "");
+                        }
+                    }
+                    action(page, "/stopall", "Recording", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -5250,6 +5523,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Printer => "printer",
         Screen::Hotspot => "hotspot",
         Screen::ResumeAll => "resumeall",
+        Screen::NightLight => "nightlight",
+        Screen::InputLanguage => "inputlanguage",
+        Screen::PowerSave => "powersave",
+        Screen::StopAll => "stopall",
     });
     page.push_str("</span>");
 }
@@ -6071,6 +6348,10 @@ pub(crate) fn dispatch(
             | "/printer"
             | "/hotspot"
             | "/resumeall"
+            | "/nightlight"
+            | "/inputlanguage"
+            | "/powersave"
+            | "/stopall"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -6219,6 +6500,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/removeenroll"
             | "/pauseall"
             | "/resumeall"
+            | "/stopall"
     )
 }
 
@@ -6269,6 +6551,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/printer"
                 | "/hotspot"
                 | "/resumeall"
+                | "/nightlight"
+                | "/inputlanguage"
+                | "/powersave"
+                | "/stopall"
         )
 }
 
@@ -6352,6 +6638,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/printer"
             | "/hotspot"
             | "/resumeall"
+            | "/nightlight"
+            | "/inputlanguage"
+            | "/powersave"
+            | "/stopall"
     ) {
         return String::new();
     }
@@ -6623,6 +6913,22 @@ mod tests {
         assert_eq!(routed_arg("POST", "/resumeall", "q=ask"), "ask");
         assert_eq!(routed_arg("POST", "/resumeall", "q=resume"), "resume");
         assert_eq!(routed_arg("POST", "/resumeall", "q=again"), "again");
+        assert_eq!(routed_arg("GET", "/nightlight", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/nightlight", "q=opened"), "");
+        assert_eq!(routed_arg("GET", "/inputlanguage", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/inputlanguage", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/inputlanguage", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/powersave", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/powersave", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/stopall", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/stopall", "q=ask"), "");
+        assert_eq!(routed_arg("GET", "/stopall", "q=stopped"), "");
+        assert_eq!(routed_arg("POST", "/nightlight", "q=opened"), "opened");
+        assert_eq!(routed_arg("POST", "/inputlanguage", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/powersave", "q=kept"), "kept");
+        assert_eq!(routed_arg("POST", "/stopall", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/stopall", "q=ask"), "ask");
+        assert_eq!(routed_arg("POST", "/stopall", "q=stopped"), "stopped");
     }
 
     #[test]

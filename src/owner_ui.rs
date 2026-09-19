@@ -119,6 +119,10 @@ pub(crate) enum Glance {
     Printer,
     Hotspot,
     ResumeAll,
+    NightLight,
+    InputLanguage,
+    PowerSave,
+    StopAll,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -581,6 +585,33 @@ pub(crate) enum ResumeAllDemo {
     Resumed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NightLightDemo {
+    Idle,
+    Opened,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InputLanguageDemo {
+    Idle,
+    Recording,
+    Kept,
+    StopFocus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PowerSaveDemo {
+    Idle,
+    Kept,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StopAllDemo {
+    Request,
+    Confirm,
+    Stopped,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -682,6 +713,10 @@ pub struct View<'a> {
     pub(crate) printer_demo: PrinterDemo,
     pub(crate) hotspot_demo: HotspotDemo,
     pub(crate) resume_all_demo: ResumeAllDemo,
+    pub(crate) night_light_demo: NightLightDemo,
+    pub(crate) input_language_demo: InputLanguageDemo,
+    pub(crate) power_save_demo: PowerSaveDemo,
+    pub(crate) stop_all_demo: StopAllDemo,
     pub(crate) device_name: &'a str,
     pub(crate) rename_draft: &'a str,
     pub(crate) journal_path: &'a str,
@@ -789,6 +824,10 @@ pub struct OwnerPanel {
     printer_demo: PrinterDemo,
     hotspot_demo: HotspotDemo,
     resume_all_demo: ResumeAllDemo,
+    night_light_demo: NightLightDemo,
+    input_language_demo: InputLanguageDemo,
+    power_save_demo: PowerSaveDemo,
+    stop_all_demo: StopAllDemo,
     device_name: String,
     rename_draft: String,
     journal_path: String,
@@ -957,6 +996,10 @@ impl OwnerPanel {
             printer_demo: PrinterDemo::Idle,
             hotspot_demo: HotspotDemo::Idle,
             resume_all_demo: ResumeAllDemo::Request,
+            night_light_demo: NightLightDemo::Idle,
+            input_language_demo: InputLanguageDemo::Idle,
+            power_save_demo: PowerSaveDemo::Idle,
+            stop_all_demo: StopAllDemo::Request,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             journal_path,
@@ -1057,6 +1100,10 @@ impl OwnerPanel {
             printer_demo: PrinterDemo::Idle,
             hotspot_demo: HotspotDemo::Idle,
             resume_all_demo: ResumeAllDemo::Request,
+            night_light_demo: NightLightDemo::Idle,
+            input_language_demo: InputLanguageDemo::Idle,
+            power_save_demo: PowerSaveDemo::Idle,
+            stop_all_demo: StopAllDemo::Request,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             journal_path: String::new(),
@@ -1174,6 +1221,10 @@ impl OwnerPanel {
             "printer" => self.printer(arg),
             "hotspot" => self.hotspot(arg),
             "resumeall" => self.resume_all(arg),
+            "nightlight" => self.night_light(arg),
+            "inputlanguage" => self.input_language(arg),
+            "powersave" => self.power_save(arg),
+            "stopall" => self.stop_all(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -1368,6 +1419,10 @@ impl OwnerPanel {
             printer_demo: self.printer_demo,
             hotspot_demo: self.hotspot_demo,
             resume_all_demo: self.resume_all_demo,
+            night_light_demo: self.night_light_demo,
+            input_language_demo: self.input_language_demo,
+            power_save_demo: self.power_save_demo,
+            stop_all_demo: self.stop_all_demo,
             device_name: &self.device_name,
             rename_draft: &self.rename_draft,
             journal_path: &self.journal_path,
@@ -1437,6 +1492,7 @@ impl OwnerPanel {
         self.forgotten = false;
         self.pause_all_demo = PauseAllDemo::Request;
         self.resume_all_demo = ResumeAllDemo::Request;
+        self.stop_all_demo = StopAllDemo::Request;
         self.failure = None;
         Ok(())
     }
@@ -3095,6 +3151,92 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn night_light(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(
+            Glance::NightLight,
+            matches!(arg, "opened" | "open" | "done"),
+        ) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.night_light_demo = if matches!(arg, "opened" | "open") {
+            NightLightDemo::Opened
+        } else {
+            NightLightDemo::Idle
+        };
+        self.glance = Glance::NightLight;
+        Ok(())
+    }
+
+    fn input_language(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.input_language_demo = match arg {
+            "live" => InputLanguageDemo::Recording,
+            "stop" => InputLanguageDemo::StopFocus,
+            "keep" | "kept" | "go" => InputLanguageDemo::Kept,
+            _ => InputLanguageDemo::Idle,
+        };
+        self.glance = Glance::InputLanguage;
+        Ok(())
+    }
+
+    fn power_save(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::PowerSave, matches!(arg, "kept" | "keep" | "done")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.power_save_demo = if matches!(arg, "kept" | "keep") {
+            PowerSaveDemo::Kept
+        } else {
+            PowerSaveDemo::Idle
+        };
+        self.glance = Glance::PowerSave;
+        Ok(())
+    }
+
+    fn stop_all(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        match arg {
+            "go" => {
+                if self.stop_all_demo == StopAllDemo::Confirm {
+                    if self.view().live_capture() || self.view().happening == "Paused" {
+                        self.stop()?;
+                    }
+                    self.stop_all_demo = StopAllDemo::Stopped;
+                }
+            }
+            "ask" | "confirm" => {
+                if self.stop_all_demo != StopAllDemo::Stopped || self.view().happening == "Paused" {
+                    self.stop_all_demo = StopAllDemo::Confirm;
+                }
+            }
+            "stopped" if self.view().happening == "Paused" => {}
+            "stopped" if !self.view().live_capture() => {
+                self.stop_all_demo = StopAllDemo::Stopped;
+            }
+            _ if self.stop_all_demo != StopAllDemo::Stopped => {
+                self.stop_all_demo = StopAllDemo::Request;
+            }
+            _ => {}
+        }
+        self.glance = Glance::StopAll;
+        Ok(())
+    }
+
     fn apply_pref_defaults(&mut self) {
         self.settings_launch = false;
         self.settings_keep = true;
@@ -3128,7 +3270,8 @@ impl OwnerPanel {
         // Vpn more/learn/done, FocusAssist opened/done,
         // LowMemory free/freed/done, ScreenSharing opened/done,
         // Bluetooth switched/switch/done, ExtDisplay arranged/opened/done,
-        // Printer printed/print/sample/done, Hotspot opened/open/done.
+        // Printer printed/print/sample/done, Hotspot opened/open/done,
+        // NightLight opened/open/done, PowerSave kept/keep/done.
         if !preview || !self.view().live_capture() {
             return false;
         }
@@ -13028,6 +13171,913 @@ mod tests {
         assert_eq!(session.view().printer_demo, PrinterDemo::Idle);
         assert_eq!(session.view().hotspot_demo, HotspotDemo::Idle);
         assert_eq!(session.view().resume_all_demo, ResumeAllDemo::Request);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore23_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore23-plates");
+        let port = 17648;
+        let local = Some("http://127.0.0.1:17648");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/inputlanguage", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/inputlanguage", "", local, port),
+            html::Status::Redirect
+        );
+        let input = session.html();
+        assert!(input.contains("id=surface>inputlanguage"));
+        assert!(input.contains("id=title>Input language changed"));
+        assert!(input.contains("id=badge>Idle"));
+        assert!(input.contains("Keyboard or input method language changed"));
+        assert!(input.contains("restart fatfish"));
+        assert!(!input.contains("id=badge>Demo"));
+        assert!(!permission_line(&input).contains("paused"));
+        assert!(!permission_line(&input).contains("restored"));
+        let input_actions = &input[..input.find("<details class=demo>").unwrap()];
+        assert!(input_actions.contains(">Acknowledge<"));
+        assert!(!input_actions.contains(">Pause<"));
+        assert!(!input_actions.contains(">Stop<"));
+        assert!(!input_actions.contains("Keep capturing"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/nightlight", "", local, port),
+            html::Status::Redirect
+        );
+        let night = session.html();
+        assert!(night.contains("id=surface>nightlight"));
+        assert!(night.contains("id=title>Night light"));
+        assert!(night.contains("id=badge>Demo"));
+        assert!(night.contains("warm blue-light filter"));
+        assert!(night.contains("navigation fiction only"));
+        let night_actions = &night[..night.find("<details class=demo>").unwrap()];
+        assert!(night_actions.contains(">Dismiss<"));
+        assert!(night_actions.contains("Open display"));
+        assert!(night_actions.contains("action=\"/settings\""));
+        assert_eq!(night_actions.matches("class=primary").count(), 1);
+        assert!(!night_actions.contains(">Pause<"));
+        assert!(!night_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/powersave", "", local, port),
+            html::Status::Redirect
+        );
+        let power = session.html();
+        assert!(power.contains("id=surface>powersave"));
+        assert!(power.contains("id=title>Power save"));
+        assert!(power.contains("id=badge>Demo"));
+        assert!(power.contains("Power saver or battery saver"));
+        assert!(power.contains("Demo presentation only"));
+        assert!(!power.contains("id=title>Low battery"));
+        assert!(!power.contains("id=title>Low memory"));
+        assert!(!power.contains("id=title>Quiet hours"));
+        let power_actions = &power[..power.find("<details class=demo>").unwrap()];
+        assert!(power_actions.contains(">Dismiss<"));
+        assert!(power_actions.contains("Keep capturing"));
+        assert!(power_actions.contains("action=\"/powersave?q=kept\""));
+        assert_eq!(power_actions.matches("class=primary").count(), 1);
+        assert!(!power_actions.contains(">Pause<"));
+        assert!(!power_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "", local, port),
+            html::Status::Redirect
+        );
+        let stop_all = session.html();
+        assert!(stop_all.contains("id=surface>stopall"));
+        assert!(stop_all.contains("id=title>Stop all"));
+        assert!(stop_all.contains("id=badge>Request"));
+        assert!(stop_all.contains("Capture only"));
+        assert!(stop_all.contains("enroll and journal stay"));
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        let stop_actions = &stop_all[..stop_all.find("<details class=demo>").unwrap()];
+        assert!(stop_actions.contains(">Stop all<"));
+        assert!(stop_actions.contains(">Cancel<"));
+        assert!(!stop_actions.contains(">Pause<"));
+        assert!(!stop_actions.contains(">Stop<"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        session.command("nightlight", "").unwrap();
+        let night_live = session.html();
+        assert!(night_live.contains("id=surface>session"));
+        assert!(night_live.contains("<form method=post action=\"/pause\">"));
+        assert!(night_live.contains("<form method=post action=\"/stop\">"));
+
+        session.command("powersave", "").unwrap();
+        let power_live = session.html();
+        assert!(power_live.contains("id=surface>session"));
+        assert!(power_live.contains("<form method=post action=\"/pause\">"));
+        assert!(power_live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn input_language_keeps_pause_stop() {
+        let (mut session, directory) = panel("explore23-inputlanguage");
+        let port = 17649;
+        let local = Some("http://127.0.0.1:17649");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/inputlanguage", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>inputlanguage"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(live.contains("Keyboard or input method language jumped mid-session"));
+        assert!(!permission_line(&live).contains("paused"));
+        assert!(!permission_line(&live).contains("restored"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(">Pause<"));
+        assert!(live_actions.contains(">Stop<"));
+        assert!(live_actions.contains("Keep capturing"));
+        assert!(live_actions.contains(">Dismiss<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(live_actions.contains("<form method=post action=\"/session\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn input_language_keep_capturing_does_not_stop() {
+        let (mut session, directory) = panel("explore23-inputlanguage-keep");
+        let port = 17650;
+        let local = Some("http://127.0.0.1:17650");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/inputlanguage", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/inputlanguage", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().input_language_demo, InputLanguageDemo::Idle);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/inputlanguage", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().input_language_demo, InputLanguageDemo::Kept);
+        let kept = session.html();
+        let kept_actions = &kept[..kept.find("<details class=demo>").unwrap()];
+        assert!(kept_actions.contains(">Pause<"));
+        assert!(kept_actions.contains(">Stop<"));
+        assert!(!kept.contains("id=badge>Idle"));
+        assert!(!permission_line(&kept).contains("paused"));
+        assert!(!permission_line(&kept).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().glance, Glance::Session);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn input_language_kept_follows_live_capture() {
+        let (mut session, directory) = panel("explore23-inputlanguage-kept-live");
+        let port = 17651;
+        let local = Some("http://127.0.0.1:17651");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/inputlanguage", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().input_language_demo, InputLanguageDemo::Kept);
+        assert_eq!(session.view().happening, "Recording");
+        let kept = session.html();
+        assert!(kept.contains("id=badge>Capturing"));
+        assert!(kept.contains("Still writing to this session"));
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert_eq!(session.view().input_language_demo, InputLanguageDemo::Kept);
+        let paused = session.html();
+        assert!(!paused.contains("id=badge>Capturing"));
+        assert!(!paused.contains("Still writing to this session"));
+        assert!(paused.contains("id=badge>Idle") || paused.contains("id=badge>Paused"));
+        session.command("stop", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert!(!session.view().live_capture());
+        let stopped = session.html();
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("Still writing to this session"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn input_language_copy_is_truthful() {
+        let (mut session, directory) = panel("explore23-inputlanguage-copy");
+        let port = 17652;
+        let local = Some("http://127.0.0.1:17652");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/inputlanguage",
+                "q=stop",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().input_language_demo,
+            InputLanguageDemo::StopFocus
+        );
+        let focused = session.html();
+        let focused_actions = &focused[..focused.find("<details class=demo>").unwrap()];
+        assert!(focused_actions.contains(">Stop<"));
+        assert!(focused_actions.contains(">Pause<"));
+        assert!(focused.contains("Keep capturing dismisses this notice"));
+        assert!(!permission_line(&focused).contains("paused"));
+        assert!(!permission_line(&focused).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/inputlanguage", "q=stop", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().input_language_demo, InputLanguageDemo::Idle);
+        assert!(!session.view().stop_completed);
+        let get = session.html();
+        assert!(!permission_line(&get).contains("paused"));
+        assert!(!permission_line(&get).contains("restored"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_night_light_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore23-nightlight-mask");
+        let port = 17653;
+        let local = Some("http://127.0.0.1:17653");
+        session.command("nightlight", "").unwrap();
+        assert_eq!(session.view().night_light_demo, NightLightDemo::Idle);
+        assert_eq!(session.view().glance, Glance::NightLight);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("nightlight", "opened").unwrap();
+        assert_eq!(session.view().night_light_demo, NightLightDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>nightlight"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/nightlight", "q=opened", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().night_light_demo, NightLightDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/nightlight", "q=opened", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().night_light_demo, NightLightDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn night_light_open_display_is_navigation() {
+        let (mut session, directory) = panel("explore23-nightlight-nav");
+        let port = 17654;
+        let local = Some("http://127.0.0.1:17654");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/nightlight", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/settings", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().glance, Glance::Settings);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_night_light_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore23-nightlight-mutate");
+        let port = 17655;
+        let local = Some("http://127.0.0.1:17655");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/nightlight", "q=opened", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/nightlight", "q=opened", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().night_light_demo, NightLightDemo::Opened);
+        let opened = session.html();
+        assert!(opened.contains("does not change night light"));
+        session.command("nightlight", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/nightlight", "q=opened", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().night_light_demo, NightLightDemo::Opened);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_power_save_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore23-powersave-mask");
+        let port = 17656;
+        let local = Some("http://127.0.0.1:17656");
+        session.command("powersave", "").unwrap();
+        assert_eq!(session.view().power_save_demo, PowerSaveDemo::Idle);
+        assert_eq!(session.view().glance, Glance::PowerSave);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("powersave", "kept").unwrap();
+        assert_eq!(session.view().power_save_demo, PowerSaveDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>powersave"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/powersave", "q=kept", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().power_save_demo, PowerSaveDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/powersave", "q=kept", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().power_save_demo, PowerSaveDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_power_save_keep_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore23-powersave-mutate");
+        let port = 17657;
+        let local = Some("http://127.0.0.1:17657");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/powersave", "q=kept", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/powersave", "q=kept", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().power_save_demo, PowerSaveDemo::Kept);
+        assert_ne!(session.view().input_language_demo, InputLanguageDemo::Kept);
+        let kept = session.html();
+        assert!(kept.contains("does not change power saver"));
+        assert!(kept.contains("does not") && kept.contains("capture"));
+        assert!(!kept.contains("Still writing to this session"));
+        assert!(!kept.contains("id=title>Low battery"));
+        assert!(!kept.contains("id=title>Low memory"));
+        assert!(!kept.contains("id=title>Quiet hours"));
+        let kept_actions = &kept[..kept.find("<details class=demo>").unwrap()];
+        assert!(kept_actions.contains(">Done<"));
+        assert!(!kept_actions.contains("Keep capturing"));
+        assert_eq!(kept_actions.matches("class=primary").count(), 1);
+        session.command("powersave", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/powersave", "q=kept", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().power_save_demo, PowerSaveDemo::Kept);
+        assert_ne!(session.view().input_language_demo, InputLanguageDemo::Kept);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_post_only() {
+        let (mut session, directory) = panel("explore23-stopall-post");
+        let port = 17658;
+        let local = Some("http://127.0.0.1:17658");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/stopall", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+            assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        }
+        let shown = session.html();
+        assert!(shown.contains("id=surface>stopall"));
+        assert!(shown.contains("<form method=post action=\"/pause\">"));
+        assert!(shown.contains("<form method=post action=\"/stop\">"));
+        assert!(shown.contains("Stop all"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        assert_eq!(session.view().happening, "Recording");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Pause<"));
+        assert!(confirm_actions.contains(">Stop<"));
+        assert!(confirm_actions.contains(">Stop all<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        let stopped = session.html();
+        assert!(stopped.contains("id=badge>Stopped"));
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("id=badge>Recording"));
+        assert!(!stopped.contains("id=badge>Paused"));
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        let acked = session.html();
+        assert!(acked.contains("id=badge>Stopped"));
+        assert!(!acked.contains("id=badge>Capturing"));
+        assert!(!acked.contains("id=badge>Paused"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_cancel_until_confirmed() {
+        let (mut session, directory) = panel("explore23-stopall-cancel");
+        let port = 17659;
+        let local = Some("http://127.0.0.1:17659");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(confirm.contains("enroll is not revoked"));
+        assert!(confirm.contains("journal is not wiped"));
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Stop all<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().stop_completed);
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/stopall", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        assert_eq!(session.view().happening, "Idle");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_preserves_enroll_and_journal() {
+        let (mut session, directory) = panel("explore23-stopall-keep");
+        let port = 17660;
+        let local = Some("http://127.0.0.1:17660");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        assert!(session.source_registered(BUNDLE));
+        let path = session.view().journal_path.to_string();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        assert!(session.source_registered(BUNDLE));
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(!session.view().forgotten);
+        assert!(!session.view().enroll_removed);
+        assert!(!session.view().revoke_unacked);
+        assert!(session.view().journal_available);
+        assert_eq!(session.view().journal_path, path);
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let stopped = session.html();
+        assert!(stopped.contains("Enroll"));
+        assert!(stopped.contains("Journal"));
+        assert!(stopped.contains("Stays"));
+        assert!(!stopped.contains("Wipe local data"));
+        assert!(!stopped.contains("Unenroll Notes"));
+        assert!(!stopped.contains("wiped"));
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("id=badge>Paused"));
+        session.command("home", "").unwrap();
+        session.command("context", "").unwrap();
+        let context = session.html();
+        assert!(context.contains("id=journal-rows") || context.contains(CANARY));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_copy_follows_confirmed_stopped() {
+        let (mut session, directory) = panel("explore23-stopall-copy");
+        let port = 17661;
+        let local = Some("http://127.0.0.1:17661");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Stopped");
+        let stopped = session.html();
+        assert!(stopped.contains("id=badge>Stopped"));
+        assert!(stopped.contains("are stopped"));
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("id=badge>Paused"));
+        assert!(!stopped.contains("Still writing to this session"));
+        assert!(!permission_line(&stopped).contains("Capturing"));
+        assert!(!permission_line(&stopped).contains("Paused"));
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Stopped");
+        let acked = session.html();
+        assert!(acked.contains("id=badge>Stopped"));
+        assert!(!acked.contains("id=badge>Capturing"));
+        assert!(!acked.contains("id=badge>Paused"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_form_body_ask() {
+        let (mut session, directory) = panel("explore23-stopall-body");
+        let port = 17662;
+        let local = Some("http://127.0.0.1:17662");
+        let evil = Some("https://evil.example");
+        let head = concat!(
+            "POST /stopall HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17662\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Length: 6\r\n",
+            "\r\n",
+        );
+        let req = html::read_chunks(&[head.as_bytes(), b"q=ask"]);
+        let (method, route, query) = html::routed_request(&req);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_stops_paused_after_pause_all_ack() {
+        let (mut session, directory) = panel("explore23-stopall-after-pause");
+        let port = 17664;
+        let local = Some("http://127.0.0.1:17664");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let path = session.view().journal_path.to_string();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/stopall", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Stop all<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        assert!(session.source_registered(BUNDLE));
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(!session.view().forgotten);
+        assert!(!session.view().enroll_removed);
+        assert!(!session.view().revoke_unacked);
+        assert!(session.view().journal_available);
+        assert_eq!(session.view().journal_path, path);
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let stopped = session.html();
+        assert!(stopped.contains("id=badge>Stopped"));
+        assert!(stopped.contains("are stopped"));
+        assert!(!stopped.contains("id=badge>Paused"));
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("Still writing to this session"));
+        let stopped_actions = &stopped[..stopped.find("<details class=demo>").unwrap()];
+        assert!(stopped_actions.contains(">Done<"));
+        assert!(!stopped_actions.contains(">Stop<"));
+        assert!(!stopped_actions.contains("action=\"/stopall"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/home", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_demo_stopped_rejected_while_paused() {
+        let (mut session, directory) = panel("explore23-stopall-demo-paused");
+        let port = 17665;
+        let local = Some("http://127.0.0.1:17665");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=stopped", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        let idle = session.html();
+        assert!(idle.contains("id=badge>Stopped"));
+        assert!(idle.contains("/stopall?q=stopped"));
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/stopall", "q=stopped", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=stopped", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        let preview = session.html();
+        assert!(preview.contains("id=surface>stopall"));
+        assert!(!preview.contains("id=badge>Stopped"));
+        assert!(preview.contains("id=badge>Request"));
+        assert!(!preview.contains("/stopall?q=stopped"));
+        let preview_actions = &preview[..preview.find("<details class=demo>").unwrap()];
+        assert!(preview_actions.contains(">Stop all<"));
+        assert!(preview_actions.contains("action=\"/stopall?q=ask\""));
+        assert!(!preview_actions.contains(">Done<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=stopped", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(!confirm.contains("id=badge>Stopped"));
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Stop all<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert!(!confirm_actions.contains(">Done<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_explore23_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore23-get-stop");
+        let port = 17663;
+        let local = Some("http://127.0.0.1:17663");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for route in ["/nightlight", "/inputlanguage", "/powersave", "/stopall"] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+                assert_eq!(
+                    session.view().stop_all_demo,
+                    StopAllDemo::Request,
+                    "{route}"
+                );
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+        assert_eq!(session.view().night_light_demo, NightLightDemo::Idle);
+        assert_eq!(session.view().input_language_demo, InputLanguageDemo::Idle);
+        assert_eq!(session.view().power_save_demo, PowerSaveDemo::Idle);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
