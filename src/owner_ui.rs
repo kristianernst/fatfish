@@ -1572,6 +1572,8 @@ impl OwnerPanel {
                     CrashDemo::Resumed
                 };
             }
+            "resumed" => self.crash_demo = CrashDemo::Resumed,
+            "started" => self.crash_demo = CrashDemo::Started,
             "discard" => self.crash_demo = CrashDemo::DiscardConfirm,
             "go" => {
                 if self.crash_demo == CrashDemo::DiscardConfirm && !self.view().live_capture() {
@@ -4544,6 +4546,110 @@ mod tests {
         let started = session.html();
         assert!(started.contains("Earlier crash snapshot was left alone"));
         assert!(!started.contains("Last session restored"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_crash_resume_again_cannot_start_capture() {
+        let (mut session, directory) = panel("crash-demo-resume-again");
+        let port = 17486;
+        let local = Some("http://127.0.0.1:17486");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+
+        session.command("crash", "").unwrap();
+        let offer = session.html();
+        let demo = &offer[offer.find("<details class=demo>").unwrap()..];
+        assert!(demo.contains("/crash?q=resumed"));
+        assert!(demo.contains("/crash?q=started"));
+        assert!(demo.contains(">Resumed<"));
+        assert!(demo.contains("Started again"));
+        assert!(!demo.contains("/crash?q=resume\""));
+        assert!(!demo.contains("/crash?q=again\""));
+
+        for q in ["resume", "again", "resumed", "started"] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/crash", &format!("q={q}"), local, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Idle");
+            assert!(!session.view().start_unacked);
+            assert!(!session.view().live_capture());
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=resumed", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Idle");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=resumed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().crash_demo, CrashDemo::Resumed);
+        assert_eq!(session.view().glance, Glance::Crash);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=started", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().crash_demo, CrashDemo::Started);
+
+        session.command("crash", "").unwrap();
+        session.command("crash", "resumed").unwrap();
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().crash_demo, CrashDemo::Resumed);
+        session.command("crash", "started").unwrap();
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().crash_demo, CrashDemo::Started);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=resume", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.view().live_capture());
+        session.command("poll", "").unwrap();
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().live_capture());
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=resumed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().crash_demo, CrashDemo::Resumed);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=started", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().crash_demo, CrashDemo::Started);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/crash", "q=again", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.view().live_capture());
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }

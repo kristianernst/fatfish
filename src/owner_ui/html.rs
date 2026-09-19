@@ -2500,8 +2500,8 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                         action(page, "/crash", "Offer", true, "");
                         action(page, "/crash?q=discard", "Discard confirm", true, "");
                     }
-                    action(page, "/crash?q=resume", "Resumed", true, "");
-                    action(page, "/crash?q=again", "Started again", true, "");
+                    action(page, "/crash?q=resumed", "Resumed", true, "");
+                    action(page, "/crash?q=started", "Started again", true, "");
                 }
                 Screen::SignOut => {
                     if !view.live_capture() {
@@ -3636,10 +3636,15 @@ mod tests {
         assert_eq!(routed_arg("GET", "/login", "q=go"), "");
         assert_eq!(routed_arg("GET", "/login", "q=on"), "");
         assert_eq!(routed_arg("GET", "/crash", "q=resume"), "");
+        assert_eq!(routed_arg("GET", "/crash", "q=resumed"), "");
+        assert_eq!(routed_arg("GET", "/crash", "q=started"), "");
         assert_eq!(routed_arg("POST", "/reconnect", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/crash", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/signout", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/login", "q=on"), "on");
         assert_eq!(routed_arg("POST", "/crash", "q=resume"), "resume");
+        assert_eq!(routed_arg("POST", "/crash", "q=again"), "again");
+        assert_eq!(routed_arg("POST", "/crash", "q=resumed"), "resumed");
+        assert_eq!(routed_arg("POST", "/crash", "q=started"), "started");
     }
 }
