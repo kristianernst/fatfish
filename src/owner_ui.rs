@@ -5944,6 +5944,43 @@ mod tests {
     }
 
     #[test]
+    fn rename_typed_name_survives_split_body() {
+        let (mut session, directory) = panel("explore14-rename-split");
+        let port = 17509;
+        let local = Some("http://127.0.0.1:17509");
+        let evil = Some("https://evil.example");
+        let head = concat!(
+            "POST /rename HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17509\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Length: 11\r\n",
+            "\r\n",
+        );
+        let req = html::read_chunks(&[head.as_bytes(), b"q=Office+Pi"]);
+        let (method, route, query) = html::routed_request(&req);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Confirm);
+        assert_eq!(session.view().rename_draft, "Office Pi");
+        assert_eq!(session.view().device_name, "Studio NUC");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm.contains("Office Pi"));
+        assert!(confirm_actions.contains("Confirm rename"));
+        assert!(!confirm_actions.contains("Desk+Mac"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn rename_cancel_until_confirmed() {
         let (mut session, directory) = panel("explore14-rename-cancel");
         let port = 17505;

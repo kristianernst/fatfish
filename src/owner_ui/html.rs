@@ -3830,16 +3830,16 @@ pub(crate) enum Status {
     Close,
 }
 
+const MAX_REQUEST: usize = 4096;
+
 pub fn serve(session: &mut super::OwnerPanel, port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "bind_failed")?;
     for incoming in listener.incoming() {
         let mut stream = incoming.map_err(|_| "accept_failed")?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-        let (method, route, query) = routed_request(req);
-        let status = dispatch(session, method, route, &query, header(req, "Origin"), port);
+        let req = read_request(&mut stream);
+        let (method, route, query) = routed_request(&req);
+        let status = dispatch(session, method, route, &query, header(&req, "Origin"), port);
         match status {
             Status::Forbidden => {
                 let _ = stream.write_all(
@@ -3982,6 +3982,62 @@ fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
         let (key, value) = line.split_once(':')?;
         key.eq_ignore_ascii_case(name).then(|| value.trim())
     })
+}
+
+fn read_request(stream: &mut impl Read) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 512];
+    while buf.len() < MAX_REQUEST {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n.min(MAX_REQUEST - buf.len())]),
+        }
+        let Some(head) = header_end(&buf) else {
+            continue;
+        };
+        if let Some(want) = declared_body_len(&buf[..head]) {
+            let need = head + want.min(MAX_REQUEST - head);
+            while buf.len() < need {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n.min(need - buf.len())]),
+                }
+            }
+            buf.truncate(need.min(buf.len()));
+        }
+        break;
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(test)]
+pub(crate) fn read_chunks(chunks: &[&[u8]]) -> String {
+    struct Seq<'a> {
+        chunks: &'a [&'a [u8]],
+        i: usize,
+    }
+    impl Read for Seq<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.get(self.i) else {
+                return Ok(0);
+            };
+            self.i += 1;
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        }
+    }
+    read_request(&mut Seq { chunks, i: 0 })
+}
+
+fn header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn declared_body_len(headers: &[u8]) -> Option<usize> {
+    header(std::str::from_utf8(headers).ok()?, "Content-Length")?
+        .parse()
+        .ok()
 }
 
 pub(crate) fn routed_request(req: &str) -> (&str, &str, String) {
@@ -4320,5 +4376,28 @@ mod tests {
             "q=Office+Pi",
         );
         assert_eq!(routed_arg("POST", "/rename", &routed_request(other).2), "");
+    }
+
+    #[test]
+    fn read_request_joins_split_content_length_body() {
+        let head = concat!(
+            "POST /rename HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17509\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Length: 11\r\n",
+            "\r\n",
+        );
+        let joined = read_chunks(&[head.as_bytes(), b"q=Office+Pi"]);
+        let (method, route, query) = routed_request(&joined);
+        assert_eq!((method, route), ("POST", "/rename"));
+        assert_eq!(routed_arg(method, route, &query), "Office Pi");
+
+        let joined = read_chunks(&[
+            b"POST /rename HTTP/1.1\r\nOrigin: http://127.0.0.1:17509\r\n",
+            b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 11\r\n\r\n",
+            b"q=Office+Pi",
+        ]);
+        let (method, route, query) = routed_request(&joined);
+        assert_eq!(routed_arg(method, route, &query), "Office Pi");
     }
 }
