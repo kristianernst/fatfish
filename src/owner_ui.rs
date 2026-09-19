@@ -7933,6 +7933,8 @@ mod tests {
         assert!(timezone.contains("id=badge>Idle"));
         assert!(timezone.contains("System timezone changed"));
         assert!(timezone.contains("Timestamps may look off"));
+        assert!(timezone.contains("restart fatfish"));
+        assert!(!timezone.contains("restart Owner"));
         let timezone_actions = &timezone[..timezone.find("<details class=demo>").unwrap()];
         assert!(timezone_actions.contains(">Acknowledge<"));
         assert!(!timezone_actions.contains(">Pause<"));
@@ -8092,6 +8094,41 @@ mod tests {
         assert_eq!(session.view().happening, "Recording");
         assert!(!session.view().stop_completed);
         assert_eq!(session.view().glance, Glance::Session);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn timezone_kept_follows_live_capture() {
+        let (mut session, directory) = panel("explore17-timezone-kept-live");
+        let port = 17553;
+        let local = Some("http://127.0.0.1:17553");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/timezone", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::Kept);
+        assert_eq!(session.view().happening, "Recording");
+        let kept = session.html();
+        assert!(kept.contains("id=badge>Capturing"));
+        assert!(kept.contains("Still writing to this session"));
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert_eq!(session.view().timezone_demo, TimezoneDemo::Kept);
+        let paused = session.html();
+        assert!(!paused.contains("id=badge>Capturing"));
+        assert!(!paused.contains("Still writing to this session"));
+        assert!(paused.contains("id=badge>Idle") || paused.contains("id=badge>Paused"));
+        session.command("stop", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert!(!session.view().live_capture());
+        let stopped = session.html();
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("Still writing to this session"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
@@ -8427,6 +8464,8 @@ mod tests {
         );
         let confirm = session.html();
         assert!(confirm.contains("id=badge>Confirm"));
+        assert!(confirm.contains("fatfish preferences"));
+        assert!(!confirm.contains("Owner preferences"));
         assert!(
             confirm.contains("Requested ≠ confirmed")
                 || confirm.contains("Requested &ne; confirmed")

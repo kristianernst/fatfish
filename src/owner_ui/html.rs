@@ -1761,7 +1761,7 @@ fn move_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static st
 }
 
 fn timezone_kind(view: &View<'_>) -> TimezoneDemo {
-    if view.timezone_demo == TimezoneDemo::Kept {
+    if view.timezone_demo == TimezoneDemo::Kept && view.live_capture() {
         TimezoneDemo::Kept
     } else if view.live_capture() && view.timezone_demo == TimezoneDemo::StopFocus {
         TimezoneDemo::StopFocus
@@ -1796,7 +1796,7 @@ fn timezone_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'stati
             "Timezone changed",
             "Idle",
             Tone::Muted,
-            "System timezone changed. Timestamps may look off until you restart Owner.",
+            "System timezone changed. Timestamps may look off until you restart fatfish.",
         ),
     }
 }
@@ -1843,25 +1843,25 @@ fn reset_settings_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &
             "Reset settings",
             "Reset",
             Tone::Ok,
-            "Owner preferences are back to defaults. Capture can start again when ready.",
+            "fatfish preferences are back to defaults. Capture can start again when ready.",
         ),
         ResetSettingsDemo::Confirm if !view.live_capture() => (
             "Reset settings",
             "Confirm",
             Tone::Danger,
-            "Reset Owner preferences to defaults? Requested ≠ confirmed. Local settings only — journal is not wiped and enroll is not revoked.",
+            "Reset fatfish preferences to defaults? Requested ≠ confirmed. Local settings only — journal is not wiped and enroll is not revoked.",
         ),
         _ if view.live_capture() => (
             "Reset settings",
             "Recording",
             Tone::Warn,
-            "Resetting stops capture, then restores Owner prefs to defaults. Journal and enroll stay as-is.",
+            "Resetting stops capture, then restores fatfish prefs to defaults. Journal and enroll stay as-is.",
         ),
         _ => (
             "Reset settings",
             "Request",
             Tone::Muted,
-            "Reset Owner preferences to defaults on this device. Local settings only — journal and enroll stay.",
+            "Reset fatfish preferences to defaults on this device. Local settings only — journal and enroll stay.",
         ),
     }
 }
