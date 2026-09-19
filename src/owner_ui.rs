@@ -63,6 +63,10 @@ pub(crate) enum Glance {
     Unenroll,
     Battery,
     Releases,
+    Diagnostics,
+    Backup,
+    History,
+    Contact,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,6 +165,33 @@ pub(crate) enum NotifyDemo {
     Muted,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DiagnosticsDemo {
+    Ready,
+    Running,
+    Pass,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackupDemo {
+    Due,
+    Backing,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HistoryDemo {
+    Empty,
+    Enroll,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContactDemo {
+    Ready,
+    Compose,
+    Sent,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -202,6 +233,10 @@ pub struct View<'a> {
     pub(crate) export_demo: ExportDemo,
     pub(crate) notify_demo: NotifyDemo,
     pub(crate) clearing: bool,
+    pub(crate) diagnostics_demo: DiagnosticsDemo,
+    pub(crate) backup_demo: BackupDemo,
+    pub(crate) history_demo: HistoryDemo,
+    pub(crate) contact_demo: ContactDemo,
     pub hits: &'a [Hit],
 }
 
@@ -246,6 +281,10 @@ pub struct OwnerPanel {
     export_demo: ExportDemo,
     notify_demo: NotifyDemo,
     clearing: bool,
+    diagnostics_demo: DiagnosticsDemo,
+    backup_demo: BackupDemo,
+    history_demo: HistoryDemo,
+    contact_demo: ContactDemo,
     forget_return: Glance,
 }
 
@@ -350,6 +389,10 @@ impl OwnerPanel {
             export_demo: ExportDemo::Ready,
             notify_demo: NotifyDemo::Quiet,
             clearing: false,
+            diagnostics_demo: DiagnosticsDemo::Ready,
+            backup_demo: BackupDemo::Due,
+            history_demo: HistoryDemo::Empty,
+            contact_demo: ContactDemo::Ready,
             forget_return: Glance::Home,
         }
     }
@@ -387,6 +430,10 @@ impl OwnerPanel {
             export_demo: ExportDemo::Ready,
             notify_demo: NotifyDemo::Quiet,
             clearing: false,
+            diagnostics_demo: DiagnosticsDemo::Ready,
+            backup_demo: BackupDemo::Due,
+            history_demo: HistoryDemo::Empty,
+            contact_demo: ContactDemo::Ready,
             forget_return: Glance::Home,
         }
     }
@@ -445,6 +492,10 @@ impl OwnerPanel {
             "unenroll" => self.unenroll(arg),
             "battery" => self.battery(),
             "releases" => self.releases(),
+            "diagnostics" => self.diagnostics(arg),
+            "backup" => self.backup(arg),
+            "history" => self.history(arg),
+            "contact" => self.contact(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -574,6 +625,10 @@ impl OwnerPanel {
             export_demo: self.export_demo,
             notify_demo: self.notify_demo,
             clearing: self.clearing,
+            diagnostics_demo: self.diagnostics_demo,
+            backup_demo: self.backup_demo,
+            history_demo: self.history_demo,
+            contact_demo: self.contact_demo,
             hits: &self.hits,
         }
     }
@@ -1122,6 +1177,65 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn diagnostics(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.diagnostics_demo = match arg {
+            "running" => DiagnosticsDemo::Running,
+            "pass" => DiagnosticsDemo::Pass,
+            _ => DiagnosticsDemo::Ready,
+        };
+        self.glance = Glance::Diagnostics;
+        Ok(())
+    }
+
+    fn backup(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::Backup, matches!(arg, "backing" | "done")) {
+            return Ok(());
+        }
+        self.backup_demo = match arg {
+            "go" | "backing" => {
+                if arg == "go" && self.view().live_capture() {
+                    self.stop()?;
+                }
+                BackupDemo::Backing
+            }
+            "done" => BackupDemo::Done,
+            _ => BackupDemo::Due,
+        };
+        self.glance = Glance::Backup;
+        Ok(())
+    }
+
+    fn history(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.history_demo = match arg {
+            "enroll" => HistoryDemo::Enroll,
+            _ => HistoryDemo::Empty,
+        };
+        self.glance = Glance::History;
+        Ok(())
+    }
+
+    fn contact(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.contact_demo = match arg {
+            "compose" => ContactDemo::Compose,
+            "sent" => ContactDemo::Sent,
+            _ => ContactDemo::Ready,
+        };
+        self.glance = Glance::Contact;
+        Ok(())
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -1132,6 +1246,15 @@ impl OwnerPanel {
             self.fail("session_closed")?;
         }
         Ok(!self.view().live_capture())
+    }
+
+    fn reject_demo_preview(&mut self, glance: Glance, preview: bool) -> bool {
+        // Backup backing/done, Disk freeing/freed, Failed stopped.
+        if !preview || !self.view().live_capture() {
+            return false;
+        }
+        self.glance = glance;
+        true
     }
 
     fn require_live(&mut self) -> Result<&mut OwnerControls, String> {
@@ -1241,6 +1364,14 @@ impl OwnerPanel {
         write("38-unenroll-idle.html", &session)?;
         session.command("interrupt", "")?;
         write("39-interrupt-idle.html", &session)?;
+        session.command("diagnostics", "")?;
+        write("46-diagnostics.html", &session)?;
+        session.command("backup", "")?;
+        write("47-backup-idle.html", &session)?;
+        session.command("history", "")?;
+        write("48-history.html", &session)?;
+        session.command("contact", "")?;
+        write("49-contact.html", &session)?;
         session.command("home", "")?;
         let idle_separated = session.view().permitted == "none"
             && session.view().happening == "Idle"
@@ -1289,6 +1420,8 @@ impl OwnerPanel {
         write("40-battery-recording.html", &session)?;
         session.command("unenroll", "")?;
         write("41-unenroll-recording.html", &session)?;
+        session.command("backup", "")?;
+        write("50-backup-recording.html", &session)?;
         session.command("session", "")?;
         session.command("restart", "")?;
         write("35-restart-recording.html", &session)?;
@@ -1640,6 +1773,11 @@ mod tests {
                 "39-interrupt-idle.html",
                 "40-battery-recording.html",
                 "41-unenroll-recording.html",
+                "46-diagnostics.html",
+                "47-backup-idle.html",
+                "48-history.html",
+                "49-contact.html",
+                "50-backup-recording.html",
             ] {
                 let _ = fs::copy(html.join(name), out.join(name));
             }
@@ -2753,6 +2891,195 @@ mod tests {
     }
 
     #[test]
+    fn explore8_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore8-plates");
+        let port = 17471;
+        let local = Some("http://127.0.0.1:17471");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/diagnostics", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/diagnostics", "", local, port),
+            html::Status::Redirect
+        );
+        let diagnostics = session.html();
+        assert!(diagnostics.contains("id=surface>diagnostics"));
+        assert!(diagnostics.contains("id=title>Diagnostics"));
+        assert!(diagnostics.contains("Ready · Demo"));
+        assert!(diagnostics.contains("Demo fiction diagnostics"));
+        assert!(diagnostics.contains("Leaves Mac"));
+        assert!(diagnostics.contains("Never · Demo"));
+        assert!(diagnostics.contains("Run Demo"));
+        assert!(!diagnostics.contains("multipart") && !diagnostics.contains("application/json"));
+        let diagnostics_actions = &diagnostics[..diagnostics.find("<details class=demo>").unwrap()];
+        assert!(diagnostics_actions.contains("class=primary"));
+        assert_eq!(diagnostics_actions.matches("class=primary").count(), 1);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "", local, port),
+            html::Status::Redirect
+        );
+        let backup = session.html();
+        assert!(backup.contains("id=surface>backup"));
+        assert!(backup.contains("id=title>Backup reminder"));
+        assert!(backup.contains("Due · Demo"));
+        assert!(backup.contains("Demo fiction reminder"));
+        assert!(backup.contains("Leaves Mac"));
+        assert!(backup.contains("Never · Demo"));
+        assert!(backup.contains("Backup Demo"));
+        assert!(!backup.contains("Backup &amp; stop") && !backup.contains("Backup & stop"));
+        assert!(!backup.contains("icloud") && !backup.contains("off-Mac"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/backup", "q=go", local, port),
+            html::Status::Ok
+        );
+        let idle_get = session.html();
+        assert!(idle_get.contains("id=surface>backup"));
+        assert!(idle_get.contains("id=badge>Due · Demo"));
+        assert!(!idle_get.contains("id=badge>Backing up… · Demo"));
+        let idle_get_actions = &idle_get[..idle_get.find("<details class=demo>").unwrap()];
+        assert!(!idle_get_actions.contains("Backing up…"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/history", "", local, port),
+            html::Status::Redirect
+        );
+        let history = session.html();
+        assert!(history.contains("id=surface>history"));
+        assert!(history.contains("id=title>Session history"));
+        assert!(history.contains("Empty · Demo"));
+        assert!(history.contains("No sessions yet"));
+        assert!(history.contains("Notes sessions will list here after Stop"));
+        assert!(!history.contains("id=surface>context"));
+        assert!(!history.contains("Capture timeline"));
+        assert!(!history.contains("Nothing captured yet on this Mac"));
+        assert!(!history.contains("No journal rows on this Mac right now"));
+        let history_actions = &history[..history.find("<details class=demo>").unwrap()];
+        assert!(history_actions.contains("Start capture"));
+        assert!(history_actions.contains("disabled"));
+        assert!(!history_actions.contains("<form method=post action=\"/start\">"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contact", "", local, port),
+            html::Status::Redirect
+        );
+        let contact = session.html();
+        assert!(contact.contains("id=surface>contact"));
+        assert!(contact.contains("id=title>Contact support"));
+        assert!(contact.contains("Support · Demo"));
+        assert!(contact.contains("distinct from Help"));
+        assert!(contact.contains("Telemetry"));
+        assert!(contact.contains("Off"));
+        assert!(contact.contains("Compose Demo"));
+        assert!(!contact.contains("id=surface>help"));
+        assert!(!contact.contains("mailto:") && !contact.contains("smtp"));
+        assert!(!contact.contains("Open docs"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contact", "q=sent", local, port),
+            html::Status::Redirect
+        );
+        let sent = session.html();
+        assert!(sent.contains("Sent · Demo"));
+        assert!(sent.contains("no live mail"));
+        assert!(sent.contains("demo-000"));
+
+        let mut missing = OwnerPanel::unavailable();
+        missing.command("history", "").unwrap();
+        let unavailable = missing.html();
+        assert!(unavailable.contains("id=surface>history"));
+        assert!(unavailable.contains("Start capture"));
+        let unavailable_actions = &unavailable[..unavailable.find("<details class=demo>").unwrap()];
+        assert!(unavailable_actions.contains("disabled"));
+        assert!(!unavailable_actions.contains("<form method=post action=\"/start\">"));
+        missing.command("history", "enroll").unwrap();
+        let enroll_first = missing.html();
+        assert!(enroll_first.contains("Enroll Notes"));
+        let enroll_actions = &enroll_first[..enroll_first.find("<details class=demo>").unwrap()];
+        assert!(enroll_actions.contains("disabled"));
+        assert!(!enroll_actions.contains("<form method=post action=\"/enroll\">"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("history", "").unwrap();
+        let enrolled_history = session.html();
+        assert!(enrolled_history.contains("id=surface>history"));
+        assert!(enrolled_history.contains("Start capture"));
+        assert!(enrolled_history.contains("<form method=post action=\"/start\">"));
+        assert!(!enrolled_history.contains("Capture timeline"));
+
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for command in ["diagnostics", "history", "contact"] {
+            session.command(command, "").unwrap();
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert_eq!(session.view().happening, "Recording");
+        let live = session.html();
+        assert!(live.contains("id=surface>backup"));
+        assert!(live.contains("Still capturing") || live.contains("Backup stops capture first"));
+        assert!(live.contains("Backup &amp; stop") || live.contains("Backup & stop"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(!live_actions.contains(">Backup Demo<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        let back = session.html();
+        assert!(back.contains("id=surface>session"));
+        assert!(back.contains("<form method=post action=\"/pause\">"));
+        assert!(back.contains("<form method=post action=\"/stop\">"));
+
+        session.command("backup", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/backup", "q=go", evil, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let sneak = session.html();
+        assert!(sneak.contains("id=surface>backup"));
+        assert!(sneak.contains("Still capturing") || sneak.contains("Backup stops capture first"));
+        assert!(sneak.contains("Backup &amp; stop") || sneak.contains("Backup & stop"));
+        assert!(!sneak.contains("Backing up…"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert!(session.view().stop_completed);
+        assert_ne!(session.view().happening, "Recording");
+        let backing = session.html();
+        assert!(backing.contains("id=surface>backup"));
+        assert!(backing.contains("Backing up…"));
+        assert!(backing.contains("Demo fiction"));
+        assert!(!backing.contains("icloud"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn get_destructive_cannot_stop_recording() {
         let (mut session, directory) = panel("explore11-get-stop");
         let port = 17472;
@@ -2787,6 +3114,112 @@ mod tests {
         let stopped = session.html();
         assert!(stopped.contains("id=surface>interrupted"));
         assert!(stopped.contains("enrollment was not cleared"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_backup_cannot_stop_recording() {
+        let (mut session, directory) = panel("backup-get-stop");
+        let port = 17475;
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/backup", "q=go", None, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().closed);
+        assert_ne!(session.view().backup_demo, BackupDemo::Backing);
+        let shown = session.html();
+        assert!(shown.contains("id=surface>backup"));
+        assert!(shown.contains("Still capturing") || shown.contains("Backup stops capture first"));
+        assert!(shown.contains("Backup &amp; stop") || shown.contains("Backup & stop"));
+        assert!(!shown.contains("Backing up…"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stale_backup_backing_cannot_mask_recording() {
+        let (mut session, directory) = panel("backup-stale-backing");
+        let port = 17476;
+        let local = Some("http://127.0.0.1:17476");
+        let evil = Some("https://evil.example");
+        session.command("backup", "").unwrap();
+        let idle = session.html();
+        assert!(idle.contains("id=surface>backup"));
+        assert!(idle.contains("Due · Demo"));
+        assert!(idle.contains("/backup?q=backing"));
+        session.command("backup", "backing").unwrap();
+        assert_eq!(session.view().backup_demo, BackupDemo::Backing);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().backup_demo, BackupDemo::Backing);
+        session.command("backup", "backing").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().backup_demo, BackupDemo::Backing);
+        let leftover = session.html();
+        assert!(leftover.contains("id=surface>backup"));
+        assert!(
+            leftover.contains("Still capturing") || leftover.contains("Backup stops capture first")
+        );
+        let leftover_actions = &leftover[..leftover.find("<details class=demo>").unwrap()];
+        assert!(leftover_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(leftover_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!leftover_actions.contains("Waiting…"));
+        assert!(!leftover.contains("Backing up…"));
+        session.command("backup", "").unwrap();
+        assert_eq!(session.view().backup_demo, BackupDemo::Due);
+        session.command("backup", "backing").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().backup_demo, BackupDemo::Backing);
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/backup", "q=backing", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().backup_demo, BackupDemo::Backing);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "q=backing", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "q=backing", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().closed);
+        assert_ne!(session.view().backup_demo, BackupDemo::Backing);
+        let shown = session.html();
+        assert!(shown.contains("id=surface>backup"));
+        assert!(shown.contains("Still capturing") || shown.contains("Backup stops capture first"));
+        assert!(shown.contains("Backup &amp; stop") || shown.contains("Backup & stop"));
+        let actions = &shown[..shown.find("<details class=demo>").unwrap()];
+        assert!(actions.contains("<form method=post action=\"/pause\">"));
+        assert!(actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!actions.contains("Waiting…"));
+        assert!(!shown.contains("Backing up…"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "q=done", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().backup_demo, BackupDemo::Done);
+        let after_done = session.html();
+        let after_actions = &after_done[..after_done.find("<details class=demo>").unwrap()];
+        assert!(after_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(after_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!after_done.contains("Backed up · Demo"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
