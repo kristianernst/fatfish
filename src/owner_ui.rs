@@ -2102,7 +2102,8 @@ mod tests {
         );
         let idle_get = session.html();
         assert!(idle_get.contains("id=surface>restart"));
-        assert!(!idle_get.contains("Restarting…"));
+        assert!(idle_get.contains("id=badge>Confirm"));
+        assert!(!idle_get.contains("id=badge>Restarting…"));
         assert!(idle_get.contains("Restart Owner? Local journal stays on this Mac."));
 
         session.command("home", "").unwrap();
@@ -2118,8 +2119,10 @@ mod tests {
         assert!(!session.view().stop_completed);
         let sneak = session.html();
         assert!(sneak.contains("id=surface>restart"));
+        assert!(sneak.contains("id=badge>Recording"));
         assert!(sneak.contains("Capture will stop before Owner restarts"));
-        assert!(!sneak.contains("Restarting…"));
+        assert!(!sneak.contains("id=badge>Restarting…"));
+        session.command("session", "").unwrap();
         for command in ["account", "privacy", "search"] {
             session.command(command, "").unwrap();
             let html = session.html();
