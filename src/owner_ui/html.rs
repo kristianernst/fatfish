@@ -135,27 +135,16 @@ enum Screen {
 }
 
 fn screen(view: &View<'_>) -> Screen {
-    if view.happening == "Blocked" || view.closed {
+    if view.happening == "Blocked" || view.closed || view.live_capture() {
         return Screen::Session;
     }
     match view.glance {
-        Glance::Forget => return Screen::Forget,
-        Glance::Offline => return Screen::Offline,
-        _ => {}
-    }
-    if view.start_unacked || view.revoke_unacked || view.demo_fail {
-        return Screen::Session;
-    }
-    if !matches!(view.happening, "Idle" | "Paused" | "Stopped") {
-        return Screen::Session;
-    }
-    match view.glance {
+        Glance::Forget => Screen::Forget,
+        Glance::Offline => Screen::Offline,
         Glance::Context => Screen::Context,
         Glance::Storage => Screen::Storage,
         Glance::Journal => Screen::Journal,
         Glance::Sources => Screen::Sources,
-        Glance::Forget => Screen::Forget,
-        Glance::Offline => Screen::Offline,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -208,7 +197,7 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
                     "Session ended",
                     "Cleared",
                     Tone::Muted,
-                    "Enrollment and journal cleared. You are back at idle.",
+                    "Journal data cleared.",
                 )
             } else {
                 (
@@ -269,14 +258,18 @@ fn forget_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static 
             "Forget journal",
             "Cleared",
             Tone::Ok,
-            "Enrollment and journal are gone. You are idle.",
+            if matches!(view.permitted, "Notes" | "TextEdit window") {
+                "Journal data cleared. Enrollment remains."
+            } else {
+                "Journal data cleared."
+            },
         )
     } else {
         (
             "Forget journal",
             "Confirm",
             Tone::Muted,
-            "Clears enrollment and local captures. Cannot undo.",
+            "Clears local journal captures. Cannot undo.",
         )
     }
 }
@@ -530,6 +523,9 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 action(page, "/poll", "Waiting…", false, "warn");
             } else if view.forgotten {
                 action(page, "/home", "Return home", true, "primary");
+                if view.happening == "Paused" {
+                    action(page, "/stop", "Stop", !view.stop_completed, "danger");
+                }
             } else {
                 action(
                     page,

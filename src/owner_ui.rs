@@ -89,6 +89,15 @@ pub struct View<'a> {
     pub hits: &'a [Hit],
 }
 
+impl View<'_> {
+    pub(crate) fn live_capture(&self) -> bool {
+        self.start_unacked
+            || self.revoke_unacked
+            || self.demo_fail
+            || !matches!(self.happening, "Idle" | "Paused" | "Stopped")
+    }
+}
+
 pub struct OwnerPanel {
     controls: Option<OwnerControls>,
     last: Last,
@@ -642,6 +651,9 @@ impl OwnerPanel {
         if self.closed {
             return self.fail("session_closed");
         }
+        if self.view().live_capture() {
+            return Ok(());
+        }
         self.offline_kind = kind;
         self.glance = Glance::Offline;
         Ok(())
@@ -1012,12 +1024,17 @@ mod tests {
         assert!(confirm.contains("id=surface>forget"));
         assert!(confirm.contains("id=badge>Confirm"));
         assert!(confirm.contains("Forget forever"));
+        assert!(confirm.contains("Clears local journal captures."));
+        assert!(!confirm.contains("Clears enrollment"));
         let forgetting = fs::read_to_string(html.join("17-forgetting.html")).unwrap();
         assert!(forgetting.contains("id=badge>Forgetting…"));
         assert!(forgetting.contains("Requested — waiting to clear local journal."));
         let cleared = fs::read_to_string(html.join("08-forgotten.html")).unwrap();
         assert!(cleared.contains("id=badge>Cleared"));
         assert!(cleared.contains("id=surface>forget"));
+        assert!(cleared.contains("Journal data cleared."));
+        assert!(!cleared.contains("Enrollment and journal are gone"));
+        assert!(!cleared.contains("You are idle"));
         let journal = fs::read_to_string(html.join("15-journal-sample.html")).unwrap();
         assert!(journal.contains("id=surface>journal"));
         assert!(journal.contains("Sample"));
@@ -1286,6 +1303,77 @@ mod tests {
         assert!(journal.contains("id=surface>journal"));
         assert!(journal.contains(CANARY));
         assert!(!journal.contains("Sample"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn forget_from_paused_does_not_overclaim_enrollment() {
+        let (mut session, directory) = panel("forget-paused");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert_eq!(session.view().permitted, "Notes");
+        session.command("forget-confirm", "").unwrap();
+        let confirm = session.html();
+        assert!(confirm.contains("Clears local journal captures."));
+        assert!(!confirm.contains("Clears enrollment"));
+        session.command("forget", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert!(session.hits.is_empty());
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Paused");
+        let cleared = session.html();
+        assert!(cleared.contains("id=badge>Cleared"));
+        assert!(cleared.contains("Journal data cleared. Enrollment remains."));
+        assert!(!cleared.contains("Enrollment and journal are gone"));
+        assert!(!cleared.contains("You are idle"));
+        assert!(cleared.contains("<form method=post action=\"/stop\">"));
+        session.command("home", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Paused");
+        let home = session.html();
+        assert!(home.contains("id=badge>Paused"));
+        assert!(home.contains("<form method=post action=\"/start\">"));
+        assert!(home.contains("<form method=post action=\"/stop\">"));
+        assert!(!home.contains("id=badge>Idle"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn offline_does_not_mask_live_recording_controls() {
+        let (mut session, directory) = panel("offline-live");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        let capturing = session.html();
+        assert!(capturing.contains("<form method=post action=\"/pause\">"));
+        assert!(capturing.contains("<form method=post action=\"/stop\">"));
+        for command in ["offline", "denied", "unreachable"] {
+            session.command(command, "").unwrap();
+            assert_eq!(session.view().happening, "Recording");
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+            assert!(!html.contains("id=surface>offline"), "{command}");
+            assert!(!html.contains("id=badge>Offline"), "{command}");
+            assert!(!html.contains("id=badge>Denied"), "{command}");
+            assert!(!html.contains("id=badge>Unreachable"), "{command}");
+        }
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
