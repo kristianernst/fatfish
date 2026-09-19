@@ -2144,6 +2144,8 @@ impl OwnerPanel {
                     LockedDemo::Resume
                 };
             }
+            "resumed" => self.locked_demo = LockedDemo::Resume,
+            "started" => self.locked_demo = LockedDemo::Again,
             "discard" => self.locked_demo = LockedDemo::DiscardConfirm,
             "go" => {
                 if self.locked_demo == LockedDemo::DiscardConfirm && !self.view().live_capture() {
@@ -7075,6 +7077,117 @@ mod tests {
         let started = session.html();
         assert!(permission_line(&started).contains("Earlier lock snapshot was left alone"));
         assert!(!permission_line(&started).contains("Capture resumed after unlock"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_locked_resume_again_cannot_start_capture() {
+        let (mut session, directory) = panel("locked-demo-resume-again");
+        let port = 17537;
+        let local = Some("http://127.0.0.1:17537");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+
+        session.command("locked", "").unwrap();
+        let offer = session.html();
+        let demo = &offer[offer.find("<details class=demo>").unwrap()..];
+        assert!(demo.contains("/locked?q=resumed"));
+        assert!(demo.contains("/locked?q=started"));
+        assert!(demo.contains(">Resumed<"));
+        assert!(demo.contains("Started again"));
+        assert!(!demo.contains("/locked?q=resume\""));
+        assert!(!demo.contains("/locked?q=again\""));
+
+        for q in ["resume", "again", "resumed", "started"] {
+            assert_eq!(
+                html::dispatch(
+                    &mut session,
+                    "GET",
+                    "/locked",
+                    &format!("q={q}"),
+                    local,
+                    port
+                ),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Idle");
+            assert!(!session.view().start_unacked);
+            assert!(!session.view().live_capture());
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locked", "q=resumed", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Idle");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locked", "q=resumed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().locked_demo, LockedDemo::Resume);
+        assert_eq!(session.view().glance, Glance::Locked);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locked", "q=started", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().locked_demo, LockedDemo::Again);
+
+        session.command("locked", "").unwrap();
+        session.command("locked", "resumed").unwrap();
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().locked_demo, LockedDemo::Resume);
+        session.command("locked", "started").unwrap();
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().locked_demo, LockedDemo::Again);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locked", "q=resume", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.view().live_capture());
+        session.command("poll", "").unwrap();
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().live_capture());
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locked", "q=resumed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().locked_demo, LockedDemo::Resume);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locked", "q=started", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().locked_demo, LockedDemo::Again);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/locked", "q=again", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.view().live_capture());
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }

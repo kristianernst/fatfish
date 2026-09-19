@@ -1622,6 +1622,18 @@ fn locked_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static 
             Tone::Muted,
             "Recoverable capture cleared. Owner is idle — journal and enroll remain.",
         ),
+        LockedDemo::Resume if !view.live_capture() => (
+            "Locked recovered",
+            "Recording",
+            Tone::Ok,
+            "Capture resumed after unlock. Pause and Stop stay available.",
+        ),
+        LockedDemo::Again if !view.live_capture() => (
+            "Locked recovered",
+            "Recording",
+            Tone::Ok,
+            "New session started. Earlier lock snapshot was left alone.",
+        ),
         _ if view.happening == "Paused" => (
             "Locked recovered",
             "Paused",
@@ -2935,7 +2947,9 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             LockedDemo::Discarded if !view.live_capture() => {
                 action(page, "/home", "Done", true, "quiet")
             }
-            _ if view.live_capture() => {
+            _ if view.live_capture()
+                || matches!(view.locked_demo, LockedDemo::Resume | LockedDemo::Again) =>
+            {
                 action(page, "/pause", "Pause", true, "primary");
                 action(page, "/stop", "Stop", !view.stop_completed, "quiet");
             }
@@ -3510,8 +3524,8 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                         action(page, "/locked", "Offer", true, "");
                         action(page, "/locked?q=discard", "Discard confirm", true, "");
                     }
-                    action(page, "/locked?q=resume", "Resume", true, "");
-                    action(page, "/locked?q=again", "Start again", true, "");
+                    action(page, "/locked?q=resumed", "Resumed", true, "");
+                    action(page, "/locked?q=started", "Started again", true, "");
                 }
                 Screen::SourceGone => {
                     if !view.live_capture() {
@@ -4870,6 +4884,8 @@ mod tests {
         assert_eq!(routed_arg("GET", "/locked", "q=go"), "");
         assert_eq!(routed_arg("GET", "/locked", "q=resume"), "");
         assert_eq!(routed_arg("GET", "/locked", "q=again"), "");
+        assert_eq!(routed_arg("GET", "/locked", "q=resumed"), "");
+        assert_eq!(routed_arg("GET", "/locked", "q=started"), "");
         assert_eq!(routed_arg("GET", "/sourcegone", "q=go"), "");
         assert_eq!(routed_arg("GET", "/sourcegone", "q=stop"), "");
         assert_eq!(routed_arg("GET", "/diagnosticsdemo", "q=go"), "");
@@ -4878,6 +4894,8 @@ mod tests {
         assert_eq!(routed_arg("GET", "/move", "q=ask"), "");
         assert_eq!(routed_arg("POST", "/locked", "q=resume"), "resume");
         assert_eq!(routed_arg("POST", "/locked", "q=again"), "again");
+        assert_eq!(routed_arg("POST", "/locked", "q=resumed"), "resumed");
+        assert_eq!(routed_arg("POST", "/locked", "q=started"), "started");
         assert_eq!(routed_arg("POST", "/locked", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/sourcegone", "q=stop"), "stop");
         assert_eq!(routed_arg("POST", "/diagnosticsdemo", "q=sent"), "sent");
