@@ -10,6 +10,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo run --locked -- fixtures
 python3 -B scripts/sp03_evidence.py
+python3 -B scripts/linux_fake_lane_reports.py --self-test
 if [ "$(uname -s)" = Darwin ]; then
   sh scripts/build-probe.sh
 fi

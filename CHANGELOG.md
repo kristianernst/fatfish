@@ -6,6 +6,7 @@ No generator. Only record what shipped.
 
 ## Unreleased
 
+- Linux fake lane JSON extractor reads libtest same-line prefixes (BRA-89).
 - Linux fake lane: CA-iterable FakeAdapter owner path (`scripts/linux-fake-lane.sh`, BRA-86).
 - Native adversarial boundaries: pause/revoke races and journal fail-closed (BRA-62).
 - Two-layer changelog (this file plus [M1 notes](docs/changelog/m1.md)). BRA-34.
