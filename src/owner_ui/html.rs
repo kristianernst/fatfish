@@ -5,9 +5,10 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    AboutDemo, AccountDemo, BackupDemo, ContactDemo, DeniedDemo, DiagnosticsDemo, ExportDemo,
-    Glance, HelpDemo, HistoryDemo, JournalDemo, NotifyDemo, OfflineKind, PrivacyDemo, SearchDemo,
-    ShortcutsDemo, SyncDemo, UpdateDemo, View, WelcomeDemo,
+    A11yDemo, AboutDemo, AccountDemo, BackupDemo, ContactDemo, DeniedDemo, DiagnosticsDemo,
+    DiskDemo, ExportDemo, Glance, HelpDemo, HistoryDemo, JournalDemo, MigrateDemo, NotifyDemo,
+    OfflineKind, PrivacyDemo, RateDemo, SearchDemo, ShortcutsDemo, SyncDemo, UpdateDemo, View,
+    WelcomeDemo,
 };
 
 const CSS: &str = "
@@ -183,6 +184,10 @@ enum Screen {
     Backup,
     History,
     Contact,
+    Disk,
+    Rate,
+    Migrate,
+    A11y,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -209,6 +214,9 @@ fn screen(view: &View<'_>) -> Screen {
     }
     if view.glance == Glance::Backup {
         return Screen::Backup;
+    }
+    if view.glance == Glance::Disk {
+        return Screen::Disk;
     }
     if view.closed || view.live_capture() {
         return Screen::Session;
@@ -243,6 +251,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Backup => Screen::Backup,
         Glance::History => Screen::History,
         Glance::Contact => Screen::Contact,
+        Glance::Disk => Screen::Disk,
+        Glance::Rate => Screen::Rate,
+        Glance::Migrate => Screen::Migrate,
+        Glance::A11y => Screen::A11y,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -359,6 +371,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Backup => backup_plate(view),
         Screen::History => history_plate(view),
         Screen::Contact => contact_plate(view),
+        Screen::Disk => disk_plate(view),
+        Screen::Rate => rate_plate(view),
+        Screen::Migrate => migrate_plate(view),
+        Screen::A11y => a11y_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -834,6 +850,107 @@ fn contact_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static
     }
 }
 
+fn disk_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.live_capture() {
+        (
+            "Disk full",
+            "Still capturing",
+            Tone::Warn,
+            "Notes is still writing. Free space stops capture first. Demo only.",
+        )
+    } else if view.disk_demo == DiskDemo::Freeing {
+        (
+            "Disk full",
+            "Freeing… · Demo",
+            Tone::Muted,
+            "Trimming Notes journal cache on this Mac. Demo fiction — no live disk wipe.",
+        )
+    } else if view.disk_demo == DiskDemo::Freed {
+        (
+            "Disk full",
+            "Space freed · Demo",
+            Tone::Ok,
+            "Notes journal cache trimmed. Demo-tagged — not a live disk path.",
+        )
+    } else {
+        (
+            "Disk full",
+            "Disk low · Demo",
+            Tone::Warn,
+            "This Mac is low on space for the Notes journal. Demo fiction warning.",
+        )
+    }
+}
+
+fn rate_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.rate_demo {
+        RateDemo::Waiting => (
+            "Rate limit",
+            "Waiting… · Demo",
+            Tone::Muted,
+            "Owner is cooling Notes write bursts on this Mac. Demo fiction — no live throttle.",
+        ),
+        RateDemo::Clear => (
+            "Rate limit",
+            "Clear · Demo",
+            Tone::Ok,
+            "Notes write window is open again. Demo-tagged — not a live rate gate.",
+        ),
+        RateDemo::Limited => (
+            "Rate limit",
+            "Limited · Demo",
+            Tone::Warn,
+            "Notes write rate is limited on this Mac. Demo fiction throttle notice.",
+        ),
+    }
+}
+
+fn migrate_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.migrate_demo {
+        MigrateDemo::Ready => (
+            "Migration done",
+            "Ready · Demo",
+            Tone::Muted,
+            "A Notes journal layout update is available on this Mac. Demo fiction.",
+        ),
+        MigrateDemo::Migrating => (
+            "Migration done",
+            "Migrating… · Demo",
+            Tone::Muted,
+            "Updating Notes journal layout on this Mac. Demo fiction — no live migrate.",
+        ),
+        MigrateDemo::Migrated => (
+            "Migration done",
+            "Migrated · Demo",
+            Tone::Ok,
+            "Notes journal layout is current on this Mac. Demo-tagged — not a live migrate.",
+        ),
+    }
+}
+
+fn a11y_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.a11y_demo {
+        A11yDemo::Motion => (
+            "Accessibility tips",
+            "Reduced motion · Demo",
+            Tone::Ok,
+            "Owner prefers less motion on this Mac. Demo fiction — not a live system pref.",
+        ),
+        A11yDemo::Contrast => (
+            "Accessibility tips",
+            "High contrast · Demo",
+            Tone::Ok,
+            "Owner tips for stronger contrast on this Mac. Demo fiction — not a live a11y API.",
+        ),
+        A11yDemo::Tips => (
+            "Accessibility tips",
+            "Tips · Demo",
+            Tone::Muted,
+            "Notes-only Owner accessibility tips for this Mac. Demo fiction — no live prefs.",
+        ),
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -1198,6 +1315,22 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             contact_body(view, page);
             return;
         }
+        Screen::Disk => {
+            disk_body(view, page);
+            return;
+        }
+        Screen::Rate => {
+            rate_body(view, page);
+            return;
+        }
+        Screen::Migrate => {
+            migrate_body(view, page);
+            return;
+        }
+        Screen::A11y => {
+            a11y_body(view, page);
+            return;
+        }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -1549,6 +1682,62 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             }
             paused_stop(view, page);
         }
+        Screen::Disk => {
+            if view.live_capture() {
+                action(page, "/disk?q=go", "Free &amp; stop", true, "danger");
+                action(page, "/pause", "Pause", true, "quiet");
+                action(page, "/stop", "Stop", !view.stop_completed, "danger");
+                action(page, "/session", "Cancel", true, "quiet");
+            } else if view.disk_demo == DiskDemo::Freeing {
+                action(page, "/disk?q=go", "Waiting…", false, "quiet");
+            } else if view.disk_demo == DiskDemo::Freed {
+                action(page, "/home", "Done", true, "quiet");
+            } else {
+                action(page, "/disk?q=go", "Free space Demo", true, "primary");
+                action(page, "/home", "Later", true, "quiet");
+                paused_stop(view, page);
+            }
+        }
+        Screen::Rate => {
+            match view.rate_demo {
+                RateDemo::Waiting => action(page, "/rate", "Waiting…", false, "quiet"),
+                RateDemo::Clear => action(page, "/home", "Done", true, "quiet"),
+                RateDemo::Limited => {
+                    action(page, "/rate?q=waiting", "Wait Demo", true, "primary");
+                    action(page, "/home", "Dismiss", true, "quiet");
+                }
+            }
+            paused_stop(view, page);
+        }
+        Screen::Migrate => {
+            match view.migrate_demo {
+                MigrateDemo::Ready => {
+                    action(
+                        page,
+                        "/migrate?q=migrating",
+                        "Migrate Demo",
+                        true,
+                        "primary",
+                    );
+                    action(page, "/home", "Later", true, "quiet");
+                }
+                MigrateDemo::Migrating => action(page, "/migrate", "Waiting…", false, "quiet"),
+                MigrateDemo::Migrated => action(page, "/home", "Done", true, "primary"),
+            }
+            paused_stop(view, page);
+        }
+        Screen::A11y => {
+            match view.a11y_demo {
+                A11yDemo::Tips => {
+                    action(page, "/a11y?q=motion", "Apply Demo", true, "primary");
+                    action(page, "/home", "Dismiss", true, "quiet");
+                }
+                A11yDemo::Motion | A11yDemo::Contrast => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+            }
+            paused_stop(view, page);
+        }
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -1673,6 +1862,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/backup", "Backup reminder", !view.closed, "");
             action(page, "/history", "Session history", true, "");
             action(page, "/contact", "Contact support", true, "");
+            action(page, "/disk", "Disk full", !view.closed, "");
+            action(page, "/rate", "Rate limit Demo", true, "");
+            action(page, "/migrate", "Migration done", true, "");
+            action(page, "/a11y", "Accessibility tips", true, "");
             action(page, "/cache", "Clear cache", !view.closed, "");
             action(page, "/interrupt", "Interrupted", true, "");
             action(page, "/unenroll", "Unenroll Notes", true, "");
@@ -1706,6 +1899,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Backup
         | Screen::History
         | Screen::Contact
+        | Screen::Disk
+        | Screen::Rate
+        | Screen::Migrate
+        | Screen::A11y
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -1827,6 +2024,30 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/contact", "Ready", true, "");
                     action(page, "/contact?q=compose", "Compose", true, "");
                     action(page, "/contact?q=sent", "Sent", true, "");
+                }
+                Screen::Disk => {
+                    if !view.live_capture() && view.disk_demo != DiskDemo::Freeing {
+                        action(page, "/disk", "Disk low", true, "");
+                    }
+                    if !view.live_capture() {
+                        action(page, "/disk?q=freeing", "Freeing…", true, "");
+                        action(page, "/disk?q=freed", "Space freed", true, "");
+                    }
+                }
+                Screen::Rate => {
+                    action(page, "/rate", "Limited", true, "");
+                    action(page, "/rate?q=waiting", "Waiting…", true, "");
+                    action(page, "/rate?q=clear", "Clear", true, "");
+                }
+                Screen::Migrate => {
+                    action(page, "/migrate?q=ready", "Ready", true, "");
+                    action(page, "/migrate?q=migrating", "Migrating…", true, "");
+                    action(page, "/migrate", "Migrated", true, "");
+                }
+                Screen::A11y => {
+                    action(page, "/a11y", "Tips", true, "");
+                    action(page, "/a11y?q=motion", "Reduced motion", true, "");
+                    action(page, "/a11y?q=contrast", "High contrast", true, "");
                 }
                 _ => {}
             }
@@ -1952,6 +2173,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Backup => "backup",
         Screen::History => "history",
         Screen::Contact => "contact",
+        Screen::Disk => "disk",
+        Screen::Rate => "rate",
+        Screen::Migrate => "migrate",
+        Screen::A11y => "a11y",
     });
     page.push_str("</span>");
 }
@@ -2343,6 +2568,86 @@ fn contact_body(view: &View<'_>, page: &mut String) {
     }
 }
 
+fn disk_body(view: &View<'_>, page: &mut String) {
+    if view.live_capture() {
+        kv(page, "Scope", "Notes · live");
+        kv(page, "Free space", "~180 MB · Demo");
+        kv(page, "Hint", "Capture stops before trim");
+    } else if view.disk_demo == DiskDemo::Freeing {
+        kv(page, "Scope", "Notes · local");
+        kv(page, "Free space", "Working… · Demo");
+        kv(page, "Journal", "Held · Demo");
+    } else if view.disk_demo == DiskDemo::Freed {
+        kv(page, "Scope", "Notes · this Mac");
+        kv(page, "Free space", "~1.2 GB · Demo");
+        kv(page, "Leaves Mac", "Never · Demo");
+    } else {
+        kv(page, "Scope", "Notes · local");
+        kv(page, "Free space", "~180 MB · Demo");
+        kv(page, "Leaves Mac", "Never · Demo");
+    }
+}
+
+fn rate_body(view: &View<'_>, page: &mut String) {
+    match view.rate_demo {
+        RateDemo::Waiting => {
+            kv(page, "Scope", "Notes · local");
+            kv(page, "Window", "~30s · Demo");
+            kv(page, "Queue", "Held · Demo");
+        }
+        RateDemo::Clear => {
+            kv(page, "Scope", "Notes · this Mac");
+            kv(page, "Window", "Open · Demo");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+        RateDemo::Limited => {
+            kv(page, "Scope", "Notes · local");
+            kv(page, "Window", "~30s · Demo");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+    }
+}
+
+fn migrate_body(view: &View<'_>, page: &mut String) {
+    match view.migrate_demo {
+        MigrateDemo::Ready => {
+            kv(page, "Scope", "Notes · local");
+            kv(page, "From", "v0 · Demo");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+        MigrateDemo::Migrating => {
+            kv(page, "Scope", "Notes · local");
+            kv(page, "From", "v0 · Demo");
+            kv(page, "To", "v1 · Demo");
+        }
+        MigrateDemo::Migrated => {
+            kv(page, "Scope", "Notes · this Mac");
+            kv(page, "Layout", "v1 · Demo");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+    }
+}
+
+fn a11y_body(view: &View<'_>, page: &mut String) {
+    match view.a11y_demo {
+        A11yDemo::Motion => {
+            kv(page, "Focus ring", "Visible · Demo");
+            kv(page, "Motion", "Reduced · Demo");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+        A11yDemo::Contrast => {
+            kv(page, "Focus ring", "Strong · Demo");
+            kv(page, "Contrast", "High · Demo");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+        A11yDemo::Tips => {
+            kv(page, "Focus ring", "Visible · Demo");
+            kv(page, "Motion", "System · Demo");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+    }
+}
+
 fn switch(page: &mut String, href: &str, on: bool) {
     page.push_str("<form method=post action=\"");
     page.push_str(href);
@@ -2578,6 +2883,10 @@ pub(crate) fn dispatch(
             | "/backup"
             | "/history"
             | "/contact"
+            | "/disk"
+            | "/rate"
+            | "/migrate"
+            | "/a11y"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -2647,6 +2956,9 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/diagnostics"
             | "/history"
             | "/contact"
+            | "/rate"
+            | "/migrate"
+            | "/a11y"
     ) {
         return String::new();
     }
@@ -2732,5 +3044,8 @@ mod tests {
         assert_eq!(routed_arg("POST", "/unenroll", "q=go"), "go");
         assert_eq!(routed_arg("GET", "/sync", "q=syncing"), "syncing");
         assert_eq!(routed_arg("GET", "/search", "q=empty"), "empty");
+        assert_eq!(routed_arg("GET", "/rate", "q=waiting"), "waiting");
+        assert_eq!(routed_arg("GET", "/migrate", "q=ready"), "ready");
+        assert_eq!(routed_arg("GET", "/a11y", "q=motion"), "motion");
     }
 }
