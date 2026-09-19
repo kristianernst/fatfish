@@ -87,6 +87,10 @@ pub(crate) enum Glance {
     Thermal,
     Rename,
     ExportDone,
+    Permission,
+    UpdateInstall,
+    Share,
+    Archive,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -339,6 +343,25 @@ pub(crate) enum ExportDoneDemo {
     Saved,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UpdateInstallDemo {
+    Installing,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShareDemo {
+    Link,
+    Copied,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArchiveDemo {
+    Request,
+    Confirm,
+    Archived,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -406,6 +429,9 @@ pub struct View<'a> {
     pub(crate) thermal_demo: ThermalDemo,
     pub(crate) rename_demo: RenameDemo,
     pub(crate) export_done_demo: ExportDoneDemo,
+    pub(crate) update_install_demo: UpdateInstallDemo,
+    pub(crate) share_demo: ShareDemo,
+    pub(crate) archive_demo: ArchiveDemo,
     pub(crate) device_name: &'a str,
     pub(crate) rename_draft: &'a str,
     pub hits: &'a [Hit],
@@ -478,6 +504,9 @@ pub struct OwnerPanel {
     thermal_demo: ThermalDemo,
     rename_demo: RenameDemo,
     export_done_demo: ExportDoneDemo,
+    update_install_demo: UpdateInstallDemo,
+    share_demo: ShareDemo,
+    archive_demo: ArchiveDemo,
     device_name: String,
     rename_draft: String,
     forget_return: Glance,
@@ -610,6 +639,9 @@ impl OwnerPanel {
             thermal_demo: ThermalDemo::Warn,
             rename_demo: RenameDemo::Edit,
             export_done_demo: ExportDoneDemo::Ready,
+            update_install_demo: UpdateInstallDemo::Installing,
+            share_demo: ShareDemo::Link,
+            archive_demo: ArchiveDemo::Request,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             forget_return: Glance::Home,
@@ -675,6 +707,9 @@ impl OwnerPanel {
             thermal_demo: ThermalDemo::Warn,
             rename_demo: RenameDemo::Edit,
             export_done_demo: ExportDoneDemo::Ready,
+            update_install_demo: UpdateInstallDemo::Installing,
+            share_demo: ShareDemo::Link,
+            archive_demo: ArchiveDemo::Request,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             forget_return: Glance::Home,
@@ -759,6 +794,10 @@ impl OwnerPanel {
             "thermal" => self.thermal(arg),
             "rename" => self.rename(arg),
             "exportdone" => self.export_done(arg),
+            "permission" => self.permission(arg),
+            "updateinstall" => self.update_install(arg),
+            "share" => self.share(arg),
+            "archive" => self.archive(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -914,6 +953,9 @@ impl OwnerPanel {
             thermal_demo: self.thermal_demo,
             rename_demo: self.rename_demo,
             export_done_demo: self.export_done_demo,
+            update_install_demo: self.update_install_demo,
+            share_demo: self.share_demo,
+            archive_demo: self.archive_demo,
             device_name: &self.device_name,
             rename_draft: &self.rename_draft,
             hits: &self.hits,
@@ -1945,6 +1987,83 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn permission(&mut self, _arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.glance = Glance::Permission;
+        Ok(())
+    }
+
+    fn update_install(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::UpdateInstall, matches!(arg, "done" | "ready")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.update_install_demo = match arg {
+            "done" | "ready" => UpdateInstallDemo::Ready,
+            _ => UpdateInstallDemo::Installing,
+        };
+        self.glance = Glance::UpdateInstall;
+        Ok(())
+    }
+
+    fn share(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::Share, arg == "copied") {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.share_demo = if arg == "copied" {
+            ShareDemo::Copied
+        } else {
+            ShareDemo::Link
+        };
+        self.glance = Glance::Share;
+        Ok(())
+    }
+
+    fn archive(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        match arg {
+            "go" => {
+                if self.archive_demo == ArchiveDemo::Confirm {
+                    if self.view().live_capture() {
+                        self.stop()?;
+                    }
+                    if !self.view().live_capture() {
+                        self.archive_demo = ArchiveDemo::Archived;
+                    }
+                }
+            }
+            "ask" | "confirm" => {
+                if self.archive_demo != ArchiveDemo::Archived {
+                    self.archive_demo = ArchiveDemo::Confirm;
+                }
+            }
+            "archived" if !self.view().live_capture() => {
+                self.archive_demo = ArchiveDemo::Archived;
+            }
+            _ if self.archive_demo != ArchiveDemo::Archived => {
+                self.archive_demo = ArchiveDemo::Request;
+            }
+            _ => {}
+        }
+        self.glance = Glance::Archive;
+        Ok(())
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -1959,7 +2078,8 @@ impl OwnerPanel {
 
     fn reject_demo_preview(&mut self, glance: Glance, preview: bool) -> bool {
         // Backup backing/done, Disk freeing/freed, Failed stopped, Sign out signing, Wipe wiping,
-        // Thermal noted/done, Rename renamed/renaming/done, ExportDone saved/done.
+        // Thermal noted/done, Rename renamed/renaming/done, ExportDone saved/done,
+        // UpdateInstall done/ready, Share copied.
         if !preview || !self.view().live_capture() {
             return false;
         }
@@ -2515,6 +2635,13 @@ mod tests {
 
     fn happening_is(html: &str, label: &str) -> bool {
         html.contains(&format!("id=happening>{label}<"))
+    }
+
+    fn permission_line(html: &str) -> &str {
+        html.split_once("<p class=line>")
+            .and_then(|(_, rest)| rest.split_once("</p>"))
+            .map(|(line, _)| line)
+            .unwrap()
     }
 
     fn panel(name: &str) -> (OwnerPanel, PathBuf) {
@@ -6109,6 +6236,542 @@ mod tests {
         assert_eq!(session.view().thermal_demo, ThermalDemo::Warn);
         assert_eq!(session.view().rename_demo, RenameDemo::Edit);
         assert_eq!(session.view().export_done_demo, ExportDoneDemo::Ready);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore15_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore15-plates");
+        let port = 17510;
+        let local = Some("http://127.0.0.1:17510");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/permission", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/permission", "", local, port),
+            html::Status::Redirect
+        );
+        let permission = session.html();
+        assert!(permission.contains("id=surface>permission"));
+        assert!(permission.contains("id=title>Permission revoked"));
+        assert!(permission.contains("id=badge>Idle"));
+        assert!(permission.contains("Screen or input permission was revoked"));
+        assert!(permission.contains("Open settings to restore access"));
+        let permission_actions = &permission[..permission.find("<details class=demo>").unwrap()];
+        assert!(permission_actions.contains("Open settings"));
+        assert!(permission_actions.contains(">Dismiss<"));
+        assert!(!permission_actions.contains(">Pause<"));
+        assert!(!permission_actions.contains(">Stop<"));
+        assert!(!permission.contains("Granted"));
+        assert!(!permission.contains("id=badge>Demo"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/updateinstall", "", local, port),
+            html::Status::Redirect
+        );
+        let installing = session.html();
+        assert!(installing.contains("id=surface>updateinstall"));
+        assert!(installing.contains("id=title>Update installing"));
+        assert!(installing.contains("id=badge>Demo"));
+        assert!(installing.contains("no live updater"));
+        assert!(installing.contains("62%"));
+        let installing_actions = &installing[..installing.find("<details class=demo>").unwrap()];
+        assert!(installing_actions.contains(">Dismiss<"));
+        assert!(installing_actions.contains("action=\"/home\""));
+        assert!(!installing_actions.contains("/updateinstall?q=done"));
+        assert_eq!(installing_actions.matches("class=primary").count(), 1);
+        assert!(!installing_actions.contains(">Done<"));
+        assert!(!installing_actions.contains(">Pause<"));
+        assert!(!installing_actions.contains(">Stop<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/home", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().update_install_demo,
+            UpdateInstallDemo::Installing
+        );
+        assert_eq!(session.view().glance, Glance::Home);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/share", "", local, port),
+            html::Status::Redirect
+        );
+        let share = session.html();
+        assert!(share.contains("id=surface>share"));
+        assert!(share.contains("id=title>Share link"));
+        assert!(share.contains("id=badge>Demo"));
+        assert!(share.contains("https://owner.example/s/8f3k-demo"));
+        assert!(share.contains("no live share API"));
+        assert!(share.contains("no revoke"));
+        let share_actions = &share[..share.find("<details class=demo>").unwrap()];
+        assert!(share_actions.contains(">Copy<"));
+        assert!(share_actions.contains(">Done<"));
+        assert!(!share_actions.contains(">Pause<"));
+        assert!(!share_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "", local, port),
+            html::Status::Redirect
+        );
+        let archive = session.html();
+        assert!(archive.contains("id=surface>archive"));
+        assert!(archive.contains("id=title>Archive session"));
+        assert!(archive.contains("id=badge>Request"));
+        assert!(archive.contains("Move this session out of the active list"));
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Request);
+        let archive_actions = &archive[..archive.find("<details class=demo>").unwrap()];
+        assert!(archive_actions.contains(">Archive<"));
+        assert!(archive_actions.contains(">Cancel<"));
+        assert!(!archive_actions.contains("Archive &amp; stop"));
+        assert!(!archive_actions.contains(">Pause<"));
+        assert!(!archive_actions.contains(">Stop<"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        session.command("updateinstall", "").unwrap();
+        let install_live = session.html();
+        assert!(install_live.contains("id=surface>session"));
+        assert!(install_live.contains("<form method=post action=\"/pause\">"));
+        assert!(install_live.contains("<form method=post action=\"/stop\">"));
+
+        session.command("share", "").unwrap();
+        let share_live = session.html();
+        assert!(share_live.contains("id=surface>session"));
+        assert!(share_live.contains("<form method=post action=\"/pause\">"));
+        assert!(share_live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn permission_keeps_pause_stop() {
+        let (mut session, directory) = panel("explore15-permission");
+        let port = 17511;
+        let local = Some("http://127.0.0.1:17511");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/permission", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>permission"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(live.contains("Screen or input permission was revoked"));
+        assert!(live.contains("Open settings to restore access"));
+        assert!(!permission_line(&live).contains("paused"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(">Pause<"));
+        assert!(live_actions.contains(">Stop<"));
+        assert!(live_actions.contains("Open settings"));
+        assert!(live_actions.contains(">Dismiss<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(live_actions.contains("<form method=post action=\"/session\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn permission_recording_copy_does_not_claim_paused() {
+        let (mut session, directory) = panel("explore15-permission-copy");
+        let port = 17520;
+        let local = Some("http://127.0.0.1:17520");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/permission", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        session.command("record", CANARY).unwrap();
+        let live = session.html();
+        let line = permission_line(&live);
+        assert!(live.contains("id=surface>permission"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(line.contains("Screen or input permission was revoked"));
+        assert!(line.contains("Open settings to restore access"));
+        assert!(!line.contains("paused"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/permission", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let get = session.html();
+        assert!(!permission_line(&get).contains("paused"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn permission_dismiss_does_not_stop() {
+        let (mut session, directory) = panel("explore15-permission-dismiss");
+        let port = 17512;
+        let local = Some("http://127.0.0.1:17512");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/permission", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/permission", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().glance, Glance::Session);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_update_install_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore15-update-mask");
+        let port = 17513;
+        let local = Some("http://127.0.0.1:17513");
+        session.command("updateinstall", "").unwrap();
+        assert_eq!(
+            session.view().update_install_demo,
+            UpdateInstallDemo::Installing
+        );
+        assert_eq!(session.view().glance, Glance::UpdateInstall);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("updateinstall", "done").unwrap();
+        assert_eq!(
+            session.view().update_install_demo,
+            UpdateInstallDemo::Installing
+        );
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>updateinstall"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/updateinstall", "q=done", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(
+            session.view().update_install_demo,
+            UpdateInstallDemo::Installing
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/updateinstall",
+                "q=done",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().update_install_demo,
+            UpdateInstallDemo::Installing
+        );
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_share_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore15-share-mask");
+        let port = 17514;
+        let local = Some("http://127.0.0.1:17514");
+        session.command("share", "").unwrap();
+        assert_eq!(session.view().share_demo, ShareDemo::Link);
+        assert_eq!(session.view().glance, Glance::Share);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("share", "copied").unwrap();
+        assert_eq!(session.view().share_demo, ShareDemo::Link);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>share"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/share", "q=copied", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().share_demo, ShareDemo::Link);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/share", "q=copied", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().share_demo, ShareDemo::Link);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn archive_post_only() {
+        let (mut session, directory) = panel("explore15-archive-post");
+        let port = 17515;
+        let local = Some("http://127.0.0.1:17515");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/archive", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+            assert_eq!(session.view().archive_demo, ArchiveDemo::Request);
+        }
+        let shown = session.html();
+        assert!(shown.contains("id=surface>archive"));
+        assert!(shown.contains("<form method=post action=\"/pause\">"));
+        assert!(shown.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Confirm);
+        assert_eq!(session.view().happening, "Recording");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Pause<"));
+        assert!(confirm_actions.contains(">Stop<"));
+        assert!(confirm_actions.contains("Archive &amp; stop"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_ne!(session.view().happening, "Recording");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Archived);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn archive_cancel_until_confirmed() {
+        let (mut session, directory) = panel("explore15-archive-cancel");
+        let port = 17516;
+        let local = Some("http://127.0.0.1:17516");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Confirm);
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(
+            confirm.contains("Requested ≠ confirmed")
+                || confirm.contains("Requested &ne; confirmed")
+        );
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Archive<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/archive", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/archive", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Archived);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_update_install_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore15-update-mutate");
+        let port = 17517;
+        let local = Some("http://127.0.0.1:17517");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/updateinstall", "q=done", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/updateinstall",
+                "q=done",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().update_install_demo, UpdateInstallDemo::Ready);
+        session.command("updateinstall", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/updateinstall",
+                "q=done",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().update_install_demo, UpdateInstallDemo::Ready);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_share_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore15-share-mutate");
+        let port = 17518;
+        let local = Some("http://127.0.0.1:17518");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/share", "q=copied", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/share", "q=copied", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().share_demo, ShareDemo::Copied);
+        session.command("share", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/share", "q=copied", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().share_demo, ShareDemo::Copied);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_explore15_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore15-get-stop");
+        let port = 17519;
+        let local = Some("http://127.0.0.1:17519");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for route in ["/permission", "/updateinstall", "/share", "/archive"] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+                assert_eq!(session.view().archive_demo, ArchiveDemo::Request, "{route}");
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+        assert_eq!(
+            session.view().update_install_demo,
+            UpdateInstallDemo::Installing
+        );
+        assert_eq!(session.view().share_demo, ShareDemo::Link);
+        assert_eq!(session.view().archive_demo, ArchiveDemo::Request);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }

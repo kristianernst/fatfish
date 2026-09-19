@@ -5,12 +5,12 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    A11yDemo, AboutDemo, AccountDemo, BackupDemo, ContactDemo, CrashDemo, DeniedDemo,
+    A11yDemo, AboutDemo, AccountDemo, ArchiveDemo, BackupDemo, ContactDemo, CrashDemo, DeniedDemo,
     DiagnosticsDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo, FailedDemo, FeedbackDemo,
     Glance, HelpDemo, HistoryDemo, JournalDemo, MicDemo, MigrateDemo, NotifyDemo, OfflineKind,
-    PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RenameDemo, SearchDemo, ShortcutsDemo,
-    SignOutDemo, SuspendDemo, SyncDemo, ThermalDemo, UpdateDemo, View, WelcomeDemo, WhatsNewDemo,
-    WipeDemo,
+    PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RenameDemo, SearchDemo, ShareDemo,
+    ShortcutsDemo, SignOutDemo, SuspendDemo, SyncDemo, ThermalDemo, UpdateDemo, UpdateInstallDemo,
+    View, WelcomeDemo, WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -88,6 +88,8 @@ kbd{display:inline-flex;min-width:1.5rem;justify-content:center;border:1px solid
 .box .ph{color:var(--muted)}
 .field{width:100%;height:40px;margin:16px 0 0;padding:0 12px;border:1px solid var(--border);border-radius:12px;background:var(--input);color:var(--ink);font:13px/20px inherit;outline:none}
 .field:disabled{opacity:.7}
+.bar{height:6px;margin:16px 0 0;border-radius:999px;background:var(--input);overflow:hidden}
+.bar i{display:block;height:100%;width:62%;border-radius:999px;background:var(--primary)}
 ";
 
 const NOTES: &str = "<span class=note aria-hidden=true></span>";
@@ -213,6 +215,10 @@ enum Screen {
     Thermal,
     Rename,
     ExportDone,
+    Permission,
+    UpdateInstall,
+    Share,
+    Archive,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -270,6 +276,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::Rename {
         return Screen::Rename;
     }
+    if view.glance == Glance::Permission {
+        return Screen::Permission;
+    }
+    if view.glance == Glance::Archive {
+        return Screen::Archive;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -323,6 +335,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Thermal => Screen::Thermal,
         Glance::Rename => Screen::Rename,
         Glance::ExportDone => Screen::ExportDone,
+        Glance::Permission => Screen::Permission,
+        Glance::UpdateInstall => Screen::UpdateInstall,
+        Glance::Share => Screen::Share,
+        Glance::Archive => Screen::Archive,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -459,6 +475,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Thermal => thermal_plate(view),
         Screen::Rename => rename_plate(view),
         Screen::ExportDone => export_done_plate(view),
+        Screen::Permission => permission_plate(view),
+        Screen::UpdateInstall => update_install_plate(view),
+        Screen::Share => share_plate(view),
+        Screen::Archive => archive_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -1479,6 +1499,92 @@ fn export_done_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'st
     )
 }
 
+fn permission_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.live_capture() {
+        (
+            "Permission revoked",
+            "Recording",
+            Tone::Warn,
+            if view.happening == "Paused" {
+                "Screen or input permission was revoked. Capture paused until access returns."
+            } else {
+                "Screen or input permission was revoked. Open settings to restore access."
+            },
+        )
+    } else {
+        (
+            "Permission revoked",
+            "Idle",
+            Tone::Muted,
+            "Screen or input permission was revoked. Open settings to restore access.",
+        )
+    }
+}
+
+fn update_install_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.update_install_demo == UpdateInstallDemo::Ready {
+        (
+            "Update installing",
+            "Ready · Demo",
+            Tone::Ok,
+            "Install finished. Restart when you are ready to use the new build. Demo fiction — no live updater.",
+        )
+    } else {
+        (
+            "Update installing",
+            "Demo",
+            Tone::Muted,
+            "Downloading and verifying the new build. Owner stays idle until this finishes. Demo fiction — no live updater.",
+        )
+    }
+}
+
+fn share_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    (
+        "Share link",
+        if view.share_demo == ShareDemo::Copied {
+            "Copied · Demo"
+        } else {
+            "Demo"
+        },
+        if view.share_demo == ShareDemo::Copied {
+            Tone::Ok
+        } else {
+            Tone::Muted
+        },
+        "Example link only. Demo fiction — no live share API, no revoke.",
+    )
+}
+
+fn archive_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.archive_demo {
+        ArchiveDemo::Archived if !view.live_capture() => (
+            "Archive session",
+            "Archived",
+            Tone::Ok,
+            "Session moved to Archived. Active list is updated.",
+        ),
+        ArchiveDemo::Confirm if !view.live_capture() => (
+            "Archive session",
+            "Confirm",
+            Tone::Danger,
+            "Archive this session? Requested ≠ confirmed until you confirm.",
+        ),
+        _ if view.live_capture() => (
+            "Archive session",
+            "Recording",
+            Tone::Warn,
+            "Archiving stops capture, then moves this session out of the active list.",
+        ),
+        _ => (
+            "Archive session",
+            "Request",
+            Tone::Muted,
+            "Move this session out of the active list. You can open it later from Archived.",
+        ),
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -1983,6 +2089,19 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             return;
         }
         Screen::ExportDone => return,
+        Screen::Permission => return,
+        Screen::UpdateInstall => {
+            if view.update_install_demo == UpdateInstallDemo::Installing {
+                page.push_str("<div class=bar role=progressbar aria-valuemin=0 aria-valuemax=100 aria-valuenow=62 aria-label=\"Update progress\"><i></i></div>");
+                page.push_str("<p class=line>62% · about a minute left · Demo</p>");
+            }
+            return;
+        }
+        Screen::Share => {
+            page.push_str("<div class=box title=\"https://owner.example/s/8f3k-demo\">https://owner.example/s/8f3k-demo</div>");
+            return;
+        }
+        Screen::Archive => return,
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -2585,6 +2704,73 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::Permission => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                action(page, "/settings", "Open settings", true, "quiet");
+                action(page, "/session", "Dismiss", true, "quiet");
+            } else {
+                action(page, "/settings", "Open settings", true, "primary");
+                action(page, "/home", "Dismiss", true, "quiet");
+            }
+        }
+        Screen::UpdateInstall => {
+            if view.update_install_demo == UpdateInstallDemo::Ready {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+            }
+            paused_stop(view, page);
+        }
+        Screen::Share => {
+            action(
+                page,
+                "/share?q=copied",
+                if view.share_demo == ShareDemo::Copied {
+                    "Copied"
+                } else {
+                    "Copy"
+                },
+                true,
+                "primary",
+            );
+            action(page, "/home", "Done", true, "quiet");
+            paused_stop(view, page);
+        }
+        Screen::Archive => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.archive_demo {
+                ArchiveDemo::Archived if !view.live_capture() => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                ArchiveDemo::Confirm => {
+                    if view.live_capture() {
+                        action(page, "/archive?q=go", "Archive &amp; stop", true, "danger");
+                    } else {
+                        action(page, "/archive?q=go", "Archive", true, "danger");
+                    }
+                    action(page, "/archive", "Cancel", true, "quiet");
+                }
+                _ => {
+                    action(page, "/archive?q=ask", "Archive", true, "danger");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::ExportDone => {
             action(page, "/home", "Done", true, "primary");
             paused_stop(view, page);
@@ -2738,6 +2924,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/thermal", "Thermal warn Demo", true, "");
             action(page, "/rename", "Rename device", !view.closed, "");
             action(page, "/exportdone", "Export complete Demo", true, "");
+            action(page, "/permission", "Permission revoked", !view.closed, "");
+            action(page, "/updateinstall", "Update installing Demo", true, "");
+            action(page, "/share", "Share link Demo", true, "");
+            action(page, "/archive", "Archive session", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -2786,6 +2976,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Thermal
         | Screen::Rename
         | Screen::ExportDone
+        | Screen::Permission
+        | Screen::UpdateInstall
+        | Screen::Share
+        | Screen::Archive
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -3030,6 +3224,28 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/exportdone", "Ready", true, "");
                     action(page, "/exportdone?q=saved", "Saved", true, "");
                 }
+                Screen::Permission => {
+                    if !view.live_capture() {
+                        action(page, "/permission", "Idle", true, "");
+                    }
+                    action(page, "/permission", "Recording", true, "");
+                }
+                Screen::UpdateInstall => {
+                    action(page, "/updateinstall", "Installing", true, "");
+                    action(page, "/updateinstall?q=done", "Ready", true, "");
+                }
+                Screen::Share => {
+                    action(page, "/share", "Link", true, "");
+                    action(page, "/share?q=copied", "Copied", true, "");
+                }
+                Screen::Archive => {
+                    if !view.live_capture() {
+                        action(page, "/archive", "Request", true, "");
+                        action(page, "/archive?q=ask", "Confirm", true, "");
+                    }
+                    action(page, "/archive", "Recording", true, "");
+                    action(page, "/archive?q=archived", "Archived", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -3174,6 +3390,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Thermal => "thermal",
         Screen::Rename => "rename",
         Screen::ExportDone => "exportdone",
+        Screen::Permission => "permission",
+        Screen::UpdateInstall => "updateinstall",
+        Screen::Share => "share",
+        Screen::Archive => "archive",
     });
     page.push_str("</span>");
 }
@@ -3959,6 +4179,10 @@ pub(crate) fn dispatch(
             | "/thermal"
             | "/rename"
             | "/exportdone"
+            | "/permission"
+            | "/updateinstall"
+            | "/share"
+            | "/archive"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -4098,6 +4322,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/suspend"
             | "/wipe"
             | "/rename"
+            | "/archive"
     )
 }
 
@@ -4116,6 +4341,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/display"
                 | "/thermal"
                 | "/exportdone"
+                | "/permission"
+                | "/updateinstall"
+                | "/share"
+                | "/archive"
         )
 }
 
@@ -4167,6 +4396,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/thermal"
             | "/rename"
             | "/exportdone"
+            | "/permission"
+            | "/updateinstall"
+            | "/share"
+            | "/archive"
     ) {
         return String::new();
     }
@@ -4317,6 +4550,18 @@ mod tests {
         assert_eq!(routed_arg("POST", "/rename", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/rename", "q=Desk+Mac"), "Desk Mac");
         assert_eq!(routed_arg("POST", "/exportdone", "q=saved"), "saved");
+        assert_eq!(routed_arg("GET", "/permission", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/updateinstall", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/updateinstall", "q=done"), "");
+        assert_eq!(routed_arg("GET", "/share", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/share", "q=copied"), "");
+        assert_eq!(routed_arg("GET", "/archive", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/archive", "q=ask"), "");
+        assert_eq!(routed_arg("POST", "/permission", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/updateinstall", "q=done"), "done");
+        assert_eq!(routed_arg("POST", "/share", "q=copied"), "copied");
+        assert_eq!(routed_arg("POST", "/archive", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/archive", "q=ask"), "ask");
     }
 
     #[test]
