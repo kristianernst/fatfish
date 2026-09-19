@@ -2637,6 +2637,13 @@ mod tests {
         html.contains(&format!("id=happening>{label}<"))
     }
 
+    fn permission_line(html: &str) -> &str {
+        html.split_once("<p class=line>")
+            .and_then(|(_, rest)| rest.split_once("</p>"))
+            .map(|(line, _)| line)
+            .unwrap()
+    }
+
     fn panel(name: &str) -> (OwnerPanel, PathBuf) {
         let cipher = VerifiedCipher::test_fixture().unwrap();
         let directory = temp(name);
@@ -6364,6 +6371,8 @@ mod tests {
         assert!(live.contains("id=surface>permission"));
         assert!(live.contains("id=badge>Recording"));
         assert!(live.contains("Screen or input permission was revoked"));
+        assert!(live.contains("Open settings to restore access"));
+        assert!(!permission_line(&live).contains("paused"));
         let live_actions = &live[..live.find("<details class=demo>").unwrap()];
         assert!(live_actions.contains(">Pause<"));
         assert!(live_actions.contains(">Stop<"));
@@ -6372,6 +6381,40 @@ mod tests {
         assert!(live_actions.contains("<form method=post action=\"/pause\">"));
         assert!(live_actions.contains("<form method=post action=\"/stop\">"));
         assert!(live_actions.contains("<form method=post action=\"/session\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn permission_recording_copy_does_not_claim_paused() {
+        let (mut session, directory) = panel("explore15-permission-copy");
+        let port = 17520;
+        let local = Some("http://127.0.0.1:17520");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/permission", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        session.command("record", CANARY).unwrap();
+        let live = session.html();
+        let line = permission_line(&live);
+        assert!(live.contains("id=surface>permission"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(line.contains("Screen or input permission was revoked"));
+        assert!(line.contains("Open settings to restore access"));
+        assert!(!line.contains("paused"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/permission", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let get = session.html();
+        assert!(!permission_line(&get).contains("paused"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }

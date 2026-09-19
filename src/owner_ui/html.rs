@@ -1505,7 +1505,11 @@ fn permission_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'sta
             "Permission revoked",
             "Recording",
             Tone::Warn,
-            "Screen or input permission was revoked. Capture paused until access returns.",
+            if view.happening == "Paused" {
+                "Screen or input permission was revoked. Capture paused until access returns."
+            } else {
+                "Screen or input permission was revoked. Open settings to restore access."
+            },
         )
     } else {
         (
