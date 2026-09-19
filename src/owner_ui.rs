@@ -4573,7 +4573,14 @@ mod tests {
 
         for q in ["resume", "again", "resumed", "started"] {
             assert_eq!(
-                html::dispatch(&mut session, "GET", "/crash", &format!("q={q}"), local, port),
+                html::dispatch(
+                    &mut session,
+                    "GET",
+                    "/crash",
+                    &format!("q={q}"),
+                    local,
+                    port
+                ),
                 html::Status::Ok
             );
             assert_eq!(session.view().happening, "Idle");
