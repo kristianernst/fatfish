@@ -59,6 +59,10 @@ pub(crate) enum Glance {
     Export,
     Cache,
     Notify,
+    Interrupted,
+    Unenroll,
+    Battery,
+    Releases,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -437,6 +441,10 @@ impl OwnerPanel {
             "export" => self.export(arg),
             "cache" => self.cache(arg),
             "notify" => self.notify(arg),
+            "interrupt" => self.interrupt(arg),
+            "unenroll" => self.unenroll(arg),
+            "battery" => self.battery(),
+            "releases" => self.releases(),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -1069,6 +1077,51 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn interrupt(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if arg == "go" && self.view().live_capture() {
+            self.stop()?;
+        }
+        self.glance = Glance::Interrupted;
+        Ok(())
+    }
+
+    fn unenroll(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if arg == "go" {
+            if self.view().live_capture() {
+                self.stop()?;
+            }
+            if self.view().live_capture() {
+                self.glance = Glance::Unenroll;
+                return Ok(());
+            }
+            self.revoke()?;
+        }
+        self.glance = Glance::Unenroll;
+        Ok(())
+    }
+
+    fn battery(&mut self) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.glance = Glance::Battery;
+        Ok(())
+    }
+
+    fn releases(&mut self) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.glance = Glance::Releases;
+        Ok(())
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -1180,6 +1233,14 @@ impl OwnerPanel {
         write("33-empty-search.html", &session)?;
         session.command("restart", "")?;
         write("34-restart-idle.html", &session)?;
+        session.command("releases", "")?;
+        write("36-releases-empty.html", &session)?;
+        session.command("battery", "")?;
+        write("37-battery-idle.html", &session)?;
+        session.command("unenroll", "")?;
+        write("38-unenroll-idle.html", &session)?;
+        session.command("interrupt", "")?;
+        write("39-interrupt-idle.html", &session)?;
         session.command("home", "")?;
         let idle_separated = session.view().permitted == "none"
             && session.view().happening == "Idle"
@@ -1224,6 +1285,10 @@ impl OwnerPanel {
         write("03-recording.html", &session)?;
         session.command("quit", "")?;
         write("30-quit-recording.html", &session)?;
+        session.command("battery", "")?;
+        write("40-battery-recording.html", &session)?;
+        session.command("unenroll", "")?;
+        write("41-unenroll-recording.html", &session)?;
         session.command("session", "")?;
         session.command("restart", "")?;
         write("35-restart-recording.html", &session)?;
@@ -1569,6 +1634,12 @@ mod tests {
                 "33-empty-search.html",
                 "34-restart-idle.html",
                 "35-restart-recording.html",
+                "36-releases-empty.html",
+                "37-battery-idle.html",
+                "38-unenroll-idle.html",
+                "39-interrupt-idle.html",
+                "40-battery-recording.html",
+                "41-unenroll-recording.html",
             ] {
                 let _ = fs::copy(html.join(name), out.join(name));
             }
@@ -2478,6 +2549,244 @@ mod tests {
         assert!(shown.contains("Capture will stop before Owner clears cache"));
         assert!(shown.contains("Clear &amp; stop") || shown.contains("Clear & stop"));
         assert!(!shown.contains("Clearing…"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore11_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore11-plates");
+        let port = 17473;
+        let local = Some("http://127.0.0.1:17473");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/releases", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/releases", "", local, port),
+            html::Status::Redirect
+        );
+        let releases = session.html();
+        assert!(releases.contains("id=surface>releases"));
+        assert!(releases.contains("id=title>Release notes"));
+        assert!(releases.contains("Empty · Demo"));
+        assert!(releases.contains("No release notes yet"));
+        assert!(releases.contains("not What's new with content"));
+        assert!(releases.contains("Nothing here yet"));
+        assert!(!releases.contains("id=title>What's new"));
+        assert!(!releases.contains("0.1.1") && !releases.contains("~12 MB"));
+        let releases_actions = &releases[..releases.find("<details class=demo>").unwrap()];
+        assert!(releases_actions.contains(">Done<"));
+        assert!(releases_actions.contains("class=primary"));
+        assert_eq!(releases_actions.matches("class=primary").count(), 1);
+        assert!(!releases_actions.contains(">Close<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/battery", "", local, port),
+            html::Status::Redirect
+        );
+        let battery = session.html();
+        assert!(battery.contains("id=surface>battery"));
+        assert!(battery.contains("id=title>Low battery"));
+        assert!(battery.contains("Low · Demo"));
+        assert!(battery.contains("Pause recommended"));
+        assert!(battery.contains("Linux-friendly fiction"));
+        assert!(battery.contains("Enroll"));
+        assert!(battery.contains("Unchanged"));
+        let battery_actions = &battery[..battery.find("<details class=demo>").unwrap()];
+        assert!(battery_actions.contains("Pause recommended"));
+        assert!(battery_actions.contains(">Dismiss<"));
+        assert!(!battery_actions.contains(">Pause<"));
+        assert!(!battery_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/unenroll", "", local, port),
+            html::Status::Redirect
+        );
+        let unenroll = session.html();
+        assert!(unenroll.contains("id=surface>unenroll"));
+        assert!(unenroll.contains("id=title>Unenroll Notes?"));
+        assert!(unenroll.contains("id=badge>Confirm"));
+        assert!(
+            unenroll.contains("Requested ≠ confirmed")
+                || unenroll.contains("Requested &ne; confirmed")
+        );
+        assert!(unenroll.contains("Journal stays unless you Forget"));
+        assert!(unenroll.contains("Design only · not granted"));
+        assert!(unenroll.contains(">Unenroll<"));
+        assert!(!unenroll.contains("Unenroll &amp; stop") && !unenroll.contains("Unenroll & stop"));
+        assert!(
+            !unenroll.contains("enrollment was cleared")
+                && !unenroll.contains("Enrollment cleared")
+        );
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/interrupt", "", local, port),
+            html::Status::Redirect
+        );
+        let interrupted = session.html();
+        assert!(interrupted.contains("id=surface>interrupted"));
+        assert!(interrupted.contains("id=title>Recording interrupted"));
+        assert!(interrupted.contains("id=badge>Interrupted"));
+        assert!(interrupted.contains("Capture stopped unexpectedly"));
+        assert!(interrupted.contains("enrollment was not cleared"));
+        assert!(interrupted.contains("Partials may remain"));
+        assert!(interrupted.contains("Unchanged"));
+        assert!(
+            !interrupted.contains("enroll cleared") && !interrupted.contains("Enrollment cleared")
+        );
+        assert!(!session.view().closed);
+        let interrupted_actions = &interrupted[..interrupted.find("<details class=demo>").unwrap()];
+        assert!(interrupted_actions.contains(">Resume<"));
+        assert!(interrupted_actions.contains("Start again"));
+        assert!(interrupted_actions.contains(">Stop<"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().permitted, "Notes");
+
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/unenroll", "q=go", evil, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(!session.view().stop_completed);
+        let sneak = session.html();
+        assert!(sneak.contains("id=surface>unenroll"));
+        assert!(sneak.contains("id=badge>Recording"));
+        assert!(sneak.contains("Capture will stop before Notes unenrolls"));
+        assert!(sneak.contains("Unenroll &amp; stop") || sneak.contains("Unenroll & stop"));
+        assert!(!sneak.contains("id=badge>Requested"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/interrupt", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(session.html().contains("id=surface>session"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/stop", "", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/unenroll", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().permitted, "Notes");
+
+        session.command("session", "").unwrap();
+        session.command("releases", "").unwrap();
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/battery", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        let live_battery = session.html();
+        assert!(live_battery.contains("id=surface>battery"));
+        let live_battery_actions =
+            &live_battery[..live_battery.find("<details class=demo>").unwrap()];
+        assert!(live_battery_actions.contains("Pause recommended"));
+        assert!(live_battery_actions.contains(">Pause<"));
+        assert!(live_battery_actions.contains(">Stop<"));
+        assert!(live_battery_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_battery_actions.contains("<form method=post action=\"/stop\">"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/unenroll", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().permitted, "Notes");
+        let live = session.html();
+        assert!(live.contains("id=surface>unenroll"));
+        assert!(live.contains("Capture will stop before Notes unenrolls"));
+        assert!(live.contains("Unenroll &amp; stop") || live.contains("Unenroll & stop"));
+        assert!(!live.contains("enrollment was cleared"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(!live_actions.contains(">Unenroll<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        let back = session.html();
+        assert!(back.contains("id=surface>session"));
+        assert!(back.contains("<form method=post action=\"/pause\">"));
+        assert!(back.contains("<form method=post action=\"/stop\">"));
+
+        session.command("unenroll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/unenroll", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().permitted, "revoked");
+        assert!(session.view().revoke_unacked);
+        let requested = session.html();
+        assert!(requested.contains("id=surface>unenroll"));
+        assert!(requested.contains("Requested"));
+        assert!(requested.contains("Journal stays unless you Forget"));
+        assert!(
+            !requested.contains("journal forgotten") && !requested.contains("Journal forgotten")
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_destructive_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore11-get-stop");
+        let port = 17472;
+        let local = Some("http://127.0.0.1:17472");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for (route, query) in [
+            ("/unenroll", "q=go"),
+            ("/interrupt", "q=go"),
+            ("/restart", "q=go"),
+            ("/stop", ""),
+        ] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", route, query, local, port),
+                html::Status::Ok,
+                "{route}"
+            );
+            assert_eq!(session.view().happening, "Recording", "{route}");
+            assert!(!session.view().stop_completed, "{route}");
+            assert_eq!(session.view().permitted, "Notes", "{route}");
+        }
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/interrupt", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert!(session.view().stop_completed);
+        assert_ne!(session.view().happening, "Recording");
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(!session.view().closed);
+        let stopped = session.html();
+        assert!(stopped.contains("id=surface>interrupted"));
+        assert!(stopped.contains("enrollment was not cleared"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }

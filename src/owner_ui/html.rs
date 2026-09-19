@@ -174,6 +174,10 @@ enum Screen {
     Export,
     Cache,
     Notify,
+    Interrupted,
+    Unenroll,
+    Battery,
+    Releases,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -188,6 +192,15 @@ fn screen(view: &View<'_>) -> Screen {
     }
     if view.glance == Glance::Cache {
         return Screen::Cache;
+    }
+    if view.glance == Glance::Unenroll {
+        return Screen::Unenroll;
+    }
+    if view.glance == Glance::Battery {
+        return Screen::Battery;
+    }
+    if view.glance == Glance::Interrupted && !view.live_capture() && !view.closed {
+        return Screen::Interrupted;
     }
     if view.closed || view.live_capture() {
         return Screen::Session;
@@ -214,6 +227,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Export => Screen::Export,
         Glance::Cache => Screen::Cache,
         Glance::Notify => Screen::Notify,
+        Glance::Interrupted => Screen::Interrupted,
+        Glance::Unenroll => Screen::Unenroll,
+        Glance::Battery => Screen::Battery,
+        Glance::Releases => Screen::Releases,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -307,7 +324,51 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Export => export_plate(view),
         Screen::Cache => cache_plate(view),
         Screen::Notify => notify_plate(view),
+        Screen::Interrupted => (
+            "Recording interrupted",
+            "Interrupted",
+            Tone::Danger,
+            "Capture stopped unexpectedly. Resume or start again. Partial journal entries may remain — enrollment was not cleared.",
+        ),
+        Screen::Unenroll => unenroll_plate(view),
+        Screen::Battery => (
+            "Low battery",
+            "Low · Demo",
+            Tone::Warn,
+            "Battery is low · Demo. Pause recommended so Notes can finish writing. Linux-friendly fiction.",
+        ),
+        Screen::Releases => (
+            "Release notes",
+            "Empty · Demo",
+            Tone::Muted,
+            "No release notes yet. Demo fiction — not What's new with content.",
+        ),
         Screen::Session => session_plate(view),
+    }
+}
+
+fn unenroll_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.revoke_unacked {
+        (
+            "Unenroll Notes?",
+            "Requested",
+            Tone::Warn,
+            "Requested ≠ confirmed. Waiting for Notes to clear. Journal stays unless you Forget.",
+        )
+    } else if view.live_capture() {
+        (
+            "Unenroll Notes?",
+            "Recording",
+            Tone::Warn,
+            "Capture will stop before Notes unenrolls.",
+        )
+    } else {
+        (
+            "Unenroll Notes?",
+            "Confirm",
+            Tone::Muted,
+            "Unenroll Notes? Requested ≠ confirmed. Journal stays unless you Forget.",
+        )
     }
 }
 
@@ -967,6 +1028,41 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             notify_body(view, page);
             return;
         }
+        Screen::Interrupted => {
+            kv(page, "Recorder", "Stopped unexpectedly");
+            kv(page, "Journal", "Partials may remain");
+            kv(page, "Enroll", "Unchanged");
+            return;
+        }
+        Screen::Unenroll => {
+            if view.live_capture() && !view.revoke_unacked {
+                page.push_str(
+                    "<p class=line>Recording active · capture stops before unenroll.</p>",
+                );
+            }
+            unenroll_body(page);
+            return;
+        }
+        Screen::Battery => {
+            kv(page, "Battery", "Low · Demo");
+            kv(
+                page,
+                "Capture",
+                if view.live_capture() {
+                    "Recording · Demo"
+                } else {
+                    "Idle or at risk"
+                },
+            );
+            kv(page, "Enroll", "Unchanged");
+            return;
+        }
+        Screen::Releases => {
+            page.push_str(
+                "<div class=empty><b>Nothing here yet</b><br>When notes land, they'll show here. Demo only.</div>",
+            );
+            return;
+        }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -1213,6 +1309,44 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/home", "Done", true, "primary");
             paused_stop(view, page);
         }
+        Screen::Interrupted => {
+            action(page, "/start", "Resume", enrolled, "primary");
+            action(page, "/start", "Start again", enrolled, "quiet");
+            action(page, "/stop", "Stop", !view.closed, "quiet");
+        }
+        Screen::Unenroll => {
+            if view.revoke_unacked {
+                action(page, "/poll", "Waiting…", false, "warn");
+            } else if view.live_capture() {
+                action(
+                    page,
+                    "/unenroll?q=go",
+                    "Unenroll &amp; stop",
+                    true,
+                    "danger",
+                );
+                action(page, "/session", "Cancel", true, "quiet");
+            } else {
+                action(page, "/unenroll?q=go", "Unenroll", true, "danger");
+                action(page, "/home", "Cancel", true, "quiet");
+            }
+        }
+        Screen::Battery => {
+            action(page, "/pause", "Pause recommended", true, "primary");
+            action(
+                page,
+                if view.live_capture() {
+                    "/session"
+                } else {
+                    "/home"
+                },
+                "Dismiss",
+                true,
+                "quiet",
+            );
+            recording_controls(view, page);
+        }
+        Screen::Releases => action(page, "/home", "Done", true, "primary"),
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -1334,6 +1468,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/export", "Export Demo", true, "");
             action(page, "/notify", "Notification prefs", true, "");
             action(page, "/cache", "Clear cache", !view.closed, "");
+            action(page, "/interrupt", "Interrupted", true, "");
+            action(page, "/unenroll", "Unenroll Notes", true, "");
+            action(page, "/battery", "Low battery", true, "");
+            action(page, "/releases", "Release notes", true, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -1354,6 +1492,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Export
         | Screen::Notify
         | Screen::Cache
+        | Screen::Interrupted
+        | Screen::Unenroll
+        | Screen::Battery
+        | Screen::Releases
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -1435,6 +1577,24 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                         action(page, "/cache?q=go", "Clearing…", true, "");
                     }
                 }
+                Screen::Interrupted => {
+                    if !view.live_capture() {
+                        action(page, "/interrupt", "Idle", true, "");
+                    }
+                    if view.live_capture() {
+                        action(page, "/interrupt?q=go", "Simulate", true, "");
+                    }
+                }
+                Screen::Unenroll => {
+                    if !view.revoke_unacked {
+                        action(page, "/unenroll", "Confirm", true, "");
+                    }
+                    if view.revoke_unacked {
+                        action(page, "/poll", "Ack", true, "");
+                    }
+                }
+                Screen::Battery => action(page, "/battery", "Low", true, ""),
+                Screen::Releases => action(page, "/releases", "Empty", true, ""),
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -1551,6 +1711,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Export => "export",
         Screen::Cache => "cache",
         Screen::Notify => "notify",
+        Screen::Interrupted => "interrupted",
+        Screen::Unenroll => "unenroll",
+        Screen::Battery => "battery",
+        Screen::Releases => "releases",
     });
     page.push_str("</span>");
 }
@@ -1884,6 +2048,22 @@ fn paused_stop(view: &View<'_>, page: &mut String) {
     }
 }
 
+fn recording_controls(view: &View<'_>, page: &mut String) {
+    if matches!(view.happening, "Recording" | "Pause failed") {
+        action(page, "/pause", "Pause", true, "quiet");
+        action(page, "/stop", "Stop", !view.stop_completed, "danger");
+    }
+}
+
+fn unenroll_body(page: &mut String) {
+    page.push_str("<div class=src>");
+    page.push_str(NOTES);
+    page.push_str("<span>Notes<small>Enrolled</small></span></div>");
+    page.push_str("<div class=\"src dim\">");
+    page.push_str("<span class=chrome aria-hidden=true></span>");
+    page.push_str("<span>Chrome<small>Design only · not granted</small></span></div>");
+}
+
 fn sources_body(enrolled: bool, source: &str, page: &mut String) {
     if !enrolled {
         page.push_str("<p class=line>Enroll Notes to begin a session.</p>");
@@ -2077,6 +2257,10 @@ pub(crate) fn dispatch(
             | "/export"
             | "/cache"
             | "/notify"
+            | "/interrupt"
+            | "/unenroll"
+            | "/battery"
+            | "/releases"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -2111,7 +2295,10 @@ fn form_q(query: &str) -> String {
 }
 
 fn execute_on_go(route: &str) -> bool {
-    matches!(route, "/cache" | "/restart" | "/backup" | "/disk")
+    matches!(
+        route,
+        "/cache" | "/restart" | "/backup" | "/disk" | "/interrupt" | "/unenroll"
+    )
 }
 
 fn routed_arg(method: &str, route: &str, query: &str) -> String {
@@ -2138,6 +2325,8 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/notify"
             | "/backup"
             | "/disk"
+            | "/interrupt"
+            | "/unenroll"
     ) {
         return String::new();
     }
@@ -2213,10 +2402,14 @@ mod tests {
         assert_eq!(routed_arg("GET", "/restart", "q=go"), "");
         assert_eq!(routed_arg("GET", "/backup", "q=go"), "");
         assert_eq!(routed_arg("GET", "/disk", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/interrupt", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/unenroll", "q=go"), "");
         assert_eq!(routed_arg("POST", "/cache", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/restart", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/backup", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/disk", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/interrupt", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/unenroll", "q=go"), "go");
         assert_eq!(routed_arg("GET", "/sync", "q=syncing"), "syncing");
         assert_eq!(routed_arg("GET", "/search", "q=empty"), "empty");
     }
