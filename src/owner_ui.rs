@@ -11316,6 +11316,113 @@ mod tests {
     }
 
     #[test]
+    fn explore21_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore21-plates");
+        let port = 17614;
+        let local = Some("http://127.0.0.1:17614");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/scale", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/scale", "", local, port),
+            html::Status::Redirect
+        );
+        let scale = session.html();
+        assert!(scale.contains("id=surface>scale"));
+        assert!(scale.contains("id=title>Scale changed"));
+        assert!(scale.contains("id=badge>Idle"));
+        assert!(scale.contains("System display scale or DPI changed"));
+        assert!(scale.contains("restart fatfish"));
+        assert!(!scale.contains("id=badge>Demo"));
+        assert!(!permission_line(&scale).contains("paused"));
+        assert!(!permission_line(&scale).contains("restored"));
+        let scale_actions = &scale[..scale.find("<details class=demo>").unwrap()];
+        assert!(scale_actions.contains(">Acknowledge<"));
+        assert!(!scale_actions.contains(">Pause<"));
+        assert!(!scale_actions.contains(">Stop<"));
+        assert!(!scale_actions.contains("Keep capturing"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/bluetooth", "", local, port),
+            html::Status::Redirect
+        );
+        let bluetooth = session.html();
+        assert!(bluetooth.contains("id=surface>bluetooth"));
+        assert!(bluetooth.contains("id=title>Bluetooth audio"));
+        assert!(bluetooth.contains("id=badge>Demo"));
+        assert!(bluetooth.contains("Bluetooth headset"));
+        assert!(bluetooth.contains("fiction only"));
+        let bluetooth_actions = &bluetooth[..bluetooth.find("<details class=demo>").unwrap()];
+        assert!(bluetooth_actions.contains(">Dismiss<"));
+        assert!(bluetooth_actions.contains("Switch device"));
+        assert!(bluetooth_actions.contains("action=\"/bluetooth?q=switched\""));
+        assert_eq!(bluetooth_actions.matches("class=primary").count(), 1);
+        assert!(!bluetooth_actions.contains(">Pause<"));
+        assert!(!bluetooth_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/extdisplay", "", local, port),
+            html::Status::Redirect
+        );
+        let ext = session.html();
+        assert!(ext.contains("id=surface>extdisplay"));
+        assert!(ext.contains("id=title>External display"));
+        assert!(ext.contains("id=badge>Demo"));
+        assert!(ext.contains("external monitor"));
+        assert!(ext.contains("navigation fiction only"));
+        assert!(!ext.contains("id=title>Display changed"));
+        let ext_actions = &ext[..ext.find("<details class=demo>").unwrap()];
+        assert!(ext_actions.contains(">Dismiss<"));
+        assert!(ext_actions.contains("Arrange displays"));
+        assert!(ext_actions.contains("action=\"/settings\""));
+        assert_eq!(ext_actions.matches("class=primary").count(), 1);
+        assert!(!ext_actions.contains(">Pause<"));
+        assert!(!ext_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "", local, port),
+            html::Status::Redirect
+        );
+        let pause_all = session.html();
+        assert!(pause_all.contains("id=surface>pauseall"));
+        assert!(pause_all.contains("id=title>Pause all"));
+        assert!(pause_all.contains("id=badge>Request"));
+        assert!(pause_all.contains("Capture only"));
+        assert!(pause_all.contains("enroll and journal stay"));
+        assert_eq!(session.view().pause_all_demo, PauseAllDemo::Request);
+        let pause_actions = &pause_all[..pause_all.find("<details class=demo>").unwrap()];
+        assert!(pause_actions.contains(">Pause all<"));
+        assert!(pause_actions.contains(">Cancel<"));
+        assert!(!pause_actions.contains(">Pause<"));
+        assert!(!pause_actions.contains(">Stop<"));
+        assert!(!pause_actions.contains("Wipe"));
+        assert!(!pause_actions.contains("Unenroll"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        session.command("bluetooth", "").unwrap();
+        let bluetooth_live = session.html();
+        assert!(bluetooth_live.contains("id=surface>session"));
+        assert!(bluetooth_live.contains("<form method=post action=\"/pause\">"));
+        assert!(bluetooth_live.contains("<form method=post action=\"/stop\">"));
+
+        session.command("extdisplay", "").unwrap();
+        let ext_live = session.html();
+        assert!(ext_live.contains("id=surface>session"));
+        assert!(ext_live.contains("<form method=post action=\"/pause\">"));
+        assert!(ext_live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn scale_keeps_pause_stop() {
         let (mut session, directory) = panel("explore21-scale");
         let port = 17615;
