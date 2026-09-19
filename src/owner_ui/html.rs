@@ -134,6 +134,14 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
             "Requested — waiting for barrier ack.",
         );
     }
+    if view.demo_fail {
+        return (
+            "Pause",
+            "Failed: no ack",
+            Tone::Danger,
+            "No ack. Still capturing.",
+        );
+    }
     match view.happening {
         "Pausing…" => (
             "Pause",
@@ -166,7 +174,7 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         "Stopped" => ("Session", "Stopped", Tone::Muted, "Stop completed."),
         "Pause failed" => (
             "Pause",
-            "Pause failed",
+            "Failed: no ack",
             Tone::Danger,
             "No ack. Still capturing.",
         ),
@@ -190,7 +198,7 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
 }
 
 fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
-    if view.start_unacked || view.happening == "Recording" {
+    if !view.demo_fail && (view.start_unacked || view.happening == "Recording") {
         page.push_str("<div class=source>");
         page.push_str(NOTES);
         page.push_str(&esc(source));
@@ -244,21 +252,14 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             false,
             "warn",
         );
-    } else if view.happening == "Recording" || view.happening == "Pause failed" {
+    } else if view.demo_fail || view.happening == "Recording" || view.happening == "Pause failed" {
+        let retry = view.demo_fail || view.happening == "Pause failed";
         action(
             page,
             "/pause",
-            if view.happening == "Pause failed" {
-                "Retry pause"
-            } else {
-                "Pause"
-            },
+            if retry { "Retry pause" } else { "Pause" },
             true,
-            if view.happening == "Pause failed" {
-                "warn"
-            } else {
-                "quiet"
-            },
+            if retry { "warn" } else { "quiet" },
         );
         action(page, "/stop", "Stop", !view.stop_completed, "danger");
     } else if view.happening == "Paused" {
@@ -292,7 +293,8 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
     if enrolled && !view.closed && !view.revoke_unacked && view.permitted != "revoked" {
         action(page, "/revoke", "Revoke", true, "");
     }
-    if view.happening == "Recording" && !view.start_unacked {
+    if view.happening == "Recording" && !view.start_unacked && !view.demo_fail {
+        action(page, "/fail", "Simulate fail", true, "");
         action(
             page,
             &format!("/record?q={}", super::CANARY),

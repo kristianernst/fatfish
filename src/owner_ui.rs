@@ -50,6 +50,7 @@ pub struct View<'a> {
     pub stop_completed: bool,
     pub start_unacked: bool,
     pub revoke_unacked: bool,
+    pub demo_fail: bool,
     pub hits: &'a [Hit],
 }
 
@@ -62,6 +63,7 @@ pub struct OwnerPanel {
     stop_completed: bool,
     hits: Vec<Hit>,
     rehearsal: bool,
+    demo_fail: bool,
 }
 
 impl OwnerPanel {
@@ -140,6 +142,7 @@ impl OwnerPanel {
             stop_completed: false,
             hits: Vec::new(),
             rehearsal,
+            demo_fail: false,
         }
     }
 
@@ -153,6 +156,7 @@ impl OwnerPanel {
             stop_completed: false,
             hits: Vec::new(),
             rehearsal: false,
+            demo_fail: false,
         }
     }
 
@@ -179,6 +183,7 @@ impl OwnerPanel {
             "revoke" => self.revoke(),
             "forget" => self.forget(),
             "inspect" => self.inspect(arg),
+            "fail" => self.simulate_fail(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
         };
@@ -284,6 +289,7 @@ impl OwnerPanel {
             stop_completed: self.stop_completed,
             start_unacked: matches!(self.last, Last::Start) && happening == "Recording",
             revoke_unacked: matches!(self.last, Last::Revoke) && !self.blocked,
+            demo_fail: self.demo_fail && !self.blocked,
             hits: &self.hits,
         }
     }
@@ -331,6 +337,7 @@ impl OwnerPanel {
         ) {
             return self.fail("not_enrolled");
         }
+        self.demo_fail = false;
         self.require_live()?.start()?;
         self.last = Last::Start;
         self.stop_completed = false;
@@ -352,9 +359,19 @@ impl OwnerPanel {
     }
 
     fn pause(&mut self) -> Result<(), String> {
+        self.demo_fail = false;
         self.require_live()?.pause()?;
         self.last = Last::Pause;
         self.failure = None;
+        Ok(())
+    }
+
+    fn simulate_fail(&mut self) -> Result<(), String> {
+        let view = self.view();
+        if view.happening != "Recording" || view.start_unacked {
+            return self.fail("not_capturing");
+        }
+        self.demo_fail = true;
         Ok(())
     }
 
@@ -379,6 +396,7 @@ impl OwnerPanel {
     }
 
     fn stop(&mut self) -> Result<(), String> {
+        self.demo_fail = false;
         let Some(controls) = self.controls.as_mut() else {
             self.last = Last::Stop;
             self.stop_completed = true;
@@ -397,6 +415,7 @@ impl OwnerPanel {
     }
 
     fn close(&mut self) -> Result<(), String> {
+        self.demo_fail = false;
         if self.blocked {
             self.closed = true;
             return if self.stop_completed {
@@ -423,6 +442,7 @@ impl OwnerPanel {
     }
 
     fn revoke(&mut self) -> Result<(), String> {
+        self.demo_fail = false;
         self.require_live()?.revoke()?;
         if self.rehearsal {
             self.hits.clear();
@@ -577,6 +597,11 @@ impl OwnerPanel {
             && session.hits[0].wall_start.ends_with('Z')
             && session.hits[0].wall_end.ends_with('Z');
         write("04-inspect.html", &session)?;
+        session.command("fail", "")?;
+        let failed = session.view().demo_fail
+            && session.view().happening == "Recording"
+            && session.html().contains("id=badge>Failed: no ack");
+        write("03b-pause-failed.html", &session)?;
 
         session.command("pause", "")?;
         let pausing = session.view().happening == "Pausing…";
@@ -643,6 +668,7 @@ impl OwnerPanel {
         if !(idle_separated
             && inspected
             && starting
+            && failed
             && pausing
             && paused
             && revoking
@@ -761,6 +787,17 @@ mod tests {
         let capturing = fs::read_to_string(html.join("03-recording.html")).unwrap();
         assert!(capturing.contains("id=badge>Capturing"));
         assert!(capturing.contains("<form method=post action=\"/pause\">"));
+        assert!(capturing.contains("<details class=demo>"));
+        assert!(capturing.contains("Simulate fail"));
+        assert!(
+            !capturing[..capturing.find("<details class=demo>").unwrap()].contains("Simulate fail")
+        );
+        let failed = fs::read_to_string(html.join("03b-pause-failed.html")).unwrap();
+        assert!(failed.contains("id=badge>Failed: no ack"));
+        assert!(failed.contains("id=happening>Recording"));
+        assert!(failed.contains("No ack. Still capturing."));
+        assert!(failed.contains("Retry pause"));
+        assert!(!failed[..failed.find("<details class=demo>").unwrap()].contains("Simulate fail"));
         let inspect = fs::read_to_string(html.join("04-inspect.html")).unwrap();
         assert!(inspect.contains(CANARY));
         assert!(inspect.contains(BUNDLE));
@@ -775,6 +812,7 @@ mod tests {
                 "02-enrolled.html",
                 "02b-starting.html",
                 "03-recording.html",
+                "03b-pause-failed.html",
                 "04-inspect.html",
                 "05-pausing.html",
                 "06-paused.html",
@@ -890,6 +928,36 @@ mod tests {
         );
         session.command("inspect", CANARY).unwrap();
         assert!(session.hits.is_empty());
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn simulate_fail_is_harness_only_while_capturing() {
+        let (mut session, directory) = panel("demo-fail");
+        let port = 17464;
+        let local = Some("http://127.0.0.1:17464");
+        let evil = Some("https://evil.example");
+        assert_eq!(session.command("fail", ""), Err("not_capturing".into()));
+        session.enroll().unwrap();
+        assert_eq!(session.command("fail", ""), Err("not_capturing".into()));
+        session.start().unwrap();
+        session.poll().unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/fail", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().demo_fail);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/fail", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(session.view().demo_fail);
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.html().contains("id=badge>Failed: no ack"));
+        session.pause().unwrap();
+        assert!(!session.view().demo_fail);
+        assert_eq!(session.view().happening, "Pausing…");
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
