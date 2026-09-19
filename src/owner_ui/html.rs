@@ -5,16 +5,16 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    A11yDemo, AboutDemo, AccountDemo, AppearanceDemo, ArchiveDemo, BackupDemo, ClearRecentDemo,
-    ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo, DiagnosticsDemo,
-    DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo, ExportFailedDemo,
-    FailedDemo, FeedbackDemo, FocusAssistDemo, ForgetDeviceDemo, Glance, HelpDemo, HistoryDemo,
-    JournalDemo, LanguageDemo, LocaleDemo, LockedDemo, LowMemoryDemo, MeteredDemo, MicDemo,
-    MigrateDemo, MoveDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
-    ReconnectDemo, RemoveEnrollDemo, RenameDemo, ResetSettingsDemo, ScreenSharingDemo, SearchDemo,
-    ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo,
-    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo,
-    WipeDemo,
+    A11yDemo, AboutDemo, AccountDemo, AppearanceDemo, ArchiveDemo, BackupDemo, BluetoothDemo,
+    ClearRecentDemo, ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo,
+    DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo,
+    ExportFailedDemo, ExtDisplayDemo, FailedDemo, FeedbackDemo, FocusAssistDemo, ForgetDeviceDemo,
+    Glance, HelpDemo, HistoryDemo, JournalDemo, LanguageDemo, LocaleDemo, LockedDemo,
+    LowMemoryDemo, MeteredDemo, MicDemo, MigrateDemo, MoveDemo, NotifyDemo, OfflineKind,
+    PauseAllDemo, PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RemoveEnrollDemo, RenameDemo,
+    ResetSettingsDemo, ScaleDemo, ScreenSharingDemo, SearchDemo, ShareDemo, ShortcutsDemo,
+    SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo, TimezoneDemo, UpdateDemo,
+    UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -244,6 +244,10 @@ enum Screen {
     LowMemory,
     Sharing,
     RemoveEnroll,
+    Scale,
+    Bluetooth,
+    ExtDisplay,
+    PauseAll,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -340,6 +344,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::RemoveEnroll {
         return Screen::RemoveEnroll;
     }
+    if view.glance == Glance::Scale {
+        return Screen::Scale;
+    }
+    if view.glance == Glance::PauseAll {
+        return Screen::PauseAll;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -417,6 +427,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::LowMemory => Screen::LowMemory,
         Glance::ScreenSharing => Screen::Sharing,
         Glance::RemoveEnroll => Screen::RemoveEnroll,
+        Glance::Scale => Screen::Scale,
+        Glance::Bluetooth => Screen::Bluetooth,
+        Glance::ExtDisplay => Screen::ExtDisplay,
+        Glance::PauseAll => Screen::PauseAll,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -577,6 +591,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::LowMemory => low_memory_plate(view),
         Screen::Sharing => screen_sharing_plate(view),
         Screen::RemoveEnroll => remove_enroll_plate(view),
+        Screen::Scale => scale_plate(view),
+        Screen::Bluetooth => bluetooth_plate(view),
+        Screen::ExtDisplay => ext_display_plate(view),
+        Screen::PauseAll => pause_all_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -2241,6 +2259,126 @@ fn remove_enroll_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'
     }
 }
 
+fn scale_kind(view: &View<'_>) -> ScaleDemo {
+    if view.scale_demo == ScaleDemo::Kept && view.live_capture() {
+        ScaleDemo::Kept
+    } else if view.live_capture() && view.scale_demo == ScaleDemo::StopFocus {
+        ScaleDemo::StopFocus
+    } else if view.live_capture() {
+        ScaleDemo::Recording
+    } else {
+        ScaleDemo::Idle
+    }
+}
+
+fn scale_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match scale_kind(view) {
+        ScaleDemo::StopFocus => (
+            "Scale changed",
+            "Recording",
+            Tone::Warn,
+            "Scale jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        ScaleDemo::Recording => (
+            "Scale changed",
+            "Recording",
+            Tone::Warn,
+            "Display scale or DPI changed mid-session. Layout may look off until restart. Pause and Stop stay available.",
+        ),
+        ScaleDemo::Kept => (
+            "Scale changed",
+            "Capturing",
+            Tone::Ok,
+            "Scale change noted. Still writing to this session — layout may look off until restart.",
+        ),
+        ScaleDemo::Idle => (
+            "Scale changed",
+            "Idle",
+            Tone::Muted,
+            "System display scale or DPI changed. Some layout may look off until you restart fatfish Owner.",
+        ),
+    }
+}
+
+fn bluetooth_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.bluetooth_demo == BluetoothDemo::Switched {
+        (
+            "Bluetooth audio",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample switch-device path shown. This Demo does not change Bluetooth routing or capture.",
+        )
+    } else {
+        (
+            "Bluetooth audio",
+            "Demo",
+            Tone::Warn,
+            "A Bluetooth headset appears connected and the audio route changed. Switch device is fiction only — nothing is written.",
+        )
+    }
+}
+
+fn ext_display_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.ext_display_demo == ExtDisplayDemo::Arranged {
+        (
+            "External display",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample arrange-displays path shown. This Demo does not change monitors or capture.",
+        )
+    } else {
+        (
+            "External display",
+            "Demo",
+            Tone::Warn,
+            "An external monitor appears attached. Arrange displays is navigation fiction only — nothing is written.",
+        )
+    }
+}
+
+fn pause_all_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.pause_all_demo == PauseAllDemo::Paused {
+        if view.happening == "Pausing…" {
+            return (
+                "Pause all",
+                "Pausing…",
+                Tone::Warn,
+                "Pause requested. Waiting for ack. Enroll and the journal stay.",
+            );
+        }
+        if !view.live_capture() {
+            return (
+                "Pause all",
+                "Paused",
+                Tone::Ok,
+                "All active capture sessions are paused. Enroll and the journal are unchanged.",
+            );
+        }
+    }
+    if view.pause_all_demo == PauseAllDemo::Confirm && !view.live_capture() {
+        (
+            "Pause all",
+            "Confirm",
+            Tone::Danger,
+            "Pause all active capture sessions? Pauses capture only — enroll is not revoked and the journal is not wiped.",
+        )
+    } else if view.live_capture() {
+        (
+            "Pause all",
+            "Recording",
+            Tone::Warn,
+            "Pause all will pause every active capture session. Enroll and the journal stay as-is. Pause and Stop stay available until you confirm.",
+        )
+    } else {
+        (
+            "Pause all",
+            "Request",
+            Tone::Muted,
+            "Pause all active capture sessions in fatfish Owner. Capture only — enroll and journal stay.",
+        )
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -2837,6 +2975,26 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
                 },
             );
             kv(page, "Other sources", "Stay");
+            kv(page, "Journal", "Stays");
+            return;
+        }
+        Screen::Scale => return,
+        Screen::Bluetooth => return,
+        Screen::ExtDisplay => return,
+        Screen::PauseAll => {
+            let paused = view.pause_all_demo == PauseAllDemo::Paused && !view.live_capture();
+            kv(
+                page,
+                "Capture",
+                if paused {
+                    "Paused"
+                } else if view.pause_all_demo == PauseAllDemo::Paused {
+                    "Pausing"
+                } else {
+                    "Pauses on confirm"
+                },
+            );
+            kv(page, "Enroll", "Stays");
             kv(page, "Journal", "Stays");
             return;
         }
@@ -3847,6 +4005,82 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::Scale => {
+            if view.live_capture() {
+                if scale_kind(view) == ScaleDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match scale_kind(view) {
+                ScaleDemo::Recording | ScaleDemo::StopFocus => {
+                    action(page, "/scale?q=go", "Keep capturing", true, "quiet");
+                    action(page, "/session", "Dismiss", true, "quiet");
+                }
+                ScaleDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                ScaleDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
+        Screen::Bluetooth => {
+            if view.bluetooth_demo == BluetoothDemo::Switched {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(
+                    page,
+                    "/bluetooth?q=switched",
+                    "Switch device",
+                    true,
+                    "quiet",
+                );
+            }
+            paused_stop(view, page);
+        }
+        Screen::ExtDisplay => {
+            if view.ext_display_demo == ExtDisplayDemo::Arranged {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/settings", "Arrange displays", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::PauseAll => {
+            if view.live_capture() && view.pause_all_demo != PauseAllDemo::Paused {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.pause_all_demo {
+                PauseAllDemo::Paused if !view.live_capture() => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                PauseAllDemo::Paused => {
+                    action(page, "/pause", "Pause", true, "quiet");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+                PauseAllDemo::Confirm => {
+                    action(page, "/pauseall?q=go", "Pause all", true, "danger");
+                    action(page, "/pauseall", "Cancel", true, "quiet");
+                }
+                PauseAllDemo::Request => {
+                    action(page, "/pauseall?q=ask", "Pause all", true, "danger");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::Metered => {
             if view.metered_demo == MeteredDemo::Anyway {
                 action(page, "/home", "Done", true, "primary");
@@ -4087,6 +4321,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/lowmemory", "Low memory Demo", true, "");
             action(page, "/screensharing", "Screen sharing Demo", true, "");
             action(page, "/removeenroll", "Remove enroll", !view.closed, "");
+            action(page, "/scale", "Scale changed", !view.closed, "");
+            action(page, "/bluetooth", "Bluetooth audio Demo", true, "");
+            action(page, "/extdisplay", "External display Demo", true, "");
+            action(page, "/pauseall", "Pause all", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -4159,6 +4397,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::LowMemory
         | Screen::Sharing
         | Screen::RemoveEnroll
+        | Screen::Scale
+        | Screen::Bluetooth
+        | Screen::ExtDisplay
+        | Screen::PauseAll
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -4545,6 +4787,30 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     }
                     action(page, "/removeenroll", "Recording", true, "");
                 }
+                Screen::Scale => {
+                    if !view.live_capture() {
+                        action(page, "/scale", "Idle", true, "");
+                    }
+                    action(page, "/scale?q=live", "Recording", true, "");
+                    action(page, "/scale?q=stop", "Stop-focused", true, "");
+                    action(page, "/scale?q=kept", "Kept", true, "");
+                }
+                Screen::Bluetooth => {
+                    action(page, "/bluetooth", "Idle", true, "");
+                    action(page, "/bluetooth?q=switched", "Switch device", true, "");
+                }
+                Screen::ExtDisplay => {
+                    action(page, "/extdisplay", "Idle", true, "");
+                    action(page, "/extdisplay?q=arranged", "Arranged", true, "");
+                }
+                Screen::PauseAll => {
+                    if !view.live_capture() {
+                        action(page, "/pauseall", "Request", true, "");
+                        action(page, "/pauseall?q=ask", "Confirm", true, "");
+                        action(page, "/pauseall?q=paused", "Paused", true, "");
+                    }
+                    action(page, "/pauseall", "Recording", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -4713,6 +4979,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::LowMemory => "lowmemory",
         Screen::Sharing => "screensharing",
         Screen::RemoveEnroll => "removeenroll",
+        Screen::Scale => "scale",
+        Screen::Bluetooth => "bluetooth",
+        Screen::ExtDisplay => "extdisplay",
+        Screen::PauseAll => "pauseall",
     });
     page.push_str("</span>");
 }
@@ -5526,6 +5796,10 @@ pub(crate) fn dispatch(
             | "/lowmemory"
             | "/screensharing"
             | "/removeenroll"
+            | "/scale"
+            | "/bluetooth"
+            | "/extdisplay"
+            | "/pauseall"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -5672,6 +5946,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/clearrecent"
             | "/forgetdevice"
             | "/removeenroll"
+            | "/pauseall"
     )
 }
 
@@ -5714,6 +5989,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/lowmemory"
                 | "/screensharing"
                 | "/removeenroll"
+                | "/scale"
+                | "/bluetooth"
+                | "/extdisplay"
+                | "/pauseall"
         )
 }
 
@@ -5789,6 +6068,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/lowmemory"
             | "/screensharing"
             | "/removeenroll"
+            | "/scale"
+            | "/bluetooth"
+            | "/extdisplay"
+            | "/pauseall"
     ) {
         return String::new();
     }
@@ -6027,6 +6310,21 @@ mod tests {
         assert_eq!(routed_arg("POST", "/screensharing", "q=opened"), "opened");
         assert_eq!(routed_arg("POST", "/removeenroll", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/removeenroll", "q=ask"), "ask");
+        assert_eq!(routed_arg("GET", "/scale", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/scale", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/scale", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/bluetooth", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/bluetooth", "q=switched"), "");
+        assert_eq!(routed_arg("GET", "/extdisplay", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/extdisplay", "q=arranged"), "");
+        assert_eq!(routed_arg("GET", "/pauseall", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/pauseall", "q=ask"), "");
+        assert_eq!(routed_arg("GET", "/pauseall", "q=paused"), "");
+        assert_eq!(routed_arg("POST", "/scale", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/bluetooth", "q=switched"), "switched");
+        assert_eq!(routed_arg("POST", "/extdisplay", "q=arranged"), "arranged");
+        assert_eq!(routed_arg("POST", "/pauseall", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/pauseall", "q=ask"), "ask");
     }
 
     #[test]
