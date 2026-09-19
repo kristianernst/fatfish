@@ -7,9 +7,9 @@ use std::time::Duration;
 use super::{
     A11yDemo, AboutDemo, AccountDemo, BackupDemo, ContactDemo, CrashDemo, DeniedDemo,
     DiagnosticsDemo, DiskDemo, ExportDemo, FailedDemo, FeedbackDemo, Glance, HelpDemo, HistoryDemo,
-    JournalDemo, MigrateDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
-    ReconnectDemo, SearchDemo, ShortcutsDemo, SignOutDemo, SyncDemo, UpdateDemo, View, WelcomeDemo,
-    WhatsNewDemo,
+    JournalDemo, MicDemo, MigrateDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
+    ReconnectDemo, SearchDemo, ShortcutsDemo, SignOutDemo, SuspendDemo, SyncDemo, UpdateDemo, View,
+    WelcomeDemo, WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -202,6 +202,10 @@ enum Screen {
     Crash,
     SignOut,
     Login,
+    Mic,
+    Suspend,
+    Wipe,
+    Quiet,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -243,6 +247,15 @@ fn screen(view: &View<'_>) -> Screen {
     }
     if view.glance == Glance::SignOut {
         return Screen::SignOut;
+    }
+    if view.glance == Glance::Mic {
+        return Screen::Mic;
+    }
+    if view.glance == Glance::Suspend {
+        return Screen::Suspend;
+    }
+    if view.glance == Glance::Wipe {
+        return Screen::Wipe;
     }
     if view.closed || view.live_capture() {
         return Screen::Session;
@@ -289,6 +302,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Crash => Screen::Crash,
         Glance::SignOut => Screen::SignOut,
         Glance::Login => Screen::Login,
+        Glance::Mic => Screen::Mic,
+        Glance::Suspend => Screen::Suspend,
+        Glance::Wipe => Screen::Wipe,
+        Glance::Quiet => Screen::Quiet,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -417,6 +434,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Crash => crash_plate(view),
         Screen::SignOut => signout_plate(view),
         Screen::Login => login_plate(view),
+        Screen::Mic => mic_plate(view),
+        Screen::Suspend => suspend_plate(view),
+        Screen::Wipe => wipe_plate(view),
+        Screen::Quiet => quiet_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -1217,6 +1238,134 @@ fn login_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static s
     )
 }
 
+fn mic_kind(view: &View<'_>) -> MicDemo {
+    if view.mic_demo == MicDemo::Unmuted {
+        MicDemo::Unmuted
+    } else if view.live_capture() {
+        MicDemo::Recording
+    } else {
+        view.mic_demo
+    }
+}
+
+fn mic_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match mic_kind(view) {
+        MicDemo::Recording => (
+            "Mic muted",
+            "Recording",
+            Tone::Warn,
+            "No audio input while Notes is writing. Capture continues without mic.",
+        ),
+        MicDemo::Unmuted => (
+            "Mic muted",
+            "Mic on",
+            Tone::Ok,
+            "Microphone restored. Audio will join the next moments.",
+        ),
+        MicDemo::Muted => (
+            "Mic muted",
+            "Muted",
+            Tone::Muted,
+            "Microphone is off. No audio is being captured.",
+        ),
+    }
+}
+
+fn suspend_kind(view: &View<'_>) -> SuspendDemo {
+    if view.live_capture() {
+        match view.suspend_demo {
+            SuspendDemo::Started => SuspendDemo::Started,
+            _ => SuspendDemo::Resumed,
+        }
+    } else {
+        view.suspend_demo
+    }
+}
+
+fn suspend_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match suspend_kind(view) {
+        SuspendDemo::Resumed => (
+            "Suspend recovered",
+            "Recording",
+            Tone::Ok,
+            "Session restored after suspend. Pause and Stop stay available.",
+        ),
+        SuspendDemo::Started => (
+            "Suspend recovered",
+            "Recording",
+            Tone::Ok,
+            "New session started. Earlier suspend snapshot was left alone.",
+        ),
+        SuspendDemo::DiscardConfirm => (
+            "Suspend recovered",
+            "Confirm discard",
+            Tone::Danger,
+            "Discard the recoverable session? Requested ≠ confirmed. This cannot be undone.",
+        ),
+        SuspendDemo::Discarded => (
+            "Suspend recovered",
+            "Discarded",
+            Tone::Muted,
+            "Recoverable session cleared. Owner is idle. Journal and enroll stay.",
+        ),
+        SuspendDemo::Offer => (
+            "Suspend recovered",
+            "Recoverable",
+            Tone::Warn,
+            "Device woke from suspend. Last session can be restored.",
+        ),
+    }
+}
+
+fn wipe_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.wipe_demo == WipeDemo::Wiping && !view.live_capture() {
+        (
+            "Wipe local data",
+            "Wiping…",
+            Tone::Muted,
+            "Clearing local journal and cache…",
+        )
+    } else if view.wipe_demo == WipeDemo::Wiped && !view.live_capture() {
+        (
+            "Wipe local data",
+            "Wiped",
+            Tone::Muted,
+            "Journal and cache cleared on this device. Enrollment stays.",
+        )
+    } else if view.live_capture() {
+        (
+            "Wipe local data",
+            "Recording",
+            Tone::Warn,
+            "Wiping stops capture first, then clears journal and cache on this device.",
+        )
+    } else {
+        (
+            "Wipe local data",
+            "Confirm",
+            Tone::Danger,
+            "Clear journal and cache on this device? This cannot be undone.",
+        )
+    }
+}
+
+fn quiet_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    (
+        "Quiet hours",
+        if view.quiet_saved {
+            "Saved · Demo"
+        } else {
+            "Demo"
+        },
+        if view.quiet_saved {
+            Tone::Ok
+        } else {
+            Tone::Muted
+        },
+        "Mute Owner alerts overnight so capture stays quiet while you sleep. Demo prefs only — no live quiet-hours write.",
+    )
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -1644,6 +1793,35 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
                     "/login?q=on"
                 },
                 view.login_on,
+            );
+            page.push_str("</div>");
+            return;
+        }
+        Screen::Mic => return,
+        Screen::Suspend => {
+            kv(page, "Journal", "Stays unless you Forget");
+            kv(page, "Enroll", "Unchanged");
+            return;
+        }
+        Screen::Wipe => {
+            if view.live_capture() && view.wipe_demo != WipeDemo::Wiping {
+                page.push_str("<p class=line>Recording active · capture stops before wipe.</p>");
+            }
+            kv(page, "Journal", "Cleared on this device");
+            kv(page, "Cache", "Cleared on this device");
+            kv(page, "Enroll", "Stays");
+            return;
+        }
+        Screen::Quiet => {
+            page.push_str("<div class=pref><span><b>Quiet hours</b><small>22:00 – 07:00 · Demo</small></span>");
+            switch(
+                page,
+                if view.quiet_on {
+                    "/quiet?q=off"
+                } else {
+                    "/quiet?q=on"
+                },
+                view.quiet_on,
             );
             page.push_str("</div>");
             return;
@@ -2140,6 +2318,66 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/login?q=done", "Done", true, "primary");
             paused_stop(view, page);
         }
+        Screen::Mic => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match mic_kind(view) {
+                MicDemo::Unmuted if !view.live_capture() => {
+                    action(page, "/session", "Done", true, "quiet")
+                }
+                _ => {
+                    action(
+                        page,
+                        "/mic?q=unmute",
+                        "Unmute",
+                        true,
+                        if view.live_capture() {
+                            "quiet"
+                        } else {
+                            "primary"
+                        },
+                    );
+                    action(page, "/mic?q=go", "Dismiss", true, "quiet");
+                }
+            }
+        }
+        Screen::Suspend => match suspend_kind(view) {
+            SuspendDemo::Resumed | SuspendDemo::Started => {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            SuspendDemo::DiscardConfirm => {
+                action(page, "/suspend?q=go", "Discard", true, "danger");
+                action(page, "/suspend", "Cancel", true, "quiet");
+            }
+            SuspendDemo::Discarded => action(page, "/home", "Done", true, "quiet"),
+            SuspendDemo::Offer => {
+                action(page, "/suspend?q=resume", "Resume", true, "primary");
+                action(page, "/suspend?q=again", "Start again", true, "quiet");
+                action(page, "/suspend?q=discard", "Discard", true, "quiet");
+            }
+        },
+        Screen::Wipe => {
+            if view.wipe_demo == WipeDemo::Wiping && !view.live_capture() {
+                action(page, "/wipe?q=go", "Waiting…", false, "quiet");
+            } else if view.wipe_demo == WipeDemo::Wiped && !view.live_capture() {
+                action(page, "/home", "Done", true, "quiet");
+            } else if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                action(page, "/wipe?q=go", "Wipe &amp; stop", true, "danger");
+                action(page, "/session", "Cancel", true, "quiet");
+            } else {
+                action(page, "/wipe?q=go", "Wipe", true, "danger");
+                action(page, "/home", "Cancel", true, "quiet");
+            }
+        }
+        Screen::Quiet => {
+            action(page, "/quiet?q=done", "Done", true, "primary");
+            paused_stop(view, page);
+        }
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -2281,6 +2519,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/crash", "Crash recovered", !view.closed, "");
             action(page, "/signout", "Sign out", !view.closed, "");
             action(page, "/login", "Open at login Demo", true, "");
+            action(page, "/mic", "Mic muted", !view.closed, "");
+            action(page, "/suspend", "Suspend recovered", !view.closed, "");
+            action(page, "/wipe", "Wipe local data", !view.closed, "");
+            action(page, "/quiet", "Quiet hours Demo", true, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -2321,6 +2563,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Crash
         | Screen::SignOut
         | Screen::Login
+        | Screen::Mic
+        | Screen::Suspend
+        | Screen::Wipe
+        | Screen::Quiet
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -2515,6 +2761,33 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/login?q=on", "On", true, "");
                     action(page, "/login?q=done", "Saved", true, "");
                 }
+                Screen::Mic => {
+                    if !view.live_capture() {
+                        action(page, "/mic", "Idle muted", true, "");
+                    }
+                    action(page, "/mic?q=live", "Recording", true, "");
+                    action(page, "/mic?q=unmuted", "Unmuted", true, "");
+                }
+                Screen::Suspend => {
+                    if !view.live_capture() {
+                        action(page, "/suspend", "Offer", true, "");
+                        action(page, "/suspend?q=discard", "Discard confirm", true, "");
+                    }
+                    action(page, "/suspend?q=resumed", "Resumed", true, "");
+                    action(page, "/suspend?q=started", "Started again", true, "");
+                }
+                Screen::Wipe => {
+                    if !view.live_capture() {
+                        action(page, "/wipe", "Idle", true, "");
+                        action(page, "/wipe?q=wiping", "Wiping…", true, "");
+                    }
+                    action(page, "/wipe", "Recording", true, "");
+                }
+                Screen::Quiet => {
+                    action(page, "/quiet?q=off", "Off", true, "");
+                    action(page, "/quiet?q=on", "On", true, "");
+                    action(page, "/quiet?q=done", "Saved", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -2651,6 +2924,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Crash => "crash",
         Screen::SignOut => "signout",
         Screen::Login => "login",
+        Screen::Mic => "mic",
+        Screen::Suspend => "suspend",
+        Screen::Wipe => "wipe",
+        Screen::Quiet => "quiet",
     });
     page.push_str("</span>");
 }
@@ -3432,6 +3709,10 @@ pub(crate) fn dispatch(
             | "/crash"
             | "/signout"
             | "/login"
+            | "/mic"
+            | "/suspend"
+            | "/wipe"
+            | "/quiet"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -3476,6 +3757,8 @@ fn execute_on_go(route: &str) -> bool {
             | "/unenroll"
             | "/crash"
             | "/signout"
+            | "/suspend"
+            | "/wipe"
     )
 }
 
@@ -3483,7 +3766,14 @@ fn execute_on_get(route: &str) -> bool {
     execute_on_go(route)
         || matches!(
             route,
-            "/failed" | "/pending" | "/whatsnew" | "/feedback" | "/reconnect" | "/login"
+            "/failed"
+                | "/pending"
+                | "/whatsnew"
+                | "/feedback"
+                | "/reconnect"
+                | "/login"
+                | "/mic"
+                | "/quiet"
         )
 }
 
@@ -3527,6 +3817,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/crash"
             | "/signout"
             | "/login"
+            | "/mic"
+            | "/suspend"
+            | "/wipe"
+            | "/quiet"
     ) {
         return String::new();
     }
@@ -3646,5 +3940,23 @@ mod tests {
         assert_eq!(routed_arg("POST", "/crash", "q=again"), "again");
         assert_eq!(routed_arg("POST", "/crash", "q=resumed"), "resumed");
         assert_eq!(routed_arg("POST", "/crash", "q=started"), "started");
+        assert_eq!(routed_arg("GET", "/mic", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/mic", "q=unmute"), "");
+        assert_eq!(routed_arg("GET", "/suspend", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/suspend", "q=resume"), "");
+        assert_eq!(routed_arg("GET", "/suspend", "q=resumed"), "");
+        assert_eq!(routed_arg("GET", "/suspend", "q=started"), "");
+        assert_eq!(routed_arg("GET", "/wipe", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/quiet", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/quiet", "q=off"), "");
+        assert_eq!(routed_arg("POST", "/mic", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/mic", "q=unmute"), "unmute");
+        assert_eq!(routed_arg("POST", "/suspend", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/suspend", "q=resume"), "resume");
+        assert_eq!(routed_arg("POST", "/suspend", "q=again"), "again");
+        assert_eq!(routed_arg("POST", "/suspend", "q=resumed"), "resumed");
+        assert_eq!(routed_arg("POST", "/suspend", "q=started"), "started");
+        assert_eq!(routed_arg("POST", "/wipe", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/quiet", "q=on"), "on");
     }
 }
