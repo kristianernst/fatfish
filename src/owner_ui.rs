@@ -51,6 +51,10 @@ pub(crate) enum Glance {
     Update,
     Shortcuts,
     Welcome,
+    Account,
+    Privacy,
+    Restart,
+    Search,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,6 +114,24 @@ pub(crate) enum WelcomeDemo {
     Ready,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AccountDemo {
+    ThisMac,
+    SignedOut,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PrivacyDemo {
+    Local,
+    Cleared,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SearchDemo {
+    NoMatches,
+    EmptyQuery,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -143,6 +165,10 @@ pub struct View<'a> {
     pub(crate) update_demo: UpdateDemo,
     pub(crate) shortcuts_demo: ShortcutsDemo,
     pub(crate) welcome_demo: WelcomeDemo,
+    pub(crate) account_demo: AccountDemo,
+    pub(crate) privacy_demo: PrivacyDemo,
+    pub(crate) search_demo: SearchDemo,
+    pub(crate) restarting: bool,
     pub hits: &'a [Hit],
 }
 
@@ -179,6 +205,10 @@ pub struct OwnerPanel {
     update_demo: UpdateDemo,
     shortcuts_demo: ShortcutsDemo,
     welcome_demo: WelcomeDemo,
+    account_demo: AccountDemo,
+    privacy_demo: PrivacyDemo,
+    search_demo: SearchDemo,
+    restarting: bool,
     forget_return: Glance,
 }
 
@@ -275,6 +305,10 @@ impl OwnerPanel {
             update_demo: UpdateDemo::Available,
             shortcuts_demo: ShortcutsDemo::Sparse,
             welcome_demo: WelcomeDemo::Welcome,
+            account_demo: AccountDemo::ThisMac,
+            privacy_demo: PrivacyDemo::Local,
+            search_demo: SearchDemo::NoMatches,
+            restarting: false,
             forget_return: Glance::Home,
         }
     }
@@ -304,6 +338,10 @@ impl OwnerPanel {
             update_demo: UpdateDemo::Available,
             shortcuts_demo: ShortcutsDemo::Sparse,
             welcome_demo: WelcomeDemo::Welcome,
+            account_demo: AccountDemo::ThisMac,
+            privacy_demo: PrivacyDemo::Local,
+            search_demo: SearchDemo::NoMatches,
+            restarting: false,
             forget_return: Glance::Home,
         }
     }
@@ -350,6 +388,10 @@ impl OwnerPanel {
             "update" => self.update(arg),
             "shortcuts" => self.shortcuts(arg),
             "welcome" => self.welcome(arg),
+            "account" => self.account(arg),
+            "privacy" => self.privacy(arg),
+            "restart" => self.restart(arg),
+            "search" => self.search(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -471,6 +513,10 @@ impl OwnerPanel {
             update_demo: self.update_demo,
             shortcuts_demo: self.shortcuts_demo,
             welcome_demo: self.welcome_demo,
+            account_demo: self.account_demo,
+            privacy_demo: self.privacy_demo,
+            search_demo: self.search_demo,
+            restarting: self.restarting,
             hits: &self.hits,
         }
     }
@@ -863,6 +909,58 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn account(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.account_demo = match arg {
+            "out" => AccountDemo::SignedOut,
+            _ => AccountDemo::ThisMac,
+        };
+        self.glance = Glance::Account;
+        Ok(())
+    }
+
+    fn privacy(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.privacy_demo = match arg {
+            "cleared" => PrivacyDemo::Cleared,
+            _ => PrivacyDemo::Local,
+        };
+        self.glance = Glance::Privacy;
+        Ok(())
+    }
+
+    fn restart(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if arg == "go" {
+            if self.view().live_capture() {
+                self.stop()?;
+            }
+            self.restarting = true;
+        } else {
+            self.restarting = false;
+        }
+        self.glance = Glance::Restart;
+        Ok(())
+    }
+
+    fn search(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.search_demo = match arg {
+            "empty" => SearchDemo::EmptyQuery,
+            _ => SearchDemo::NoMatches,
+        };
+        self.glance = Glance::Search;
+        Ok(())
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -966,6 +1064,14 @@ impl OwnerPanel {
         write("28-shortcuts.html", &session)?;
         session.command("quit", "")?;
         write("29-quit-idle.html", &session)?;
+        session.command("account", "")?;
+        write("31-account.html", &session)?;
+        session.command("privacy", "")?;
+        write("32-privacy.html", &session)?;
+        session.command("search", "")?;
+        write("33-empty-search.html", &session)?;
+        session.command("restart", "")?;
+        write("34-restart-idle.html", &session)?;
         session.command("home", "")?;
         let idle_separated = session.view().permitted == "none"
             && session.view().happening == "Idle"
@@ -1010,6 +1116,9 @@ impl OwnerPanel {
         write("03-recording.html", &session)?;
         session.command("quit", "")?;
         write("30-quit-recording.html", &session)?;
+        session.command("session", "")?;
+        session.command("restart", "")?;
+        write("35-restart-recording.html", &session)?;
         session.command("session", "")?;
         session.command("inspect", CANARY)?;
         let inspected = session.hits.len() == 1
@@ -1347,6 +1456,11 @@ mod tests {
                 "28-shortcuts.html",
                 "29-quit-idle.html",
                 "30-quit-recording.html",
+                "31-account.html",
+                "32-privacy.html",
+                "33-empty-search.html",
+                "34-restart-idle.html",
+                "35-restart-recording.html",
             ] {
                 let _ = fs::copy(html.join(name), out.join(name));
             }
@@ -1745,6 +1859,9 @@ mod tests {
             "update",
             "shortcuts",
             "welcome",
+            "account",
+            "privacy",
+            "search",
         ] {
             session.command(command, "").unwrap();
             let html = session.html();
@@ -1889,6 +2006,144 @@ mod tests {
         let quitting = session.html();
         assert!(quitting.contains("id=surface>quit"));
         assert!(quitting.contains("Quitting…"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore6_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore6-plates");
+        let port = 17469;
+        let local = Some("http://127.0.0.1:17469");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/account", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/account", "", local, port),
+            html::Status::Redirect
+        );
+        let account = session.html();
+        assert!(account.contains("id=surface>account"));
+        assert!(account.contains("id=title>Account / device"));
+        assert!(account.contains("This Mac · Demo"));
+        assert!(account.contains("Personal Team · Demo"));
+        assert!(account.contains("Demo-tagged — not a live identity"));
+        assert!(account.contains("Notes · local"));
+        let account_actions = &account[..account.find("<details class=demo>").unwrap()];
+        assert!(account_actions.contains(">Done<"));
+        assert!(account_actions.contains("class=primary"));
+        assert!(!account_actions.contains(">Close<"));
+        assert_eq!(account_actions.matches("class=primary").count(), 1);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/account", "q=out", local, port),
+            html::Status::Redirect
+        );
+        let signed = session.html();
+        assert!(signed.contains("Signed out · Demo"));
+        assert!(signed.contains("Sign in Demo"));
+        assert!(signed.contains("not a live identity") || signed.contains("Demo fiction"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/privacy", "", local, port),
+            html::Status::Redirect
+        );
+        let privacy = session.html();
+        assert!(privacy.contains("id=surface>privacy"));
+        assert!(privacy.contains("id=title>Privacy summary"));
+        assert!(privacy.contains("Local · Demo"));
+        assert!(privacy.contains("Leaves this Mac"));
+        assert!(privacy.contains("Never · Demo"));
+        assert!(privacy.contains("Notes only"));
+        assert!(privacy.contains("Until you Forget"));
+        let privacy_actions = &privacy[..privacy.find("<details class=demo>").unwrap()];
+        assert!(privacy_actions.contains(">Done<"));
+        assert_eq!(privacy_actions.matches("class=primary").count(), 1);
+        assert!(!privacy_actions.contains(">Close<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/search", "", local, port),
+            html::Status::Redirect
+        );
+        let search = session.html();
+        assert!(search.contains("id=surface>search"));
+        assert!(search.contains("id=title>Search"));
+        assert!(search.contains("No matches"));
+        assert!(search.contains("invoice"));
+        assert!(search.contains("Demo fiction"));
+        assert!(search.contains("not a live index"));
+        assert!(search.contains("Clear search"));
+        assert!(!search.contains("oninput") && !search.contains("addEventListener"));
+        let search_actions = &search[..search.find("<details class=demo>").unwrap()];
+        assert!(!search_actions.contains(">Close<"));
+        assert!(!search_actions.contains("action=\"/inspect\""));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/restart", "", local, port),
+            html::Status::Redirect
+        );
+        let idle = session.html();
+        assert!(idle.contains("id=surface>restart"));
+        assert!(idle.contains("id=title>Restart Owner?"));
+        assert!(idle.contains("Restart Owner? Local journal stays on this Mac."));
+        assert!(idle.contains("Restart"));
+        assert!(!idle.contains("Restart &amp; stop") && !idle.contains("Restart & stop"));
+        assert!(!idle.contains("Capture will stop before Owner restarts"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for command in ["account", "privacy", "search"] {
+            session.command(command, "").unwrap();
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/restart", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert_eq!(session.view().happening, "Recording");
+        let live = session.html();
+        assert!(live.contains("id=surface>restart"));
+        assert!(live.contains("Capture will stop before Owner restarts"));
+        assert!(live.contains("Restart &amp; stop") || live.contains("Restart & stop"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(!live_actions.contains(">Restart<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        let back = session.html();
+        assert!(back.contains("id=surface>session"));
+        assert!(back.contains("<form method=post action=\"/pause\">"));
+        assert!(back.contains("<form method=post action=\"/stop\">"));
+
+        session.command("restart", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/restart", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert!(session.view().stop_completed);
+        assert_ne!(session.view().happening, "Recording");
+        let restarting = session.html();
+        assert!(restarting.contains("id=surface>restart"));
+        assert!(restarting.contains("Restarting…"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
