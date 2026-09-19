@@ -5,13 +5,14 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    A11yDemo, AboutDemo, AccountDemo, ArchiveDemo, BackupDemo, ClipboardDemo, ContactDemo,
-    CrashDemo, DeniedDemo, DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo,
-    ExportDemo, ExportDoneDemo, ExportFailedDemo, FailedDemo, FeedbackDemo, Glance, HelpDemo,
-    HistoryDemo, JournalDemo, LockedDemo, MicDemo, MigrateDemo, MoveDemo, NotifyDemo, OfflineKind,
-    PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RenameDemo, ResetSettingsDemo, SearchDemo,
-    ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo,
-    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, WelcomeDemo, WhatsNewDemo, WipeDemo,
+    A11yDemo, AboutDemo, AccountDemo, ArchiveDemo, BackupDemo, ClearRecentDemo, ClipboardDemo,
+    ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo, DiagnosticsDemo, DiagnosticsReportDemo,
+    DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo, ExportFailedDemo, FailedDemo, FeedbackDemo,
+    Glance, HelpDemo, HistoryDemo, JournalDemo, LanguageDemo, LockedDemo, MeteredDemo, MicDemo,
+    MigrateDemo, MoveDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
+    ReconnectDemo, RenameDemo, ResetSettingsDemo, SearchDemo, ShareDemo, ShortcutsDemo,
+    SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo, TimezoneDemo, UpdateDemo,
+    UpdateInstallDemo, View, WelcomeDemo, WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -229,6 +230,10 @@ enum Screen {
     ExportFailed,
     Clipboard,
     ResetSettings,
+    Language,
+    Metered,
+    DeviceBusy,
+    ClearRecent,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -307,6 +312,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::ResetSettings {
         return Screen::ResetSettings;
     }
+    if view.glance == Glance::Language {
+        return Screen::Language;
+    }
+    if view.glance == Glance::ClearRecent {
+        return Screen::ClearRecent;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -372,6 +383,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::ExportFailed => Screen::ExportFailed,
         Glance::Clipboard => Screen::Clipboard,
         Glance::ResetSettings => Screen::ResetSettings,
+        Glance::Language => Screen::Language,
+        Glance::Metered => Screen::Metered,
+        Glance::DeviceBusy => Screen::DeviceBusy,
+        Glance::ClearRecent => Screen::ClearRecent,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -520,6 +535,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::ExportFailed => export_failed_plate(view),
         Screen::Clipboard => clipboard_plate(view),
         Screen::ResetSettings => reset_settings_plate(view),
+        Screen::Language => language_plate(view),
+        Screen::Metered => metered_plate(view),
+        Screen::DeviceBusy => device_busy_plate(view),
+        Screen::ClearRecent => clear_recent_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -1866,6 +1885,112 @@ fn reset_settings_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &
     }
 }
 
+fn language_kind(view: &View<'_>) -> LanguageDemo {
+    if view.language_demo == LanguageDemo::Kept && view.live_capture() {
+        LanguageDemo::Kept
+    } else if view.live_capture() && view.language_demo == LanguageDemo::StopFocus {
+        LanguageDemo::StopFocus
+    } else if view.live_capture() {
+        LanguageDemo::Recording
+    } else {
+        LanguageDemo::Idle
+    }
+}
+
+fn language_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match language_kind(view) {
+        LanguageDemo::StopFocus => (
+            "Language changed",
+            "Recording",
+            Tone::Warn,
+            "Language jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        LanguageDemo::Recording => (
+            "Language changed",
+            "Recording",
+            Tone::Warn,
+            "System UI language changed mid-session. Labels may look off until restart. Pause and Stop stay available.",
+        ),
+        LanguageDemo::Kept => (
+            "Language changed",
+            "Capturing",
+            Tone::Ok,
+            "Language change noted. Still writing to this session.",
+        ),
+        LanguageDemo::Idle => (
+            "Language changed",
+            "Idle",
+            Tone::Muted,
+            "System UI language changed. Labels may look off until you restart fatfish.",
+        ),
+    }
+}
+
+fn metered_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.metered_demo == MeteredDemo::Anyway {
+        (
+            "Metered network",
+            "Anyway · Demo",
+            Tone::Ok,
+            "Sample override shown. This Demo does not write a network policy or change capture.",
+        )
+    } else {
+        (
+            "Metered network",
+            "Demo",
+            Tone::Warn,
+            "This connection looks metered or data-saver. Use anyway is presentation only — nothing is written.",
+        )
+    }
+}
+
+fn device_busy_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.device_busy_demo == DeviceBusyDemo::Opened {
+        (
+            "Capture device busy",
+            "Apps · Demo",
+            Tone::Ok,
+            "Sample apps path shown. This Demo does not steal the screen or capture device.",
+        )
+    } else {
+        (
+            "Capture device busy",
+            "Demo",
+            Tone::Warn,
+            "Another app appears to hold the screen or capture device. Open apps is navigation fiction only.",
+        )
+    }
+}
+
+fn clear_recent_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.clear_recent_demo {
+        ClearRecentDemo::Cleared if !view.live_capture() => (
+            "Clear recent",
+            "Cleared",
+            Tone::Ok,
+            "Recent list is empty. Journal files and enroll stay.",
+        ),
+        ClearRecentDemo::Confirm if !view.live_capture() => (
+            "Clear recent",
+            "Confirm",
+            Tone::Danger,
+            "Clear the recent sessions list? Requested ≠ confirmed. List only — journal is not wiped and enroll is not revoked.",
+        ),
+        _ if view.live_capture() => (
+            "Clear recent",
+            "Recording",
+            Tone::Warn,
+            "Clearing stops capture, then clears the recent list. Journal and enroll stay as-is.",
+        ),
+        _ => (
+            "Clear recent",
+            "Request",
+            Tone::Muted,
+            "Clear the recent sessions list on this device. List only — journal and enroll stay.",
+        ),
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -2407,6 +2532,25 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
                     "Stays"
                 },
             );
+            kv(page, "Enroll", "Stays");
+            return;
+        }
+        Screen::Language => return,
+        Screen::Metered => return,
+        Screen::DeviceBusy => return,
+        Screen::ClearRecent => {
+            let cleared =
+                view.clear_recent_demo == ClearRecentDemo::Cleared && !view.live_capture();
+            kv(
+                page,
+                "Recent list",
+                if cleared {
+                    "Cleared"
+                } else {
+                    "Clears on confirm"
+                },
+            );
+            kv(page, "Journal", "Stays");
             kv(page, "Enroll", "Stays");
             return;
         }
@@ -3246,6 +3390,82 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::Language => {
+            if view.live_capture() {
+                if language_kind(view) == LanguageDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match language_kind(view) {
+                LanguageDemo::Recording | LanguageDemo::StopFocus => {
+                    action(page, "/language?q=go", "Keep capturing", true, "quiet");
+                    action(page, "/session", "Dismiss", true, "quiet");
+                }
+                LanguageDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                LanguageDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
+        Screen::Metered => {
+            if view.metered_demo == MeteredDemo::Anyway {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/metered?q=anyway", "Use anyway", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::DeviceBusy => {
+            if view.device_busy_demo == DeviceBusyDemo::Opened {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/sources", "Open apps", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::ClearRecent => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.clear_recent_demo {
+                ClearRecentDemo::Cleared if !view.live_capture() => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                ClearRecentDemo::Confirm => {
+                    if view.live_capture() {
+                        action(
+                            page,
+                            "/clearrecent?q=go",
+                            "Clear &amp; stop",
+                            true,
+                            "danger",
+                        );
+                    } else {
+                        action(page, "/clearrecent?q=go", "Clear", true, "danger");
+                    }
+                    action(page, "/clearrecent", "Cancel", true, "quiet");
+                }
+                _ => {
+                    action(page, "/clearrecent?q=ask", "Clear", true, "danger");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::ExportDone => {
             action(page, "/home", "Done", true, "primary");
             paused_stop(view, page);
@@ -3417,6 +3637,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/exportfailed", "Export failed Demo", true, "");
             action(page, "/clipboard", "Clipboard blocked Demo", true, "");
             action(page, "/resetsettings", "Reset settings", !view.closed, "");
+            action(page, "/language", "Language changed", !view.closed, "");
+            action(page, "/metered", "Metered network Demo", true, "");
+            action(page, "/devicebusy", "Capture device busy Demo", true, "");
+            action(page, "/clearrecent", "Clear recent", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -3477,6 +3701,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::ExportFailed
         | Screen::Clipboard
         | Screen::ResetSettings
+        | Screen::Language
+        | Screen::Metered
+        | Screen::DeviceBusy
+        | Screen::ClearRecent
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -3794,6 +4022,29 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     }
                     action(page, "/resetsettings", "Recording", true, "");
                 }
+                Screen::Language => {
+                    if !view.live_capture() {
+                        action(page, "/language", "Idle", true, "");
+                    }
+                    action(page, "/language?q=live", "Recording", true, "");
+                    action(page, "/language?q=stop", "Stop-focused", true, "");
+                    action(page, "/language?q=kept", "Kept", true, "");
+                }
+                Screen::Metered => {
+                    action(page, "/metered", "Idle", true, "");
+                    action(page, "/metered?q=anyway", "Use anyway", true, "");
+                }
+                Screen::DeviceBusy => {
+                    action(page, "/devicebusy", "Idle", true, "");
+                    action(page, "/devicebusy?q=opened", "Opened", true, "");
+                }
+                Screen::ClearRecent => {
+                    if !view.live_capture() {
+                        action(page, "/clearrecent", "Request", true, "");
+                        action(page, "/clearrecent?q=ask", "Confirm", true, "");
+                    }
+                    action(page, "/clearrecent", "Recording", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -3950,6 +4201,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::ExportFailed => "exportfailed",
         Screen::Clipboard => "clipboard",
         Screen::ResetSettings => "resetsettings",
+        Screen::Language => "language",
+        Screen::Metered => "metered",
+        Screen::DeviceBusy => "devicebusy",
+        Screen::ClearRecent => "clearrecent",
     });
     page.push_str("</span>");
 }
@@ -3973,6 +4228,10 @@ fn context_body(view: &View<'_>, page: &mut String) {
     }
     if view.inspected {
         page.push_str("<p class=line>Start a session to write the journal.</p>");
+        return;
+    }
+    if view.recent_cleared {
+        page.push_str("<div class=empty>Recent list is empty</div>");
         return;
     }
     page.push_str("<ul class=glance id=samples>");
@@ -4747,6 +5006,10 @@ pub(crate) fn dispatch(
             | "/exportfailed"
             | "/clipboard"
             | "/resetsettings"
+            | "/language"
+            | "/metered"
+            | "/devicebusy"
+            | "/clearrecent"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -4890,6 +5153,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/locked"
             | "/move"
             | "/resetsettings"
+            | "/clearrecent"
     )
 }
 
@@ -4920,6 +5184,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/exportfailed"
                 | "/clipboard"
                 | "/resetsettings"
+                | "/language"
+                | "/metered"
+                | "/devicebusy"
+                | "/clearrecent"
         )
 }
 
@@ -4983,6 +5251,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/exportfailed"
             | "/clipboard"
             | "/resetsettings"
+            | "/language"
+            | "/metered"
+            | "/devicebusy"
+            | "/clearrecent"
     ) {
         return String::new();
     }
@@ -5179,6 +5451,20 @@ mod tests {
         assert_eq!(routed_arg("POST", "/clipboard", "q=opened"), "opened");
         assert_eq!(routed_arg("POST", "/resetsettings", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/resetsettings", "q=ask"), "ask");
+        assert_eq!(routed_arg("GET", "/language", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/language", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/language", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/metered", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/metered", "q=anyway"), "");
+        assert_eq!(routed_arg("GET", "/devicebusy", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/devicebusy", "q=opened"), "");
+        assert_eq!(routed_arg("GET", "/clearrecent", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/clearrecent", "q=ask"), "");
+        assert_eq!(routed_arg("POST", "/language", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/metered", "q=anyway"), "anyway");
+        assert_eq!(routed_arg("POST", "/devicebusy", "q=opened"), "opened");
+        assert_eq!(routed_arg("POST", "/clearrecent", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/clearrecent", "q=ask"), "ask");
     }
 
     #[test]
