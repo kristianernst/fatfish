@@ -5,13 +5,13 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    A11yDemo, AboutDemo, AccountDemo, ArchiveDemo, BackupDemo, ContactDemo, CrashDemo, DeniedDemo,
-    DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo,
-    FailedDemo, FeedbackDemo, Glance, HelpDemo, HistoryDemo, JournalDemo, LockedDemo, MicDemo,
-    MigrateDemo, MoveDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
-    ReconnectDemo, RenameDemo, SearchDemo, ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo,
-    SuspendDemo, SyncDemo, ThermalDemo, UpdateDemo, UpdateInstallDemo, View, WelcomeDemo,
-    WhatsNewDemo, WipeDemo,
+    A11yDemo, AboutDemo, AccountDemo, ArchiveDemo, BackupDemo, ClipboardDemo, ContactDemo,
+    CrashDemo, DeniedDemo, DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo,
+    ExportDemo, ExportDoneDemo, ExportFailedDemo, FailedDemo, FeedbackDemo, Glance, HelpDemo,
+    HistoryDemo, JournalDemo, LockedDemo, MicDemo, MigrateDemo, MoveDemo, NotifyDemo, OfflineKind,
+    PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RenameDemo, ResetSettingsDemo, SearchDemo,
+    ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo,
+    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, WelcomeDemo, WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -225,6 +225,10 @@ enum Screen {
     SourceGone,
     DiagnosticsReport,
     Move,
+    Timezone,
+    ExportFailed,
+    Clipboard,
+    ResetSettings,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -297,6 +301,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::Move {
         return Screen::Move;
     }
+    if view.glance == Glance::Timezone {
+        return Screen::Timezone;
+    }
+    if view.glance == Glance::ResetSettings {
+        return Screen::ResetSettings;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -358,6 +368,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::SourceGone => Screen::SourceGone,
         Glance::DiagnosticsReport => Screen::DiagnosticsReport,
         Glance::Move => Screen::Move,
+        Glance::Timezone => Screen::Timezone,
+        Glance::ExportFailed => Screen::ExportFailed,
+        Glance::Clipboard => Screen::Clipboard,
+        Glance::ResetSettings => Screen::ResetSettings,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -502,6 +516,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::SourceGone => source_gone_plate(view),
         Screen::DiagnosticsReport => diagnostics_report_plate(view),
         Screen::Move => move_plate(view),
+        Screen::Timezone => timezone_plate(view),
+        Screen::ExportFailed => export_failed_plate(view),
+        Screen::Clipboard => clipboard_plate(view),
+        Screen::ResetSettings => reset_settings_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -1742,6 +1760,112 @@ fn move_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static st
     }
 }
 
+fn timezone_kind(view: &View<'_>) -> TimezoneDemo {
+    if view.timezone_demo == TimezoneDemo::Kept {
+        TimezoneDemo::Kept
+    } else if view.live_capture() && view.timezone_demo == TimezoneDemo::StopFocus {
+        TimezoneDemo::StopFocus
+    } else if view.live_capture() {
+        TimezoneDemo::Recording
+    } else {
+        TimezoneDemo::Idle
+    }
+}
+
+fn timezone_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match timezone_kind(view) {
+        TimezoneDemo::StopFocus => (
+            "Timezone changed",
+            "Recording",
+            Tone::Warn,
+            "Timezone jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        TimezoneDemo::Recording => (
+            "Timezone changed",
+            "Recording",
+            Tone::Warn,
+            "System timezone changed mid-session. Times may look off until restart. Pause and Stop stay available.",
+        ),
+        TimezoneDemo::Kept => (
+            "Timezone changed",
+            "Capturing",
+            Tone::Ok,
+            "Timezone change noted. Still writing to this session.",
+        ),
+        TimezoneDemo::Idle => (
+            "Timezone changed",
+            "Idle",
+            Tone::Muted,
+            "System timezone changed. Timestamps may look off until you restart Owner.",
+        ),
+    }
+}
+
+fn export_failed_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.export_failed_demo == ExportFailedDemo::Retried {
+        (
+            "Export failed",
+            "Retried · Demo",
+            Tone::Ok,
+            "Sample retry shown. This Demo does not write files or change capture.",
+        )
+    } else {
+        (
+            "Export failed",
+            "Demo",
+            Tone::Warn,
+            "Sample export could not finish. Retry is presentation only — nothing is written.",
+        )
+    }
+}
+
+fn clipboard_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.clipboard_demo == ClipboardDemo::Opened {
+        (
+            "Clipboard blocked",
+            "Settings · Demo",
+            Tone::Ok,
+            "Sample settings path shown. This Demo does not grant clipboard or paste access.",
+        )
+    } else {
+        (
+            "Clipboard blocked",
+            "Demo",
+            Tone::Warn,
+            "Paste or clipboard access looks blocked by the OS. Open settings is navigation fiction only.",
+        )
+    }
+}
+
+fn reset_settings_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.reset_settings_demo {
+        ResetSettingsDemo::Reset if !view.live_capture() => (
+            "Reset settings",
+            "Reset",
+            Tone::Ok,
+            "Owner preferences are back to defaults. Capture can start again when ready.",
+        ),
+        ResetSettingsDemo::Confirm if !view.live_capture() => (
+            "Reset settings",
+            "Confirm",
+            Tone::Danger,
+            "Reset Owner preferences to defaults? Requested ≠ confirmed. Local settings only — journal is not wiped and enroll is not revoked.",
+        ),
+        _ if view.live_capture() => (
+            "Reset settings",
+            "Recording",
+            Tone::Warn,
+            "Resetting stops capture, then restores Owner prefs to defaults. Journal and enroll stay as-is.",
+        ),
+        _ => (
+            "Reset settings",
+            "Request",
+            Tone::Muted,
+            "Reset Owner preferences to defaults on this device. Local settings only — journal and enroll stay.",
+        ),
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -2267,6 +2391,22 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
         }
         Screen::Move => {
             kv(page, "Journal", &esc(view.journal_path));
+            kv(page, "Enroll", "Stays");
+            return;
+        }
+        Screen::Timezone => return,
+        Screen::ExportFailed => return,
+        Screen::Clipboard => return,
+        Screen::ResetSettings => {
+            kv(
+                page,
+                "Journal",
+                if view.reset_settings_demo == ResetSettingsDemo::Reset && !view.live_capture() {
+                    "Unchanged"
+                } else {
+                    "Stays"
+                },
+            );
             kv(page, "Enroll", "Stays");
             return;
         }
@@ -3030,6 +3170,82 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::Timezone => {
+            if view.live_capture() {
+                if timezone_kind(view) == TimezoneDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match timezone_kind(view) {
+                TimezoneDemo::Recording | TimezoneDemo::StopFocus => {
+                    action(page, "/timezone?q=go", "Keep capturing", true, "quiet");
+                    action(page, "/session", "Dismiss", true, "quiet");
+                }
+                TimezoneDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                TimezoneDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
+        Screen::ExportFailed => {
+            if view.export_failed_demo == ExportFailedDemo::Retried {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/exportfailed?q=retry", "Retry", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::Clipboard => {
+            if view.clipboard_demo == ClipboardDemo::Opened {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/settings", "Open settings", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::ResetSettings => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.reset_settings_demo {
+                ResetSettingsDemo::Reset if !view.live_capture() => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                ResetSettingsDemo::Confirm => {
+                    if view.live_capture() {
+                        action(
+                            page,
+                            "/resetsettings?q=go",
+                            "Reset &amp; stop",
+                            true,
+                            "danger",
+                        );
+                    } else {
+                        action(page, "/resetsettings?q=go", "Reset", true, "danger");
+                    }
+                    action(page, "/resetsettings", "Cancel", true, "quiet");
+                }
+                _ => {
+                    action(page, "/resetsettings?q=ask", "Reset", true, "danger");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::ExportDone => {
             action(page, "/home", "Done", true, "primary");
             paused_stop(view, page);
@@ -3197,6 +3413,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                 "",
             );
             action(page, "/move", "Move journal", !view.closed, "");
+            action(page, "/timezone", "Timezone changed", !view.closed, "");
+            action(page, "/exportfailed", "Export failed Demo", true, "");
+            action(page, "/clipboard", "Clipboard blocked Demo", true, "");
+            action(page, "/resetsettings", "Reset settings", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -3253,6 +3473,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::SourceGone
         | Screen::DiagnosticsReport
         | Screen::Move
+        | Screen::Timezone
+        | Screen::ExportFailed
+        | Screen::Clipboard
+        | Screen::ResetSettings
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -3547,6 +3771,29 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/move", "Recording", true, "");
                     action(page, "/move?q=moved", "Moved", true, "");
                 }
+                Screen::Timezone => {
+                    if !view.live_capture() {
+                        action(page, "/timezone", "Idle", true, "");
+                    }
+                    action(page, "/timezone?q=live", "Recording", true, "");
+                    action(page, "/timezone?q=stop", "Stop-focused", true, "");
+                    action(page, "/timezone?q=kept", "Kept", true, "");
+                }
+                Screen::ExportFailed => {
+                    action(page, "/exportfailed", "Idle", true, "");
+                    action(page, "/exportfailed?q=retry", "Retried", true, "");
+                }
+                Screen::Clipboard => {
+                    action(page, "/clipboard", "Idle", true, "");
+                    action(page, "/clipboard?q=opened", "Opened", true, "");
+                }
+                Screen::ResetSettings => {
+                    if !view.live_capture() {
+                        action(page, "/resetsettings", "Request", true, "");
+                        action(page, "/resetsettings?q=ask", "Confirm", true, "");
+                    }
+                    action(page, "/resetsettings", "Recording", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -3699,6 +3946,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::SourceGone => "sourcegone",
         Screen::DiagnosticsReport => "diagnosticsdemo",
         Screen::Move => "move",
+        Screen::Timezone => "timezone",
+        Screen::ExportFailed => "exportfailed",
+        Screen::Clipboard => "clipboard",
+        Screen::ResetSettings => "resetsettings",
     });
     page.push_str("</span>");
 }
@@ -4492,6 +4743,10 @@ pub(crate) fn dispatch(
             | "/sourcegone"
             | "/diagnosticsdemo"
             | "/move"
+            | "/timezone"
+            | "/exportfailed"
+            | "/clipboard"
+            | "/resetsettings"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -4634,6 +4889,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/archive"
             | "/locked"
             | "/move"
+            | "/resetsettings"
     )
 }
 
@@ -4660,6 +4916,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/sourcegone"
                 | "/diagnosticsdemo"
                 | "/move"
+                | "/timezone"
+                | "/exportfailed"
+                | "/clipboard"
+                | "/resetsettings"
         )
 }
 
@@ -4719,6 +4979,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/sourcegone"
             | "/diagnosticsdemo"
             | "/move"
+            | "/timezone"
+            | "/exportfailed"
+            | "/clipboard"
+            | "/resetsettings"
     ) {
         return String::new();
     }
@@ -4901,6 +5165,20 @@ mod tests {
         assert_eq!(routed_arg("POST", "/diagnosticsdemo", "q=sent"), "sent");
         assert_eq!(routed_arg("POST", "/move", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/move", "q=ask"), "ask");
+        assert_eq!(routed_arg("GET", "/timezone", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/timezone", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/timezone", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/exportfailed", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/exportfailed", "q=retry"), "");
+        assert_eq!(routed_arg("GET", "/clipboard", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/clipboard", "q=opened"), "");
+        assert_eq!(routed_arg("GET", "/resetsettings", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/resetsettings", "q=ask"), "");
+        assert_eq!(routed_arg("POST", "/timezone", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/exportfailed", "q=retry"), "retry");
+        assert_eq!(routed_arg("POST", "/clipboard", "q=opened"), "opened");
+        assert_eq!(routed_arg("POST", "/resetsettings", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/resetsettings", "q=ask"), "ask");
     }
 
     #[test]
