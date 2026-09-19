@@ -226,6 +226,9 @@ pub(crate) enum A11yDemo {
     Tips,
     Motion,
     Contrast,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FailedDemo {
     Failed,
     Retrying,

@@ -1443,6 +1443,8 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
         }
         Screen::A11y => {
             a11y_body(view, page);
+            return;
+        }
         Screen::Failed => {
             failed_body(view, page);
             return;
