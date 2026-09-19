@@ -3220,10 +3220,11 @@ impl OwnerPanel {
                 }
             }
             "ask" | "confirm" => {
-                if self.stop_all_demo != StopAllDemo::Stopped {
+                if self.stop_all_demo != StopAllDemo::Stopped || self.view().happening == "Paused" {
                     self.stop_all_demo = StopAllDemo::Confirm;
                 }
             }
+            "stopped" if self.view().happening == "Paused" => {}
             "stopped" if !self.view().live_capture() => {
                 self.stop_all_demo = StopAllDemo::Stopped;
             }
@@ -13943,6 +13944,92 @@ mod tests {
         assert!(!stopped_actions.contains("action=\"/stopall"));
         assert_eq!(
             html::dispatch(&mut session, "POST", "/home", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_demo_stopped_rejected_while_paused() {
+        let (mut session, directory) = panel("explore23-stopall-demo-paused");
+        let port = 17665;
+        let local = Some("http://127.0.0.1:17665");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=stopped", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        let idle = session.html();
+        assert!(idle.contains("id=badge>Stopped"));
+        assert!(idle.contains("/stopall?q=stopped"));
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/stopall", "q=stopped", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=stopped", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        let preview = session.html();
+        assert!(preview.contains("id=surface>stopall"));
+        assert!(!preview.contains("id=badge>Stopped"));
+        assert!(preview.contains("id=badge>Request"));
+        assert!(!preview.contains("/stopall?q=stopped"));
+        let preview_actions = &preview[..preview.find("<details class=demo>").unwrap()];
+        assert!(preview_actions.contains(">Stop all<"));
+        assert!(preview_actions.contains("action=\"/stopall?q=ask\""));
+        assert!(!preview_actions.contains(">Done<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=stopped", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(!confirm.contains("id=badge>Stopped"));
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Stop all<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert!(!confirm_actions.contains(">Done<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
             html::Status::Redirect
         );
         assert_eq!(session.view().happening, "Stopped");

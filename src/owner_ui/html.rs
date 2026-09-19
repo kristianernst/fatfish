@@ -2612,6 +2612,10 @@ fn power_save_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'sta
     }
 }
 
+fn stop_all_terminal(view: &View<'_>) -> bool {
+    view.stop_all_demo == StopAllDemo::Stopped && !view.live_capture() && view.happening != "Paused"
+}
+
 fn stop_all_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
     if view.stop_all_demo == StopAllDemo::Stopped {
         if view.happening == "Stopping…" {
@@ -2622,7 +2626,7 @@ fn stop_all_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'stati
                 "Stop requested. Waiting for ack. Enroll and the journal stay.",
             );
         }
-        if !view.live_capture() {
+        if stop_all_terminal(view) {
             return (
                 "Stop all",
                 "Stopped",
@@ -3297,7 +3301,7 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             return;
         }
         Screen::StopAll => {
-            let stopped = view.stop_all_demo == StopAllDemo::Stopped && !view.live_capture();
+            let stopped = stop_all_terminal(view);
             kv(
                 page,
                 "Capture",
@@ -4509,7 +4513,7 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 action(page, "/stop", "Stop", !view.stop_completed, "quiet");
             }
             match view.stop_all_demo {
-                StopAllDemo::Stopped if !view.live_capture() => {
+                StopAllDemo::Stopped if stop_all_terminal(view) => {
                     action(page, "/home", "Done", true, "primary")
                 }
                 StopAllDemo::Stopped => {
@@ -5337,7 +5341,9 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     if !view.live_capture() {
                         action(page, "/stopall", "Request", true, "");
                         action(page, "/stopall?q=ask", "Confirm", true, "");
-                        action(page, "/stopall?q=stopped", "Stopped", true, "");
+                        if view.happening != "Paused" {
+                            action(page, "/stopall?q=stopped", "Stopped", true, "");
+                        }
                     }
                     action(page, "/stopall", "Recording", true, "");
                 }
