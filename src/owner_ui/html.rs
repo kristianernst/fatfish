@@ -94,7 +94,7 @@ pub fn render(view: &View<'_>) -> String {
         page.push_str("</p>");
     }
     page.push_str("</div>");
-    if !matches!(screen(view), Screen::Context) {
+    if matches!(screen(view), Screen::Session) {
         for hit in view.hits {
             page.push_str("<div class=hit><div class=meta>");
             page.push_str(&esc(&hit.source));
