@@ -71,6 +71,10 @@ pub(crate) enum Glance {
     Rate,
     Migrate,
     A11y,
+    Failed,
+    Pending,
+    WhatsNew,
+    Feedback,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,6 +226,30 @@ pub(crate) enum A11yDemo {
     Tips,
     Motion,
     Contrast,
+pub(crate) enum FailedDemo {
+    Failed,
+    Retrying,
+    Live,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingDemo {
+    Pending,
+    Confirmed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WhatsNewDemo {
+    Notes,
+    Dismissed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FeedbackDemo {
+    Compose,
+    Sent,
 }
 
 pub struct Hit {
@@ -273,6 +301,10 @@ pub struct View<'a> {
     pub(crate) rate_demo: RateDemo,
     pub(crate) migrate_demo: MigrateDemo,
     pub(crate) a11y_demo: A11yDemo,
+    pub(crate) failed_demo: FailedDemo,
+    pub(crate) pending_demo: PendingDemo,
+    pub(crate) whatsnew_demo: WhatsNewDemo,
+    pub(crate) feedback_demo: FeedbackDemo,
     pub hits: &'a [Hit],
 }
 
@@ -325,6 +357,10 @@ pub struct OwnerPanel {
     rate_demo: RateDemo,
     migrate_demo: MigrateDemo,
     a11y_demo: A11yDemo,
+    failed_demo: FailedDemo,
+    pending_demo: PendingDemo,
+    whatsnew_demo: WhatsNewDemo,
+    feedback_demo: FeedbackDemo,
     forget_return: Glance,
 }
 
@@ -437,6 +473,10 @@ impl OwnerPanel {
             rate_demo: RateDemo::Limited,
             migrate_demo: MigrateDemo::Migrated,
             a11y_demo: A11yDemo::Tips,
+            failed_demo: FailedDemo::Failed,
+            pending_demo: PendingDemo::Pending,
+            whatsnew_demo: WhatsNewDemo::Notes,
+            feedback_demo: FeedbackDemo::Compose,
             forget_return: Glance::Home,
         }
     }
@@ -482,6 +522,10 @@ impl OwnerPanel {
             rate_demo: RateDemo::Limited,
             migrate_demo: MigrateDemo::Migrated,
             a11y_demo: A11yDemo::Tips,
+            failed_demo: FailedDemo::Failed,
+            pending_demo: PendingDemo::Pending,
+            whatsnew_demo: WhatsNewDemo::Notes,
+            feedback_demo: FeedbackDemo::Compose,
             forget_return: Glance::Home,
         }
     }
@@ -548,6 +592,10 @@ impl OwnerPanel {
             "rate" => self.rate(arg),
             "migrate" => self.migrate(arg),
             "a11y" => self.a11y(arg),
+            "failed" => self.failed(arg),
+            "pending" => self.pending(arg),
+            "whatsnew" => self.whatsnew(arg),
+            "feedback" => self.feedback(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -685,6 +733,10 @@ impl OwnerPanel {
             rate_demo: self.rate_demo,
             migrate_demo: self.migrate_demo,
             a11y_demo: self.a11y_demo,
+            failed_demo: self.failed_demo,
+            pending_demo: self.pending_demo,
+            whatsnew_demo: self.whatsnew_demo,
+            feedback_demo: self.feedback_demo,
             hits: &self.hits,
         }
     }
@@ -757,10 +809,14 @@ impl OwnerPanel {
     }
 
     fn pause(&mut self) -> Result<(), String> {
+        let from_failed = self.glance == Glance::Failed;
         self.demo_fail = false;
         self.require_live()?.pause()?;
         self.last = Last::Pause;
         self.failure = None;
+        if from_failed {
+            self.glance = Glance::Session;
+        }
         Ok(())
     }
 
@@ -796,10 +852,15 @@ impl OwnerPanel {
     }
 
     fn stop(&mut self) -> Result<(), String> {
+        let from_failed = self.glance == Glance::Failed;
         self.demo_fail = false;
         let Some(controls) = self.controls.as_mut() else {
             self.last = Last::Stop;
             self.stop_completed = true;
+            if from_failed {
+                self.failed_demo = FailedDemo::Stopped;
+                self.glance = Glance::Failed;
+            }
             return Ok(());
         };
         self.last = Last::Stop;
@@ -807,6 +868,10 @@ impl OwnerPanel {
         match controls.stop() {
             Ok(_) => {
                 self.stop_completed = true;
+                if from_failed {
+                    self.failed_demo = FailedDemo::Stopped;
+                    self.glance = Glance::Failed;
+                }
                 Ok(())
             }
             Err(reason) if reason == "pause_pending" => Ok(()),
@@ -1349,6 +1414,69 @@ impl OwnerPanel {
             _ => A11yDemo::Tips,
         };
         self.glance = Glance::A11y;
+        Ok(())
+    }
+
+    fn failed(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.failed_demo = match arg {
+            "retry" | "retrying" => {
+                if !self.view().live_capture()
+                    && matches!(self.view().permitted, "Notes" | "TextEdit window")
+                {
+                    let _ = self.start();
+                }
+                FailedDemo::Retrying
+            }
+            "live" => FailedDemo::Live,
+            "stopped" => FailedDemo::Stopped,
+            _ => FailedDemo::Failed,
+        };
+        self.glance = Glance::Failed;
+        Ok(())
+    }
+
+    fn pending(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.pending_demo = match arg {
+            "confirmed" => {
+                if self.controls.is_some() {
+                    let _ = self.enroll();
+                }
+                PendingDemo::Confirmed
+            }
+            "cancelled" => PendingDemo::Cancelled,
+            _ => PendingDemo::Pending,
+        };
+        self.glance = Glance::Pending;
+        Ok(())
+    }
+
+    fn whatsnew(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.whatsnew_demo = match arg {
+            "dismissed" => WhatsNewDemo::Dismissed,
+            _ => WhatsNewDemo::Notes,
+        };
+        self.glance = Glance::WhatsNew;
+        Ok(())
+    }
+
+    fn feedback(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.feedback_demo = match arg {
+            "sent" => FeedbackDemo::Sent,
+            _ => FeedbackDemo::Compose,
+        };
+        self.glance = Glance::Feedback;
         Ok(())
     }
 
@@ -2778,6 +2906,203 @@ mod tests {
         assert!(clearing.contains("id=surface>cache"));
         assert!(clearing.contains("Clearing…"));
         assert!(clearing.contains("Demo fiction"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore10_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore10-plates");
+        let port = 17472;
+        let local = Some("http://127.0.0.1:17472");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "", local, port),
+            html::Status::Redirect
+        );
+        let failed = session.html();
+        assert!(failed.contains("id=surface>failed"));
+        assert!(failed.contains("id=title>Capture failed"));
+        assert!(failed.contains("id=badge>Failed"));
+        assert!(failed.contains("Recorder failed. Retry to resume, or Stop."));
+        assert!(failed.contains("Enrollment stays as-is."));
+        assert!(failed.contains("Open · not writing"));
+        assert!(failed.contains("Unchanged"));
+        assert!(failed.contains("Retry"));
+        assert!(failed.contains("<form method=post action=\"/stop\">"));
+        let failed_actions = &failed[..failed.find("<details class=demo>").unwrap()];
+        assert!(failed_actions.contains("class=primary"));
+        assert_eq!(failed_actions.matches("class=primary").count(), 1);
+        assert!(!failed_actions.contains("Retry pause"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/pending", "q=confirmed", None, port),
+            html::Status::Ok
+        );
+        assert_ne!(session.view().permitted, "Notes");
+        assert_eq!(session.view().glance, Glance::Pending);
+        let pending_get = session.html();
+        assert!(pending_get.contains("id=badge>Pending"));
+        assert!(!pending_get.contains("Notes ready"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pending", "", local, port),
+            html::Status::Redirect
+        );
+        let pending = session.html();
+        assert!(pending.contains("id=surface>pending"));
+        assert!(pending.contains("id=title>Enroll pending"));
+        assert!(pending.contains("id=badge>Pending"));
+        assert!(pending.contains("Requested ≠ confirmed"));
+        assert!(pending.contains("Requested · not confirmed"));
+        assert!(pending.contains("Design only · not granted"));
+        assert!(pending.contains("Cancel"));
+        let pending_actions = &pending[..pending.find("<details class=demo>").unwrap()];
+        assert!(!pending_actions.contains("Start capture"));
+        assert!(!pending_actions.contains("action=\"/start\""));
+        assert!(!pending_actions.contains("class=primary"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pending", "q=confirmed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().permitted, "Notes");
+        let confirmed = session.html();
+        assert!(confirmed.contains("Notes ready"));
+        assert!(confirmed.contains("<form method=post action=\"/start\">"));
+        session.command("pending", "").unwrap();
+        let still_pending = session.html();
+        let still_actions = &still_pending[..still_pending.find("<details class=demo>").unwrap()];
+        assert!(!still_actions.contains("Start capture"));
+        assert!(!still_actions.contains("action=\"/start\""));
+
+        session.command("home", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/failed", "q=retry", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().start_unacked);
+        assert_eq!(session.view().glance, Glance::Failed);
+        let idle_get = session.html();
+        assert!(idle_get.contains("id=badge>Failed"));
+        assert!(!idle_get.contains("id=badge>Retrying…"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/whatsnew", "", local, port),
+            html::Status::Redirect
+        );
+        let whatsnew = session.html();
+        assert!(whatsnew.contains("id=surface>whatsnew"));
+        assert!(whatsnew.contains("id=title>What's new"));
+        assert!(whatsnew.contains("What's new · Demo"));
+        assert!(whatsnew.contains("not a live feed"));
+        assert!(whatsnew.contains("0.1.1 · Demo"));
+        assert!(whatsnew.contains("~12 MB"));
+        assert!(whatsnew.contains("Requested ≠ confirmed"));
+        let whatsnew_actions = &whatsnew[..whatsnew.find("<details class=demo>").unwrap()];
+        assert!(whatsnew_actions.contains(">Done<"));
+        assert!(whatsnew_actions.contains("class=primary"));
+        assert_eq!(whatsnew_actions.matches("class=primary").count(), 1);
+        assert!(!whatsnew_actions.contains(">Close<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/whatsnew", "q=dismissed", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().whatsnew_demo, WhatsNewDemo::Notes);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/feedback", "", local, port),
+            html::Status::Redirect
+        );
+        let feedback = session.html();
+        assert!(feedback.contains("id=surface>feedback"));
+        assert!(feedback.contains("id=title>Send feedback"));
+        assert!(feedback.contains("Feedback · Demo"));
+        assert!(feedback.contains("Leaves Mac"));
+        assert!(feedback.contains("Never · Demo"));
+        assert!(feedback.contains("Telemetry"));
+        assert!(feedback.contains("Off"));
+        assert!(feedback.contains("In-app · Demo"));
+        assert!(feedback.contains("Send (Demo)"));
+        assert!(!feedback.contains("id=surface>contact"));
+        assert!(!feedback.contains("Contact support"));
+        assert!(!feedback.contains("mailto:") && !feedback.contains("smtp"));
+        let feedback_actions = &feedback[..feedback.find("<details class=demo>").unwrap()];
+        assert!(feedback_actions.contains("class=primary"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/feedback", "q=sent", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().feedback_demo, FeedbackDemo::Compose);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/feedback", "q=sent", local, port),
+            html::Status::Redirect
+        );
+        let sent = session.html();
+        assert!(sent.contains("Sent · Demo"));
+        assert!(sent.contains("no mail ticket") || sent.contains("distinct from Contact"));
+        assert!(!sent.contains("mailto:") && !sent.contains("smtp"));
+        assert_eq!(session.view().permitted, "Notes");
+
+        session.command("home", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for command in ["pending", "whatsnew", "feedback"] {
+            session.command(command, "").unwrap();
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+        }
+        for route in ["/failed", "/pending", "/whatsnew", "/feedback"] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", route, "q=retry", None, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording", "{route}");
+            assert!(!session.view().stop_completed, "{route}");
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().permitted, "Notes");
+        let live = session.html();
+        assert!(live.contains("id=surface>failed"));
+        assert!(live.contains("Capture may still be live."));
+        assert!(live.contains("Retry"));
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains("class=primary"));
+        assert!(!live_actions.contains("Retry pause"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stop", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_ne!(session.view().happening, "Recording");
+        let stopped = session.html();
+        assert!(stopped.contains("id=surface>failed"));
+        assert!(stopped.contains("Enrollment was not cleared") || stopped.contains("Unchanged"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
