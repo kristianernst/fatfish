@@ -2,6 +2,7 @@
 //! Happening is the confirmed phrase. Start/pause/revoke stay requested until poll.
 
 mod html;
+mod install;
 #[cfg(test)]
 mod rehearsal_tests;
 
@@ -1083,6 +1084,35 @@ mod tests {
         assert!(session.html().contains("id=badge>Ready"));
         assert!(session.html().contains("Notes"));
         assert!(!session.html().contains("Chrome"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_fatfish_is_standalone_light_page() {
+        let (mut session, directory) = panel("get");
+        let home = session.html();
+        assert!(home.contains("id=surface>home"));
+        assert!(home.contains("action=\"/get\""));
+        assert!(home.contains("Get fatfish"));
+        assert!(home.contains("--bg:#0c0d10"));
+        assert!(!home.contains("id=surface>get"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/get", "", None, 17466),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().glance, Glance::Home);
+        let get = html::page(&session, "/get", "");
+        assert!(get.contains("id=surface>get"));
+        assert!(get.contains("id=phase>ready"));
+        assert!(get.contains("--bg:#fff"));
+        assert!(get.contains("~42 MB"));
+        assert!(get.contains("Demo"));
+        assert!(!get.contains("App Store"));
+        let done = html::page(&session, "/get", "p=done");
+        assert!(done.contains("id=phase>done"));
+        assert!(done.contains("Open Owner"));
+        assert_eq!(session.view().glance, Glance::Home);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }

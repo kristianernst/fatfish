@@ -461,6 +461,7 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/session", "Open enroll", true, "");
             action(page, "/context", "Context glance", true, "");
             action(page, "/storage", "Storage summary", true, "");
+            page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/close", "Close", !view.closed, "");
             page.push_str("</div></details>");
             return;
@@ -660,7 +661,7 @@ pub fn serve(session: &mut super::OwnerPanel, port: u16) -> Result<(), String> {
                 );
             }
             Status::Ok => {
-                let body = render(&session.view());
+                let body = page(session, route, query);
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -674,6 +675,14 @@ pub fn serve(session: &mut super::OwnerPanel, port: u16) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn page(session: &super::OwnerPanel, route: &str, query: &str) -> String {
+    if route == "/get" {
+        super::install::render(super::install::phase(query))
+    } else {
+        render(&session.view())
+    }
 }
 
 pub(crate) fn dispatch(
