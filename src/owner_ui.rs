@@ -1,5 +1,5 @@
 //! Thin owner chrome over [`crate::owner::OwnerControls`].
-//! Happening is one phrase from requested≠confirmed; pause stays “Pausing…” until poll.
+//! Happening is the confirmed phrase. Start/pause/revoke stay requested until poll.
 
 mod html;
 #[cfg(test)]
@@ -26,8 +26,10 @@ const CANARY: &str = "bra63ownercanary";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Last {
     None,
+    Start,
     Pause,
     Stop,
+    Revoke,
 }
 
 pub struct Hit {
@@ -46,6 +48,8 @@ pub struct View<'a> {
     pub failure: Option<&'static str>,
     pub closed: bool,
     pub stop_completed: bool,
+    pub start_unacked: bool,
+    pub revoke_unacked: bool,
     pub hits: &'a [Hit],
 }
 
@@ -233,6 +237,15 @@ impl OwnerPanel {
 
     pub fn view(&self) -> View<'_> {
         let snap = self.controls.as_ref().map(OwnerControls::snapshot);
+        let happening = if self.blocked {
+            "Blocked"
+        } else {
+            happening(
+                snap.as_ref().map(|s| s.recording.confirmed),
+                self.last,
+                self.closed,
+            )
+        };
         View {
             permitted: match snap.as_ref().map(|s| &s.enrollment) {
                 None | Some(Enrollment::Absent) => "none",
@@ -250,15 +263,7 @@ impl OwnerPanel {
                     ..
                 }) => "revoked",
             },
-            happening: if self.blocked {
-                "Blocked"
-            } else {
-                happening(
-                    snap.as_ref().map(|s| s.recording.confirmed),
-                    self.last,
-                    self.closed,
-                )
-            },
+            happening,
             retained: match snap.as_ref().map(|s| &s.journal) {
                 None | Some(JournalAvailability::Unavailable { .. }) => {
                     "journal unavailable".into()
@@ -277,6 +282,8 @@ impl OwnerPanel {
                     .as_ref()
                     .is_some_and(|s| s.recording.session == SessionLife::Closed),
             stop_completed: self.stop_completed,
+            start_unacked: matches!(self.last, Last::Start) && happening == "Recording",
+            revoke_unacked: matches!(self.last, Last::Revoke) && !self.blocked,
             hits: &self.hits,
         }
     }
@@ -325,7 +332,7 @@ impl OwnerPanel {
             return self.fail("not_enrolled");
         }
         self.require_live()?.start()?;
-        self.last = Last::None;
+        self.last = Last::Start;
         self.stop_completed = false;
         self.failure = None;
         Ok(())
@@ -334,6 +341,9 @@ impl OwnerPanel {
     fn record(&mut self, text: &str) -> Result<(), String> {
         match self.require_live()?.capture_text(text) {
             Ok(()) => {
+                if self.last == Last::Start {
+                    self.last = Last::None;
+                }
                 self.failure = None;
                 Ok(())
             }
@@ -355,6 +365,12 @@ impl OwnerPanel {
         let snap = controls.poll();
         if self.last == Last::Stop && snap.recording.confirmed == Confirmed::Paused {
             self.stop_completed = true;
+        }
+        if self.last == Last::Start && snap.recording.confirmed == Confirmed::Running {
+            self.last = Last::None;
+        }
+        if self.last == Last::Revoke {
+            self.last = Last::Pause;
         }
         if let Confirmed::Failed { reason } = snap.recording.confirmed {
             self.failure = Some(pause_reason(reason).into());
@@ -411,6 +427,8 @@ impl OwnerPanel {
         if self.rehearsal {
             self.hits.clear();
             self.last = Last::Pause;
+        } else {
+            self.last = Last::Revoke;
         }
         self.failure = None;
         Ok(())
@@ -547,6 +565,9 @@ impl OwnerPanel {
         session.command("enroll", "")?;
         write("02-enrolled.html", &session)?;
         session.command("start", "")?;
+        let starting = session.view().start_unacked && session.view().happening == "Recording";
+        write("02b-starting.html", &session)?;
+        session.command("poll", "")?;
         session.command("record", CANARY)?;
         write("03-recording.html", &session)?;
         session.command("inspect", CANARY)?;
@@ -565,7 +586,12 @@ impl OwnerPanel {
         write("06-paused.html", &session)?;
 
         session.command("revoke", "")?;
-        let revoked = session.view().permitted == "revoked" && session.view().happening == "Paused";
+        let revoking = session.view().revoke_unacked && session.view().permitted == "revoked";
+        write("07a-revoking.html", &session)?;
+        session.command("poll", "")?;
+        let revoked = session.view().permitted == "revoked"
+            && session.view().happening == "Paused"
+            && !session.view().revoke_unacked;
         write("07-revoked.html", &session)?;
         session.command("forget", "")?;
         session.command("inspect", CANARY)?;
@@ -616,8 +642,10 @@ impl OwnerPanel {
 
         if !(idle_separated
             && inspected
+            && starting
             && pausing
             && paused
+            && revoking
             && revoked
             && forgotten
             && independent_stop
@@ -653,12 +681,12 @@ fn happening(confirmed: Option<Confirmed>, last: Last, closed: bool) -> &'static
         Some(Confirmed::Running) => "Recording",
         Some(Confirmed::Pausing) => match last {
             Last::Stop => "Stopping…",
-            Last::Pause | Last::None => "Pausing…",
+            Last::Pause | Last::None | Last::Start | Last::Revoke => "Pausing…",
         },
         Some(Confirmed::Paused) => match (last, closed) {
             (_, true) | (Last::Stop, _) => "Stopped",
-            (Last::Pause, false) => "Paused",
             (Last::None, false) => "Idle",
+            (Last::Pause | Last::Start | Last::Revoke, false) => "Paused",
         },
         Some(Confirmed::Failed { .. }) => "Pause failed",
     }
@@ -707,15 +735,32 @@ mod tests {
         let report = OwnerPanel::exercise_with(&cipher, &directory, Some(&html)).unwrap();
         assert_eq!(report["status"], "OWNER_UI_PASS");
         assert_eq!(report["backend"], "owner_controls");
+        let starting = fs::read_to_string(html.join("02b-starting.html")).unwrap();
+        assert!(starting.contains("id=badge>Starting…"));
+        assert!(starting.contains("id=happening>Recording"));
+        assert!(starting.contains("Requested — waiting for barrier ack."));
+        assert!(!starting.contains("id=badge>Capturing"));
         let pausing = fs::read_to_string(html.join("05-pausing.html")).unwrap();
         assert!(pausing.contains("id=happening>Pausing…"));
+        assert!(pausing.contains("id=badge>Pause requested"));
         assert!(!happening_is(&pausing, "Paused"));
         let paused = fs::read_to_string(html.join("06-paused.html")).unwrap();
         assert!(paused.contains("id=happening>Paused"));
+        assert!(paused.contains("id=badge>Paused"));
         assert!(!happening_is(&paused, "Pausing…"));
         assert!(paused.contains("<form method=post action=\"/start\">"));
+        let revoking = fs::read_to_string(html.join("07a-revoking.html")).unwrap();
+        assert!(revoking.contains("id=badge>Revoking…"));
+        assert!(!revoking.contains("<form method=post action=\"/enroll\">"));
         let revoked = fs::read_to_string(html.join("07-revoked.html")).unwrap();
         assert!(revoked.contains("<form method=post action=\"/enroll\">"));
+        assert!(revoked.contains("id=badge>None enrolled"));
+        let enrolled = fs::read_to_string(html.join("02-enrolled.html")).unwrap();
+        assert!(enrolled.contains("id=badge>Ready"));
+        assert!(enrolled.contains("<form method=post action=\"/start\">"));
+        let capturing = fs::read_to_string(html.join("03-recording.html")).unwrap();
+        assert!(capturing.contains("id=badge>Capturing"));
+        assert!(capturing.contains("<form method=post action=\"/pause\">"));
         let inspect = fs::read_to_string(html.join("04-inspect.html")).unwrap();
         assert!(inspect.contains(CANARY));
         assert!(inspect.contains(BUNDLE));
@@ -728,10 +773,12 @@ mod tests {
             for name in [
                 "01-idle.html",
                 "02-enrolled.html",
+                "02b-starting.html",
                 "03-recording.html",
                 "04-inspect.html",
                 "05-pausing.html",
                 "06-paused.html",
+                "07a-revoking.html",
                 "07-revoked.html",
                 "08-forgotten.html",
                 "09-independent-stop.html",

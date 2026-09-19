@@ -1,4 +1,4 @@
-//! Local inspector. Requested≠confirmed is one happening phrase; no duplicate rows.
+//! Local inspector. One badge + one line; requested stays visible until poll.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -7,111 +7,82 @@ use std::time::Duration;
 use super::View;
 
 const CSS: &str = "
-:root{--canvas:#101113;--ink:#F5F6F7;--muted:#BFC2C9;--warn:#E8BF7A;--control:rgb(255 255 255 / 8%);--axis:#4D525A}
+:root{--bg:#0c0d10;--plate:rgba(20,21,26,.92);--ink:#f2f3f5;--muted:#9aa0ab;--ok:#5dcea4;--warn:#e6b35c;--danger:#ff7a7a;--primary:#7aa2ff;--on-primary:#0c0d10;--input:rgb(255 255 255 / 8%);--border:rgb(255 255 255 / 8%)}
 *{box-sizing:border-box}
-html,body{margin:0;background:var(--canvas);color:var(--ink);font:15px/22px ui-sans-serif,system-ui,sans-serif}
-.window{width:420px;margin:48px auto;padding:18px 22px 22px}
-.status{margin-bottom:18px}
-.title{font-size:13px;margin:0 0 18px;letter-spacing:-.02em}
-.row{display:flex;justify-content:space-between;gap:16px;padding:7px 0}
-.k{color:var(--muted)}
-.actions{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 8px}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);font:15px/22px ui-sans-serif,system-ui,sans-serif}
+body{display:flex;align-items:center;justify-content:center}
+.plate{width:380px;margin:48px 16px;padding:24px 24px 20px;background:var(--plate);border:1px solid var(--border);border-radius:16px}
+.head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}
+h1{margin:0;font:600 18px/24px inherit;letter-spacing:-.02em}
+.chip{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 10px;font:600 11px/16px inherit;white-space:nowrap}
+.chip i{width:6px;height:6px;border-radius:50%;background:currentColor}
+.chip.muted{background:var(--input);color:var(--muted)}
+.chip.ok{background:color-mix(in srgb,var(--ok) 15%,transparent);color:var(--ok)}
+.chip.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
+.chip.danger{background:color-mix(in srgb,var(--danger) 15%,transparent);color:var(--danger)}
+.line{margin:12px 0 0;color:var(--muted);font:13px/20px inherit}
+.source{display:flex;align-items:center;gap:12px;margin:20px 0 0;font:600 13px/18px inherit}
+.source small{display:block;margin-top:2px;font:400 11px/16px inherit;color:var(--muted)}
+.source .st{margin-left:auto;font:600 11px/16px inherit;color:var(--warn)}
+.source .st.done{color:var(--muted)}
+.note{width:26px;height:26px;border-radius:6px;background:#f7d154;box-shadow:inset 0 5px 0 #f2c94c,inset 0 7px 0 #e8b83a;flex:none}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin:24px 0 0}
 form{margin:0}
-button{background:var(--control);color:var(--ink);border:0;border-radius:16px;height:32px;padding:0 14px;font:13px/20px inherit}
-button.outline{background:transparent;box-shadow:inset 0 0 0 1px var(--axis)}
-button.selected{background:var(--ink);color:var(--canvas)}
-button:disabled{opacity:.35}
-.search{display:flex;gap:8px;margin:12px 0 8px}
-.search input{flex:1;height:32px;border:0;border-radius:16px;background:var(--control);color:var(--ink);padding:0 12px;font:13px inherit}
-.fail{color:var(--warn);font-size:13px;margin-top:10px}
-.hit{margin-top:16px}
-.hit .meta{color:var(--muted);font-size:12px;line-height:18px}
+button{border:0;border-radius:999px;height:36px;padding:0 16px;font:600 12px/16px inherit}
+button.primary{background:var(--primary);color:var(--on-primary)}
+button.quiet{background:var(--input);color:var(--ink)}
+button.danger{background:var(--danger);color:var(--on-primary)}
+button.warn{background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn)}
+button:disabled{opacity:.45}
+.demo{margin:16px -24px -20px;padding:10px 24px 12px;border-top:1px solid var(--border)}
+.demo summary{color:rgb(154 160 171 / 70%);font:11px/16px inherit;cursor:pointer}
+.demo .row{display:flex;flex-wrap:wrap;gap:8px 12px;margin-top:8px}
+.demo button,.demo .row form button{height:auto;padding:0;background:none;color:var(--muted);font:11px/16px inherit}
+.fail{margin:12px 0 0;color:var(--warn);font:13px/20px inherit}
+.hit{margin:16px 24px 0}
+.hit .meta{color:var(--muted);font:12px/18px inherit}
 .hit pre{margin:6px 0 0;font:13px/20px ui-monospace,Menlo,monospace;white-space:pre-wrap}
-.note{color:var(--muted);font-size:12px;line-height:18px;margin-top:20px}
 ";
 
+const NOTES: &str = "<span class=note aria-hidden=true></span>";
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Ok,
+    Warn,
+    Danger,
+    Muted,
+}
+
 pub fn render(view: &View<'_>) -> String {
+    let (title, badge, tone, line) = plate(view);
+    let enrolled = matches!(view.permitted, "Notes" | "TextEdit window");
+    let source = match view.permitted {
+        "TextEdit window" => "TextEdit window",
+        _ => "Notes",
+    };
     let mut page = String::from(
         "<!DOCTYPE html><html lang=en><head><meta charset=utf-8><title>fatfish</title><style>",
     );
     page.push_str(CSS);
-    page.push_str("</style></head><body><div class=window><div class=status>");
-    action(
-        &mut page,
-        "/stop",
-        "Stop",
-        !view.stop_completed && !view.closed,
-        view.happening == "Stopped",
-        true,
-    );
-    page.push_str("</div><h1 class=title>fatfish</h1>");
-    row(&mut page, "Permitted", "permitted", view.permitted);
-    row(&mut page, "Happening", "happening", view.happening);
-    row(&mut page, "Retained", "retained", &view.retained);
-    page.push_str("<div class=actions>");
-    action(
-        &mut page,
-        "/enroll",
-        "Enroll",
-        !view.closed && matches!(view.permitted, "none" | "revoked"),
-        false,
-        true,
-    );
-    action(
-        &mut page,
-        "/start",
-        "Start",
-        !view.closed
-            && view.permitted == "Notes"
-            && matches!(view.happening, "Idle" | "Paused" | "Stopped"),
-        view.happening == "Recording",
-        true,
-    );
-    action(
-        &mut page,
-        &format!("/record?q={}", super::CANARY),
-        "Add synthetic sample",
-        !view.closed && view.happening == "Recording",
-        false,
-        true,
-    );
-    if view.happening == "Pausing…" || view.happening == "Stopping…" {
-        action(&mut page, "/poll", "Wait for ack", true, false, false);
-    } else {
-        action(
-            &mut page,
-            "/pause",
-            "Pause",
-            !view.closed && view.happening == "Recording",
-            view.happening == "Paused",
-            true,
-        );
-    }
-    action(
-        &mut page,
-        "/revoke",
-        "Revoke",
-        !view.closed && view.permitted == "Notes",
-        view.permitted == "revoked",
-        true,
-    );
-    action(
-        &mut page,
-        "/forget",
-        "Forget",
-        !view.closed && view.journal_available,
-        false,
-        true,
-    );
-    page.push_str("</div><form class=search method=get action=/inspect>");
-    page.push_str("<input name=q value=\"");
-    page.push_str(&esc(super::CANARY));
-    page.push_str("\" aria-label=Search><button type=submit>Inspect</button></form>");
+    page.push_str("</style></head><body><div class=plate>");
+    page.push_str("<div class=head><h1>");
+    page.push_str(title);
+    page.push_str("</h1>");
+    chip(&mut page, tone, badge);
+    page.push_str("</div><p class=line>");
+    page.push_str(&esc(line));
+    page.push_str("</p>");
+    facts(view, &mut page);
+    body(view, enrolled, source, &mut page);
+    actions(view, enrolled, &mut page);
+    demo(view, enrolled, &mut page);
     if let Some(failure) = view.failure {
         page.push_str("<p class=fail id=failure>");
         page.push_str(&esc(failure));
         page.push_str("</p>");
     }
+    page.push_str("</div>");
     for hit in view.hits {
         page.push_str("<div class=hit><div class=meta>");
         page.push_str(&esc(&hit.source));
@@ -124,42 +95,253 @@ pub fn render(view: &View<'_>) -> String {
         page.push_str("</pre></div>");
     }
     if view.stop_completed {
-        page.push_str("<p class=note id=stop-completed>Stop completed</p>");
+        page.push_str("<p hidden id=stop-completed>Stop completed</p>");
     }
-    page.push_str("<p class=note>Closing this window stops the recorder.</p>");
-    action(
-        &mut page,
-        "/close",
-        "Close",
-        !view.closed,
-        view.closed,
-        true,
-    );
-    page.push_str("</div></body></html>");
+    page.push_str("</body></html>");
     page
 }
 
-fn row(page: &mut String, key: &str, id: &str, value: &str) {
-    page.push_str("<div class=row><span class=k>");
-    page.push_str(key);
-    page.push_str("</span><span id=");
-    page.push_str(id);
-    page.push('>');
-    page.push_str(&esc(value));
-    page.push_str("</span></div>");
+fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.happening == "Blocked" {
+        return (
+            "Session",
+            "Blocked",
+            Tone::Danger,
+            "Close and reopen this journal.",
+        );
+    }
+    if view.revoke_unacked {
+        return (
+            "Revoke enrollment",
+            "Revoking…",
+            Tone::Warn,
+            "Requested — waiting for sources to clear.",
+        );
+    }
+    if view.permitted == "revoked" {
+        return (
+            "Revoke enrollment",
+            "None enrolled",
+            Tone::Muted,
+            "Permission cleared. Forget is separate.",
+        );
+    }
+    if view.start_unacked {
+        return (
+            "Start capture",
+            "Starting…",
+            Tone::Warn,
+            "Requested — waiting for barrier ack.",
+        );
+    }
+    match view.happening {
+        "Pausing…" => (
+            "Pause",
+            "Pause requested",
+            Tone::Warn,
+            "Requested — waiting for barrier ack.",
+        ),
+        "Stopping…" => (
+            "Stop",
+            "Stopping…",
+            Tone::Warn,
+            "Requested — waiting for barrier ack.",
+        ),
+        "Recording" => (
+            "Capturing",
+            "Capturing",
+            Tone::Ok,
+            if view.journal_available {
+                "Journal writing locally."
+            } else {
+                "journal unavailable"
+            },
+        ),
+        "Paused" => (
+            "Pause",
+            "Paused",
+            Tone::Muted,
+            "Barrier confirmed. Journal retained.",
+        ),
+        "Stopped" => ("Session", "Stopped", Tone::Muted, "Stop completed."),
+        "Pause failed" => (
+            "Pause",
+            "Pause failed",
+            Tone::Danger,
+            "No ack. Still capturing.",
+        ),
+        "Idle" if matches!(view.permitted, "Notes" | "TextEdit window") => (
+            "Start capture",
+            "Ready",
+            Tone::Muted,
+            "Enrollment confirmed. Ready when you are.",
+        ),
+        _ => (
+            "Enroll sources",
+            "None enrolled",
+            Tone::Muted,
+            if view.journal_available {
+                "Choose which apps may contribute text."
+            } else {
+                "journal unavailable"
+            },
+        ),
+    }
 }
 
-fn action(page: &mut String, href: &str, label: &str, enabled: bool, filled: bool, outline: bool) {
+fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
+    if view.start_unacked || view.happening == "Recording" {
+        page.push_str("<div class=source>");
+        page.push_str(NOTES);
+        page.push_str(&esc(source));
+        page.push_str("</div>");
+        return;
+    }
+    if view.revoke_unacked || view.permitted == "revoked" || view.happening == "Idle" {
+        page.push_str("<div class=source>");
+        page.push_str(NOTES);
+        page.push_str("<span>");
+        page.push_str(&esc(source));
+        if view.happening == "Idle" && !enrolled {
+            page.push_str("<small>Open note body text</small>");
+        }
+        page.push_str("</span>");
+        if view.revoke_unacked {
+            page.push_str("<span class=st>Revoking…</span>");
+        } else if view.permitted == "revoked" {
+            page.push_str("<span class=\"st done\">Revoked</span>");
+        }
+        page.push_str("</div>");
+    }
+}
+
+fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
+    page.push_str("<div class=actions>");
+    if view.closed || view.happening == "Blocked" {
+        action(page, "/close", "Close", false, "quiet");
+    } else if view.revoke_unacked {
+        action(page, "/poll", "Revoking…", false, "warn");
+    } else if view.permitted == "revoked" {
+        action(page, "/enroll", "Enroll again", true, "primary");
+        action(
+            page,
+            "/forget",
+            "Forget journal",
+            view.journal_available,
+            "quiet",
+        );
+    } else if view.start_unacked {
+        action(page, "/poll", "Starting…", false, "warn");
+    } else if view.happening == "Pausing…" || view.happening == "Stopping…" {
+        action(
+            page,
+            "/poll",
+            if view.happening == "Stopping…" {
+                "Stopping…"
+            } else {
+                "Pause requested…"
+            },
+            false,
+            "warn",
+        );
+    } else if view.happening == "Recording" || view.happening == "Pause failed" {
+        action(
+            page,
+            "/pause",
+            if view.happening == "Pause failed" {
+                "Retry pause"
+            } else {
+                "Pause"
+            },
+            true,
+            if view.happening == "Pause failed" {
+                "warn"
+            } else {
+                "quiet"
+            },
+        );
+        action(page, "/stop", "Stop", !view.stop_completed, "danger");
+    } else if view.happening == "Paused" {
+        action(page, "/start", "Resume", true, "primary");
+        action(page, "/forget", "Forget", view.journal_available, "quiet");
+        action(page, "/stop", "Stop", !view.stop_completed, "danger");
+    } else if view.happening == "Stopped" {
+        action(page, "/start", "Start capture", enrolled, "primary");
+    } else if enrolled {
+        action(page, "/start", "Start capture", true, "primary");
+    } else {
+        action(
+            page,
+            "/enroll",
+            "Enroll Notes",
+            view.journal_available,
+            "primary",
+        );
+    }
+    page.push_str("</div>");
+}
+
+fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
+    let pending = view.start_unacked
+        || view.revoke_unacked
+        || matches!(view.happening, "Pausing…" | "Stopping…");
+    page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
+    if pending {
+        action(page, "/poll", "Ack", true, "");
+    }
+    if enrolled && !view.closed && !view.revoke_unacked && view.permitted != "revoked" {
+        action(page, "/revoke", "Revoke", true, "");
+    }
+    if view.happening == "Recording" && !view.start_unacked {
+        action(
+            page,
+            &format!("/record?q={}", super::CANARY),
+            "Add synthetic sample",
+            true,
+            "",
+        );
+    }
+    page.push_str("<form class=search method=get action=/inspect>");
+    page.push_str("<input type=hidden name=q value=\"");
+    page.push_str(&esc(super::CANARY));
+    page.push_str("\"><button type=submit>Inspect</button></form>");
+    action(page, "/close", "Close", !view.closed, "");
+    page.push_str("</div></details>");
+}
+
+fn facts(view: &View<'_>, page: &mut String) {
+    page.push_str("<span hidden id=permitted>");
+    page.push_str(&esc(view.permitted));
+    page.push_str("</span><span hidden id=happening>");
+    page.push_str(&esc(view.happening));
+    page.push_str("</span><span hidden id=retained>");
+    page.push_str(&esc(&view.retained));
+    page.push_str("</span>");
+}
+
+fn chip(page: &mut String, tone: Tone, label: &str) {
+    page.push_str("<span class=\"chip ");
+    page.push_str(match tone {
+        Tone::Ok => "ok",
+        Tone::Warn => "warn",
+        Tone::Danger => "danger",
+        Tone::Muted => "muted",
+    });
+    page.push_str("\"><i></i><span id=badge>");
+    page.push_str(&esc(label));
+    page.push_str("</span></span>");
+}
+
+fn action(page: &mut String, href: &str, label: &str, enabled: bool, class: &str) {
     if enabled {
         page.push_str("<form method=post action=\"");
         page.push_str(href);
         page.push_str("\">");
     }
     page.push_str("<button type=submit");
-    if filled {
-        page.push_str(" class=selected");
-    } else if outline {
-        page.push_str(" class=outline");
+    if !class.is_empty() {
+        page.push_str(" class=");
+        page.push_str(class);
     }
     if !enabled {
         page.push_str(" disabled");
