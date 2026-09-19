@@ -5,8 +5,8 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    AboutDemo, DeniedDemo, Glance, HelpDemo, JournalDemo, OfflineKind, ShortcutsDemo, UpdateDemo,
-    View, WelcomeDemo,
+    AboutDemo, AccountDemo, DeniedDemo, Glance, HelpDemo, JournalDemo, OfflineKind, PrivacyDemo,
+    SearchDemo, ShortcutsDemo, UpdateDemo, View, WelcomeDemo,
 };
 
 const CSS: &str = "
@@ -78,6 +78,8 @@ button:disabled{opacity:.45}
 .toast button{height:auto;padding:0;background:none;color:var(--ink);font:600 11px/16px inherit}
 .keys{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:14px 0 0;font:600 13px/18px inherit}
 kbd{display:inline-flex;min-width:1.5rem;justify-content:center;border:1px solid var(--border);background:var(--input);border-radius:6px;padding:2px 6px;font:600 11px/16px ui-monospace,Menlo,monospace}
+.box{display:flex;align-items:center;height:36px;margin:16px 0 0;padding:0 16px;border-radius:999px;background:var(--input);font:12px/16px inherit}
+.box .ph{color:var(--muted)}
 ";
 
 const NOTES: &str = "<span class=note aria-hidden=true></span>";
@@ -164,6 +166,10 @@ enum Screen {
     Update,
     Shortcuts,
     Welcome,
+    Account,
+    Privacy,
+    Restart,
+    Search,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -172,6 +178,9 @@ fn screen(view: &View<'_>) -> Screen {
     }
     if view.glance == Glance::Quit {
         return Screen::Quit;
+    }
+    if view.glance == Glance::Restart {
+        return Screen::Restart;
     }
     if view.closed || view.live_capture() {
         return Screen::Session;
@@ -190,6 +199,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Update => Screen::Update,
         Glance::Shortcuts => Screen::Shortcuts,
         Glance::Welcome => Screen::Welcome,
+        Glance::Account => Screen::Account,
+        Glance::Privacy => Screen::Privacy,
+        Glance::Restart => Screen::Restart,
+        Glance::Search => Screen::Search,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -275,6 +288,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Update => update_plate(view),
         Screen::Shortcuts => shortcuts_plate(view),
         Screen::Welcome => welcome_plate(view),
+        Screen::Account => account_plate(view),
+        Screen::Privacy => privacy_plate(view),
+        Screen::Restart => restart_plate(view),
+        Screen::Search => search_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -448,6 +465,82 @@ fn welcome_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static
             "First run · Demo",
             Tone::Muted,
             "Welcome. Notes-only Owner. Sparse on purpose — nothing leaves this Mac.",
+        ),
+    }
+}
+
+fn account_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.account_demo {
+        AccountDemo::SignedOut => (
+            "Account / device",
+            "Signed out · Demo",
+            Tone::Muted,
+            "No Personal Team stamp on this Mac. Notes Owner stays local. Demo fiction.",
+        ),
+        AccountDemo::ThisMac => (
+            "Account / device",
+            "This Mac · Demo",
+            Tone::Ok,
+            "Personal Team · Notes-only Owner. Demo-tagged — not a live identity.",
+        ),
+    }
+}
+
+fn privacy_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.privacy_demo {
+        PrivacyDemo::Cleared => (
+            "Privacy summary",
+            "Cleared · Demo",
+            Tone::Ok,
+            "Local journal forgotten on this Mac. Demo fiction — not a live wipe.",
+        ),
+        PrivacyDemo::Local => (
+            "Privacy summary",
+            "Local · Demo",
+            Tone::Ok,
+            "Notes Owner keeps the journal on this Mac. Demo-tagged privacy summary.",
+        ),
+    }
+}
+
+fn restart_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.restarting {
+        (
+            "Restart Owner?",
+            "Restarting…",
+            Tone::Muted,
+            "Requested — waiting for Owner to come back. Demo fiction.",
+        )
+    } else if view.live_capture() {
+        (
+            "Restart Owner?",
+            "Recording",
+            Tone::Warn,
+            "Capture will stop before Owner restarts.",
+        )
+    } else {
+        (
+            "Restart Owner?",
+            "Confirm",
+            Tone::Muted,
+            "Restart Owner? Local journal stays on this Mac.",
+        )
+    }
+}
+
+fn search_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.search_demo {
+        SearchDemo::EmptyQuery => (
+            "Search",
+            "Search",
+            Tone::Muted,
+            "Type to search the Notes journal on this Mac. Demo fiction.",
+        ),
+        SearchDemo::NoMatches => (
+            "Search",
+            "No matches",
+            Tone::Muted,
+            "Nothing in the local Notes journal matched \"invoice\". Demo fiction.",
         ),
     }
 }
@@ -727,6 +820,24 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             welcome_body(view, page);
             return;
         }
+        Screen::Account => {
+            account_body(view, page);
+            return;
+        }
+        Screen::Privacy => {
+            privacy_body(view, page);
+            return;
+        }
+        Screen::Restart => {
+            if view.live_capture() && !view.restarting {
+                page.push_str("<p class=line>Recording active · capture stops before restart.</p>");
+            }
+            return;
+        }
+        Screen::Search => {
+            search_body(view, page);
+            return;
+        }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -901,6 +1012,39 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 action(page, "/home", "Skip for now", true, "quiet");
             }
         },
+        Screen::Account => {
+            match view.account_demo {
+                AccountDemo::SignedOut => action(page, "/account", "Sign in Demo", true, "primary"),
+                AccountDemo::ThisMac => action(page, "/home", "Done", true, "primary"),
+            }
+            paused_stop(view, page);
+        }
+        Screen::Privacy => {
+            action(page, "/home", "Done", true, "primary");
+            paused_stop(view, page);
+        }
+        Screen::Restart => {
+            if view.restarting {
+                action(page, "/restart?q=go", "Waiting…", false, "quiet");
+            } else if view.live_capture() {
+                action(page, "/restart?q=go", "Restart &amp; stop", true, "danger");
+                action(page, "/session", "Cancel", true, "quiet");
+            } else {
+                action(page, "/restart?q=go", "Restart", true, "danger");
+                action(page, "/home", "Cancel", true, "quiet");
+            }
+        }
+        Screen::Search => {
+            match view.search_demo {
+                SearchDemo::EmptyQuery => {
+                    action(page, "/journal", "Browse journal", true, "primary")
+                }
+                SearchDemo::NoMatches => {
+                    action(page, "/search?q=empty", "Clear search", true, "primary")
+                }
+            }
+            paused_stop(view, page);
+        }
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -1014,6 +1158,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/update", "Update Demo", true, "");
             action(page, "/shortcuts", "Shortcuts Demo", true, "");
             action(page, "/welcome", "First-run welcome", true, "");
+            action(page, "/account", "Account Demo", true, "");
+            action(page, "/privacy", "Privacy Demo", true, "");
+            action(page, "/search", "Empty search", true, "");
+            action(page, "/restart", "Restart", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -1026,6 +1174,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Update
         | Screen::Shortcuts
         | Screen::Welcome
+        | Screen::Account
+        | Screen::Privacy
+        | Screen::Search
+        | Screen::Restart
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -1062,6 +1214,26 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                 Screen::Quit => {
                     if !view.live_capture() && !view.closed {
                         action(page, "/quit", "Idle", true, "");
+                    }
+                }
+                Screen::Account => {
+                    action(page, "/account", "This Mac", true, "");
+                    action(page, "/account?q=out", "Signed out", true, "");
+                }
+                Screen::Privacy => {
+                    action(page, "/privacy", "Local", true, "");
+                    action(page, "/privacy?q=cleared", "Cleared", true, "");
+                }
+                Screen::Search => {
+                    action(page, "/search", "No matches", true, "");
+                    action(page, "/search?q=empty", "Empty query", true, "");
+                }
+                Screen::Restart => {
+                    if !view.live_capture() && !view.restarting {
+                        action(page, "/restart", "Idle", true, "");
+                    }
+                    if !view.live_capture() {
+                        action(page, "/restart?q=go", "Restarting…", true, "");
                     }
                 }
                 _ => {}
@@ -1172,6 +1344,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Update => "update",
         Screen::Shortcuts => "shortcuts",
         Screen::Welcome => "welcome",
+        Screen::Account => "account",
+        Screen::Privacy => "privacy",
+        Screen::Restart => "restart",
+        Screen::Search => "search",
     });
     page.push_str("</span>");
 }
@@ -1378,6 +1554,57 @@ fn welcome_body(view: &View<'_>, page: &mut String) {
     );
 }
 
+fn kv(page: &mut String, key: &str, value: &str) {
+    page.push_str("<div class=kv><span class=k>");
+    page.push_str(key);
+    page.push_str("</span><span>");
+    page.push_str(value);
+    page.push_str("</span></div>");
+}
+
+fn account_body(view: &View<'_>, page: &mut String) {
+    match view.account_demo {
+        AccountDemo::SignedOut => {
+            kv(page, "Account", "None · Demo");
+            kv(page, "Device", "This Mac · offline stamp");
+            kv(page, "Scope", "Notes · not linked");
+        }
+        AccountDemo::ThisMac => {
+            kv(page, "Account", "Personal Team · Demo");
+            kv(page, "Device", "MacBook · this Mac");
+            kv(page, "Channel", "Notes · local");
+        }
+    }
+}
+
+fn privacy_body(view: &View<'_>, page: &mut String) {
+    kv(page, "Leaves this Mac", "Never · Demo");
+    match view.privacy_demo {
+        PrivacyDemo::Cleared => {
+            kv(page, "Sources", "Notes · still enrolled");
+            kv(page, "Journal", "Empty · Demo");
+        }
+        PrivacyDemo::Local => {
+            kv(page, "Sources", "Notes only");
+            kv(page, "Retention", "Until you Forget");
+        }
+    }
+}
+
+fn search_body(view: &View<'_>, page: &mut String) {
+    page.push_str("<div class=box>");
+    match view.search_demo {
+        SearchDemo::EmptyQuery => page.push_str("<span class=ph>Search Notes…</span>"),
+        SearchDemo::NoMatches => page.push_str("invoice"),
+    }
+    page.push_str("</div><p class=line>");
+    page.push_str(match view.search_demo {
+        SearchDemo::EmptyQuery => "Try a word from a recent Notes capture.",
+        SearchDemo::NoMatches => "Notes-only · this Mac · not a live index.",
+    });
+    page.push_str("</p>");
+}
+
 fn switch(page: &mut String, href: &str, on: bool) {
     page.push_str("<form method=post action=\"");
     page.push_str(href);
@@ -1566,6 +1793,10 @@ pub(crate) fn dispatch(
                 | "/update"
                 | "/shortcuts"
                 | "/welcome"
+                | "/account"
+                | "/privacy"
+                | "/restart"
+                | "/search"
         ) {
             form_arg(query)
         } else {
@@ -1597,6 +1828,10 @@ pub(crate) fn dispatch(
             | "/update"
             | "/shortcuts"
             | "/welcome"
+            | "/account"
+            | "/privacy"
+            | "/restart"
+            | "/search"
     ) {
         let arg = if matches!(
             route,
@@ -1608,6 +1843,9 @@ pub(crate) fn dispatch(
                 | "/update"
                 | "/shortcuts"
                 | "/welcome"
+                | "/account"
+                | "/privacy"
+                | "/search"
         ) {
             form_arg(query)
         } else {
