@@ -2683,8 +2683,7 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             return;
         }
         Screen::ForgetDevice => {
-            let forgotten =
-                view.forget_device_demo == ForgetDeviceDemo::Forgotten && !view.live_capture();
+            let forgotten = view.device_forgotten && !view.live_capture();
             kv(
                 page,
                 "Device list",
