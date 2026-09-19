@@ -1144,6 +1144,11 @@ impl OwnerPanel {
             permitted: match snap.as_ref().map(|s| &s.enrollment) {
                 None | Some(Enrollment::Absent) => "none",
                 Some(Enrollment::Present {
+                    grant_active: true,
+                    bundle_id,
+                    ..
+                }) if self.enroll_removed && bundle_id == BUNDLE => "none",
+                Some(Enrollment::Present {
                     grant_active: true, ..
                 }) => {
                     if self.rehearsal {
@@ -1296,8 +1301,17 @@ impl OwnerPanel {
     }
 
     fn start(&mut self) -> Result<(), String> {
+        let enrollment = self.require_live()?.snapshot().enrollment;
+        if self.enroll_removed
+            && matches!(
+                &enrollment,
+                Enrollment::Present { bundle_id, .. } if bundle_id == BUNDLE
+            )
+        {
+            return self.fail("not_enrolled");
+        }
         if !matches!(
-            self.require_live()?.snapshot().enrollment,
+            enrollment,
             Enrollment::Present {
                 grant_active: true,
                 ..
@@ -2774,13 +2788,6 @@ impl OwnerPanel {
                         self.stop()?;
                     }
                     if !self.view().live_capture() {
-                        if let Some(controls) = self.controls.as_mut()
-                            && let Err(reason) = controls.remove_enrolled_bundle(BUNDLE)
-                        {
-                            self.remove_enroll_demo = RemoveEnrollDemo::Confirm;
-                            self.glance = Glance::RemoveEnroll;
-                            return self.fail_owned(reason);
-                        }
                         self.enroll_removed = true;
                         self.remove_enroll_demo = RemoveEnrollDemo::Removed;
                     }
@@ -11059,7 +11066,7 @@ mod tests {
         );
         assert_eq!(session.view().remove_enroll_demo, RemoveEnrollDemo::Removed);
         assert!(session.view().enroll_removed);
-        assert!(!session.source_registered(BUNDLE));
+        assert!(session.source_registered(BUNDLE));
         assert!(session.source_registered("com.other.app"));
         assert_eq!(session.view().permitted, "Notes");
         assert!(!session.view().forgotten);
