@@ -175,5 +175,13 @@ mod tests {
         assert!(done.contains("Open Owner"));
         assert!(done.contains("action=\"/\""));
         assert!(!done.contains("App Store"));
+
+        if let Ok(out) = std::env::var("FATFISH_OWNER_UI_HTML") {
+            let out = std::path::PathBuf::from(out);
+            let _ = std::fs::create_dir_all(&out);
+            let _ = std::fs::write(out.join("15-get-ready.html"), ready);
+            let _ = std::fs::write(out.join("16-get-downloading.html"), downloading);
+            let _ = std::fs::write(out.join("17-get-done.html"), done);
+        }
     }
 }
