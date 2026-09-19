@@ -83,6 +83,10 @@ pub(crate) enum Glance {
     Suspend,
     Wipe,
     Quiet,
+    Display,
+    Thermal,
+    Rename,
+    ExportDone,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -309,6 +313,32 @@ pub(crate) enum WipeDemo {
     Wiped,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DisplayDemo {
+    Idle,
+    Recording,
+    Kept,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ThermalDemo {
+    Warn,
+    Noted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenameDemo {
+    Edit,
+    Confirm,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExportDoneDemo {
+    Ready,
+    Saved,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -372,6 +402,12 @@ pub struct View<'a> {
     pub(crate) wipe_demo: WipeDemo,
     pub(crate) quiet_on: bool,
     pub(crate) quiet_saved: bool,
+    pub(crate) display_demo: DisplayDemo,
+    pub(crate) thermal_demo: ThermalDemo,
+    pub(crate) rename_demo: RenameDemo,
+    pub(crate) export_done_demo: ExportDoneDemo,
+    pub(crate) device_name: &'a str,
+    pub(crate) rename_draft: &'a str,
     pub hits: &'a [Hit],
 }
 
@@ -438,6 +474,12 @@ pub struct OwnerPanel {
     wipe_demo: WipeDemo,
     quiet_on: bool,
     quiet_saved: bool,
+    display_demo: DisplayDemo,
+    thermal_demo: ThermalDemo,
+    rename_demo: RenameDemo,
+    export_done_demo: ExportDoneDemo,
+    device_name: String,
+    rename_draft: String,
     forget_return: Glance,
 }
 
@@ -564,6 +606,12 @@ impl OwnerPanel {
             wipe_demo: WipeDemo::Confirm,
             quiet_on: true,
             quiet_saved: false,
+            display_demo: DisplayDemo::Idle,
+            thermal_demo: ThermalDemo::Warn,
+            rename_demo: RenameDemo::Edit,
+            export_done_demo: ExportDoneDemo::Ready,
+            device_name: String::from("Studio NUC"),
+            rename_draft: String::from("Studio NUC"),
             forget_return: Glance::Home,
         }
     }
@@ -623,6 +671,12 @@ impl OwnerPanel {
             wipe_demo: WipeDemo::Confirm,
             quiet_on: true,
             quiet_saved: false,
+            display_demo: DisplayDemo::Idle,
+            thermal_demo: ThermalDemo::Warn,
+            rename_demo: RenameDemo::Edit,
+            export_done_demo: ExportDoneDemo::Ready,
+            device_name: String::from("Studio NUC"),
+            rename_draft: String::from("Studio NUC"),
             forget_return: Glance::Home,
         }
     }
@@ -701,6 +755,10 @@ impl OwnerPanel {
             "suspend" => self.suspend(arg),
             "wipe" => self.wipe(arg),
             "quiet" => self.quiet(arg),
+            "display" => self.display(arg),
+            "thermal" => self.thermal(arg),
+            "rename" => self.rename(arg),
+            "exportdone" => self.export_done(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -852,6 +910,12 @@ impl OwnerPanel {
             wipe_demo: self.wipe_demo,
             quiet_on: self.quiet_on,
             quiet_saved: self.quiet_saved,
+            display_demo: self.display_demo,
+            thermal_demo: self.thermal_demo,
+            rename_demo: self.rename_demo,
+            export_done_demo: self.export_done_demo,
+            device_name: &self.device_name,
+            rename_draft: &self.rename_draft,
             hits: &self.hits,
         }
     }
@@ -1791,6 +1855,96 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn display(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.display_demo = match arg {
+            "live" => DisplayDemo::Recording,
+            "keep" | "kept" | "go" => DisplayDemo::Kept,
+            _ => DisplayDemo::Idle,
+        };
+        self.glance = Glance::Display;
+        Ok(())
+    }
+
+    fn thermal(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::Thermal, matches!(arg, "noted" | "done")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.thermal_demo = match arg {
+            "noted" | "done" => ThermalDemo::Noted,
+            _ => ThermalDemo::Warn,
+        };
+        self.glance = Glance::Thermal;
+        Ok(())
+    }
+
+    fn rename(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(
+            Glance::Rename,
+            matches!(arg, "renamed" | "renaming" | "done"),
+        ) {
+            return Ok(());
+        }
+        match arg {
+            "go" => {
+                if self.rename_demo == RenameDemo::Confirm {
+                    self.device_name = self.rename_draft.clone();
+                    self.rename_demo = RenameDemo::Done;
+                }
+            }
+            "renamed" | "done" => self.rename_demo = RenameDemo::Done,
+            "renaming" => self.rename_demo = RenameDemo::Confirm,
+            "ask" => {
+                if !self.rename_draft.is_empty() && self.rename_draft != self.device_name {
+                    self.rename_demo = RenameDemo::Confirm;
+                } else {
+                    self.rename_demo = RenameDemo::Edit;
+                }
+            }
+            "" | "edit" | "cancel" => self.rename_demo = RenameDemo::Edit,
+            other => {
+                let draft = other.trim();
+                if !draft.is_empty() && draft != self.device_name {
+                    self.rename_draft = draft.to_string();
+                    self.rename_demo = RenameDemo::Confirm;
+                } else {
+                    self.rename_demo = RenameDemo::Edit;
+                }
+            }
+        }
+        self.glance = Glance::Rename;
+        Ok(())
+    }
+
+    fn export_done(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::ExportDone, matches!(arg, "saved" | "done")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.export_done_demo = match arg {
+            "saved" | "done" => ExportDoneDemo::Saved,
+            _ => ExportDoneDemo::Ready,
+        };
+        self.glance = Glance::ExportDone;
+        Ok(())
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -1804,7 +1958,8 @@ impl OwnerPanel {
     }
 
     fn reject_demo_preview(&mut self, glance: Glance, preview: bool) -> bool {
-        // Backup backing/done, Disk freeing/freed, Failed stopped, Sign out signing, Wipe wiping.
+        // Backup backing/done, Disk freeing/freed, Failed stopped, Sign out signing, Wipe wiping,
+        // Thermal noted/done, Rename renamed/renaming/done, ExportDone saved/done.
         if !preview || !self.view().live_capture() {
             return false;
         }
@@ -5475,6 +5630,485 @@ mod tests {
         }
         assert_eq!(session.view().suspend_demo, SuspendDemo::Offer);
         assert_eq!(session.view().wipe_demo, WipeDemo::Confirm);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore14_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore14-plates");
+        let port = 17500;
+        let local = Some("http://127.0.0.1:17500");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/display", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/display", "", local, port),
+            html::Status::Redirect
+        );
+        let display = session.html();
+        assert!(display.contains("id=surface>display"));
+        assert!(display.contains("id=title>Display changed"));
+        assert!(display.contains("id=badge>Idle"));
+        assert!(display.contains("A display was added or rearranged"));
+        assert!(display.contains("No capture is running"));
+        let display_actions = &display[..display.find("<details class=demo>").unwrap()];
+        assert!(display_actions.contains(">Dismiss<"));
+        assert!(!display_actions.contains(">Pause<"));
+        assert!(!display_actions.contains(">Stop<"));
+        assert!(!display_actions.contains("Keep capturing"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/thermal", "", local, port),
+            html::Status::Redirect
+        );
+        let thermal = session.html();
+        assert!(thermal.contains("id=surface>thermal"));
+        assert!(thermal.contains("id=title>Running warm"));
+        assert!(thermal.contains("id=badge>Demo"));
+        assert!(thermal.contains("This device is warm"));
+        assert!(thermal.contains("no live thermal"));
+        let thermal_actions = &thermal[..thermal.find("<details class=demo>").unwrap()];
+        assert!(thermal_actions.contains(">Dismiss<"));
+        assert_eq!(thermal_actions.matches("class=primary").count(), 1);
+        assert!(!thermal_actions.contains(">Pause<"));
+        assert!(!thermal_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "", local, port),
+            html::Status::Redirect
+        );
+        let rename = session.html();
+        assert!(rename.contains("id=surface>rename"));
+        assert!(rename.contains("id=title>Rename device"));
+        assert!(rename.contains("id=badge>Edit"));
+        assert!(rename.contains("Choose a name for this Owner device"));
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        let rename_actions = &rename[..rename.find("<details class=demo>").unwrap()];
+        assert!(rename.contains("<form method=post action=/rename id=rename>"));
+        assert!(rename.contains("name=q value=\"Studio NUC\""));
+        assert!(
+            rename_actions
+                .contains("<button type=submit form=rename class=primary>Rename</button>")
+        );
+        assert!(rename_actions.contains(">Cancel<"));
+        assert!(!rename_actions.contains("Confirm rename"));
+        assert!(!rename_actions.contains("Desk+Mac"));
+        assert!(!rename_actions.contains("/rename?q="));
+        assert!(!rename_actions.contains(">Pause<"));
+        assert!(!rename_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/exportdone", "", local, port),
+            html::Status::Redirect
+        );
+        let exported = session.html();
+        assert!(exported.contains("id=surface>exportdone"));
+        assert!(exported.contains("id=title>Export complete"));
+        assert!(exported.contains("id=badge>Demo"));
+        assert!(exported.contains("not a live export"));
+        assert!(!exported.contains("Downloads"));
+        let exported_actions = &exported[..exported.find("<details class=demo>").unwrap()];
+        assert!(exported_actions.contains(">Done<"));
+        assert_eq!(exported_actions.matches("class=primary").count(), 1);
+        assert!(!exported_actions.contains("Open"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        session.command("thermal", "").unwrap();
+        let thermal_live = session.html();
+        assert!(thermal_live.contains("id=surface>session"));
+        assert!(thermal_live.contains("<form method=post action=\"/pause\">"));
+        assert!(thermal_live.contains("<form method=post action=\"/stop\">"));
+
+        session.command("exportdone", "").unwrap();
+        let export_live = session.html();
+        assert!(export_live.contains("id=surface>session"));
+        assert!(export_live.contains("<form method=post action=\"/pause\">"));
+        assert!(export_live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn display_keep_capturing_does_not_stop() {
+        let (mut session, directory) = panel("explore14-display");
+        let port = 17501;
+        let local = Some("http://127.0.0.1:17501");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/display", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>display"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(live.contains("Capture continues on the current layout"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(">Pause<"));
+        assert!(live_actions.contains(">Stop<"));
+        assert!(live_actions.contains("Keep capturing"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/display", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().display_demo, DisplayDemo::Kept);
+        let kept = session.html();
+        let kept_actions = &kept[..kept.find("<details class=demo>").unwrap()];
+        assert!(kept_actions.contains(">Pause<"));
+        assert!(kept_actions.contains(">Stop<"));
+        assert!(!kept.contains("id=badge>Idle"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_thermal_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore14-thermal-mask");
+        let port = 17502;
+        let local = Some("http://127.0.0.1:17502");
+        session.command("thermal", "").unwrap();
+        assert_eq!(session.view().thermal_demo, ThermalDemo::Warn);
+        assert_eq!(session.view().glance, Glance::Thermal);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("thermal", "noted").unwrap();
+        assert_eq!(session.view().thermal_demo, ThermalDemo::Warn);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>thermal"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/thermal", "q=noted", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().thermal_demo, ThermalDemo::Warn);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/thermal", "q=noted", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().thermal_demo, ThermalDemo::Warn);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_export_complete_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore14-export-mask");
+        let port = 17503;
+        let local = Some("http://127.0.0.1:17503");
+        session.command("exportdone", "").unwrap();
+        assert_eq!(session.view().export_done_demo, ExportDoneDemo::Ready);
+        assert_eq!(session.view().glance, Glance::ExportDone);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("exportdone", "saved").unwrap();
+        assert_eq!(session.view().export_done_demo, ExportDoneDemo::Ready);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>exportdone"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/exportdone", "q=saved", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().export_done_demo, ExportDoneDemo::Ready);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/exportdone", "q=saved", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().export_done_demo, ExportDoneDemo::Ready);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rename_post_only() {
+        let (mut session, directory) = panel("explore14-rename-post");
+        let port = 17504;
+        let local = Some("http://127.0.0.1:17504");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().device_name, "Studio NUC");
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/rename", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+            assert_eq!(session.view().device_name, "Studio NUC");
+            assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        }
+        let shown = session.html();
+        assert!(shown.contains("id=surface>rename"));
+        assert!(shown.contains("<form method=post action=\"/pause\">"));
+        assert!(shown.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=renamed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().rename_demo, RenameDemo::Done);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rename_typed_name_is_applied() {
+        let (mut session, directory) = panel("explore14-rename-typed");
+        let port = 17508;
+        let local = Some("http://127.0.0.1:17508");
+        let evil = Some("https://evil.example");
+        let enter = concat!(
+            "POST /rename HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17508\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "\r\n",
+            "q=Office+Pi",
+        );
+        let (method, route, query) = html::routed_request(enter);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Confirm);
+        assert_eq!(session.view().rename_draft, "Office Pi");
+        assert_eq!(session.view().device_name, "Studio NUC");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm.contains("Office Pi"));
+        assert!(confirm_actions.contains("Confirm rename"));
+        assert!(!confirm_actions.contains("Desk+Mac"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Done);
+        assert_eq!(session.view().device_name, "Office Pi");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rename_typed_name_survives_split_body() {
+        let (mut session, directory) = panel("explore14-rename-split");
+        let port = 17509;
+        let local = Some("http://127.0.0.1:17509");
+        let evil = Some("https://evil.example");
+        let head = concat!(
+            "POST /rename HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17509\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Length: 11\r\n",
+            "\r\n",
+        );
+        let req = html::read_chunks(&[head.as_bytes(), b"q=Office+Pi"]);
+        let (method, route, query) = html::routed_request(&req);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Confirm);
+        assert_eq!(session.view().rename_draft, "Office Pi");
+        assert_eq!(session.view().device_name, "Studio NUC");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm.contains("Office Pi"));
+        assert!(confirm_actions.contains("Confirm rename"));
+        assert!(!confirm_actions.contains("Desk+Mac"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rename_cancel_until_confirmed() {
+        let (mut session, directory) = panel("explore14-rename-cancel");
+        let port = 17505;
+        let local = Some("http://127.0.0.1:17505");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=Desk+Mac", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Confirm);
+        assert_eq!(session.view().rename_draft, "Desk Mac");
+        assert_eq!(session.view().device_name, "Studio NUC");
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(
+            confirm.contains("Requested ≠ confirmed")
+                || confirm.contains("Requested &ne; confirmed")
+        );
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains("Confirm rename"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/rename", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=Desk+Mac", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Done);
+        assert_eq!(session.view().device_name, "Desk Mac");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_rename_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore14-rename-demo");
+        let port = 17506;
+        let local = Some("http://127.0.0.1:17506");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=renamed", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=renamed", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().rename_demo, RenameDemo::Done);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        session.command("rename", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=renamed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().rename_demo, RenameDemo::Done);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_explore14_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore14-get-stop");
+        let port = 17507;
+        let local = Some("http://127.0.0.1:17507");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for route in ["/display", "/thermal", "/rename", "/exportdone"] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+                assert_eq!(session.view().device_name, "Studio NUC", "{route}");
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+        assert_eq!(session.view().display_demo, DisplayDemo::Idle);
+        assert_eq!(session.view().thermal_demo, ThermalDemo::Warn);
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        assert_eq!(session.view().export_done_demo, ExportDoneDemo::Ready);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
