@@ -1807,8 +1807,25 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             if view.live_capture() && view.wipe_demo != WipeDemo::Wiping {
                 page.push_str("<p class=line>Recording active · capture stops before wipe.</p>");
             }
-            kv(page, "Journal", "Cleared on this device");
-            kv(page, "Cache", "Cleared on this device");
+            let cleared = view.wipe_demo == WipeDemo::Wiped && !view.live_capture();
+            kv(
+                page,
+                "Journal",
+                if cleared {
+                    "Cleared on this device"
+                } else {
+                    "Clears on confirm"
+                },
+            );
+            kv(
+                page,
+                "Cache",
+                if cleared {
+                    "Cleared on this device"
+                } else {
+                    "Clears on confirm"
+                },
+            );
             kv(page, "Enroll", "Stays");
             return;
         }

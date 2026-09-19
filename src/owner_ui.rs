@@ -5005,6 +5005,8 @@ mod tests {
         assert!(wipe.contains("id=title>Wipe local data"));
         assert!(wipe.contains("id=badge>Confirm"));
         assert!(wipe.contains("journal and cache"));
+        assert!(wipe.contains("Clears on confirm"));
+        assert!(!wipe.contains("Cleared on this device"));
         assert!(!wipe.contains("enroll revoked"));
         assert!(!wipe.contains("Forget forever"));
         let wipe_actions = &wipe[..wipe.find("<details class=demo>").unwrap()];
@@ -5272,6 +5274,8 @@ mod tests {
         let shown = session.html();
         assert!(shown.contains("id=surface>wipe"));
         assert!(shown.contains("Wipe &amp; stop") || shown.contains("Wipe & stop"));
+        assert!(shown.contains("Clears on confirm"));
+        assert!(!shown.contains("Cleared on this device"));
         assert!(shown.contains("<form method=post action=\"/pause\">"));
         assert!(shown.contains("<form method=post action=\"/stop\">"));
         assert_eq!(
@@ -5302,6 +5306,7 @@ mod tests {
         assert!(session.hits.is_empty());
         let wiped = session.html();
         assert!(wiped.contains("Enrollment stays"));
+        assert!(wiped.contains("Cleared on this device"));
         assert!(!wiped.contains("enroll revoked"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
