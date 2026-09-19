@@ -6274,10 +6274,21 @@ mod tests {
         assert!(installing.contains("62%"));
         let installing_actions = &installing[..installing.find("<details class=demo>").unwrap()];
         assert!(installing_actions.contains(">Dismiss<"));
+        assert!(installing_actions.contains("action=\"/home\""));
+        assert!(!installing_actions.contains("/updateinstall?q=done"));
         assert_eq!(installing_actions.matches("class=primary").count(), 1);
         assert!(!installing_actions.contains(">Done<"));
         assert!(!installing_actions.contains(">Pause<"));
         assert!(!installing_actions.contains(">Stop<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/home", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().update_install_demo,
+            UpdateInstallDemo::Installing
+        );
+        assert_eq!(session.view().glance, Glance::Home);
 
         assert_eq!(
             html::dispatch(&mut session, "POST", "/share", "", local, port),

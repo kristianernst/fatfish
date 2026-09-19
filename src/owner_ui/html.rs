@@ -2715,7 +2715,7 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             if view.update_install_demo == UpdateInstallDemo::Ready {
                 action(page, "/home", "Done", true, "primary");
             } else {
-                action(page, "/updateinstall?q=done", "Dismiss", true, "primary");
+                action(page, "/home", "Dismiss", true, "primary");
             }
             paused_stop(view, page);
         }
