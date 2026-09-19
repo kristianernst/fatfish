@@ -1971,7 +1971,7 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
                 page.push_str("”.</p>");
             }
             if view.rename_demo != RenameDemo::Done || view.live_capture() {
-                page.push_str("<form method=post action=/rename>");
+                page.push_str("<form method=post action=/rename id=rename>");
                 page.push_str("<input class=field name=q value=\"");
                 page.push_str(&esc(view.rename_draft));
                 page.push_str("\" aria-label=\"Device name\"");
@@ -2570,7 +2570,7 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/rename", "Cancel", true, "quiet");
                 }
                 _ => {
-                    action(page, "/rename?q=Desk+Mac", "Rename", true, "primary");
+                    page.push_str("<button type=submit form=rename class=primary>Rename</button>");
                     action(
                         page,
                         if view.live_capture() {
@@ -3838,12 +3838,8 @@ pub fn serve(session: &mut super::OwnerPanel, port: u16) -> Result<(), String> {
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).unwrap_or(0);
         let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-        let start = req.split("\r\n").next().unwrap_or("");
-        let mut parts = start.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("/");
-        let (route, query) = path.split_once('?').unwrap_or((path, ""));
-        let status = dispatch(session, method, route, query, header(req, "Origin"), port);
+        let (method, route, query) = routed_request(req);
+        let status = dispatch(session, method, route, &query, header(req, "Origin"), port);
         match status {
             Status::Forbidden => {
                 let _ = stream.write_all(
@@ -3856,7 +3852,7 @@ pub fn serve(session: &mut super::OwnerPanel, port: u16) -> Result<(), String> {
                 );
             }
             Status::Ok => {
-                let body = page(session, route, query);
+                let body = page(session, route, &query);
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -3986,6 +3982,42 @@ fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
         let (key, value) = line.split_once(':')?;
         key.eq_ignore_ascii_case(name).then(|| value.trim())
     })
+}
+
+pub(crate) fn routed_request(req: &str) -> (&str, &str, String) {
+    let start = req.split("\r\n").next().unwrap_or("");
+    let mut parts = start.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    (method, route, posted_query(method, query, req))
+}
+
+fn posted_query(method: &str, query: &str, req: &str) -> String {
+    if method != "POST" {
+        return query.to_string();
+    }
+    let body = form_urlencoded_body(req);
+    if body.is_empty() {
+        query.to_string()
+    } else if query.is_empty() {
+        body.to_string()
+    } else {
+        format!("{body}&{query}")
+    }
+}
+
+fn form_urlencoded_body(req: &str) -> &str {
+    let media = header(req, "Content-Type")
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .unwrap_or("");
+    if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        return "";
+    }
+    req.split_once("\r\n\r\n")
+        .map(|(_, body)| body.trim_end_matches(['\0', '\r', '\n']))
+        .unwrap_or("")
 }
 
 fn form_q(query: &str) -> String {
@@ -4229,5 +4261,64 @@ mod tests {
         assert_eq!(routed_arg("POST", "/rename", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/rename", "q=Desk+Mac"), "Desk Mac");
         assert_eq!(routed_arg("POST", "/exportdone", "q=saved"), "saved");
+    }
+
+    #[test]
+    fn post_rename_reads_form_body_q() {
+        let enter = concat!(
+            "POST /rename HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17508\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "\r\n",
+            "q=Office+Pi",
+        );
+        let (method, route, query) = routed_request(enter);
+        assert_eq!(method, "POST");
+        assert_eq!(route, "/rename");
+        assert_eq!(routed_arg(method, route, &query), "Office Pi");
+
+        let charset = concat!(
+            "POST /rename HTTP/1.1\r\n",
+            "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n",
+            "\r\n",
+            "q=Lab+NUC",
+        );
+        assert_eq!(
+            routed_arg("POST", "/rename", &routed_request(charset).2),
+            "Lab NUC"
+        );
+
+        let confirm = "POST /rename?q=go HTTP/1.1\r\n\r\n";
+        assert_eq!(
+            routed_arg("POST", "/rename", &routed_request(confirm).2),
+            "go"
+        );
+
+        let both = concat!(
+            "POST /rename?q=Desk+Mac HTTP/1.1\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "\r\n",
+            "q=Office+Pi",
+        );
+        assert_eq!(
+            routed_arg("POST", "/rename", &routed_request(both).2),
+            "Office Pi"
+        );
+
+        let get = concat!(
+            "GET /rename HTTP/1.1\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "\r\n",
+            "q=Office+Pi",
+        );
+        assert_eq!(routed_arg("GET", "/rename", &routed_request(get).2), "");
+
+        let other = concat!(
+            "POST /rename HTTP/1.1\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "q=Office+Pi",
+        );
+        assert_eq!(routed_arg("POST", "/rename", &routed_request(other).2), "");
     }
 }

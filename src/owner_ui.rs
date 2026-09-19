@@ -5689,9 +5689,16 @@ mod tests {
         assert_eq!(session.view().device_name, "Studio NUC");
         assert_eq!(session.view().rename_demo, RenameDemo::Edit);
         let rename_actions = &rename[..rename.find("<details class=demo>").unwrap()];
-        assert!(rename_actions.contains(">Rename<"));
+        assert!(rename.contains("<form method=post action=/rename id=rename>"));
+        assert!(rename.contains("name=q value=\"Studio NUC\""));
+        assert!(
+            rename_actions
+                .contains("<button type=submit form=rename class=primary>Rename</button>")
+        );
         assert!(rename_actions.contains(">Cancel<"));
         assert!(!rename_actions.contains("Confirm rename"));
+        assert!(!rename_actions.contains("Desk+Mac"));
+        assert!(!rename_actions.contains("/rename?q="));
         assert!(!rename_actions.contains(">Pause<"));
         assert!(!rename_actions.contains(">Stop<"));
 
@@ -5890,6 +5897,48 @@ mod tests {
         assert!(!session.view().stop_completed);
         assert_eq!(session.view().device_name, "Studio NUC");
         assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rename_typed_name_is_applied() {
+        let (mut session, directory) = panel("explore14-rename-typed");
+        let port = 17508;
+        let local = Some("http://127.0.0.1:17508");
+        let evil = Some("https://evil.example");
+        let enter = concat!(
+            "POST /rename HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17508\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "\r\n",
+            "q=Office+Pi",
+        );
+        let (method, route, query) = html::routed_request(enter);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Edit);
+        assert_eq!(session.view().device_name, "Studio NUC");
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Confirm);
+        assert_eq!(session.view().rename_draft, "Office Pi");
+        assert_eq!(session.view().device_name, "Studio NUC");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm.contains("Office Pi"));
+        assert!(confirm_actions.contains("Confirm rename"));
+        assert!(!confirm_actions.contains("Desk+Mac"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rename", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().rename_demo, RenameDemo::Done);
+        assert_eq!(session.view().device_name, "Office Pi");
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
