@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use super::{
     A11yDemo, AboutDemo, AccountDemo, BackupDemo, ContactDemo, CrashDemo, DeniedDemo,
-    DiagnosticsDemo, DiskDemo, ExportDemo, FailedDemo, FeedbackDemo, Glance, HelpDemo, HistoryDemo,
-    JournalDemo, MicDemo, MigrateDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
-    ReconnectDemo, SearchDemo, ShortcutsDemo, SignOutDemo, SuspendDemo, SyncDemo, UpdateDemo, View,
-    WelcomeDemo, WhatsNewDemo, WipeDemo,
+    DiagnosticsDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo, FailedDemo, FeedbackDemo,
+    Glance, HelpDemo, HistoryDemo, JournalDemo, MicDemo, MigrateDemo, NotifyDemo, OfflineKind,
+    PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RenameDemo, SearchDemo, ShortcutsDemo,
+    SignOutDemo, SuspendDemo, SyncDemo, ThermalDemo, UpdateDemo, View, WelcomeDemo, WhatsNewDemo,
+    WipeDemo,
 };
 
 const CSS: &str = "
@@ -85,6 +86,8 @@ button:disabled{opacity:.45}
 kbd{display:inline-flex;min-width:1.5rem;justify-content:center;border:1px solid var(--border);background:var(--input);border-radius:6px;padding:2px 6px;font:600 11px/16px ui-monospace,Menlo,monospace}
 .box{display:flex;align-items:center;height:36px;margin:16px 0 0;padding:0 16px;border-radius:999px;background:var(--input);font:12px/16px inherit}
 .box .ph{color:var(--muted)}
+.field{width:100%;height:40px;margin:16px 0 0;padding:0 12px;border:1px solid var(--border);border-radius:12px;background:var(--input);color:var(--ink);font:13px/20px inherit;outline:none}
+.field:disabled{opacity:.7}
 ";
 
 const NOTES: &str = "<span class=note aria-hidden=true></span>";
@@ -206,6 +209,10 @@ enum Screen {
     Suspend,
     Wipe,
     Quiet,
+    Display,
+    Thermal,
+    Rename,
+    ExportDone,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -257,6 +264,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::Wipe {
         return Screen::Wipe;
     }
+    if view.glance == Glance::Display {
+        return Screen::Display;
+    }
+    if view.glance == Glance::Rename {
+        return Screen::Rename;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -306,6 +319,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Suspend => Screen::Suspend,
         Glance::Wipe => Screen::Wipe,
         Glance::Quiet => Screen::Quiet,
+        Glance::Display => Screen::Display,
+        Glance::Thermal => Screen::Thermal,
+        Glance::Rename => Screen::Rename,
+        Glance::ExportDone => Screen::ExportDone,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -438,6 +455,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Suspend => suspend_plate(view),
         Screen::Wipe => wipe_plate(view),
         Screen::Quiet => quiet_plate(view),
+        Screen::Display => display_plate(view),
+        Screen::Thermal => thermal_plate(view),
+        Screen::Rename => rename_plate(view),
+        Screen::ExportDone => export_done_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -1366,6 +1387,98 @@ fn quiet_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static s
     )
 }
 
+fn display_kind(view: &View<'_>) -> DisplayDemo {
+    if view.display_demo == DisplayDemo::Kept {
+        DisplayDemo::Kept
+    } else if view.live_capture() {
+        DisplayDemo::Recording
+    } else {
+        view.display_demo
+    }
+}
+
+fn display_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match display_kind(view) {
+        DisplayDemo::Recording => (
+            "Display changed",
+            "Recording",
+            Tone::Warn,
+            "A display was added or rearranged. Capture continues on the current layout.",
+        ),
+        DisplayDemo::Kept => (
+            "Display changed",
+            "Capturing",
+            Tone::Ok,
+            "Layout update noted. Still writing to this session.",
+        ),
+        DisplayDemo::Idle => (
+            "Display changed",
+            "Idle",
+            Tone::Muted,
+            "A display was added or rearranged. No capture is running.",
+        ),
+    }
+}
+
+fn thermal_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    (
+        "Running warm",
+        if view.thermal_demo == ThermalDemo::Noted {
+            "Noted · Demo"
+        } else {
+            "Demo"
+        },
+        if view.thermal_demo == ThermalDemo::Noted {
+            Tone::Ok
+        } else {
+            Tone::Warn
+        },
+        "This device is warm. Capture may slow briefly until temperatures ease. Demo fiction — no live thermal sensor.",
+    )
+}
+
+fn rename_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.rename_demo {
+        RenameDemo::Done if !view.live_capture() => (
+            "Rename device",
+            "Renamed",
+            Tone::Ok,
+            "This Owner name is confirmed on this device.",
+        ),
+        RenameDemo::Confirm if !view.live_capture() => (
+            "Rename device",
+            "Confirm",
+            Tone::Muted,
+            "Rename this Owner? Requested ≠ confirmed until you confirm.",
+        ),
+        _ if view.live_capture() => (
+            "Rename device",
+            "Recording",
+            Tone::Warn,
+            "Rename stays local. Pause and Stop stay available.",
+        ),
+        _ => (
+            "Rename device",
+            "Edit",
+            Tone::Muted,
+            "Choose a name for this Owner device.",
+        ),
+    }
+}
+
+fn export_done_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    (
+        "Export complete",
+        if view.export_done_demo == ExportDoneDemo::Saved {
+            "Saved · Demo"
+        } else {
+            "Demo"
+        },
+        Tone::Ok,
+        "Journal export finished in this Demo. Demo-tagged — not a live export or Downloads handoff.",
+    )
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -1843,6 +1956,22 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             page.push_str("</div>");
             return;
         }
+        Screen::Display => return,
+        Screen::Thermal => return,
+        Screen::Rename => {
+            if view.rename_demo != RenameDemo::Done || view.live_capture() {
+                page.push_str("<form method=post action=/rename>");
+                page.push_str("<input class=field name=q value=\"");
+                page.push_str(&esc(view.rename_draft));
+                page.push_str("\" aria-label=\"Device name\"");
+                if view.rename_demo == RenameDemo::Confirm {
+                    page.push_str(" disabled");
+                }
+                page.push_str("></form>");
+            }
+            return;
+        }
+        Screen::ExportDone => return,
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -2395,6 +2524,60 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/quiet?q=done", "Done", true, "primary");
             paused_stop(view, page);
         }
+        Screen::Display => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match display_kind(view) {
+                DisplayDemo::Recording => {
+                    action(page, "/display?q=go", "Keep capturing", true, "quiet")
+                }
+                DisplayDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                DisplayDemo::Idle => action(page, "/home", "Dismiss", true, "primary"),
+            }
+        }
+        Screen::Thermal => {
+            if view.thermal_demo == ThermalDemo::Noted {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/thermal?q=noted", "Dismiss", true, "primary");
+            }
+            paused_stop(view, page);
+        }
+        Screen::Rename => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.rename_demo {
+                RenameDemo::Done if !view.live_capture() => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                RenameDemo::Confirm => {
+                    action(page, "/rename?q=go", "Confirm rename", true, "primary");
+                    action(page, "/rename", "Cancel", true, "quiet");
+                }
+                _ => {
+                    action(page, "/rename?q=Desk+Mac", "Rename", true, "primary");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
+        Screen::ExportDone => {
+            action(page, "/home", "Done", true, "primary");
+            paused_stop(view, page);
+        }
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -2540,6 +2723,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/suspend", "Suspend recovered", !view.closed, "");
             action(page, "/wipe", "Wipe local data", !view.closed, "");
             action(page, "/quiet", "Quiet hours Demo", true, "");
+            action(page, "/display", "Display changed", !view.closed, "");
+            action(page, "/thermal", "Thermal warn Demo", true, "");
+            action(page, "/rename", "Rename device", !view.closed, "");
+            action(page, "/exportdone", "Export complete Demo", true, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -2584,6 +2771,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Suspend
         | Screen::Wipe
         | Screen::Quiet
+        | Screen::Display
+        | Screen::Thermal
+        | Screen::Rename
+        | Screen::ExportDone
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -2805,6 +2996,29 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/quiet?q=on", "On", true, "");
                     action(page, "/quiet?q=done", "Saved", true, "");
                 }
+                Screen::Display => {
+                    if !view.live_capture() {
+                        action(page, "/display", "Idle", true, "");
+                    }
+                    action(page, "/display?q=live", "Recording", true, "");
+                    action(page, "/display?q=kept", "Kept", true, "");
+                }
+                Screen::Thermal => {
+                    action(page, "/thermal", "Warn", true, "");
+                    action(page, "/thermal?q=noted", "Noted", true, "");
+                }
+                Screen::Rename => {
+                    if !view.live_capture() {
+                        action(page, "/rename", "Edit", true, "");
+                        action(page, "/rename?q=Desk+Mac", "Confirm", true, "");
+                    }
+                    action(page, "/rename", "Recording", true, "");
+                    action(page, "/rename?q=renamed", "Renamed", true, "");
+                }
+                Screen::ExportDone => {
+                    action(page, "/exportdone", "Ready", true, "");
+                    action(page, "/exportdone?q=saved", "Saved", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -2945,6 +3159,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Suspend => "suspend",
         Screen::Wipe => "wipe",
         Screen::Quiet => "quiet",
+        Screen::Display => "display",
+        Screen::Thermal => "thermal",
+        Screen::Rename => "rename",
+        Screen::ExportDone => "exportdone",
     });
     page.push_str("</span>");
 }
@@ -3730,6 +3948,10 @@ pub(crate) fn dispatch(
             | "/suspend"
             | "/wipe"
             | "/quiet"
+            | "/display"
+            | "/thermal"
+            | "/rename"
+            | "/exportdone"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -3776,6 +3998,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/signout"
             | "/suspend"
             | "/wipe"
+            | "/rename"
     )
 }
 
@@ -3791,6 +4014,9 @@ fn execute_on_get(route: &str) -> bool {
                 | "/login"
                 | "/mic"
                 | "/quiet"
+                | "/display"
+                | "/thermal"
+                | "/exportdone"
         )
 }
 
@@ -3838,6 +4064,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/suspend"
             | "/wipe"
             | "/quiet"
+            | "/display"
+            | "/thermal"
+            | "/rename"
+            | "/exportdone"
     ) {
         return String::new();
     }
@@ -3975,5 +4205,18 @@ mod tests {
         assert_eq!(routed_arg("POST", "/suspend", "q=started"), "started");
         assert_eq!(routed_arg("POST", "/wipe", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/quiet", "q=on"), "on");
+        assert_eq!(routed_arg("GET", "/display", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/display", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/thermal", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/thermal", "q=noted"), "");
+        assert_eq!(routed_arg("GET", "/rename", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/rename", "q=Desk+Mac"), "");
+        assert_eq!(routed_arg("GET", "/exportdone", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/exportdone", "q=saved"), "");
+        assert_eq!(routed_arg("POST", "/display", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/thermal", "q=noted"), "noted");
+        assert_eq!(routed_arg("POST", "/rename", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/rename", "q=Desk+Mac"), "Desk Mac");
+        assert_eq!(routed_arg("POST", "/exportdone", "q=saved"), "saved");
     }
 }
