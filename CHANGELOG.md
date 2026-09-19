@@ -6,6 +6,7 @@ No generator. Only record what shipped.
 
 ## Unreleased
 
+- Linux fake lane: CA-iterable FakeAdapter owner path (`scripts/linux-fake-lane.sh`, BRA-86).
 - Native adversarial boundaries: pause/revoke races and journal fail-closed (BRA-62).
 - Two-layer changelog (this file plus [M1 notes](docs/changelog/m1.md)). BRA-34.
 - M1.1 policy authority and synthetic capture runtime on main (BRA-41 A0/A1, BRA-43 B1/B2). Native capture gates remain blocked.

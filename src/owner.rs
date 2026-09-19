@@ -492,8 +492,13 @@ impl OwnerControls {
             "restart_paused": true,
             "recapture_after_restart": true,
             "fixture_removed": true,
+            "run_class": "fake_acquisition",
+            "acquisition_type": "fake",
+            "content_type": "synthetic",
             "capture_enabled": false,
             "live_ax": false,
+            "live_screencapture": false,
+            "release_approved": false,
             "ui": false
         }))
     }
@@ -1023,7 +1028,13 @@ mod tests {
         let report = OwnerControls::exercise_with(&cipher, &directory).unwrap();
         assert_eq!(report["status"], "OWNER_CONTROLS_PASS");
         assert_eq!(report["ui"], false);
+        assert_eq!(report["run_class"], "fake_acquisition");
+        assert_eq!(report["acquisition_type"], "fake");
+        assert_eq!(report["content_type"], "synthetic");
         assert_eq!(report["live_ax"], false);
+        assert_eq!(report["live_screencapture"], false);
+        assert_eq!(report["capture_enabled"], false);
+        assert_eq!(report["release_approved"], false);
         assert!(!directory.exists());
         crate::Report::emit(report);
     }

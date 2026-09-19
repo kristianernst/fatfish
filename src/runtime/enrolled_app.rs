@@ -261,6 +261,9 @@ impl EnrolledApp {
             "deleted_search_absent": true,
             "enrollment_remains_after_forget": true,
             "fixture_removed": true,
+            "run_class": "fake_acquisition",
+            "acquisition_type": "fake",
+            "content_type": "synthetic",
             "capture_enabled": false,
             "native_gates": "NOT_ESTABLISHED",
             "physical_lock_sleep_logout_reboot": "NOT_RUN",
@@ -459,8 +462,13 @@ mod tests {
         let report = EnrolledApp::exercise_with(&cipher, &directory).unwrap();
         assert_eq!(report["status"], "ENROLLED_APP_E2E_PASS");
         assert_eq!(report["enrolled_app_e2e"], "PASS");
+        assert_eq!(report["run_class"], "fake_acquisition");
+        assert_eq!(report["acquisition_type"], "fake");
+        assert_eq!(report["content_type"], "synthetic");
         assert_eq!(report["physical_lock_sleep_logout_reboot"], "NOT_RUN");
         assert_eq!(report["live_ax"], false);
+        assert_eq!(report["live_screencapture"], false);
+        assert_eq!(report["capture_enabled"], false);
         assert!(!directory.exists());
         crate::Report::emit(report);
     }
