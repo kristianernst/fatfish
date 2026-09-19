@@ -1475,7 +1475,7 @@ fn export_done_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'st
             "Demo"
         },
         Tone::Ok,
-        "Journal export finished in this Demo. Demo-tagged — not a live export or Downloads handoff.",
+        "Journal export finished in this Demo. Demo-tagged — not a live export path.",
     )
 }
 
@@ -1959,6 +1959,17 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
         Screen::Display => return,
         Screen::Thermal => return,
         Screen::Rename => {
+            if view.rename_demo == RenameDemo::Done && !view.live_capture() {
+                page.push_str("<p class=line>This Owner is now “");
+                page.push_str(&esc(view.device_name));
+                page.push_str("”.</p>");
+            } else if view.rename_demo == RenameDemo::Confirm && !view.live_capture() {
+                page.push_str("<p class=line>from “");
+                page.push_str(&esc(view.device_name));
+                page.push_str("” to “");
+                page.push_str(&esc(view.rename_draft));
+                page.push_str("”.</p>");
+            }
             if view.rename_demo != RenameDemo::Done || view.live_capture() {
                 page.push_str("<form method=post action=/rename>");
                 page.push_str("<input class=field name=q value=\"");
