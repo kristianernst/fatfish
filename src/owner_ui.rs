@@ -4445,19 +4445,11 @@ mod tests {
         session.command("poll", "").unwrap();
         assert_eq!(session.view().happening, "Recording");
 
-        for command in ["login"] {
-            session.command(command, "").unwrap();
-            let html = session.html();
-            assert!(html.contains("id=surface>session"), "{command}");
-            assert!(
-                html.contains("<form method=post action=\"/pause\">"),
-                "{command}"
-            );
-            assert!(
-                html.contains("<form method=post action=\"/stop\">"),
-                "{command}"
-            );
-        }
+        session.command("login", "").unwrap();
+        let login_live = session.html();
+        assert!(login_live.contains("id=surface>session"));
+        assert!(login_live.contains("<form method=post action=\"/pause\">"));
+        assert!(login_live.contains("<form method=post action=\"/stop\">"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
