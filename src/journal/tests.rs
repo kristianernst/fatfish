@@ -1100,6 +1100,9 @@ fn test_inspector_exercises_the_runtime_without_plaintext_output() {
     let f = Fixture::new();
     let report = probe::exercise_with(&f.cipher, &f.directory).unwrap();
     assert!(report["status"] == "SYNTHETIC_JOURNAL_PASS");
+    assert_eq!(report["run_class"], "fake_acquisition");
+    assert_eq!(report["live_ax"], false);
+    assert_eq!(report["capture_enabled"], false);
     assert!(!f.directory.exists());
     crate::Report::emit(report);
 }

@@ -18,5 +18,9 @@ A filled class is not an M1 release.
 | `physical` | Operator lock/sleep/logout/reboot + Keychain isolation | process-reopen is not this class |
 | `personal_authz` | George-signed build + Kristian-scoped personal session | `content_type=personal` only here |
 
+Linux Cloud Agents re-run `fake_acquisition` with
+[`linux-fake-lane.md`](linux-fake-lane.md) (`sh scripts/linux-fake-lane.sh`).
+That path does not promote `live_ax` or later classes.
+
 Slice evidence stays under [`acceptance/`](../../acceptance/). Hosted Actions
 billing is [BRA-55](https://linear.app/brainf/issue/BRA-55) and is non-gating.

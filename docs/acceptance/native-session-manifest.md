@@ -63,6 +63,9 @@ Required: `acquisition_type=fake`, `content_type=synthetic`, `live_ax=false`,
 `live_screencapture=false`, `capture_enabled=false`. Linux `check.sh` is
 enough for this class. Signed Mac results are not implied.
 
+Cloud Agents re-run this class on Linux via
+[linux-fake-lane.md](linux-fake-lane.md) ([BRA-86](https://linear.app/brainf/issue/BRA-86)).
+
 ### `signed_fixture`
 
 Certificate-signed Keychain + journal **fixture** on a named executable.

@@ -70,6 +70,19 @@ cargo run --locked -- enrolled-app-exercise /absolute/pinned/library /absolute/n
 
 On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
 
+### BRA-86 Linux fake lane
+
+Cloud Agents iterate owner enroll→start→pause→revoke→reopen plus the
+existing journal/policy/fixture surfaces on Linux, FakeAdapter only:
+
+```sh
+sh scripts/linux-fake-lane.sh
+```
+
+Require `run_class=fake_acquisition`, `live_ax=false`,
+`capture_enabled=false`. See [linux-fake-lane](../../../docs/acceptance/linux-fake-lane.md).
+`sh scripts/check.sh` stays the tip gate. This does not run live AX.
+
 ### BRA-63 owner controls (Rust interface)
 
 Library `fatfish_spikes::owner::OwnerControls` plus CLI. No UI. Synthetic

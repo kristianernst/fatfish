@@ -78,7 +78,7 @@ pub(super) fn exercise_with(cipher: &VerifiedCipher, directory: &Path) -> Result
         return Err("journal_inspector_oracle_failed".into());
     }
     Ok(
-        json!({"milestone":"M1.2","kind":"test_inspector","status":"SYNTHETIC_JOURNAL_PASS","accepted_not_visible":true,"committed_observations":observations,"keyword_search_and_inert_text":true,"pause_revoked_accepted":true,"restart_paused":true,"forget_affected":affected,"deleted_search_absent":true,"fixture_removed":true,"capture_enabled":false,"native_gates":"NOT_ESTABLISHED","release_approved":false}),
+        json!({"milestone":"M1.2","kind":"test_inspector","status":"SYNTHETIC_JOURNAL_PASS","accepted_not_visible":true,"committed_observations":observations,"keyword_search_and_inert_text":true,"pause_revoked_accepted":true,"restart_paused":true,"forget_affected":affected,"deleted_search_absent":true,"fixture_removed":true,"run_class":"fake_acquisition","acquisition_type":"fake","content_type":"synthetic","capture_enabled":false,"live_ax":false,"live_screencapture":false,"native_gates":"NOT_ESTABLISHED","release_approved":false}),
     )
 }
 
