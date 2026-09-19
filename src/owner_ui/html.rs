@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use super::{Glance, View};
+use super::{Glance, JournalDemo, OfflineKind, View};
 
 const CSS: &str = "
 :root{--bg:#0c0d10;--plate:rgba(20,21,26,.92);--ink:#f2f3f5;--muted:#9aa0ab;--ok:#5dcea4;--warn:#e6b35c;--danger:#ff7a7a;--primary:#7aa2ff;--on-primary:#0c0d10;--input:rgb(255 255 255 / 8%);--border:rgb(255 255 255 / 8%)}
@@ -53,6 +53,13 @@ button:disabled{opacity:.45}
 .kv{display:flex;justify-content:space-between;gap:12px;margin:14px 0 0;font:13px/20px inherit}
 .kv .k{color:var(--muted)}
 .tag{margin-left:6px;color:var(--muted);font:11px/16px inherit}
+.entry{margin:20px 0 0}
+.entry .meta{display:flex;align-items:center;gap:8px;color:var(--muted);font:12px/18px inherit}
+.entry h2{margin:10px 0 0;font:600 14px/20px inherit}
+.entry p{margin:8px 0 0;color:var(--muted);font:13px/20px inherit}
+.src{display:flex;align-items:center;gap:12px;margin:16px 0 0;font:600 13px/18px inherit}
+.src.dim{opacity:.6}
+.src small{display:block;margin-top:2px;font:400 11px/16px inherit;color:var(--muted)}
 ";
 
 const NOTES: &str = "<span class=note aria-hidden=true></span>";
@@ -121,21 +128,23 @@ enum Screen {
     Storage,
     Stopped,
     Session,
+    Journal,
+    Forget,
+    Sources,
+    Offline,
 }
 
 fn screen(view: &View<'_>) -> Screen {
-    if view.happening == "Blocked" || view.closed {
-        return Screen::Session;
-    }
-    if view.start_unacked || view.revoke_unacked || view.demo_fail {
-        return Screen::Session;
-    }
-    if !matches!(view.happening, "Idle" | "Paused" | "Stopped") {
+    if view.happening == "Blocked" || view.closed || view.live_capture() {
         return Screen::Session;
     }
     match view.glance {
+        Glance::Forget => Screen::Forget,
+        Glance::Offline => Screen::Offline,
         Glance::Context => Screen::Context,
         Glance::Storage => Screen::Storage,
+        Glance::Journal => Screen::Journal,
+        Glance::Sources => Screen::Sources,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -188,7 +197,7 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
                     "Session ended",
                     "Cleared",
                     Tone::Muted,
-                    "Enrollment and journal cleared. You are back at idle.",
+                    "Journal data cleared.",
                 )
             } else {
                 (
@@ -199,7 +208,92 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
                 )
             }
         }
+        Screen::Journal => journal_plate(view),
+        Screen::Forget => forget_plate(view),
+        Screen::Sources => {
+            if matches!(view.permitted, "Notes" | "TextEdit window") {
+                (
+                    "Sources",
+                    "Enrolled",
+                    Tone::Ok,
+                    "Notes is live. Chrome is design-only until granted.",
+                )
+            } else {
+                ("Sources", "None", Tone::Muted, "No sources enrolled yet.")
+            }
+        }
+        Screen::Offline => offline_plate(view),
         Screen::Session => session_plate(view),
+    }
+}
+
+fn journal_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    let empty = match view.journal_demo {
+        JournalDemo::Empty => true,
+        JournalDemo::Live => view.hits.is_empty() && view.inspected,
+        JournalDemo::Chrome | JournalDemo::Notes => false,
+    };
+    (
+        "Journal",
+        "Local",
+        Tone::Muted,
+        if empty {
+            "Nothing to inspect yet."
+        } else {
+            "One capture from this Mac."
+        },
+    )
+}
+
+fn forget_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.forget_unacked {
+        (
+            "Forget journal",
+            "Forgetting…",
+            Tone::Warn,
+            "Requested — waiting to clear local journal.",
+        )
+    } else if view.forgotten {
+        (
+            "Forget journal",
+            "Cleared",
+            Tone::Ok,
+            if matches!(view.permitted, "Notes" | "TextEdit window") {
+                "Journal data cleared. Enrollment remains."
+            } else {
+                "Journal data cleared."
+            },
+        )
+    } else {
+        (
+            "Forget journal",
+            "Confirm",
+            Tone::Muted,
+            "Clears local journal captures. Cannot undo.",
+        )
+    }
+}
+
+fn offline_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.offline_kind {
+        OfflineKind::Denied => (
+            "Owner unavailable",
+            "Denied",
+            Tone::Danger,
+            "Notes permission denied. Capture stays off.",
+        ),
+        OfflineKind::Unreachable => (
+            "Owner unavailable",
+            "Unreachable",
+            Tone::Warn,
+            "Owner process is not responding.",
+        ),
+        OfflineKind::Offline => (
+            "Owner unavailable",
+            "Offline",
+            Tone::Muted,
+            "No connection to the local Owner.",
+        ),
     }
 }
 
@@ -317,7 +411,21 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             page.push_str("<div class=kv><span class=k>Keep context</span><span>30 days<span class=tag>Demo</span></span></div>");
             return;
         }
-        Screen::Stopped | Screen::Home => return,
+        Screen::Journal => {
+            journal_body(view, page);
+            return;
+        }
+        Screen::Sources => {
+            sources_body(enrolled, source, page);
+            return;
+        }
+        Screen::Offline if matches!(view.offline_kind, OfflineKind::Denied) => {
+            page.push_str(
+                "<p class=line>Sample — design fiction. Notes permission is not a live gate.</p>",
+            );
+            return;
+        }
+        Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
     if !view.demo_fail && (view.start_unacked || view.happening == "Recording") {
@@ -385,13 +493,75 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             if !view.forgotten {
                 action(
                     page,
-                    "/forget",
+                    "/forget-confirm",
                     "Forget journal",
                     view.journal_available,
                     "quiet",
                 );
             }
         }
+        Screen::Journal => {
+            let empty = match view.journal_demo {
+                JournalDemo::Empty => true,
+                JournalDemo::Live => view.hits.is_empty() && view.inspected,
+                JournalDemo::Chrome | JournalDemo::Notes => false,
+            };
+            action(
+                page,
+                "/context",
+                if empty {
+                    "Open glance"
+                } else {
+                    "Back to glance"
+                },
+                true,
+                "primary",
+            );
+        }
+        Screen::Forget => {
+            if view.forget_unacked {
+                action(page, "/poll", "Waiting…", false, "warn");
+            } else if view.forgotten {
+                action(page, "/home", "Return home", true, "primary");
+                if view.happening == "Paused" {
+                    action(page, "/stop", "Stop", !view.stop_completed, "danger");
+                }
+            } else {
+                action(
+                    page,
+                    "/forget",
+                    "Forget forever",
+                    view.journal_available,
+                    "danger",
+                );
+                action(page, "/cancel", "Cancel", true, "quiet");
+            }
+        }
+        Screen::Sources => {
+            if enrolled {
+                action(page, "/start", "Start capture", true, "primary");
+            } else {
+                action(
+                    page,
+                    "/enroll",
+                    "Enroll Notes",
+                    view.journal_available,
+                    "primary",
+                );
+            }
+        }
+        Screen::Offline => match view.offline_kind {
+            OfflineKind::Denied => action(page, "/offline", "Open settings", false, "primary"),
+            OfflineKind::Offline | OfflineKind::Unreachable => {
+                action(
+                    page,
+                    "/home",
+                    "Try again",
+                    view.journal_available,
+                    "primary",
+                );
+            }
+        },
         Screen::Session => session_actions(view, enrolled, page),
     }
     page.push_str("</div>");
@@ -406,7 +576,7 @@ fn session_actions(view: &View<'_>, enrolled: bool, page: &mut String) {
         action(page, "/enroll", "Enroll again", true, "primary");
         action(
             page,
-            "/forget",
+            "/forget-confirm",
             "Forget journal",
             view.journal_available,
             "quiet",
@@ -437,7 +607,13 @@ fn session_actions(view: &View<'_>, enrolled: bool, page: &mut String) {
         action(page, "/stop", "Stop", !view.stop_completed, "danger");
     } else if view.happening == "Paused" {
         action(page, "/start", "Resume", true, "primary");
-        action(page, "/forget", "Forget", view.journal_available, "quiet");
+        action(
+            page,
+            "/forget-confirm",
+            "Forget",
+            view.journal_available,
+            "quiet",
+        );
         action(page, "/stop", "Stop", !view.stop_completed, "danger");
     } else if view.happening == "Stopped" {
         action(page, "/start", "Start capture", enrolled, "primary");
@@ -460,20 +636,46 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             action(page, "/session", "Open enroll", true, "");
             action(page, "/context", "Context glance", true, "");
+            action(page, "/sources", "Sources", true, "");
             action(page, "/storage", "Storage summary", true, "");
+            action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/close", "Close", !view.closed, "");
             page.push_str("</div></details>");
             return;
         }
-        Screen::Context | Screen::Storage => {
+        Screen::Context | Screen::Storage | Screen::Journal | Screen::Sources => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             action(page, "/home", "Home", true, "");
-            if matches!(screen(view), Screen::Context) {
+            if matches!(screen(view), Screen::Journal) {
+                action(page, "/journal?q=chrome", "Chrome entry", true, "");
+                action(page, "/journal?q=notes", "Notes entry", true, "");
+                action(page, "/journal?q=empty", "Empty", true, "");
+            } else if matches!(screen(view), Screen::Context) {
                 action(page, "/storage", "Storage summary", true, "");
             } else {
                 action(page, "/context", "Context glance", true, "");
             }
+            action(page, "/close", "Close", !view.closed, "");
+            page.push_str("</div></details>");
+            return;
+        }
+        Screen::Forget => {
+            page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
+            if view.forget_unacked {
+                action(page, "/poll", "Ack", true, "");
+            }
+            action(page, "/home", "Home", true, "");
+            action(page, "/close", "Close", !view.closed, "");
+            page.push_str("</div></details>");
+            return;
+        }
+        Screen::Offline => {
+            page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
+            action(page, "/offline", "Offline", true, "");
+            action(page, "/denied", "Permission denied", true, "");
+            action(page, "/unreachable", "Unreachable", true, "");
+            action(page, "/home", "Home", true, "");
             action(page, "/close", "Close", !view.closed, "");
             page.push_str("</div></details>");
             return;
@@ -530,6 +732,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Storage => "storage",
         Screen::Stopped => "stopped",
         Screen::Session => "session",
+        Screen::Journal => "journal",
+        Screen::Forget => "forget",
+        Screen::Sources => "sources",
+        Screen::Offline => "offline",
     });
     page.push_str("</span>");
 }
@@ -560,6 +766,92 @@ fn context_body(view: &View<'_>, page: &mut String) {
     sample(page, false, "Meeting notes — boarding", "Notes", "11m");
     sample(page, true, "PR #57 sparse session shell", "Chrome", "28m");
     page.push_str("</ul><p class=line>Sample rows — not journal evidence.</p>");
+}
+
+fn journal_body(view: &View<'_>, page: &mut String) {
+    match journal_entry(view) {
+        None => {}
+        Some((chrome, sample, app, when, title, body)) => {
+            page.push_str("<div class=entry>");
+            page.push_str("<div class=meta>");
+            if chrome {
+                page.push_str("<span class=chrome aria-hidden=true></span>");
+            } else {
+                page.push_str(NOTES);
+            }
+            page.push_str("<span>");
+            page.push_str(&esc(app));
+            page.push_str("</span><span>·</span><span>");
+            page.push_str(&esc(&when));
+            page.push_str("</span>");
+            if sample {
+                page.push_str("<span class=tag>Sample</span>");
+            }
+            page.push_str("</div><h2>");
+            page.push_str(&esc(&title));
+            page.push_str("</h2><p>");
+            page.push_str(&esc(&body));
+            page.push_str("</p></div>");
+        }
+    }
+}
+
+fn journal_entry(view: &View<'_>) -> Option<(bool, bool, &'static str, String, String, String)> {
+    match view.journal_demo {
+        JournalDemo::Empty => None,
+        JournalDemo::Chrome => Some((
+            true,
+            true,
+            "Chrome",
+            "2 minutes ago".into(),
+            "Tab: fatfish owner contracts".into(),
+            "Inspect hit on the session shell. Open journal from Recent context.".into(),
+        )),
+        JournalDemo::Notes => Some((
+            false,
+            true,
+            "Notes",
+            "11 minutes ago".into(),
+            "Meeting notes — boarding".into(),
+            "George first boarding ask. Sparse Owner plates; no Kristian wait.".into(),
+        )),
+        JournalDemo::Live if !view.hits.is_empty() => {
+            let hit = &view.hits[0];
+            let chrome = hit.source.contains("chrome");
+            Some((
+                chrome,
+                false,
+                if chrome { "Chrome" } else { "Notes" },
+                hit.wall_start.clone(),
+                hit.text.as_str().to_owned(),
+                hit.source.clone(),
+            ))
+        }
+        JournalDemo::Live if view.inspected => None,
+        JournalDemo::Live => Some((
+            true,
+            true,
+            "Chrome",
+            "2 minutes ago".into(),
+            "Tab: fatfish owner contracts".into(),
+            "Inspect hit on the session shell. Open journal from Recent context.".into(),
+        )),
+    }
+}
+
+fn sources_body(enrolled: bool, source: &str, page: &mut String) {
+    if !enrolled {
+        page.push_str("<p class=line>Enroll Notes to begin a session.</p>");
+        return;
+    }
+    page.push_str("<div class=src>");
+    page.push_str(NOTES);
+    page.push_str("<span>");
+    page.push_str(&esc(source));
+    page.push_str("<small>Enrolled</small></span></div>");
+    page.push_str("<div class=\"src dim\">");
+    page.push_str("<span class=chrome aria-hidden=true></span>");
+    page.push_str("<span>Chrome<small>Design only · not granted</small></span></div>");
 }
 
 fn sample(page: &mut String, chrome: bool, blurb: &str, app: &str, when: &str) {
@@ -699,6 +991,8 @@ pub(crate) fn dispatch(
         }
         let arg = if route == "/record" {
             form_q(query)
+        } else if route == "/journal" {
+            form_arg(query)
         } else {
             String::new()
         };
@@ -712,8 +1006,26 @@ pub(crate) fn dispatch(
     if route == "/inspect" {
         let q = form_q(query);
         let _ = session.command("inspect", &q);
-    } else if matches!(route, "/home" | "/context" | "/storage" | "/session") {
-        let _ = session.command(route.trim_start_matches('/'), "");
+    } else if matches!(
+        route,
+        "/home"
+            | "/context"
+            | "/storage"
+            | "/session"
+            | "/journal"
+            | "/sources"
+            | "/offline"
+            | "/denied"
+            | "/unreachable"
+            | "/forget-confirm"
+            | "/cancel"
+    ) {
+        let arg = if route == "/journal" {
+            form_arg(query)
+        } else {
+            String::new()
+        };
+        let _ = session.command(route.trim_start_matches('/'), &arg);
     }
     Status::Ok
 }
@@ -742,6 +1054,14 @@ fn form_q(query: &str) -> String {
         .find_map(|part| part.strip_prefix("q="))
         .map(percent_decode)
         .unwrap_or_else(|| super::CANARY.to_string())
+}
+
+fn form_arg(query: &str) -> String {
+    query
+        .split('&')
+        .find_map(|part| part.strip_prefix("q="))
+        .map(percent_decode)
+        .unwrap_or_default()
 }
 
 fn percent_decode(input: &str) -> String {

@@ -40,6 +40,25 @@ pub(crate) enum Glance {
     Context,
     Storage,
     Stopped,
+    Journal,
+    Forget,
+    Sources,
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OfflineKind {
+    Offline,
+    Denied,
+    Unreachable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JournalDemo {
+    Live,
+    Chrome,
+    Notes,
+    Empty,
 }
 
 pub struct Hit {
@@ -64,7 +83,19 @@ pub struct View<'a> {
     pub(crate) glance: Glance,
     pub forgotten: bool,
     pub inspected: bool,
+    pub forget_unacked: bool,
+    pub(crate) offline_kind: OfflineKind,
+    pub(crate) journal_demo: JournalDemo,
     pub hits: &'a [Hit],
+}
+
+impl View<'_> {
+    pub(crate) fn live_capture(&self) -> bool {
+        self.start_unacked
+            || self.revoke_unacked
+            || self.demo_fail
+            || !matches!(self.happening, "Idle" | "Paused" | "Stopped")
+    }
 }
 
 pub struct OwnerPanel {
@@ -80,6 +111,10 @@ pub struct OwnerPanel {
     glance: Glance,
     forgotten: bool,
     inspected: bool,
+    forget_unacked: bool,
+    offline_kind: OfflineKind,
+    journal_demo: JournalDemo,
+    forget_return: Glance,
 }
 
 impl OwnerPanel {
@@ -164,6 +199,10 @@ impl OwnerPanel {
             glance: Glance::Home,
             forgotten: false,
             inspected: false,
+            forget_unacked: false,
+            offline_kind: OfflineKind::Offline,
+            journal_demo: JournalDemo::Live,
+            forget_return: Glance::Home,
         }
     }
 
@@ -178,9 +217,13 @@ impl OwnerPanel {
             hits: Vec::new(),
             rehearsal: false,
             demo_fail: false,
-            glance: Glance::Home,
+            glance: Glance::Offline,
             forgotten: false,
             inspected: false,
+            forget_unacked: false,
+            offline_kind: OfflineKind::Offline,
+            journal_demo: JournalDemo::Live,
+            forget_return: Glance::Home,
         }
     }
 
@@ -212,6 +255,13 @@ impl OwnerPanel {
             "context" => self.go(Glance::Context),
             "storage" => self.go(Glance::Storage),
             "session" => self.go(Glance::Session),
+            "journal" => self.journal(arg),
+            "sources" => self.go(Glance::Sources),
+            "offline" => self.offline(OfflineKind::Offline),
+            "denied" => self.offline(OfflineKind::Denied),
+            "unreachable" => self.offline(OfflineKind::Unreachable),
+            "forget-confirm" => self.forget_confirm(),
+            "cancel" => self.cancel_forget(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
         };
@@ -321,6 +371,9 @@ impl OwnerPanel {
             glance: self.glance,
             forgotten: self.forgotten,
             inspected: self.inspected,
+            forget_unacked: self.forget_unacked,
+            offline_kind: self.offline_kind,
+            journal_demo: self.journal_demo,
             hits: &self.hits,
         }
     }
@@ -424,6 +477,7 @@ impl OwnerPanel {
             self.last = Last::Pause;
             self.glance = Glance::Stopped;
         }
+        self.forget_unacked = false;
         if let Confirmed::Failed { reason } = snap.recording.confirmed {
             self.failure = Some(pause_reason(reason).into());
         }
@@ -494,7 +548,35 @@ impl OwnerPanel {
         self.hits.clear();
         self.forgotten = true;
         self.inspected = true;
+        self.forget_unacked = true;
+        self.glance = Glance::Forget;
         self.failure = None;
+        Ok(())
+    }
+
+    fn forget_confirm(&mut self) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.view().live_capture() {
+            return Ok(());
+        }
+        self.forget_return = match self.glance {
+            Glance::Forget => Glance::Stopped,
+            other => other,
+        };
+        self.glance = Glance::Forget;
+        Ok(())
+    }
+
+    fn cancel_forget(&mut self) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.forget_unacked {
+            return Ok(());
+        }
+        self.glance = self.forget_return;
         Ok(())
     }
 
@@ -512,6 +594,13 @@ impl OwnerPanel {
             Ok(rows) => {
                 self.failure = None;
                 self.inspected = true;
+                self.journal_demo = JournalDemo::Live;
+                if matches!(
+                    self.glance,
+                    Glance::Context | Glance::Journal | Glance::Home
+                ) {
+                    self.glance = Glance::Journal;
+                }
                 self.hits = rows
                     .into_iter()
                     .map(|row| {
@@ -548,6 +637,28 @@ impl OwnerPanel {
             return self.fail("session_closed");
         }
         self.glance = glance;
+        Ok(())
+    }
+
+    fn journal(&mut self, arg: &str) -> Result<(), String> {
+        self.journal_demo = match arg {
+            "chrome" => JournalDemo::Chrome,
+            "notes" => JournalDemo::Notes,
+            "empty" => JournalDemo::Empty,
+            _ => JournalDemo::Live,
+        };
+        self.go(Glance::Journal)
+    }
+
+    fn offline(&mut self, kind: OfflineKind) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.view().live_capture() {
+            return Ok(());
+        }
+        self.offline_kind = kind;
+        self.glance = Glance::Offline;
         Ok(())
     }
 
@@ -634,6 +745,12 @@ impl OwnerPanel {
             && session.html().contains("Sample")
             && session.html().contains("Tab: fatfish owner contracts");
         write("13-context.html", &session)?;
+        session.command("journal", "chrome")?;
+        let journal_sample = session.html().contains("id=surface>journal")
+            && session.html().contains("id=badge>Local")
+            && session.html().contains("Tab: fatfish owner contracts")
+            && session.html().contains("Sample");
+        write("15-journal-sample.html", &session)?;
         session.command("storage", "")?;
         let storage_demo = session.html().contains("id=surface>storage")
             && session.html().contains("1.4 / 8 GiB")
@@ -644,6 +761,15 @@ impl OwnerPanel {
 
         session.command("enroll", "")?;
         write("02-enrolled.html", &session)?;
+        session.command("sources", "")?;
+        let sources_notes = session.html().contains("id=surface>sources")
+            && session
+                .html()
+                .contains("Notes is live. Chrome is design-only until granted.")
+            && session.html().contains("Design only · not granted")
+            && !session.html().contains("Notes and Chrome enrolled");
+        write("18-sources.html", &session)?;
+        session.command("home", "")?;
         session.command("start", "")?;
         let starting = session.view().start_unacked && session.view().happening == "Recording";
         write("02b-starting.html", &session)?;
@@ -680,10 +806,22 @@ impl OwnerPanel {
             && session.html().contains("id=surface>stopped")
             && session.html().contains("id=badge>Stopped");
         write("07-revoked.html", &session)?;
+        session.command("forget-confirm", "")?;
+        let forget_confirm = session.html().contains("id=surface>forget")
+            && session.html().contains("id=badge>Confirm")
+            && session.html().contains("Forget forever")
+            && session.html().contains("Cancel");
+        write("16-forget-confirm.html", &session)?;
         session.command("forget", "")?;
+        let forgetting = session.view().forget_unacked
+            && session.html().contains("id=badge>Forgetting…")
+            && session.hits.is_empty();
+        write("17-forgetting.html", &session)?;
+        session.command("poll", "")?;
         session.command("inspect", CANARY)?;
         let forgotten = session.hits.is_empty()
-            && session.html().contains("id=surface>stopped")
+            && !session.view().forget_unacked
+            && session.html().contains("id=surface>forget")
             && session.html().contains("id=badge>Cleared");
         write("08-forgotten.html", &session)?;
         session.command("home", "")?;
@@ -726,8 +864,17 @@ impl OwnerPanel {
             == Err("journal_unavailable".into())
             && missing.view().retained == "journal unavailable"
             && missing.view().happening == "Idle"
-            && missing.view().permitted == "none";
+            && missing.view().permitted == "none"
+            && missing.html().contains("id=surface>offline")
+            && missing.html().contains("No connection to the local Owner.");
         write("12-journal-unavailable.html", &missing)?;
+        missing.command("denied", "")?;
+        let denied_sample = missing.html().contains("id=badge>Denied")
+            && missing.html().contains("Sample")
+            && missing.html().contains("Notes permission denied");
+        write("19-offline-denied.html", &missing)?;
+        missing.command("unreachable", "")?;
+        write("20-offline-unreachable.html", &missing)?;
 
         let _ = std::fs::remove_dir_all(directory);
         let _ = std::fs::remove_dir_all(sibling(directory, "stop"));
@@ -740,11 +887,16 @@ impl OwnerPanel {
             && pausing
             && paused
             && context_glance
+            && journal_sample
             && storage_demo
+            && sources_notes
+            && forget_confirm
+            && forgetting
             && revoking
             && revoked
             && returned_home
             && forgotten
+            && denied_sample
             && independent_stop
             && close_keeps_stop
             && closed_blocks
@@ -871,8 +1023,34 @@ mod tests {
         let returned = fs::read_to_string(html.join("07b-return-home.html")).unwrap();
         assert!(returned.contains("id=surface>home"));
         assert!(returned.contains("Enroll sources"));
+        let confirm = fs::read_to_string(html.join("16-forget-confirm.html")).unwrap();
+        assert!(confirm.contains("id=surface>forget"));
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(confirm.contains("Forget forever"));
+        assert!(confirm.contains("Clears local journal captures."));
+        assert!(!confirm.contains("Clears enrollment"));
+        let forgetting = fs::read_to_string(html.join("17-forgetting.html")).unwrap();
+        assert!(forgetting.contains("id=badge>Forgetting…"));
+        assert!(forgetting.contains("Requested — waiting to clear local journal."));
         let cleared = fs::read_to_string(html.join("08-forgotten.html")).unwrap();
         assert!(cleared.contains("id=badge>Cleared"));
+        assert!(cleared.contains("id=surface>forget"));
+        assert!(cleared.contains("Journal data cleared."));
+        assert!(!cleared.contains("Enrollment and journal are gone"));
+        assert!(!cleared.contains("You are idle"));
+        let journal = fs::read_to_string(html.join("15-journal-sample.html")).unwrap();
+        assert!(journal.contains("id=surface>journal"));
+        assert!(journal.contains("Sample"));
+        assert!(journal.contains("Tab: fatfish owner contracts"));
+        let sources = fs::read_to_string(html.join("18-sources.html")).unwrap();
+        assert!(sources.contains("id=surface>sources"));
+        assert!(sources.contains("Design only · not granted"));
+        let offline = fs::read_to_string(html.join("12-journal-unavailable.html")).unwrap();
+        assert!(offline.contains("id=surface>offline"));
+        assert!(offline.contains("No connection to the local Owner."));
+        let denied = fs::read_to_string(html.join("19-offline-denied.html")).unwrap();
+        assert!(denied.contains("id=badge>Denied"));
+        assert!(denied.contains("Sample"));
         let enrolled = fs::read_to_string(html.join("02-enrolled.html")).unwrap();
         assert!(enrolled.contains("id=badge>Ready"));
         assert!(enrolled.contains("<form method=post action=\"/start\">"));
@@ -914,6 +1092,12 @@ mod tests {
                 "08-forgotten.html",
                 "13-context.html",
                 "14-storage.html",
+                "15-journal-sample.html",
+                "16-forget-confirm.html",
+                "17-forgetting.html",
+                "18-sources.html",
+                "19-offline-denied.html",
+                "20-offline-unreachable.html",
                 "09-independent-stop.html",
                 "10-closed.html",
                 "11-not-enrolled.html",
@@ -1030,9 +1214,32 @@ mod tests {
             html::Status::Forbidden
         );
         assert_eq!(
+            html::dispatch(&mut session, "POST", "/forget-confirm", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forget-confirm", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.html().contains("id=surface>session"));
+        assert!(
+            session
+                .html()
+                .contains("<form method=post action=\"/pause\">")
+        );
+        assert!(
+            session
+                .html()
+                .contains("<form method=post action=\"/stop\">")
+        );
+        assert!(!session.html().contains("id=badge>Confirm"));
+        assert_eq!(
             html::dispatch(&mut session, "POST", "/forget", "", local, port),
             html::Status::Redirect
         );
+        assert!(session.view().forget_unacked);
         session.command("inspect", CANARY).unwrap();
         assert!(session.hits.is_empty());
         drop(session);
@@ -1060,8 +1267,10 @@ mod tests {
             html::dispatch(&mut session, "GET", "/inspect", "q=", None, port),
             html::Status::Ok
         );
-        assert!(session.html().contains("Nothing captured yet on this Mac."));
+        assert!(session.html().contains("id=surface>journal"));
+        assert!(session.html().contains("Nothing to inspect yet."));
         assert!(!session.html().contains("id=samples"));
+        assert!(!session.html().contains("Sample"));
         assert_eq!(
             html::dispatch(&mut session, "POST", "/storage", "", local, port),
             html::Status::Redirect
@@ -1084,6 +1293,102 @@ mod tests {
         assert!(session.html().contains("id=badge>Ready"));
         assert!(session.html().contains("Notes"));
         assert!(!session.html().contains("Chrome"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/sources", "", local, port),
+            html::Status::Redirect
+        );
+        let sources = session.html();
+        assert!(sources.contains("id=surface>sources"));
+        assert!(sources.contains("Design only · not granted"));
+        assert!(!sources.contains("Notes and Chrome enrolled"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/start", "", local, port),
+            html::Status::Redirect
+        );
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("context", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/inspect", "q=", None, port),
+            html::Status::Ok
+        );
+        let journal = session.html();
+        assert!(journal.contains("id=surface>journal"));
+        assert!(journal.contains(CANARY));
+        assert!(!journal.contains("Sample"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn forget_from_paused_does_not_overclaim_enrollment() {
+        let (mut session, directory) = panel("forget-paused");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert_eq!(session.view().permitted, "Notes");
+        session.command("forget-confirm", "").unwrap();
+        let confirm = session.html();
+        assert!(confirm.contains("Clears local journal captures."));
+        assert!(!confirm.contains("Clears enrollment"));
+        session.command("forget", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert!(session.hits.is_empty());
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Paused");
+        let cleared = session.html();
+        assert!(cleared.contains("id=badge>Cleared"));
+        assert!(cleared.contains("Journal data cleared. Enrollment remains."));
+        assert!(!cleared.contains("Enrollment and journal are gone"));
+        assert!(!cleared.contains("You are idle"));
+        assert!(cleared.contains("<form method=post action=\"/stop\">"));
+        session.command("home", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Paused");
+        let home = session.html();
+        assert!(home.contains("id=badge>Paused"));
+        assert!(home.contains("<form method=post action=\"/start\">"));
+        assert!(home.contains("<form method=post action=\"/stop\">"));
+        assert!(!home.contains("id=badge>Idle"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn offline_does_not_mask_live_recording_controls() {
+        let (mut session, directory) = panel("offline-live");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        let capturing = session.html();
+        assert!(capturing.contains("<form method=post action=\"/pause\">"));
+        assert!(capturing.contains("<form method=post action=\"/stop\">"));
+        for command in ["offline", "denied", "unreachable"] {
+            session.command(command, "").unwrap();
+            assert_eq!(session.view().happening, "Recording");
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+            assert!(!html.contains("id=surface>offline"), "{command}");
+            assert!(!html.contains("id=badge>Offline"), "{command}");
+            assert!(!html.contains("id=badge>Denied"), "{command}");
+            assert!(!html.contains("id=badge>Unreachable"), "{command}");
+        }
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
