@@ -10,7 +10,7 @@ const CSS: &str = "
 :root{--bg:#0c0d10;--plate:rgba(20,21,26,.92);--ink:#f2f3f5;--muted:#9aa0ab;--ok:#5dcea4;--warn:#e6b35c;--danger:#ff7a7a;--primary:#7aa2ff;--on-primary:#0c0d10;--input:rgb(255 255 255 / 8%);--border:rgb(255 255 255 / 8%)}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);font:15px/22px ui-sans-serif,system-ui,sans-serif}
-body{display:flex;align-items:center;justify-content:center}
+body{display:flex;flex-direction:column;align-items:center;justify-content:center}
 .plate{width:380px;margin:48px 16px;padding:24px 24px 20px;background:var(--plate);border:1px solid var(--border);border-radius:16px}
 .head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}
 h1{margin:0;font:600 18px/24px inherit;letter-spacing:-.02em}
