@@ -5,18 +5,18 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    A11yDemo, AboutDemo, AccountDemo, AppearanceDemo, ArchiveDemo, BackupDemo, BluetoothDemo,
-    ClearRecentDemo, ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo,
-    DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo,
-    ExportFailedDemo, ExtDisplayDemo, FailedDemo, FeedbackDemo, FocusAssistDemo, ForgetDeviceDemo,
-    Glance, HelpDemo, HistoryDemo, HotspotDemo, InputLanguageDemo, JournalDemo, LanguageDemo,
-    LocaleDemo, LockedDemo, LowMemoryDemo, MeteredDemo, MicDemo, MigrateDemo, MoveDemo,
-    NightLightDemo, NotifyDemo, OfflineKind, OrientationDemo, PauseAllDemo, PendingDemo,
-    PowerSaveDemo, PrinterDemo, PrivacyDemo, RateDemo, ReconnectDemo, RemoveEnrollDemo, RenameDemo,
-    ResetSettingsDemo, ResumeAllDemo, ScaleDemo, ScreenSharingDemo, SearchDemo, ShareDemo,
-    ShortcutsDemo, SignOutDemo, SourceGoneDemo, StopAllDemo, SuspendDemo, SyncDemo, ThermalDemo,
-    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo,
-    WipeDemo,
+    A11yDemo, AboutDemo, AccountDemo, AirplaneDemo, AppearanceDemo, ArchiveDemo, BackupDemo,
+    BluetoothDemo, ClearRecentDemo, ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo,
+    DeviceBusyDemo, DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo,
+    ExportDoneDemo, ExportFailedDemo, ExtDisplayDemo, FailedDemo, FeedbackDemo, FocusAssistDemo,
+    FontSizeDemo, ForgetDeviceDemo, Glance, HeadphonesDemo, HelpDemo, HistoryDemo, HotspotDemo,
+    InputLanguageDemo, JournalDemo, LanguageDemo, LocaleDemo, LockedDemo, LowMemoryDemo,
+    MeteredDemo, MicDemo, MigrateDemo, MoveDemo, NightLightDemo, NotifyDemo, OfflineKind,
+    OrientationDemo, PauseAllDemo, PendingDemo, PowerSaveDemo, PrinterDemo, PrivacyDemo, QuitDemo,
+    RateDemo, ReconnectDemo, RemoveEnrollDemo, RenameDemo, ResetSettingsDemo, ResumeAllDemo,
+    ScaleDemo, ScreenSharingDemo, SearchDemo, ShareDemo, ShortcutsDemo, SignOutDemo,
+    SourceGoneDemo, StopAllDemo, SuspendDemo, SyncDemo, ThermalDemo, TimezoneDemo, UpdateDemo,
+    UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -258,6 +258,9 @@ enum Screen {
     InputLanguage,
     PowerSave,
     StopAll,
+    FontSize,
+    Headphones,
+    Airplane,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -372,6 +375,9 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::StopAll {
         return Screen::StopAll;
     }
+    if view.glance == Glance::FontSize {
+        return Screen::FontSize;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -461,6 +467,9 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::InputLanguage => Screen::InputLanguage,
         Glance::PowerSave => Screen::PowerSave,
         Glance::StopAll => Screen::StopAll,
+        Glance::FontSize => Screen::FontSize,
+        Glance::Headphones => Screen::Headphones,
+        Glance::Airplane => Screen::Airplane,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -633,6 +642,9 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::InputLanguage => input_language_plate(view),
         Screen::PowerSave => power_save_plate(view),
         Screen::StopAll => stop_all_plate(view),
+        Screen::FontSize => font_size_plate(view),
+        Screen::Headphones => headphones_plate(view),
+        Screen::Airplane => airplane_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -736,24 +748,38 @@ fn help_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static st
 fn quit_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
     if view.closed {
         (
-            "Quit Owner?",
-            "Quitting…",
+            "Quit",
+            "Quit",
             Tone::Muted,
-            "Requested — capture stopped. Waiting for Owner to exit.",
+            "Owner UI is closed. Enroll and the journal stay.",
+        )
+    } else if view.quit_demo == QuitDemo::Quit {
+        (
+            "Quit",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample quit path shown. This Demo does not close Owner, enroll, or capture.",
+        )
+    } else if view.quit_demo == QuitDemo::Confirm && !view.live_capture() {
+        (
+            "Quit",
+            "Confirm",
+            Tone::Danger,
+            "Quit fatfish Owner? Closes the Owner UI only — enroll is not revoked and the journal is not wiped.",
         )
     } else if view.live_capture() {
         (
-            "Quit Owner?",
+            "Quit",
             "Recording",
             Tone::Warn,
-            "Capture will stop before Owner quits.",
+            "Quit will close the Owner UI and stop capture. Enroll and the journal stay. Pause and Stop stay available until you confirm.",
         )
     } else {
         (
-            "Quit Owner?",
-            "Confirm",
+            "Quit",
+            "Request",
             Tone::Muted,
-            "Quit Owner? Local journal stays on this Mac.",
+            "Quit fatfish Owner. Closes the Owner UI only — enroll and journal stay.",
         )
     }
 }
@@ -2659,6 +2685,83 @@ fn stop_all_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'stati
     }
 }
 
+fn font_size_kind(view: &View<'_>) -> FontSizeDemo {
+    if view.font_size_demo == FontSizeDemo::Kept && view.live_capture() {
+        FontSizeDemo::Kept
+    } else if view.live_capture() && view.font_size_demo == FontSizeDemo::StopFocus {
+        FontSizeDemo::StopFocus
+    } else if view.live_capture() {
+        FontSizeDemo::Recording
+    } else {
+        FontSizeDemo::Idle
+    }
+}
+
+fn font_size_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match font_size_kind(view) {
+        FontSizeDemo::StopFocus => (
+            "Font size changed",
+            "Recording",
+            Tone::Warn,
+            "Font size jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        FontSizeDemo::Recording => (
+            "Font size changed",
+            "Recording",
+            Tone::Warn,
+            "System font size or text scaling jumped mid-session. Text may look off until restart. Pause and Stop stay available.",
+        ),
+        FontSizeDemo::Kept => (
+            "Font size changed",
+            "Capturing",
+            Tone::Ok,
+            "Font size change noted. Still writing to this session — text may look off until restart.",
+        ),
+        FontSizeDemo::Idle => (
+            "Font size changed",
+            "Idle",
+            Tone::Muted,
+            "System font size or text scaling changed. Text may look off until you restart fatfish.",
+        ),
+    }
+}
+
+fn headphones_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.headphones_demo == HeadphonesDemo::Switched {
+        (
+            "Headphones connected",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample switch-device path shown. This Demo does not change headphone routing or capture.",
+        )
+    } else {
+        (
+            "Headphones connected",
+            "Demo",
+            Tone::Warn,
+            "Wired or USB headphones appear connected. Switch device is Demo fiction only — nothing is written.",
+        )
+    }
+}
+
+fn airplane_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.airplane_demo == AirplaneDemo::Opened {
+        (
+            "Airplane mode",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample network path shown. This Demo does not change airplane mode, radios, or capture.",
+        )
+    } else {
+        (
+            "Airplane mode",
+            "Demo",
+            Tone::Warn,
+            "Airplane or flight mode appears on. Open network is navigation fiction only — nothing is written.",
+        )
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -2917,9 +3020,19 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             return;
         }
         Screen::Quit => {
-            if view.live_capture() && !view.closed {
-                page.push_str("<p class=line>Recording active · capture stops before quit.</p>");
-            }
+            kv(
+                page,
+                "Owner UI",
+                if view.closed {
+                    "Closed"
+                } else if view.quit_demo == QuitDemo::Quit {
+                    "Demo"
+                } else {
+                    "Closes on confirm"
+                },
+            );
+            kv(page, "Enroll", "Stays");
+            kv(page, "Journal", "Stays");
             return;
         }
         Screen::Update => {
@@ -3317,6 +3430,9 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             kv(page, "Journal", "Stays");
             return;
         }
+        Screen::FontSize => return,
+        Screen::Headphones => return,
+        Screen::Airplane => return,
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -3450,12 +3566,43 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
         Screen::Quit => {
             if view.closed {
                 action(page, "/close", "Waiting…", false, "quiet");
-            } else if view.live_capture() {
-                action(page, "/close", "Stop &amp; quit", true, "danger");
-                action(page, "/session", "Cancel", true, "quiet");
+            } else if view.quit_demo == QuitDemo::Quit {
+                action(page, "/home", "Done", true, "primary");
             } else {
-                action(page, "/close", "Quit", true, "danger");
-                action(page, "/home", "Cancel", true, "quiet");
+                if view.live_capture() {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+                match view.quit_demo {
+                    QuitDemo::Confirm => {
+                        action(
+                            page,
+                            "/quit?q=go",
+                            if view.live_capture() {
+                                "Quit &amp; stop"
+                            } else {
+                                "Quit"
+                            },
+                            true,
+                            "danger",
+                        );
+                        action(page, "/quit", "Cancel", true, "quiet");
+                    }
+                    QuitDemo::Request | QuitDemo::Quit => {
+                        action(page, "/quit?q=ask", "Quit", true, "danger");
+                        action(
+                            page,
+                            if view.live_capture() {
+                                "/session"
+                            } else {
+                                "/home"
+                            },
+                            "Cancel",
+                            true,
+                            "quiet",
+                        );
+                    }
+                }
             }
         }
         Screen::Update => match view.update_demo {
@@ -4540,6 +4687,49 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::FontSize => {
+            if view.live_capture() {
+                if font_size_kind(view) == FontSizeDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match font_size_kind(view) {
+                FontSizeDemo::Recording | FontSizeDemo::StopFocus => {
+                    action(page, "/fontsize?q=go", "Keep capturing", true, "quiet");
+                    action(page, "/session", "Dismiss", true, "quiet");
+                }
+                FontSizeDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                FontSizeDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
+        Screen::Headphones => {
+            if view.headphones_demo == HeadphonesDemo::Switched {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(
+                    page,
+                    "/headphones?q=switched",
+                    "Switch device",
+                    true,
+                    "quiet",
+                );
+            }
+            paused_stop(view, page);
+        }
+        Screen::Airplane => {
+            if view.airplane_demo == AirplaneDemo::Opened {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/settings", "Open network", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
         Screen::Metered => {
             if view.metered_demo == MeteredDemo::Anyway {
                 action(page, "/home", "Done", true, "primary");
@@ -4804,6 +4994,9 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             );
             action(page, "/powersave", "Power save Demo", true, "");
             action(page, "/stopall", "Stop all", !view.closed, "");
+            action(page, "/fontsize", "Font size changed", !view.closed, "");
+            action(page, "/headphones", "Headphones connected Demo", true, "");
+            action(page, "/airplane", "Airplane mode Demo", true, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -4888,6 +5081,9 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::InputLanguage
         | Screen::PowerSave
         | Screen::StopAll
+        | Screen::FontSize
+        | Screen::Headphones
+        | Screen::Airplane
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -4923,8 +5119,11 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
                 Screen::Quit => {
                     if !view.live_capture() && !view.closed {
-                        action(page, "/quit", "Idle", true, "");
+                        action(page, "/quit", "Request", true, "");
+                        action(page, "/quit?q=ask", "Confirm", true, "");
+                        action(page, "/quit?q=quit", "Quit", true, "");
                     }
+                    action(page, "/quit", "Recording", true, "");
                 }
                 Screen::Account => {
                     action(page, "/account", "This Mac", true, "");
@@ -5347,6 +5546,22 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     }
                     action(page, "/stopall", "Recording", true, "");
                 }
+                Screen::FontSize => {
+                    if !view.live_capture() {
+                        action(page, "/fontsize", "Idle", true, "");
+                    }
+                    action(page, "/fontsize?q=live", "Recording", true, "");
+                    action(page, "/fontsize?q=stop", "Stop-focused", true, "");
+                    action(page, "/fontsize?q=kept", "Kept", true, "");
+                }
+                Screen::Headphones => {
+                    action(page, "/headphones", "Idle", true, "");
+                    action(page, "/headphones?q=switched", "Switch device", true, "");
+                }
+                Screen::Airplane => {
+                    action(page, "/airplane", "Idle", true, "");
+                    action(page, "/airplane?q=opened", "Opened", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -5527,6 +5742,9 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::InputLanguage => "inputlanguage",
         Screen::PowerSave => "powersave",
         Screen::StopAll => "stopall",
+        Screen::FontSize => "fontsize",
+        Screen::Headphones => "headphones",
+        Screen::Airplane => "airplane",
     });
     page.push_str("</span>");
 }
@@ -6246,7 +6464,8 @@ pub(crate) fn dispatch(
             return Status::Forbidden;
         }
         if route == "/close" {
-            if session.view().live_capture() && session.view().glance != Glance::Quit {
+            if session.view().live_capture() && session.view().quit_demo != super::QuitDemo::Confirm
+            {
                 let _ = session.command("quit", "");
                 return Status::Redirect;
             }
@@ -6255,6 +6474,9 @@ pub(crate) fn dispatch(
         }
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
+        if route == "/quit" && session.view().closed {
+            return Status::Close;
+        }
         return Status::Redirect;
     }
     if route == "/inspect" {
@@ -6352,6 +6574,9 @@ pub(crate) fn dispatch(
             | "/inputlanguage"
             | "/powersave"
             | "/stopall"
+            | "/fontsize"
+            | "/headphones"
+            | "/airplane"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -6501,6 +6726,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/pauseall"
             | "/resumeall"
             | "/stopall"
+            | "/quit"
     )
 }
 
@@ -6555,6 +6781,9 @@ fn execute_on_get(route: &str) -> bool {
                 | "/inputlanguage"
                 | "/powersave"
                 | "/stopall"
+                | "/fontsize"
+                | "/headphones"
+                | "/airplane"
         )
 }
 
@@ -6642,6 +6871,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/inputlanguage"
             | "/powersave"
             | "/stopall"
+            | "/fontsize"
+            | "/headphones"
+            | "/airplane"
+            | "/quit"
     ) {
         return String::new();
     }
@@ -6929,6 +7162,22 @@ mod tests {
         assert_eq!(routed_arg("POST", "/stopall", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/stopall", "q=ask"), "ask");
         assert_eq!(routed_arg("POST", "/stopall", "q=stopped"), "stopped");
+        assert_eq!(routed_arg("GET", "/fontsize", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/fontsize", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/fontsize", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/headphones", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/headphones", "q=switched"), "");
+        assert_eq!(routed_arg("GET", "/airplane", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/airplane", "q=opened"), "");
+        assert_eq!(routed_arg("GET", "/quit", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/quit", "q=ask"), "");
+        assert_eq!(routed_arg("GET", "/quit", "q=quit"), "");
+        assert_eq!(routed_arg("POST", "/fontsize", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/headphones", "q=switched"), "switched");
+        assert_eq!(routed_arg("POST", "/airplane", "q=opened"), "opened");
+        assert_eq!(routed_arg("POST", "/quit", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/quit", "q=ask"), "ask");
+        assert_eq!(routed_arg("POST", "/quit", "q=quit"), "quit");
     }
 
     #[test]
