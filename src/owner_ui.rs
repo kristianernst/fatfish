@@ -3497,22 +3497,44 @@ mod tests {
     fn get_disk_cannot_stop_recording() {
         let (mut session, directory) = panel("disk-get-stop");
         let port = 17473;
+        let local = Some("http://127.0.0.1:17473");
+        let evil = Some("https://evil.example");
         session.command("enroll", "").unwrap();
         session.command("start", "").unwrap();
         session.command("poll", "").unwrap();
         assert_eq!(session.view().happening, "Recording");
-        assert_eq!(
-            html::dispatch(&mut session, "GET", "/disk", "q=go", None, port),
-            html::Status::Ok
-        );
-        assert_eq!(session.view().happening, "Recording");
-        assert!(!session.view().stop_completed);
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/disk", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+            assert_eq!(session.view().disk_demo, DiskDemo::Low);
+        }
+        for origin in [None, evil] {
+            assert_eq!(
+                html::dispatch(&mut session, "POST", "/disk", "q=go", origin, port),
+                html::Status::Forbidden
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+        }
+        for route in ["/rate", "/migrate", "/a11y"] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", route, "q=go", None, port),
+                html::Status::Ok,
+                "{route}"
+            );
+            assert_eq!(session.view().happening, "Recording", "{route}");
+            assert!(!session.view().stop_completed, "{route}");
+        }
         assert!(!session.view().closed);
-        assert_eq!(session.view().disk_demo, DiskDemo::Low);
         let shown = session.html();
         assert!(shown.contains("id=surface>disk"));
         assert!(shown.contains("id=title>Disk full"));
         assert!(shown.contains("Free &amp; stop") || shown.contains("Free & stop"));
+        assert!(shown.contains("<form method=post action=\"/disk?q=go\">"));
         assert!(!shown.contains("Freeing…"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
