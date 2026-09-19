@@ -3213,7 +3213,7 @@ impl OwnerPanel {
         match arg {
             "go" => {
                 if self.stop_all_demo == StopAllDemo::Confirm {
-                    if self.view().live_capture() {
+                    if self.view().live_capture() || self.view().happening == "Paused" {
                         self.stop()?;
                     }
                     self.stop_all_demo = StopAllDemo::Stopped;
@@ -13853,6 +13853,101 @@ mod tests {
             html::Status::Redirect
         );
         assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stop_all_stops_paused_after_pause_all_ack() {
+        let (mut session, directory) = panel("explore23-stopall-after-pause");
+        let port = 17664;
+        let local = Some("http://127.0.0.1:17664");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let path = session.view().journal_path.to_string();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/pauseall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/stopall", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Confirm);
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Stop all<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Request);
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().stop_completed);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/stopall", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
+        assert!(session.source_registered(BUNDLE));
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(!session.view().forgotten);
+        assert!(!session.view().enroll_removed);
+        assert!(!session.view().revoke_unacked);
+        assert!(session.view().journal_available);
+        assert_eq!(session.view().journal_path, path);
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let stopped = session.html();
+        assert!(stopped.contains("id=badge>Stopped"));
+        assert!(stopped.contains("are stopped"));
+        assert!(!stopped.contains("id=badge>Paused"));
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("Still writing to this session"));
+        let stopped_actions = &stopped[..stopped.find("<details class=demo>").unwrap()];
+        assert!(stopped_actions.contains(">Done<"));
+        assert!(!stopped_actions.contains(">Stop<"));
+        assert!(!stopped_actions.contains(">Stop all<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/home", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Stopped");
+        assert!(session.view().stop_completed);
+        assert_eq!(session.view().stop_all_demo, StopAllDemo::Stopped);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
