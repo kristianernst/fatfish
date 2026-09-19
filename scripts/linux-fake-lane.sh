@@ -32,9 +32,16 @@ export FATFISH_SQLCIPHER_TEST_MANIFEST="$(pwd)/target/sqlcipher-test/manifest.js
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-set -o pipefail
 run() {
-  "$@" 2>&1 | tee -a "$log"
+  tmp=$(mktemp)
+  set +e
+  "$@" >"$tmp" 2>&1
+  status=$?
+  set -e
+  cat "$tmp"
+  cat "$tmp" >>"$log"
+  rm -f "$tmp"
+  [ "$status" = 0 ] || exit "$status"
 }
 
 run env -u FATFISH_LIVE_AX cargo test --locked --lib owner -- --nocapture
