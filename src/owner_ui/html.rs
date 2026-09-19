@@ -5,8 +5,9 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    AboutDemo, AccountDemo, DeniedDemo, ExportDemo, Glance, HelpDemo, JournalDemo, NotifyDemo,
-    OfflineKind, PrivacyDemo, SearchDemo, ShortcutsDemo, SyncDemo, UpdateDemo, View, WelcomeDemo,
+    AboutDemo, AccountDemo, BackupDemo, ContactDemo, DeniedDemo, DiagnosticsDemo, ExportDemo,
+    Glance, HelpDemo, HistoryDemo, JournalDemo, NotifyDemo, OfflineKind, PrivacyDemo, SearchDemo,
+    ShortcutsDemo, SyncDemo, UpdateDemo, View, WelcomeDemo,
 };
 
 const CSS: &str = "
@@ -178,6 +179,10 @@ enum Screen {
     Unenroll,
     Battery,
     Releases,
+    Diagnostics,
+    Backup,
+    History,
+    Contact,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -201,6 +206,9 @@ fn screen(view: &View<'_>) -> Screen {
     }
     if view.glance == Glance::Interrupted && !view.live_capture() && !view.closed {
         return Screen::Interrupted;
+    }
+    if view.glance == Glance::Backup {
+        return Screen::Backup;
     }
     if view.closed || view.live_capture() {
         return Screen::Session;
@@ -231,6 +239,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Unenroll => Screen::Unenroll,
         Glance::Battery => Screen::Battery,
         Glance::Releases => Screen::Releases,
+        Glance::Diagnostics => Screen::Diagnostics,
+        Glance::Backup => Screen::Backup,
+        Glance::History => Screen::History,
+        Glance::Contact => Screen::Contact,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -343,6 +355,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
             Tone::Muted,
             "No release notes yet. Demo fiction — not What's new with content.",
         ),
+        Screen::Diagnostics => diagnostics_plate(view),
+        Screen::Backup => backup_plate(view),
+        Screen::History => history_plate(view),
+        Screen::Contact => contact_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -715,6 +731,109 @@ fn notify_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static 
     }
 }
 
+fn diagnostics_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.diagnostics_demo {
+        DiagnosticsDemo::Running => (
+            "Diagnostics",
+            "Running… · Demo",
+            Tone::Muted,
+            "Checking Notes Owner on this Mac. Demo fiction — no live probe.",
+        ),
+        DiagnosticsDemo::Pass => (
+            "Diagnostics",
+            "Pass · Demo",
+            Tone::Ok,
+            "Notes Owner looks healthy on this Mac. Demo-tagged — not a live report.",
+        ),
+        DiagnosticsDemo::Ready => (
+            "Diagnostics",
+            "Ready · Demo",
+            Tone::Ok,
+            "Run a Notes-only Owner check on this Mac. Demo fiction diagnostics.",
+        ),
+    }
+}
+
+fn backup_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.backup_demo == BackupDemo::Backing {
+        (
+            "Backup reminder",
+            "Backing up… · Demo",
+            Tone::Muted,
+            "Copying Notes journal beside Owner. Demo fiction — stays on this Mac.",
+        )
+    } else if view.live_capture() {
+        (
+            "Backup reminder",
+            "Still capturing",
+            Tone::Warn,
+            "Notes is still writing. Backup stops capture first. Demo only.",
+        )
+    } else if view.backup_demo == BackupDemo::Done {
+        (
+            "Backup reminder",
+            "Backed up · Demo",
+            Tone::Ok,
+            "Notes journal copy is current. Demo-tagged — not a live backup path.",
+        )
+    } else {
+        (
+            "Backup reminder",
+            "Due · Demo",
+            Tone::Warn,
+            "Notes journal backup is due on this Mac. Demo fiction reminder.",
+        )
+    }
+}
+
+fn history_kind(view: &View<'_>) -> HistoryDemo {
+    if matches!(view.permitted, "Notes" | "TextEdit window") {
+        HistoryDemo::Empty
+    } else {
+        view.history_demo
+    }
+}
+
+fn history_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match history_kind(view) {
+        HistoryDemo::Enroll => (
+            "Session history",
+            "Notes · Demo",
+            Tone::Ok,
+            "Enroll Notes to start a session. Demo fiction — history stays empty until capture.",
+        ),
+        HistoryDemo::Empty => (
+            "Session history",
+            "Empty · Demo",
+            Tone::Muted,
+            "No past Notes sessions on this Mac yet. Demo-tagged empty history.",
+        ),
+    }
+}
+
+fn contact_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.contact_demo {
+        ContactDemo::Compose => (
+            "Contact support",
+            "Compose · Demo",
+            Tone::Muted,
+            "Draft stays on this Mac until send. Demo fiction — nothing leaves yet.",
+        ),
+        ContactDemo::Sent => (
+            "Contact support",
+            "Sent · Demo",
+            Tone::Ok,
+            "Marked sent for design only. Demo-tagged — no live mail or ticket.",
+        ),
+        ContactDemo::Ready => (
+            "Contact support",
+            "Support · Demo",
+            Tone::Ok,
+            "Contact support about Notes Owner on this Mac. Demo fiction — distinct from Help docs.",
+        ),
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -1063,6 +1182,22 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             );
             return;
         }
+        Screen::Diagnostics => {
+            diagnostics_body(view, page);
+            return;
+        }
+        Screen::Backup => {
+            backup_body(view, page);
+            return;
+        }
+        Screen::History => {
+            history_body(view, page);
+            return;
+        }
+        Screen::Contact => {
+            contact_body(view, page);
+            return;
+        }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -1347,6 +1482,73 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             recording_controls(view, page);
         }
         Screen::Releases => action(page, "/home", "Done", true, "primary"),
+        Screen::Diagnostics => {
+            match view.diagnostics_demo {
+                DiagnosticsDemo::Running => {
+                    action(page, "/diagnostics", "Cancel Demo", true, "quiet")
+                }
+                DiagnosticsDemo::Pass => action(page, "/home", "Done", true, "quiet"),
+                DiagnosticsDemo::Ready => {
+                    action(page, "/diagnostics?q=running", "Run Demo", true, "primary");
+                    action(page, "/home", "Close", true, "quiet");
+                }
+            }
+            paused_stop(view, page);
+        }
+        Screen::Backup => {
+            if view.backup_demo == BackupDemo::Backing {
+                action(page, "/backup?q=go", "Waiting…", false, "quiet");
+            } else if view.live_capture() {
+                action(page, "/backup?q=go", "Backup &amp; stop", true, "danger");
+                action(page, "/pause", "Pause", true, "quiet");
+                action(page, "/stop", "Stop", !view.stop_completed, "danger");
+                action(page, "/session", "Cancel", true, "quiet");
+            } else if view.backup_demo == BackupDemo::Done {
+                action(page, "/home", "Done", true, "quiet");
+                action(page, "/home", "Close", true, "quiet");
+            } else {
+                action(page, "/backup?q=go", "Backup Demo", true, "primary");
+                action(page, "/home", "Later", true, "quiet");
+                paused_stop(view, page);
+            }
+        }
+        Screen::History => {
+            match history_kind(view) {
+                HistoryDemo::Enroll => action(
+                    page,
+                    "/enroll",
+                    "Enroll Notes",
+                    view.journal_available,
+                    "primary",
+                ),
+                HistoryDemo::Empty => action(
+                    page,
+                    "/start",
+                    "Start capture",
+                    enrolled && view.journal_available,
+                    "primary",
+                ),
+            }
+            action(page, "/home", "Close", true, "quiet");
+            paused_stop(view, page);
+        }
+        Screen::Contact => {
+            match view.contact_demo {
+                ContactDemo::Compose => {
+                    action(page, "/contact?q=sent", "Send Demo", true, "primary");
+                    action(page, "/home", "Cancel", true, "quiet");
+                }
+                ContactDemo::Sent => {
+                    action(page, "/home", "Done", true, "quiet");
+                    action(page, "/home", "Close", true, "quiet");
+                }
+                ContactDemo::Ready => {
+                    action(page, "/contact?q=compose", "Compose Demo", true, "primary");
+                    action(page, "/home", "Cancel", true, "quiet");
+                }
+            }
+            paused_stop(view, page);
+        }
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -1467,6 +1669,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/sync", "Sync Demo", true, "");
             action(page, "/export", "Export Demo", true, "");
             action(page, "/notify", "Notification prefs", true, "");
+            action(page, "/diagnostics", "Diagnostics Demo", true, "");
+            action(page, "/backup", "Backup reminder", !view.closed, "");
+            action(page, "/history", "Session history", true, "");
+            action(page, "/contact", "Contact support", true, "");
             action(page, "/cache", "Clear cache", !view.closed, "");
             action(page, "/interrupt", "Interrupted", true, "");
             action(page, "/unenroll", "Unenroll Notes", true, "");
@@ -1496,6 +1702,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Unenroll
         | Screen::Battery
         | Screen::Releases
+        | Screen::Diagnostics
+        | Screen::Backup
+        | Screen::History
+        | Screen::Contact
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -1595,6 +1805,29 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
                 Screen::Battery => action(page, "/battery", "Low", true, ""),
                 Screen::Releases => action(page, "/releases", "Empty", true, ""),
+                Screen::Diagnostics => {
+                    action(page, "/diagnostics", "Ready", true, "");
+                    action(page, "/diagnostics?q=running", "Running…", true, "");
+                    action(page, "/diagnostics?q=pass", "Pass", true, "");
+                }
+                Screen::Backup => {
+                    if !view.live_capture() && view.backup_demo != BackupDemo::Backing {
+                        action(page, "/backup", "Due", true, "");
+                    }
+                    if !view.live_capture() {
+                        action(page, "/backup?q=backing", "Backing up…", true, "");
+                        action(page, "/backup?q=done", "Backed up", true, "");
+                    }
+                }
+                Screen::History => {
+                    action(page, "/history", "Empty", true, "");
+                    action(page, "/history?q=enroll", "Enroll first", true, "");
+                }
+                Screen::Contact => {
+                    action(page, "/contact", "Ready", true, "");
+                    action(page, "/contact?q=compose", "Compose", true, "");
+                    action(page, "/contact?q=sent", "Sent", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -1715,6 +1948,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Unenroll => "unenroll",
         Screen::Battery => "battery",
         Screen::Releases => "releases",
+        Screen::Diagnostics => "diagnostics",
+        Screen::Backup => "backup",
+        Screen::History => "history",
+        Screen::Contact => "contact",
     });
     page.push_str("</span>");
 }
@@ -2030,6 +2267,82 @@ fn notify_body(view: &View<'_>, page: &mut String) {
     }
 }
 
+fn diagnostics_body(view: &View<'_>, page: &mut String) {
+    match view.diagnostics_demo {
+        DiagnosticsDemo::Running => {
+            kv(page, "Source", "Notes · local");
+            kv(page, "Owner path", "Checking…");
+            kv(page, "Journal", "Held · Demo");
+        }
+        DiagnosticsDemo::Pass => {
+            kv(page, "Source", "Notes · enrolled");
+            kv(page, "Owner path", "Reachable · Demo");
+            kv(page, "Journal", "Writable · Demo");
+        }
+        DiagnosticsDemo::Ready => {
+            kv(page, "Source", "Notes · local");
+            kv(page, "Owner path", "Idle");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+    }
+}
+
+fn backup_body(view: &View<'_>, page: &mut String) {
+    if view.backup_demo == BackupDemo::Backing {
+        kv(page, "Scope", "Notes · local");
+        kv(page, "Target", "Owner backup · Demo");
+        kv(page, "Size", "~240 KB · Demo");
+    } else if view.live_capture() {
+        kv(page, "Scope", "Notes · live");
+        kv(page, "Last backup", "7d ago · Demo");
+        kv(page, "Hint", "Capture stops before copy");
+    } else if view.backup_demo == BackupDemo::Done {
+        kv(page, "Scope", "Notes · this Mac");
+        kv(page, "Last backup", "Just now · Demo");
+        kv(page, "Leaves Mac", "Never · Demo");
+    } else {
+        kv(page, "Scope", "Notes · local");
+        kv(page, "Last backup", "7d ago · Demo");
+        kv(page, "Leaves Mac", "Never · Demo");
+    }
+}
+
+fn history_body(view: &View<'_>, page: &mut String) {
+    match history_kind(view) {
+        HistoryDemo::Enroll => {
+            kv(page, "Sessions", "None yet");
+            kv(page, "Source", "Notes · not enrolled");
+            kv(page, "Hint", "History fills after Stop");
+        }
+        HistoryDemo::Empty => {
+            kv(page, "Sessions", "None yet");
+            kv(page, "Source", "Notes · local");
+            kv(page, "Retention", "This Mac only");
+        }
+    }
+    page.push_str("<div class=empty><b>No sessions yet</b><br>Notes sessions will list here after Stop.</div>");
+}
+
+fn contact_body(view: &View<'_>, page: &mut String) {
+    match view.contact_demo {
+        ContactDemo::Compose => {
+            kv(page, "Topic", "Notes Owner · Demo");
+            kv(page, "Include diagnostics", "Off");
+            kv(page, "Sends", "Never yet · Demo");
+        }
+        ContactDemo::Sent => {
+            kv(page, "Topic", "Notes Owner · Demo");
+            kv(page, "Include diagnostics", "Off");
+            kv(page, "Ticket", "demo-000 · fiction");
+        }
+        ContactDemo::Ready => {
+            kv(page, "Channel", "Mail · Demo");
+            kv(page, "Scope", "Notes · this Mac");
+            kv(page, "Telemetry", "Off");
+        }
+    }
+}
+
 fn switch(page: &mut String, href: &str, on: bool) {
     page.push_str("<form method=post action=\"");
     page.push_str(href);
@@ -2261,6 +2574,10 @@ pub(crate) fn dispatch(
             | "/unenroll"
             | "/battery"
             | "/releases"
+            | "/diagnostics"
+            | "/backup"
+            | "/history"
+            | "/contact"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -2327,6 +2644,9 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/disk"
             | "/interrupt"
             | "/unenroll"
+            | "/diagnostics"
+            | "/history"
+            | "/contact"
     ) {
         return String::new();
     }
