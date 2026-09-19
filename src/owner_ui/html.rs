@@ -5,8 +5,8 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    AboutDemo, AccountDemo, DeniedDemo, Glance, HelpDemo, JournalDemo, OfflineKind, PrivacyDemo,
-    SearchDemo, ShortcutsDemo, UpdateDemo, View, WelcomeDemo,
+    AboutDemo, AccountDemo, DeniedDemo, ExportDemo, Glance, HelpDemo, JournalDemo, NotifyDemo,
+    OfflineKind, PrivacyDemo, SearchDemo, ShortcutsDemo, SyncDemo, UpdateDemo, View, WelcomeDemo,
 };
 
 const CSS: &str = "
@@ -170,6 +170,10 @@ enum Screen {
     Privacy,
     Restart,
     Search,
+    Sync,
+    Export,
+    Cache,
+    Notify,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -181,6 +185,9 @@ fn screen(view: &View<'_>) -> Screen {
     }
     if view.glance == Glance::Restart {
         return Screen::Restart;
+    }
+    if view.glance == Glance::Cache {
+        return Screen::Cache;
     }
     if view.closed || view.live_capture() {
         return Screen::Session;
@@ -203,6 +210,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Privacy => Screen::Privacy,
         Glance::Restart => Screen::Restart,
         Glance::Search => Screen::Search,
+        Glance::Sync => Screen::Sync,
+        Glance::Export => Screen::Export,
+        Glance::Cache => Screen::Cache,
+        Glance::Notify => Screen::Notify,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -292,6 +303,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Privacy => privacy_plate(view),
         Screen::Restart => restart_plate(view),
         Screen::Search => search_plate(view),
+        Screen::Sync => sync_plate(view),
+        Screen::Export => export_plate(view),
+        Screen::Cache => cache_plate(view),
+        Screen::Notify => notify_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -541,6 +556,100 @@ fn search_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static 
             "No matches",
             Tone::Muted,
             "Nothing in the local Notes journal matched \"invoice\". Demo fiction.",
+        ),
+    }
+}
+
+fn sync_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.sync_demo {
+        SyncDemo::Syncing => (
+            "Sync status",
+            "Syncing… · Demo",
+            Tone::Muted,
+            "Pulling Notes journal stamps. Demo fiction — no live cloud sync.",
+        ),
+        SyncDemo::Offline => (
+            "Sync status",
+            "Offline · Demo",
+            Tone::Muted,
+            "No path to sync stamps. Notes journal stays on this Mac. Demo fiction.",
+        ),
+        SyncDemo::Current => (
+            "Sync status",
+            "Up to date · Demo",
+            Tone::Ok,
+            "Notes Owner stamps match this Mac. Demo-tagged — not a live sync.",
+        ),
+    }
+}
+
+fn export_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.export_demo {
+        ExportDemo::Exporting => (
+            "Export journal",
+            "Exporting… · Demo",
+            Tone::Muted,
+            "Writing Notes journal to a local file. Demo fiction — nothing leaves this Mac.",
+        ),
+        ExportDemo::Exported => (
+            "Export journal",
+            "Exported · Demo",
+            Tone::Ok,
+            "Saved Notes journal beside Owner. Demo-tagged — not a live export path.",
+        ),
+        ExportDemo::Ready => (
+            "Export journal",
+            "Ready · Demo",
+            Tone::Ok,
+            "Export Notes journal from this Mac. Demo fiction — local file only.",
+        ),
+    }
+}
+
+fn cache_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.clearing {
+        (
+            "Clear cache?",
+            "Clearing…",
+            Tone::Muted,
+            "Requested — waiting for Owner cache to drop. Demo fiction.",
+        )
+    } else if view.live_capture() {
+        (
+            "Clear cache?",
+            "Recording",
+            Tone::Warn,
+            "Capture will stop before Owner clears cache.",
+        )
+    } else {
+        (
+            "Clear cache?",
+            "Confirm",
+            Tone::Muted,
+            "Clear Owner cache? Notes journal stays on this Mac. Demo fiction.",
+        )
+    }
+}
+
+fn notify_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.notify_demo {
+        NotifyDemo::Alerts => (
+            "Notification prefs",
+            "Alerts on · Demo",
+            Tone::Ok,
+            "Pause fails and Stop complete can ping. Demo fiction — no live prefs API.",
+        ),
+        NotifyDemo::Muted => (
+            "Notification prefs",
+            "All quiet · Demo",
+            Tone::Muted,
+            "No Owner pings on this Mac. Demo-tagged — not a live mute.",
+        ),
+        NotifyDemo::Quiet => (
+            "Notification prefs",
+            "Quiet · Demo",
+            Tone::Ok,
+            "Notes Owner stays quiet unless Pause fails. Demo fiction prefs.",
         ),
     }
 }
@@ -838,6 +947,26 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             search_body(view, page);
             return;
         }
+        Screen::Sync => {
+            sync_body(view, page);
+            return;
+        }
+        Screen::Export => {
+            export_body(view, page);
+            return;
+        }
+        Screen::Cache => {
+            if view.live_capture() && !view.clearing {
+                page.push_str("<p class=line>Recording active · capture stops before clear.</p>");
+            } else if !view.clearing {
+                page.push_str("<p class=line>Temp stamps only · journal not forgotten.</p>");
+            }
+            return;
+        }
+        Screen::Notify => {
+            notify_body(view, page);
+            return;
+        }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -1045,6 +1174,45 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             }
             paused_stop(view, page);
         }
+        Screen::Sync => {
+            match view.sync_demo {
+                SyncDemo::Syncing => action(page, "/sync", "Cancel Demo", true, "quiet"),
+                SyncDemo::Offline => action(page, "/sync", "Try again Demo", true, "primary"),
+                SyncDemo::Current => {
+                    action(page, "/sync?q=syncing", "Sync now Demo", true, "primary")
+                }
+            }
+            if view.sync_demo != SyncDemo::Syncing {
+                action(page, "/home", "Close", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::Export => {
+            match view.export_demo {
+                ExportDemo::Exporting => action(page, "/export", "Cancel Demo", true, "quiet"),
+                ExportDemo::Exported => action(page, "/home", "Done", true, "primary"),
+                ExportDemo::Ready => {
+                    action(page, "/export?q=exporting", "Export Demo", true, "primary");
+                    action(page, "/home", "Cancel", true, "quiet");
+                }
+            }
+            paused_stop(view, page);
+        }
+        Screen::Cache => {
+            if view.clearing {
+                action(page, "/cache?q=go", "Waiting…", false, "quiet");
+            } else if view.live_capture() {
+                action(page, "/cache?q=go", "Clear &amp; stop", true, "danger");
+                action(page, "/session", "Cancel", true, "quiet");
+            } else {
+                action(page, "/cache?q=go", "Clear cache", true, "danger");
+                action(page, "/home", "Cancel", true, "quiet");
+            }
+        }
+        Screen::Notify => {
+            action(page, "/home", "Done", true, "primary");
+            paused_stop(view, page);
+        }
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -1162,6 +1330,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/privacy", "Privacy Demo", true, "");
             action(page, "/search", "Empty search", true, "");
             action(page, "/restart", "Restart", !view.closed, "");
+            action(page, "/sync", "Sync Demo", true, "");
+            action(page, "/export", "Export Demo", true, "");
+            action(page, "/notify", "Notification prefs", true, "");
+            action(page, "/cache", "Clear cache", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -1178,6 +1350,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Privacy
         | Screen::Search
         | Screen::Restart
+        | Screen::Sync
+        | Screen::Export
+        | Screen::Notify
+        | Screen::Cache
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -1234,6 +1410,29 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     }
                     if !view.live_capture() {
                         action(page, "/restart?q=go", "Restarting…", true, "");
+                    }
+                }
+                Screen::Sync => {
+                    action(page, "/sync", "Up to date", true, "");
+                    action(page, "/sync?q=syncing", "Syncing…", true, "");
+                    action(page, "/sync?q=offline", "Offline", true, "");
+                }
+                Screen::Export => {
+                    action(page, "/export", "Ready", true, "");
+                    action(page, "/export?q=exporting", "Exporting…", true, "");
+                    action(page, "/export?q=exported", "Exported", true, "");
+                }
+                Screen::Notify => {
+                    action(page, "/notify", "Quiet", true, "");
+                    action(page, "/notify?q=alerts", "Alerts on", true, "");
+                    action(page, "/notify?q=muted", "All quiet", true, "");
+                }
+                Screen::Cache => {
+                    if !view.live_capture() && !view.clearing {
+                        action(page, "/cache", "Idle", true, "");
+                    }
+                    if !view.live_capture() {
+                        action(page, "/cache?q=go", "Clearing…", true, "");
                     }
                 }
                 _ => {}
@@ -1348,6 +1547,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Privacy => "privacy",
         Screen::Restart => "restart",
         Screen::Search => "search",
+        Screen::Sync => "sync",
+        Screen::Export => "export",
+        Screen::Cache => "cache",
+        Screen::Notify => "notify",
     });
     page.push_str("</span>");
 }
@@ -1605,6 +1808,64 @@ fn search_body(view: &View<'_>, page: &mut String) {
     page.push_str("</p>");
 }
 
+fn sync_body(view: &View<'_>, page: &mut String) {
+    match view.sync_demo {
+        SyncDemo::Syncing => {
+            kv(page, "Channel", "Notes · local");
+            kv(page, "Last sync", "Now · Demo");
+            kv(page, "Queue", "3 entries");
+        }
+        SyncDemo::Offline => {
+            kv(page, "Channel", "Notes · local");
+            kv(page, "Last sync", "Yesterday · Demo");
+            kv(page, "Queue", "Held · Demo");
+        }
+        SyncDemo::Current => {
+            kv(page, "Channel", "Notes · local");
+            kv(page, "Last sync", "Just now · Demo");
+            kv(page, "Queue", "Empty");
+        }
+    }
+}
+
+fn export_body(view: &View<'_>, page: &mut String) {
+    kv(page, "Format", "JSON · Demo");
+    match view.export_demo {
+        ExportDemo::Exporting => {
+            kv(page, "Scope", "Notes · this Mac");
+            kv(page, "Size", "~240 KB · Demo");
+        }
+        ExportDemo::Exported => {
+            kv(page, "Scope", "Notes · this Mac");
+            kv(page, "File", "journal-demo.json");
+        }
+        ExportDemo::Ready => {
+            kv(page, "Scope", "Notes · this Mac");
+            kv(page, "Leaves Mac", "Never · Demo");
+        }
+    }
+}
+
+fn notify_body(view: &View<'_>, page: &mut String) {
+    match view.notify_demo {
+        NotifyDemo::Alerts => {
+            kv(page, "Pause failed", "On · Demo");
+            kv(page, "Stop complete", "On · Demo");
+            kv(page, "Capture start", "Off");
+        }
+        NotifyDemo::Muted => {
+            kv(page, "Pause failed", "Off");
+            kv(page, "Stop complete", "Off");
+            kv(page, "Capture start", "Off");
+        }
+        NotifyDemo::Quiet => {
+            kv(page, "Pause failed", "On · Demo");
+            kv(page, "Stop complete", "Off");
+            kv(page, "Capture start", "Off");
+        }
+    }
+}
+
 fn switch(page: &mut String, href: &str, on: bool) {
     page.push_str("<form method=post action=\"");
     page.push_str(href);
@@ -1781,27 +2042,7 @@ pub(crate) fn dispatch(
             let _ = session.command("close", "");
             return Status::Close;
         }
-        let arg = if route == "/record" {
-            form_q(query)
-        } else if matches!(
-            route,
-            "/journal"
-                | "/settings"
-                | "/about"
-                | "/help"
-                | "/denied"
-                | "/update"
-                | "/shortcuts"
-                | "/welcome"
-                | "/account"
-                | "/privacy"
-                | "/restart"
-                | "/search"
-        ) {
-            form_arg(query)
-        } else {
-            String::new()
-        };
+        let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
         return Status::Redirect;
     }
@@ -1832,25 +2073,12 @@ pub(crate) fn dispatch(
             | "/privacy"
             | "/restart"
             | "/search"
+            | "/sync"
+            | "/export"
+            | "/cache"
+            | "/notify"
     ) {
-        let arg = if matches!(
-            route,
-            "/journal"
-                | "/settings"
-                | "/about"
-                | "/help"
-                | "/denied"
-                | "/update"
-                | "/shortcuts"
-                | "/welcome"
-                | "/account"
-                | "/privacy"
-                | "/search"
-        ) {
-            form_arg(query)
-        } else {
-            String::new()
-        };
+        let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
     }
     Status::Ok
@@ -1880,6 +2108,43 @@ fn form_q(query: &str) -> String {
         .find_map(|part| part.strip_prefix("q="))
         .map(percent_decode)
         .unwrap_or_else(|| super::CANARY.to_string())
+}
+
+fn execute_on_go(route: &str) -> bool {
+    matches!(route, "/cache" | "/restart" | "/backup" | "/disk")
+}
+
+fn routed_arg(method: &str, route: &str, query: &str) -> String {
+    if route == "/record" {
+        return form_q(query);
+    }
+    if !matches!(
+        route,
+        "/journal"
+            | "/settings"
+            | "/about"
+            | "/help"
+            | "/denied"
+            | "/update"
+            | "/shortcuts"
+            | "/welcome"
+            | "/account"
+            | "/privacy"
+            | "/restart"
+            | "/search"
+            | "/sync"
+            | "/export"
+            | "/cache"
+            | "/notify"
+            | "/backup"
+            | "/disk"
+    ) {
+        return String::new();
+    }
+    if method != "POST" && execute_on_go(route) {
+        return String::new();
+    }
+    form_arg(query)
 }
 
 fn form_arg(query: &str) -> String {
@@ -1940,5 +2205,19 @@ mod tests {
         assert!(!local_origin(Some("http://127.0.0.1:9"), 17463));
         assert!(!local_origin(Some("http://127.0.0.1:17463.evil"), 17463));
         assert!(!local_origin(Some("null"), 17463));
+    }
+
+    #[test]
+    fn get_does_not_forward_execute_go() {
+        assert_eq!(routed_arg("GET", "/cache", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/restart", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/backup", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/disk", "q=go"), "");
+        assert_eq!(routed_arg("POST", "/cache", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/restart", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/backup", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/disk", "q=go"), "go");
+        assert_eq!(routed_arg("GET", "/sync", "q=syncing"), "syncing");
+        assert_eq!(routed_arg("GET", "/search", "q=empty"), "empty");
     }
 }

@@ -55,6 +55,10 @@ pub(crate) enum Glance {
     Privacy,
     Restart,
     Search,
+    Sync,
+    Export,
+    Cache,
+    Notify,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +136,27 @@ pub(crate) enum SearchDemo {
     EmptyQuery,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SyncDemo {
+    Current,
+    Syncing,
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExportDemo {
+    Ready,
+    Exporting,
+    Exported,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NotifyDemo {
+    Quiet,
+    Alerts,
+    Muted,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -169,6 +194,10 @@ pub struct View<'a> {
     pub(crate) privacy_demo: PrivacyDemo,
     pub(crate) search_demo: SearchDemo,
     pub(crate) restarting: bool,
+    pub(crate) sync_demo: SyncDemo,
+    pub(crate) export_demo: ExportDemo,
+    pub(crate) notify_demo: NotifyDemo,
+    pub(crate) clearing: bool,
     pub hits: &'a [Hit],
 }
 
@@ -209,6 +238,10 @@ pub struct OwnerPanel {
     privacy_demo: PrivacyDemo,
     search_demo: SearchDemo,
     restarting: bool,
+    sync_demo: SyncDemo,
+    export_demo: ExportDemo,
+    notify_demo: NotifyDemo,
+    clearing: bool,
     forget_return: Glance,
 }
 
@@ -309,6 +342,10 @@ impl OwnerPanel {
             privacy_demo: PrivacyDemo::Local,
             search_demo: SearchDemo::NoMatches,
             restarting: false,
+            sync_demo: SyncDemo::Current,
+            export_demo: ExportDemo::Ready,
+            notify_demo: NotifyDemo::Quiet,
+            clearing: false,
             forget_return: Glance::Home,
         }
     }
@@ -342,6 +379,10 @@ impl OwnerPanel {
             privacy_demo: PrivacyDemo::Local,
             search_demo: SearchDemo::NoMatches,
             restarting: false,
+            sync_demo: SyncDemo::Current,
+            export_demo: ExportDemo::Ready,
+            notify_demo: NotifyDemo::Quiet,
+            clearing: false,
             forget_return: Glance::Home,
         }
     }
@@ -392,6 +433,10 @@ impl OwnerPanel {
             "privacy" => self.privacy(arg),
             "restart" => self.restart(arg),
             "search" => self.search(arg),
+            "sync" => self.sync(arg),
+            "export" => self.export(arg),
+            "cache" => self.cache(arg),
+            "notify" => self.notify(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -517,6 +562,10 @@ impl OwnerPanel {
             privacy_demo: self.privacy_demo,
             search_demo: self.search_demo,
             restarting: self.restarting,
+            sync_demo: self.sync_demo,
+            export_demo: self.export_demo,
+            notify_demo: self.notify_demo,
+            clearing: self.clearing,
             hits: &self.hits,
         }
     }
@@ -962,6 +1011,61 @@ impl OwnerPanel {
             _ => SearchDemo::NoMatches,
         };
         self.glance = Glance::Search;
+        Ok(())
+    }
+
+    fn sync(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.sync_demo = match arg {
+            "syncing" => SyncDemo::Syncing,
+            "offline" => SyncDemo::Offline,
+            _ => SyncDemo::Current,
+        };
+        self.glance = Glance::Sync;
+        Ok(())
+    }
+
+    fn export(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.export_demo = match arg {
+            "exporting" => ExportDemo::Exporting,
+            "exported" => ExportDemo::Exported,
+            _ => ExportDemo::Ready,
+        };
+        self.glance = Glance::Export;
+        Ok(())
+    }
+
+    fn cache(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if arg == "go" {
+            if self.view().live_capture() {
+                self.stop()?;
+            }
+            self.clearing = true;
+        } else {
+            self.clearing = false;
+        }
+        self.glance = Glance::Cache;
+        Ok(())
+    }
+
+    fn notify(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.notify_demo = match arg {
+            "alerts" => NotifyDemo::Alerts,
+            "muted" => NotifyDemo::Muted,
+            _ => NotifyDemo::Quiet,
+        };
+        self.glance = Glance::Notify;
         Ok(())
     }
 
@@ -2187,6 +2291,193 @@ mod tests {
         let restarting = session.html();
         assert!(restarting.contains("id=surface>restart"));
         assert!(restarting.contains("Restarting…"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore7_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore7-plates");
+        let port = 17470;
+        let local = Some("http://127.0.0.1:17470");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/sync", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/sync", "", local, port),
+            html::Status::Redirect
+        );
+        let sync = session.html();
+        assert!(sync.contains("id=surface>sync"));
+        assert!(sync.contains("id=title>Sync status"));
+        assert!(sync.contains("Up to date · Demo"));
+        assert!(sync.contains("not a live sync"));
+        assert!(sync.contains("Notes · local"));
+        assert!(sync.contains("Just now · Demo"));
+        assert!(sync.contains("Sync now Demo"));
+        assert!(!sync.contains("icloud") && !sync.contains("cloud sync api"));
+        let sync_actions = &sync[..sync.find("<details class=demo>").unwrap()];
+        assert!(sync_actions.contains("class=primary"));
+        assert_eq!(sync_actions.matches("class=primary").count(), 1);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/export", "", local, port),
+            html::Status::Redirect
+        );
+        let export = session.html();
+        assert!(export.contains("id=surface>export"));
+        assert!(export.contains("id=title>Export journal"));
+        assert!(export.contains("Ready · Demo"));
+        assert!(export.contains("Leaves Mac"));
+        assert!(export.contains("Never · Demo"));
+        assert!(export.contains("local file only"));
+        assert!(export.contains("Export Demo"));
+        assert!(!export.contains("multipart") && !export.contains("Content-Disposition"));
+        let export_actions = &export[..export.find("<details class=demo>").unwrap()];
+        assert!(export_actions.contains("class=primary"));
+        assert!(!export_actions.contains("action=\"/inspect\""));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/notify", "", local, port),
+            html::Status::Redirect
+        );
+        let notify = session.html();
+        assert!(notify.contains("id=surface>notify"));
+        assert!(notify.contains("id=title>Notification prefs"));
+        assert!(notify.contains("Quiet · Demo"));
+        assert!(notify.contains("Demo fiction"));
+        assert!(notify.contains("Pause failed"));
+        assert!(notify.contains("Stop complete"));
+        assert!(notify.contains("Capture start"));
+        assert!(!notify.contains("UNUserNotification") && !notify.contains("NSUserNotification"));
+        let notify_actions = &notify[..notify.find("<details class=demo>").unwrap()];
+        assert!(notify_actions.contains(">Done<"));
+        assert!(notify_actions.contains("class=primary"));
+        assert_eq!(notify_actions.matches("class=primary").count(), 1);
+        assert!(!notify_actions.contains(">Close<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/cache", "", local, port),
+            html::Status::Redirect
+        );
+        let idle = session.html();
+        assert!(idle.contains("id=surface>cache"));
+        assert!(idle.contains("id=title>Clear cache?"));
+        assert!(idle.contains("Clear Owner cache? Notes journal stays on this Mac."));
+        assert!(idle.contains("journal not forgotten"));
+        assert!(idle.contains("Clear cache"));
+        assert!(!idle.contains("Clear &amp; stop") && !idle.contains("Clear & stop"));
+        assert!(!idle.contains("Capture will stop before Owner clears cache"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/cache", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert!(!session.view().clearing);
+        let idle_get = session.html();
+        assert!(idle_get.contains("id=surface>cache"));
+        assert!(idle_get.contains("id=badge>Confirm"));
+        assert!(!idle_get.contains("id=badge>Clearing…"));
+        assert!(idle_get.contains("Clear Owner cache? Notes journal stays on this Mac."));
+        let idle_get_actions = &idle_get[..idle_get.find("<details class=demo>").unwrap()];
+        assert!(!idle_get_actions.contains("Clearing…"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/cache", "q=go", evil, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let sneak = session.html();
+        assert!(sneak.contains("id=surface>cache"));
+        assert!(sneak.contains("Capture will stop before Owner clears cache"));
+        assert!(sneak.contains("Clear &amp; stop") || sneak.contains("Clear & stop"));
+        assert!(!sneak.contains("Clearing…"));
+        session.command("session", "").unwrap();
+        for command in ["sync", "export", "notify"] {
+            session.command(command, "").unwrap();
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/cache", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert_eq!(session.view().happening, "Recording");
+        let live = session.html();
+        assert!(live.contains("id=surface>cache"));
+        assert!(live.contains("Capture will stop before Owner clears cache"));
+        assert!(live.contains("Clear &amp; stop") || live.contains("Clear & stop"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(!live_actions.contains(">Clear cache<"));
+        assert!(
+            live_actions.contains("<form method=post action=\"/session\">")
+                || live.contains("<form method=post action=\"/session\">")
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        let back = session.html();
+        assert!(back.contains("id=surface>session"));
+        assert!(back.contains("<form method=post action=\"/pause\">"));
+        assert!(back.contains("<form method=post action=\"/stop\">"));
+
+        session.command("cache", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/cache", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert!(session.view().stop_completed);
+        assert!(!session.view().forgotten);
+        assert_ne!(session.view().happening, "Recording");
+        let clearing = session.html();
+        assert!(clearing.contains("id=surface>cache"));
+        assert!(clearing.contains("Clearing…"));
+        assert!(clearing.contains("Demo fiction"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_cache_cannot_stop_recording() {
+        let (mut session, directory) = panel("cache-get-stop");
+        let port = 17471;
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/cache", "q=go", None, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().closed);
+        assert!(!session.view().clearing);
+        let shown = session.html();
+        assert!(shown.contains("id=surface>cache"));
+        assert!(shown.contains("Capture will stop before Owner clears cache"));
+        assert!(shown.contains("Clear &amp; stop") || shown.contains("Clear & stop"));
+        assert!(!shown.contains("Clearing…"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
