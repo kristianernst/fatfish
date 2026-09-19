@@ -79,6 +79,10 @@ pub(crate) enum Glance {
     Crash,
     SignOut,
     Login,
+    Mic,
+    Suspend,
+    Wipe,
+    Quiet,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -282,6 +286,29 @@ pub(crate) enum SignOutDemo {
     SignedOut,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MicDemo {
+    Muted,
+    Recording,
+    Unmuted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SuspendDemo {
+    Offer,
+    Resumed,
+    Started,
+    DiscardConfirm,
+    Discarded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WipeDemo {
+    Confirm,
+    Wiping,
+    Wiped,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -340,6 +367,11 @@ pub struct View<'a> {
     pub(crate) signout_demo: SignOutDemo,
     pub(crate) login_on: bool,
     pub(crate) login_saved: bool,
+    pub(crate) mic_demo: MicDemo,
+    pub(crate) suspend_demo: SuspendDemo,
+    pub(crate) wipe_demo: WipeDemo,
+    pub(crate) quiet_on: bool,
+    pub(crate) quiet_saved: bool,
     pub hits: &'a [Hit],
 }
 
@@ -401,6 +433,11 @@ pub struct OwnerPanel {
     signout_demo: SignOutDemo,
     login_on: bool,
     login_saved: bool,
+    mic_demo: MicDemo,
+    suspend_demo: SuspendDemo,
+    wipe_demo: WipeDemo,
+    quiet_on: bool,
+    quiet_saved: bool,
     forget_return: Glance,
 }
 
@@ -522,6 +559,11 @@ impl OwnerPanel {
             signout_demo: SignOutDemo::Confirm,
             login_on: false,
             login_saved: false,
+            mic_demo: MicDemo::Muted,
+            suspend_demo: SuspendDemo::Offer,
+            wipe_demo: WipeDemo::Confirm,
+            quiet_on: true,
+            quiet_saved: false,
             forget_return: Glance::Home,
         }
     }
@@ -576,6 +618,11 @@ impl OwnerPanel {
             signout_demo: SignOutDemo::Confirm,
             login_on: false,
             login_saved: false,
+            mic_demo: MicDemo::Muted,
+            suspend_demo: SuspendDemo::Offer,
+            wipe_demo: WipeDemo::Confirm,
+            quiet_on: true,
+            quiet_saved: false,
             forget_return: Glance::Home,
         }
     }
@@ -650,6 +697,10 @@ impl OwnerPanel {
             "crash" => self.crash(arg),
             "signout" => self.signout(arg),
             "login" => self.login(arg),
+            "mic" => self.mic(arg),
+            "suspend" => self.suspend(arg),
+            "wipe" => self.wipe(arg),
+            "quiet" => self.quiet(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -796,6 +847,11 @@ impl OwnerPanel {
             signout_demo: self.signout_demo,
             login_on: self.login_on,
             login_saved: self.login_saved,
+            mic_demo: self.mic_demo,
+            suspend_demo: self.suspend_demo,
+            wipe_demo: self.wipe_demo,
+            quiet_on: self.quiet_on,
+            quiet_saved: self.quiet_saved,
             hits: &self.hits,
         }
     }
@@ -1634,6 +1690,107 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn mic(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.mic_demo = match arg {
+            "live" => MicDemo::Recording,
+            "unmute" | "unmuted" | "go" => MicDemo::Unmuted,
+            _ => MicDemo::Muted,
+        };
+        self.glance = Glance::Mic;
+        Ok(())
+    }
+
+    fn suspend(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        match arg {
+            "resume" | "again" => {
+                let again = arg == "again";
+                if !self.view().live_capture() {
+                    let _ = self.start();
+                }
+                self.suspend_demo = if again {
+                    SuspendDemo::Started
+                } else {
+                    SuspendDemo::Resumed
+                };
+            }
+            "resumed" => self.suspend_demo = SuspendDemo::Resumed,
+            "started" => self.suspend_demo = SuspendDemo::Started,
+            "discard" => self.suspend_demo = SuspendDemo::DiscardConfirm,
+            "go" => {
+                if self.suspend_demo == SuspendDemo::DiscardConfirm && !self.view().live_capture() {
+                    self.suspend_demo = SuspendDemo::Discarded;
+                } else if !self.view().live_capture() {
+                    self.suspend_demo = SuspendDemo::DiscardConfirm;
+                }
+            }
+            _ => self.suspend_demo = SuspendDemo::Offer,
+        }
+        self.glance = Glance::Suspend;
+        Ok(())
+    }
+
+    fn wipe(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::Wipe, arg == "wiping") {
+            return Ok(());
+        }
+        match arg {
+            "go" => {
+                if self.view().live_capture() {
+                    self.stop()?;
+                }
+                if self.view().live_capture() {
+                    self.glance = Glance::Wipe;
+                    return Ok(());
+                }
+                if let Some(controls) = self.controls.as_mut()
+                    && let Err(reason) = controls.forget_enrolled_source()
+                {
+                    self.wipe_demo = WipeDemo::Confirm;
+                    self.glance = Glance::Wipe;
+                    return self.fail_owned(reason);
+                }
+                self.hits.clear();
+                self.forgotten = true;
+                self.clearing = true;
+                self.wipe_demo = WipeDemo::Wiped;
+                self.failure = None;
+            }
+            "wiping" => self.wipe_demo = WipeDemo::Wiping,
+            _ => self.wipe_demo = WipeDemo::Confirm,
+        }
+        self.glance = Glance::Wipe;
+        Ok(())
+    }
+
+    fn quiet(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        match arg {
+            "on" => {
+                self.quiet_on = true;
+                self.quiet_saved = false;
+            }
+            "off" => {
+                self.quiet_on = false;
+                self.quiet_saved = false;
+            }
+            "done" => self.quiet_saved = true,
+            _ => {}
+        }
+        self.glance = Glance::Quiet;
+        Ok(())
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -1647,7 +1804,7 @@ impl OwnerPanel {
     }
 
     fn reject_demo_preview(&mut self, glance: Glance, preview: bool) -> bool {
-        // Backup backing/done, Disk freeing/freed, Failed stopped, Sign out signing.
+        // Backup backing/done, Disk freeing/freed, Failed stopped, Sign out signing, Wipe wiping.
         if !preview || !self.view().live_capture() {
             return false;
         }
@@ -1662,6 +1819,22 @@ impl OwnerPanel {
         self.controls
             .as_mut()
             .ok_or_else(|| "journal_unavailable".into())
+    }
+
+    #[cfg(test)]
+    fn enroll_bundle(&mut self, bundle: &str) -> Result<(), String> {
+        self.require_live()?.enroll(bundle)?;
+        self.last = Last::None;
+        self.forgotten = false;
+        self.failure = None;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn inject_storage_fault(&mut self, point: &'static str) {
+        if let Some(controls) = self.controls.as_mut() {
+            controls.inject_storage_fault(point);
+        }
     }
 
     fn fail(&mut self, reason: &'static str) -> Result<(), String> {
@@ -4778,6 +4951,530 @@ mod tests {
         }
         assert_eq!(session.view().crash_demo, CrashDemo::Offer);
         assert_eq!(session.view().signout_demo, SignOutDemo::Confirm);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore13_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore13-plates");
+        let port = 17487;
+        let local = Some("http://127.0.0.1:17487");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/mic", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/mic", "", local, port),
+            html::Status::Redirect
+        );
+        let mic = session.html();
+        assert!(mic.contains("id=surface>mic"));
+        assert!(mic.contains("id=title>Mic muted"));
+        assert!(mic.contains("id=badge>Muted"));
+        assert!(mic.contains("No audio is being captured"));
+        let mic_actions = &mic[..mic.find("<details class=demo>").unwrap()];
+        assert!(mic_actions.contains(">Unmute<"));
+        assert!(mic_actions.contains(">Dismiss<"));
+        assert!(!mic_actions.contains(">Pause<"));
+        assert!(!mic_actions.contains(">Stop<"));
+        assert!(mic_actions.contains("/mic?q=unmute"));
+        assert!(!mic_actions.contains("action=\"/start\""));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "", local, port),
+            html::Status::Redirect
+        );
+        let suspend = session.html();
+        assert!(suspend.contains("id=surface>suspend"));
+        assert!(suspend.contains("id=title>Suspend recovered"));
+        assert!(suspend.contains("id=badge>Recoverable"));
+        assert!(suspend.contains("Last session can be restored"));
+        let suspend_actions = &suspend[..suspend.find("<details class=demo>").unwrap()];
+        assert!(suspend_actions.contains(">Resume<"));
+        assert!(suspend_actions.contains("Start again"));
+        assert!(suspend_actions.contains(">Discard<"));
+        assert!(suspend_actions.contains("/suspend?q=resume"));
+        assert!(suspend_actions.contains("/suspend?q=again"));
+        assert_eq!(suspend_actions.matches("class=primary").count(), 1);
+        assert!(!suspend_actions.contains("action=\"/start\""));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=discard", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().suspend_demo, SuspendDemo::DiscardConfirm);
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm discard"));
+        assert!(
+            confirm.contains("Requested ≠ confirmed")
+                || confirm.contains("Requested &ne; confirmed")
+        );
+        assert!(!session.view().forgotten);
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Discard<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/wipe", "", local, port),
+            html::Status::Redirect
+        );
+        let wipe = session.html();
+        assert!(wipe.contains("id=surface>wipe"));
+        assert!(wipe.contains("id=title>Wipe local data"));
+        assert!(wipe.contains("id=badge>Confirm"));
+        assert!(wipe.contains("journal and cache"));
+        assert!(wipe.contains("Clears on confirm"));
+        assert!(!wipe.contains("Cleared on this device"));
+        assert!(!wipe.contains("enroll revoked"));
+        assert!(!wipe.contains("Forget forever"));
+        let wipe_actions = &wipe[..wipe.find("<details class=demo>").unwrap()];
+        assert!(wipe_actions.contains(">Wipe<"));
+        assert!(wipe_actions.contains(">Cancel<"));
+        assert!(!wipe_actions.contains("Wipe &amp; stop"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/quiet", "", local, port),
+            html::Status::Redirect
+        );
+        let quiet = session.html();
+        assert!(quiet.contains("id=surface>quiet"));
+        assert!(quiet.contains("id=title>Quiet hours"));
+        assert!(quiet.contains("id=badge>Demo"));
+        assert!(quiet.contains("Mute Owner alerts overnight"));
+        assert!(quiet.contains("no live quiet-hours"));
+        let quiet_actions = &quiet[..quiet.find("<details class=demo>").unwrap()];
+        assert!(quiet_actions.contains(">Done<"));
+        assert_eq!(quiet_actions.matches("class=primary").count(), 1);
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        session.command("quiet", "").unwrap();
+        let quiet_live = session.html();
+        assert!(quiet_live.contains("id=surface>session"));
+        assert!(quiet_live.contains("<form method=post action=\"/pause\">"));
+        assert!(quiet_live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn mic_muted_keeps_pause_stop_while_recording() {
+        let (mut session, directory) = panel("explore13-mic");
+        let port = 17488;
+        let local = Some("http://127.0.0.1:17488");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/mic", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>mic"));
+        assert!(live.contains("id=badge>Recording"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(">Pause<"));
+        assert!(live_actions.contains(">Stop<"));
+        assert!(live_actions.contains(">Unmute<"));
+        assert!(live_actions.contains(">Dismiss<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/mic", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().mic_demo, MicDemo::Unmuted);
+        let dismissed = session.html();
+        let dismissed_actions = &dismissed[..dismissed.find("<details class=demo>").unwrap()];
+        assert!(dismissed_actions.contains(">Pause<"));
+        assert!(dismissed_actions.contains(">Stop<"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn suspend_discard_does_not_forget() {
+        let (mut session, directory) = panel("explore13-suspend-discard");
+        let port = 17489;
+        let local = Some("http://127.0.0.1:17489");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(session.view().journal_available);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().suspend_demo, SuspendDemo::DiscardConfirm);
+        assert!(!session.view().forgotten);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Discarded);
+        assert!(!session.view().forgotten);
+        assert!(!session.view().forget_unacked);
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(session.view().journal_available);
+        assert!(!session.view().revoke_unacked);
+        let discarded = session.html();
+        assert!(discarded.contains("Journal and enroll stay"));
+        assert!(!discarded.contains("Forget forever"));
+        session.command("suspend", "").unwrap();
+        session.command("enroll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=resume", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Resumed);
+        assert_eq!(session.view().happening, "Recording");
+        session.command("poll", "").unwrap();
+        let resumed = session.html();
+        assert!(resumed.contains("Session restored after suspend"));
+        assert!(resumed.contains("<form method=post action=\"/pause\">"));
+        session.command("stop", "").unwrap();
+        session.command("suspend", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=again", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Started);
+        assert_ne!(session.view().suspend_demo, SuspendDemo::Resumed);
+        let started = session.html();
+        assert!(started.contains("Earlier suspend snapshot was left alone"));
+        assert!(!started.contains("Session restored after suspend"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_suspend_resume_again_cannot_start_capture() {
+        let (mut session, directory) = panel("suspend-demo-resume-again");
+        let port = 17490;
+        let local = Some("http://127.0.0.1:17490");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+
+        session.command("suspend", "").unwrap();
+        let offer = session.html();
+        let demo = &offer[offer.find("<details class=demo>").unwrap()..];
+        assert!(demo.contains("/suspend?q=resumed"));
+        assert!(demo.contains("/suspend?q=started"));
+        assert!(demo.contains(">Resumed<"));
+        assert!(demo.contains("Started again"));
+        assert!(!demo.contains("/suspend?q=resume\""));
+        assert!(!demo.contains("/suspend?q=again\""));
+
+        for q in ["resume", "again", "resumed", "started"] {
+            assert_eq!(
+                html::dispatch(
+                    &mut session,
+                    "GET",
+                    "/suspend",
+                    &format!("q={q}"),
+                    local,
+                    port
+                ),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Idle");
+            assert!(!session.view().start_unacked);
+            assert!(!session.view().live_capture());
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=resumed", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Idle");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=resumed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Resumed);
+        assert_eq!(session.view().glance, Glance::Suspend);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=started", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Started);
+
+        session.command("suspend", "").unwrap();
+        session.command("suspend", "resumed").unwrap();
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Resumed);
+        session.command("suspend", "started").unwrap();
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Started);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=resume", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.view().live_capture());
+        session.command("poll", "").unwrap();
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().live_capture());
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=resumed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().start_unacked);
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Resumed);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=started", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Paused");
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Started);
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/suspend", "q=again", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(session.view().live_capture());
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn wipe_post_only() {
+        let (mut session, directory) = panel("explore13-wipe");
+        let port = 17491;
+        let local = Some("http://127.0.0.1:17491");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(session.view().happening, "Recording");
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/wipe", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+            assert_eq!(session.hits.len(), 1);
+        }
+        let shown = session.html();
+        assert!(shown.contains("id=surface>wipe"));
+        assert!(shown.contains("Wipe &amp; stop") || shown.contains("Wipe & stop"));
+        assert!(shown.contains("Clears on confirm"));
+        assert!(!shown.contains("Cleared on this device"));
+        assert!(shown.contains("<form method=post action=\"/pause\">"));
+        assert!(shown.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/wipe", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/wipe", "q=wiping", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().wipe_demo, WipeDemo::Wiping);
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/wipe", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert!(session.view().stop_completed);
+        assert_ne!(session.view().happening, "Recording");
+        assert_eq!(session.view().wipe_demo, WipeDemo::Wiped);
+        assert!(session.view().forgotten);
+        assert!(!session.view().revoke_unacked);
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(session.view().journal_available);
+        session.command("inspect", CANARY).unwrap();
+        assert!(session.hits.is_empty());
+        let wiped = session.html();
+        assert!(wiped.contains("Enrollment stays"));
+        assert!(wiped.contains("Cleared on this device"));
+        assert!(!wiped.contains("enroll revoked"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn wipe_clears_all_enrolled_sources() {
+        let (mut session, directory) = panel("wipe-all-sources");
+        let port = 17494;
+        let local = Some("http://127.0.0.1:17494");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.enroll_bundle("com.other.app").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", "other-canary").unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert_eq!(session.hits.len(), 1);
+        session.command("inspect", "other-canary").unwrap();
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/wipe", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().wipe_demo, WipeDemo::Wiped);
+        assert!(session.view().forgotten);
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(session.view().journal_available);
+        assert!(!session.view().revoke_unacked);
+        session.command("inspect", CANARY).unwrap();
+        assert!(session.hits.is_empty());
+        session.command("inspect", "other-canary").unwrap();
+        assert!(session.hits.is_empty());
+        let wiped = session.html();
+        assert!(wiped.contains("id=badge>Wiped"));
+        assert!(wiped.contains("Enrollment stays"));
+        assert!(wiped.contains("Cleared on this device"));
+        assert!(!wiped.contains("enroll revoked"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn wipe_delete_failure_does_not_report_wiped() {
+        let (mut session, directory) = panel("wipe-delete-fail");
+        let port = 17495;
+        let local = Some("http://127.0.0.1:17495");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert_eq!(session.hits.len(), 1);
+        session.inject_storage_fault("delete");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/wipe", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().wipe_demo, WipeDemo::Confirm);
+        assert_ne!(session.view().wipe_demo, WipeDemo::Wiped);
+        assert!(!session.view().forgotten);
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().failure, Some("transition_failed"));
+        let failed = session.html();
+        assert!(failed.contains("id=failure"));
+        assert!(failed.contains("id=badge>Confirm"));
+        assert!(failed.contains("Clears on confirm"));
+        assert!(!failed.contains("id=badge>Wiped"));
+        assert!(!failed.contains("Cleared on this device"));
+        session.command("inspect", CANARY).unwrap();
+        assert_eq!(session.hits.len(), 1);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_quiet_hours_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore13-quiet-mask");
+        let port = 17492;
+        let local = Some("http://127.0.0.1:17492");
+        session.command("quiet", "on").unwrap();
+        assert!(session.view().quiet_on);
+        assert_eq!(session.view().glance, Glance::Quiet);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("quiet", "off").unwrap();
+        assert!(session.view().quiet_on);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>quiet"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/quiet", "q=off", local, port),
+            html::Status::Ok
+        );
+        assert!(session.view().quiet_on);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/quiet", "q=off", local, port),
+            html::Status::Redirect
+        );
+        assert!(session.view().quiet_on);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_explore13_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore13-get-stop");
+        let port = 17493;
+        let local = Some("http://127.0.0.1:17493");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for route in ["/mic", "/suspend", "/wipe", "/quiet"] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+                assert!(!session.view().forgotten, "{route}");
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+        assert_eq!(session.view().suspend_demo, SuspendDemo::Offer);
+        assert_eq!(session.view().wipe_demo, WipeDemo::Confirm);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
