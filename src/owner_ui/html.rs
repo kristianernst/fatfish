@@ -4,7 +4,10 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use super::{AboutDemo, DeniedDemo, Glance, HelpDemo, JournalDemo, OfflineKind, View};
+use super::{
+    AboutDemo, DeniedDemo, Glance, HelpDemo, JournalDemo, OfflineKind, ShortcutsDemo, UpdateDemo,
+    View, WelcomeDemo,
+};
 
 const CSS: &str = "
 :root{--bg:#0c0d10;--plate:rgba(20,21,26,.92);--ink:#f2f3f5;--muted:#9aa0ab;--ok:#5dcea4;--warn:#e6b35c;--danger:#ff7a7a;--primary:#7aa2ff;--on-primary:#0c0d10;--input:rgb(255 255 255 / 8%);--border:rgb(255 255 255 / 8%)}
@@ -73,6 +76,8 @@ button:disabled{opacity:.45}
 .toast{width:380px;margin:0 16px 12px;padding:12px 16px;background:var(--plate);border:1px solid var(--border);border-radius:14px;display:flex;align-items:flex-start;gap:10px}
 .toast p{margin:0;flex:1;color:var(--muted);font:12px/18px inherit}
 .toast button{height:auto;padding:0;background:none;color:var(--ink);font:600 11px/16px inherit}
+.keys{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:14px 0 0;font:600 13px/18px inherit}
+kbd{display:inline-flex;min-width:1.5rem;justify-content:center;border:1px solid var(--border);background:var(--input);border-radius:6px;padding:2px 6px;font:600 11px/16px ui-monospace,Menlo,monospace}
 ";
 
 const NOTES: &str = "<span class=note aria-hidden=true></span>";
@@ -155,10 +160,20 @@ enum Screen {
     Settings,
     About,
     Help,
+    Quit,
+    Update,
+    Shortcuts,
+    Welcome,
 }
 
 fn screen(view: &View<'_>) -> Screen {
-    if view.happening == "Blocked" || view.closed || view.live_capture() {
+    if view.happening == "Blocked" {
+        return Screen::Session;
+    }
+    if view.glance == Glance::Quit {
+        return Screen::Quit;
+    }
+    if view.closed || view.live_capture() {
         return Screen::Session;
     }
     match view.glance {
@@ -171,6 +186,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Settings => Screen::Settings,
         Glance::About => Screen::About,
         Glance::Help => Screen::Help,
+        Glance::Quit => Screen::Quit,
+        Glance::Update => Screen::Update,
+        Glance::Shortcuts => Screen::Shortcuts,
+        Glance::Welcome => Screen::Welcome,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -252,6 +271,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Settings => settings_plate(view),
         Screen::About => about_plate(view),
         Screen::Help => help_plate(view),
+        Screen::Quit => quit_plate(view),
+        Screen::Update => update_plate(view),
+        Screen::Shortcuts => shortcuts_plate(view),
+        Screen::Welcome => welcome_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -323,6 +346,108 @@ fn help_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static st
             "Support",
             Tone::Muted,
             "Sparse help for this Mac. Prefer docs before mail.",
+        ),
+    }
+}
+
+fn quit_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.closed {
+        (
+            "Quit Owner?",
+            "Quitting…",
+            Tone::Muted,
+            "Requested — capture stopped. Waiting for Owner to exit.",
+        )
+    } else if view.live_capture() {
+        (
+            "Quit Owner?",
+            "Recording",
+            Tone::Warn,
+            "Capture will stop before Owner quits.",
+        )
+    } else {
+        (
+            "Quit Owner?",
+            "Confirm",
+            Tone::Muted,
+            "Quit Owner? Local journal stays on this Mac.",
+        )
+    }
+}
+
+fn update_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.update_demo {
+        UpdateDemo::Installing => (
+            "Update available",
+            "Installing · Demo",
+            Tone::Warn,
+            "Demo fiction — nothing downloads. Notes Owner stays on this Mac.",
+        ),
+        UpdateDemo::Current => (
+            "Update available",
+            "Up to date",
+            Tone::Ok,
+            "Notes Owner 0.1.1. Channel Personal Team · Demo stamp.",
+        ),
+        UpdateDemo::Available => (
+            "Update available",
+            "Update · Demo",
+            Tone::Warn,
+            "0.1.1 is ready. Notes-only Owner. Demo-tagged — not a live release.",
+        ),
+    }
+}
+
+fn shortcuts_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.shortcuts_demo {
+        ShortcutsDemo::Capture => (
+            "Keyboard shortcuts",
+            "Capture · Demo",
+            Tone::Ok,
+            "While Notes is writing. Demo fiction — keys are not wired.",
+        ),
+        ShortcutsDemo::Global => (
+            "Keyboard shortcuts",
+            "Global · Demo",
+            Tone::Muted,
+            "Owner-wide. Demo-tagged until a real keymap lands.",
+        ),
+        ShortcutsDemo::Sparse => (
+            "Keyboard shortcuts",
+            "Sparse · Demo",
+            Tone::Muted,
+            "Notes-only Owner. Few keys. Demo fiction.",
+        ),
+    }
+}
+
+fn welcome_kind(view: &View<'_>) -> WelcomeDemo {
+    if matches!(view.permitted, "Notes" | "TextEdit window") {
+        WelcomeDemo::Ready
+    } else {
+        view.welcome_demo
+    }
+}
+
+fn welcome_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match welcome_kind(view) {
+        WelcomeDemo::Enrolling => (
+            "Welcome to Owner",
+            "Enrolling…",
+            Tone::Warn,
+            "Asking Notes for permission. Demo fiction — nothing is granted yet.",
+        ),
+        WelcomeDemo::Ready => (
+            "Welcome to Owner",
+            "Notes ready",
+            Tone::Ok,
+            "Notes enrolled. Capture stays on this Mac until you quit.",
+        ),
+        WelcomeDemo::Welcome => (
+            "Welcome to Owner",
+            "First run · Demo",
+            Tone::Muted,
+            "Welcome. Notes-only Owner. Sparse on purpose — nothing leaves this Mac.",
         ),
     }
 }
@@ -584,6 +709,24 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             help_body(page);
             return;
         }
+        Screen::Quit => {
+            if view.live_capture() && !view.closed {
+                page.push_str("<p class=line>Recording active · capture stops before quit.</p>");
+            }
+            return;
+        }
+        Screen::Update => {
+            update_body(view, page);
+            return;
+        }
+        Screen::Shortcuts => {
+            shortcuts_body(view, page);
+            return;
+        }
+        Screen::Welcome => {
+            welcome_body(view, page);
+            return;
+        }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -714,6 +857,50 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/home", "Done", true, "quiet");
             paused_stop(view, page);
         }
+        Screen::Quit => {
+            if view.closed {
+                action(page, "/close", "Waiting…", false, "quiet");
+            } else if view.live_capture() {
+                action(page, "/close", "Stop &amp; quit", true, "danger");
+                action(page, "/session", "Cancel", true, "quiet");
+            } else {
+                action(page, "/close", "Quit", true, "danger");
+                action(page, "/home", "Cancel", true, "quiet");
+            }
+        }
+        Screen::Update => match view.update_demo {
+            UpdateDemo::Installing => {
+                action(page, "/update?q=current", "Installing…", true, "quiet")
+            }
+            UpdateDemo::Current => action(page, "/home", "Done", true, "primary"),
+            UpdateDemo::Available => {
+                action(
+                    page,
+                    "/update?q=installing",
+                    "Install Demo",
+                    true,
+                    "primary",
+                );
+                action(page, "/home", "Later", true, "quiet");
+            }
+        },
+        Screen::Shortcuts => action(page, "/home", "Done", true, "primary"),
+        Screen::Welcome => match welcome_kind(view) {
+            WelcomeDemo::Enrolling => action(page, "/welcome", "Waiting…", false, "quiet"),
+            WelcomeDemo::Ready => {
+                action(page, "/start", "Start capture", enrolled, "primary");
+            }
+            WelcomeDemo::Welcome => {
+                action(
+                    page,
+                    "/enroll",
+                    "Enroll Notes",
+                    view.journal_available,
+                    "primary",
+                );
+                action(page, "/home", "Skip for now", true, "quiet");
+            }
+        },
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -824,13 +1011,22 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/settings", "Settings", true, "");
             action(page, "/about", "About", true, "");
             action(page, "/help", "Help", true, "");
+            action(page, "/update", "Update Demo", true, "");
+            action(page, "/shortcuts", "Shortcuts Demo", true, "");
+            action(page, "/welcome", "First-run welcome", true, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
-            action(page, "/close", "Close", !view.closed, "");
+            action(page, "/quit", "Quit", !view.closed, "");
             page.push_str("</div></details>");
             return;
         }
-        Screen::Settings | Screen::About | Screen::Help => {
+        Screen::Settings
+        | Screen::About
+        | Screen::Help
+        | Screen::Update
+        | Screen::Shortcuts
+        | Screen::Welcome
+        | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
                 Screen::Settings => {
@@ -848,10 +1044,30 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/help?q=docs", "Docs", true, "");
                     action(page, "/help?q=mail", "Mail Demo", true, "");
                 }
+                Screen::Update => {
+                    action(page, "/update", "Available", true, "");
+                    action(page, "/update?q=installing", "Installing…", true, "");
+                    action(page, "/update?q=current", "Up to date", true, "");
+                }
+                Screen::Shortcuts => {
+                    action(page, "/shortcuts", "Sparse", true, "");
+                    action(page, "/shortcuts?q=capture", "Capture", true, "");
+                    action(page, "/shortcuts?q=global", "Global", true, "");
+                }
+                Screen::Welcome => {
+                    action(page, "/welcome", "Welcome", true, "");
+                    action(page, "/welcome?q=enrolling", "Enrolling…", true, "");
+                    action(page, "/welcome?q=ready", "Notes ready", true, "");
+                }
+                Screen::Quit => {
+                    if !view.live_capture() && !view.closed {
+                        action(page, "/quit", "Idle", true, "");
+                    }
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
-            action(page, "/close", "Close", !view.closed, "");
+            action(page, "/quit", "Quit", !view.closed, "");
             page.push_str("</div></details>");
             return;
         }
@@ -927,7 +1143,7 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
     page.push_str(&esc(super::CANARY));
     page.push_str("\"><button type=submit>Inspect</button></form>");
     action(page, "/home", "Home", true, "");
-    action(page, "/close", "Close", !view.closed, "");
+    action(page, "/quit", "Quit", !view.closed, "");
     page.push_str("</div></details>");
 }
 
@@ -952,6 +1168,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Settings => "settings",
         Screen::About => "about",
         Screen::Help => "help",
+        Screen::Quit => "quit",
+        Screen::Update => "update",
+        Screen::Shortcuts => "shortcuts",
+        Screen::Welcome => "welcome",
     });
     page.push_str("</span>");
 }
@@ -1100,6 +1320,62 @@ fn help_body(page: &mut String) {
         "<div class=pref><span><b>Local docs</b><small>Bundled guide · Demo</small></span></div>",
     );
     page.push_str("<div class=pref><span><b>Mail support</b><small>Demo only · not wired</small></span></div>");
+}
+
+fn update_body(view: &View<'_>, page: &mut String) {
+    let build = match view.update_demo {
+        UpdateDemo::Installing => "0.1.0 → 0.1.1 · Demo",
+        UpdateDemo::Current => "0.1.1 · Demo",
+        UpdateDemo::Available => "0.1.0 → 0.1.1 · ~12 MB",
+    };
+    page.push_str("<div class=kv><span class=k>Build</span><span>");
+    page.push_str(build);
+    page.push_str(
+        "</span></div><div class=kv><span class=k>Scope</span><span>Notes · this Mac</span></div>",
+    );
+}
+
+fn shortcuts_body(view: &View<'_>, page: &mut String) {
+    let rows = match view.shortcuts_demo {
+        ShortcutsDemo::Sparse => [
+            ("New Notes capture", "⌘ N"),
+            ("Pause / resume", "Space"),
+            ("Stop capture", "⌘ ."),
+        ],
+        ShortcutsDemo::Capture => [
+            ("Pause & forget", "⌘ ⇧ P"),
+            ("Open journal", "⌘ J"),
+            ("Dismiss plate", "Esc"),
+        ],
+        ShortcutsDemo::Global => [
+            ("Settings · Demo", "⌘ ,"),
+            ("This shortcuts sheet", "⌘ /"),
+            ("Quit Owner", "⌘ Q"),
+        ],
+    };
+    for (action, keys) in rows {
+        page.push_str("<div class=keys><span>");
+        page.push_str(action);
+        page.push_str("</span><span>");
+        for key in keys.split(' ') {
+            page.push_str("<kbd>");
+            page.push_str(key);
+            page.push_str("</kbd> ");
+        }
+        page.push_str("</span></div>");
+    }
+}
+
+fn welcome_body(view: &View<'_>, page: &mut String) {
+    if welcome_kind(view) != WelcomeDemo::Welcome {
+        return;
+    }
+    page.push_str(
+        "<div class=pref><span><b>Notes only</b><small>One source · Demo</small></span></div>",
+    );
+    page.push_str(
+        "<div class=pref><span><b>Local journal</b><small>Stays on this Mac</small></span></div>",
+    );
 }
 
 fn switch(page: &mut String, href: &str, on: bool) {
@@ -1270,22 +1546,33 @@ pub(crate) fn dispatch(
         if !local_origin(origin, port) {
             return Status::Forbidden;
         }
+        if route == "/close" {
+            if session.view().live_capture() && session.view().glance != Glance::Quit {
+                let _ = session.command("quit", "");
+                return Status::Redirect;
+            }
+            let _ = session.command("close", "");
+            return Status::Close;
+        }
         let arg = if route == "/record" {
             form_q(query)
         } else if matches!(
             route,
-            "/journal" | "/settings" | "/about" | "/help" | "/denied"
+            "/journal"
+                | "/settings"
+                | "/about"
+                | "/help"
+                | "/denied"
+                | "/update"
+                | "/shortcuts"
+                | "/welcome"
         ) {
             form_arg(query)
         } else {
             String::new()
         };
         let _ = session.command(route.trim_start_matches('/'), &arg);
-        return if route == "/close" {
-            Status::Close
-        } else {
-            Status::Redirect
-        };
+        return Status::Redirect;
     }
     if route == "/inspect" {
         let q = form_q(query);
@@ -1306,10 +1593,21 @@ pub(crate) fn dispatch(
             | "/settings"
             | "/about"
             | "/help"
+            | "/quit"
+            | "/update"
+            | "/shortcuts"
+            | "/welcome"
     ) {
         let arg = if matches!(
             route,
-            "/journal" | "/settings" | "/about" | "/help" | "/denied"
+            "/journal"
+                | "/settings"
+                | "/about"
+                | "/help"
+                | "/denied"
+                | "/update"
+                | "/shortcuts"
+                | "/welcome"
         ) {
             form_arg(query)
         } else {

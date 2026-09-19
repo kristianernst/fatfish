@@ -47,6 +47,10 @@ pub(crate) enum Glance {
     Settings,
     About,
     Help,
+    Quit,
+    Update,
+    Shortcuts,
+    Welcome,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +89,27 @@ pub(crate) enum DeniedDemo {
     Granted,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UpdateDemo {
+    Available,
+    Installing,
+    Current,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShortcutsDemo {
+    Sparse,
+    Capture,
+    Global,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WelcomeDemo {
+    Welcome,
+    Enrolling,
+    Ready,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -115,6 +140,9 @@ pub struct View<'a> {
     pub(crate) about_demo: AboutDemo,
     pub(crate) help_demo: HelpDemo,
     pub(crate) denied_demo: DeniedDemo,
+    pub(crate) update_demo: UpdateDemo,
+    pub(crate) shortcuts_demo: ShortcutsDemo,
+    pub(crate) welcome_demo: WelcomeDemo,
     pub hits: &'a [Hit],
 }
 
@@ -148,6 +176,9 @@ pub struct OwnerPanel {
     about_demo: AboutDemo,
     help_demo: HelpDemo,
     denied_demo: DeniedDemo,
+    update_demo: UpdateDemo,
+    shortcuts_demo: ShortcutsDemo,
+    welcome_demo: WelcomeDemo,
     forget_return: Glance,
 }
 
@@ -241,6 +272,9 @@ impl OwnerPanel {
             about_demo: AboutDemo::Version,
             help_demo: HelpDemo::Sparse,
             denied_demo: DeniedDemo::Denied,
+            update_demo: UpdateDemo::Available,
+            shortcuts_demo: ShortcutsDemo::Sparse,
+            welcome_demo: WelcomeDemo::Welcome,
             forget_return: Glance::Home,
         }
     }
@@ -267,6 +301,9 @@ impl OwnerPanel {
             about_demo: AboutDemo::Version,
             help_demo: HelpDemo::Sparse,
             denied_demo: DeniedDemo::Denied,
+            update_demo: UpdateDemo::Available,
+            shortcuts_demo: ShortcutsDemo::Sparse,
+            welcome_demo: WelcomeDemo::Welcome,
             forget_return: Glance::Home,
         }
     }
@@ -309,6 +346,10 @@ impl OwnerPanel {
             "settings" => self.settings(arg),
             "about" => self.about(arg),
             "help" => self.help(arg),
+            "quit" => self.quit(),
+            "update" => self.update(arg),
+            "shortcuts" => self.shortcuts(arg),
+            "welcome" => self.welcome(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -427,6 +468,9 @@ impl OwnerPanel {
             about_demo: self.about_demo,
             help_demo: self.help_demo,
             denied_demo: self.denied_demo,
+            update_demo: self.update_demo,
+            shortcuts_demo: self.shortcuts_demo,
+            welcome_demo: self.welcome_demo,
             hits: &self.hits,
         }
     }
@@ -772,6 +816,53 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn quit(&mut self) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.glance = Glance::Quit;
+        Ok(())
+    }
+
+    fn update(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.update_demo = match arg {
+            "installing" => UpdateDemo::Installing,
+            "current" => UpdateDemo::Current,
+            _ => UpdateDemo::Available,
+        };
+        self.glance = Glance::Update;
+        Ok(())
+    }
+
+    fn shortcuts(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.shortcuts_demo = match arg {
+            "capture" => ShortcutsDemo::Capture,
+            "global" => ShortcutsDemo::Global,
+            _ => ShortcutsDemo::Sparse,
+        };
+        self.glance = Glance::Shortcuts;
+        Ok(())
+    }
+
+    fn welcome(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.welcome_demo = match arg {
+            "enrolling" => WelcomeDemo::Enrolling,
+            "ready" => WelcomeDemo::Ready,
+            _ => WelcomeDemo::Welcome,
+        };
+        self.glance = Glance::Welcome;
+        Ok(())
+    }
+
     fn dismiss(&mut self) -> Result<(), String> {
         self.demo_fail = false;
         Ok(())
@@ -867,6 +958,14 @@ impl OwnerPanel {
         write("24-enroll-empty.html", &session)?;
         session.command("journal", "empty")?;
         write("25-timeline-empty.html", &session)?;
+        session.command("welcome", "")?;
+        write("26-welcome.html", &session)?;
+        session.command("update", "")?;
+        write("27-update.html", &session)?;
+        session.command("shortcuts", "")?;
+        write("28-shortcuts.html", &session)?;
+        session.command("quit", "")?;
+        write("29-quit-idle.html", &session)?;
         session.command("home", "")?;
         let idle_separated = session.view().permitted == "none"
             && session.view().happening == "Idle"
@@ -909,6 +1008,9 @@ impl OwnerPanel {
         session.command("poll", "")?;
         session.command("record", CANARY)?;
         write("03-recording.html", &session)?;
+        session.command("quit", "")?;
+        write("30-quit-recording.html", &session)?;
+        session.command("session", "")?;
         session.command("inspect", CANARY)?;
         let inspected = session.hits.len() == 1
             && session.hits[0].source == BUNDLE
@@ -1240,6 +1342,11 @@ mod tests {
                 "23-help.html",
                 "24-enroll-empty.html",
                 "25-timeline-empty.html",
+                "26-welcome.html",
+                "27-update.html",
+                "28-shortcuts.html",
+                "29-quit-idle.html",
+                "30-quit-recording.html",
             ] {
                 let _ = fs::copy(html.join(name), out.join(name));
             }
@@ -1629,7 +1736,16 @@ mod tests {
         assert!(capturing.contains("<form method=post action=\"/pause\">"));
         assert!(capturing.contains("<form method=post action=\"/stop\">"));
 
-        for command in ["settings", "about", "help", "denied", "offline"] {
+        for command in [
+            "settings",
+            "about",
+            "help",
+            "denied",
+            "offline",
+            "update",
+            "shortcuts",
+            "welcome",
+        ] {
             session.command(command, "").unwrap();
             let html = session.html();
             assert!(html.contains("id=surface>session"), "{command}");
@@ -1668,6 +1784,111 @@ mod tests {
         assert!(confirm.contains("Clears local journal captures."));
         assert!(!confirm.contains("Clears enrollment"));
         assert!(confirm.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore5_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore5-plates");
+        let port = 17468;
+        let local = Some("http://127.0.0.1:17468");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/quit", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/quit", "", local, port),
+            html::Status::Redirect
+        );
+        let idle = session.html();
+        assert!(idle.contains("id=surface>quit"));
+        assert!(idle.contains("id=title>Quit Owner?"));
+        assert!(idle.contains("Quit Owner? Local journal stays on this Mac."));
+        assert!(idle.contains("Quit"));
+        assert!(!idle.contains("Stop &amp; quit") && !idle.contains("Stop & quit"));
+        assert!(!idle.contains("Capture will stop before Owner quits"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/update", "", local, port),
+            html::Status::Redirect
+        );
+        let update = session.html();
+        assert!(update.contains("id=surface>update"));
+        assert!(update.contains("Update · Demo"));
+        assert!(update.contains("~12 MB"));
+        assert!(update.contains("Demo-tagged — not a live release"));
+        assert!(update.contains("Install Demo"));
+        assert!(!update.contains("sparkle") && !update.contains("appcast"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/shortcuts", "", local, port),
+            html::Status::Redirect
+        );
+        let keys = session.html();
+        assert!(keys.contains("id=surface>shortcuts"));
+        assert!(keys.contains("Sparse · Demo"));
+        assert!(keys.contains("Demo fiction"));
+        assert!(keys.contains("Pause / resume"));
+        assert!(keys.contains("Space"));
+        assert!(!keys.contains("onkeydown") && !keys.contains("addEventListener"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/welcome", "", local, port),
+            html::Status::Redirect
+        );
+        let welcome = session.html();
+        assert!(welcome.contains("id=surface>welcome"));
+        assert!(welcome.contains("Notes-only Owner"));
+        assert!(welcome.contains("Enroll Notes"));
+        assert!(welcome.contains("Skip for now"));
+        assert!(!welcome.contains("Enroll Chrome"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/enroll", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().glance, Glance::Welcome);
+        let ready = session.html();
+        assert!(ready.contains("Notes ready"));
+        assert!(ready.contains("<form method=post action=\"/start\">"));
+
+        session.command("home", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/close", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert_eq!(session.view().happening, "Recording");
+        let live_quit = session.html();
+        assert!(live_quit.contains("id=surface>quit"));
+        assert!(live_quit.contains("Capture will stop before Owner quits"));
+        assert!(live_quit.contains("Stop &amp; quit") || live_quit.contains("Stop & quit"));
+        assert!(!live_quit[..live_quit.find("<details class=demo>").unwrap()].contains(">Quit<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        let back = session.html();
+        assert!(back.contains("id=surface>session"));
+        assert!(back.contains("<form method=post action=\"/pause\">"));
+        assert!(back.contains("<form method=post action=\"/stop\">"));
+
+        session.command("quit", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/close", "", local, port),
+            html::Status::Close
+        );
+        assert!(session.view().closed);
+        assert!(session.view().stop_completed);
+        let quitting = session.html();
+        assert!(quitting.contains("id=surface>quit"));
+        assert!(quitting.contains("Quitting…"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
