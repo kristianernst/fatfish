@@ -1194,8 +1194,7 @@ impl OwnerPanel {
         if self.closed {
             return self.fail("session_closed");
         }
-        if matches!(arg, "backing" | "done") && self.view().live_capture() {
-            self.glance = Glance::Backup;
+        if self.reject_demo_preview(Glance::Backup, matches!(arg, "backing" | "done")) {
             return Ok(());
         }
         self.backup_demo = match arg {
@@ -1247,6 +1246,15 @@ impl OwnerPanel {
             self.fail("session_closed")?;
         }
         Ok(!self.view().live_capture())
+    }
+
+    fn reject_demo_preview(&mut self, glance: Glance, preview: bool) -> bool {
+        // Backup backing/done, Disk freeing/freed, Failed stopped.
+        if !preview || !self.view().live_capture() {
+            return false;
+        }
+        self.glance = glance;
+        true
     }
 
     fn require_live(&mut self) -> Result<&mut OwnerControls, String> {
