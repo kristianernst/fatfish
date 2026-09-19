@@ -3161,6 +3161,10 @@ mod tests {
         session.command("poll", "").unwrap();
         assert_eq!(session.view().happening, "Recording");
         assert_eq!(session.view().backup_demo, BackupDemo::Backing);
+        session.command("backup", "backing").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().backup_demo, BackupDemo::Backing);
         let leftover = session.html();
         assert!(leftover.contains("id=surface>backup"));
         assert!(
