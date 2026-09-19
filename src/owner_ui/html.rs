@@ -755,19 +755,19 @@ fn diagnostics_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'st
 }
 
 fn backup_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
-    if view.backup_demo == BackupDemo::Backing {
-        (
-            "Backup reminder",
-            "Backing up… · Demo",
-            Tone::Muted,
-            "Copying Notes journal beside Owner. Demo fiction — stays on this Mac.",
-        )
-    } else if view.live_capture() {
+    if view.live_capture() {
         (
             "Backup reminder",
             "Still capturing",
             Tone::Warn,
             "Notes is still writing. Backup stops capture first. Demo only.",
+        )
+    } else if view.backup_demo == BackupDemo::Backing {
+        (
+            "Backup reminder",
+            "Backing up… · Demo",
+            Tone::Muted,
+            "Copying Notes journal beside Owner. Demo fiction — stays on this Mac.",
         )
     } else if view.backup_demo == BackupDemo::Done {
         (
@@ -1496,13 +1496,13 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             paused_stop(view, page);
         }
         Screen::Backup => {
-            if view.backup_demo == BackupDemo::Backing {
-                action(page, "/backup?q=go", "Waiting…", false, "quiet");
-            } else if view.live_capture() {
+            if view.live_capture() {
                 action(page, "/backup?q=go", "Backup &amp; stop", true, "danger");
                 action(page, "/pause", "Pause", true, "quiet");
                 action(page, "/stop", "Stop", !view.stop_completed, "danger");
                 action(page, "/session", "Cancel", true, "quiet");
+            } else if view.backup_demo == BackupDemo::Backing {
+                action(page, "/backup?q=go", "Waiting…", false, "quiet");
             } else if view.backup_demo == BackupDemo::Done {
                 action(page, "/home", "Done", true, "quiet");
                 action(page, "/home", "Close", true, "quiet");
@@ -2288,14 +2288,14 @@ fn diagnostics_body(view: &View<'_>, page: &mut String) {
 }
 
 fn backup_body(view: &View<'_>, page: &mut String) {
-    if view.backup_demo == BackupDemo::Backing {
-        kv(page, "Scope", "Notes · local");
-        kv(page, "Target", "Owner backup · Demo");
-        kv(page, "Size", "~240 KB · Demo");
-    } else if view.live_capture() {
+    if view.live_capture() {
         kv(page, "Scope", "Notes · live");
         kv(page, "Last backup", "7d ago · Demo");
         kv(page, "Hint", "Capture stops before copy");
+    } else if view.backup_demo == BackupDemo::Backing {
+        kv(page, "Scope", "Notes · local");
+        kv(page, "Target", "Owner backup · Demo");
+        kv(page, "Size", "~240 KB · Demo");
     } else if view.backup_demo == BackupDemo::Done {
         kv(page, "Scope", "Notes · this Mac");
         kv(page, "Last backup", "Just now · Demo");

@@ -1194,6 +1194,10 @@ impl OwnerPanel {
         if self.closed {
             return self.fail("session_closed");
         }
+        if matches!(arg, "backing" | "done") && self.view().live_capture() {
+            self.glance = Glance::Backup;
+            return Ok(());
+        }
         self.backup_demo = match arg {
             "go" | "backing" => {
                 if arg == "go" && self.view().live_capture() {
@@ -3127,6 +3131,83 @@ mod tests {
         assert!(shown.contains("Still capturing") || shown.contains("Backup stops capture first"));
         assert!(shown.contains("Backup &amp; stop") || shown.contains("Backup & stop"));
         assert!(!shown.contains("Backing up…"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stale_backup_backing_cannot_mask_recording() {
+        let (mut session, directory) = panel("backup-stale-backing");
+        let port = 17476;
+        let local = Some("http://127.0.0.1:17476");
+        let evil = Some("https://evil.example");
+        session.command("backup", "").unwrap();
+        let idle = session.html();
+        assert!(idle.contains("id=surface>backup"));
+        assert!(idle.contains("Due · Demo"));
+        assert!(idle.contains("/backup?q=backing"));
+        session.command("backup", "backing").unwrap();
+        assert_eq!(session.view().backup_demo, BackupDemo::Backing);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().backup_demo, BackupDemo::Backing);
+        let leftover = session.html();
+        assert!(leftover.contains("id=surface>backup"));
+        assert!(
+            leftover.contains("Still capturing") || leftover.contains("Backup stops capture first")
+        );
+        let leftover_actions = &leftover[..leftover.find("<details class=demo>").unwrap()];
+        assert!(leftover_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(leftover_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!leftover_actions.contains("Waiting…"));
+        assert!(!leftover.contains("Backing up…"));
+        session.command("backup", "").unwrap();
+        assert_eq!(session.view().backup_demo, BackupDemo::Due);
+        session.command("backup", "backing").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().backup_demo, BackupDemo::Backing);
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/backup", "q=backing", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().backup_demo, BackupDemo::Backing);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "q=backing", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "q=backing", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().closed);
+        assert_ne!(session.view().backup_demo, BackupDemo::Backing);
+        let shown = session.html();
+        assert!(shown.contains("id=surface>backup"));
+        assert!(shown.contains("Still capturing") || shown.contains("Backup stops capture first"));
+        assert!(shown.contains("Backup &amp; stop") || shown.contains("Backup & stop"));
+        let actions = &shown[..shown.find("<details class=demo>").unwrap()];
+        assert!(actions.contains("<form method=post action=\"/pause\">"));
+        assert!(actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!actions.contains("Waiting…"));
+        assert!(!shown.contains("Backing up…"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/backup", "q=done", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().backup_demo, BackupDemo::Done);
+        let after_done = session.html();
+        let after_actions = &after_done[..after_done.find("<details class=demo>").unwrap()];
+        assert!(after_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(after_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!after_done.contains("Backed up · Demo"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
