@@ -2111,17 +2111,35 @@ mod tests {
         session.command("start", "").unwrap();
         session.command("poll", "").unwrap();
         assert_eq!(session.view().happening, "Recording");
-        assert_eq!(
-            html::dispatch(&mut session, "GET", "/restart", "q=go", evil, port),
-            html::Status::Ok
-        );
-        assert_eq!(session.view().happening, "Recording");
-        assert!(!session.view().stop_completed);
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/restart", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+        }
+        for origin in [None, evil] {
+            assert_eq!(
+                html::dispatch(&mut session, "POST", "/restart", "q=go", origin, port),
+                html::Status::Forbidden
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+        }
         let sneak = session.html();
         assert!(sneak.contains("id=surface>restart"));
         assert!(sneak.contains("id=badge>Recording"));
         assert!(sneak.contains("Capture will stop before Owner restarts"));
         assert!(!sneak.contains("id=badge>Restarting…"));
+        for route in ["/quit", "/close", "/stop", "/cache"] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", route, "q=go", None, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording", "{route}");
+            assert!(!session.view().stop_completed, "{route}");
+        }
         session.command("session", "").unwrap();
         for command in ["account", "privacy", "search"] {
             session.command(command, "").unwrap();
