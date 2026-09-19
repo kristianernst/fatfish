@@ -5,14 +5,15 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    A11yDemo, AboutDemo, AccountDemo, ArchiveDemo, BackupDemo, ClearRecentDemo, ClipboardDemo,
-    ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo, DiagnosticsDemo, DiagnosticsReportDemo,
-    DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo, ExportFailedDemo, FailedDemo, FeedbackDemo,
-    Glance, HelpDemo, HistoryDemo, JournalDemo, LanguageDemo, LockedDemo, MeteredDemo, MicDemo,
-    MigrateDemo, MoveDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
-    ReconnectDemo, RenameDemo, ResetSettingsDemo, SearchDemo, ShareDemo, ShortcutsDemo,
-    SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo, TimezoneDemo, UpdateDemo,
-    UpdateInstallDemo, View, WelcomeDemo, WhatsNewDemo, WipeDemo,
+    A11yDemo, AboutDemo, AccountDemo, AppearanceDemo, ArchiveDemo, BackupDemo, ClearRecentDemo,
+    ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo, DiagnosticsDemo,
+    DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo, ExportFailedDemo,
+    FailedDemo, FeedbackDemo, FocusAssistDemo, ForgetDeviceDemo, Glance, HelpDemo, HistoryDemo,
+    JournalDemo, LanguageDemo, LockedDemo, MeteredDemo, MicDemo, MigrateDemo, MoveDemo, NotifyDemo,
+    OfflineKind, PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RenameDemo, ResetSettingsDemo,
+    SearchDemo, ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo,
+    ThermalDemo, TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo,
+    WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -234,6 +235,10 @@ enum Screen {
     Metered,
     DeviceBusy,
     ClearRecent,
+    Appearance,
+    Vpn,
+    FocusAssist,
+    ForgetDevice,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -318,6 +323,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::ClearRecent {
         return Screen::ClearRecent;
     }
+    if view.glance == Glance::Appearance {
+        return Screen::Appearance;
+    }
+    if view.glance == Glance::ForgetDevice {
+        return Screen::ForgetDevice;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -387,6 +398,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Metered => Screen::Metered,
         Glance::DeviceBusy => Screen::DeviceBusy,
         Glance::ClearRecent => Screen::ClearRecent,
+        Glance::Appearance => Screen::Appearance,
+        Glance::Vpn => Screen::Vpn,
+        Glance::FocusAssist => Screen::FocusAssist,
+        Glance::ForgetDevice => Screen::ForgetDevice,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -539,6 +554,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Metered => metered_plate(view),
         Screen::DeviceBusy => device_busy_plate(view),
         Screen::ClearRecent => clear_recent_plate(view),
+        Screen::Appearance => appearance_plate(view),
+        Screen::Vpn => vpn_plate(view),
+        Screen::FocusAssist => focus_assist_plate(view),
+        Screen::ForgetDevice => forget_device_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -1991,6 +2010,112 @@ fn clear_recent_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'s
     }
 }
 
+fn appearance_kind(view: &View<'_>) -> AppearanceDemo {
+    if view.appearance_demo == AppearanceDemo::Kept && view.live_capture() {
+        AppearanceDemo::Kept
+    } else if view.live_capture() && view.appearance_demo == AppearanceDemo::StopFocus {
+        AppearanceDemo::StopFocus
+    } else if view.live_capture() {
+        AppearanceDemo::Recording
+    } else {
+        AppearanceDemo::Idle
+    }
+}
+
+fn appearance_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match appearance_kind(view) {
+        AppearanceDemo::StopFocus => (
+            "Appearance changed",
+            "Recording",
+            Tone::Warn,
+            "Appearance jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        AppearanceDemo::Recording => (
+            "Appearance changed",
+            "Recording",
+            Tone::Warn,
+            "System appearance changed mid-session. Chrome may look off until restart. Pause and Stop stay available.",
+        ),
+        AppearanceDemo::Kept => (
+            "Appearance changed",
+            "Capturing",
+            Tone::Ok,
+            "Appearance change noted. Still writing to this session.",
+        ),
+        AppearanceDemo::Idle => (
+            "Appearance changed",
+            "Idle",
+            Tone::Muted,
+            "System light or dark appearance changed. Chrome may look off until you restart fatfish.",
+        ),
+    }
+}
+
+fn vpn_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.vpn_demo == VpnDemo::More {
+        (
+            "VPN connected",
+            "More · Demo",
+            Tone::Ok,
+            "Sample help shown. This Demo does not open real docs or change capture.",
+        )
+    } else {
+        (
+            "VPN connected",
+            "Demo",
+            Tone::Warn,
+            "A VPN or private network appears connected. Learn more is fiction only — nothing is written.",
+        )
+    }
+}
+
+fn focus_assist_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.focus_assist_demo == FocusAssistDemo::Opened {
+        (
+            "Focus assist",
+            "Settings · Demo",
+            Tone::Ok,
+            "Sample settings path shown. This Demo does not write a focus or quiet-mode policy.",
+        )
+    } else {
+        (
+            "Focus assist",
+            "Demo",
+            Tone::Warn,
+            "Focus or quiet mode appears on. Open settings is navigation fiction only — nothing is written.",
+        )
+    }
+}
+
+fn forget_device_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.forget_device_demo {
+        ForgetDeviceDemo::Forgotten if !view.live_capture() => (
+            "Forget device",
+            "Forgotten",
+            Tone::Ok,
+            "Device removed from the Owner list. Journal files and enroll stay.",
+        ),
+        ForgetDeviceDemo::Confirm if !view.live_capture() => (
+            "Forget device",
+            "Confirm",
+            Tone::Danger,
+            "Forget this device from the Owner list? Requested ≠ confirmed. Device list only — journal is not wiped and enroll is not revoked.",
+        ),
+        _ if view.live_capture() => (
+            "Forget device",
+            "Recording",
+            Tone::Warn,
+            "Forgetting stops capture, then removes this device from the Owner list. Journal and enroll stay as-is.",
+        ),
+        _ => (
+            "Forget device",
+            "Request",
+            Tone::Muted,
+            "Forget this device from the Owner list. Local device record only — journal and enroll stay.",
+        ),
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -2538,6 +2663,9 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
         Screen::Language => return,
         Screen::Metered => return,
         Screen::DeviceBusy => return,
+        Screen::Appearance => return,
+        Screen::Vpn => return,
+        Screen::FocusAssist => return,
         Screen::ClearRecent => {
             let cleared =
                 view.clear_recent_demo == ClearRecentDemo::Cleared && !view.live_capture();
@@ -2548,6 +2676,22 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
                     "Cleared"
                 } else {
                     "Clears on confirm"
+                },
+            );
+            kv(page, "Journal", "Stays");
+            kv(page, "Enroll", "Stays");
+            return;
+        }
+        Screen::ForgetDevice => {
+            let forgotten =
+                view.forget_device_demo == ForgetDeviceDemo::Forgotten && !view.live_capture();
+            kv(
+                page,
+                "Device list",
+                if forgotten {
+                    "Forgotten"
+                } else {
+                    "Removes on confirm"
                 },
             );
             kv(page, "Journal", "Stays");
@@ -3409,6 +3553,82 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 LanguageDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
             }
         }
+        Screen::Appearance => {
+            if view.live_capture() {
+                if appearance_kind(view) == AppearanceDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match appearance_kind(view) {
+                AppearanceDemo::Recording | AppearanceDemo::StopFocus => {
+                    action(page, "/appearance?q=go", "Keep capturing", true, "quiet");
+                    action(page, "/session", "Dismiss", true, "quiet");
+                }
+                AppearanceDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                AppearanceDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
+        Screen::Vpn => {
+            if view.vpn_demo == VpnDemo::More {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/vpn?q=more", "Learn more", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::FocusAssist => {
+            if view.focus_assist_demo == FocusAssistDemo::Opened {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/settings", "Open settings", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::ForgetDevice => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.forget_device_demo {
+                ForgetDeviceDemo::Forgotten if !view.live_capture() => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                ForgetDeviceDemo::Confirm => {
+                    if view.live_capture() {
+                        action(
+                            page,
+                            "/forgetdevice?q=go",
+                            "Forget &amp; stop",
+                            true,
+                            "danger",
+                        );
+                    } else {
+                        action(page, "/forgetdevice?q=go", "Forget", true, "danger");
+                    }
+                    action(page, "/forgetdevice", "Cancel", true, "quiet");
+                }
+                _ => {
+                    action(page, "/forgetdevice?q=ask", "Forget", true, "danger");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::Metered => {
             if view.metered_demo == MeteredDemo::Anyway {
                 action(page, "/home", "Done", true, "primary");
@@ -3641,6 +3861,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/metered", "Metered network Demo", true, "");
             action(page, "/devicebusy", "Capture device busy Demo", true, "");
             action(page, "/clearrecent", "Clear recent", !view.closed, "");
+            action(page, "/appearance", "Appearance changed", !view.closed, "");
+            action(page, "/vpn", "VPN connected Demo", true, "");
+            action(page, "/focusassist", "Focus assist Demo", true, "");
+            action(page, "/forgetdevice", "Forget device", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -3705,6 +3929,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Metered
         | Screen::DeviceBusy
         | Screen::ClearRecent
+        | Screen::Appearance
+        | Screen::Vpn
+        | Screen::FocusAssist
+        | Screen::ForgetDevice
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -4045,6 +4273,29 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     }
                     action(page, "/clearrecent", "Recording", true, "");
                 }
+                Screen::Appearance => {
+                    if !view.live_capture() {
+                        action(page, "/appearance", "Idle", true, "");
+                    }
+                    action(page, "/appearance?q=live", "Recording", true, "");
+                    action(page, "/appearance?q=stop", "Stop-focused", true, "");
+                    action(page, "/appearance?q=kept", "Kept", true, "");
+                }
+                Screen::Vpn => {
+                    action(page, "/vpn", "Idle", true, "");
+                    action(page, "/vpn?q=more", "Learn more", true, "");
+                }
+                Screen::FocusAssist => {
+                    action(page, "/focusassist", "Idle", true, "");
+                    action(page, "/focusassist?q=opened", "Opened", true, "");
+                }
+                Screen::ForgetDevice => {
+                    if !view.live_capture() {
+                        action(page, "/forgetdevice", "Request", true, "");
+                        action(page, "/forgetdevice?q=ask", "Confirm", true, "");
+                    }
+                    action(page, "/forgetdevice", "Recording", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -4205,6 +4456,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Metered => "metered",
         Screen::DeviceBusy => "devicebusy",
         Screen::ClearRecent => "clearrecent",
+        Screen::Appearance => "appearance",
+        Screen::Vpn => "vpn",
+        Screen::FocusAssist => "focusassist",
+        Screen::ForgetDevice => "forgetdevice",
     });
     page.push_str("</span>");
 }
@@ -5010,6 +5265,10 @@ pub(crate) fn dispatch(
             | "/metered"
             | "/devicebusy"
             | "/clearrecent"
+            | "/appearance"
+            | "/vpn"
+            | "/focusassist"
+            | "/forgetdevice"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -5154,6 +5413,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/move"
             | "/resetsettings"
             | "/clearrecent"
+            | "/forgetdevice"
     )
 }
 
@@ -5188,6 +5448,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/metered"
                 | "/devicebusy"
                 | "/clearrecent"
+                | "/appearance"
+                | "/vpn"
+                | "/focusassist"
+                | "/forgetdevice"
         )
 }
 
@@ -5255,6 +5519,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/metered"
             | "/devicebusy"
             | "/clearrecent"
+            | "/appearance"
+            | "/vpn"
+            | "/focusassist"
+            | "/forgetdevice"
     ) {
         return String::new();
     }
@@ -5465,6 +5733,20 @@ mod tests {
         assert_eq!(routed_arg("POST", "/devicebusy", "q=opened"), "opened");
         assert_eq!(routed_arg("POST", "/clearrecent", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/clearrecent", "q=ask"), "ask");
+        assert_eq!(routed_arg("GET", "/appearance", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/appearance", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/appearance", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/vpn", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/vpn", "q=more"), "");
+        assert_eq!(routed_arg("GET", "/focusassist", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/focusassist", "q=opened"), "");
+        assert_eq!(routed_arg("GET", "/forgetdevice", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/forgetdevice", "q=ask"), "");
+        assert_eq!(routed_arg("POST", "/appearance", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/vpn", "q=more"), "more");
+        assert_eq!(routed_arg("POST", "/focusassist", "q=opened"), "opened");
+        assert_eq!(routed_arg("POST", "/forgetdevice", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/forgetdevice", "q=ask"), "ask");
     }
 
     #[test]
