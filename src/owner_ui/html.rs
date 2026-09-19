@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use super::{
     A11yDemo, AboutDemo, AccountDemo, BackupDemo, ContactDemo, DeniedDemo, DiagnosticsDemo,
-    DiskDemo, ExportDemo, Glance, HelpDemo, HistoryDemo, JournalDemo, MigrateDemo, NotifyDemo,
-    OfflineKind, PrivacyDemo, RateDemo, SearchDemo, ShortcutsDemo, SyncDemo, UpdateDemo, View,
-    WelcomeDemo,
+    DiskDemo, ExportDemo, FailedDemo, FeedbackDemo, Glance, HelpDemo, HistoryDemo, JournalDemo,
+    MigrateDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo, SearchDemo,
+    ShortcutsDemo, SyncDemo, UpdateDemo, View, WelcomeDemo, WhatsNewDemo,
 };
 
 const CSS: &str = "
@@ -106,7 +106,10 @@ pub fn render(view: &View<'_>) -> String {
     );
     page.push_str(CSS);
     page.push_str("</style></head><body>");
-    if view.demo_fail || view.happening == "Pause failed" {
+    if view.demo_fail
+        || view.happening == "Pause failed"
+        || (matches!(screen(view), Screen::Failed) && view.live_capture())
+    {
         page.push_str("<div class=toast role=alert><span class=\"chip danger\"><i></i>Error</span><p>Capture may still be live.</p>");
         page.push_str(
             "<form method=post action=/dismiss><button type=submit>Dismiss</button></form></div>",
@@ -188,6 +191,10 @@ enum Screen {
     Rate,
     Migrate,
     A11y,
+    Failed,
+    Pending,
+    WhatsNew,
+    Feedback,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -208,6 +215,9 @@ fn screen(view: &View<'_>) -> Screen {
     }
     if view.glance == Glance::Battery {
         return Screen::Battery;
+    }
+    if view.glance == Glance::Failed {
+        return Screen::Failed;
     }
     if view.glance == Glance::Interrupted && !view.live_capture() && !view.closed {
         return Screen::Interrupted;
@@ -255,6 +265,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Rate => Screen::Rate,
         Glance::Migrate => Screen::Migrate,
         Glance::A11y => Screen::A11y,
+        Glance::Failed => Screen::Failed,
+        Glance::Pending => Screen::Pending,
+        Glance::WhatsNew => Screen::WhatsNew,
+        Glance::Feedback => Screen::Feedback,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -375,6 +389,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Rate => rate_plate(view),
         Screen::Migrate => migrate_plate(view),
         Screen::A11y => a11y_plate(view),
+        Screen::Failed => failed_plate(view),
+        Screen::Pending => pending_plate(view),
+        Screen::WhatsNew => whatsnew_plate(view),
+        Screen::Feedback => feedback_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -827,6 +845,85 @@ fn history_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static
     }
 }
 
+fn failed_kind(view: &View<'_>) -> FailedDemo {
+    if view.live_capture() && view.failed_demo == FailedDemo::Stopped {
+        FailedDemo::Failed
+    } else if view.happening == "Stopped" && !view.live_capture() {
+        FailedDemo::Stopped
+    } else {
+        view.failed_demo
+    }
+}
+
+fn failed_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match failed_kind(view) {
+        FailedDemo::Retrying => (
+            "Capture failed",
+            "Retrying…",
+            Tone::Muted,
+            "Trying the recorder again. Enrollment unchanged — not cleared.",
+        ),
+        FailedDemo::Live => (
+            "Capture failed",
+            "Still capturing",
+            Tone::Warn,
+            "Recorder failed once, but the session is still live. Pause and Stop stay available.",
+        ),
+        FailedDemo::Stopped => (
+            "Capture failed",
+            "Stopped",
+            Tone::Muted,
+            "Capture stopped after recorder failure. Enrollment was not cleared.",
+        ),
+        FailedDemo::Failed => (
+            "Capture failed",
+            "Failed",
+            Tone::Danger,
+            "Recorder failed. Retry to resume, or Stop. Enrollment stays as-is.",
+        ),
+    }
+}
+
+fn pending_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.pending_demo {
+        PendingDemo::Cancelled => (
+            "Enroll pending",
+            "Cancelled",
+            Tone::Muted,
+            "Notes request cancelled. Nothing enrolled. Chrome stays design-only.",
+        ),
+        PendingDemo::Confirmed => (
+            "Enroll pending",
+            "Notes ready",
+            Tone::Ok,
+            "Notes permission confirmed. You can start capture. No Chrome enroll.",
+        ),
+        PendingDemo::Pending => (
+            "Enroll pending",
+            "Pending",
+            Tone::Warn,
+            "Waiting for Notes permission. Requested ≠ confirmed. Capture stays idle.",
+        ),
+    }
+}
+
+fn whatsnew_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.whatsnew_demo {
+        WhatsNewDemo::Dismissed => (
+            "What's new",
+            "Dismissed · Demo",
+            Tone::Ok,
+            "Release notes closed. Demo fiction — no live changelog feed.",
+        ),
+        WhatsNewDemo::Notes => (
+            "What's new",
+            "What's new · Demo",
+            Tone::Muted,
+            "Design fiction release notes for Notes Owner. Demo-tagged — not a live feed.",
+        ),
+    }
+}
+
 fn contact_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
     match view.contact_demo {
         ContactDemo::Compose => (
@@ -947,6 +1044,23 @@ fn a11y_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static st
             "Tips · Demo",
             Tone::Muted,
             "Notes-only Owner accessibility tips for this Mac. Demo fiction — no live prefs.",
+        ),
+    }
+}
+
+fn feedback_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.feedback_demo {
+        FeedbackDemo::Sent => (
+            "Send feedback",
+            "Sent · Demo",
+            Tone::Ok,
+            "Marked sent for design only. Distinct from Contact support — no mail ticket.",
+        ),
+        FeedbackDemo::Compose => (
+            "Send feedback",
+            "Feedback · Demo",
+            Tone::Muted,
+            "Send product feedback about Notes Owner. Demo fiction — stays on this Mac until Send Demo.",
         ),
     }
 }
@@ -1329,6 +1443,22 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
         }
         Screen::A11y => {
             a11y_body(view, page);
+            return;
+        }
+        Screen::Failed => {
+            failed_body(view, page);
+            return;
+        }
+        Screen::Pending => {
+            pending_body(view, page);
+            return;
+        }
+        Screen::WhatsNew => {
+            whatsnew_body(view, page);
+            return;
+        }
+        Screen::Feedback => {
+            feedback_body(page);
             return;
         }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
@@ -1738,6 +1868,46 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             }
             paused_stop(view, page);
         }
+        Screen::Failed => match failed_kind(view) {
+            FailedDemo::Retrying => {
+                action(page, "/failed?q=retry", "Waiting…", false, "quiet");
+                if view.live_capture() {
+                    action(page, "/pause", "Pause", true, "quiet");
+                }
+                action(page, "/stop", "Stop", !view.stop_completed, "danger");
+            }
+            FailedDemo::Live => {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "danger");
+            }
+            FailedDemo::Stopped => action(page, "/home", "Done", true, "quiet"),
+            FailedDemo::Failed => {
+                action(page, "/failed?q=retry", "Retry", true, "primary");
+                if view.live_capture() {
+                    action(page, "/pause", "Pause", true, "quiet");
+                }
+                action(page, "/stop", "Stop", !view.stop_completed, "danger");
+            }
+        },
+        Screen::Pending => match view.pending_demo {
+            PendingDemo::Pending => action(page, "/pending?q=cancelled", "Cancel", true, "quiet"),
+            PendingDemo::Confirmed => action(page, "/start", "Start capture", enrolled, "primary"),
+            PendingDemo::Cancelled => action(page, "/home", "Done", true, "quiet"),
+        },
+        Screen::WhatsNew => {
+            action(page, "/home", "Done", true, "primary");
+            paused_stop(view, page);
+        }
+        Screen::Feedback => {
+            match view.feedback_demo {
+                FeedbackDemo::Compose => {
+                    action(page, "/feedback?q=sent", "Send (Demo)", true, "primary");
+                    action(page, "/home", "Cancel", true, "quiet");
+                }
+                FeedbackDemo::Sent => action(page, "/home", "Done", true, "primary"),
+            }
+            paused_stop(view, page);
+        }
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -1871,6 +2041,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/unenroll", "Unenroll Notes", true, "");
             action(page, "/battery", "Low battery", true, "");
             action(page, "/releases", "Release notes", true, "");
+            action(page, "/failed", "Capture failed", !view.closed, "");
+            action(page, "/pending", "Enroll pending", true, "");
+            action(page, "/whatsnew", "What's new", true, "");
+            action(page, "/feedback", "Send feedback", true, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -1903,6 +2077,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Rate
         | Screen::Migrate
         | Screen::A11y
+        | Screen::Failed
+        | Screen::Pending
+        | Screen::WhatsNew
+        | Screen::Feedback
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -2049,6 +2227,27 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/a11y?q=motion", "Reduced motion", true, "");
                     action(page, "/a11y?q=contrast", "High contrast", true, "");
                 }
+                Screen::Failed => {
+                    action(page, "/failed", "Failed", true, "");
+                    action(page, "/failed?q=retrying", "Retrying…", true, "");
+                    action(page, "/failed?q=live", "Still capturing", true, "");
+                    if !view.live_capture() {
+                        action(page, "/failed?q=stopped", "Stopped", true, "");
+                    }
+                }
+                Screen::Pending => {
+                    action(page, "/pending", "Pending", true, "");
+                    action(page, "/pending?q=confirmed", "Confirmed", true, "");
+                    action(page, "/pending?q=cancelled", "Cancelled", true, "");
+                }
+                Screen::WhatsNew => {
+                    action(page, "/whatsnew", "Release notes", true, "");
+                    action(page, "/whatsnew?q=dismissed", "Dismissed", true, "");
+                }
+                Screen::Feedback => {
+                    action(page, "/feedback", "Compose", true, "");
+                    action(page, "/feedback?q=sent", "Sent", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -2177,6 +2376,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Rate => "rate",
         Screen::Migrate => "migrate",
         Screen::A11y => "a11y",
+        Screen::Failed => "failed",
+        Screen::Pending => "pending",
+        Screen::WhatsNew => "whatsnew",
+        Screen::Feedback => "feedback",
     });
     page.push_str("</span>");
 }
@@ -2512,6 +2715,31 @@ fn diagnostics_body(view: &View<'_>, page: &mut String) {
     }
 }
 
+fn failed_body(view: &View<'_>, page: &mut String) {
+    match failed_kind(view) {
+        FailedDemo::Retrying => {
+            kv(page, "Recorder", "Restarting…");
+            kv(page, "Session", "Still open");
+            kv(page, "Enroll", "Unchanged");
+        }
+        FailedDemo::Live => {
+            kv(page, "Recorder", "Failed · retry available");
+            kv(page, "Session", "Live");
+            kv(page, "Enroll", "Unchanged");
+        }
+        FailedDemo::Stopped => {
+            kv(page, "Recorder", "Idle");
+            kv(page, "Session", "Ended");
+            kv(page, "Enroll", "Unchanged");
+        }
+        FailedDemo::Failed => {
+            kv(page, "Recorder", "Failed");
+            kv(page, "Session", "Open · not writing");
+            kv(page, "Enroll", "Unchanged");
+        }
+    }
+}
+
 fn backup_body(view: &View<'_>, page: &mut String) {
     if view.live_capture() {
         kv(page, "Scope", "Notes · live");
@@ -2646,6 +2874,44 @@ fn a11y_body(view: &View<'_>, page: &mut String) {
             kv(page, "Leaves Mac", "Never · Demo");
         }
     }
+}
+fn pending_body(view: &View<'_>, page: &mut String) {
+    let notes = match view.pending_demo {
+        PendingDemo::Confirmed => "Enrolled",
+        PendingDemo::Cancelled => "Not enrolled",
+        PendingDemo::Pending => "Requested · not confirmed",
+    };
+    page.push_str("<div class=src>");
+    page.push_str(NOTES);
+    page.push_str("<span>Notes<small>");
+    page.push_str(notes);
+    page.push_str("</small></span></div>");
+    page.push_str("<div class=\"src dim\">");
+    page.push_str("<span class=chrome aria-hidden=true></span>");
+    page.push_str("<span>Chrome<small>Design only · not granted</small></span></div>");
+}
+
+fn whatsnew_body(view: &View<'_>, page: &mut String) {
+    if view.whatsnew_demo == WhatsNewDemo::Dismissed {
+        kv(page, "Version", "0.1.1 · Demo");
+        kv(page, "Feed", "Fiction · Demo");
+        return;
+    }
+    page.push_str(
+        "<div class=pref><span><b>0.1.1 · Demo</b><small>Sparse Owner plates · Pause/Stop stay live</small></span></div>",
+    );
+    page.push_str(
+        "<div class=pref><span><b>Notes enroll</b><small>Requested ≠ confirmed · Chrome design-only</small></span></div>",
+    );
+    page.push_str(
+        "<div class=pref><span><b>Size · Demo</b><small>~12 MB · fiction</small></span></div>",
+    );
+}
+
+fn feedback_body(page: &mut String) {
+    kv(page, "Channel", "In-app · Demo");
+    kv(page, "Leaves Mac", "Never · Demo");
+    kv(page, "Telemetry", "Off");
 }
 
 fn switch(page: &mut String, href: &str, on: bool) {
@@ -2887,6 +3153,10 @@ pub(crate) fn dispatch(
             | "/rate"
             | "/migrate"
             | "/a11y"
+            | "/failed"
+            | "/pending"
+            | "/whatsnew"
+            | "/feedback"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -2927,6 +3197,10 @@ fn execute_on_go(route: &str) -> bool {
     )
 }
 
+fn execute_on_get(route: &str) -> bool {
+    execute_on_go(route) || matches!(route, "/failed" | "/pending" | "/whatsnew" | "/feedback")
+}
+
 fn routed_arg(method: &str, route: &str, query: &str) -> String {
     if route == "/record" {
         return form_q(query);
@@ -2959,10 +3233,14 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/rate"
             | "/migrate"
             | "/a11y"
+            | "/failed"
+            | "/pending"
+            | "/whatsnew"
+            | "/feedback"
     ) {
         return String::new();
     }
-    if method != "POST" && execute_on_go(route) {
+    if method != "POST" && execute_on_get(route) {
         return String::new();
     }
     form_arg(query)
@@ -3047,5 +3325,20 @@ mod tests {
         assert_eq!(routed_arg("GET", "/rate", "q=waiting"), "waiting");
         assert_eq!(routed_arg("GET", "/migrate", "q=ready"), "ready");
         assert_eq!(routed_arg("GET", "/a11y", "q=motion"), "motion");
+        assert_eq!(routed_arg("GET", "/failed", "q=retry"), "");
+        assert_eq!(routed_arg("GET", "/failed", "q=retrying"), "");
+        assert_eq!(routed_arg("GET", "/failed", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/pending", "q=confirmed"), "");
+        assert_eq!(routed_arg("GET", "/pending", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/whatsnew", "q=dismissed"), "");
+        assert_eq!(routed_arg("GET", "/whatsnew", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/feedback", "q=sent"), "");
+        assert_eq!(routed_arg("GET", "/feedback", "q=go"), "");
+        assert_eq!(routed_arg("POST", "/failed", "q=retry"), "retry");
+        assert_eq!(routed_arg("POST", "/failed", "q=retrying"), "retrying");
+        assert_eq!(routed_arg("POST", "/failed", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/pending", "q=confirmed"), "confirmed");
+        assert_eq!(routed_arg("POST", "/whatsnew", "q=dismissed"), "dismissed");
+        assert_eq!(routed_arg("POST", "/feedback", "q=sent"), "sent");
     }
 }

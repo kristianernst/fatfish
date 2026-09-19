@@ -16,3 +16,5 @@ Keep GET on the plate (empty arg) so confirm / Demo UI still renders. Execute on
 
 ## Recommended next step
 #64: `routed_arg` — GET never forwards execute-on-go (`/cache` `/restart` `/backup` `/disk`); POST still does after `local_origin`. Sibling #65/#66 should use this helper when they restack; do not open a new stream.
+
+#67 explore-10: `execute_on_get` also strips GET args on `/failed` `/pending` `/whatsnew` `/feedback`. Those plates do not Stop on `go`; GET `/stop?q=go` does not run `stop`. After #68, GET `/interrupt` `/unenroll` stay in `execute_on_go`. Regression `get_explore10_cannot_stop_recording`.
