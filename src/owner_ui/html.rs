@@ -1845,7 +1845,6 @@ pub(crate) fn dispatch(
                 | "/welcome"
                 | "/account"
                 | "/privacy"
-                | "/restart"
                 | "/search"
         ) {
             form_arg(query)

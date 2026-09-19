@@ -941,6 +941,10 @@ impl OwnerPanel {
             if self.view().live_capture() {
                 self.stop()?;
             }
+            if self.view().live_capture() {
+                self.restarting = false;
+                return self.go(Glance::Session);
+            }
             self.restarting = true;
         } else {
             self.restarting = false;
@@ -2092,12 +2096,30 @@ mod tests {
         assert!(idle.contains("Restart"));
         assert!(!idle.contains("Restart &amp; stop") && !idle.contains("Restart & stop"));
         assert!(!idle.contains("Capture will stop before Owner restarts"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/restart", "q=go", local, port),
+            html::Status::Ok
+        );
+        let idle_get = session.html();
+        assert!(idle_get.contains("id=surface>restart"));
+        assert!(!idle_get.contains("Restarting…"));
+        assert!(idle_get.contains("Restart Owner? Local journal stays on this Mac."));
 
         session.command("home", "").unwrap();
         session.command("enroll", "").unwrap();
         session.command("start", "").unwrap();
         session.command("poll", "").unwrap();
         assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/restart", "q=go", evil, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let sneak = session.html();
+        assert!(sneak.contains("id=surface>restart"));
+        assert!(sneak.contains("Capture will stop before Owner restarts"));
+        assert!(!sneak.contains("Restarting…"));
         for command in ["account", "privacy", "search"] {
             session.command(command, "").unwrap();
             let html = session.html();
