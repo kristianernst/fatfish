@@ -1296,6 +1296,9 @@ impl OwnerPanel {
         if self.closed {
             return self.fail("session_closed");
         }
+        if self.reject_demo_preview(Glance::Disk, matches!(arg, "freeing" | "freed")) {
+            return Ok(());
+        }
         self.disk_demo = match arg {
             "go" | "freeing" => {
                 if arg == "go" && self.view().live_capture() {
@@ -3536,6 +3539,90 @@ mod tests {
         assert!(shown.contains("Free &amp; stop") || shown.contains("Free & stop"));
         assert!(shown.contains("<form method=post action=\"/disk?q=go\">"));
         assert!(!shown.contains("Freeing…"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stale_disk_freeing_cannot_mask_recording() {
+        let (mut session, directory) = panel("disk-stale-freeing");
+        let port = 17477;
+        let local = Some("http://127.0.0.1:17477");
+        let evil = Some("https://evil.example");
+        session.command("disk", "").unwrap();
+        let idle = session.html();
+        assert!(idle.contains("id=surface>disk"));
+        assert!(idle.contains("Disk low · Demo"));
+        assert!(idle.contains("/disk?q=freeing"));
+        session.command("disk", "freeing").unwrap();
+        assert_eq!(session.view().disk_demo, DiskDemo::Freeing);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().disk_demo, DiskDemo::Freeing);
+        session.command("disk", "freeing").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().disk_demo, DiskDemo::Freeing);
+        let leftover = session.html();
+        assert!(leftover.contains("id=surface>disk"));
+        assert!(
+            leftover.contains("Still capturing")
+                || leftover.contains("Free space stops capture first")
+        );
+        let leftover_actions = &leftover[..leftover.find("<details class=demo>").unwrap()];
+        assert!(leftover_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(leftover_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!leftover_actions.contains("Waiting…"));
+        assert!(!leftover.contains("Freeing…"));
+        session.command("disk", "").unwrap();
+        assert_eq!(session.view().disk_demo, DiskDemo::Low);
+        session.command("disk", "freeing").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().disk_demo, DiskDemo::Freeing);
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/disk", "q=freeing", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().disk_demo, DiskDemo::Freeing);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/disk", "q=freeing", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/disk", "q=freeing", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().closed);
+        assert_ne!(session.view().disk_demo, DiskDemo::Freeing);
+        let shown = session.html();
+        assert!(shown.contains("id=surface>disk"));
+        assert!(
+            shown.contains("Still capturing") || shown.contains("Free space stops capture first")
+        );
+        assert!(shown.contains("Free &amp; stop") || shown.contains("Free & stop"));
+        let actions = &shown[..shown.find("<details class=demo>").unwrap()];
+        assert!(actions.contains("<form method=post action=\"/pause\">"));
+        assert!(actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!actions.contains("Waiting…"));
+        assert!(!shown.contains("Freeing…"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/disk", "q=freed", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_ne!(session.view().disk_demo, DiskDemo::Freed);
+        let after_freed = session.html();
+        let after_actions = &after_freed[..after_freed.find("<details class=demo>").unwrap()];
+        assert!(after_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(after_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(!after_freed.contains("Space freed · Demo"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
