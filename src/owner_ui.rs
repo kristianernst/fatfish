@@ -67,6 +67,10 @@ pub(crate) enum Glance {
     Backup,
     History,
     Contact,
+    Disk,
+    Rate,
+    Migrate,
+    A11y,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,6 +196,34 @@ pub(crate) enum ContactDemo {
     Sent,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DiskDemo {
+    Low,
+    Freeing,
+    Freed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RateDemo {
+    Limited,
+    Waiting,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MigrateDemo {
+    Ready,
+    Migrating,
+    Migrated,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum A11yDemo {
+    Tips,
+    Motion,
+    Contrast,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -237,6 +269,10 @@ pub struct View<'a> {
     pub(crate) backup_demo: BackupDemo,
     pub(crate) history_demo: HistoryDemo,
     pub(crate) contact_demo: ContactDemo,
+    pub(crate) disk_demo: DiskDemo,
+    pub(crate) rate_demo: RateDemo,
+    pub(crate) migrate_demo: MigrateDemo,
+    pub(crate) a11y_demo: A11yDemo,
     pub hits: &'a [Hit],
 }
 
@@ -285,6 +321,10 @@ pub struct OwnerPanel {
     backup_demo: BackupDemo,
     history_demo: HistoryDemo,
     contact_demo: ContactDemo,
+    disk_demo: DiskDemo,
+    rate_demo: RateDemo,
+    migrate_demo: MigrateDemo,
+    a11y_demo: A11yDemo,
     forget_return: Glance,
 }
 
@@ -393,6 +433,10 @@ impl OwnerPanel {
             backup_demo: BackupDemo::Due,
             history_demo: HistoryDemo::Empty,
             contact_demo: ContactDemo::Ready,
+            disk_demo: DiskDemo::Low,
+            rate_demo: RateDemo::Limited,
+            migrate_demo: MigrateDemo::Migrated,
+            a11y_demo: A11yDemo::Tips,
             forget_return: Glance::Home,
         }
     }
@@ -434,6 +478,10 @@ impl OwnerPanel {
             backup_demo: BackupDemo::Due,
             history_demo: HistoryDemo::Empty,
             contact_demo: ContactDemo::Ready,
+            disk_demo: DiskDemo::Low,
+            rate_demo: RateDemo::Limited,
+            migrate_demo: MigrateDemo::Migrated,
+            a11y_demo: A11yDemo::Tips,
             forget_return: Glance::Home,
         }
     }
@@ -496,6 +544,10 @@ impl OwnerPanel {
             "backup" => self.backup(arg),
             "history" => self.history(arg),
             "contact" => self.contact(arg),
+            "disk" => self.disk(arg),
+            "rate" => self.rate(arg),
+            "migrate" => self.migrate(arg),
+            "a11y" => self.a11y(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -629,6 +681,10 @@ impl OwnerPanel {
             backup_demo: self.backup_demo,
             history_demo: self.history_demo,
             contact_demo: self.contact_demo,
+            disk_demo: self.disk_demo,
+            rate_demo: self.rate_demo,
+            migrate_demo: self.migrate_demo,
+            a11y_demo: self.a11y_demo,
             hits: &self.hits,
         }
     }
@@ -1233,6 +1289,63 @@ impl OwnerPanel {
             _ => ContactDemo::Ready,
         };
         self.glance = Glance::Contact;
+        Ok(())
+    }
+
+    fn disk(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.disk_demo = match arg {
+            "go" | "freeing" => {
+                if arg == "go" && self.view().live_capture() {
+                    self.stop()?;
+                }
+                DiskDemo::Freeing
+            }
+            "freed" => DiskDemo::Freed,
+            _ => DiskDemo::Low,
+        };
+        self.glance = Glance::Disk;
+        Ok(())
+    }
+
+    fn rate(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.rate_demo = match arg {
+            "waiting" => RateDemo::Waiting,
+            "clear" => RateDemo::Clear,
+            _ => RateDemo::Limited,
+        };
+        self.glance = Glance::Rate;
+        Ok(())
+    }
+
+    fn migrate(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.migrate_demo = match arg {
+            "ready" => MigrateDemo::Ready,
+            "migrating" => MigrateDemo::Migrating,
+            _ => MigrateDemo::Migrated,
+        };
+        self.glance = Glance::Migrate;
+        Ok(())
+    }
+
+    fn a11y(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.a11y_demo = match arg {
+            "motion" => A11yDemo::Motion,
+            "contrast" => A11yDemo::Contrast,
+            _ => A11yDemo::Tips,
+        };
+        self.glance = Glance::A11y;
         Ok(())
     }
 
@@ -2445,7 +2558,7 @@ mod tests {
         assert!(sneak.contains("id=badge>Recording"));
         assert!(sneak.contains("Capture will stop before Owner restarts"));
         assert!(!sneak.contains("id=badge>Restarting…"));
-        for route in ["/quit", "/close", "/stop", "/cache"] {
+        for route in ["/quit", "/close", "/stop", "/cache", "/disk"] {
             assert_eq!(
                 html::dispatch(&mut session, "GET", route, "q=go", None, port),
                 html::Status::Ok
@@ -3220,6 +3333,187 @@ mod tests {
         assert!(after_actions.contains("<form method=post action=\"/pause\">"));
         assert!(after_actions.contains("<form method=post action=\"/stop\">"));
         assert!(!after_done.contains("Backed up · Demo"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore9_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore9-plates");
+        let port = 17472;
+        let local = Some("http://127.0.0.1:17472");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/disk", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/disk", "", local, port),
+            html::Status::Redirect
+        );
+        let disk = session.html();
+        assert!(disk.contains("id=surface>disk"));
+        assert!(disk.contains("id=title>Disk full"));
+        assert!(!disk.contains("Disk full warn") && !disk.contains("warn."));
+        assert!(disk.contains("Disk low · Demo"));
+        assert!(disk.contains("Demo fiction warning"));
+        assert!(disk.contains("Leaves Mac"));
+        assert!(disk.contains("Never · Demo"));
+        assert!(disk.contains("~180 MB"));
+        assert!(disk.contains("Free space Demo"));
+        assert!(!disk.contains("Free &amp; stop") && !disk.contains("Free & stop"));
+        assert!(!disk.contains("unlink") && !disk.contains("diskutil"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/disk", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().disk_demo, DiskDemo::Low);
+        let idle_get = session.html();
+        assert!(idle_get.contains("id=title>Disk full"));
+        let idle_get_actions = &idle_get[..idle_get.find("<details class=demo>").unwrap()];
+        assert!(idle_get_actions.contains("Free space Demo"));
+        assert!(!idle_get_actions.contains("Freeing…"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/rate", "", local, port),
+            html::Status::Redirect
+        );
+        let rate = session.html();
+        assert!(rate.contains("id=surface>rate"));
+        assert!(rate.contains("id=title>Rate limit"));
+        assert!(rate.contains("Limited · Demo"));
+        assert!(rate.contains("Demo fiction throttle"));
+        assert!(rate.contains("~30s"));
+        assert!(rate.contains("Wait Demo"));
+        assert!(!rate.contains("token bucket") && !rate.contains("429"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/migrate", "", local, port),
+            html::Status::Redirect
+        );
+        let migrate = session.html();
+        assert!(migrate.contains("id=surface>migrate"));
+        assert!(migrate.contains("id=title>Migration done"));
+        assert!(migrate.contains("Migrated · Demo"));
+        assert!(migrate.contains("not a live migrate"));
+        assert!(migrate.contains("v1 · Demo"));
+        let migrate_actions = &migrate[..migrate.find("<details class=demo>").unwrap()];
+        assert!(migrate_actions.contains(">Done<"));
+        assert!(migrate_actions.contains("class=primary"));
+        assert_eq!(migrate_actions.matches("class=primary").count(), 1);
+        assert!(!migrate_actions.contains(">Close<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/a11y", "", local, port),
+            html::Status::Redirect
+        );
+        let a11y = session.html();
+        assert!(a11y.contains("id=surface>a11y"));
+        assert!(a11y.contains("id=title>Accessibility tips"));
+        assert!(a11y.contains("Tips · Demo"));
+        assert!(a11y.contains("this Mac"));
+        assert!(a11y.contains("no live prefs"));
+        assert!(a11y.contains("Apply Demo"));
+        assert!(!a11y.contains("AXIdentifier") && !a11y.contains("FATFISH_LIVE_AX"));
+        assert!(!a11y.contains("linux fake") && !a11y.contains("Needs Accessibility"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/disk", "q=go", evil, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let sneak = session.html();
+        assert!(sneak.contains("id=surface>disk"));
+        assert!(sneak.contains("id=title>Disk full"));
+        assert!(sneak.contains("Free &amp; stop") || sneak.contains("Free & stop"));
+        assert!(!sneak.contains("Freeing…"));
+        session.command("session", "").unwrap();
+        for command in ["rate", "migrate", "a11y"] {
+            session.command(command, "").unwrap();
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/disk", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert_eq!(session.view().happening, "Recording");
+        let live = session.html();
+        assert!(live.contains("id=surface>disk"));
+        assert!(live.contains("id=title>Disk full"));
+        assert!(
+            live.contains("Still capturing") || live.contains("Free space stops capture first")
+        );
+        assert!(live.contains("Free &amp; stop") || live.contains("Free & stop"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(!live_actions.contains(">Free space Demo<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        let back = session.html();
+        assert!(back.contains("id=surface>session"));
+        assert!(back.contains("<form method=post action=\"/pause\">"));
+        assert!(back.contains("<form method=post action=\"/stop\">"));
+
+        session.command("disk", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/disk", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert!(session.view().stop_completed);
+        assert!(session.view().journal_available);
+        assert_ne!(session.view().happening, "Recording");
+        let freeing = session.html();
+        assert!(freeing.contains("id=surface>disk"));
+        assert!(freeing.contains("Freeing…"));
+        assert!(freeing.contains("Demo fiction"));
+        assert!(!freeing.contains("unlink"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_disk_cannot_stop_recording() {
+        let (mut session, directory) = panel("disk-get-stop");
+        let port = 17473;
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/disk", "q=go", None, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert!(!session.view().closed);
+        assert_eq!(session.view().disk_demo, DiskDemo::Low);
+        let shown = session.html();
+        assert!(shown.contains("id=surface>disk"));
+        assert!(shown.contains("id=title>Disk full"));
+        assert!(shown.contains("Free &amp; stop") || shown.contains("Free & stop"));
+        assert!(!shown.contains("Freeing…"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
