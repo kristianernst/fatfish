@@ -3108,6 +3108,90 @@ mod tests {
     }
 
     #[test]
+    fn get_explore10_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore10-get-stop");
+        let port = 17473;
+        let local = Some("http://127.0.0.1:17473");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        for route in [
+            "/failed",
+            "/pending",
+            "/whatsnew",
+            "/feedback",
+            "/stop",
+            "/restart",
+            "/cache",
+            "/backup",
+            "/disk",
+            "/quit",
+            "/close",
+        ] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/failed", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let failed = session.html();
+        assert!(failed.contains("id=surface>failed"));
+        assert!(failed.contains("Capture may still be live."));
+        assert!(failed.contains("Retry"));
+        assert!(failed.contains("<form method=post action=\"/pause\">"));
+        assert!(failed.contains("<form method=post action=\"/stop\">"));
+        assert!(!failed.contains("mailto:") && !failed.contains("smtp"));
+
+        for command in ["pending", "whatsnew", "feedback"] {
+            session.command(command, "").unwrap();
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+        }
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/feedback", "q=sent", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().feedback_demo, FeedbackDemo::Compose);
+        assert!(!session.html().contains("mailto:"));
+        assert_eq!(session.view().permitted, "Notes");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn get_cache_cannot_stop_recording() {
         let (mut session, directory) = panel("cache-get-stop");
         let port = 17471;
