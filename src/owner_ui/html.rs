@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use super::{Glance, JournalDemo, OfflineKind, View};
+use super::{AboutDemo, DeniedDemo, Glance, HelpDemo, JournalDemo, OfflineKind, View};
 
 const CSS: &str = "
 :root{--bg:#0c0d10;--plate:rgba(20,21,26,.92);--ink:#f2f3f5;--muted:#9aa0ab;--ok:#5dcea4;--warn:#e6b35c;--danger:#ff7a7a;--primary:#7aa2ff;--on-primary:#0c0d10;--input:rgb(255 255 255 / 8%);--border:rgb(255 255 255 / 8%)}
@@ -60,6 +60,19 @@ button:disabled{opacity:.45}
 .src{display:flex;align-items:center;gap:12px;margin:16px 0 0;font:600 13px/18px inherit}
 .src.dim{opacity:.6}
 .src small{display:block;margin-top:2px;font:400 11px/16px inherit;color:var(--muted)}
+.empty{margin:20px 0 0;padding:28px 16px;border:1px dashed var(--border);border-radius:11px;color:var(--muted);font:12px/18px inherit;text-align:center}
+.pref{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:16px 0 0}
+.pref b{display:block;font:600 13px/18px inherit}
+.pref small{display:block;font:400 11px/16px inherit;color:var(--muted)}
+.sw{width:40px;height:24px;border-radius:999px;background:var(--input);padding:0;position:relative}
+.sw.on{background:var(--primary)}
+.sw i{position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--muted)}
+.sw.on i{left:18px;background:var(--on-primary)}
+.strip{display:flex;align-items:center;gap:10px;margin:20px 0 0;font:600 12px/16px inherit}
+.strip .when{margin-left:auto;color:var(--muted);font:12px/16px inherit}
+.toast{width:380px;margin:0 16px 12px;padding:12px 16px;background:var(--plate);border:1px solid var(--border);border-radius:14px;display:flex;align-items:flex-start;gap:10px}
+.toast p{margin:0;flex:1;color:var(--muted);font:12px/18px inherit}
+.toast button{height:auto;padding:0;background:none;color:var(--ink);font:600 11px/16px inherit}
 ";
 
 const NOTES: &str = "<span class=note aria-hidden=true></span>";
@@ -83,7 +96,14 @@ pub fn render(view: &View<'_>) -> String {
         "<!DOCTYPE html><html lang=en><head><meta charset=utf-8><title>fatfish</title><style>",
     );
     page.push_str(CSS);
-    page.push_str("</style></head><body><div class=plate>");
+    page.push_str("</style></head><body>");
+    if view.demo_fail || view.happening == "Pause failed" {
+        page.push_str("<div class=toast role=alert><span class=\"chip danger\"><i></i>Error</span><p>Capture may still be live.</p>");
+        page.push_str(
+            "<form method=post action=/dismiss><button type=submit>Dismiss</button></form></div>",
+        );
+    }
+    page.push_str("<div class=plate>");
     page.push_str("<div class=head><h1 id=title>");
     page.push_str(title);
     page.push_str("</h1>");
@@ -132,6 +152,9 @@ enum Screen {
     Forget,
     Sources,
     Offline,
+    Settings,
+    About,
+    Help,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -145,6 +168,9 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Storage => Screen::Storage,
         Glance::Journal => Screen::Journal,
         Glance::Sources => Screen::Sources,
+        Glance::Settings => Screen::Settings,
+        Glance::About => Screen::About,
+        Glance::Help => Screen::Help,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -223,26 +249,124 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
             }
         }
         Screen::Offline => offline_plate(view),
+        Screen::Settings => settings_plate(view),
+        Screen::About => about_plate(view),
+        Screen::Help => help_plate(view),
         Screen::Session => session_plate(view),
     }
 }
 
-fn journal_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
-    let empty = match view.journal_demo {
+fn settings_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.settings_launch {
+        (
+            "Settings",
+            "Launch on",
+            Tone::Ok,
+            "Demo only — launch-at-login is not a live pref.",
+        )
+    } else if !view.settings_keep {
+        (
+            "Settings",
+            "No retain",
+            Tone::Muted,
+            "Demo only — journal retention is not a live pref.",
+        )
+    } else {
+        (
+            "Settings",
+            "Local prefs",
+            Tone::Muted,
+            "Sparse prefs for this Mac. Nothing leaves the device.",
+        )
+    }
+}
+
+fn about_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.about_demo {
+        AboutDemo::Build => (
+            "About",
+            "Build · Demo",
+            Tone::Muted,
+            "Build stamp is Demo-tagged. Not a live release channel.",
+        ),
+        AboutDemo::Channel => (
+            "About",
+            "Personal Team",
+            Tone::Ok,
+            "Personal Team channel. Updates stay on this Mac until you choose.",
+        ),
+        AboutDemo::Version => (
+            "About",
+            "0.1.0 · Demo",
+            Tone::Muted,
+            "fatfish Owner. Version is Demo-tagged until a ship build lands.",
+        ),
+    }
+}
+
+fn help_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.help_demo {
+        HelpDemo::Docs => (
+            "Help",
+            "Docs",
+            Tone::Ok,
+            "Local help is Demo until a real guide ships.",
+        ),
+        HelpDemo::Mail => (
+            "Help",
+            "Mail · Demo",
+            Tone::Warn,
+            "Mail support is Demo-only. Nothing sends from this plate.",
+        ),
+        HelpDemo::Sparse => (
+            "Help",
+            "Support",
+            Tone::Muted,
+            "Sparse help for this Mac. Prefer docs before mail.",
+        ),
+    }
+}
+
+fn journal_empty(view: &View<'_>) -> bool {
+    match view.journal_demo {
         JournalDemo::Empty => true,
         JournalDemo::Live => view.hits.is_empty() && view.inspected,
         JournalDemo::Chrome | JournalDemo::Notes => false,
-    };
-    (
-        "Journal",
-        "Local",
-        Tone::Muted,
-        if empty {
-            "Nothing to inspect yet."
+    }
+}
+
+fn journal_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if journal_empty(view) {
+        if view.forgotten {
+            (
+                "Capture timeline",
+                "Cleared",
+                Tone::Ok,
+                "Timeline is empty after forget. Nothing retained.",
+            )
+        } else if matches!(view.journal_demo, JournalDemo::Empty) {
+            (
+                "Capture timeline",
+                "Empty",
+                Tone::Muted,
+                "No journal rows on this Mac right now.",
+            )
         } else {
-            "One capture from this Mac."
-        },
-    )
+            (
+                "Capture timeline",
+                "Empty",
+                Tone::Muted,
+                "Nothing to inspect yet.",
+            )
+        }
+    } else {
+        (
+            "Journal",
+            "Local",
+            Tone::Muted,
+            "One capture from this Mac.",
+        )
+    }
 }
 
 fn forget_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
@@ -266,7 +390,11 @@ fn forget_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static 
         )
     } else {
         (
-            "Forget journal",
+            if view.happening == "Paused" {
+                "Forget while paused"
+            } else {
+                "Forget journal"
+            },
             "Confirm",
             Tone::Muted,
             "Clears local journal captures. Cannot undo.",
@@ -276,12 +404,26 @@ fn forget_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static 
 
 fn offline_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
     match view.offline_kind {
-        OfflineKind::Denied => (
-            "Owner unavailable",
-            "Denied",
-            Tone::Danger,
-            "Notes permission denied. Capture stays off.",
-        ),
+        OfflineKind::Denied => match view.denied_demo {
+            DeniedDemo::Opening => (
+                "Permission denied",
+                "Opening…",
+                Tone::Warn,
+                "Demo only — System Settings is not opened from this plate.",
+            ),
+            DeniedDemo::Granted => (
+                "Permission denied",
+                "Granted",
+                Tone::Ok,
+                "Demo only — Notes permission is not a live gate.",
+            ),
+            DeniedDemo::Denied => (
+                "Permission denied",
+                "Denied · Sample",
+                Tone::Danger,
+                "Notes permission denied. Design fiction only — not a live gate.",
+            ),
+        },
         OfflineKind::Unreachable => (
             "Owner unavailable",
             "Unreachable",
@@ -332,7 +474,7 @@ fn session_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static
     }
     if view.demo_fail {
         return (
-            "Pause",
+            "Error",
             "Failed: no ack",
             Tone::Danger,
             "No ack. Still capturing.",
@@ -362,14 +504,14 @@ fn session_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static
             },
         ),
         "Paused" => (
-            "Pause",
             "Paused",
-            Tone::Muted,
-            "Barrier confirmed. Journal retained.",
+            "Paused",
+            Tone::Ok,
+            "Barrier confirmed. Resume, or forget what was kept.",
         ),
         "Stopped" => ("Session", "Stopped", Tone::Muted, "Stop completed."),
         "Pause failed" => (
-            "Pause",
+            "Error",
             "Failed: no ack",
             Tone::Danger,
             "No ack. Still capturing.",
@@ -381,11 +523,11 @@ fn session_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static
             "Enrollment confirmed. Ready when you are.",
         ),
         _ => (
-            "Enroll sources",
+            "Enroll",
             "None enrolled",
             Tone::Muted,
             if view.journal_available {
-                "Choose which apps may contribute text."
+                "No sources yet. Enroll Notes to begin. Chrome stays design-only."
             } else {
                 "journal unavailable"
             },
@@ -420,15 +562,42 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             return;
         }
         Screen::Offline if matches!(view.offline_kind, OfflineKind::Denied) => {
-            page.push_str(
-                "<p class=line>Sample — design fiction. Notes permission is not a live gate.</p>",
-            );
+            page.push_str("<div class=source>");
+            page.push_str(NOTES);
+            page.push_str("<span>Notes<small>");
+            page.push_str(match view.denied_demo {
+                DeniedDemo::Granted => "Accessibility on",
+                _ => "Needs Accessibility",
+            });
+            page.push_str("</small></span></div>");
+            return;
+        }
+        Screen::Settings => {
+            settings_body(view, page);
+            return;
+        }
+        Screen::About => {
+            about_body(view, page);
+            return;
+        }
+        Screen::Help => {
+            help_body(page);
             return;
         }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
-    if !view.demo_fail && (view.start_unacked || view.happening == "Recording") {
+    if view.happening == "Idle" && !enrolled {
+        page.push_str("<div class=empty>Nothing enrolled</div>");
+        return;
+    }
+    if !view.demo_fail && view.happening == "Recording" && !view.start_unacked {
+        page.push_str("<div class=strip id=capture-strip>");
+        page.push_str(NOTES);
+        page.push_str("Notes<span class=when>04:12<span class=tag>Demo</span></span></div>");
+        return;
+    }
+    if !view.demo_fail && view.start_unacked {
         page.push_str("<div class=source>");
         page.push_str(NOTES);
         page.push_str(&esc(source));
@@ -501,31 +670,29 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             }
         }
         Screen::Journal => {
-            let empty = match view.journal_demo {
-                JournalDemo::Empty => true,
-                JournalDemo::Live => view.hits.is_empty() && view.inspected,
-                JournalDemo::Chrome | JournalDemo::Notes => false,
-            };
-            action(
-                page,
-                "/context",
-                if empty {
-                    "Open glance"
+            if journal_empty(view) {
+                if view.forgotten {
+                    action(page, "/home", "Return home", true, "primary");
+                } else if enrolled {
+                    action(page, "/start", "Start capture", true, "primary");
                 } else {
-                    "Back to glance"
-                },
-                true,
-                "primary",
-            );
+                    action(
+                        page,
+                        "/enroll",
+                        "Enroll Notes",
+                        view.journal_available,
+                        "primary",
+                    );
+                }
+            } else {
+                action(page, "/context", "Back to glance", true, "primary");
+            }
         }
         Screen::Forget => {
             if view.forget_unacked {
                 action(page, "/poll", "Waiting…", false, "warn");
             } else if view.forgotten {
                 action(page, "/home", "Return home", true, "primary");
-                if view.happening == "Paused" {
-                    action(page, "/stop", "Stop", !view.stop_completed, "danger");
-                }
             } else {
                 action(
                     page,
@@ -536,6 +703,16 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 );
                 action(page, "/cancel", "Cancel", true, "quiet");
             }
+            paused_stop(view, page);
+        }
+        Screen::Settings | Screen::About => {
+            action(page, "/home", "Done", true, "primary");
+            paused_stop(view, page);
+        }
+        Screen::Help => {
+            action(page, "/help?q=docs", "Open docs", false, "primary");
+            action(page, "/home", "Done", true, "quiet");
+            paused_stop(view, page);
         }
         Screen::Sources => {
             if enrolled {
@@ -551,7 +728,13 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             }
         }
         Screen::Offline => match view.offline_kind {
-            OfflineKind::Denied => action(page, "/offline", "Open settings", false, "primary"),
+            OfflineKind::Denied => match view.denied_demo {
+                DeniedDemo::Opening => action(page, "/denied", "Waiting…", false, "quiet"),
+                DeniedDemo::Granted => action(page, "/enroll", "Enroll Notes", false, "primary"),
+                DeniedDemo::Denied => {
+                    action(page, "/denied?q=opening", "Open settings", true, "primary")
+                }
+            },
             OfflineKind::Offline | OfflineKind::Unreachable => {
                 action(
                     page,
@@ -638,8 +821,36 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/context", "Context glance", true, "");
             action(page, "/sources", "Sources", true, "");
             action(page, "/storage", "Storage summary", true, "");
+            action(page, "/settings", "Settings", true, "");
+            action(page, "/about", "About", true, "");
+            action(page, "/help", "Help", true, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
+            action(page, "/close", "Close", !view.closed, "");
+            page.push_str("</div></details>");
+            return;
+        }
+        Screen::Settings | Screen::About | Screen::Help => {
+            page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
+            match screen(view) {
+                Screen::Settings => {
+                    action(page, "/settings?q=defaults", "Defaults", true, "");
+                    action(page, "/settings?q=launch", "Launch on", true, "");
+                    action(page, "/settings?q=nokeep", "No retain", true, "");
+                }
+                Screen::About => {
+                    action(page, "/about", "Version", true, "");
+                    action(page, "/about?q=build", "Build", true, "");
+                    action(page, "/about?q=channel", "Channel", true, "");
+                }
+                Screen::Help => {
+                    action(page, "/help", "Sparse", true, "");
+                    action(page, "/help?q=docs", "Docs", true, "");
+                    action(page, "/help?q=mail", "Mail Demo", true, "");
+                }
+                _ => {}
+            }
+            action(page, "/home", "Home", true, "");
             action(page, "/close", "Close", !view.closed, "");
             page.push_str("</div></details>");
             return;
@@ -673,7 +884,9 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         Screen::Offline => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             action(page, "/offline", "Offline", true, "");
-            action(page, "/denied", "Permission denied", true, "");
+            action(page, "/denied", "Denied Sample", true, "");
+            action(page, "/denied?q=opening", "Opening…", true, "");
+            action(page, "/denied?q=granted", "Granted", true, "");
             action(page, "/unreachable", "Unreachable", true, "");
             action(page, "/home", "Home", true, "");
             action(page, "/close", "Close", !view.closed, "");
@@ -736,6 +949,9 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Forget => "forget",
         Screen::Sources => "sources",
         Screen::Offline => "offline",
+        Screen::Settings => "settings",
+        Screen::About => "about",
+        Screen::Help => "help",
     });
     page.push_str("</span>");
 }
@@ -770,7 +986,9 @@ fn context_body(view: &View<'_>, page: &mut String) {
 
 fn journal_body(view: &View<'_>, page: &mut String) {
     match journal_entry(view) {
-        None => {}
+        None => {
+            page.push_str("<div class=empty>Nothing to show</div>");
+        }
         Some((chrome, sample, app, when, title, body)) => {
             page.push_str("<div class=entry>");
             page.push_str("<div class=meta>");
@@ -836,6 +1054,69 @@ fn journal_entry(view: &View<'_>) -> Option<(bool, bool, &'static str, String, S
             "Tab: fatfish owner contracts".into(),
             "Inspect hit on the session shell. Open journal from Recent context.".into(),
         )),
+    }
+}
+
+fn settings_body(view: &View<'_>, page: &mut String) {
+    page.push_str(
+        "<div class=pref><span><b>Launch at login</b><small>This Mac only · Demo</small></span>",
+    );
+    switch(
+        page,
+        if view.settings_launch {
+            "/settings?q=nolaunch"
+        } else {
+            "/settings?q=launch"
+        },
+        view.settings_launch,
+    );
+    page.push_str("</div><div class=pref><span><b>Keep local journal</b><small>Until you forget · Demo</small></span>");
+    switch(
+        page,
+        if view.settings_keep {
+            "/settings?q=nokeep"
+        } else {
+            "/settings?q=keep"
+        },
+        view.settings_keep,
+    );
+    page.push_str("</div>");
+}
+
+fn about_body(view: &View<'_>, page: &mut String) {
+    let stamp = match view.about_demo {
+        AboutDemo::Build => "Build · Demo",
+        AboutDemo::Channel => "Channel · Demo",
+        AboutDemo::Version => "Version · Demo",
+    };
+    page.push_str("<div class=kv><span class=k>App</span><span>fatfish Owner</span></div>");
+    page.push_str("<div class=kv><span class=k>Stamp</span><span>");
+    page.push_str(stamp);
+    page.push_str("</span></div>");
+}
+
+fn help_body(page: &mut String) {
+    page.push_str(
+        "<div class=pref><span><b>Local docs</b><small>Bundled guide · Demo</small></span></div>",
+    );
+    page.push_str("<div class=pref><span><b>Mail support</b><small>Demo only · not wired</small></span></div>");
+}
+
+fn switch(page: &mut String, href: &str, on: bool) {
+    page.push_str("<form method=post action=\"");
+    page.push_str(href);
+    page.push_str("\"><button type=submit class=\"sw");
+    if on {
+        page.push_str(" on");
+    }
+    page.push_str("\" role=switch aria-checked=");
+    page.push_str(if on { "true" } else { "false" });
+    page.push_str("><i></i></button></form>");
+}
+
+fn paused_stop(view: &View<'_>, page: &mut String) {
+    if view.happening == "Paused" {
+        action(page, "/stop", "Stop", !view.stop_completed, "danger");
     }
 }
 
@@ -991,7 +1272,10 @@ pub(crate) fn dispatch(
         }
         let arg = if route == "/record" {
             form_q(query)
-        } else if route == "/journal" {
+        } else if matches!(
+            route,
+            "/journal" | "/settings" | "/about" | "/help" | "/denied"
+        ) {
             form_arg(query)
         } else {
             String::new()
@@ -1019,8 +1303,14 @@ pub(crate) fn dispatch(
             | "/unreachable"
             | "/forget-confirm"
             | "/cancel"
+            | "/settings"
+            | "/about"
+            | "/help"
     ) {
-        let arg = if route == "/journal" {
+        let arg = if matches!(
+            route,
+            "/journal" | "/settings" | "/about" | "/help" | "/denied"
+        ) {
             form_arg(query)
         } else {
             String::new()
