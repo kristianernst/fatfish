@@ -44,6 +44,9 @@ pub(crate) enum Glance {
     Forget,
     Sources,
     Offline,
+    Settings,
+    About,
+    Help,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +62,27 @@ pub(crate) enum JournalDemo {
     Chrome,
     Notes,
     Empty,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AboutDemo {
+    Version,
+    Build,
+    Channel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HelpDemo {
+    Sparse,
+    Docs,
+    Mail,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeniedDemo {
+    Denied,
+    Opening,
+    Granted,
 }
 
 pub struct Hit {
@@ -86,6 +110,11 @@ pub struct View<'a> {
     pub forget_unacked: bool,
     pub(crate) offline_kind: OfflineKind,
     pub(crate) journal_demo: JournalDemo,
+    pub(crate) settings_launch: bool,
+    pub(crate) settings_keep: bool,
+    pub(crate) about_demo: AboutDemo,
+    pub(crate) help_demo: HelpDemo,
+    pub(crate) denied_demo: DeniedDemo,
     pub hits: &'a [Hit],
 }
 
@@ -114,6 +143,11 @@ pub struct OwnerPanel {
     forget_unacked: bool,
     offline_kind: OfflineKind,
     journal_demo: JournalDemo,
+    settings_launch: bool,
+    settings_keep: bool,
+    about_demo: AboutDemo,
+    help_demo: HelpDemo,
+    denied_demo: DeniedDemo,
     forget_return: Glance,
 }
 
@@ -202,6 +236,11 @@ impl OwnerPanel {
             forget_unacked: false,
             offline_kind: OfflineKind::Offline,
             journal_demo: JournalDemo::Live,
+            settings_launch: false,
+            settings_keep: true,
+            about_demo: AboutDemo::Version,
+            help_demo: HelpDemo::Sparse,
+            denied_demo: DeniedDemo::Denied,
             forget_return: Glance::Home,
         }
     }
@@ -223,6 +262,11 @@ impl OwnerPanel {
             forget_unacked: false,
             offline_kind: OfflineKind::Offline,
             journal_demo: JournalDemo::Live,
+            settings_launch: false,
+            settings_keep: true,
+            about_demo: AboutDemo::Version,
+            help_demo: HelpDemo::Sparse,
+            denied_demo: DeniedDemo::Denied,
             forget_return: Glance::Home,
         }
     }
@@ -258,10 +302,14 @@ impl OwnerPanel {
             "journal" => self.journal(arg),
             "sources" => self.go(Glance::Sources),
             "offline" => self.offline(OfflineKind::Offline),
-            "denied" => self.offline(OfflineKind::Denied),
+            "denied" => self.denied(arg),
             "unreachable" => self.offline(OfflineKind::Unreachable),
             "forget-confirm" => self.forget_confirm(),
             "cancel" => self.cancel_forget(),
+            "settings" => self.settings(arg),
+            "about" => self.about(arg),
+            "help" => self.help(arg),
+            "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
         };
@@ -374,6 +422,11 @@ impl OwnerPanel {
             forget_unacked: self.forget_unacked,
             offline_kind: self.offline_kind,
             journal_demo: self.journal_demo,
+            settings_launch: self.settings_launch,
+            settings_keep: self.settings_keep,
+            about_demo: self.about_demo,
+            help_demo: self.help_demo,
+            denied_demo: self.denied_demo,
             hits: &self.hits,
         }
     }
@@ -662,6 +715,75 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn denied(&mut self, arg: &str) -> Result<(), String> {
+        self.offline(OfflineKind::Denied)?;
+        if self.glance == Glance::Offline {
+            self.denied_demo = match arg {
+                "opening" => DeniedDemo::Opening,
+                "granted" => DeniedDemo::Granted,
+                _ => DeniedDemo::Denied,
+            };
+        }
+        Ok(())
+    }
+
+    fn settings(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        match arg {
+            "launch" => self.settings_launch = true,
+            "nolaunch" => self.settings_launch = false,
+            "nokeep" => self.settings_keep = false,
+            "keep" => self.settings_keep = true,
+            "defaults" => {
+                self.settings_launch = false;
+                self.settings_keep = true;
+            }
+            _ => {}
+        }
+        self.glance = Glance::Settings;
+        Ok(())
+    }
+
+    fn about(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.about_demo = match arg {
+            "build" => AboutDemo::Build,
+            "channel" => AboutDemo::Channel,
+            _ => AboutDemo::Version,
+        };
+        self.glance = Glance::About;
+        Ok(())
+    }
+
+    fn help(&mut self, arg: &str) -> Result<(), String> {
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.help_demo = match arg {
+            "docs" => HelpDemo::Docs,
+            "mail" => HelpDemo::Mail,
+            _ => HelpDemo::Sparse,
+        };
+        self.glance = Glance::Help;
+        Ok(())
+    }
+
+    fn dismiss(&mut self) -> Result<(), String> {
+        self.demo_fail = false;
+        Ok(())
+    }
+
+    fn aux_ok(&mut self) -> Result<bool, String> {
+        if self.closed {
+            self.fail("session_closed")?;
+        }
+        Ok(!self.view().live_capture())
+    }
+
     fn require_live(&mut self) -> Result<&mut OwnerControls, String> {
         if self.closed {
             return Err("session_closed".into());
@@ -735,6 +857,17 @@ impl OwnerPanel {
             true,
         )?);
         write("01-idle.html", &session)?;
+        session.command("settings", "")?;
+        write("21-settings.html", &session)?;
+        session.command("about", "")?;
+        write("22-about.html", &session)?;
+        session.command("help", "")?;
+        write("23-help.html", &session)?;
+        session.command("session", "")?;
+        write("24-enroll-empty.html", &session)?;
+        session.command("journal", "empty")?;
+        write("25-timeline-empty.html", &session)?;
+        session.command("home", "")?;
         let idle_separated = session.view().permitted == "none"
             && session.view().happening == "Idle"
             && session.view().retained.starts_with("journal available")
@@ -1102,6 +1235,11 @@ mod tests {
                 "10-closed.html",
                 "11-not-enrolled.html",
                 "12-journal-unavailable.html",
+                "21-settings.html",
+                "22-about.html",
+                "23-help.html",
+                "24-enroll-empty.html",
+                "25-timeline-empty.html",
             ] {
                 let _ = fs::copy(html.join(name), out.join(name));
             }
@@ -1389,6 +1527,147 @@ mod tests {
             assert!(!html.contains("id=badge>Denied"), "{command}");
             assert!(!html.contains("id=badge>Unreachable"), "{command}");
         }
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore-plates");
+        let port = 17467;
+        let local = Some("http://127.0.0.1:17467");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/settings", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/settings", "", local, port),
+            html::Status::Redirect
+        );
+        let settings = session.html();
+        assert!(settings.contains("id=surface>settings"));
+        assert!(settings.contains("Local prefs"));
+        assert!(settings.contains("Launch at login"));
+        assert!(settings.contains("This Mac only · Demo"));
+        assert!(!settings.contains("launchd"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/settings", "q=launch", local, port),
+            html::Status::Redirect
+        );
+        assert!(
+            session
+                .html()
+                .contains("Demo only — launch-at-login is not a live pref.")
+        );
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/about", "", local, port),
+            html::Status::Redirect
+        );
+        let about = session.html();
+        assert!(about.contains("id=surface>about"));
+        assert!(about.contains("0.1.0 · Demo"));
+        assert!(about.contains("fatfish Owner"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/help", "", local, port),
+            html::Status::Redirect
+        );
+        let help = session.html();
+        assert!(help.contains("id=surface>help"));
+        assert!(help.contains("Demo only · not wired"));
+        assert!(help.contains("Open docs"));
+        assert!(help.contains("disabled"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/journal", "q=empty", local, port),
+            html::Status::Redirect
+        );
+        let timeline = session.html();
+        assert!(timeline.contains("id=surface>journal"));
+        assert!(!timeline.contains("id=surface>context"));
+        assert!(timeline.contains("Capture timeline"));
+        assert!(timeline.contains("Nothing to show"));
+        assert!(timeline.contains("No journal rows on this Mac right now."));
+
+        session.command("session", "").unwrap();
+        let enroll = session.html();
+        assert!(enroll.contains("id=title>Enroll"));
+        assert!(enroll.contains("None enrolled"));
+        assert!(enroll.contains("Enroll Notes"));
+        assert!(enroll.contains("Nothing enrolled"));
+        assert!(enroll.contains("Chrome stays design-only"));
+        assert!(!enroll.contains("Enroll Chrome"));
+
+        session.command("home", "").unwrap();
+        session.command("denied", "").unwrap();
+        let denied = session.html();
+        assert!(denied.contains("id=title>Permission denied"));
+        assert!(denied.contains("Denied · Sample"));
+        assert!(denied.contains("Notes permission denied"));
+        assert!(denied.contains("not a live gate"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        let capturing = session.html();
+        assert!(capturing.contains("id=title>Capturing"));
+        assert!(capturing.contains("id=badge>Capturing"));
+        assert!(capturing.contains("id=capture-strip"));
+        let strip = capturing
+            .split("id=capture-strip")
+            .nth(1)
+            .and_then(|rest| rest.split("</div>").next())
+            .unwrap();
+        assert!(strip.contains("Notes"));
+        assert!(strip.contains("04:12"));
+        assert!(!strip.contains("Chrome"));
+        assert!(capturing.contains("<form method=post action=\"/pause\">"));
+        assert!(capturing.contains("<form method=post action=\"/stop\">"));
+
+        for command in ["settings", "about", "help", "denied", "offline"] {
+            session.command(command, "").unwrap();
+            let html = session.html();
+            assert!(html.contains("id=surface>session"), "{command}");
+            assert!(html.contains("id=title>Capturing"), "{command}");
+            assert!(
+                html.contains("<form method=post action=\"/pause\">"),
+                "{command}"
+            );
+            assert!(
+                html.contains("<form method=post action=\"/stop\">"),
+                "{command}"
+            );
+        }
+
+        session.command("fail", "").unwrap();
+        let failed = session.html();
+        assert!(failed.contains("id=badge>Failed: no ack"));
+        assert!(failed.contains("Capture may still be live."));
+        assert!(failed.contains("Retry pause"));
+        assert!(failed.contains("<form method=post action=\"/stop\">"));
+        assert!(failed.contains("id=happening>Recording"));
+        session.command("dismiss", "").unwrap();
+        assert!(!session.view().demo_fail);
+        assert!(session.html().contains("id=title>Capturing"));
+        assert!(
+            session
+                .html()
+                .contains("<form method=post action=\"/stop\">")
+        );
+
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("forget-confirm", "").unwrap();
+        let confirm = session.html();
+        assert!(confirm.contains("Forget while paused"));
+        assert!(confirm.contains("Clears local journal captures."));
+        assert!(!confirm.contains("Clears enrollment"));
+        assert!(confirm.contains("<form method=post action=\"/stop\">"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
