@@ -283,6 +283,23 @@ impl Journal {
         Ok(self.approved_identity(workspace, source)?.is_some())
     }
 
+    pub fn unregister_source(
+        &mut self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+    ) -> Result<(), String> {
+        transaction(&self.db, || {
+            self.db.execute(
+                "DELETE FROM sources WHERE source_id=?1 AND workspace_id=?2",
+                &[
+                    Param::Text(source.as_str()),
+                    Param::Text(workspace.as_str()),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn approved_identity(
         &self,
         workspace: &WorkspaceId,

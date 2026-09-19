@@ -321,6 +321,23 @@ impl OwnerControls {
         self.runtime.sink_mut().forget(&Forget::All, || Ok(()))
     }
 
+    pub fn remove_enrolled_bundle(&mut self, bundle_id: &str) -> Result<OwnerSnapshot, String> {
+        self.require_open()?;
+        let source = source_for_bundle(bundle_id)?;
+        self.runtime
+            .sink_mut()
+            .unregister_source(&self.workspace, &source)?;
+        Ok(self.snapshot())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source_registered(&self, bundle_id: &str) -> Result<bool, String> {
+        let source = source_for_bundle(bundle_id)?;
+        self.runtime
+            .sink()
+            .source_registered(&self.workspace, &source)
+    }
+
     pub(crate) fn directory(&self) -> &Path {
         self.runtime.sink().directory()
     }
@@ -1111,6 +1128,32 @@ mod tests {
         assert_eq!(report["release_approved"], false);
         assert!(!directory.exists());
         crate::Report::emit(report);
+    }
+
+    #[test]
+    fn remove_enrolled_bundle_keeps_other_sources_and_journal() {
+        let (mut session, cleanup, _) = session("remove-one-enroll");
+        session.enroll(BUNDLE_DEFAULT).unwrap();
+        session.start().unwrap();
+        session.capture_text(CANARY).unwrap();
+        session.enroll("com.other.app").unwrap();
+        session.start().unwrap();
+        session.capture_text("other-canary").unwrap();
+        session.remove_enrolled_bundle(BUNDLE_DEFAULT).unwrap();
+        assert!(!session.source_registered(BUNDLE_DEFAULT).unwrap());
+        assert!(session.source_registered("com.other.app").unwrap());
+        assert_eq!(session.search(CANARY).unwrap().len(), 1);
+        assert_eq!(session.search("other-canary").unwrap().len(), 1);
+        match session.snapshot().enrollment {
+            Enrollment::Present {
+                grant_active: true,
+                bundle_id,
+                ..
+            } => assert_eq!(bundle_id, "com.other.app"),
+            other => panic!("{other:?}"),
+        }
+        drop(session);
+        drop(cleanup);
     }
 
     #[test]
