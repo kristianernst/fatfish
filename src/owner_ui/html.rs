@@ -242,7 +242,7 @@ enum Screen {
     ForgetDevice,
     Locale,
     LowMemory,
-    ScreenSharing,
+    Sharing,
     RemoveEnroll,
 }
 
@@ -415,7 +415,7 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::ForgetDevice => Screen::ForgetDevice,
         Glance::Locale => Screen::Locale,
         Glance::LowMemory => Screen::LowMemory,
-        Glance::ScreenSharing => Screen::ScreenSharing,
+        Glance::ScreenSharing => Screen::Sharing,
         Glance::RemoveEnroll => Screen::RemoveEnroll,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
@@ -575,7 +575,7 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::ForgetDevice => forget_device_plate(view),
         Screen::Locale => locale_plate(view),
         Screen::LowMemory => low_memory_plate(view),
-        Screen::ScreenSharing => screen_sharing_plate(view),
+        Screen::Sharing => screen_sharing_plate(view),
         Screen::RemoveEnroll => remove_enroll_plate(view),
         Screen::Session => session_plate(view),
     }
@@ -2824,7 +2824,7 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
         }
         Screen::Locale => return,
         Screen::LowMemory => return,
-        Screen::ScreenSharing => return,
+        Screen::Sharing => return,
         Screen::RemoveEnroll => {
             let removed = view.enroll_removed && !view.live_capture();
             kv(
@@ -3799,7 +3799,7 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             }
             paused_stop(view, page);
         }
-        Screen::ScreenSharing => {
+        Screen::Sharing => {
             if view.screen_sharing_demo == ScreenSharingDemo::Opened {
                 action(page, "/home", "Done", true, "primary");
             } else {
@@ -4157,7 +4157,7 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::ForgetDevice
         | Screen::Locale
         | Screen::LowMemory
-        | Screen::ScreenSharing
+        | Screen::Sharing
         | Screen::RemoveEnroll
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
@@ -4534,7 +4534,7 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/lowmemory", "Idle", true, "");
                     action(page, "/lowmemory?q=free", "Free memory", true, "");
                 }
-                Screen::ScreenSharing => {
+                Screen::Sharing => {
                     action(page, "/screensharing", "Idle", true, "");
                     action(page, "/screensharing?q=opened", "Opened", true, "");
                 }
@@ -4711,7 +4711,7 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::ForgetDevice => "forgetdevice",
         Screen::Locale => "locale",
         Screen::LowMemory => "lowmemory",
-        Screen::ScreenSharing => "screensharing",
+        Screen::Sharing => "screensharing",
         Screen::RemoveEnroll => "removeenroll",
     });
     page.push_str("</span>");
