@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use super::View;
+use super::{Glance, View};
 
 const CSS: &str = "
 :root{--bg:#0c0d10;--plate:rgba(20,21,26,.92);--ink:#f2f3f5;--muted:#9aa0ab;--ok:#5dcea4;--warn:#e6b35c;--danger:#ff7a7a;--primary:#7aa2ff;--on-primary:#0c0d10;--input:rgb(255 255 255 / 8%);--border:rgb(255 255 255 / 8%)}
@@ -42,6 +42,17 @@ button:disabled{opacity:.45}
 .hit{margin:16px 24px 0}
 .hit .meta{color:var(--muted);font:12px/18px inherit}
 .hit pre{margin:6px 0 0;font:13px/20px ui-monospace,Menlo,monospace;white-space:pre-wrap}
+.glance{margin:16px 0 0;padding:0;list-style:none}
+.glance li{display:flex;align-items:center;gap:12px;padding:8px 0}
+.glance .who{flex:1;min-width:0}
+.glance .who b{display:block;font:600 13px/18px inherit}
+.glance .who small{display:block;font:400 11px/16px inherit;color:var(--muted)}
+.glance .when{font:11px/16px inherit;color:var(--muted)}
+.chrome{width:16px;height:16px;border-radius:50%;background:conic-gradient(#ea4335 0 33%,#fbbc05 33% 50%,#34a853 50% 83%,#4285f4 83% 100%);flex:none;position:relative}
+.chrome:after{content:\"\";position:absolute;inset:4px;border-radius:50%;background:#4285f4;box-shadow:0 0 0 1.5px #fff}
+.kv{display:flex;justify-content:space-between;gap:12px;margin:14px 0 0;font:13px/20px inherit}
+.kv .k{color:var(--muted)}
+.tag{margin-left:6px;color:var(--muted);font:11px/16px inherit}
 ";
 
 const NOTES: &str = "<span class=note aria-hidden=true></span>";
@@ -66,7 +77,7 @@ pub fn render(view: &View<'_>) -> String {
     );
     page.push_str(CSS);
     page.push_str("</style></head><body><div class=plate>");
-    page.push_str("<div class=head><h1>");
+    page.push_str("<div class=head><h1 id=title>");
     page.push_str(title);
     page.push_str("</h1>");
     chip(&mut page, tone, badge);
@@ -83,16 +94,18 @@ pub fn render(view: &View<'_>) -> String {
         page.push_str("</p>");
     }
     page.push_str("</div>");
-    for hit in view.hits {
-        page.push_str("<div class=hit><div class=meta>");
-        page.push_str(&esc(&hit.source));
-        page.push_str(" · ");
-        page.push_str(&esc(&hit.wall_start));
-        page.push_str(" – ");
-        page.push_str(&esc(&hit.wall_end));
-        page.push_str("</div><pre>");
-        page.push_str(&esc(hit.text.as_str()));
-        page.push_str("</pre></div>");
+    if !matches!(screen(view), Screen::Context) {
+        for hit in view.hits {
+            page.push_str("<div class=hit><div class=meta>");
+            page.push_str(&esc(&hit.source));
+            page.push_str(" · ");
+            page.push_str(&esc(&hit.wall_start));
+            page.push_str(" – ");
+            page.push_str(&esc(&hit.wall_end));
+            page.push_str("</div><pre>");
+            page.push_str(&esc(hit.text.as_str()));
+            page.push_str("</pre></div>");
+        }
     }
     if view.stop_completed {
         page.push_str("<p hidden id=stop-completed>Stop completed</p>");
@@ -101,7 +114,96 @@ pub fn render(view: &View<'_>) -> String {
     page
 }
 
+#[derive(Clone, Copy)]
+enum Screen {
+    Home,
+    Context,
+    Storage,
+    Stopped,
+    Session,
+}
+
+fn screen(view: &View<'_>) -> Screen {
+    if view.happening == "Blocked" || view.closed {
+        return Screen::Session;
+    }
+    if view.start_unacked || view.revoke_unacked || view.demo_fail {
+        return Screen::Session;
+    }
+    if !matches!(view.happening, "Idle" | "Paused" | "Stopped") {
+        return Screen::Session;
+    }
+    match view.glance {
+        Glance::Context => Screen::Context,
+        Glance::Storage => Screen::Storage,
+        Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
+        Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
+        Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
+    }
+}
+
 fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match screen(view) {
+        Screen::Home => {
+            let enrolled = matches!(view.permitted, "Notes" | "TextEdit window");
+            if enrolled {
+                (
+                    "Owner",
+                    "Ready",
+                    Tone::Ok,
+                    "Sources enrolled. Start when you are ready.",
+                )
+            } else {
+                (
+                    "Owner",
+                    "Idle",
+                    Tone::Muted,
+                    if view.journal_available {
+                        "No session. Enroll sources to begin."
+                    } else {
+                        "journal unavailable"
+                    },
+                )
+            }
+        }
+        Screen::Context => (
+            "Recent context",
+            "Local",
+            Tone::Muted,
+            if !view.hits.is_empty() || !view.inspected {
+                "Last captures from this Mac."
+            } else {
+                "Nothing captured yet on this Mac."
+            },
+        ),
+        Screen::Storage => (
+            "Storage",
+            "On this Mac",
+            Tone::Muted,
+            "Journal on disk. Limits apply on this Mac.",
+        ),
+        Screen::Stopped => {
+            if view.forgotten {
+                (
+                    "Session ended",
+                    "Cleared",
+                    Tone::Muted,
+                    "Enrollment and journal cleared. You are back at idle.",
+                )
+            } else {
+                (
+                    "Session ended",
+                    "Stopped",
+                    Tone::Muted,
+                    "Revoked. Capture stopped. Journal remains until Forget.",
+                )
+            }
+        }
+        Screen::Session => session_plate(view),
+    }
+}
+
+fn session_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
     if view.happening == "Blocked" {
         return (
             "Session",
@@ -198,6 +300,26 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
 }
 
 fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
+    match screen(view) {
+        Screen::Home if enrolled => {
+            page.push_str("<div class=source>");
+            page.push_str(NOTES);
+            page.push_str(&esc(source));
+            page.push_str("</div>");
+            return;
+        }
+        Screen::Context => {
+            context_body(view, page);
+            return;
+        }
+        Screen::Storage => {
+            page.push_str("<div class=kv><span class=k>Used</span><span>1.4 / 8 GiB<span class=tag>Demo</span></span></div>");
+            page.push_str("<div class=kv><span class=k>Keep context</span><span>30 days<span class=tag>Demo</span></span></div>");
+            return;
+        }
+        Screen::Stopped | Screen::Home => return,
+        Screen::Session => {}
+    }
     if !view.demo_fail && (view.start_unacked || view.happening == "Recording") {
         page.push_str("<div class=source>");
         page.push_str(NOTES);
@@ -225,6 +347,57 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
 
 fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
     page.push_str("<div class=actions>");
+    match screen(view) {
+        Screen::Home => {
+            if enrolled {
+                action(page, "/start", "Start capture", true, "primary");
+            } else {
+                action(
+                    page,
+                    "/enroll",
+                    "Enroll sources",
+                    view.journal_available,
+                    "primary",
+                );
+            }
+        }
+        Screen::Context => {
+            if view.hits.is_empty() && view.inspected && !enrolled {
+                action(
+                    page,
+                    "/enroll",
+                    "Enroll sources",
+                    view.journal_available,
+                    "primary",
+                );
+            } else {
+                page.push_str("<form class=search method=get action=/inspect>");
+                page.push_str("<input type=hidden name=q value=\"\">");
+                page.push_str("<button type=submit class=primary>Open journal</button></form>");
+            }
+        }
+        Screen::Storage => {
+            action(page, "/storage", "Manage storage", false, "primary");
+            action(page, "/home", "Return home", true, "quiet");
+        }
+        Screen::Stopped => {
+            action(page, "/home", "Return home", true, "primary");
+            if !view.forgotten {
+                action(
+                    page,
+                    "/forget",
+                    "Forget journal",
+                    view.journal_available,
+                    "quiet",
+                );
+            }
+        }
+        Screen::Session => session_actions(view, enrolled, page),
+    }
+    page.push_str("</div>");
+}
+
+fn session_actions(view: &View<'_>, enrolled: bool, page: &mut String) {
     if view.closed || view.happening == "Blocked" {
         action(page, "/close", "Close", false, "quiet");
     } else if view.revoke_unacked {
@@ -279,10 +452,40 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             "primary",
         );
     }
-    page.push_str("</div>");
 }
 
 fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
+    match screen(view) {
+        Screen::Home => {
+            page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
+            action(page, "/session", "Open enroll", true, "");
+            action(page, "/context", "Context glance", true, "");
+            action(page, "/storage", "Storage summary", true, "");
+            action(page, "/close", "Close", !view.closed, "");
+            page.push_str("</div></details>");
+            return;
+        }
+        Screen::Context | Screen::Storage => {
+            page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
+            action(page, "/home", "Home", true, "");
+            if matches!(screen(view), Screen::Context) {
+                action(page, "/storage", "Storage summary", true, "");
+            } else {
+                action(page, "/context", "Context glance", true, "");
+            }
+            action(page, "/close", "Close", !view.closed, "");
+            page.push_str("</div></details>");
+            return;
+        }
+        Screen::Stopped => {
+            page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
+            action(page, "/home", "Home", true, "");
+            action(page, "/close", "Close", !view.closed, "");
+            page.push_str("</div></details>");
+            return;
+        }
+        Screen::Session => {}
+    }
     let pending = view.start_unacked
         || view.revoke_unacked
         || matches!(view.happening, "Pausing…" | "Stopping…");
@@ -307,6 +510,7 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
     page.push_str("<input type=hidden name=q value=\"");
     page.push_str(&esc(super::CANARY));
     page.push_str("\"><button type=submit>Inspect</button></form>");
+    action(page, "/home", "Home", true, "");
     action(page, "/close", "Close", !view.closed, "");
     page.push_str("</div></details>");
 }
@@ -318,7 +522,59 @@ fn facts(view: &View<'_>, page: &mut String) {
     page.push_str(&esc(view.happening));
     page.push_str("</span><span hidden id=retained>");
     page.push_str(&esc(&view.retained));
+    page.push_str("</span><span hidden id=surface>");
+    page.push_str(match screen(view) {
+        Screen::Home => "home",
+        Screen::Context => "context",
+        Screen::Storage => "storage",
+        Screen::Stopped => "stopped",
+        Screen::Session => "session",
+    });
     page.push_str("</span>");
+}
+
+fn context_body(view: &View<'_>, page: &mut String) {
+    if !view.hits.is_empty() {
+        page.push_str("<ul class=glance id=journal-rows>");
+        for hit in view.hits {
+            page.push_str("<li>");
+            page.push_str(NOTES);
+            page.push_str("<span class=who><b>");
+            page.push_str(&esc(hit.text.as_str()));
+            page.push_str("</b><small>");
+            page.push_str(&esc(&hit.source));
+            page.push_str("</small></span><span class=when>");
+            page.push_str(&esc(&hit.wall_start));
+            page.push_str("</span></li>");
+        }
+        page.push_str("</ul>");
+        return;
+    }
+    if view.inspected {
+        page.push_str("<p class=line>Start a session to write the journal.</p>");
+        return;
+    }
+    page.push_str("<ul class=glance id=samples>");
+    sample(page, true, "Tab: fatfish owner contracts", "Chrome", "2m");
+    sample(page, false, "Meeting notes — boarding", "Notes", "11m");
+    sample(page, true, "PR #57 sparse session shell", "Chrome", "28m");
+    page.push_str("</ul><p class=line>Sample rows — not journal evidence.</p>");
+}
+
+fn sample(page: &mut String, chrome: bool, blurb: &str, app: &str, when: &str) {
+    page.push_str("<li>");
+    if chrome {
+        page.push_str("<span class=chrome aria-hidden=true></span>");
+    } else {
+        page.push_str(NOTES);
+    }
+    page.push_str("<span class=who><b>");
+    page.push_str(&esc(blurb));
+    page.push_str("</b><small>");
+    page.push_str(app);
+    page.push_str(" · Sample</small></span><span class=when>");
+    page.push_str(when);
+    page.push_str("</span></li>");
 }
 
 fn chip(page: &mut String, tone: Tone, label: &str) {
@@ -447,6 +703,8 @@ pub(crate) fn dispatch(
     if route == "/inspect" {
         let q = form_q(query);
         let _ = session.command("inspect", &q);
+    } else if matches!(route, "/home" | "/context" | "/storage" | "/session") {
+        let _ = session.command(route.trim_start_matches('/'), "");
     }
     Status::Ok
 }

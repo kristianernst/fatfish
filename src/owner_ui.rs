@@ -32,6 +32,15 @@ enum Last {
     Revoke,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Glance {
+    Home,
+    Session,
+    Context,
+    Storage,
+    Stopped,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -51,6 +60,9 @@ pub struct View<'a> {
     pub start_unacked: bool,
     pub revoke_unacked: bool,
     pub demo_fail: bool,
+    pub(crate) glance: Glance,
+    pub forgotten: bool,
+    pub inspected: bool,
     pub hits: &'a [Hit],
 }
 
@@ -64,6 +76,9 @@ pub struct OwnerPanel {
     hits: Vec<Hit>,
     rehearsal: bool,
     demo_fail: bool,
+    glance: Glance,
+    forgotten: bool,
+    inspected: bool,
 }
 
 impl OwnerPanel {
@@ -114,6 +129,7 @@ impl OwnerPanel {
         let mut panel = Self::wrap(controls);
         if !create || selected {
             panel.last = Last::Pause;
+            panel.glance = Glance::Session;
         }
         Ok(panel)
     }
@@ -127,6 +143,7 @@ impl OwnerPanel {
         let mut panel = Self::wrap(OwnerControls::open_with(cipher, directory, key, create)?);
         if !create {
             panel.last = Last::Pause;
+            panel.glance = Glance::Session;
         }
         Ok(panel)
     }
@@ -143,6 +160,9 @@ impl OwnerPanel {
             hits: Vec::new(),
             rehearsal,
             demo_fail: false,
+            glance: Glance::Home,
+            forgotten: false,
+            inspected: false,
         }
     }
 
@@ -157,6 +177,9 @@ impl OwnerPanel {
             hits: Vec::new(),
             rehearsal: false,
             demo_fail: false,
+            glance: Glance::Home,
+            forgotten: false,
+            inspected: false,
         }
     }
 
@@ -184,6 +207,10 @@ impl OwnerPanel {
             "forget" => self.forget(),
             "inspect" => self.inspect(arg),
             "fail" => self.simulate_fail(),
+            "home" => self.go(Glance::Home),
+            "context" => self.go(Glance::Context),
+            "storage" => self.go(Glance::Storage),
+            "session" => self.go(Glance::Session),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
         };
@@ -290,6 +317,9 @@ impl OwnerPanel {
             start_unacked: matches!(self.last, Last::Start) && happening == "Recording",
             revoke_unacked: matches!(self.last, Last::Revoke) && !self.blocked,
             demo_fail: self.demo_fail && !self.blocked,
+            glance: self.glance,
+            forgotten: self.forgotten,
+            inspected: self.inspected,
             hits: &self.hits,
         }
     }
@@ -323,6 +353,7 @@ impl OwnerPanel {
     fn enroll(&mut self) -> Result<(), String> {
         self.require_live()?.enroll_configured()?;
         self.last = Last::None;
+        self.forgotten = false;
         self.failure = None;
         Ok(())
     }
@@ -340,7 +371,9 @@ impl OwnerPanel {
         self.demo_fail = false;
         self.require_live()?.start()?;
         self.last = Last::Start;
+        self.glance = Glance::Session;
         self.stop_completed = false;
+        self.forgotten = false;
         self.failure = None;
         Ok(())
     }
@@ -388,6 +421,7 @@ impl OwnerPanel {
         }
         if self.last == Last::Revoke {
             self.last = Last::Pause;
+            self.glance = Glance::Stopped;
         }
         if let Confirmed::Failed { reason } = snap.recording.confirmed {
             self.failure = Some(pause_reason(reason).into());
@@ -457,6 +491,8 @@ impl OwnerPanel {
     fn forget(&mut self) -> Result<(), String> {
         self.require_live()?.forget_enrolled_source()?;
         self.hits.clear();
+        self.forgotten = true;
+        self.inspected = true;
         self.failure = None;
         Ok(())
     }
@@ -474,6 +510,7 @@ impl OwnerPanel {
         match records {
             Ok(rows) => {
                 self.failure = None;
+                self.inspected = true;
                 self.hits = rows
                     .into_iter()
                     .map(|row| {
@@ -503,6 +540,14 @@ impl OwnerPanel {
                 self.fail_owned(reason)
             }
         }
+    }
+
+    fn go(&mut self, glance: Glance) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.glance = glance;
+        Ok(())
     }
 
     fn require_live(&mut self) -> Result<&mut OwnerControls, String> {
@@ -580,7 +625,21 @@ impl OwnerPanel {
         write("01-idle.html", &session)?;
         let idle_separated = session.view().permitted == "none"
             && session.view().happening == "Idle"
-            && session.view().retained.starts_with("journal available");
+            && session.view().retained.starts_with("journal available")
+            && session.html().contains("id=surface>home")
+            && session.html().contains("id=badge>Idle");
+        session.command("context", "")?;
+        let context_glance = session.html().contains("id=surface>context")
+            && session.html().contains("Sample")
+            && session.html().contains("Tab: fatfish owner contracts");
+        write("13-context.html", &session)?;
+        session.command("storage", "")?;
+        let storage_demo = session.html().contains("id=surface>storage")
+            && session.html().contains("1.4 / 8 GiB")
+            && session.html().contains("30 days")
+            && session.html().contains("Demo");
+        write("14-storage.html", &session)?;
+        session.command("home", "")?;
 
         session.command("enroll", "")?;
         write("02-enrolled.html", &session)?;
@@ -616,12 +675,20 @@ impl OwnerPanel {
         session.command("poll", "")?;
         let revoked = session.view().permitted == "revoked"
             && session.view().happening == "Paused"
-            && !session.view().revoke_unacked;
+            && !session.view().revoke_unacked
+            && session.html().contains("id=surface>stopped")
+            && session.html().contains("id=badge>Stopped");
         write("07-revoked.html", &session)?;
         session.command("forget", "")?;
         session.command("inspect", CANARY)?;
-        let forgotten = session.hits.is_empty();
+        let forgotten = session.hits.is_empty()
+            && session.html().contains("id=surface>stopped")
+            && session.html().contains("id=badge>Cleared");
         write("08-forgotten.html", &session)?;
+        session.command("home", "")?;
+        let returned_home =
+            session.html().contains("id=surface>home") && session.html().contains("Enroll sources");
+        write("07b-return-home.html", &session)?;
         drop(session);
 
         let mut session = Self::wrap(OwnerControls::open_with(
@@ -671,8 +738,11 @@ impl OwnerPanel {
             && failed
             && pausing
             && paused
+            && context_glance
+            && storage_demo
             && revoking
             && revoked
+            && returned_home
             && forgotten
             && independent_stop
             && close_keeps_stop
@@ -779,8 +849,29 @@ mod tests {
         assert!(revoking.contains("id=badge>Revoking…"));
         assert!(!revoking.contains("<form method=post action=\"/enroll\">"));
         let revoked = fs::read_to_string(html.join("07-revoked.html")).unwrap();
-        assert!(revoked.contains("<form method=post action=\"/enroll\">"));
-        assert!(revoked.contains("id=badge>None enrolled"));
+        assert!(revoked.contains("<form method=post action=\"/home\">"));
+        assert!(revoked.contains("id=badge>Stopped"));
+        assert!(revoked.contains("Forget journal"));
+        assert!(revoked.contains("id=surface>stopped"));
+        let home = fs::read_to_string(html.join("01-idle.html")).unwrap();
+        assert!(home.contains("id=surface>home"));
+        assert!(home.contains("id=badge>Idle"));
+        assert!(home.contains("Enroll sources"));
+        let context = fs::read_to_string(html.join("13-context.html")).unwrap();
+        assert!(context.contains("id=surface>context"));
+        assert!(context.contains("Sample"));
+        assert!(context.contains("Tab: fatfish owner contracts"));
+        let storage = fs::read_to_string(html.join("14-storage.html")).unwrap();
+        assert!(storage.contains("id=surface>storage"));
+        assert!(storage.contains("1.4 / 8 GiB"));
+        assert!(storage.contains("30 days"));
+        assert!(storage.contains("Demo"));
+        assert!(storage.contains("disabled"));
+        let returned = fs::read_to_string(html.join("07b-return-home.html")).unwrap();
+        assert!(returned.contains("id=surface>home"));
+        assert!(returned.contains("Enroll sources"));
+        let cleared = fs::read_to_string(html.join("08-forgotten.html")).unwrap();
+        assert!(cleared.contains("id=badge>Cleared"));
         let enrolled = fs::read_to_string(html.join("02-enrolled.html")).unwrap();
         assert!(enrolled.contains("id=badge>Ready"));
         assert!(enrolled.contains("<form method=post action=\"/start\">"));
@@ -818,7 +909,10 @@ mod tests {
                 "06-paused.html",
                 "07a-revoking.html",
                 "07-revoked.html",
+                "07b-return-home.html",
                 "08-forgotten.html",
+                "13-context.html",
+                "14-storage.html",
                 "09-independent-stop.html",
                 "10-closed.html",
                 "11-not-enrolled.html",
@@ -923,11 +1017,72 @@ mod tests {
         assert!(session.view().retained.contains("journal available · 1"));
 
         assert_eq!(
+            html::dispatch(&mut session, "POST", "/home", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/context", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/storage", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
             html::dispatch(&mut session, "POST", "/forget", "", local, port),
             html::Status::Redirect
         );
         session.command("inspect", CANARY).unwrap();
         assert!(session.hits.is_empty());
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn adjacent_owner_surfaces_use_existing_commands() {
+        let (mut session, directory) = panel("adjacent");
+        let port = 17465;
+        let local = Some("http://127.0.0.1:17465");
+        assert!(session.html().contains("id=surface>home"));
+        assert!(session.html().contains("Enroll sources"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/context", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(session.html().contains("id=samples"));
+        assert!(
+            session
+                .html()
+                .contains("Sample rows — not journal evidence.")
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/inspect", "q=", None, port),
+            html::Status::Ok
+        );
+        assert!(session.html().contains("Nothing captured yet on this Mac."));
+        assert!(!session.html().contains("id=samples"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/storage", "", local, port),
+            html::Status::Redirect
+        );
+        let storage = session.html();
+        assert!(storage.contains("1.4 / 8 GiB"));
+        assert!(storage.contains("30 days"));
+        assert!(storage.contains("Demo"));
+        assert!(storage.contains("Manage storage"));
+        assert!(storage.contains("disabled"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/home", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/enroll", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(session.html().contains("id=surface>home"));
+        assert!(session.html().contains("id=badge>Ready"));
+        assert!(session.html().contains("Notes"));
+        assert!(!session.html().contains("Chrome"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
