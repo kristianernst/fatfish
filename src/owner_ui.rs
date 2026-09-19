@@ -3128,6 +3128,8 @@ mod tests {
             "/cache",
             "/backup",
             "/disk",
+            "/interrupt",
+            "/unenroll",
             "/quit",
             "/close",
         ] {
