@@ -14836,6 +14836,36 @@ mod tests {
     }
 
     #[test]
+    fn quit_http_close_requires_confirm() {
+        let (mut session, directory) = panel("explore24-quit-http-close");
+        let port = 17683;
+        let local = Some("http://127.0.0.1:17683");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/close", "", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().closed);
+        assert_eq!(session.view().quit_demo, QuitDemo::Request);
+        assert_eq!(session.view().happening, "Idle");
+        let request = session.html();
+        assert!(request.contains("id=surface>quit"));
+        assert!(request.contains("id=badge>Request"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/quit", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().quit_demo, QuitDemo::Confirm);
+        assert!(!session.view().closed);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/close", "", local, port),
+            html::Status::Close
+        );
+        assert!(session.view().closed);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn quit_preserves_enroll_and_journal() {
         let (mut session, directory) = panel("explore24-quit-keep");
         let port = 17678;

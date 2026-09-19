@@ -6464,8 +6464,7 @@ pub(crate) fn dispatch(
             return Status::Forbidden;
         }
         if route == "/close" {
-            if session.view().live_capture() && session.view().quit_demo != super::QuitDemo::Confirm
-            {
+            if session.view().quit_demo != super::QuitDemo::Confirm {
                 let _ = session.command("quit", "");
                 return Status::Redirect;
             }
