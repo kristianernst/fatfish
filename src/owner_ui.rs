@@ -103,6 +103,10 @@ pub(crate) enum Glance {
     Metered,
     DeviceBusy,
     ClearRecent,
+    Appearance,
+    Vpn,
+    FocusAssist,
+    ForgetDevice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -457,6 +461,33 @@ pub(crate) enum ClearRecentDemo {
     Cleared,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AppearanceDemo {
+    Idle,
+    Recording,
+    Kept,
+    StopFocus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VpnDemo {
+    Idle,
+    More,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FocusAssistDemo {
+    Idle,
+    Opened,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForgetDeviceDemo {
+    Request,
+    Confirm,
+    Forgotten,
+}
+
 pub struct Hit {
     pub source: String,
     pub wall_start: String,
@@ -540,6 +571,11 @@ pub struct View<'a> {
     pub(crate) device_busy_demo: DeviceBusyDemo,
     pub(crate) clear_recent_demo: ClearRecentDemo,
     pub(crate) recent_cleared: bool,
+    pub(crate) appearance_demo: AppearanceDemo,
+    pub(crate) vpn_demo: VpnDemo,
+    pub(crate) focus_assist_demo: FocusAssistDemo,
+    pub(crate) forget_device_demo: ForgetDeviceDemo,
+    pub(crate) device_forgotten: bool,
     pub(crate) device_name: &'a str,
     pub(crate) rename_draft: &'a str,
     pub(crate) journal_path: &'a str,
@@ -629,6 +665,11 @@ pub struct OwnerPanel {
     device_busy_demo: DeviceBusyDemo,
     clear_recent_demo: ClearRecentDemo,
     recent_cleared: bool,
+    appearance_demo: AppearanceDemo,
+    vpn_demo: VpnDemo,
+    focus_assist_demo: FocusAssistDemo,
+    forget_device_demo: ForgetDeviceDemo,
+    device_forgotten: bool,
     device_name: String,
     rename_draft: String,
     journal_path: String,
@@ -779,6 +820,11 @@ impl OwnerPanel {
             device_busy_demo: DeviceBusyDemo::Idle,
             clear_recent_demo: ClearRecentDemo::Request,
             recent_cleared: false,
+            appearance_demo: AppearanceDemo::Idle,
+            vpn_demo: VpnDemo::Idle,
+            focus_assist_demo: FocusAssistDemo::Idle,
+            forget_device_demo: ForgetDeviceDemo::Request,
+            device_forgotten: false,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             journal_path,
@@ -861,6 +907,11 @@ impl OwnerPanel {
             device_busy_demo: DeviceBusyDemo::Idle,
             clear_recent_demo: ClearRecentDemo::Request,
             recent_cleared: false,
+            appearance_demo: AppearanceDemo::Idle,
+            vpn_demo: VpnDemo::Idle,
+            focus_assist_demo: FocusAssistDemo::Idle,
+            forget_device_demo: ForgetDeviceDemo::Request,
+            device_forgotten: false,
             device_name: String::from("Studio NUC"),
             rename_draft: String::from("Studio NUC"),
             journal_path: String::new(),
@@ -962,6 +1013,10 @@ impl OwnerPanel {
             "metered" => self.metered(arg),
             "devicebusy" => self.device_busy(arg),
             "clearrecent" => self.clear_recent(arg),
+            "appearance" => self.appearance(arg),
+            "vpn" => self.vpn(arg),
+            "focusassist" => self.focus_assist(arg),
+            "forgetdevice" => self.forget_device(arg),
             "dismiss" => self.dismiss(),
             "close" => self.close(),
             _ => Err("unknown_command".into()),
@@ -1133,6 +1188,11 @@ impl OwnerPanel {
             device_busy_demo: self.device_busy_demo,
             clear_recent_demo: self.clear_recent_demo,
             recent_cleared: self.recent_cleared,
+            appearance_demo: self.appearance_demo,
+            vpn_demo: self.vpn_demo,
+            focus_assist_demo: self.focus_assist_demo,
+            forget_device_demo: self.forget_device_demo,
+            device_forgotten: self.device_forgotten,
             device_name: &self.device_name,
             rename_draft: &self.rename_draft,
             journal_path: &self.journal_path,
@@ -2508,6 +2568,88 @@ impl OwnerPanel {
         Ok(())
     }
 
+    fn appearance(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.appearance_demo = match arg {
+            "live" => AppearanceDemo::Recording,
+            "stop" => AppearanceDemo::StopFocus,
+            "keep" | "kept" | "go" => AppearanceDemo::Kept,
+            _ => AppearanceDemo::Idle,
+        };
+        self.glance = Glance::Appearance;
+        Ok(())
+    }
+
+    fn vpn(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::Vpn, matches!(arg, "more" | "learn" | "done")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.vpn_demo = if matches!(arg, "more" | "learn") {
+            VpnDemo::More
+        } else {
+            VpnDemo::Idle
+        };
+        self.glance = Glance::Vpn;
+        Ok(())
+    }
+
+    fn focus_assist(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        if self.reject_demo_preview(Glance::FocusAssist, matches!(arg, "opened" | "done")) {
+            return Ok(());
+        }
+        if !self.aux_ok()? {
+            return Ok(());
+        }
+        self.focus_assist_demo = if arg == "opened" {
+            FocusAssistDemo::Opened
+        } else {
+            FocusAssistDemo::Idle
+        };
+        self.glance = Glance::FocusAssist;
+        Ok(())
+    }
+
+    fn forget_device(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        match arg {
+            "go" => {
+                if self.forget_device_demo == ForgetDeviceDemo::Confirm {
+                    if self.view().live_capture() {
+                        self.stop()?;
+                    }
+                    if !self.view().live_capture() {
+                        self.device_forgotten = true;
+                        self.forget_device_demo = ForgetDeviceDemo::Forgotten;
+                    }
+                }
+            }
+            "ask" | "confirm" => {
+                if self.forget_device_demo != ForgetDeviceDemo::Forgotten {
+                    self.forget_device_demo = ForgetDeviceDemo::Confirm;
+                }
+            }
+            _ if self.forget_device_demo != ForgetDeviceDemo::Forgotten => {
+                self.forget_device_demo = ForgetDeviceDemo::Request;
+            }
+            _ => {}
+        }
+        self.glance = Glance::ForgetDevice;
+        Ok(())
+    }
+
     fn apply_pref_defaults(&mut self) {
         self.settings_launch = false;
         self.settings_keep = true;
@@ -2537,7 +2679,8 @@ impl OwnerPanel {
         // Thermal noted/done, Rename renamed/renaming/done, ExportDone saved/done,
         // UpdateInstall done/ready, Share copied, DiagnosticsReport sent/copied,
         // ExportFailed retry/retried/done, Clipboard opened/done,
-        // Metered anyway/used/done, DeviceBusy opened/done.
+        // Metered anyway/used/done, DeviceBusy opened/done,
+        // Vpn more/learn/done, FocusAssist opened/done.
         if !preview || !self.view().live_capture() {
             return false;
         }
@@ -9436,6 +9579,704 @@ mod tests {
         assert_eq!(session.view().metered_demo, MeteredDemo::Idle);
         assert_eq!(session.view().device_busy_demo, DeviceBusyDemo::Idle);
         assert_eq!(session.view().clear_recent_demo, ClearRecentDemo::Request);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn explore19_plates_keep_live_contracts() {
+        let (mut session, directory) = panel("explore19-plates");
+        let port = 17580;
+        let local = Some("http://127.0.0.1:17580");
+        let evil = Some("https://evil.example");
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/appearance", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/appearance", "", local, port),
+            html::Status::Redirect
+        );
+        let appearance = session.html();
+        assert!(appearance.contains("id=surface>appearance"));
+        assert!(appearance.contains("id=title>Appearance changed"));
+        assert!(appearance.contains("id=badge>Idle"));
+        assert!(appearance.contains("System light or dark appearance changed"));
+        assert!(appearance.contains("Chrome may look off"));
+        assert!(appearance.contains("restart fatfish"));
+        assert!(!appearance.contains("id=badge>Demo"));
+        assert!(!permission_line(&appearance).contains("paused"));
+        assert!(!permission_line(&appearance).contains("restored"));
+        let appearance_actions = &appearance[..appearance.find("<details class=demo>").unwrap()];
+        assert!(appearance_actions.contains(">Acknowledge<"));
+        assert!(!appearance_actions.contains(">Pause<"));
+        assert!(!appearance_actions.contains(">Stop<"));
+        assert!(!appearance_actions.contains("Keep capturing"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/vpn", "", local, port),
+            html::Status::Redirect
+        );
+        let vpn = session.html();
+        assert!(vpn.contains("id=surface>vpn"));
+        assert!(vpn.contains("id=title>VPN connected"));
+        assert!(vpn.contains("id=badge>Demo"));
+        assert!(vpn.contains("VPN or private network"));
+        assert!(vpn.contains("fiction only"));
+        assert!(vpn.contains("nothing is written"));
+        let vpn_actions = &vpn[..vpn.find("<details class=demo>").unwrap()];
+        assert!(vpn_actions.contains(">Dismiss<"));
+        assert!(vpn_actions.contains("Learn more"));
+        assert!(vpn_actions.contains("action=\"/vpn?q=more\""));
+        assert!(!vpn_actions.contains("action=\"/help\""));
+        assert_eq!(vpn_actions.matches("class=primary").count(), 1);
+        assert!(!vpn_actions.contains(">Pause<"));
+        assert!(!vpn_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/focusassist", "", local, port),
+            html::Status::Redirect
+        );
+        let focus = session.html();
+        assert!(focus.contains("id=surface>focusassist"));
+        assert!(focus.contains("id=title>Focus assist"));
+        assert!(focus.contains("id=badge>Demo"));
+        assert!(focus.contains("Focus or quiet mode"));
+        assert!(focus.contains("navigation fiction only"));
+        let focus_actions = &focus[..focus.find("<details class=demo>").unwrap()];
+        assert!(focus_actions.contains(">Dismiss<"));
+        assert!(focus_actions.contains("Open settings"));
+        assert!(focus_actions.contains("action=\"/settings\""));
+        assert_eq!(focus_actions.matches("class=primary").count(), 1);
+        assert!(!focus_actions.contains(">Pause<"));
+        assert!(!focus_actions.contains(">Stop<"));
+
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "", local, port),
+            html::Status::Redirect
+        );
+        let forget = session.html();
+        assert!(forget.contains("id=surface>forgetdevice"));
+        assert!(forget.contains("id=title>Forget device"));
+        assert!(forget.contains("id=badge>Request"));
+        assert!(forget.contains("Owner list"));
+        assert!(forget.contains("journal and enroll stay"));
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+        let forget_actions = &forget[..forget.find("<details class=demo>").unwrap()];
+        assert!(forget_actions.contains(">Forget<"));
+        assert!(forget_actions.contains(">Cancel<"));
+        assert!(!forget_actions.contains("Forget &amp; stop"));
+        assert!(!forget_actions.contains(">Pause<"));
+        assert!(!forget_actions.contains(">Stop<"));
+        assert!(!forget_actions.contains("Wipe"));
+        assert!(!forget_actions.contains("Unenroll"));
+        assert!(!forget_actions.contains("Sign out"));
+
+        session.command("home", "").unwrap();
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+
+        session.command("vpn", "").unwrap();
+        let vpn_live = session.html();
+        assert!(vpn_live.contains("id=surface>session"));
+        assert!(vpn_live.contains("<form method=post action=\"/pause\">"));
+        assert!(vpn_live.contains("<form method=post action=\"/stop\">"));
+
+        session.command("focusassist", "").unwrap();
+        let focus_live = session.html();
+        assert!(focus_live.contains("id=surface>session"));
+        assert!(focus_live.contains("<form method=post action=\"/pause\">"));
+        assert!(focus_live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn appearance_keeps_pause_stop() {
+        let (mut session, directory) = panel("explore19-appearance");
+        let port = 17581;
+        let local = Some("http://127.0.0.1:17581");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/appearance", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>appearance"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(live.contains("System appearance changed mid-session"));
+        assert!(!permission_line(&live).contains("paused"));
+        assert!(!permission_line(&live).contains("restored"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(">Pause<"));
+        assert!(live_actions.contains(">Stop<"));
+        assert!(live_actions.contains("Keep capturing"));
+        assert!(live_actions.contains(">Dismiss<"));
+        assert!(live_actions.contains("<form method=post action=\"/pause\">"));
+        assert!(live_actions.contains("<form method=post action=\"/stop\">"));
+        assert!(live_actions.contains("<form method=post action=\"/session\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn appearance_keep_capturing_does_not_stop() {
+        let (mut session, directory) = panel("explore19-appearance-keep");
+        let port = 17582;
+        let local = Some("http://127.0.0.1:17582");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/appearance", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/appearance", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().appearance_demo, AppearanceDemo::Idle);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/appearance", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().appearance_demo, AppearanceDemo::Kept);
+        let kept = session.html();
+        let kept_actions = &kept[..kept.find("<details class=demo>").unwrap()];
+        assert!(kept_actions.contains(">Pause<"));
+        assert!(kept_actions.contains(">Stop<"));
+        assert!(!kept.contains("id=badge>Idle"));
+        assert!(!permission_line(&kept).contains("paused"));
+        assert!(!permission_line(&kept).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().glance, Glance::Session);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn appearance_kept_follows_live_capture() {
+        let (mut session, directory) = panel("explore19-appearance-kept-live");
+        let port = 17583;
+        let local = Some("http://127.0.0.1:17583");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/appearance", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().appearance_demo, AppearanceDemo::Kept);
+        assert_eq!(session.view().happening, "Recording");
+        let kept = session.html();
+        assert!(kept.contains("id=badge>Capturing"));
+        assert!(kept.contains("Still writing to this session"));
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert_eq!(session.view().appearance_demo, AppearanceDemo::Kept);
+        let paused = session.html();
+        assert!(!paused.contains("id=badge>Capturing"));
+        assert!(!paused.contains("Still writing to this session"));
+        assert!(paused.contains("id=badge>Idle") || paused.contains("id=badge>Paused"));
+        session.command("stop", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert!(!session.view().live_capture());
+        let stopped = session.html();
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("Still writing to this session"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn appearance_copy_is_truthful() {
+        let (mut session, directory) = panel("explore19-appearance-copy");
+        let port = 17584;
+        let local = Some("http://127.0.0.1:17584");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/appearance", "q=stop", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().appearance_demo, AppearanceDemo::StopFocus);
+        let focused = session.html();
+        let focused_actions = &focused[..focused.find("<details class=demo>").unwrap()];
+        assert!(focused_actions.contains(">Stop<"));
+        assert!(focused_actions.contains(">Pause<"));
+        assert!(focused.contains("Keep capturing dismisses this notice"));
+        assert!(!permission_line(&focused).contains("paused"));
+        assert!(!permission_line(&focused).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/appearance", "q=stop", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().appearance_demo, AppearanceDemo::Idle);
+        assert!(!session.view().stop_completed);
+        let get = session.html();
+        assert!(!permission_line(&get).contains("paused"));
+        assert!(!permission_line(&get).contains("restored"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_vpn_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore19-vpn-mask");
+        let port = 17585;
+        let local = Some("http://127.0.0.1:17585");
+        session.command("vpn", "").unwrap();
+        assert_eq!(session.view().vpn_demo, VpnDemo::Idle);
+        assert_eq!(session.view().glance, Glance::Vpn);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("vpn", "more").unwrap();
+        assert_eq!(session.view().vpn_demo, VpnDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>vpn"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/vpn", "q=more", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().vpn_demo, VpnDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/vpn", "q=more", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().vpn_demo, VpnDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_vpn_learn_more_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore19-vpn-mutate");
+        let port = 17586;
+        let local = Some("http://127.0.0.1:17586");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/vpn", "q=more", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/vpn", "q=more", local, port),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().vpn_demo, VpnDemo::More);
+        let more = session.html();
+        assert!(more.contains("does not open real docs"));
+        assert!(more.contains("does not") && more.contains("change capture"));
+        let more_actions = &more[..more.find("<details class=demo>").unwrap()];
+        assert!(more_actions.contains(">Done<"));
+        assert!(!more_actions.contains("Learn more"));
+        assert!(!more_actions.contains("action=\"/help\""));
+        assert_eq!(more_actions.matches("class=primary").count(), 1);
+        session.command("vpn", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/vpn", "q=more", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().vpn_demo, VpnDemo::More);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_focus_assist_cannot_mask_recording() {
+        let (mut session, directory) = panel("explore19-focus-mask");
+        let port = 17587;
+        let local = Some("http://127.0.0.1:17587");
+        session.command("focusassist", "").unwrap();
+        assert_eq!(session.view().focus_assist_demo, FocusAssistDemo::Idle);
+        assert_eq!(session.view().glance, Glance::FocusAssist);
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        session.command("focusassist", "opened").unwrap();
+        assert_eq!(session.view().focus_assist_demo, FocusAssistDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        let masked = session.html();
+        assert!(masked.contains("id=surface>session"));
+        assert!(masked.contains("<form method=post action=\"/pause\">"));
+        assert!(masked.contains("<form method=post action=\"/stop\">"));
+        assert!(!masked.contains("id=surface>focusassist"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/focusassist", "q=opened", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().focus_assist_demo, FocusAssistDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/focusassist",
+                "q=opened",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().focus_assist_demo, FocusAssistDemo::Idle);
+        assert_eq!(session.view().happening, "Recording");
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn focus_assist_open_settings_is_navigation() {
+        let (mut session, directory) = panel("explore19-focus-nav");
+        let port = 17588;
+        let local = Some("http://127.0.0.1:17588");
+        session.command("enroll", "").unwrap();
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/focusassist", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/settings", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().glance, Glance::Settings);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().happening, "Idle");
+        assert!(!session.view().live_capture());
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn demo_focus_assist_cannot_mutate_capture() {
+        let (mut session, directory) = panel("explore19-focus-mutate");
+        let port = 17589;
+        let local = Some("http://127.0.0.1:17589");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/focusassist", "q=opened", evil, port),
+            html::Status::Forbidden
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/focusassist",
+                "q=opened",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert!(!session.view().live_capture());
+        assert_eq!(session.view().happening, "Idle");
+        assert_eq!(session.view().focus_assist_demo, FocusAssistDemo::Opened);
+        let opened = session.html();
+        assert!(opened.contains("does not write a focus or quiet-mode policy"));
+        session.command("focusassist", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(
+                &mut session,
+                "POST",
+                "/focusassist",
+                "q=opened",
+                local,
+                port
+            ),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_ne!(session.view().focus_assist_demo, FocusAssistDemo::Opened);
+        let live = session.html();
+        assert!(live.contains("<form method=post action=\"/pause\">"));
+        assert!(live.contains("<form method=post action=\"/stop\">"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn forget_device_post_only() {
+        let (mut session, directory) = panel("explore19-forget-post");
+        let port = 17590;
+        let local = Some("http://127.0.0.1:17590");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for origin in [None, evil, local] {
+            assert_eq!(
+                html::dispatch(&mut session, "GET", "/forgetdevice", "q=go", origin, port),
+                html::Status::Ok
+            );
+            assert_eq!(session.view().happening, "Recording");
+            assert!(!session.view().stop_completed);
+            assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+            assert!(!session.view().device_forgotten);
+        }
+        let shown = session.html();
+        assert!(shown.contains("id=surface>forgetdevice"));
+        assert!(shown.contains("<form method=post action=\"/pause\">"));
+        assert!(shown.contains("<form method=post action=\"/stop\">"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=go", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Confirm);
+        assert_eq!(session.view().happening, "Recording");
+        let confirm = session.html();
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Pause<"));
+        assert!(confirm_actions.contains(">Stop<"));
+        assert!(confirm_actions.contains("Forget &amp; stop"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_ne!(session.view().happening, "Recording");
+        assert!(session.view().stop_completed);
+        assert_eq!(
+            session.view().forget_device_demo,
+            ForgetDeviceDemo::Forgotten
+        );
+        assert!(session.view().device_forgotten);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn forget_device_cancel_until_confirmed() {
+        let (mut session, directory) = panel("explore19-forget-cancel");
+        let port = 17591;
+        let local = Some("http://127.0.0.1:17591");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Confirm);
+        let confirm = session.html();
+        assert!(confirm.contains("id=badge>Confirm"));
+        assert!(confirm.contains("Owner list"));
+        assert!(
+            confirm.contains("Requested ≠ confirmed")
+                || confirm.contains("Requested &ne; confirmed")
+        );
+        let confirm_actions = &confirm[..confirm.find("<details class=demo>").unwrap()];
+        assert!(confirm_actions.contains(">Forget<"));
+        assert!(confirm_actions.contains(">Cancel<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+        assert!(!session.view().device_forgotten);
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/forgetdevice", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().forget_device_demo,
+            ForgetDeviceDemo::Forgotten
+        );
+        assert!(session.view().device_forgotten);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn forget_device_preserves_journal_and_enroll() {
+        let (mut session, directory) = panel("explore19-forget-enroll");
+        let port = 17592;
+        let local = Some("http://127.0.0.1:17592");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let path = session.view().journal_path.to_string();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=ask", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/forgetdevice", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            session.view().forget_device_demo,
+            ForgetDeviceDemo::Forgotten
+        );
+        assert!(session.view().device_forgotten);
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(!session.view().forgotten);
+        assert!(session.view().journal_available);
+        assert_eq!(session.view().journal_path, path);
+        session.command("inspect", CANARY).unwrap();
+        assert!(!session.view().hits.is_empty());
+        let forgotten = session.html();
+        assert!(forgotten.contains("Device list"));
+        assert!(forgotten.contains("Forgotten"));
+        assert!(forgotten.contains("Journal"));
+        assert!(forgotten.contains("Stays"));
+        assert!(forgotten.contains("Enroll"));
+        assert!(!forgotten.contains("Forget forever"));
+        assert!(!forgotten.contains("wiped"));
+        assert!(!forgotten.contains("Wipe local data"));
+        assert!(!forgotten.contains("Unenroll Notes"));
+        assert!(!forgotten.contains("Sign out"));
+        session.command("home", "").unwrap();
+        session.command("context", "").unwrap();
+        let context = session.html();
+        assert!(context.contains("id=journal-rows") || context.contains(CANARY));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn forget_device_form_body_ask() {
+        let (mut session, directory) = panel("explore19-forget-body");
+        let port = 17593;
+        let local = Some("http://127.0.0.1:17593");
+        let evil = Some("https://evil.example");
+        let head = concat!(
+            "POST /forgetdevice HTTP/1.1\r\n",
+            "Origin: http://127.0.0.1:17593\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Length: 6\r\n",
+            "\r\n",
+        );
+        let req = html::read_chunks(&[head.as_bytes(), b"q=ask"]);
+        let (method, route, query) = html::routed_request(&req);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
+        assert_eq!(
+            html::dispatch(&mut session, method, route, &query, local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Confirm);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn get_explore19_cannot_stop_recording() {
+        let (mut session, directory) = panel("explore19-get-stop");
+        let port = 17594;
+        let local = Some("http://127.0.0.1:17594");
+        let evil = Some("https://evil.example");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        for route in ["/appearance", "/vpn", "/focusassist", "/forgetdevice"] {
+            for origin in [None, evil, local] {
+                assert_eq!(
+                    html::dispatch(&mut session, "GET", route, "q=go", origin, port),
+                    html::Status::Ok,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+                assert_eq!(
+                    session.view().forget_device_demo,
+                    ForgetDeviceDemo::Request,
+                    "{route}"
+                );
+                assert!(!session.view().device_forgotten, "{route}");
+            }
+            for origin in [None, evil] {
+                assert_eq!(
+                    html::dispatch(&mut session, "POST", route, "q=go", origin, port),
+                    html::Status::Forbidden,
+                    "{route}"
+                );
+                assert_eq!(session.view().happening, "Recording", "{route}");
+                assert!(!session.view().stop_completed, "{route}");
+            }
+        }
+        assert_eq!(session.view().appearance_demo, AppearanceDemo::Idle);
+        assert_eq!(session.view().vpn_demo, VpnDemo::Idle);
+        assert_eq!(session.view().focus_assist_demo, FocusAssistDemo::Idle);
+        assert_eq!(session.view().forget_device_demo, ForgetDeviceDemo::Request);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
