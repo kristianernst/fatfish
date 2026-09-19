@@ -5,10 +5,11 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use super::{
-    A11yDemo, AboutDemo, AccountDemo, BackupDemo, ContactDemo, DeniedDemo, DiagnosticsDemo,
-    DiskDemo, ExportDemo, FailedDemo, FeedbackDemo, Glance, HelpDemo, HistoryDemo, JournalDemo,
-    MigrateDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo, SearchDemo,
-    ShortcutsDemo, SyncDemo, UpdateDemo, View, WelcomeDemo, WhatsNewDemo,
+    A11yDemo, AboutDemo, AccountDemo, BackupDemo, ContactDemo, CrashDemo, DeniedDemo,
+    DiagnosticsDemo, DiskDemo, ExportDemo, FailedDemo, FeedbackDemo, Glance, HelpDemo, HistoryDemo,
+    JournalDemo, MigrateDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
+    ReconnectDemo, SearchDemo, ShortcutsDemo, SignOutDemo, SyncDemo, UpdateDemo, View, WelcomeDemo,
+    WhatsNewDemo,
 };
 
 const CSS: &str = "
@@ -73,6 +74,8 @@ button:disabled{opacity:.45}
 .sw.on{background:var(--primary)}
 .sw i{position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--muted)}
 .sw.on i{left:18px;background:var(--on-primary)}
+.pulse{display:inline-block;width:6px;height:6px;margin:20px 0 0;border-radius:50%;background:var(--primary);animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
 .strip{display:flex;align-items:center;gap:10px;margin:20px 0 0;font:600 12px/16px inherit}
 .strip .when{margin-left:auto;color:var(--muted);font:12px/16px inherit}
 .toast{width:380px;margin:0 16px 12px;padding:12px 16px;background:var(--plate);border:1px solid var(--border);border-radius:14px;display:flex;align-items:flex-start;gap:10px}
@@ -195,6 +198,10 @@ enum Screen {
     Pending,
     WhatsNew,
     Feedback,
+    Reconnect,
+    Crash,
+    SignOut,
+    Login,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -227,6 +234,15 @@ fn screen(view: &View<'_>) -> Screen {
     }
     if view.glance == Glance::Disk {
         return Screen::Disk;
+    }
+    if view.glance == Glance::Reconnect {
+        return Screen::Reconnect;
+    }
+    if view.glance == Glance::Crash {
+        return Screen::Crash;
+    }
+    if view.glance == Glance::SignOut {
+        return Screen::SignOut;
     }
     if view.closed || view.live_capture() {
         return Screen::Session;
@@ -269,6 +285,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Pending => Screen::Pending,
         Glance::WhatsNew => Screen::WhatsNew,
         Glance::Feedback => Screen::Feedback,
+        Glance::Reconnect => Screen::Reconnect,
+        Glance::Crash => Screen::Crash,
+        Glance::SignOut => Screen::SignOut,
+        Glance::Login => Screen::Login,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -393,6 +413,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Pending => pending_plate(view),
         Screen::WhatsNew => whatsnew_plate(view),
         Screen::Feedback => feedback_plate(view),
+        Screen::Reconnect => reconnect_plate(view),
+        Screen::Crash => crash_plate(view),
+        Screen::SignOut => signout_plate(view),
+        Screen::Login => login_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -1065,6 +1089,134 @@ fn feedback_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'stati
     }
 }
 
+fn reconnect_kind(view: &View<'_>) -> ReconnectDemo {
+    if view.reconnect_demo == ReconnectDemo::Restored {
+        ReconnectDemo::Restored
+    } else if view.live_capture() {
+        ReconnectDemo::Recording
+    } else {
+        view.reconnect_demo
+    }
+}
+
+fn reconnect_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match reconnect_kind(view) {
+        ReconnectDemo::Recording => (
+            "Reconnecting",
+            "Recording",
+            Tone::Warn,
+            "Network blip while Notes is writing. Waiting to reconnect…",
+        ),
+        ReconnectDemo::Restored => (
+            "Reconnecting",
+            "Connected",
+            Tone::Ok,
+            "Link restored. Capture continues if it was live.",
+        ),
+        ReconnectDemo::Waiting => (
+            "Reconnecting",
+            "Waiting",
+            Tone::Muted,
+            "Brief network interruption. Trying again…",
+        ),
+    }
+}
+
+fn crash_kind(view: &View<'_>) -> CrashDemo {
+    if view.live_capture() {
+        match view.crash_demo {
+            CrashDemo::Started => CrashDemo::Started,
+            _ => CrashDemo::Resumed,
+        }
+    } else {
+        view.crash_demo
+    }
+}
+
+fn crash_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match crash_kind(view) {
+        CrashDemo::Resumed => (
+            "Crash recovered",
+            "Recording",
+            Tone::Ok,
+            "Last session restored. Pause and Stop stay available.",
+        ),
+        CrashDemo::Started => (
+            "Crash recovered",
+            "Recording",
+            Tone::Ok,
+            "New session started. Earlier crash snapshot was left alone.",
+        ),
+        CrashDemo::DiscardConfirm => (
+            "Crash recovered",
+            "Confirm discard",
+            Tone::Danger,
+            "Discard the recoverable session? Requested ≠ confirmed. This cannot be undone.",
+        ),
+        CrashDemo::Discarded => (
+            "Crash recovered",
+            "Discarded",
+            Tone::Muted,
+            "Recoverable session cleared. Owner is idle. Journal and enroll stay.",
+        ),
+        CrashDemo::Offer => (
+            "Crash recovered",
+            "Recoverable",
+            Tone::Warn,
+            "Owner quit unexpectedly. Last session can be restored.",
+        ),
+    }
+}
+
+fn signout_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.signout_demo == SignOutDemo::SigningOut && !view.live_capture() {
+        (
+            "Sign out",
+            "Signing out…",
+            Tone::Muted,
+            "Leaving this account on this device…",
+        )
+    } else if view.signout_demo == SignOutDemo::SignedOut && !view.live_capture() {
+        (
+            "Sign out",
+            "Signed out",
+            Tone::Muted,
+            "Left this account on this device. Local journal stays until you clear it.",
+        )
+    } else if view.live_capture() {
+        (
+            "Sign out",
+            "Recording",
+            Tone::Warn,
+            "Sign out stops capture first, then leaves this account.",
+        )
+    } else {
+        (
+            "Sign out",
+            "Confirm",
+            Tone::Danger,
+            "Leave this account on this device? Local journal stays until you clear it.",
+        )
+    }
+}
+
+fn login_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    (
+        "Open at login",
+        if view.login_saved {
+            "Saved · Demo"
+        } else {
+            "Demo"
+        },
+        if view.login_saved {
+            Tone::Ok
+        } else {
+            Tone::Muted
+        },
+        "Start Owner when you sign in to this computer. Demo prefs only — no live login-item write.",
+    )
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -1459,6 +1611,41 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
         }
         Screen::Feedback => {
             feedback_body(page);
+            return;
+        }
+        Screen::Reconnect => {
+            if reconnect_kind(view) != ReconnectDemo::Restored {
+                page.push_str("<div class=pulse aria-hidden=true></div>");
+            }
+            return;
+        }
+        Screen::Crash => {
+            kv(page, "Journal", "Stays unless you Forget");
+            kv(page, "Enroll", "Unchanged");
+            return;
+        }
+        Screen::SignOut => {
+            if view.live_capture() && view.signout_demo != SignOutDemo::SigningOut {
+                page.push_str(
+                    "<p class=line>Recording active · capture stops before sign out.</p>",
+                );
+            }
+            kv(page, "Journal", "Stays until clear / Forget");
+            kv(page, "Account", "This device");
+            return;
+        }
+        Screen::Login => {
+            page.push_str("<div class=pref><span><b>Launch Owner at login</b><small>Applies on next sign-in · Demo</small></span>");
+            switch(
+                page,
+                if view.login_on {
+                    "/login?q=off"
+                } else {
+                    "/login?q=on"
+                },
+                view.login_on,
+            );
+            page.push_str("</div>");
             return;
         }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
@@ -1908,6 +2095,51 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
             }
             paused_stop(view, page);
         }
+        Screen::Reconnect => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match reconnect_kind(view) {
+                ReconnectDemo::Restored => action(page, "/session", "Done", true, "quiet"),
+                _ => action(page, "/reconnect?q=go", "Dismiss", true, "quiet"),
+            }
+        }
+        Screen::Crash => match crash_kind(view) {
+            CrashDemo::Resumed | CrashDemo::Started => {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            CrashDemo::DiscardConfirm => {
+                action(page, "/crash?q=go", "Discard", true, "danger");
+                action(page, "/crash", "Cancel", true, "quiet");
+            }
+            CrashDemo::Discarded => action(page, "/home", "Done", true, "quiet"),
+            CrashDemo::Offer => {
+                action(page, "/crash?q=resume", "Resume", true, "primary");
+                action(page, "/crash?q=again", "Start again", true, "quiet");
+                action(page, "/crash?q=discard", "Discard", true, "quiet");
+            }
+        },
+        Screen::SignOut => {
+            if view.signout_demo == SignOutDemo::SigningOut && !view.live_capture() {
+                action(page, "/signout?q=go", "Waiting…", false, "quiet");
+            } else if view.signout_demo == SignOutDemo::SignedOut && !view.live_capture() {
+                action(page, "/home", "Done", true, "quiet");
+            } else if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                action(page, "/signout?q=go", "Sign out &amp; stop", true, "danger");
+                action(page, "/session", "Cancel", true, "quiet");
+            } else {
+                action(page, "/signout?q=go", "Sign out", true, "danger");
+                action(page, "/home", "Cancel", true, "quiet");
+            }
+        }
+        Screen::Login => {
+            action(page, "/login?q=done", "Done", true, "primary");
+            paused_stop(view, page);
+        }
         Screen::Sources => {
             if enrolled {
                 action(page, "/start", "Start capture", true, "primary");
@@ -2045,6 +2277,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/pending", "Enroll pending", true, "");
             action(page, "/whatsnew", "What's new", true, "");
             action(page, "/feedback", "Send feedback", true, "");
+            action(page, "/reconnect", "Reconnecting", !view.closed, "");
+            action(page, "/crash", "Crash recovered", !view.closed, "");
+            action(page, "/signout", "Sign out", !view.closed, "");
+            action(page, "/login", "Open at login Demo", true, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -2081,6 +2317,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Pending
         | Screen::WhatsNew
         | Screen::Feedback
+        | Screen::Reconnect
+        | Screen::Crash
+        | Screen::SignOut
+        | Screen::Login
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -2248,6 +2488,33 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/feedback", "Compose", true, "");
                     action(page, "/feedback?q=sent", "Sent", true, "");
                 }
+                Screen::Reconnect => {
+                    if !view.live_capture() {
+                        action(page, "/reconnect", "Idle blip", true, "");
+                    }
+                    action(page, "/reconnect?q=live", "Recording", true, "");
+                    action(page, "/reconnect?q=restored", "Restored", true, "");
+                }
+                Screen::Crash => {
+                    if !view.live_capture() {
+                        action(page, "/crash", "Offer", true, "");
+                        action(page, "/crash?q=discard", "Discard confirm", true, "");
+                    }
+                    action(page, "/crash?q=resumed", "Resumed", true, "");
+                    action(page, "/crash?q=started", "Started again", true, "");
+                }
+                Screen::SignOut => {
+                    if !view.live_capture() {
+                        action(page, "/signout", "Idle", true, "");
+                        action(page, "/signout?q=signing", "Signing out…", true, "");
+                    }
+                    action(page, "/signout", "Recording", true, "");
+                }
+                Screen::Login => {
+                    action(page, "/login?q=off", "Off", true, "");
+                    action(page, "/login?q=on", "On", true, "");
+                    action(page, "/login?q=done", "Saved", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -2380,6 +2647,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Pending => "pending",
         Screen::WhatsNew => "whatsnew",
         Screen::Feedback => "feedback",
+        Screen::Reconnect => "reconnect",
+        Screen::Crash => "crash",
+        Screen::SignOut => "signout",
+        Screen::Login => "login",
     });
     page.push_str("</span>");
 }
@@ -3157,6 +3428,10 @@ pub(crate) fn dispatch(
             | "/pending"
             | "/whatsnew"
             | "/feedback"
+            | "/reconnect"
+            | "/crash"
+            | "/signout"
+            | "/login"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -3193,12 +3468,23 @@ fn form_q(query: &str) -> String {
 fn execute_on_go(route: &str) -> bool {
     matches!(
         route,
-        "/cache" | "/restart" | "/backup" | "/disk" | "/interrupt" | "/unenroll"
+        "/cache"
+            | "/restart"
+            | "/backup"
+            | "/disk"
+            | "/interrupt"
+            | "/unenroll"
+            | "/crash"
+            | "/signout"
     )
 }
 
 fn execute_on_get(route: &str) -> bool {
-    execute_on_go(route) || matches!(route, "/failed" | "/pending" | "/whatsnew" | "/feedback")
+    execute_on_go(route)
+        || matches!(
+            route,
+            "/failed" | "/pending" | "/whatsnew" | "/feedback" | "/reconnect" | "/login"
+        )
 }
 
 fn routed_arg(method: &str, route: &str, query: &str) -> String {
@@ -3237,6 +3523,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/pending"
             | "/whatsnew"
             | "/feedback"
+            | "/reconnect"
+            | "/crash"
+            | "/signout"
+            | "/login"
     ) {
         return String::new();
     }
@@ -3340,5 +3630,21 @@ mod tests {
         assert_eq!(routed_arg("POST", "/pending", "q=confirmed"), "confirmed");
         assert_eq!(routed_arg("POST", "/whatsnew", "q=dismissed"), "dismissed");
         assert_eq!(routed_arg("POST", "/feedback", "q=sent"), "sent");
+        assert_eq!(routed_arg("GET", "/reconnect", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/crash", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/signout", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/login", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/login", "q=on"), "");
+        assert_eq!(routed_arg("GET", "/crash", "q=resume"), "");
+        assert_eq!(routed_arg("GET", "/crash", "q=resumed"), "");
+        assert_eq!(routed_arg("GET", "/crash", "q=started"), "");
+        assert_eq!(routed_arg("POST", "/reconnect", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/crash", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/signout", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/login", "q=on"), "on");
+        assert_eq!(routed_arg("POST", "/crash", "q=resume"), "resume");
+        assert_eq!(routed_arg("POST", "/crash", "q=again"), "again");
+        assert_eq!(routed_arg("POST", "/crash", "q=resumed"), "resumed");
+        assert_eq!(routed_arg("POST", "/crash", "q=started"), "started");
     }
 }
