@@ -1751,12 +1751,12 @@ impl OwnerPanel {
                     self.glance = Glance::Wipe;
                     return Ok(());
                 }
-                if let Some(controls) = self.controls.as_mut() {
-                    if let Err(reason) = controls.forget_enrolled_source() {
-                        self.wipe_demo = WipeDemo::Confirm;
-                        self.glance = Glance::Wipe;
-                        return self.fail_owned(reason);
-                    }
+                if let Some(controls) = self.controls.as_mut()
+                    && let Err(reason) = controls.forget_enrolled_source()
+                {
+                    self.wipe_demo = WipeDemo::Confirm;
+                    self.glance = Glance::Wipe;
+                    return self.fail_owned(reason);
                 }
                 self.hits.clear();
                 self.forgotten = true;
