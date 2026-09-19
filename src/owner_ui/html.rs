@@ -9,12 +9,13 @@ use super::{
     ClearRecentDemo, ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo, DeviceBusyDemo,
     DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo,
     ExportFailedDemo, ExtDisplayDemo, FailedDemo, FeedbackDemo, FocusAssistDemo, ForgetDeviceDemo,
-    Glance, HelpDemo, HistoryDemo, JournalDemo, LanguageDemo, LocaleDemo, LockedDemo,
+    Glance, HelpDemo, HistoryDemo, HotspotDemo, JournalDemo, LanguageDemo, LocaleDemo, LockedDemo,
     LowMemoryDemo, MeteredDemo, MicDemo, MigrateDemo, MoveDemo, NotifyDemo, OfflineKind,
-    PauseAllDemo, PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RemoveEnrollDemo, RenameDemo,
-    ResetSettingsDemo, ScaleDemo, ScreenSharingDemo, SearchDemo, ShareDemo, ShortcutsDemo,
-    SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo, TimezoneDemo, UpdateDemo,
-    UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo, WipeDemo,
+    OrientationDemo, PauseAllDemo, PendingDemo, PrinterDemo, PrivacyDemo, RateDemo, ReconnectDemo,
+    RemoveEnrollDemo, RenameDemo, ResetSettingsDemo, ResumeAllDemo, ScaleDemo, ScreenSharingDemo,
+    SearchDemo, ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo,
+    ThermalDemo, TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo,
+    WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -248,6 +249,10 @@ enum Screen {
     Bluetooth,
     ExtDisplay,
     PauseAll,
+    Orientation,
+    Printer,
+    Hotspot,
+    ResumeAll,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -350,6 +355,12 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::PauseAll {
         return Screen::PauseAll;
     }
+    if view.glance == Glance::Orientation {
+        return Screen::Orientation;
+    }
+    if view.glance == Glance::ResumeAll {
+        return Screen::ResumeAll;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -431,6 +442,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Bluetooth => Screen::Bluetooth,
         Glance::ExtDisplay => Screen::ExtDisplay,
         Glance::PauseAll => Screen::PauseAll,
+        Glance::Orientation => Screen::Orientation,
+        Glance::Printer => Screen::Printer,
+        Glance::Hotspot => Screen::Hotspot,
+        Glance::ResumeAll => Screen::ResumeAll,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -595,6 +610,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::Bluetooth => bluetooth_plate(view),
         Screen::ExtDisplay => ext_display_plate(view),
         Screen::PauseAll => pause_all_plate(view),
+        Screen::Orientation => orientation_plate(view),
+        Screen::Printer => printer_plate(view),
+        Screen::Hotspot => hotspot_plate(view),
+        Screen::ResumeAll => resume_all_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -2379,6 +2398,124 @@ fn pause_all_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'stat
     }
 }
 
+fn orientation_kind(view: &View<'_>) -> OrientationDemo {
+    if view.orientation_demo == OrientationDemo::Kept && view.live_capture() {
+        OrientationDemo::Kept
+    } else if view.live_capture() && view.orientation_demo == OrientationDemo::StopFocus {
+        OrientationDemo::StopFocus
+    } else if view.live_capture() {
+        OrientationDemo::Recording
+    } else {
+        OrientationDemo::Idle
+    }
+}
+
+fn orientation_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match orientation_kind(view) {
+        OrientationDemo::StopFocus => (
+            "Orientation changed",
+            "Recording",
+            Tone::Warn,
+            "Orientation jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        OrientationDemo::Recording => (
+            "Orientation changed",
+            "Recording",
+            Tone::Warn,
+            "Screen orientation or rotation changed mid-session. Layout may look off until restart. Pause and Stop stay available.",
+        ),
+        OrientationDemo::Kept => (
+            "Orientation changed",
+            "Capturing",
+            Tone::Ok,
+            "Orientation change noted. Still writing to this session — layout may look off until restart.",
+        ),
+        OrientationDemo::Idle => (
+            "Orientation changed",
+            "Idle",
+            Tone::Muted,
+            "Screen orientation or rotation changed. Some layout may look off until you restart fatfish Owner.",
+        ),
+    }
+}
+
+fn printer_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.printer_demo == PrinterDemo::Printed {
+        (
+            "Printer available",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample print path shown. This Demo does not print, write a spool, or change capture.",
+        )
+    } else {
+        (
+            "Printer available",
+            "Demo",
+            Tone::Warn,
+            "A printer appears discovered on the network. Print sample is Demo presentation only — nothing is written.",
+        )
+    }
+}
+
+fn hotspot_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.hotspot_demo == HotspotDemo::Opened {
+        (
+            "Hotspot active",
+            "Info · Demo",
+            Tone::Ok,
+            "Sample open-network path shown. This Demo does not change hotspot, tether, or capture.",
+        )
+    } else {
+        (
+            "Hotspot active",
+            "Demo",
+            Tone::Warn,
+            "A personal hotspot or tether appears active. Open network is navigation fiction only — nothing is written.",
+        )
+    }
+}
+
+fn resume_all_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.resume_all_demo == ResumeAllDemo::Resumed && view.live_capture() {
+        if view.start_unacked {
+            return (
+                "Resume all",
+                "Recording",
+                Tone::Warn,
+                "Resume requested. Waiting for ack. Enroll stays.",
+            );
+        }
+        return (
+            "Resume all",
+            "Recording",
+            Tone::Ok,
+            "All paused capture sessions are recording. Enroll is unchanged.",
+        );
+    }
+    if view.resume_all_demo == ResumeAllDemo::Confirm && !view.live_capture() {
+        (
+            "Resume all",
+            "Confirm",
+            Tone::Danger,
+            "Resume all paused capture sessions? Resumes capture only — enroll is not changed.",
+        )
+    } else if view.live_capture() {
+        (
+            "Resume all",
+            "Recording",
+            Tone::Warn,
+            "Resume all will resume every paused capture session. This session is already recording. Pause and Stop stay available.",
+        )
+    } else {
+        (
+            "Resume all",
+            "Request",
+            Tone::Muted,
+            "Resume all paused capture sessions in fatfish Owner. Capture only — enroll stays.",
+        )
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -2996,6 +3133,25 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             );
             kv(page, "Enroll", "Stays");
             kv(page, "Journal", "Stays");
+            return;
+        }
+        Screen::Orientation => return,
+        Screen::Printer => return,
+        Screen::Hotspot => return,
+        Screen::ResumeAll => {
+            let resumed = view.resume_all_demo == ResumeAllDemo::Resumed && view.live_capture();
+            kv(
+                page,
+                "Capture",
+                if resumed {
+                    "Recording"
+                } else if view.resume_all_demo == ResumeAllDemo::Resumed {
+                    "Resuming"
+                } else {
+                    "Resumes on confirm"
+                },
+            );
+            kv(page, "Enroll", "Stays");
             return;
         }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
@@ -4081,6 +4237,76 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::Orientation => {
+            if view.live_capture() {
+                if orientation_kind(view) == OrientationDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match orientation_kind(view) {
+                OrientationDemo::Recording | OrientationDemo::StopFocus => {
+                    action(page, "/orientation?q=go", "Keep capturing", true, "quiet");
+                    action(page, "/session", "Dismiss", true, "quiet");
+                }
+                OrientationDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                OrientationDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
+        Screen::Printer => {
+            if view.printer_demo == PrinterDemo::Printed {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/printer?q=printed", "Print sample", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::Hotspot => {
+            if view.hotspot_demo == HotspotDemo::Opened {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(page, "/settings", "Open network", true, "quiet");
+            }
+            paused_stop(view, page);
+        }
+        Screen::ResumeAll => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.resume_all_demo {
+                ResumeAllDemo::Resumed if view.live_capture() => {
+                    action(page, "/session", "Done", true, "quiet")
+                }
+                ResumeAllDemo::Resumed => {
+                    action(page, "/resumeall?q=ask", "Resume all", true, "primary");
+                    action(page, "/home", "Cancel", true, "quiet");
+                }
+                ResumeAllDemo::Confirm if !view.live_capture() => {
+                    action(page, "/resumeall?q=go", "Resume all", true, "danger");
+                    action(page, "/resumeall", "Cancel", true, "quiet");
+                }
+                ResumeAllDemo::Confirm | ResumeAllDemo::Request => {
+                    action(page, "/resumeall?q=ask", "Resume all", true, "primary");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::Metered => {
             if view.metered_demo == MeteredDemo::Anyway {
                 action(page, "/home", "Done", true, "primary");
@@ -4325,6 +4551,16 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/bluetooth", "Bluetooth audio Demo", true, "");
             action(page, "/extdisplay", "External display Demo", true, "");
             action(page, "/pauseall", "Pause all", !view.closed, "");
+            action(
+                page,
+                "/orientation",
+                "Orientation changed",
+                !view.closed,
+                "",
+            );
+            action(page, "/printer", "Printer available Demo", true, "");
+            action(page, "/hotspot", "Hotspot active Demo", true, "");
+            action(page, "/resumeall", "Resume all", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -4401,6 +4637,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::Bluetooth
         | Screen::ExtDisplay
         | Screen::PauseAll
+        | Screen::Orientation
+        | Screen::Printer
+        | Screen::Hotspot
+        | Screen::ResumeAll
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -4811,6 +5051,29 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     }
                     action(page, "/pauseall", "Recording", true, "");
                 }
+                Screen::Orientation => {
+                    if !view.live_capture() {
+                        action(page, "/orientation", "Idle", true, "");
+                    }
+                    action(page, "/orientation?q=live", "Recording", true, "");
+                    action(page, "/orientation?q=stop", "Stop-focused", true, "");
+                    action(page, "/orientation?q=kept", "Kept", true, "");
+                }
+                Screen::Printer => {
+                    action(page, "/printer", "Idle", true, "");
+                    action(page, "/printer?q=printed", "Print sample", true, "");
+                }
+                Screen::Hotspot => {
+                    action(page, "/hotspot", "Idle", true, "");
+                    action(page, "/hotspot?q=opened", "Opened", true, "");
+                }
+                Screen::ResumeAll => {
+                    if !view.live_capture() {
+                        action(page, "/resumeall", "Request", true, "");
+                        action(page, "/resumeall?q=ask", "Confirm", true, "");
+                    }
+                    action(page, "/resumeall", "Recording", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -4983,6 +5246,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::Bluetooth => "bluetooth",
         Screen::ExtDisplay => "extdisplay",
         Screen::PauseAll => "pauseall",
+        Screen::Orientation => "orientation",
+        Screen::Printer => "printer",
+        Screen::Hotspot => "hotspot",
+        Screen::ResumeAll => "resumeall",
     });
     page.push_str("</span>");
 }
@@ -5800,6 +6067,10 @@ pub(crate) fn dispatch(
             | "/bluetooth"
             | "/extdisplay"
             | "/pauseall"
+            | "/orientation"
+            | "/printer"
+            | "/hotspot"
+            | "/resumeall"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -5947,6 +6218,7 @@ fn execute_on_go(route: &str) -> bool {
             | "/forgetdevice"
             | "/removeenroll"
             | "/pauseall"
+            | "/resumeall"
     )
 }
 
@@ -5993,6 +6265,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/bluetooth"
                 | "/extdisplay"
                 | "/pauseall"
+                | "/orientation"
+                | "/printer"
+                | "/hotspot"
+                | "/resumeall"
         )
 }
 
@@ -6072,6 +6348,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/bluetooth"
             | "/extdisplay"
             | "/pauseall"
+            | "/orientation"
+            | "/printer"
+            | "/hotspot"
+            | "/resumeall"
     ) {
         return String::new();
     }
@@ -6325,6 +6605,24 @@ mod tests {
         assert_eq!(routed_arg("POST", "/extdisplay", "q=arranged"), "arranged");
         assert_eq!(routed_arg("POST", "/pauseall", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/pauseall", "q=ask"), "ask");
+        assert_eq!(routed_arg("GET", "/orientation", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/orientation", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/orientation", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/printer", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/printer", "q=printed"), "");
+        assert_eq!(routed_arg("GET", "/hotspot", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/hotspot", "q=opened"), "");
+        assert_eq!(routed_arg("GET", "/resumeall", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/resumeall", "q=ask"), "");
+        assert_eq!(routed_arg("GET", "/resumeall", "q=resume"), "");
+        assert_eq!(routed_arg("GET", "/resumeall", "q=again"), "");
+        assert_eq!(routed_arg("POST", "/orientation", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/printer", "q=printed"), "printed");
+        assert_eq!(routed_arg("POST", "/hotspot", "q=opened"), "opened");
+        assert_eq!(routed_arg("POST", "/resumeall", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/resumeall", "q=ask"), "ask");
+        assert_eq!(routed_arg("POST", "/resumeall", "q=resume"), "resume");
+        assert_eq!(routed_arg("POST", "/resumeall", "q=again"), "again");
     }
 
     #[test]
