@@ -321,6 +321,10 @@ impl OwnerControls {
         self.runtime.sink_mut().forget(&Forget::All, || Ok(()))
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        self.runtime.sink().directory()
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_storage_fault(&mut self, point: &'static str) {
         self.runtime.sink_mut().inject_storage_fault(point);

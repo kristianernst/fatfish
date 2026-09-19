@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use super::{
     A11yDemo, AboutDemo, AccountDemo, ArchiveDemo, BackupDemo, ContactDemo, CrashDemo, DeniedDemo,
-    DiagnosticsDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo, FailedDemo, FeedbackDemo,
-    Glance, HelpDemo, HistoryDemo, JournalDemo, MicDemo, MigrateDemo, NotifyDemo, OfflineKind,
-    PendingDemo, PrivacyDemo, RateDemo, ReconnectDemo, RenameDemo, SearchDemo, ShareDemo,
-    ShortcutsDemo, SignOutDemo, SuspendDemo, SyncDemo, ThermalDemo, UpdateDemo, UpdateInstallDemo,
-    View, WelcomeDemo, WhatsNewDemo, WipeDemo,
+    DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo, ExportDoneDemo,
+    FailedDemo, FeedbackDemo, Glance, HelpDemo, HistoryDemo, JournalDemo, LockedDemo, MicDemo,
+    MigrateDemo, MoveDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
+    ReconnectDemo, RenameDemo, SearchDemo, ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo,
+    SuspendDemo, SyncDemo, ThermalDemo, UpdateDemo, UpdateInstallDemo, View, WelcomeDemo,
+    WhatsNewDemo, WipeDemo,
 };
 
 const CSS: &str = "
@@ -90,6 +91,7 @@ kbd{display:inline-flex;min-width:1.5rem;justify-content:center;border:1px solid
 .field:disabled{opacity:.7}
 .bar{height:6px;margin:16px 0 0;border-radius:999px;background:var(--input);overflow:hidden}
 .bar i{display:block;height:100%;width:62%;border-radius:999px;background:var(--primary)}
+.report{margin:16px 0 0;padding:10px 12px;border-radius:12px;background:var(--input);font:11px/16px ui-monospace,Menlo,monospace;white-space:pre-wrap}
 ";
 
 const NOTES: &str = "<span class=note aria-hidden=true></span>";
@@ -219,6 +221,10 @@ enum Screen {
     UpdateInstall,
     Share,
     Archive,
+    Locked,
+    SourceGone,
+    DiagnosticsReport,
+    Move,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -282,6 +288,15 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::Archive {
         return Screen::Archive;
     }
+    if view.glance == Glance::Locked {
+        return Screen::Locked;
+    }
+    if view.glance == Glance::SourceGone {
+        return Screen::SourceGone;
+    }
+    if view.glance == Glance::Move {
+        return Screen::Move;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -339,6 +354,10 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::UpdateInstall => Screen::UpdateInstall,
         Glance::Share => Screen::Share,
         Glance::Archive => Screen::Archive,
+        Glance::Locked => Screen::Locked,
+        Glance::SourceGone => Screen::SourceGone,
+        Glance::DiagnosticsReport => Screen::DiagnosticsReport,
+        Glance::Move => Screen::Move,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -479,6 +498,10 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::UpdateInstall => update_install_plate(view),
         Screen::Share => share_plate(view),
         Screen::Archive => archive_plate(view),
+        Screen::Locked => locked_plate(view),
+        Screen::SourceGone => source_gone_plate(view),
+        Screen::DiagnosticsReport => diagnostics_report_plate(view),
+        Screen::Move => move_plate(view),
         Screen::Session => session_plate(view),
     }
 }
@@ -1585,6 +1608,128 @@ fn archive_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static
     }
 }
 
+fn locked_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.locked_demo {
+        LockedDemo::DiscardConfirm if !view.live_capture() => (
+            "Locked recovered",
+            "Confirm discard",
+            Tone::Danger,
+            "Discard this recoverable capture? Requested ≠ confirmed. Journal stays; enroll is unchanged.",
+        ),
+        LockedDemo::Discarded if !view.live_capture() => (
+            "Locked recovered",
+            "Discarded",
+            Tone::Muted,
+            "Recoverable capture cleared. Owner is idle — journal and enroll remain.",
+        ),
+        _ if view.happening == "Paused" => (
+            "Locked recovered",
+            "Paused",
+            Tone::Warn,
+            "Screen lock ended. Capture is paused.",
+        ),
+        _ if view.happening == "Recording" => (
+            "Locked recovered",
+            "Recording",
+            Tone::Ok,
+            match view.locked_demo {
+                LockedDemo::Again => "New session started. Earlier lock snapshot was left alone.",
+                LockedDemo::Resume => {
+                    "Capture resumed after unlock. Pause and Stop stay available."
+                }
+                _ => "Screen lock ended. Pause and Stop stay available.",
+            },
+        ),
+        _ => (
+            "Locked recovered",
+            "Recoverable",
+            Tone::Warn,
+            "Screen lock ended. Capture may need Resume to continue.",
+        ),
+    }
+}
+
+fn source_gone_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    if view.happening == "Paused" {
+        (
+            "Source unavailable",
+            "Paused",
+            Tone::Warn,
+            "Enrolled capture source is gone — window closed or app unavailable. Capture is paused.",
+        )
+    } else if view.live_capture() {
+        (
+            "Source unavailable",
+            "Recording",
+            Tone::Warn,
+            if view.source_gone_demo == SourceGoneDemo::StopFocus {
+                "Capture source missing mid-session. Stop ends capture; Open sources lets you pick another."
+            } else {
+                "Enrolled capture source is gone — window closed or app unavailable. Pause and Stop stay available."
+            },
+        )
+    } else {
+        (
+            "Source unavailable",
+            "Idle",
+            Tone::Muted,
+            "Enrolled capture source is unavailable. Open sources to choose a window or display.",
+        )
+    }
+}
+
+fn diagnostics_report_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.diagnostics_report_demo {
+        DiagnosticsReportDemo::Sent => (
+            "Diagnostics",
+            "Sent · Demo",
+            Tone::Ok,
+            "Sample report marked sent. This Demo does not upload or change capture.",
+        ),
+        DiagnosticsReportDemo::Copied => (
+            "Diagnostics",
+            "Copied · Demo",
+            Tone::Ok,
+            "Preview a sample diagnostics report. Send is fiction — nothing leaves this device.",
+        ),
+        DiagnosticsReportDemo::Idle => (
+            "Diagnostics",
+            "Demo",
+            Tone::Muted,
+            "Preview a sample diagnostics report. Send is fiction — nothing leaves this device.",
+        ),
+    }
+}
+
+fn move_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match view.move_demo {
+        MoveDemo::Moved if !view.live_capture() => (
+            "Move journal",
+            "Moved",
+            Tone::Ok,
+            "Move confirmed. Journal files only — enroll stays.",
+        ),
+        MoveDemo::Confirm if !view.live_capture() => (
+            "Move journal",
+            "Confirm",
+            Tone::Danger,
+            "Move journal storage? Requested ≠ confirmed. Files relocate; enroll is not revoked.",
+        ),
+        _ if view.live_capture() => (
+            "Move journal",
+            "Recording",
+            Tone::Warn,
+            "Moving stops capture, then relocates journal files. Enroll stays as-is.",
+        ),
+        _ => (
+            "Move journal",
+            "Request",
+            Tone::Muted,
+            "Relocate journal storage on this device. Moves journal files only — enroll stays.",
+        ),
+    }
+}
+
 fn journal_empty(view: &View<'_>) -> bool {
     match view.journal_demo {
         JournalDemo::Empty => true,
@@ -2102,6 +2247,17 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             return;
         }
         Screen::Archive => return,
+        Screen::Locked => return,
+        Screen::SourceGone => return,
+        Screen::DiagnosticsReport => {
+            page.push_str("<pre class=report>Owner diagnostics (sample)\nbuild: 0.4.2-demo\nplatform: linux\nsession: idle\nenroll: ok\njournal: ~/Documents/Owner/journal\nlast_error: none\nnote: fiction only — no upload</pre>");
+            return;
+        }
+        Screen::Move => {
+            kv(page, "Journal", &esc(view.journal_path));
+            kv(page, "Enroll", "Stays");
+            return;
+        }
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
         Screen::Session => {}
     }
@@ -2771,6 +2927,95 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 }
             }
         }
+        Screen::Locked => match view.locked_demo {
+            LockedDemo::DiscardConfirm if !view.live_capture() => {
+                action(page, "/locked?q=go", "Discard", true, "danger");
+                action(page, "/locked", "Cancel", true, "quiet");
+            }
+            LockedDemo::Discarded if !view.live_capture() => {
+                action(page, "/home", "Done", true, "quiet")
+            }
+            _ if view.live_capture() => {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            _ => {
+                action(page, "/locked?q=resume", "Resume", true, "primary");
+                action(page, "/locked?q=again", "Start again", true, "quiet");
+                action(page, "/locked?q=discard", "Discard", true, "quiet");
+            }
+        },
+        Screen::SourceGone => {
+            if view.live_capture() {
+                if view.source_gone_demo == SourceGoneDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+                action(page, "/sources", "Open sources", true, "quiet");
+                action(page, "/session", "Dismiss", true, "quiet");
+            } else {
+                action(page, "/sources", "Open sources", true, "primary");
+                action(page, "/home", "Dismiss", true, "quiet");
+            }
+        }
+        Screen::DiagnosticsReport => {
+            if view.diagnostics_report_demo == DiagnosticsReportDemo::Sent {
+                action(page, "/home", "Done", true, "primary");
+            } else {
+                action(page, "/home", "Dismiss", true, "primary");
+                action(
+                    page,
+                    "/diagnosticsdemo?q=copied",
+                    "Copy report",
+                    true,
+                    "quiet",
+                );
+                action(
+                    page,
+                    "/diagnosticsdemo?q=sent",
+                    "Send diagnostics",
+                    true,
+                    "quiet",
+                );
+            }
+            paused_stop(view, page);
+        }
+        Screen::Move => {
+            if view.live_capture() {
+                action(page, "/pause", "Pause", true, "primary");
+                action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+            }
+            match view.move_demo {
+                MoveDemo::Moved if !view.live_capture() => {
+                    action(page, "/home", "Done", true, "primary")
+                }
+                MoveDemo::Confirm => {
+                    if view.live_capture() {
+                        action(page, "/move?q=go", "Move &amp; stop", true, "danger");
+                    } else {
+                        action(page, "/move?q=go", "Move", true, "danger");
+                    }
+                    action(page, "/move", "Cancel", true, "quiet");
+                }
+                _ => {
+                    action(page, "/move?q=ask", "Move", true, "danger");
+                    action(
+                        page,
+                        if view.live_capture() {
+                            "/session"
+                        } else {
+                            "/home"
+                        },
+                        "Cancel",
+                        true,
+                        "quiet",
+                    );
+                }
+            }
+        }
         Screen::ExportDone => {
             action(page, "/home", "Done", true, "primary");
             paused_stop(view, page);
@@ -2928,6 +3173,16 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/updateinstall", "Update installing Demo", true, "");
             action(page, "/share", "Share link Demo", true, "");
             action(page, "/archive", "Archive session", !view.closed, "");
+            action(page, "/locked", "Locked recovered", !view.closed, "");
+            action(page, "/sourcegone", "Source unavailable", !view.closed, "");
+            action(
+                page,
+                "/diagnosticsdemo",
+                "Diagnostics report Demo",
+                true,
+                "",
+            );
+            action(page, "/move", "Move journal", !view.closed, "");
             action(page, "/offline", "Offline", true, "");
             page.push_str("<form method=get action=\"/get\"><button>Get fatfish</button></form>");
             action(page, "/quit", "Quit", !view.closed, "");
@@ -2980,6 +3235,10 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::UpdateInstall
         | Screen::Share
         | Screen::Archive
+        | Screen::Locked
+        | Screen::SourceGone
+        | Screen::DiagnosticsReport
+        | Screen::Move
         | Screen::Quit => {
             page.push_str("<details class=demo><summary>Demo</summary><div class=row>");
             match screen(view) {
@@ -3246,6 +3505,34 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/archive", "Recording", true, "");
                     action(page, "/archive?q=archived", "Archived", true, "");
                 }
+                Screen::Locked => {
+                    if !view.live_capture() {
+                        action(page, "/locked", "Offer", true, "");
+                        action(page, "/locked?q=discard", "Discard confirm", true, "");
+                    }
+                    action(page, "/locked?q=resume", "Resume", true, "");
+                    action(page, "/locked?q=again", "Start again", true, "");
+                }
+                Screen::SourceGone => {
+                    if !view.live_capture() {
+                        action(page, "/sourcegone", "Idle", true, "");
+                    }
+                    action(page, "/sourcegone", "Recording", true, "");
+                    action(page, "/sourcegone?q=stop", "Stop-focused", true, "");
+                }
+                Screen::DiagnosticsReport => {
+                    action(page, "/diagnosticsdemo", "Demo", true, "");
+                    action(page, "/diagnosticsdemo?q=copied", "Copied", true, "");
+                    action(page, "/diagnosticsdemo?q=sent", "Sent", true, "");
+                }
+                Screen::Move => {
+                    if !view.live_capture() {
+                        action(page, "/move", "Request", true, "");
+                        action(page, "/move?q=ask", "Confirm", true, "");
+                    }
+                    action(page, "/move", "Recording", true, "");
+                    action(page, "/move?q=moved", "Moved", true, "");
+                }
                 _ => {}
             }
             action(page, "/home", "Home", true, "");
@@ -3394,6 +3681,10 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::UpdateInstall => "updateinstall",
         Screen::Share => "share",
         Screen::Archive => "archive",
+        Screen::Locked => "locked",
+        Screen::SourceGone => "sourcegone",
+        Screen::DiagnosticsReport => "diagnosticsdemo",
+        Screen::Move => "move",
     });
     page.push_str("</span>");
 }
@@ -4183,6 +4474,10 @@ pub(crate) fn dispatch(
             | "/updateinstall"
             | "/share"
             | "/archive"
+            | "/locked"
+            | "/sourcegone"
+            | "/diagnosticsdemo"
+            | "/move"
     ) {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
@@ -4323,6 +4618,8 @@ fn execute_on_go(route: &str) -> bool {
             | "/wipe"
             | "/rename"
             | "/archive"
+            | "/locked"
+            | "/move"
     )
 }
 
@@ -4345,6 +4642,10 @@ fn execute_on_get(route: &str) -> bool {
                 | "/updateinstall"
                 | "/share"
                 | "/archive"
+                | "/locked"
+                | "/sourcegone"
+                | "/diagnosticsdemo"
+                | "/move"
         )
 }
 
@@ -4400,6 +4701,10 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/updateinstall"
             | "/share"
             | "/archive"
+            | "/locked"
+            | "/sourcegone"
+            | "/diagnosticsdemo"
+            | "/move"
     ) {
         return String::new();
     }
@@ -4562,6 +4867,22 @@ mod tests {
         assert_eq!(routed_arg("POST", "/share", "q=copied"), "copied");
         assert_eq!(routed_arg("POST", "/archive", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/archive", "q=ask"), "ask");
+        assert_eq!(routed_arg("GET", "/locked", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/locked", "q=resume"), "");
+        assert_eq!(routed_arg("GET", "/locked", "q=again"), "");
+        assert_eq!(routed_arg("GET", "/sourcegone", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/sourcegone", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/diagnosticsdemo", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/diagnosticsdemo", "q=sent"), "");
+        assert_eq!(routed_arg("GET", "/move", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/move", "q=ask"), "");
+        assert_eq!(routed_arg("POST", "/locked", "q=resume"), "resume");
+        assert_eq!(routed_arg("POST", "/locked", "q=again"), "again");
+        assert_eq!(routed_arg("POST", "/locked", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/sourcegone", "q=stop"), "stop");
+        assert_eq!(routed_arg("POST", "/diagnosticsdemo", "q=sent"), "sent");
+        assert_eq!(routed_arg("POST", "/move", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/move", "q=ask"), "ask");
     }
 
     #[test]
