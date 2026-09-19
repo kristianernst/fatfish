@@ -10802,7 +10802,14 @@ mod tests {
         assert!(masked.contains("<form method=post action=\"/stop\">"));
         assert!(!masked.contains("id=surface>screensharing"));
         assert_eq!(
-            html::dispatch(&mut session, "GET", "/screensharing", "q=opened", local, port),
+            html::dispatch(
+                &mut session,
+                "GET",
+                "/screensharing",
+                "q=opened",
+                local,
+                port
+            ),
             html::Status::Ok
         );
         assert_eq!(session.view().screen_sharing_demo, ScreenSharingDemo::Idle);

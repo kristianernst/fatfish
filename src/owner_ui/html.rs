@@ -13,7 +13,8 @@ use super::{
     MigrateDemo, MoveDemo, NotifyDemo, OfflineKind, PendingDemo, PrivacyDemo, RateDemo,
     ReconnectDemo, RemoveEnrollDemo, RenameDemo, ResetSettingsDemo, ScreenSharingDemo, SearchDemo,
     ShareDemo, ShortcutsDemo, SignOutDemo, SourceGoneDemo, SuspendDemo, SyncDemo, ThermalDemo,
-    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo, WipeDemo,
+    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo,
+    WipeDemo,
 };
 
 const CSS: &str = "
