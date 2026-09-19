@@ -318,13 +318,12 @@ impl OwnerControls {
 
     pub fn forget_enrolled_source(&mut self) -> Result<u64, String> {
         self.require_open()?;
-        self.runtime.sink_mut().forget(
-            &Forget::Source {
-                workspace: self.workspace.clone(),
-                source: self.source.clone(),
-            },
-            || Ok(()),
-        )
+        self.runtime.sink_mut().forget(&Forget::All, || Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_storage_fault(&mut self, point: &'static str) {
+        self.runtime.sink_mut().inject_storage_fault(point);
     }
 
     pub fn capture_text(&mut self, text: &str) -> Result<(), String> {
@@ -950,9 +949,80 @@ mod tests {
             Enrollment::Absent => panic!("expected present"),
         }
         assert_eq!(session.search(CANARY).unwrap().len(), 1);
-        assert_eq!(session.forget_enrolled_source().unwrap(), 1);
+        assert_eq!(session.search("other-canary").unwrap().len(), 1);
+        assert_eq!(session.forget_enrolled_source().unwrap(), 2);
+        assert!(session.search(CANARY).unwrap().is_empty());
         assert!(session.search("other-canary").unwrap().is_empty());
-        assert_eq!(session.search(CANARY).unwrap()[0].source_id, SOURCE);
+        assert!(matches!(
+            session.snapshot().enrollment,
+            Enrollment::Present { .. }
+        ));
+        drop(session);
+        drop(cleanup);
+    }
+
+    #[test]
+    fn forget_enrolled_source_clears_all_sources_and_keeps_enrollment() {
+        let (mut session, cleanup, _) = session("forget-all-sources");
+        session.enroll(BUNDLE_DEFAULT).unwrap();
+        session.start().unwrap();
+        session.capture_text(CANARY).unwrap();
+        session.enroll("com.other.app").unwrap();
+        session.start().unwrap();
+        session.capture_text("other-canary").unwrap();
+        match session.snapshot().enrollment {
+            Enrollment::Present {
+                grant_active: true,
+                bundle_id,
+                ..
+            } => assert_eq!(bundle_id, "com.other.app"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(session.forget_enrolled_source().unwrap(), 2);
+        assert!(session.search(CANARY).unwrap().is_empty());
+        assert!(session.search("other-canary").unwrap().is_empty());
+        assert!(session.inspect().unwrap().is_empty());
+        match session.snapshot().enrollment {
+            Enrollment::Present {
+                grant_active: true,
+                bundle_id,
+                ..
+            } => assert_eq!(bundle_id, "com.other.app"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            session.snapshot().journal,
+            JournalAvailability::Available {
+                observations: 0,
+                ..
+            }
+        ));
+        drop(session);
+        drop(cleanup);
+    }
+
+    #[test]
+    fn forget_enrolled_source_delete_failure_leaves_captures() {
+        let (mut session, cleanup, _) = session("forget-delete-fail");
+        session.enroll(BUNDLE_DEFAULT).unwrap();
+        session.start().unwrap();
+        session.capture_text(CANARY).unwrap();
+        session.enroll("com.other.app").unwrap();
+        session.start().unwrap();
+        session.capture_text("other-canary").unwrap();
+        session.inject_storage_fault("delete");
+        assert_eq!(
+            session.forget_enrolled_source().unwrap_err(),
+            "injected_storage_fault"
+        );
+        assert_eq!(session.search(CANARY).unwrap().len(), 1);
+        assert_eq!(session.search("other-canary").unwrap().len(), 1);
+        match session.snapshot().enrollment {
+            Enrollment::Present {
+                grant_active: true, ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
         drop(session);
         drop(cleanup);
     }

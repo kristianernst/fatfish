@@ -1751,13 +1751,18 @@ impl OwnerPanel {
                     self.glance = Glance::Wipe;
                     return Ok(());
                 }
-                self.hits.clear();
                 if let Some(controls) = self.controls.as_mut() {
-                    let _ = controls.forget_enrolled_source();
+                    if let Err(reason) = controls.forget_enrolled_source() {
+                        self.wipe_demo = WipeDemo::Confirm;
+                        self.glance = Glance::Wipe;
+                        return self.fail_owned(reason);
+                    }
                 }
+                self.hits.clear();
                 self.forgotten = true;
                 self.clearing = true;
                 self.wipe_demo = WipeDemo::Wiped;
+                self.failure = None;
             }
             "wiping" => self.wipe_demo = WipeDemo::Wiping,
             _ => self.wipe_demo = WipeDemo::Confirm,
@@ -1814,6 +1819,22 @@ impl OwnerPanel {
         self.controls
             .as_mut()
             .ok_or_else(|| "journal_unavailable".into())
+    }
+
+    #[cfg(test)]
+    fn enroll_bundle(&mut self, bundle: &str) -> Result<(), String> {
+        self.require_live()?.enroll(bundle)?;
+        self.last = Last::None;
+        self.forgotten = false;
+        self.failure = None;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn inject_storage_fault(&mut self, point: &'static str) {
+        if let Some(controls) = self.controls.as_mut() {
+            controls.inject_storage_fault(point);
+        }
     }
 
     fn fail(&mut self, reason: &'static str) -> Result<(), String> {
@@ -5308,6 +5329,79 @@ mod tests {
         assert!(wiped.contains("Enrollment stays"));
         assert!(wiped.contains("Cleared on this device"));
         assert!(!wiped.contains("enroll revoked"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn wipe_clears_all_enrolled_sources() {
+        let (mut session, directory) = panel("wipe-all-sources");
+        let port = 17494;
+        let local = Some("http://127.0.0.1:17494");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.enroll_bundle("com.other.app").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", "other-canary").unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert_eq!(session.hits.len(), 1);
+        session.command("inspect", "other-canary").unwrap();
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/wipe", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().wipe_demo, WipeDemo::Wiped);
+        assert!(session.view().forgotten);
+        assert_eq!(session.view().permitted, "Notes");
+        assert!(session.view().journal_available);
+        assert!(!session.view().revoke_unacked);
+        session.command("inspect", CANARY).unwrap();
+        assert!(session.hits.is_empty());
+        session.command("inspect", "other-canary").unwrap();
+        assert!(session.hits.is_empty());
+        let wiped = session.html();
+        assert!(wiped.contains("id=badge>Wiped"));
+        assert!(wiped.contains("Enrollment stays"));
+        assert!(wiped.contains("Cleared on this device"));
+        assert!(!wiped.contains("enroll revoked"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn wipe_delete_failure_does_not_report_wiped() {
+        let (mut session, directory) = panel("wipe-delete-fail");
+        let port = 17495;
+        let local = Some("http://127.0.0.1:17495");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        session.command("record", CANARY).unwrap();
+        session.command("inspect", CANARY).unwrap();
+        assert_eq!(session.hits.len(), 1);
+        session.inject_storage_fault("delete");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/wipe", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().wipe_demo, WipeDemo::Confirm);
+        assert_ne!(session.view().wipe_demo, WipeDemo::Wiped);
+        assert!(!session.view().forgotten);
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(session.view().permitted, "Notes");
+        assert_eq!(session.view().failure, Some("transition_failed"));
+        let failed = session.html();
+        assert!(failed.contains("id=failure"));
+        assert!(failed.contains("id=badge>Confirm"));
+        assert!(failed.contains("Clears on confirm"));
+        assert!(!failed.contains("id=badge>Wiped"));
+        assert!(!failed.contains("Cleared on this device"));
+        session.command("inspect", CANARY).unwrap();
+        assert_eq!(session.hits.len(), 1);
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
