@@ -315,3 +315,109 @@ fn text_quota_pressure_checkpoints_wal_below_ceiling() {
     ));
     assert_eq!(count(&journal, "payloads"), 2);
 }
+
+#[test]
+fn external_reader_cannot_force_capture_past_the_wal_ceiling() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    commit(&mut j, s);
+    j.db.execute("CREATE TABLE wal_pressure(data BLOB)", &[])
+        .unwrap();
+    j.checkpoint().unwrap();
+    let reader = f
+        .cipher
+        .open(&f.directory.join("journal.db"), f.key.as_ref(), true)
+        .unwrap();
+    reader.execute("BEGIN", &[]).unwrap();
+    reader
+        .query("SELECT observation_id FROM observations", &[])
+        .unwrap();
+    let bytes = vec![0u8; 256 * 1024];
+    let wal = f.directory.join("journal.db-wal");
+    while fs::metadata(&wal).unwrap().len() < WAL_CEILING - 512 * 1024 {
+        j.db.execute(
+            "INSERT INTO wal_pressure VALUES(?1)",
+            &[Param::Blob(&bytes)],
+        )
+        .unwrap();
+    }
+    let before = fs::metadata(&wal).unwrap().len();
+    assert!(before < WAL_CEILING);
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    let id = s.id.clone();
+    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
+    assert_eq!(j.commit_accepted(&id, &allow), Some(Outcome::WriteFailed));
+    assert_eq!(fs::metadata(&wal).unwrap().len(), before);
+    assert_eq!(count(&j, "observations"), 1);
+    reader.execute("ROLLBACK", &[]).unwrap();
+    drop(reader);
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    commit(&mut j, s);
+    assert!(fs::metadata(&wal).unwrap().len() < WAL_CEILING);
+    assert_eq!(count(&j, "observations"), 2);
+}
+#[test]
+fn quota_pressure_suppresses_optional_image_before_permitted_text() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let s = submitted(&j, CANARY, "personal", DATE, true);
+    register(&mut j, &s);
+    j.checkpoint().unwrap();
+    let text_bytes = s.payloads[0].bytes.len() as u64;
+    let budget = 1024 * 1024 + text_bytes * 4 + 1024;
+    let padding = File::create(f.directory.join("quota.padding")).unwrap();
+    padding
+        .set_len(STORE_QUOTA - directory_bytes(&f.directory).unwrap() - budget)
+        .unwrap();
+    commit(&mut j, s);
+    let rows = j.timeline(&workspace(), 10).unwrap();
+    assert!(rows[0].envelope["modality_status"]["image"] == "suppressed");
+    assert!(rows[0].text.is_some());
+    assert_eq!(j.inspect(&workspace()).unwrap().image_payloads, 0);
+}
+#[test]
+fn quota_pressure_reclaims_expiry_and_wal_before_suppressing_images() {
+    for expired in [false, true] {
+        let f = Fixture::new();
+        let mut j = f.create();
+        let old = submitted(&j, "old-synthetic-text", "personal", DATE, false);
+        register(&mut j, &old);
+        commit(&mut j, old);
+        let s = submitted(&j, CANARY, "personal", DATE, true);
+        register(&mut j, &s);
+        j.checkpoint().unwrap();
+        if expired {
+            j.db.execute(
+                "UPDATE observation_payloads SET expires_at_utc='2026-09-14T00:00:00.000000000Z'",
+                &[],
+            )
+            .unwrap();
+        }
+        // Repeated updates leave reclaimable WAL without growing the main database.
+        for _ in 0..32 {
+            j.db.execute(
+                "UPDATE journal_maintenance SET cleanup_pending=1-cleanup_pending WHERE singleton=1",
+                &[],
+            ).unwrap();
+        }
+        let budget = 1024 * 1024 + s.payloads[0].bytes.len() as u64 * 4 + 1024;
+        let padding = File::create(f.directory.join("quota.padding")).unwrap();
+        padding
+            .set_len(STORE_QUOTA - directory_bytes(&f.directory).unwrap() - budget)
+            .unwrap();
+        assert!(!j.payload_budget(s.byte_len() as u64).unwrap());
+        let id = s.id.clone();
+        assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
+        assert_eq!(j.pending[&id].payloads.len(), 2);
+        assert_eq!(count(&j, "payloads"), if expired { 0 } else { 1 });
+        assert!(matches!(
+            j.commit_accepted(&id, &allow),
+            Some(Outcome::Committed { .. })
+        ));
+        let rows = j.timeline(&workspace(), 10).unwrap();
+        assert!(rows[0].text.is_some());
+        assert_eq!(rows[0].image_availability, "retained");
+    }
+}
