@@ -126,6 +126,7 @@ pub(crate) enum Glance {
     FontSize,
     Headphones,
     Airplane,
+    Contrast,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -624,6 +625,14 @@ pub(crate) enum FontSizeDemo {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContrastDemo {
+    Idle,
+    Recording,
+    Kept,
+    StopFocus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HeadphonesDemo {
     Idle,
     Switched,
@@ -748,6 +757,7 @@ pub struct View<'a> {
     pub(crate) power_save_demo: PowerSaveDemo,
     pub(crate) stop_all_demo: StopAllDemo,
     pub(crate) font_size_demo: FontSizeDemo,
+    pub(crate) contrast_demo: ContrastDemo,
     pub(crate) headphones_demo: HeadphonesDemo,
     pub(crate) airplane_demo: AirplaneDemo,
     pub(crate) quit_demo: QuitDemo,
@@ -863,6 +873,7 @@ pub struct OwnerPanel {
     power_save_demo: PowerSaveDemo,
     stop_all_demo: StopAllDemo,
     font_size_demo: FontSizeDemo,
+    contrast_demo: ContrastDemo,
     headphones_demo: HeadphonesDemo,
     airplane_demo: AirplaneDemo,
     quit_demo: QuitDemo,
@@ -1039,6 +1050,7 @@ impl OwnerPanel {
             power_save_demo: PowerSaveDemo::Idle,
             stop_all_demo: StopAllDemo::Request,
             font_size_demo: FontSizeDemo::Idle,
+            contrast_demo: ContrastDemo::Idle,
             headphones_demo: HeadphonesDemo::Idle,
             airplane_demo: AirplaneDemo::Idle,
             quit_demo: QuitDemo::Request,
@@ -1147,6 +1159,7 @@ impl OwnerPanel {
             power_save_demo: PowerSaveDemo::Idle,
             stop_all_demo: StopAllDemo::Request,
             font_size_demo: FontSizeDemo::Idle,
+            contrast_demo: ContrastDemo::Idle,
             headphones_demo: HeadphonesDemo::Idle,
             airplane_demo: AirplaneDemo::Idle,
             quit_demo: QuitDemo::Request,
@@ -1272,6 +1285,7 @@ impl OwnerPanel {
             "powersave" => self.power_save(arg),
             "stopall" => self.stop_all(arg),
             "fontsize" => self.font_size(arg),
+            "contrast" => self.contrast(arg),
             "headphones" => self.headphones(arg),
             "airplane" => self.airplane(arg),
             "dismiss" => self.dismiss(),
@@ -1473,6 +1487,7 @@ impl OwnerPanel {
             power_save_demo: self.power_save_demo,
             stop_all_demo: self.stop_all_demo,
             font_size_demo: self.font_size_demo,
+            contrast_demo: self.contrast_demo,
             headphones_demo: self.headphones_demo,
             airplane_demo: self.airplane_demo,
             quit_demo: self.quit_demo,
@@ -3326,6 +3341,20 @@ impl OwnerPanel {
             _ => FontSizeDemo::Idle,
         };
         self.glance = Glance::FontSize;
+        Ok(())
+    }
+
+    fn contrast(&mut self, arg: &str) -> Result<(), String> {
+        if self.closed {
+            return self.fail("session_closed");
+        }
+        self.contrast_demo = match arg {
+            "live" => ContrastDemo::Recording,
+            "stop" => ContrastDemo::StopFocus,
+            "keep" | "kept" | "go" => ContrastDemo::Kept,
+            _ => ContrastDemo::Idle,
+        };
+        self.glance = Glance::Contrast;
         Ok(())
     }
 
@@ -15043,6 +15072,207 @@ mod tests {
         assert_eq!(session.view().headphones_demo, HeadphonesDemo::Idle);
         assert_eq!(session.view().airplane_demo, AirplaneDemo::Idle);
         assert_eq!(session.view().quit_demo, QuitDemo::Request);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn contrast_changed_idle_is_real() {
+        let (mut session, directory) = panel("explore25-contrast");
+        let port = 17690;
+        let local = Some("http://127.0.0.1:17690");
+        let evil = Some("https://evil.example");
+        let home = session.html();
+        assert!(home.contains("action=\"/contrast\""));
+        assert!(home.contains(">Contrast changed<"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contrast", "", evil, port),
+            html::Status::Forbidden
+        );
+        assert_eq!(session.view().glance, Glance::Home);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contrast", "", local, port),
+            html::Status::Redirect
+        );
+        let contrast = session.html();
+        assert!(contrast.contains("id=surface>contrast"));
+        assert!(contrast.contains("id=title>Contrast changed"));
+        assert!(contrast.contains("id=badge>Idle"));
+        assert!(contrast.contains("System contrast or high-contrast theme changed"));
+        assert!(contrast.contains("UI contrast may look off"));
+        assert!(contrast.contains("restart fatfish"));
+        assert!(!contrast.contains("restart Owner"));
+        assert!(!contrast.contains("id=badge>Demo"));
+        assert!(!contrast.contains("id=title>High contrast"));
+        assert!(!contrast.contains("id=title>Display changed"));
+        assert!(!contrast.contains("id=title>Scale changed"));
+        assert!(!contrast.contains("Mac"));
+        assert!(!permission_line(&contrast).contains("paused"));
+        assert!(!permission_line(&contrast).contains("restored"));
+        let actions = &contrast[..contrast.find("<details class=demo>").unwrap()];
+        assert!(actions.contains(">Acknowledge<"));
+        assert!(!actions.contains(">Pause<"));
+        assert!(!actions.contains(">Stop<"));
+        assert!(!actions.contains("Keep capturing"));
+        assert!(!actions.contains(">Dismiss<"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn contrast_changed_keeps_pause_stop() {
+        let (mut session, directory) = panel("explore25-contrast-live");
+        let port = 17691;
+        let local = Some("http://127.0.0.1:17691");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contrast", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        let live = session.html();
+        assert!(live.contains("id=surface>contrast"));
+        assert!(live.contains("id=badge>Recording"));
+        assert!(live.contains("high-contrast theme jumped mid-session"));
+        assert!(live.contains("UI contrast may look off until restart"));
+        assert!(!permission_line(&live).contains("paused"));
+        assert!(!permission_line(&live).contains("restored"));
+        let live_actions = &live[..live.find("<details class=demo>").unwrap()];
+        assert!(live_actions.contains(
+            "<form method=post action=\"/pause\"><button type=submit class=primary>Pause</button>"
+        ));
+        assert!(live_actions.contains(
+            "<form method=post action=\"/stop\"><button type=submit class=quiet>Stop</button>"
+        ));
+        assert!(live_actions.contains("action=\"/contrast?q=go\""));
+        assert!(live_actions.contains(">Keep capturing<"));
+        assert!(!live_actions.contains(">Dismiss<"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn contrast_changed_keep_does_not_stop() {
+        let (mut session, directory) = panel("explore25-contrast-keep");
+        let port = 17692;
+        let local = Some("http://127.0.0.1:17692");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contrast", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/contrast", "q=go", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().contrast_demo, ContrastDemo::Idle);
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contrast", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().contrast_demo, ContrastDemo::Kept);
+        let kept = session.html();
+        assert!(kept.contains("id=badge>Capturing"));
+        assert!(kept.contains("Still writing to this session"));
+        assert!(kept.contains("UI contrast may look off until restart"));
+        let kept_actions = &kept[..kept.find("<details class=demo>").unwrap()];
+        assert!(kept_actions.contains(">Pause<"));
+        assert!(kept_actions.contains(">Stop<"));
+        assert!(!kept_actions.contains("Keep capturing"));
+        assert!(kept_actions.contains(">Dismiss<"));
+        assert!(!kept.contains("id=badge>Idle"));
+        assert!(!permission_line(&kept).contains("paused"));
+        assert!(!permission_line(&kept).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/session", "", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert!(!session.view().stop_completed);
+        assert_eq!(session.view().glance, Glance::Session);
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn contrast_changed_kept_follows_live_capture() {
+        let (mut session, directory) = panel("explore25-contrast-kept");
+        let port = 17693;
+        let local = Some("http://127.0.0.1:17693");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contrast", "q=go", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().contrast_demo, ContrastDemo::Kept);
+        assert!(session.html().contains("id=badge>Capturing"));
+        session.command("pause", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(session.view().happening, "Paused");
+        assert_eq!(session.view().contrast_demo, ContrastDemo::Kept);
+        let paused = session.html();
+        assert!(!paused.contains("id=badge>Capturing"));
+        assert!(!paused.contains("Still writing to this session"));
+        assert!(paused.contains("id=badge>Idle"));
+        session.command("stop", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert!(!session.view().live_capture());
+        let stopped = session.html();
+        assert!(!stopped.contains("id=badge>Capturing"));
+        assert!(!stopped.contains("Still writing to this session"));
+        drop(session);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn contrast_changed_copy_is_truthful() {
+        let (mut session, directory) = panel("explore25-contrast-copy");
+        let port = 17694;
+        let local = Some("http://127.0.0.1:17694");
+        session.command("enroll", "").unwrap();
+        session.command("start", "").unwrap();
+        session.command("poll", "").unwrap();
+        assert_eq!(
+            html::dispatch(&mut session, "POST", "/contrast", "q=stop", local, port),
+            html::Status::Redirect
+        );
+        assert_eq!(session.view().contrast_demo, ContrastDemo::StopFocus);
+        let focused = session.html();
+        let focused_actions = &focused[..focused.find("<details class=demo>").unwrap()];
+        assert!(focused_actions.contains(
+            "<form method=post action=\"/stop\"><button type=submit class=primary>Stop</button>"
+        ));
+        assert!(focused_actions.contains(
+            "<form method=post action=\"/pause\"><button type=submit class=quiet>Pause</button>"
+        ));
+        assert!(focused_actions.contains(">Keep capturing<"));
+        assert!(!focused_actions.contains(">Dismiss<"));
+        assert!(focused.contains("Keep capturing dismisses this notice"));
+        assert!(!permission_line(&focused).contains("paused"));
+        assert!(!permission_line(&focused).contains("restored"));
+        assert_eq!(
+            html::dispatch(&mut session, "GET", "/contrast", "q=stop", local, port),
+            html::Status::Ok
+        );
+        assert_eq!(session.view().happening, "Recording");
+        assert_eq!(session.view().contrast_demo, ContrastDemo::Idle);
+        assert!(!session.view().stop_completed);
+        let get = session.html();
+        assert!(get.contains("id=badge>Recording"));
+        assert!(!permission_line(&get).contains("paused"));
+        assert!(!permission_line(&get).contains("restored"));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
     }
