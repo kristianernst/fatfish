@@ -6,17 +6,18 @@ use std::time::Duration;
 
 use super::{
     A11yDemo, AboutDemo, AccountDemo, AirplaneDemo, AppearanceDemo, ArchiveDemo, BackupDemo,
-    BluetoothDemo, ClearRecentDemo, ClipboardDemo, ContactDemo, CrashDemo, DeniedDemo,
-    DeviceBusyDemo, DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo, ExportDemo,
-    ExportDoneDemo, ExportFailedDemo, ExtDisplayDemo, FailedDemo, FeedbackDemo, FocusAssistDemo,
-    FontSizeDemo, ForgetDeviceDemo, Glance, HeadphonesDemo, HelpDemo, HistoryDemo, HotspotDemo,
-    InputLanguageDemo, JournalDemo, LanguageDemo, LocaleDemo, LockedDemo, LowMemoryDemo,
-    MeteredDemo, MicDemo, MigrateDemo, MoveDemo, NightLightDemo, NotifyDemo, OfflineKind,
-    OrientationDemo, PauseAllDemo, PendingDemo, PowerSaveDemo, PrinterDemo, PrivacyDemo, QuitDemo,
-    RateDemo, ReconnectDemo, RemoveEnrollDemo, RenameDemo, ResetSettingsDemo, ResumeAllDemo,
-    ScaleDemo, ScreenSharingDemo, SearchDemo, ShareDemo, ShortcutsDemo, SignOutDemo,
-    SourceGoneDemo, StopAllDemo, SuspendDemo, SyncDemo, ThermalDemo, TimezoneDemo, UpdateDemo,
-    UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo, WipeDemo,
+    BluetoothDemo, ClearRecentDemo, ClipboardDemo, ContactDemo, ContrastDemo, CrashDemo,
+    DeniedDemo, DeviceBusyDemo, DiagnosticsDemo, DiagnosticsReportDemo, DiskDemo, DisplayDemo,
+    ExportDemo, ExportDoneDemo, ExportFailedDemo, ExtDisplayDemo, FailedDemo, FeedbackDemo,
+    FocusAssistDemo, FontSizeDemo, ForgetDeviceDemo, Glance, HeadphonesDemo, HelpDemo, HistoryDemo,
+    HotspotDemo, InputLanguageDemo, JournalDemo, LanguageDemo, LocaleDemo, LockedDemo,
+    LowMemoryDemo, MeteredDemo, MicDemo, MigrateDemo, MoveDemo, NightLightDemo, NotifyDemo,
+    OfflineKind, OrientationDemo, PauseAllDemo, PendingDemo, PowerSaveDemo, PrinterDemo,
+    PrivacyDemo, QuitDemo, RateDemo, ReconnectDemo, RemoveEnrollDemo, RenameDemo,
+    ResetSettingsDemo, ResumeAllDemo, ScaleDemo, ScreenSharingDemo, SearchDemo, ShareDemo,
+    ShortcutsDemo, SignOutDemo, SourceGoneDemo, StopAllDemo, SuspendDemo, SyncDemo, ThermalDemo,
+    TimezoneDemo, UpdateDemo, UpdateInstallDemo, View, VpnDemo, WelcomeDemo, WhatsNewDemo,
+    WipeDemo,
 };
 
 const CSS: &str = "
@@ -261,6 +262,7 @@ enum Screen {
     FontSize,
     Headphones,
     Airplane,
+    Contrast,
 }
 
 fn screen(view: &View<'_>) -> Screen {
@@ -378,6 +380,9 @@ fn screen(view: &View<'_>) -> Screen {
     if view.glance == Glance::FontSize {
         return Screen::FontSize;
     }
+    if view.glance == Glance::Contrast {
+        return Screen::Contrast;
+    }
     if view.closed || view.live_capture() {
         return Screen::Session;
     }
@@ -470,6 +475,7 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::FontSize => Screen::FontSize,
         Glance::Headphones => Screen::Headphones,
         Glance::Airplane => Screen::Airplane,
+        Glance::Contrast => Screen::Contrast,
         Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
         Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
@@ -643,6 +649,7 @@ fn plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
         Screen::PowerSave => power_save_plate(view),
         Screen::StopAll => stop_all_plate(view),
         Screen::FontSize => font_size_plate(view),
+        Screen::Contrast => contrast_plate(view),
         Screen::Headphones => headphones_plate(view),
         Screen::Airplane => airplane_plate(view),
         Screen::Session => session_plate(view),
@@ -2726,6 +2733,47 @@ fn font_size_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'stat
     }
 }
 
+fn contrast_kind(view: &View<'_>) -> ContrastDemo {
+    if view.contrast_demo == ContrastDemo::Kept && view.live_capture() {
+        ContrastDemo::Kept
+    } else if view.live_capture() && view.contrast_demo == ContrastDemo::StopFocus {
+        ContrastDemo::StopFocus
+    } else if view.live_capture() {
+        ContrastDemo::Recording
+    } else {
+        ContrastDemo::Idle
+    }
+}
+
+fn contrast_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
+    match contrast_kind(view) {
+        ContrastDemo::StopFocus => (
+            "Contrast changed",
+            "Recording",
+            Tone::Warn,
+            "Contrast jumped while capturing. Stop ends capture; Keep capturing dismisses this notice.",
+        ),
+        ContrastDemo::Recording => (
+            "Contrast changed",
+            "Recording",
+            Tone::Warn,
+            "System contrast or high-contrast theme jumped mid-session. UI contrast may look off until restart. Pause and Stop stay available.",
+        ),
+        ContrastDemo::Kept => (
+            "Contrast changed",
+            "Capturing",
+            Tone::Ok,
+            "Contrast change noted. Still writing to this session — UI contrast may look off until restart.",
+        ),
+        ContrastDemo::Idle => (
+            "Contrast changed",
+            "Idle",
+            Tone::Muted,
+            "System contrast or high-contrast theme changed. UI contrast may look off until you restart fatfish.",
+        ),
+    }
+}
+
 fn headphones_plate(view: &View<'_>) -> (&'static str, &'static str, Tone, &'static str) {
     if view.headphones_demo == HeadphonesDemo::Switched {
         (
@@ -3431,6 +3479,7 @@ fn body(view: &View<'_>, enrolled: bool, source: &str, page: &mut String) {
             return;
         }
         Screen::FontSize => return,
+        Screen::Contrast => return,
         Screen::Headphones => return,
         Screen::Airplane => return,
         Screen::Forget | Screen::Offline | Screen::Stopped | Screen::Home => return,
@@ -4706,6 +4755,24 @@ fn actions(view: &View<'_>, enrolled: bool, page: &mut String) {
                 FontSizeDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
             }
         }
+        Screen::Contrast => {
+            if view.live_capture() {
+                if contrast_kind(view) == ContrastDemo::StopFocus {
+                    action(page, "/stop", "Stop", !view.stop_completed, "primary");
+                    action(page, "/pause", "Pause", true, "quiet");
+                } else {
+                    action(page, "/pause", "Pause", true, "primary");
+                    action(page, "/stop", "Stop", !view.stop_completed, "quiet");
+                }
+            }
+            match contrast_kind(view) {
+                ContrastDemo::Recording | ContrastDemo::StopFocus => {
+                    action(page, "/contrast?q=go", "Keep capturing", true, "quiet");
+                }
+                ContrastDemo::Kept => action(page, "/session", "Dismiss", true, "quiet"),
+                ContrastDemo::Idle => action(page, "/home", "Acknowledge", true, "primary"),
+            }
+        }
         Screen::Headphones => {
             if view.headphones_demo == HeadphonesDemo::Switched {
                 action(page, "/home", "Done", true, "primary");
@@ -4995,6 +5062,7 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
             action(page, "/powersave", "Power save Demo", true, "");
             action(page, "/stopall", "Stop all", !view.closed, "");
             action(page, "/fontsize", "Font size changed", !view.closed, "");
+            action(page, "/contrast", "Contrast changed", !view.closed, "");
             action(page, "/headphones", "Headphones connected Demo", true, "");
             action(page, "/airplane", "Airplane mode Demo", true, "");
             action(page, "/offline", "Offline", true, "");
@@ -5082,6 +5150,7 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
         | Screen::PowerSave
         | Screen::StopAll
         | Screen::FontSize
+        | Screen::Contrast
         | Screen::Headphones
         | Screen::Airplane
         | Screen::Quit => {
@@ -5554,6 +5623,14 @@ fn demo(view: &View<'_>, enrolled: bool, page: &mut String) {
                     action(page, "/fontsize?q=stop", "Stop-focused", true, "");
                     action(page, "/fontsize?q=kept", "Kept", true, "");
                 }
+                Screen::Contrast => {
+                    if !view.live_capture() {
+                        action(page, "/contrast", "Idle", true, "");
+                    }
+                    action(page, "/contrast?q=live", "Recording", true, "");
+                    action(page, "/contrast?q=stop", "Stop-focused", true, "");
+                    action(page, "/contrast?q=kept", "Kept", true, "");
+                }
                 Screen::Headphones => {
                     action(page, "/headphones", "Idle", true, "");
                     action(page, "/headphones?q=switched", "Switch device", true, "");
@@ -5743,6 +5820,7 @@ fn facts(view: &View<'_>, page: &mut String) {
         Screen::PowerSave => "powersave",
         Screen::StopAll => "stopall",
         Screen::FontSize => "fontsize",
+        Screen::Contrast => "contrast",
         Screen::Headphones => "headphones",
         Screen::Airplane => "airplane",
     });
@@ -6574,6 +6652,7 @@ pub(crate) fn dispatch(
             | "/powersave"
             | "/stopall"
             | "/fontsize"
+            | "/contrast"
             | "/headphones"
             | "/airplane"
     ) {
@@ -6781,6 +6860,7 @@ fn execute_on_get(route: &str) -> bool {
                 | "/powersave"
                 | "/stopall"
                 | "/fontsize"
+                | "/contrast"
                 | "/headphones"
                 | "/airplane"
         )
@@ -6871,6 +6951,7 @@ fn routed_arg(method: &str, route: &str, query: &str) -> String {
             | "/powersave"
             | "/stopall"
             | "/fontsize"
+            | "/contrast"
             | "/headphones"
             | "/airplane"
             | "/quit"
@@ -7164,6 +7245,9 @@ mod tests {
         assert_eq!(routed_arg("GET", "/fontsize", "q=go"), "");
         assert_eq!(routed_arg("GET", "/fontsize", "q=kept"), "");
         assert_eq!(routed_arg("GET", "/fontsize", "q=stop"), "");
+        assert_eq!(routed_arg("GET", "/contrast", "q=go"), "");
+        assert_eq!(routed_arg("GET", "/contrast", "q=kept"), "");
+        assert_eq!(routed_arg("GET", "/contrast", "q=stop"), "");
         assert_eq!(routed_arg("GET", "/headphones", "q=go"), "");
         assert_eq!(routed_arg("GET", "/headphones", "q=switched"), "");
         assert_eq!(routed_arg("GET", "/airplane", "q=go"), "");
@@ -7172,6 +7256,7 @@ mod tests {
         assert_eq!(routed_arg("GET", "/quit", "q=ask"), "");
         assert_eq!(routed_arg("GET", "/quit", "q=quit"), "");
         assert_eq!(routed_arg("POST", "/fontsize", "q=go"), "go");
+        assert_eq!(routed_arg("POST", "/contrast", "q=go"), "go");
         assert_eq!(routed_arg("POST", "/headphones", "q=switched"), "switched");
         assert_eq!(routed_arg("POST", "/airplane", "q=opened"), "opened");
         assert_eq!(routed_arg("POST", "/quit", "q=go"), "go");
