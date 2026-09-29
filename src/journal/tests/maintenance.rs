@@ -158,3 +158,68 @@ fn forget_cancels_only_the_same_scope_as_committed_history() {
         }
     }
 }
+
+#[test]
+fn sqlite_full_rolls_back_and_leaves_control_and_deletion_available() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    commit(&mut j, s);
+    let pages = integer(j.db.scalar("PRAGMA page_count", &[]).unwrap()).unwrap();
+    j.db.execute(&format!("PRAGMA max_page_count={}", pages + 1), &[])
+        .unwrap();
+    let s = submitted(&j, &"boundword ".repeat(20_000), "personal", DATE, false);
+    let id = s.id.clone();
+    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
+    assert_eq!(j.commit_accepted(&id, &allow), Some(Outcome::WriteFailed));
+    assert_eq!(count(&j, "observations"), 1);
+    assert_eq!(count(&j, "payloads"), 1);
+    assert_eq!(j.in_flight_bytes(), 0);
+    j.persist_pause(PolicyEpoch::ZERO).unwrap();
+    assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
+}
+#[test]
+fn startup_expiry_failure_keeps_paused_recovery_and_forget_available() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    commit(&mut j, s);
+    j.db.execute(
+        "UPDATE observation_payloads SET expires_at_utc='2026-09-14T00:00:00.000000000Z'",
+        &[],
+    )
+    .unwrap();
+    j.db.execute(
+        "CREATE TRIGGER expiry_fault BEFORE DELETE ON observation_payloads BEGIN SELECT RAISE(ABORT,'synthetic_expiry_failure'); END",
+        &[],
+    ).unwrap();
+    drop(j);
+
+    let mut j = f.reopen();
+    assert!(j.is_paused());
+    assert_eq!(j.write_failed_count(), 1);
+    assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
+    assert_eq!(count(&j, "payloads"), 1);
+    assert!(j.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(j.timeline(&workspace(), 10).unwrap()[0].text.is_none());
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    assert_eq!(
+        j.accept(s, &allow),
+        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::Paused))
+    );
+    assert_eq!(j.persist_resume(), Err(GapReason::StorageBlocked));
+    assert!(j.is_paused());
+    j.persist_pause(PolicyEpoch::ZERO).unwrap();
+
+    j.db.execute("DROP TRIGGER expiry_fault", &[]).unwrap();
+    assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
+    assert_eq!(count(&j, "payloads"), 0);
+    assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
+    j.persist_resume().unwrap();
+    assert!(!j.is_paused());
+    assert!(!j.inspect(&workspace()).unwrap().cleanup_pending);
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    assert_eq!(commit(&mut j, s).1, 2);
+}

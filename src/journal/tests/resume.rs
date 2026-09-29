@@ -223,3 +223,71 @@ fn missing_or_invalid_control_state_cannot_acknowledge_pause_or_resume() {
         );
     }
 }
+
+#[test]
+fn synthetic_runtime_commits_aborts_pauses_and_stays_paused_on_restart() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    let identity = SourceIdentity::Native {
+        bundle_id: "com.fixture.notes".into(),
+        process_instance_id: "p1".into(),
+        window_token: "w1".into(),
+    };
+    let source = SourceId::parse("00000000-0000-4000-8000-000000000043").unwrap();
+    let mut memory = CaptureRuntime::new(ScriptedGate::admitting());
+    memory.adapter_mut().set_resolved(identity.clone());
+    assert!(matches!(
+        memory.capture(&source, &identity, Want::Text),
+        CaptureOutcome::Submitted(_)
+    ));
+    let retained = &memory.sink().retained()[0];
+    let source_metadata = json!({"source_id":source.as_str(),"kind":"native","application":{"bundle_id":"com.fixture.notes","process_instance_id":"p1"},"identity_method":"native_process_window","source_token":"w1","approved_label":null,"approved_locator":null});
+    journal
+        .register_source(&retained.workspace, &source, &source_metadata)
+        .unwrap();
+    let scope = retained.workspace.clone();
+    let mut runtime = CaptureRuntime::with_sink(ScriptedGate::admitting(), journal);
+    runtime.adapter_mut().set_resolved(identity.clone());
+    assert!(matches!(
+        runtime.capture(&source, &identity, Want::Text),
+        CaptureOutcome::Denied(DenyReason::Paused)
+    ));
+    runtime.gate_mut().verify_session();
+    runtime.resume().unwrap();
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source, &identity, Want::Text) else {
+        panic!("journal submission not accepted");
+    };
+    assert_eq!(runtime.sink().inspect(&scope).unwrap().observations, 0);
+    assert!(matches!(
+        runtime.complete_accepted(&id),
+        CaptureOutcome::Submitted(_)
+    ));
+    assert_eq!(runtime.sink().inspect(&scope).unwrap().observations, 1);
+    let CaptureOutcome::Accepted(id) = runtime.capture(&source, &identity, Want::Text) else {
+        panic!("journal submission not accepted");
+    };
+    runtime.begin_pause();
+    assert!(matches!(
+        runtime.poll_pause(),
+        PausePoll::Acknowledged { .. }
+    ));
+    assert!(matches!(
+        runtime.complete_accepted(&id),
+        CaptureOutcome::Gap(GapReason::Paused)
+    ));
+    assert!(matches!(
+        runtime.complete_accepted(&id),
+        CaptureOutcome::Gap(GapReason::AdapterUnavailable)
+    ));
+    assert_eq!(runtime.sink().inspect(&scope).unwrap().observations, 1);
+    drop(runtime);
+    let journal = f.reopen();
+    assert!(journal.is_paused());
+    let mut runtime = CaptureRuntime::with_sink(ScriptedGate::admitting(), journal);
+    runtime.adapter_mut().set_resolved(identity.clone());
+    assert!(matches!(
+        runtime.capture(&source, &identity, Want::Text),
+        CaptureOutcome::Denied(DenyReason::Paused)
+    ));
+    assert_eq!(runtime.adapter().acquire_count(), 0);
+}
