@@ -4,6 +4,7 @@
 
 - `ci.yml` — one workflow, Rust checks once:
   - `rustfmt` / `clippy` on `ubuntu-24.04` (portable; pin from `rust-toolchain.toml`)
+  - `sp03 evidence` on `ubuntu-24.04` (`python3 -B scripts/sp03_evidence.py`, same script as `scripts/check.sh`)
   - `test` on `macos-14` (SQLCipher test fixture + Cargo tests, including CommonCrypto)
   - `probes` on `macos-14` (fixtures, ad-hoc native probe, frozen checksums — not a second fmt/clippy/test)
 - `scripts/check.sh` remains the local full loop (fmt, clippy, test, fixtures, Darwin native). CI does not invoke it.
