@@ -32,6 +32,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::policy::document::CompiledPolicy;
 use crate::policy::epoch::{Epochs, PolicyEpoch};
 use crate::policy::ids::{DeviceId, GapReason, Modality, SourceId, SubmissionId, WorkspaceId};
+use crate::storage::host::random_uuid as random_id;
 use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
@@ -113,10 +114,6 @@ impl Journal {
             Ok(lock) => lock,
             Err(_) => return Err("journal_file_unavailable_no_reset".into()),
         };
-        // SAFETY: set FD_CLOEXEC so a lock-probe child cannot inherit this fd.
-        unsafe {
-            libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        }
         // SAFETY: the file descriptor stays open for the journal's entire lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("journal_writer_already_open".into());
@@ -566,33 +563,6 @@ fn now_utc() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .expect("current UTC date")
-}
-fn random_id() -> Result<String, String> {
-    let mut bytes = [0u8; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|_| "os_randomness_unavailable")?;
-    bytes[6] = (bytes[6] & 15) | 64;
-    bytes[8] = (bytes[8] & 63) | 128;
-    Ok(format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    ))
 }
 fn directory_bytes(directory: &Path) -> Result<u64, String> {
     fs::read_dir(directory)

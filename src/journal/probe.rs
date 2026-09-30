@@ -3,6 +3,7 @@ use crate::policy::admission::Want;
 use crate::policy::identity::SourceIdentity;
 use crate::policy::scripted::ScriptedGate;
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
+use crate::storage::host::{TempDir, random_key};
 
 /// Drives the test inspector on synthetic input and emits counts/booleans only.
 /// The new fixture directory is removed after the process-only key is released.
@@ -12,12 +13,9 @@ pub fn exercise(library: &Path, directory: &Path) -> Result<Value, String> {
 }
 
 pub(super) fn exercise_with(cipher: &VerifiedCipher, directory: &Path) -> Result<Value, String> {
-    let mut key = Zeroizing::new([0u8; 32]);
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(key.as_mut_slice()))
-        .map_err(|_| "os_randomness_unavailable")?;
+    let key = random_key()?;
     let mut journal = Journal::open_with(cipher, directory, key.as_ref(), true)?;
-    let cleanup = FixtureDirectory(journal.directory.clone());
+    let cleanup = TempDir(journal.directory.clone());
     let workspace = WorkspaceId::parse("personal").map_err(|_| "fixture_identity")?;
     let source =
         SourceId::parse("00000000-0000-4000-8000-000000000043").map_err(|_| "fixture_identity")?;
@@ -80,11 +78,4 @@ pub(super) fn exercise_with(cipher: &VerifiedCipher, directory: &Path) -> Result
     Ok(
         json!({"milestone":"M1.2","kind":"test_inspector","status":"SYNTHETIC_JOURNAL_PASS","accepted_not_visible":true,"committed_observations":observations,"keyword_search_and_inert_text":true,"pause_revoked_accepted":true,"restart_paused":true,"forget_affected":affected,"deleted_search_absent":true,"fixture_removed":true,"run_class":"fake_acquisition","acquisition_type":"fake","content_type":"synthetic","capture_enabled":false,"live_ax":false,"live_screencapture":false,"native_gates":"NOT_ESTABLISHED","release_approved":false}),
     )
-}
-
-struct FixtureDirectory(PathBuf);
-impl Drop for FixtureDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }

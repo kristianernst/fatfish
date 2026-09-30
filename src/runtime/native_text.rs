@@ -1,12 +1,10 @@
 //! Synthetic native-text lifecycle: live policy, fake adapter, encrypted journal.
 //! No AX, ScreenCapture, or enrolled-app E2E.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use zeroize::Zeroizing;
 
 use crate::journal::{Forget, Journal};
 use crate::policy::admission::{DenyReason, ImageCaptureMode, Want};
@@ -17,6 +15,7 @@ use crate::policy::ids::{GapReason, SourceId, WorkspaceId};
 use crate::runtime::adapter::approved_text;
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
 use crate::storage::VerifiedCipher;
+use crate::storage::host::{TempDir, random_key};
 
 const BUNDLE: &str = "com.fixture.notes";
 const CANARY: &str = "m13notescanary";
@@ -34,12 +33,9 @@ impl SyntheticNativeText {
         cipher: &VerifiedCipher,
         directory: &Path,
     ) -> Result<Value, String> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        File::open("/dev/urandom")
-            .and_then(|mut file| file.read_exact(key.as_mut_slice()))
-            .map_err(|_| "os_randomness_unavailable")?;
+        let key = random_key()?;
         let mut session = Session::open(cipher, directory, key.as_ref())?;
-        let cleanup = FixtureDirectory(session.directory.clone());
+        let cleanup = TempDir(session.directory.clone());
         let notes = session.notes.clone();
         session.expect_denied(&notes, Want::Text, DenyReason::Paused)?;
         session.runtime.gate_mut().verify_session();
@@ -375,13 +371,6 @@ impl Session {
             }
             other => Err(format!("fixture_deny_mismatch:{other:?}")),
         }
-    }
-}
-
-struct FixtureDirectory(PathBuf);
-impl Drop for FixtureDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

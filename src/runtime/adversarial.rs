@@ -74,17 +74,12 @@ struct JournalFixture {
 
 impl JournalFixture {
     fn new() -> Self {
-        let mut key = Zeroizing::new([0u8; 32]);
-        File::open("/dev/urandom")
-            .unwrap()
-            .read_exact(key.as_mut_slice())
-            .unwrap();
         Self {
             directory: fs::canonicalize(std::env::temp_dir())
                 .unwrap()
                 .join(format!("fatfish-bra62-{}", random_leaf())),
             cipher: VerifiedCipher::test_fixture().unwrap(),
-            key,
+            key: crate::storage::host::random_key().unwrap(),
         }
     }
 

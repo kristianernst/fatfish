@@ -188,17 +188,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let mut key = Zeroizing::new([0u8; 32]);
-        File::open("/dev/urandom")
-            .unwrap()
-            .read_exact(key.as_mut_slice())
-            .unwrap();
         Self {
             directory: fs::canonicalize(std::env::temp_dir())
                 .unwrap()
                 .join(format!("fatfish-journal-{}", random_id().unwrap())),
             cipher: VerifiedCipher::test_fixture().unwrap(),
-            key,
+            key: crate::storage::host::random_key().unwrap(),
         }
     }
     fn create(&self) -> Journal {

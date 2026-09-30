@@ -59,7 +59,6 @@ fn runtime_submission() -> Submission {
         monotonic_start_ns: 100_000_000,
         monotonic_end_ns: 180_000_000,
         bytes: approved_text("Dansk æøå\n日本語\n👩‍💻"),
-        image: false,
         limits_reached: &[],
     }
 }
@@ -453,7 +452,6 @@ fn runtime_projection_copies_native_provenance_and_rejects_missing_adapter_metad
     assert_eq!(from_runtime(&submission), Err("runtime_provenance_missing"));
     submission = runtime_submission();
     submission.modality = Modality::Image;
-    submission.image = true;
     assert_eq!(
         from_runtime(&submission),
         Err("runtime_projection_unsupported")

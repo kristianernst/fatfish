@@ -41,7 +41,6 @@ pub struct Submission {
     pub monotonic_start_ns: u64,
     pub monotonic_end_ns: u64,
     pub bytes: Vec<u8>,
-    pub image: bool,
     pub limits_reached: &'static [&'static str],
 }
 
@@ -145,7 +144,6 @@ struct InFlight {
     monotonic_start_ns: u64,
     monotonic_end_ns: u64,
     bytes: Vec<u8>,
-    image: bool,
 }
 
 impl Drop for InFlight {
@@ -390,11 +388,15 @@ impl TestSink {
     }
 
     pub fn text_in_flight(&self) -> usize {
-        self.occupied().filter(|flight| !flight.image).count()
+        self.occupied()
+            .filter(|flight| flight.modality == Modality::Text)
+            .count()
     }
 
     pub fn image_in_flight(&self) -> usize {
-        self.occupied().filter(|flight| flight.image).count()
+        self.occupied()
+            .filter(|flight| flight.modality == Modality::Image)
+            .count()
     }
 
     pub fn in_flight_bytes(&self) -> usize {
@@ -592,7 +594,6 @@ fn inflight(mut submission: Submission) -> InFlight {
         monotonic_start_ns: submission.monotonic_start_ns,
         monotonic_end_ns: submission.monotonic_end_ns,
         bytes,
-        image: submission.image,
     }
 }
 
