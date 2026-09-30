@@ -4,10 +4,11 @@ Living bookkeeping for [BRA-59](https://linear.app/brainf/issue/BRA-59/native-se
 Copy [native-session-manifest.md](native-session-manifest.md) for each qualifying run.
 
 This tree does not redefine the locked software-integration Oracle trigger.
-It does not implement live AX ([BRA-61](https://linear.app/brainf/issue/BRA-61)),
-physical lifecycle ([BRA-60](https://linear.app/brainf/issue/BRA-60)), or
+[BRA-61](https://linear.app/brainf/issue/BRA-61) live-AX software has landed.
+The operator `live_ax` class stays NOT_RUN until a qualifying run.
+Physical lifecycle ([BRA-60](https://linear.app/brainf/issue/BRA-60)) and
 personal-session authorization
-([BRA-64](https://linear.app/brainf/issue/BRA-64)).
+([BRA-64](https://linear.app/brainf/issue/BRA-64)) are not implemented.
 A filled class is not an M1 release.
 
 | Class | What passed | Honest flags |

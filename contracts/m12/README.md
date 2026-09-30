@@ -1,5 +1,7 @@
 # M1.2 journal contracts
 
+Living contracts: this directory, [`../journal-handoff.md`](../journal-handoff.md), and [`../policy-authority.md`](../policy-authority.md).
+
 Live copies. Frozen M1 originals stay at `contracts/001_journal.sql`,
 `contracts/observation.schema.json`, `contracts/README.md`, and
 `examples/observation-*.json`, and remain checksummed in root `SHA256SUMS.txt`.

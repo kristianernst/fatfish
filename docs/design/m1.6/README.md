@@ -6,8 +6,6 @@
 
 - [Editable Paper file](https://app.paper.design/file/01M2J4750R8HCYXZCDFWVXJBGP/1-0): **fatfish — Context · M1.6**.
 - [Time groups](time-groups.md), [context field probe](context-probe.md), [tokens](TOKENS.md), [verification](VERIFICATION.md), [PDF review copy](artifacts/fatfish-owner-context.pdf).
-- Durable copy: `/Users/kristianernst/Documents/fatfish/M1.6-owner-context/`, including `Open fatfish in Paper.webloc`.
-- Bobby's current JPEGs: `/Users/kristianernst/tools/fatfish/.bobby-tmp/bra-50-shots/product/`. The root shots folder and this worktree's `.bobby-tmp/bra-50-shots/` also receive current JPEGs.
 
 The eleven product screens replace the previous presentation boards. There are no large specimen headings, numbered marketing captions, or principles artboards. The original light file is not the current handoff. No standalone editable `.paper` export is claimed; Paper is editable, while JPEG/PDF copies are static.
 

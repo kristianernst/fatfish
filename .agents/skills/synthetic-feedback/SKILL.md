@@ -5,7 +5,7 @@ description: Run fatfish's M1.0 synthetic Rust and native probe feedback loop, i
 
 # fatfish synthetic feedback
 
-Run from the assigned worktree root. The current feedback surface is a Rust CLI and a macOS probe, with no product UI. Read the [runbook](../../../spikes/M1.0/README.md) for native experiments beyond this loop and [findings](../../../spikes/M1.0/findings.md) for unpassed release gates.
+Run from the assigned worktree root. The feedback surface is the Rust CLI, the macOS probe, and the owner UI. Keep `sh scripts/check.sh` as the tip gate. Storage and SP-03 plans stay in [m1.2-storage](../../../docs/test-plans/m1.2-storage.md) and [sp03-physical-lifecycle](../../../docs/test-plans/sp03-physical-lifecycle.md). Read the [runbook](../../../spikes/M1.0/README.md) for native experiments beyond this loop and [findings](../../../spikes/M1.0/findings.md) for unpassed release gates.
 
 ## Establish the environment
 

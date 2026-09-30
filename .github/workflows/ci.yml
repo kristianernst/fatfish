@@ -40,6 +40,17 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  sp03-evidence:
+    name: sp03 evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: SP-03 evidence honesty
+        run: python3 -B scripts/sp03_evidence.py
+
   test:
     name: test
     runs-on: macos-14

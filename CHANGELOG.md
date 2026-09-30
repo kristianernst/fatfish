@@ -4,13 +4,11 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
-## Unreleased
+## 2026-09-30: M1.1–M1.3 on main
 
-- Linux fake lane JSON extractor reads libtest same-line prefixes (BRA-89).
-- Linux fake lane: CA-iterable FakeAdapter owner path (`scripts/linux-fake-lane.sh`, BRA-86).
-- Native adversarial boundaries: pause/revoke races and journal fail-closed (BRA-62).
 - Two-layer changelog (this file plus [M1 notes](docs/changelog/m1.md)). BRA-34.
-- M1.1 policy authority and synthetic capture runtime on main (BRA-41 A0/A1, BRA-43 B1/B2). Native capture gates remain blocked.
+- M1.1 policy authority and synthetic capture runtime (BRA-41 A0/A1, BRA-43 B1/B2). Native capture gates remain blocked.
+- Native adversarial boundaries: pause/revoke races and journal fail-closed (BRA-62). Later main landings: BRA-67, BRA-70–76, BRA-86, BRA-89.
 
 ## 2026-09-14: M1.0 scaffolding on main
 

@@ -2,7 +2,7 @@
 
 The [selected group](artifacts/02-context.jpg) previews Chrome and Notes in a stack. [Details](artifacts/03-details.jpg) expands the Chrome observation into six text blocks and provenance; the group screen shows its retained approved PNG crop. [time-groups.md](time-groups.md) defines the browse references without changing observation storage. The UI shows retained evidence; it does not infer a summary, author, intent or time spent working.
 
-Sources inspected: [observation contract](../../../contracts/observation.schema.json), [text payload](../../../contracts/text-payload.schema.json), [journal schema](../../../contracts/001_journal.sql), [contract notes](../../../contracts/README.md), and the [text](../../../examples/observation-text.json), [image](../../../examples/observation-image.json), [paired](../../../examples/observation-paired.json) and [payload](../../../examples/text-payload.json) examples.
+Sources inspected: [observation contract](../../../contracts/m12/observation.schema.json), [text payload](../../../contracts/text-payload.schema.json), [journal schema](../../../contracts/m12/001_journal.sql), [contract notes](../../../contracts/README.md), and the [text](../../../examples/observation-text.json), [image](../../../examples/observation-image.json), [paired](../../../examples/observation-paired.json) and [payload](../../../examples/text-payload.json) examples.
 
 ## Primary slots
 
