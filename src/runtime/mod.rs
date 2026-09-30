@@ -10,8 +10,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use std::io::Read;
-
 use crate::policy::admission::{
     Allowance, Decision, DenyReason, ImageCaptureMode, MAX_STRUCTURED_TEXT_BYTES, Request, Ticket,
     Want,
@@ -750,7 +748,6 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
                 monotonic_start_ns,
                 monotonic_end_ns,
                 bytes,
-                image,
                 limits_reached,
             },
             &|source, epochs| {
@@ -850,30 +847,5 @@ fn exceeds_size_limit(allowance: Allowance, candidate: &Candidate) -> bool {
 }
 
 fn mint_submission_id() -> SubmissionId {
-    let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .expect("urandom");
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    SubmissionId::parse(&format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    ))
-    .expect("uuid v4")
+    SubmissionId::parse(&crate::storage::host::random_uuid().expect("urandom")).expect("uuid v4")
 }

@@ -394,7 +394,6 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
         return Err("runtime_provenance_missing");
     };
     if submission.modality != Modality::Text
-        || submission.image
         || submission.encoding != TEXT_ENCODING
         || (submission.projection_version != TEXT_PROJECTION
             && submission.projection_version != AX_TEXT_PROJECTION)

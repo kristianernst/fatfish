@@ -2,13 +2,11 @@
 //! FakeAdapter is not the acquisition path. macOS AX is cfg-gated.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zeroize::Zeroizing;
 
 use crate::journal::{Forget, Journal};
 use crate::policy::admission::DenyReason;
@@ -23,6 +21,7 @@ use crate::runtime::ax::{
 };
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
 use crate::storage::VerifiedCipher;
+use crate::storage::host::{TempDir, random_key};
 
 const BUNDLE: &str = FIRST_SUPPORTED_BUNDLE;
 const CANARY: &str = "m13axcanaryalpha";
@@ -52,12 +51,9 @@ impl LiveAxSlice {
         directory: &Path,
         tree: crate::runtime::ax::AxNode,
     ) -> Result<Value, String> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        File::open("/dev/urandom")
-            .and_then(|mut file| file.read_exact(key.as_mut_slice()))
-            .map_err(|_| "os_randomness_unavailable")?;
+        let key = random_key()?;
         let mut session = Session::open(cipher, directory, key.as_ref(), tree)?;
-        let cleanup = FixtureDirectory(session.directory.clone());
+        let cleanup = TempDir(session.directory.clone());
         session.expect_denied(&session.notes.clone(), DenyReason::Paused)?;
         session.runtime.gate_mut().verify_session();
         session
@@ -190,7 +186,8 @@ impl LiveAxSlice {
         let source_survived = session
             .runtime
             .sink()
-            .source_registered(&workspace, &source)?;
+            .approved_identity(&workspace, &source)?
+            .is_some();
         let policy_restored =
             CompiledPolicy::compile(&session.runtime.sink().approved_policy()?).is_ok();
         session.expect_denied(&session.notes.clone(), DenyReason::Paused)?;
@@ -227,7 +224,7 @@ impl LiveAxSlice {
         )?;
         let deleted = journal.search(&workspace, CANARY, 10)?.is_empty()
             && journal.search(&workspace, CANARY_EDIT, 10)?.is_empty();
-        let enrollment_remains = journal.source_registered(&workspace, &source)?;
+        let enrollment_remains = journal.approved_identity(&workspace, &source)?.is_some();
         drop(journal);
         drop(key);
         fs::remove_dir_all(&cleanup.0).map_err(|_| "fixture_cleanup_failed")?;
@@ -650,17 +647,12 @@ fn document() -> crate::runtime::ax::AxNode {
     )
 }
 
-struct FixtureDirectory(PathBuf);
-impl Drop for FixtureDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use zeroize::Zeroizing;
 
     fn directory(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -788,12 +780,8 @@ mod tests {
         let cipher = VerifiedCipher::test_fixture().unwrap();
         let directory = directory("deny");
         let _ = fs::remove_dir_all(&directory);
-        let mut key = Zeroizing::new([0u8; 32]);
-        File::open("/dev/urandom")
-            .unwrap()
-            .read_exact(key.as_mut_slice())
-            .unwrap();
-        let cleanup = FixtureDirectory(directory.clone());
+        let key = random_key().unwrap();
+        let cleanup = TempDir(directory.clone());
         let mut session = Session::open(&cipher, &directory, key.as_ref(), document()).unwrap();
         session.runtime.gate_mut().verify_session();
         session.runtime.resume().unwrap();

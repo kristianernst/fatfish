@@ -242,8 +242,15 @@ impl SqlCipher {
     ) -> Result<Connection, String> {
         let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "invalid_path")?;
         let mut handle = std::ptr::null_mut();
-        // SQLITE_OPEN_NOFOLLOW, no URI or CREATE. Disk files are reserved first.
-        let flags = (if readonly { 1 } else { 2 }) | 0x0100_0000;
+        const SQLITE_OPEN_READONLY: c_int = 1;
+        const SQLITE_OPEN_READWRITE: c_int = 2;
+        const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
+        // No URI or CREATE. Disk files are reserved first.
+        let flags = (if readonly {
+            SQLITE_OPEN_READONLY
+        } else {
+            SQLITE_OPEN_READWRITE
+        }) | SQLITE_OPEN_NOFOLLOW;
         // SAFETY: valid strings/out pointer; Rc confines use to the owning thread.
         let status = unsafe { (self.open)(path.as_ptr(), &mut handle, flags, std::ptr::null()) };
         if handle.is_null() {
@@ -256,13 +263,18 @@ impl SqlCipher {
         if status != 0 {
             return Err(format!("sqlite_open_{}", status & 255));
         }
+        const SQLITE_LIMIT_LENGTH: c_int = 0;
+        const SQLITE_LIMIT_SQL_LENGTH: c_int = 1;
+        const SQLITE_LIMIT_COLUMN: c_int = 2;
+        const SQLITE_LIMIT_ATTACHED: c_int = 7;
+        const SQLITE_LIMIT_VARIABLE_NUMBER: c_int = 9;
         // SAFETY: a live connection; sqlite3_limit accepts these documented ids.
         unsafe {
-            (self.limit)(handle, 0, 8 * 1024 * 1024); // encoded row / value length
-            (self.limit)(handle, 1, MAX_TEXT_BYTES as c_int); // SQL length
-            (self.limit)(handle, 2, 32); // columns
-            (self.limit)(handle, 7, 0); // attached databases
-            (self.limit)(handle, 9, 128); // bound parameters
+            (self.limit)(handle, SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024);
+            (self.limit)(handle, SQLITE_LIMIT_SQL_LENGTH, MAX_TEXT_BYTES as c_int);
+            (self.limit)(handle, SQLITE_LIMIT_COLUMN, 32);
+            (self.limit)(handle, SQLITE_LIMIT_ATTACHED, 0);
+            (self.limit)(handle, SQLITE_LIMIT_VARIABLE_NUMBER, 128);
         }
         Ok(connection)
     }

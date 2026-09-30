@@ -1,12 +1,12 @@
 //! SQLCipher build verification and the synthetic storage probe.
 mod connection;
+pub(crate) mod host;
 
 use connection::SqlCipher;
 pub(crate) use connection::{Cell, Connection, Param, VerifiedCipher};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -200,11 +200,7 @@ impl StorageProbe {
     }
 
     fn random_key() -> Result<Zeroizing<[u8; 32]>, String> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        fs::File::open("/dev/urandom")
-            .and_then(|mut source| source.read_exact(key.as_mut_slice()))
-            .map_err(|_| "os_randomness_unavailable")?;
-        Ok(key)
+        host::random_key()
     }
 
     fn os_build() -> Option<String> {
