@@ -1,22 +1,27 @@
 # fatfish
 
-Implementation starts at [spikes/M1.0/](spikes/M1.0/) and [AGENTS.md](AGENTS.md).
+Private, Rust-first, single-person work capturer. Text and optional images are first-class evidence. Memory interpretation, model inference, synchronization, company sharing, and autonomous action are outside this milestone.
 
-**Revision 0.1 · September 11, 2026**
+**Software on main:** M1.1 policy, M1.2 encrypted journal, M1.3 native text through one-app live AX. Capture stays synthetic and default-deny. No real-work recording. The operator `live_ax` class, physical lifecycle, and personal-session authorization stay NOT_RUN.
 
-A proposed specification for a private, Rust-first, single-person work capturer. Text and optional images are first-class evidence. Memory interpretation, model inference, synchronization, company sharing, and autonomous action are outside this milestone.
-
-**M1.0 implementation (2026-09-14):** this tree now also contains Rust synthetic probes and a thin, in-process native macOS harness. Start with [the M1.0 runbook](spikes/M1.0/README.md) and [findings](spikes/M1.0/findings.md). The ad-hoc signed bundle builds; SP-01/02/03 remain blocked for real-work capture. No product defaults or handoff contracts changed.
+**Frozen handoff:** revision 0.1, September 11, 2026. The package table below is that handoff, not the current tree.
 
 ## Start here
+
+- [AGENTS.md](AGENTS.md) and `sh scripts/check.sh`
+- M1.1 policy: [contracts/policy-authority.md](contracts/policy-authority.md)
+- M1.2 journal: [contracts/m12/README.md](contracts/m12/README.md), [storage plan](docs/test-plans/m1.2-storage.md)
+- M1.3 classes: [docs/acceptance/README.md](docs/acceptance/README.md)
+- Notes: [docs/changelog/m1.md](docs/changelog/m1.md)
+- M1.0 probes: [spikes/M1.0/](spikes/M1.0/)
+
+## Frozen handoff
 
 Read **docs/archive/FatFish_M1_Capturer_Specification.html** for the self-contained, illustrated document with navigation. It opens locally without a server, JavaScript, external stylesheets, or external image/font downloads. Source-reference hyperlinks only navigate when clicked.
 
 **docs/archive/FatFish_M1_Capturer_Specification.pdf** is the paginated reading copy with a linked contents page. **docs/archive/FatFish_M1_Capturer_Specification.md** is the editable canonical prose source; its diagram links point to the root `assets/` directory.
 
-Begin implementation with Section 21's native feasibility spikes and Section 20's milestone sequence, not with unrestricted real-work recording. The earliest vertical slice uses synthetic inputs and default-deny policy.
-
-## Package contents
+## Frozen handoff package
 
 | Path | Purpose |
 |---|---|
@@ -37,9 +42,9 @@ Begin implementation with Section 21's native feasibility spikes and Section 20'
 
 ## Status and boundaries
 
-The original handoff contains no implemented recorder. The added M1.0 native app is a **synthetic probe only**, with no browser extension, production encryption integration, or model. The supplied SQL and examples are implementation aids, not a substitute for the specification or a security review.
+M1.1–M1.3 software is on main: policy authority, an encrypted journal, and bound live-AX software for `com.apple.TextEdit`. The operator `live_ax` class stays NOT_RUN. Physical lifecycle and personal-session authorization are not implemented. The frozen handoff package is a specification, not a release. There is no browser extension or model.
 
-The schema examples and synthetic image have been checked; the SQL migration has been exercised structurally using ordinary in-memory SQLite. This does not establish SQLCipher encryption, real capture isolation, permission behavior, or application performance. The acceptance matrix links M1.0 blocked findings; all native release gates remain unpassed.
+The schema examples and synthetic image have been checked. Linux portable encryption checks ENC-01–04 pass. That does not establish signed-host Keychain lifecycle, permission behavior, or application performance. Native release gates remain unpassed.
 
 No Python runtime is proposed for the product. Document-generation and specification-checking tools are not product dependencies. No font files are included.
 

@@ -58,10 +58,10 @@ shasum -a 256 -c SHA256SUMS.txt
 
 `sh scripts/check.sh` passed: formatting, Clippy, tests, synthetic fixtures and the ad-hoc signed macOS probe build. Capture remains disabled and native gates are not established. Root archive hashes passed unchanged. JSON, schema checks, token agreement, local Markdown links and image/PDF dimensions passed.
 
-The PDF has **11 pages** in screen order. JPEGs retain their actual JPEG encoding. [SHA256SUMS.txt](SHA256SUMS.txt) covers 11 JPEGs, 11 lossless PNGs, the PDF, three token exports and six display fixtures (**32 files**). Copies in Documents and the three Bobby screenshot destinations match repository bytes. Paths are in the [README](README.md). Scratch proof logs: `/tmp/bra50-groups-check.log`, `/tmp/bra50-groups-verify.log`, `/tmp/bra50-all-final-ocr.jsonl`; reference grouping exercise: `/tmp/bra50-time-group-verify.py`.
+The PDF has **11 pages** in screen order. JPEGs retain their actual JPEG encoding. [SHA256SUMS.txt](SHA256SUMS.txt) covers 11 JPEGs, 11 lossless PNGs, the PDF, three token exports and six display fixtures (**32 files**). Copies in Documents and the three Bobby screenshot destinations matched repository bytes at review. Scratch proof logs: `/tmp/bra50-groups-check.log`, `/tmp/bra50-groups-verify.log`, `/tmp/bra50-all-final-ocr.jsonl`; reference grouping exercise: `/tmp/bra50-time-group-verify.py`.
 
 ## Review gate and limits
 
-This revision requires its own current-head `@codex review`; previous results do not cover the new artifacts. PR #23 and BRA-50 hold live review/CI evidence. Stage remains Working until review is clean. Hosted Actions have previously been blocked by account billing/spending limits, tracked in BRA-55; local checks are not hosted CI success.
+This revision requires its own current-head `@codex review`; previous results do not cover the new artifacts. PR #23 landed; BRA-50 is Done. Hosted Actions have previously been blocked by account billing/spending limits, tracked in BRA-55; local checks are not hosted CI success.
 
 No production shell, capture, grouping/search engine, preferences controller, export, deletion or permission enforcement was built. Motion, scrolling, keyboard/VoiceOver, minimum-width adaptation, native materials and usability acceptance remain implementation tests. Full light appearance and enrollment/grant editors remain deferred. Kristian owns merges; no merge is performed.

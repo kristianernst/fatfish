@@ -6,8 +6,9 @@ checksummed original handoff package. It fixes what the policy authority
 ([BRA-43](https://linear.app/brainf/issue/BRA-43)) and what the runtime owes it back.
 The journal side of the same milestone is
 [`journal-handoff.md`](journal-handoff.md); where the two overlap, the vocabulary is
-shared, not restated. Storage layout stays in [`001_journal.sql`](001_journal.sql) and the
-persisted envelope in [`observation.schema.json`](observation.schema.json).
+shared, not restated. Storage layout stays in [`m12/001_journal.sql`](m12/001_journal.sql) and the
+persisted envelope in [`m12/observation.schema.json`](m12/observation.schema.json).
+Frozen originals remain at the unversioned checksummed paths.
 
 The types are `src/policy/`, inside the existing crate. Spec §3.1 asks for separate crates
 eventually and for modules until a compilation boundary earns the split; nothing here
@@ -41,7 +42,7 @@ A ticket authorizes one read and expires.
 | `session_epoch` | any observed session transition, including apparent resume | authority-wide |
 
 Epochs are `u64` capped at `i64::MAX`. The journal stores all three in STRICT `INTEGER`
-columns, which are signed 64-bit, and `observation.schema.json` carries at most 19 digits;
+columns, which are signed 64-bit, and `m12/observation.schema.json` carries at most 19 digits;
 the smaller limit is the one that binds, because an epoch a live ticket cannot be committed
 under is worse than an exhausted one. `next()` returns `None` at the ceiling and the
 authority blocks: an authority that can no longer retire a generation must not keep issuing
@@ -152,7 +153,7 @@ At most eight grants may authorize one read, because `authorization.grant_ids` c
 most eight. A read whose provenance cannot be recorded in full is refused at admission
 rather than discovered at the commit boundary, after the content has been acquired.
 
-Identity extents are counted in characters, which is what `observation.schema.json` counts.
+Identity extents are counted in characters, which is what `m12/observation.schema.json` counts.
 Counting bytes would refuse a Danish or CJK path the envelope would have carried.
 
 Identity validity is not only an extent check. A path containing a `.` or `..` segment, or
