@@ -4,7 +4,8 @@ This directory is the frozen M1 handoff (specification HTML/MD/PDF and original 
 
 Living trees stay outside this archive:
 
-- `contracts/`, `examples/`, `acceptance/`, `assets/` — current product contracts and fixtures
+- `contracts/m12/`, `contracts/journal-handoff.md`, `contracts/policy-authority.md` — living contracts (frozen root `contracts/` and `examples/` originals are not current)
+- `acceptance/`, `assets/` — acceptance notes and diagrams
 - `docs/test-plans/`, `docs/changelog/`, `docs/ci/` — current plans and notes
 - `docs/acceptance/` — native-session acceptance gate (living; not a release pass)
 - `docs/reflections/` — agent tradeoff notes
