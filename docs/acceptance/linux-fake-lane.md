@@ -45,7 +45,7 @@ Require exit 0 from both scripts. Reports must show
 - Output that labels `live_ax` / `physical` / `personal_authz` / `signed_fixture`
   is rejected, including when libtest prefixes `test <name> ... ` on the same
   line as `Report::emit` JSON (`RUST_TEST_THREADS=1` / single-CPU).
-- Production SQLCipher pin stays unset; the test fixture is not that pin.
+- The SQLCipher test fixture is not the production pin in `native/sqlcipher-build.json`. The CLI exits 2 unless the library matches that pin.
 
 ## Gate labels
 

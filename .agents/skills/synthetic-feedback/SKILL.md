@@ -48,7 +48,7 @@ Require `status: SYNTHETIC_NATIVE_TEXT_PASS`, `enrolled_app_e2e: NOT_STARTED`, a
 cargo run --locked -- native-text-exercise /absolute/pinned/library /absolute/new/fixture-directory
 ```
 
-On this host the production pin is unset, so the CLI exits 2 before creating a journal directory. The passing scenario uses the test-only SQLCipher loader.
+The test fixture is not the production pin in `native/sqlcipher-build.json`. The CLI exits 2 before creating a journal directory unless the library matches that pin. The passing scenario uses the test-only SQLCipher loader.
 
 ### M1.3 enrolled-app E2E
 
@@ -68,7 +68,7 @@ The fixture directory is removed. See [enrolled-app evidence](../../../acceptanc
 cargo run --locked -- enrolled-app-exercise /absolute/pinned/library /absolute/new/fixture-directory
 ```
 
-On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
+The test fixture is not the production pin in `native/sqlcipher-build.json`. The CLI exits 2 before creating a journal directory unless the library matches that pin.
 
 ### BRA-86 Linux fake lane
 
@@ -104,7 +104,7 @@ Require `status: OWNER_CONTROLS_PASS`, `ui: false`, `live_ax: false`,
 cargo run --locked -- owner-controls-exercise /absolute/pinned/library /absolute/new/fixture-directory
 ```
 
-On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
+The test fixture is not the production pin in `native/sqlcipher-build.json`. The CLI exits 2 before creating a journal directory unless the library matches that pin.
 
 ### BRA-63 owner UI (thin inspector)
 
@@ -124,7 +124,7 @@ Pausing… then Paused. Native AppKit is NOT_ESTABLISHED on Linux.
 cargo run --locked -- owner-ui exercise /absolute/pinned/library /absolute/new/fixture-directory [html-directory]
 ```
 
-On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
+The test fixture is not the production pin in `native/sqlcipher-build.json`. The CLI exits 2 before creating a journal directory unless the library matches that pin.
 
 ### Native owner marker continuity (BRA-70)
 
@@ -275,7 +275,7 @@ observation, then present on a later one), and `capture_enabled: false`. See
 cargo run --locked -- live-ax-exercise /absolute/pinned/library /absolute/new/fixture-directory
 ```
 
-On this host the production pin is unset, so the CLI exits 2 before creating a journal directory.
+The test fixture is not the production pin in `native/sqlcipher-build.json`. The CLI exits 2 before creating a journal directory unless the library matches that pin.
 
 For a short fixture iteration:
 
@@ -309,8 +309,8 @@ Require exit 2, `reason: sqlcipher_build_not_verified`, and a manifest with `enc
 
 `scripts/check.sh` now builds or verifies `target/sqlcipher-test/manifest.json`
 before running Rust tests. This separate SQLCipher build adds DBPAGE only for the
-decrypted-page deletion oracle. The production macOS artifact pin remains blocked;
-never copy the test artifact hash into `native/sqlcipher-build.json` to unblock it.
+decrypted-page deletion oracle. The test fixture is not the production pin in
+`native/sqlcipher-build.json`; never copy the test artifact hash into that pin.
 
 For a focused iteration after the build:
 
@@ -345,7 +345,7 @@ When preflight reports no console/login session, the bounded denial check is:
 target/native/FatFishProbe.app/Contents/MacOS/FatFishProbe windows baseline
 ```
 
-Expect exit 2 with `console_session_unavailable_no_appkit_or_capture`. Record the blocker and stop native testing there. Do not grant recording/Accessibility permissions, broaden terminal access, create Keychain items, enable capture, or replace the incomplete SQLCipher pin to make this loop pass. Permissioned windows, physical transitions, signing/Keychain behavior, and encryption success need the separate runbook experiments and owner decisions.
+Expect exit 2 with `console_session_unavailable_no_appkit_or_capture`. Record the blocker and stop native testing there. Do not grant recording/Accessibility permissions, broaden terminal access, create Keychain items, enable capture, or replace the production SQLCipher pin to make this loop pass. Permissioned windows, physical transitions, signing/Keychain behavior, and encryption success need the separate runbook experiments and owner decisions.
 
 The native build needs Xcode and a valid macOS SDK. `scripts/build-probe.sh` accepts `FATFISH_SDK`; its default Xcode SDK can differ from `xcrun --show-sdk-path`. Preserve the working default unless an actual SDK error requires another installed SDK. Other Unix hosts skip the native build and macOS SQLite test; report that reduced coverage. This run verified macOS arm64 only. The storage module uses Unix APIs; do not claim Windows support.
 

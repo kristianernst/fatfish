@@ -1,10 +1,10 @@
 # Journal handoff contract
 
 Status: agreed boundary for M1.1 and M1.2. Not an implementation, and not part of the
-checksummed original handoff package. It fixes only what the policy authority
-([BRA-41](https://linear.app/brainf/issue/BRA-41)), the capture runtime
-([BRA-43](https://linear.app/brainf/issue/BRA-43)) and the encrypted journal writer (M1.2)
-must agree on before any of them is written. Live M1.2 storage layout stays in
+checksummed original handoff package. Policy authority
+([BRA-41](https://linear.app/brainf/issue/BRA-41)), capture runtime
+([BRA-43](https://linear.app/brainf/issue/BRA-43)), and the encrypted journal writer (M1.2)
+are on main. Live M1.2 storage layout stays in
 [`m12/001_journal.sql`](m12/001_journal.sql); the persisted envelope stays in
 [`m12/observation.schema.json`](m12/observation.schema.json). Frozen M1 originals
 remain at the unversioned checksummed paths.
