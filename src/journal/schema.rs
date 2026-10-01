@@ -383,7 +383,7 @@ pub(crate) fn text_body(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str>
     Ok(body)
 }
 
-/// Convert the native-text fallback fixture; real adapters must supply approved metadata.
+/// Submitted metadata for synthetic-text (`synthetic-runtime`) or ax-text (`live-ax`).
 pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static str> {
     let SourceIdentity::Native {
         bundle_id,

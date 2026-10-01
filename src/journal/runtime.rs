@@ -54,9 +54,6 @@ impl Journal {
     pub fn is_paused(&self) -> bool {
         self.paused
     }
-    pub fn revoked_count(&self) -> u64 {
-        self.revoked
-    }
     pub fn write_failed_count(&self) -> u64 {
         self.write_failed
     }

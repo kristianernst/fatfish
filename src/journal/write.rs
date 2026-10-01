@@ -300,7 +300,6 @@ impl Journal {
             .filter(|(_, s)| matches(s))
             .map(|(id, _)| id.clone())
             .collect();
-        self.revoked += ids.len() as u64;
         ids.into_iter()
             .map(|id| {
                 if let Some(submission) = self.pending.remove(&id) {

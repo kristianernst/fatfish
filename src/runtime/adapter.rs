@@ -108,7 +108,6 @@ enum Next {
     #[default]
     Immediate,
     Hold,
-    Fail,
 }
 
 pub enum AcquireStart {
@@ -145,10 +144,6 @@ impl FakeAdapter {
 
     pub fn hold_next(&mut self) {
         self.next = Next::Hold;
-    }
-
-    pub fn fail_next(&mut self) {
-        self.next = Next::Fail;
     }
 
     pub fn set_payload_len(&mut self, len: usize) {
@@ -193,7 +188,6 @@ impl FakeAdapter {
         self.next = Next::Immediate;
         let candidate = self.candidate(identity, image);
         match next {
-            Next::Fail => AcquireStart::Failed,
             Next::Hold => {
                 self.held = Some(candidate);
                 AcquireStart::Held

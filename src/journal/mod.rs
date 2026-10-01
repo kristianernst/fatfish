@@ -57,7 +57,6 @@ pub struct Journal {
     next_gap_flush: Instant,
     paused: bool,
     maintenance_failed: bool,
-    revoked: u64,
     write_failed: u64,
     #[cfg(test)]
     fault: Option<Fault>,
@@ -171,7 +170,6 @@ impl Journal {
             // Every opened handle requires a fresh live resume; stored zero never grants it.
             paused: true,
             maintenance_failed: false,
-            revoked: 0,
             write_failed: 0,
             #[cfg(test)]
             fault: None,
@@ -383,12 +381,10 @@ impl Journal {
         }
         let submission = self.pending.remove(id)?;
         if self.paused {
-            self.revoked += 1;
             self.record_gap(&submission, GapReason::Paused);
             return Some(Outcome::RevokedInFlight(GapReason::Paused));
         }
         if let Err(reason) = live(&submission.source, submission.epochs) {
-            self.revoked += 1;
             self.record_gap(&submission, reason);
             return Some(Outcome::RevokedInFlight(reason));
         }
@@ -396,7 +392,6 @@ impl Journal {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(CommitError::Revoked(reason)) => {
-                self.revoked += 1;
                 self.record_gap(&submission, reason);
                 Outcome::RevokedInFlight(reason)
             }
