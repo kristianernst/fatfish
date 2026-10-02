@@ -48,8 +48,6 @@ const WANTS: [Want; 3] = [
 const SOURCE: &str = "00000000-0000-4000-8000-000000000004";
 const OTHER_SOURCE: &str = "00000000-0000-4000-8000-000000000005";
 
-// ---------------------------------------------------------------- model types
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Img {
     Deny,
@@ -109,8 +107,6 @@ enum Expect {
         grants: Vec<String>,
     },
 }
-
-// --------------------------------------------------------------------- oracle
 
 fn expected(scenario: &Scenario) -> Expect {
     if compiles(scenario).is_err() {
@@ -268,8 +264,6 @@ fn excluded(path: &str) -> bool {
             .iter()
             .any(|segment| path.contains(segment))
 }
-
-// ----------------------------------------------------------------- generation
 
 struct Rng(u64);
 
@@ -442,8 +436,6 @@ fn selector_for(rng: &mut Rng, identity: &Id) -> Sel {
     }
 }
 
-// ------------------------------------------------------------------- fixtures
-
 fn selector_json(selector: &Sel) -> Value {
     match selector {
         Sel::NativeApp(bundle) => json!({"kind": "native_app", "bundle_id": bundle}),
@@ -571,8 +563,6 @@ fn ticket_for(authority: &mut PolicyAuthority<&ManualClock>, identity: &SourceId
         Decision::Deny(reason) => panic!("expected a lease, got {reason:?}"),
     }
 }
-
-// ---------------------------------------------------------------------- tests
 
 #[test]
 fn nothing_is_admitted_before_enrollment() {
