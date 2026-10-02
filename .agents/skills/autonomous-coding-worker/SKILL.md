@@ -5,7 +5,7 @@ description: Implement a scoped fatfish task autonomously, run the changed flow,
 
 # Autonomous coding worker
 
-Read `AGENTS.md` and the `coding-philosophy` and `agent-report-back` repo skills. Work within your Fleet issue, assigned worktree, and success criteria. The default is GPT-6 Astra at xhigh; detailed work uses max as selected by the overseer.
+Read `AGENTS.md` and the `coding-philosophy` and `agent-report-back` repo skills. Work within your Fleet issue, assigned worktree, and success criteria. Default lane: Cursor Cloud Agent, model `grok-4.7`, non-fast, reasoning effort `xhigh`, environment `kristianernst/fatfish`. Do not spawn Codex or GPT-6 Astra.
 
 ## Own the loop
 
@@ -32,4 +32,4 @@ Before stopping, update Fleet using `agent-report-back` and send the overseer:
 - Relevant logs/screenshots with synthetic data only, and limitations such as native gates still unproved.
 - Remaining blocker and next action with an owner, or a clear statement that the scoped work is ready for review.
 
-Use Codex for automated review. A new commit invalidates prior review evidence for the changed diff. Never merge, enable auto-merge, or claim work is merged without checking GitHub.
+No Codex or Astra tip reviews. While the George Astra merge-review gate is paused (2026-10-02), hand off with proofs and `sh scripts/check.sh` exit 0; merge without Astra CLEAR. A new commit invalidates prior proof for the changed diff. Kristian owns merges. Never merge, enable auto-merge, or claim work is merged without checking GitHub.

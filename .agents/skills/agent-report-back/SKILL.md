@@ -15,7 +15,7 @@ Update the Linear Fatfish Fleet issue for that stream before stopping:
 4. Never set Linear Status, Assignee, or Due date for fleet tracking.
 5. Never merge unless Kristian explicitly said so.
 
-Keep the Codex/ChatGPT desktop thread under the `fatfish` project when possible.
+Codex/Astra orchestration is paused (2026-10-02). Report on the Fleet issue. Do not open a Codex desktop thread for fatfish.
 
 ## When you stumble on other issues
 Do not silently ignore real problems outside the current stream.

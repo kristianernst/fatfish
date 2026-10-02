@@ -1,11 +1,11 @@
 ---
 name: oracle
-description: Get deep external feedback on a material fatfish design or debugging uncertainty by preparing focused context and consulting GPT-6 Astra with Pro reasoning in ChatGPT.
+description: Get deep external feedback on a material fatfish design or debugging uncertainty by preparing a focused context package. GPT-6 Astra and Codex consultation are paused.
 ---
 
 # Oracle
 
-Use when focused local investigation leaves a consequential question unresolved, or when Kristian requests `oracle` / `@oracle`. Routine implementation and ordinary PR review stay in Codex.
+Use when focused local investigation leaves a consequential question unresolved, or when Kristian requests `oracle` / `@oracle`. Do not consult GPT-6 Astra or use Codex for fatfish (paused 2026-10-02). Prepare the context package below; do not run the browser consultation.
 
 ## Prepare a decision
 
@@ -20,6 +20,8 @@ Inspect the relevant execution path, contracts, failing output, and attempts fir
 Curate the package directly. A `context-maximizer` skill is optional and not required. After consultation, a short note can also go in `docs/reflections/`. Exclude credentials, personal recordings, unrelated private material, and full-repository dumps. Reinspect the package before sending it.
 
 ## Consult through the browser
+
+Paused 2026-10-02. Do not run this section. Do not open ChatGPT, select GPT-6 Astra, or use Codex for fatfish.
 
 1. Use the available Codex computer/browser tools to open `https://chat.com` in a new conversation. Follow its normal ChatGPT redirect. Inspect current UI state; do not hard-code selectors, model IDs, or account state.
 2. Select GPT-6 Astra and Pro reasoning, verifying both in the visible model controls. If the selector says `Latest`, also inspect the resolved version badge; do not assume that alias still identifies GPT-6. Do not silently use another model, ordinary reasoning, or an API call. If unavailable, keep the package and report the exact missing access to Kristian.
