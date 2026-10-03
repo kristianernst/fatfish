@@ -22,4 +22,4 @@ In GitHub → Settings → Branches → rule for `main`, require these status ch
 - `test`
 - `probes`
 
-Do not enable force-push to `main`. Kristian owns merges. Assistants may merge only after the Codex review gate passes and Kristian explicitly approves the merge.
+Do not enable force-push to `main`. Kristian owns merges. While the Astra/Codex tip-review gate is paused (2026-10-02), hand off Ready with proofs and `sh scripts/check.sh` exit 0 and merge without Astra CLEAR.
