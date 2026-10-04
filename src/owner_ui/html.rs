@@ -269,124 +269,64 @@ fn screen(view: &View<'_>) -> Screen {
     if view.happening == "Blocked" {
         return Screen::Session;
     }
-    if view.glance == Glance::Quit {
-        return Screen::Quit;
-    }
-    if view.glance == Glance::Restart {
-        return Screen::Restart;
-    }
-    if view.glance == Glance::Cache {
-        return Screen::Cache;
-    }
-    if view.glance == Glance::Unenroll {
-        return Screen::Unenroll;
-    }
-    if view.glance == Glance::Battery {
-        return Screen::Battery;
-    }
-    if view.glance == Glance::Failed {
-        return Screen::Failed;
-    }
     if view.glance == Glance::Interrupted && !view.live_capture() && !view.closed {
         return Screen::Interrupted;
     }
-    if view.glance == Glance::Backup {
-        return Screen::Backup;
-    }
-    if view.glance == Glance::Disk {
-        return Screen::Disk;
-    }
-    if view.glance == Glance::Reconnect {
-        return Screen::Reconnect;
-    }
-    if view.glance == Glance::Crash {
-        return Screen::Crash;
-    }
-    if view.glance == Glance::SignOut {
-        return Screen::SignOut;
-    }
-    if view.glance == Glance::Mic {
-        return Screen::Mic;
-    }
-    if view.glance == Glance::Suspend {
-        return Screen::Suspend;
-    }
-    if view.glance == Glance::Wipe {
-        return Screen::Wipe;
-    }
-    if view.glance == Glance::Display {
-        return Screen::Display;
-    }
-    if view.glance == Glance::Rename {
-        return Screen::Rename;
-    }
-    if view.glance == Glance::Permission {
-        return Screen::Permission;
-    }
-    if view.glance == Glance::Archive {
-        return Screen::Archive;
-    }
-    if view.glance == Glance::Locked {
-        return Screen::Locked;
-    }
-    if view.glance == Glance::SourceGone {
-        return Screen::SourceGone;
-    }
-    if view.glance == Glance::Move {
-        return Screen::Move;
-    }
-    if view.glance == Glance::Timezone {
-        return Screen::Timezone;
-    }
-    if view.glance == Glance::ResetSettings {
-        return Screen::ResetSettings;
-    }
-    if view.glance == Glance::Language {
-        return Screen::Language;
-    }
-    if view.glance == Glance::ClearRecent {
-        return Screen::ClearRecent;
-    }
-    if view.glance == Glance::Appearance {
-        return Screen::Appearance;
-    }
-    if view.glance == Glance::ForgetDevice {
-        return Screen::ForgetDevice;
-    }
-    if view.glance == Glance::Locale {
-        return Screen::Locale;
-    }
-    if view.glance == Glance::RemoveEnroll {
-        return Screen::RemoveEnroll;
-    }
-    if view.glance == Glance::Scale {
-        return Screen::Scale;
-    }
-    if view.glance == Glance::PauseAll {
-        return Screen::PauseAll;
-    }
-    if view.glance == Glance::Orientation {
-        return Screen::Orientation;
-    }
-    if view.glance == Glance::ResumeAll {
-        return Screen::ResumeAll;
-    }
-    if view.glance == Glance::InputLanguage {
-        return Screen::InputLanguage;
-    }
-    if view.glance == Glance::StopAll {
-        return Screen::StopAll;
-    }
-    if view.glance == Glance::FontSize {
-        return Screen::FontSize;
-    }
-    if view.glance == Glance::Contrast {
-        return Screen::Contrast;
-    }
-    if view.closed || view.live_capture() {
+    if (view.closed || view.live_capture()) && !wins_during_capture(view.glance) {
         return Screen::Session;
     }
     match view.glance {
+        Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
+        Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
+        glance => glance_screen(glance),
+    }
+}
+
+fn wins_during_capture(glance: Glance) -> bool {
+    matches!(
+        glance,
+        Glance::Quit
+            | Glance::Restart
+            | Glance::Cache
+            | Glance::Unenroll
+            | Glance::Battery
+            | Glance::Failed
+            | Glance::Backup
+            | Glance::Disk
+            | Glance::Reconnect
+            | Glance::Crash
+            | Glance::SignOut
+            | Glance::Mic
+            | Glance::Suspend
+            | Glance::Wipe
+            | Glance::Display
+            | Glance::Rename
+            | Glance::Permission
+            | Glance::Archive
+            | Glance::Locked
+            | Glance::SourceGone
+            | Glance::Move
+            | Glance::Timezone
+            | Glance::ResetSettings
+            | Glance::Language
+            | Glance::ClearRecent
+            | Glance::Appearance
+            | Glance::ForgetDevice
+            | Glance::Locale
+            | Glance::RemoveEnroll
+            | Glance::Scale
+            | Glance::PauseAll
+            | Glance::Orientation
+            | Glance::ResumeAll
+            | Glance::InputLanguage
+            | Glance::StopAll
+            | Glance::FontSize
+            | Glance::Contrast
+    )
+}
+
+fn glance_screen(glance: Glance) -> Screen {
+    match glance {
         Glance::Forget => Screen::Forget,
         Glance::Offline => Screen::Offline,
         Glance::Context => Screen::Context,
@@ -476,8 +416,6 @@ fn screen(view: &View<'_>) -> Screen {
         Glance::Headphones => Screen::Headphones,
         Glance::Airplane => Screen::Airplane,
         Glance::Contrast => Screen::Contrast,
-        Glance::Stopped if view.permitted == "revoked" => Screen::Stopped,
-        Glance::Home if view.happening == "Idle" || view.permitted == "revoked" => Screen::Home,
         Glance::Home | Glance::Session | Glance::Stopped => Screen::Session,
     }
 }
