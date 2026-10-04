@@ -6,14 +6,12 @@
 //! as paused. [`OwnerControls::stop`] is an independent stop path; [`OwnerControls::close`]
 //! (and `Drop`) also request+poll pause. Inspect/search read the journal.
 
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use crate::journal::{Forget, Journal};
 use crate::policy::admission::{DenyReason, Want};
@@ -23,6 +21,7 @@ use crate::policy::ids::{SourceId, SubmissionId, WorkspaceId};
 use crate::runtime::adapter::approved_text;
 use crate::runtime::{CaptureOutcome, CaptureRuntime, PauseFailure, PausePoll};
 use crate::storage::VerifiedCipher;
+use crate::storage::host::{TempDir, random_key};
 
 mod rehearsal;
 pub use rehearsal::RehearsalConfig;
@@ -350,18 +349,19 @@ impl OwnerControls {
             .adapter_mut()
             .set_resolved(self.identity.clone());
         self.runtime.adapter_mut().set_payload(approved_text(text));
-        match self
+        let outcome = match self
             .runtime
             .capture(&self.source, &self.identity, Want::Text)
         {
-            CaptureOutcome::Submitted(_) => Ok(()),
-            CaptureOutcome::Accepted(id) => match self.runtime.complete_accepted(&id) {
-                CaptureOutcome::Submitted(_) | CaptureOutcome::Accepted(_) => Ok(()),
-                CaptureOutcome::Denied(reason) => Err(deny_code(reason)),
-                CaptureOutcome::Held => Err("adapter_held".into()),
-                CaptureOutcome::Gap(reason) => Err(gap_code(reason)),
-                CaptureOutcome::WriteFailed(id) => self.discard_write_failed(id),
-            },
+            CaptureOutcome::Accepted(id) => self.runtime.complete_accepted(&id),
+            other => other,
+        };
+        self.capture_outcome(outcome)
+    }
+
+    fn capture_outcome(&mut self, outcome: CaptureOutcome) -> Result<(), String> {
+        match outcome {
+            CaptureOutcome::Submitted(_) | CaptureOutcome::Accepted(_) => Ok(()),
             CaptureOutcome::Denied(reason) => Err(deny_code(reason)),
             CaptureOutcome::Held => Err("adapter_held".into()),
             CaptureOutcome::Gap(reason) => Err(gap_code(reason)),
@@ -386,12 +386,9 @@ impl OwnerControls {
         cipher: &VerifiedCipher,
         directory: &Path,
     ) -> Result<Value, String> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        File::open("/dev/urandom")
-            .and_then(|mut file| file.read_exact(key.as_mut_slice()))
-            .map_err(|_| "os_randomness_unavailable")?;
+        let key = random_key()?;
         let mut session = Self::open_with(cipher, directory, key.as_ref(), true)?;
-        let cleanup = FixtureDirectory(session.runtime.sink().directory().to_path_buf());
+        let cleanup = TempDir(session.runtime.sink().directory().to_path_buf());
         let opened = session.snapshot();
         session.enroll(BUNDLE_DEFAULT)?;
         session.start()?;
@@ -726,16 +723,12 @@ fn gap_code(reason: crate::policy::ids::GapReason) -> String {
         .unwrap_or_else(|| "gap".into())
 }
 
-struct FixtureDirectory(PathBuf);
-impl Drop for FixtureDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    use zeroize::Zeroizing;
 
     fn directory(tag: &str) -> PathBuf {
         fs::canonicalize(std::env::temp_dir())
@@ -744,21 +737,16 @@ mod tests {
     }
 
     fn key() -> Zeroizing<[u8; 32]> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        File::open("/dev/urandom")
-            .unwrap()
-            .read_exact(key.as_mut_slice())
-            .unwrap();
-        key
+        random_key().unwrap()
     }
 
-    fn session(tag: &str) -> (OwnerControls, FixtureDirectory, Zeroizing<[u8; 32]>) {
+    fn session(tag: &str) -> (OwnerControls, TempDir, Zeroizing<[u8; 32]>) {
         let cipher = VerifiedCipher::test_fixture().unwrap();
         let directory = directory(tag);
         let _ = fs::remove_dir_all(&directory);
         let key = key();
         let session = OwnerControls::open_with(&cipher, &directory, key.as_ref(), true).unwrap();
-        let cleanup = FixtureDirectory(session.runtime.sink().directory().to_path_buf());
+        let cleanup = TempDir(session.runtime.sink().directory().to_path_buf());
         (session, cleanup, key)
     }
 
@@ -881,7 +869,7 @@ mod tests {
         let cleanup = {
             let mut session =
                 OwnerControls::open_with(&cipher, &directory, key.as_ref(), true).unwrap();
-            let cleanup = FixtureDirectory(session.runtime.sink().directory().to_path_buf());
+            let cleanup = TempDir(session.runtime.sink().directory().to_path_buf());
             session.enroll(BUNDLE_DEFAULT).unwrap();
             session.start().unwrap();
             session.capture_text(CANARY).unwrap();

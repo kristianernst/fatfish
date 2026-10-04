@@ -1,10 +1,7 @@
 //! Deterministic native race and fail-closed boundaries.
-//! Hook: [`CaptureRuntime::revoke_uncommitted`]. Journal open refuses empty
-//! and plaintext files; `Fault` points `index` and `delete` are injectable.
+//! Hook: [`CaptureRuntime::revoke_uncommitted`].
 
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::PathBuf;
+use std::fs;
 
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -19,6 +16,7 @@ use crate::runtime::adapter::approved_text;
 use crate::runtime::sink::TestSink;
 use crate::runtime::{CaptureOutcome, CaptureRuntime};
 use crate::storage::VerifiedCipher;
+use crate::storage::host::{TempDir, fill_random, random_key};
 
 const BUNDLE: &str = "com.fixture.notes";
 const CANARY: &str = "bra62boundarycanary";
@@ -67,25 +65,29 @@ fn live_ready() -> CaptureRuntime<TestSink, PolicyAuthority<ManualClock>> {
 }
 
 struct JournalFixture {
-    directory: PathBuf,
+    directory: TempDir,
     cipher: VerifiedCipher,
     key: Zeroizing<[u8; 32]>,
 }
 
 impl JournalFixture {
     fn new() -> Self {
+        let mut leaf = [0u8; 8];
+        fill_random(&mut leaf).unwrap();
         Self {
-            directory: fs::canonicalize(std::env::temp_dir())
-                .unwrap()
-                .join(format!("fatfish-bra62-{}", random_leaf())),
+            directory: TempDir(
+                fs::canonicalize(std::env::temp_dir())
+                    .unwrap()
+                    .join(format!("fatfish-bra62-{:x}", u64::from_le_bytes(leaf))),
+            ),
             cipher: VerifiedCipher::test_fixture().unwrap(),
-            key: crate::storage::host::random_key().unwrap(),
+            key: random_key().unwrap(),
         }
     }
 
     fn journal(&self) -> Journal {
         let mut journal =
-            Journal::open_with(&self.cipher, &self.directory, self.key.as_ref(), true).unwrap();
+            Journal::open_with(&self.cipher, &self.directory.0, self.key.as_ref(), true).unwrap();
         journal
             .register_source(
                 &WorkspaceId::parse("personal").unwrap(),
@@ -103,21 +105,6 @@ impl JournalFixture {
             .unwrap();
         journal
     }
-}
-
-impl Drop for JournalFixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
-    }
-}
-
-fn random_leaf() -> String {
-    let mut bytes = [0u8; 8];
-    File::open("/dev/urandom")
-        .unwrap()
-        .read_exact(&mut bytes)
-        .unwrap();
-    format!("{:x}", u64::from_le_bytes(bytes))
 }
 
 fn journal_runtime(journal: Journal) -> CaptureRuntime<Journal, PolicyAuthority<ManualClock>> {
@@ -195,7 +182,7 @@ fn restart_after_permission_change_stays_denied() {
 
     let journal = Journal::open_with(
         &fixture.cipher,
-        &fixture.directory,
+        &fixture.directory.0,
         fixture.key.as_ref(),
         false,
     )
@@ -265,7 +252,7 @@ fn forget_drops_queued_held_and_late_without_resurrection() {
     drop(runtime);
     let journal = Journal::open_with(
         &fixture.cipher,
-        &fixture.directory,
+        &fixture.directory.0,
         fixture.key.as_ref(),
         false,
     )

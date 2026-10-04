@@ -6,8 +6,6 @@ mod install;
 #[cfg(test)]
 mod rehearsal_tests;
 
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -18,6 +16,7 @@ use crate::owner::{
 };
 use crate::runtime::PauseFailure;
 use crate::storage::VerifiedCipher;
+use crate::storage::host::random_key;
 
 pub use html::serve;
 
@@ -3816,14 +3815,6 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     name.push("-");
     name.push(suffix);
     path.with_file_name(name)
-}
-
-fn random_key() -> Result<Zeroizing<[u8; 32]>, String> {
-    let mut key = Zeroizing::new([0u8; 32]);
-    File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(key.as_mut_slice()))
-        .map_err(|_| "os_randomness_unavailable")?;
-    Ok(key)
 }
 
 #[cfg(test)]
