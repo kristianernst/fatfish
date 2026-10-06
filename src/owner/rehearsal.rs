@@ -348,9 +348,10 @@ mod tests {
     use super::*;
     use crate::policy::clock::ManualClock;
     use crate::runtime::ax::{app_tree, text_area};
+    use crate::storage::host::TempDir;
     use std::sync::Arc;
 
-    fn session(name: &str, clock: Arc<ManualClock>) -> (OwnerControls, FixtureDirectory) {
+    fn session(name: &str, clock: Arc<ManualClock>) -> (OwnerControls, TempDir) {
         let cipher = VerifiedCipher::test_fixture().unwrap();
         let directory = std::fs::canonicalize(std::env::temp_dir())
             .unwrap()
@@ -371,7 +372,7 @@ mod tests {
         .unwrap();
         controls.enroll_configured().unwrap();
         controls.start().unwrap();
-        (controls, FixtureDirectory(directory))
+        (controls, TempDir(directory))
     }
 
     #[test]
