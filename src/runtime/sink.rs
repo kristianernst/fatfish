@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::journal::format_utc;
 use crate::policy::epoch::{Epochs, PolicyEpoch};
 use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{
@@ -606,17 +607,7 @@ pub fn wall_now_ns() -> u64 {
 }
 
 pub fn wall_utc(ns: u64) -> String {
-    let parsed = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns)).expect("wall ns");
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
-        parsed.year(),
-        u8::from(parsed.month()),
-        parsed.day(),
-        parsed.hour(),
-        parsed.minute(),
-        parsed.second(),
-        parsed.nanosecond()
-    )
+    format_utc(OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns)).expect("wall ns"))
 }
 
 /// Scope-local 32-byte digest for the synthetic sink. M1.2 owns the keyed
