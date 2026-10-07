@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Text field</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="text-field.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .text-field-plate {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: max-content;
+            margin: 24px;
+        }
+
+        .text-field-title,
+        .text-field-note,
+        .text-field-caption {
+            margin: 0;
+            font-weight: 400;
+            letter-spacing: 0;
+        }
+
+        .text-field-title {
+            color: var(--color-text-primary);
+            font-size: 40px;
+            font-weight: 500;
+            line-height: 48px;
+            letter-spacing: -0.4px;
+        }
+
+        .text-field-note,
+        .text-field-caption {
+            color: var(--color-text-tertiary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .text-field-line {
+            display: flex;
+            align-items: flex-start;
+            gap: 24px;
+        }
+
+        .text-field-cell {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            gap: var(--space-2);
+            width: 240px;
+        }
+    </style>
+</head>
+<body>
+    <svg width="0" height="0" aria-hidden="true">
+        <symbol id="icon-search" viewBox="0 0 20 20">
+            <path d="M17.5 17.5L13.8833 13.8833" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M15.8333 9.16667C15.8333 12.8486 12.8486 15.8333 9.16667 15.8333C5.48477 15.8333 2.5 12.8486 2.5 9.16667C2.5 5.48477 5.48477 2.5 9.16667 2.5C12.8486 2.5 15.8333 5.48477 15.8333 9.16667Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </symbol>
+    </svg>
+    <main class="text-field-plate">
+        <h1 class="text-field-title">Text field</h1>
+        <p class="text-field-note">Placeholder in tertiary, value in primary. The hairline lifts on hover. Steel ring on focus only.</p>
+        <div class="text-field-line" id="placeholder-row">
+            <div class="text-field-cell">
+                <label class="text-field">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="placeholder-default" type="text" placeholder="Search sessions" aria-label="Search sessions" spellcheck="false" autocomplete="off">
+                </label>
+                <p class="text-field-caption">Default</p>
+            </div>
+            <div class="text-field-cell">
+                <label class="text-field is-hover">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="placeholder-hover" type="text" placeholder="Search sessions" aria-label="Search sessions" spellcheck="false" autocomplete="off">
+                </label>
+                <p class="text-field-caption">Hover</p>
+            </div>
+            <div class="text-field-cell">
+                <label class="text-field is-focus">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="placeholder-focus" type="text" placeholder="Search sessions" aria-label="Search sessions" spellcheck="false" autocomplete="off">
+                </label>
+                <p class="text-field-caption">Focus</p>
+            </div>
+            <div class="text-field-cell">
+                <label class="text-field">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="placeholder-disabled" type="text" placeholder="Search sessions" aria-label="Search sessions" spellcheck="false" autocomplete="off" disabled>
+                </label>
+                <p class="text-field-caption">Disabled</p>
+            </div>
+        </div>
+        <div class="text-field-line" id="filled-row">
+            <div class="text-field-cell">
+                <label class="text-field">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="filled-default" type="text" value="Fleet status" aria-label="Search sessions" spellcheck="false" autocomplete="off">
+                </label>
+                <p class="text-field-caption">Default</p>
+            </div>
+            <div class="text-field-cell">
+                <label class="text-field is-hover">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="filled-hover" type="text" value="Fleet status" aria-label="Search sessions" spellcheck="false" autocomplete="off">
+                </label>
+                <p class="text-field-caption">Hover</p>
+            </div>
+            <div class="text-field-cell">
+                <label class="text-field is-focus">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="filled-focus" type="text" value="Fleet status" aria-label="Search sessions" spellcheck="false" autocomplete="off">
+                </label>
+                <p class="text-field-caption">Focus</p>
+            </div>
+            <div class="text-field-cell">
+                <label class="text-field">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="filled-disabled" type="text" value="Fleet status" aria-label="Search sessions" spellcheck="false" autocomplete="off" disabled>
+                </label>
+                <p class="text-field-caption">Disabled</p>
+            </div>
+        </div>
+    </main>
+</body>
+</html>
