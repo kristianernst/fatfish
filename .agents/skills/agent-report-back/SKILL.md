@@ -13,9 +13,9 @@ Update the Linear Fatfish Fleet issue for that stream before stopping:
 2. Set Stage label only: Working / Watching 1/3 / 2/3 / 3/3 / Ready for review / Holding / Blocked / Done / Cancelled.
 3. Add a short comment: what changed, proof commands/results, blocker if any, next action if owner is needed.
 4. Never set Linear Status, Assignee, or Due date for fleet tracking.
-5. Never merge unless Kristian explicitly said so.
+5. Never merge unless the merge owner says so: George for small / ordinary PRs, Kristian for large / critical-path.
 
-Codex/Astra orchestration is paused (2026-10-02). Report on the Fleet issue. Do not open a Codex desktop thread for fatfish.
+Codex/Astra orchestration is paused (2026-10-02). Report on the Fleet issue. Do not open a Codex desktop thread for fatfish. Ignore `chatgpt-codex-connector` auto-reviews as a merge gate.
 
 ## When you stumble on other issues
 Do not silently ignore real problems outside the current stream.
