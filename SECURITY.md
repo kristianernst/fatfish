@@ -13,4 +13,4 @@ This is not an external disclosure channel. GitHub private vulnerability reporti
 Do not open public issues for vulnerabilities.
 
 ## Scope notes
-M1.0 is synthetic/default-deny feasibility only. Do not weaken default-deny or permission invariants to increase capture coverage.
+M1 capture on main (M1.1 policy, M1.2 journal, M1.3 live AX) stays synthetic and default-deny. Do not weaken default-deny or permission invariants to increase capture coverage.
