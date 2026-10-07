@@ -12,6 +12,7 @@ Reviewed against the installed macOS 26.5 SDK headers and primary documentation 
 | `AXIsProcessTrusted` | Public ApplicationServices | Boolean only | No AX content read or prompt. |
 | `com.apple.screenIsLocked`, `com.apple.screenIsUnlocked` distributed notifications | Undocumented candidates; **not subscribed** | None | Must never be the sole basis for a lock guarantee. Names/delivery may change. |
 | `CGSSessionScreenIsLocked`, private CGS/SkyLight entry points | Undocumented/private candidates; **not queried/linked** | None | No private API fallback. |
+| `IORegistryEntryCreateCFProperty` on the IORegistry root, `IOConsoleLocked` | Public IOKit call; undocumented key. Added later (BRA-71), not part of the 2026-09-14 review | Owner deny hint only (`consoleLockHint`): owner operations proceed only when it reads Boolean `false`; `true`, missing or non-Boolean blocks | Not a universal or immediate lock detector; `false` never resumes a blocked panel or authorizes capture. |
 | `SCShareableContent` | Public ScreenCaptureKit | Transient metadata, filter by own retained window + PID | Foreign metadata is neither logged nor persisted. |
 | `SCContentFilter(desktopIndependentWindow:)` | Public ScreenCaptureKit | Filter exactly one synthetic window | Occlusion/child/overlay behavior requires native fixture results. |
 | `SCScreenshotManager.captureImage(contentFilter:configuration:)` | Public; macOS 14+ | Single frame in memory | No rectangle/display fallback. |

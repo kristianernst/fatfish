@@ -6,7 +6,7 @@ import IOKit
 
 // Probe-only native boundary. All AppKit/ScreenCaptureKit objects stay on main.
 // Rust receives synchronous integers or borrowed buffers; no native pointers
-// survive a Rust call. This app has no journal UI or real-work capture mode.
+// survive a Rust call. No real-work capture mode; OwnerPanel (Owner.swift) is the journal UI.
 final class Output {
     static func emit(_ fields: [String: Any]) {
         var fields = fields

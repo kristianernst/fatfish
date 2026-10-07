@@ -1,5 +1,7 @@
 # Check results — 2026-09-14
 
+> **Superseded.** This is the dated 2026-09-14 record and is kept unchanged below. The current gate is `sh scripts/check.sh` with the toolchain from `rust-toolchain.toml`, and CI runs `.github/workflows/ci.yml`. Signed Keychain/journal results are in the [BRA-48 signed harness](../../../acceptance/sp03-macos-signed-harness.md); later probe commands such as `keychain-delete-fixture` postdate the API scan row.
+
 All captured stdout is restricted to synthetic fixtures, runtime versions/options, permission/session booleans and probe error codes. No screenshots, AX text, window titles, URLs, Keychain values or user content are included.
 
 | Command/check | Result | Evidence / scope |
