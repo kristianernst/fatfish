@@ -80,6 +80,7 @@ Protection Keychain. It never creates a key or replaces a failed journal. The
 Rust `owner-ui serve` command still uses an ephemeral process key; use the native
 panel for pre/post-renewal continuity. After the separately authorized signing
 setup below:
+(That signing setup now lives in the SP-03 row of the [lane table](#focused-lanes-linked-out) above: [sp03-macos-signed-harness](../../../acceptance/sp03-macos-signed-harness.md).)
 
 ```sh
 PROBE=target/native/FatFishProbe.app/Contents/MacOS/FatFishProbe
