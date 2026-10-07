@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Icon button</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icon-button.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .icon-button-plate {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: max-content;
+            margin: 24px;
+        }
+
+        .icon-button-note,
+        .icon-button-name,
+        .icon-button-caption {
+            margin: 0;
+            font-weight: 400;
+            letter-spacing: 0;
+        }
+
+        .icon-button-note,
+        .icon-button-caption {
+            color: var(--color-text-tertiary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .icon-button-line {
+            display: flex;
+            align-items: center;
+            gap: var(--space-4);
+        }
+
+        .icon-button-name {
+            width: 72px;
+            color: var(--color-text-secondary);
+            font-size: var(--type-info-size);
+            line-height: var(--type-info-leading);
+        }
+
+        .icon-button-cell {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: var(--space-2);
+            width: 72px;
+        }
+    </style>
+</head>
+<body>
+    <svg width="0" height="0" aria-hidden="true">
+        <symbol id="icon-ellipsis" viewBox="0 0 20 20">
+            <path d="M10 10.8333C10.4602 10.8333 10.8333 10.4602 10.8333 10C10.8333 9.53976 10.4602 9.16667 10 9.16667C9.53976 9.16667 9.16667 9.53976 9.16667 10C9.16667 10.4602 9.53976 10.8333 10 10.8333Z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M15.8333 10.8333C16.2936 10.8333 16.6667 10.4602 16.6667 10C16.6667 9.53976 16.2936 9.16667 15.8333 9.16667C15.3731 9.16667 15 9.53976 15 10C15 10.4602 15.3731 10.8333 15.8333 10.8333Z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M4.16667 10.8333C4.6269 10.8333 5 10.4602 5 10C5 9.53976 4.6269 9.16667 4.16667 9.16667C3.70643 9.16667 3.33333 9.53976 3.33333 10C3.33333 10.4602 3.70643 10.8333 4.16667 10.8333Z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </symbol>
+        <symbol id="icon-plus" viewBox="0 0 20 20">
+            <path d="M4.16667 10H15.8333" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M10 4.16667V15.8333" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </symbol>
+    </svg>
+    <main class="icon-button-plate">
+        <p class="icon-button-note">Ghost has no chrome until hover. Quiet sits on a soft disc. Focus rings in steel.</p>
+        <div class="icon-button-line">
+            <p class="icon-button-name">Ghost</p>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button" id="ghost-default" aria-label="More">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-ellipsis"/></svg>
+                </button>
+                <p class="icon-button-caption">Default</p>
+            </div>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button is-hover" id="ghost-hover" aria-label="More">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-ellipsis"/></svg>
+                </button>
+                <p class="icon-button-caption">Hover</p>
+            </div>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button is-focus" id="ghost-focus" aria-label="More">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-ellipsis"/></svg>
+                </button>
+                <p class="icon-button-caption">Focus</p>
+            </div>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button" id="ghost-disabled" aria-label="More" disabled>
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-ellipsis"/></svg>
+                </button>
+                <p class="icon-button-caption">Disabled</p>
+            </div>
+        </div>
+        <div class="icon-button-line">
+            <p class="icon-button-name">Quiet</p>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button is-quiet" id="quiet-default" aria-label="More">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-ellipsis"/></svg>
+                </button>
+                <p class="icon-button-caption">Default</p>
+            </div>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button is-quiet is-hover" id="quiet-hover" aria-label="More">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-ellipsis"/></svg>
+                </button>
+                <p class="icon-button-caption">Hover</p>
+            </div>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button is-quiet is-focus" id="quiet-focus" aria-label="More">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-ellipsis"/></svg>
+                </button>
+                <p class="icon-button-caption">Focus</p>
+            </div>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button is-quiet" id="quiet-disabled" aria-label="More" disabled>
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-ellipsis"/></svg>
+                </button>
+                <p class="icon-button-caption">Disabled</p>
+            </div>
+        </div>
+        <div class="icon-button-line">
+            <p class="icon-button-name">Plus</p>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button" id="plus-ghost" aria-label="Add">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-plus"/></svg>
+                </button>
+                <p class="icon-button-caption">Ghost</p>
+            </div>
+            <div class="icon-button-cell">
+                <button type="button" class="icon-button is-quiet" id="plus-quiet" aria-label="Add">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-plus"/></svg>
+                </button>
+                <p class="icon-button-caption">Quiet</p>
+            </div>
+        </div>
+    </main>
+</body>
+</html>
