@@ -44,6 +44,7 @@
 .icon-button.is-quiet.is-focus,
 .icon-button.is-quiet:focus-visible {
     background: var(--color-bg-elevated);
+    border: 2px solid var(--color-accent-control);
 }
 
 .icon-button:disabled,
