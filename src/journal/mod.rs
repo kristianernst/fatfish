@@ -525,31 +525,31 @@ fn modality_name(modality: Modality) -> &'static str {
         Modality::Image => "image",
     }
 }
-fn canonical(value: &str) -> Result<String, String> {
-    let parsed = OffsetDateTime::parse(value, &Rfc3339)
-        .map_err(|_| "journal_wall_time_invalid")?
-        .to_offset(time::UtcOffset::UTC);
-    Ok(format!(
+pub(crate) fn format_utc(value: OffsetDateTime) -> String {
+    let value = value.to_offset(time::UtcOffset::UTC);
+    format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
-        parsed.year(),
-        u8::from(parsed.month()),
-        parsed.day(),
-        parsed.hour(),
-        parsed.minute(),
-        parsed.second(),
-        parsed.nanosecond()
+        value.year(),
+        u8::from(value.month()),
+        value.day(),
+        value.hour(),
+        value.minute(),
+        value.second(),
+        value.nanosecond()
+    )
+}
+fn canonical(value: &str) -> Result<String, String> {
+    Ok(format_utc(
+        OffsetDateTime::parse(value, &Rfc3339).map_err(|_| "journal_wall_time_invalid")?,
     ))
 }
 fn expiry(value: &str, days: i64) -> Result<String, String> {
     let parsed = OffsetDateTime::parse(value, &Rfc3339).map_err(|_| "journal_wall_time_invalid")?;
-    let expires = parsed
-        .checked_add(Duration::days(days))
-        .ok_or("journal_expiry_overflow")?;
-    canonical(
-        &expires
-            .format(&Rfc3339)
-            .map_err(|_| "journal_expiry_overflow")?,
-    )
+    Ok(format_utc(
+        parsed
+            .checked_add(Duration::days(days))
+            .ok_or("journal_expiry_overflow")?,
+    ))
 }
 fn now_utc() -> String {
     #[cfg(test)]
