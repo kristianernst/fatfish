@@ -1,0 +1,122 @@
+.row {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    width: 100%;
+    margin: 0;
+    padding: var(--space-3) var(--space-4) var(--space-3) var(--space-3);
+    border: 0;
+    border-radius: var(--radius-widget);
+    background: transparent;
+    color: inherit;
+    font: 400 var(--type-info-size) / var(--type-info-leading) Inter, sans-serif;
+    letter-spacing: 0;
+    text-align: start;
+    cursor: pointer;
+}
+
+.row:focus {
+    outline: none;
+}
+
+.row.is-hover,
+.row:hover:not(:disabled):not(.is-disabled):not(.is-focus) {
+    background: var(--color-bg-panel);
+}
+
+.row.is-focus,
+.row:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--color-accent-control);
+}
+
+.row:disabled,
+.row.is-disabled {
+    cursor: default;
+    opacity: 1;
+}
+
+.row-mark {
+    box-sizing: border-box;
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    overflow: hidden;
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-full);
+    background: var(--color-bg-elevated);
+}
+
+.row-text {
+    display: flex;
+    flex: 1 0 0;
+    flex-direction: column;
+    gap: var(--space-0);
+    min-width: 0;
+    overflow: hidden;
+}
+
+.row-title,
+.row-secondary {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.row-title {
+    color: var(--color-text-primary);
+    font-size: var(--type-info-size);
+    line-height: var(--type-info-leading);
+}
+
+.row-secondary,
+.row-meta {
+    color: var(--color-text-secondary);
+    font-size: var(--type-info-quiet-size);
+    line-height: var(--type-info-quiet-leading);
+    white-space: nowrap;
+}
+
+.row-meta,
+.row-chevron {
+    flex: none;
+}
+
+.row:disabled .row-title,
+.row:disabled .row-secondary,
+.row:disabled .row-meta,
+.row.is-disabled .row-title,
+.row.is-disabled .row-secondary,
+.row.is-disabled .row-meta {
+    color: var(--color-text-tertiary);
+}
+
+.row-chevron {
+    position: relative;
+    width: 20px;
+    height: 20px;
+}
+
+.row-mark img,
+.row-chevron img {
+    display: block;
+    width: 20px;
+    height: 20px;
+}
+
+.row-chevron .chevron-hover {
+    display: none;
+}
+
+.row.is-hover .chevron-rest,
+.row:hover:not(:disabled):not(.is-disabled):not(.is-focus) .chevron-rest {
+    display: none;
+}
+
+.row.is-hover .chevron-hover,
+.row:hover:not(:disabled):not(.is-disabled):not(.is-focus) .chevron-hover {
+    display: block;
+}
