@@ -12,7 +12,7 @@ cargo run --locked -- fixtures
 sh scripts/check.sh
 ```
 
-Rust 1.91.1 is pinned. This machine has that compiler installed under the `stable` toolchain name rather than `1.91.1`; use `RUSTUP_TOOLCHAIN=stable` here after confirming `rustc +stable --version` is exactly 1.91.1. Dependencies are pinned by `Cargo.lock`. `CARGO_NET_OFFLINE=true` works with the already populated Cargo cache. No Python is required.
+Rust 1.91.1 is pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (with rustfmt and Clippy), which rustup selects automatically. The original M1.0 machine had that compiler only under the `stable` toolchain name; on such a machine use `RUSTUP_TOOLCHAIN=stable` after confirming `rustc +stable --version` is exactly 1.91.1. Dependencies are pinned by `Cargo.lock`. `CARGO_NET_OFFLINE=true` works with the already populated Cargo cache. `sh scripts/check.sh` requires `python3` (the SQLCipher test build, `scripts/sp03_evidence.py` and `scripts/linux_fake_lane_reports.py`).
 
 `fixtures` reports 13 synthetic session transitions, eight geometry cases, and A→B→A rejection. Tests include a late worker released only after the block acknowledgment. These are ordering and geometry experiments, **not observations of OS lock or capture behavior**.
 
@@ -68,7 +68,7 @@ startup never creates, replaces or deletes a key.
 
 The candidate backend is the Data Protection Keychain, `WhenUnlockedThisDeviceOnly`, synchronization disabled, service `org.fatfish.m1.sp03.synthetic`, account `fixture-key-v1`. Reads forbid interaction through `LAContext`. No key is printed, passed through process arguments/environment, or written to a file. Creation uses Security framework randomness. Explicit `keychain-delete-fixture` exists for synthetic cleanup only; there is no replacement path or login-keychain fallback. Only use creation during the signed synthetic validation session; this run performed reads only.
 
-The exact signed-app access group/entitlements are **not yet validated**. Do not treat the accessibility constant as a verified macOS screen-lock guarantee. Test keyboard/menu/idle lock, user switching, sleep/wake, logout/restart, and another signed app's inability to read the item. Record OSStatus with an external operator transition timestamp. Failed key retrieval leaves storage closed. The harness closes each SQLCipher connection before returning and retains no key across commands; holding a database across native session transitions is an M1.2 gate, not a completed test here.
+The signed-app private access group (`3UB628Z9X5.org.fatfish.m1.probe`) and entitlements are validated for the development identity in the [BRA-48 signed harness](../../acceptance/sp03-macos-signed-harness.md); isolation from a second independently signed app stays **NOT_RUN**. Do not treat the accessibility constant as a verified macOS screen-lock guarantee. Test keyboard/menu/idle lock, user switching, sleep/wake, logout/restart, and another signed app's inability to read the item. Record OSStatus with an external operator transition timestamp. Failed key retrieval leaves storage closed. The harness closes each SQLCipher connection before returning and retains no key across commands; holding a database across native session transitions is an M1.2 gate, not a completed test here.
 
 ```sh
 cargo run --locked -- sqlcipher-inspect /absolute/path/libsqlcipher.dylib

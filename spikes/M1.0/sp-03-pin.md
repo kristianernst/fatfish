@@ -109,7 +109,7 @@ build.
 | CommonCrypto provider behavior | The provider is unverified beyond the BRA-48 signed-harness smoke: KDF cost, FIPS posture and error codes may differ, and CommonCrypto cannot be pulled inside the artifact hash the way OpenSSL is on Linux. |
 | Keychain key lifecycle | Signed create/read/delete and journal round trip landed ([BRA-48 harness](../../acceptance/sp03-macos-signed-harness.md)). Independently signed second-app isolation and physical lock/sleep/logout/reboot stay BRA-60 Holding. |
 | Lock, logout and restart | Hold a keyed database across keyboard, menu, idle and switch-user lock, sleep/wake, logout and restart. Record OSStatus with an external transition timestamp. |
-| Signing identity | `security find-identity -v -p codesigning` still reports zero valid identities, so every signed-app claim is untested. |
+| Signing identity | Linux, including this BRA-42 run, cannot sign or run the macOS app, so signed-app claims are untested there. On the Mac, the [BRA-48 harness](../../acceptance/sp03-macos-signed-harness.md) used a development certificate (TeamIdentifier `3UB628Z9X5`) with an Apple-issued profile; profile renewal and the distribution identity remain Kristian's (BRA-60). |
 | Crash and power-loss durability | `synchronous=FULL` recovery, WAL checkpoint behavior and migration rollback under fault injection. |
 | Full temp-file and swap scan | `TEMP_STORE=3` is verified as a compile option, not as an absence of OS-level spill. |
 
