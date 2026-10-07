@@ -44,6 +44,10 @@ case "$(uname -s)" in
   Linux)
     crypto=-DSQLCIPHER_CRYPTO_OPENSSL
     ldflags=-l:libcrypto.a
+    # A static libcrypto.a can need its own deps (e.g. -lz -lzstd); without pkg-config, keep the flags above.
+    for flag in $(pkg-config --static --libs-only-l libcrypto 2>/dev/null); do
+      [ "$flag" = -lcrypto ] || ldflags="$ldflags $flag"
+    done
     library=libsqlite3.so
     ;;
   *) echo "BLOCKED: unsupported SQLCipher test host" >&2; exit 2 ;;
