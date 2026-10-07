@@ -19,6 +19,8 @@ In GitHub → Settings → Branches → rule for `main`, require these status ch
 
 - `rustfmt`
 - `clippy`
+- `sp03 evidence`
+- `fake lane report self-test`
 - `test`
 - `probes`
 
