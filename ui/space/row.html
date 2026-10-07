@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Row</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="row.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .row-plate {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: 400px;
+            margin: 24px;
+        }
+    </style>
+</head>
+<body>
+    <main class="row-plate">
+        <button type="button" class="row" id="row-default">
+            <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+            <span class="row-text">
+                <span class="row-title">Fleet status</span>
+                <span class="row-secondary">Three agents running</span>
+            </span>
+            <span class="row-meta">2m</span>
+            <span class="row-chevron" aria-hidden="true">
+                <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                <img class="chevron-hover" src="icons/chevron.svg" alt="">
+            </span>
+        </button>
+        <button type="button" class="row is-hover" id="row-hover">
+            <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+            <span class="row-text">
+                <span class="row-title">Fleet status</span>
+                <span class="row-secondary">Three agents running</span>
+            </span>
+            <span class="row-meta">2m</span>
+            <span class="row-chevron" aria-hidden="true">
+                <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                <img class="chevron-hover" src="icons/chevron.svg" alt="">
+            </span>
+        </button>
+        <button type="button" class="row is-focus" id="row-focus">
+            <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+            <span class="row-text">
+                <span class="row-title">Fleet status</span>
+                <span class="row-secondary">Three agents running</span>
+            </span>
+            <span class="row-meta">2m</span>
+            <span class="row-chevron" aria-hidden="true">
+                <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                <img class="chevron-hover" src="icons/chevron.svg" alt="">
+            </span>
+        </button>
+        <button type="button" class="row" id="row-disabled" disabled>
+            <span class="row-mark"><img src="icons/terminal-muted.svg" alt=""></span>
+            <span class="row-text">
+                <span class="row-title">Fleet status</span>
+                <span class="row-secondary">Three agents running</span>
+            </span>
+            <span class="row-meta">2m</span>
+            <span class="row-chevron" aria-hidden="true">
+                <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                <img class="chevron-hover" src="icons/chevron.svg" alt="">
+            </span>
+        </button>
+    </main>
+</body>
+</html>
