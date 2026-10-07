@@ -12,7 +12,7 @@ Read `AGENTS.md` and the `coding-philosophy` and `agent-report-back` repo skills
 1. Verify the checkout, base commit, scope, and other agents' ownership before editing. State material assumptions. Resolve routine reversible details yourself; ask about missing information that changes the outcome.
 2. Run the existing relevant flow before changing it. For the current M1.0 code use `synthetic-feedback`. Establish expected output, a relevant failure/denial case, and how the result will be inspected.
 3. Implement the smallest change. Prefer types, functions, and direct logic. Avoid speculative abstractions, defensive branches, and narration in code. Use concise explanatory docstrings only where complexity earns them.
-4. Launch and drive the affected surface yourself: CLI for probes; browser/Chrome or Accessibility for an implemented UI. Inspect observable state, output, and exit codes. Do not substitute a fake UI or a screenshot of a fixture for running the actual feature.
+4. Prove the changed flow on the cheapest honest surface: Linux fake-lane, synthetic, pure Rust, or docs. Use computer use / Chrome / Accessibility only when the Linear issue explicitly requires native/Mac prove. BRA-93 Dock A/B stays HOLD: no Dock/Auto/Sleep relaunches. Inspect observable state, output, and exit codes. Do not substitute a fake UI or a screenshot of a fixture when that issue requires the real feature.
 5. Fix failures within scope, rerun the relevant checks, and review the diff. Add tests for changed behavior or a reproduced bug when useful; do not add tests that merely mirror trivial edits.
 
 ## Unblock yourself
@@ -32,4 +32,4 @@ Before stopping, update Fleet using `agent-report-back` and send the overseer:
 - Relevant logs/screenshots with synthetic data only, and limitations such as native gates still unproved.
 - Remaining blocker and next action with an owner, or a clear statement that the scoped work is ready for review.
 
-No Codex or Astra tip reviews. While the George Astra merge-review gate is paused (2026-10-02), hand off with proofs and `sh scripts/check.sh` exit 0; merge without Astra CLEAR. A new commit invalidates prior proof for the changed diff. Kristian owns merges. Never merge, enable auto-merge, or claim work is merged without checking GitHub.
+No Codex or Astra tip reviews. While the George Astra merge-review gate is paused (2026-10-02), Ready = tip proofs + `sh scripts/check.sh` exit 0 + George review (no Codex/Astra CLEAR). Ignore `chatgpt-codex-connector` auto-reviews as a merge gate. A new commit invalidates prior proof for the changed diff. George merges small / ordinary PRs; Kristian merges large / critical-path. Never merge, enable auto-merge, or claim work is merged without checking GitHub.

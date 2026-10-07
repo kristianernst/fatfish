@@ -1,11 +1,11 @@
 ---
 name: fatfish-overseer
-description: "Coordinate fatfish coding agents: claim Fleet work, dispatch isolated scopes, review runnable proof, and hand PRs to Kristian."
+description: "Coordinate fatfish coding agents: claim Fleet work, dispatch isolated scopes, review runnable proof, and hand small / ordinary PRs to George and large / critical-path PRs to Kristian."
 ---
 
 # fatfish overseer
 
-Use Cursor Cloud Agents and Linear Fatfish Fleet. Do not spawn Codex or GPT-6 Astra. The overseer owns scope, dependencies, integration, and evidence; workers own implementation and their feedback loops. Kristian owns merges.
+Use Cursor Cloud Agents and Linear Fatfish Fleet. Do not spawn Codex or GPT-6 Astra. The overseer owns scope, dependencies, integration, and evidence; workers own implementation and their feedback loops. George merges small / ordinary PRs; Kristian merges large / critical-path.
 
 ## Dispatch
 
@@ -28,7 +28,7 @@ Lane: Cursor CA grok-4.7 non-fast xhigh, env kristianernst/fatfish
 Read AGENTS.md and the coding-philosophy, autonomous-coding-worker,
 synthetic-feedback, and agent-report-back repo skills.
 Run the flow, fix within scope, and report proof and remaining uncertainty.
-Update Fleet before stopping. Kristian owns merges.
+Update Fleet before stopping. George merges small / ordinary PRs; Kristian merges large / critical-path.
 ```
 
 ## Supervise
@@ -41,11 +41,11 @@ Update Fleet before stopping. Kristian owns merges.
 
 ## PR gate
 
-No Codex or Astra tip reviews. While the George Astra merge-review gate is paused (2026-10-02), George reviews with proofs and `sh scripts/check.sh` exit 0. Merge without Astra CLEAR. Do not install another review service. Dependabot PRs use the same proof gate as authored PRs.
+No Codex or Astra tip reviews. While the George Astra merge-review gate is paused (2026-10-02), Ready = tip proofs + `sh scripts/check.sh` exit 0 + George review (no Codex/Astra CLEAR). Ignore `chatgpt-codex-connector` auto-reviews as a merge gate. Do not install another review service. Dependabot PRs use the same proof gate as authored PRs.
 
 Require the current head's `rustfmt`, `clippy`, `test`, and `probes` checks, plus proofs and `sh scripts/check.sh` exit 0 on that head. A new commit invalidates prior proof. Fix and rerun after a new commit.
 
-Fleet stages remain `Working`, `Watching 1/3`, `Watching 2/3`, `Watching 3/3`, and `Ready for review`. While Astra is paused, do not wait on Astra CLEAR or Codex review ticks. `Ready for review` is the handoff once proofs and `sh scripts/check.sh` exit 0 are on the current head. A changed head invalidates that proof. `Done` means merged, verified on GitHub. Kristian owns merges. Never merge or enable auto-merge yourself.
+Fleet stages remain `Working`, `Watching 1/3`, `Watching 2/3`, `Watching 3/3`, and `Ready for review`. While Astra is paused, do not wait on Astra CLEAR, Codex review ticks, or `chatgpt-codex-connector` auto-reviews. `Ready for review` is the handoff once tip proofs, `sh scripts/check.sh` exit 0, and George review are on the current head. A changed head invalidates that proof. `Done` means merged, verified on GitHub. George merges small / ordinary PRs; Kristian merges large / critical-path. Never merge or enable auto-merge yourself.
 
 Repository settings may not enforce this gate. Inspect actual protection/rulesets before claiming enforcement, and report a concrete limitation in Fleet. Do not change account plans or repository visibility.
 
