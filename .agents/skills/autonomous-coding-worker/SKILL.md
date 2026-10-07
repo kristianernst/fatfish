@@ -10,7 +10,7 @@ Read `AGENTS.md` and the `coding-philosophy` and `agent-report-back` repo skills
 ## Own the loop
 
 1. Verify the checkout, base commit, scope, and other agents' ownership before editing. State material assumptions. Resolve routine reversible details yourself; ask about missing information that changes the outcome.
-2. Run the existing relevant flow before changing it. For the current M1.0 code use `synthetic-feedback`. Establish expected output, a relevant failure/denial case, and how the result will be inspected.
+2. Run the existing relevant flow before changing it. Start with `synthetic-feedback`. Establish expected output, a relevant failure/denial case, and how the result will be inspected.
 3. Implement the smallest change. Prefer types, functions, and direct logic. Avoid speculative abstractions, defensive branches, and narration in code. Use concise explanatory docstrings only where complexity earns them.
 4. Prove the changed flow on the cheapest honest surface: Linux fake-lane, synthetic, pure Rust, or docs. Use computer use / Chrome / Accessibility only when the Linear issue explicitly requires native/Mac prove. BRA-93 Dock A/B stays HOLD: no Dock/Auto/Sleep relaunches. Inspect observable state, output, and exit codes. Do not substitute a fake UI or a screenshot of a fixture when that issue requires the real feature.
 5. Fix failures within scope, rerun the relevant checks, and review the diff. Add tests for changed behavior or a reproduced bug when useful; do not add tests that merely mirror trivial edits.
