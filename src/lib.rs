@@ -101,6 +101,25 @@ pub unsafe extern "C" fn ff_check_pixels(
     window::WindowProbe::pixels_match(rgba, width, height, source)
 }
 
+unsafe fn decode_paths_and_key<'a>(
+    library: *const std::ffi::c_char,
+    directory: *const std::ffi::c_char,
+    key: *const u8,
+) -> Result<(&'a str, &'a str, &'a [u8]), String> {
+    // SAFETY: the caller rejected null and owns these buffers for `'a`.
+    unsafe {
+        match (
+            std::ffi::CStr::from_ptr(library).to_str(),
+            std::ffi::CStr::from_ptr(directory).to_str(),
+        ) {
+            (Ok(library), Ok(directory)) => {
+                Ok((library, directory, std::slice::from_raw_parts(key, 32)))
+            }
+            _ => Err("invalid_path".into()),
+        }
+    }
+}
+
 /// # Safety
 /// Both paths are non-null NUL-terminated UTF-8 strings, live for the call;
 /// `key` points to exactly 32 initialized bytes. No buffers are retained. The
@@ -116,17 +135,11 @@ pub unsafe extern "C" fn ff_storage_probe(
         return 2;
     }
     // SAFETY: valid strings and key buffer are guaranteed by the native caller.
-    let result = unsafe {
-        let library = std::ffi::CStr::from_ptr(library).to_str();
-        let directory = std::ffi::CStr::from_ptr(directory).to_str();
-        match (library, directory) {
-            (Ok(library), Ok(directory)) => {
-                let key = std::slice::from_raw_parts(key, 32);
-                storage::StorageProbe::exercise(library, directory, key, create)
-            }
-            _ => Err("invalid_path".into()),
-        }
-    };
+    let result = unsafe { decode_paths_and_key(library, directory, key) }.and_then(
+        |(library, directory, key)| {
+            storage::StorageProbe::exercise(library, directory, key, create)
+        },
+    );
     match result {
         Ok(report) => {
             Report::emit(report);
@@ -180,20 +193,16 @@ pub unsafe extern "C" fn ff_journal_probe(
         return 2;
     }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
-    let result = unsafe {
-        match (
-            std::ffi::CStr::from_ptr(library).to_str(),
-            std::ffi::CStr::from_ptr(directory).to_str(),
-        ) {
-            (Ok(library), Ok(directory)) => journal::keyed_probe(
+    let result = unsafe { decode_paths_and_key(library, directory, key) }.and_then(
+        |(library, directory, key)| {
+            journal::keyed_probe(
                 std::path::Path::new(library),
                 std::path::Path::new(directory),
-                std::slice::from_raw_parts(key, 32),
+                key,
                 create,
-            ),
-            _ => Err("invalid_path".into()),
-        }
-    };
+            )
+        },
+    );
     match result {
         Ok(report) => {
             Report::emit(report);
@@ -236,19 +245,15 @@ pub unsafe extern "C" fn ff_journal_hold_open(
         return 2;
     }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
-    let result = unsafe {
-        match (
-            std::ffi::CStr::from_ptr(library).to_str(),
-            std::ffi::CStr::from_ptr(directory).to_str(),
-        ) {
-            (Ok(library), Ok(directory)) => journal::hold_open(
+    let result = unsafe { decode_paths_and_key(library, directory, key) }.and_then(
+        |(library, directory, key)| {
+            journal::hold_open(
                 std::path::Path::new(library),
                 std::path::Path::new(directory),
-                std::slice::from_raw_parts(key, 32),
-            ),
-            _ => Err("invalid_path".into()),
-        }
-    };
+                key,
+            )
+        },
+    );
     emit_hold(result)
 }
 
@@ -393,25 +398,18 @@ unsafe fn owner_open(
         return 2;
     }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
-    let result = unsafe {
-        match (
-            std::ffi::CStr::from_ptr(library).to_str(),
-            std::ffi::CStr::from_ptr(directory).to_str(),
-        ) {
-            (Ok(library), Ok(directory)) => {
-                let library = std::path::Path::new(library);
-                let directory = std::path::Path::new(directory);
-                let key = std::slice::from_raw_parts(key, 32);
-                match rehearsal {
-                    Some((config, ax)) => owner_ui::OwnerPanel::open_rehearsal_with_ax(
-                        library, directory, key, create, config, ax,
-                    ),
-                    None => owner_ui::OwnerPanel::open_with_key(library, directory, key, create),
-                }
+    let result = unsafe { decode_paths_and_key(library, directory, key) }.and_then(
+        |(library, directory, key)| {
+            let library = std::path::Path::new(library);
+            let directory = std::path::Path::new(directory);
+            match rehearsal {
+                Some((config, ax)) => owner_ui::OwnerPanel::open_rehearsal_with_ax(
+                    library, directory, key, create, config, ax,
+                ),
+                None => owner_ui::OwnerPanel::open_with_key(library, directory, key, create),
             }
-            _ => Err("invalid_path".into()),
-        }
-    };
+        },
+    );
     match result {
         Ok(session) => {
             OWNER.with(|slot| *slot.borrow_mut() = Some(session));
