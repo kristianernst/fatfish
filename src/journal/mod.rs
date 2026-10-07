@@ -48,7 +48,7 @@ pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason
 pub struct Journal {
     db: Connection,
     directory: PathBuf,
-    _lock: File,
+    _lock: WriterLock,
     digest_key: Zeroizing<[u8; 32]>,
     owner_principal_id: String,
     pending: BTreeMap<SubmissionId, JournalSubmission>,
@@ -117,6 +117,9 @@ impl Journal {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("journal_writer_already_open".into());
         }
+        let lock = WriterLock(lock);
+        #[cfg(test)]
+        tests::inherit_writer_lock(&lock.0);
         if !create {
             refuse_plaintext_journal(&path)?;
         }
@@ -407,11 +410,16 @@ impl Journal {
     }
 }
 
-impl Drop for Journal {
+/// Held `writer.lock` flock. Close alone would not release it while a child
+/// forked meanwhile still holds the inherited fd (until its exec), so a prompt
+/// reopen after a failed open or drop would see `journal_writer_already_open`.
+struct WriterLock(File);
+
+impl Drop for WriterLock {
     fn drop(&mut self) {
-        // SAFETY: this fd holds the exclusive writer lock for the journal lifetime.
+        // SAFETY: this fd holds the exclusive writer lock until this guard drops.
         unsafe {
-            libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN);
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
     }
 }

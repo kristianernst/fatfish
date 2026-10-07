@@ -176,6 +176,17 @@ fn second_open_is_the_single_instance_contract() {
 }
 
 #[test]
+fn drop_releases_writer_lock_despite_inherited_fd() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+    // Drop path only; a forked child holds this copy of the lock fd until its exec.
+    let inherited = journal._lock.0.try_clone().unwrap();
+    drop(journal);
+    assert!(fixture.reopen().is_paused());
+    drop(inherited);
+}
+
+#[test]
 fn rejected_reopen_preserves_live_writer_locks() {
     let fixture = Fixture::new();
     let mut journal = fixture.create();
@@ -278,4 +289,20 @@ fn index_and_delete_faults_are_explicit_and_atomic() {
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);
     assert!(journal.search(&workspace(), CANARY, 10).unwrap().is_empty());
+}
+
+#[test]
+fn failed_open_releases_writer_lock_despite_inherited_fd() {
+    let fixture = Fixture::new();
+    drop(fixture.create());
+    let mut wrong = Zeroizing::new(*fixture.key);
+    wrong[0] ^= 1;
+    arm_inherited_writer_lock();
+    assert!(
+        Journal::open_with(&fixture.cipher, &fixture.directory, wrong.as_ref(), false).is_err()
+    );
+    // A forked child still holds this copy of the lock fd until its exec.
+    let inherited = take_inherited_writer_lock();
+    assert!(fixture.reopen().is_paused());
+    drop(inherited);
 }
