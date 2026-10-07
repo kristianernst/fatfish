@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Session detail</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="panel.css">
+    <link rel="stylesheet" href="row.css">
+    <link rel="stylesheet" href="section-label.css">
+    <link rel="stylesheet" href="icon-button.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .session-detail-plate {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: max-content;
+            margin: 24px;
+        }
+
+        .session-detail-note {
+            width: 400px;
+            margin: 0;
+            color: var(--color-text-tertiary);
+            font-size: var(--type-info-quiet-size);
+            font-weight: 400;
+            line-height: var(--type-info-quiet-leading);
+            letter-spacing: 0;
+        }
+
+        .session-detail-panel {
+            width: 400px;
+        }
+
+        .session-detail-header {
+            display: flex;
+            flex: none;
+            align-items: center;
+            gap: var(--space-2);
+            padding-bottom: var(--space-2);
+        }
+
+        .session-detail-header .section-label {
+            flex: 1 0 0;
+            width: auto;
+            min-width: 0;
+        }
+
+        .session-detail-panel > .section-label,
+        .session-detail-panel > .row {
+            flex: none;
+        }
+    </style>
+</head>
+<body>
+    <main class="session-detail-plate">
+        <p class="session-detail-note">Opening a session: at rest, back focused, and empty activity.</p>
+        <section class="panel session-detail-panel" id="session-detail-rest" aria-label="Session at rest">
+            <div class="session-detail-header">
+                <button type="button" class="icon-button is-quiet" id="session-detail-rest-back" aria-label="Back">
+                    <img class="icon-button-glyph" src="icons/chevron-left.svg" width="20" height="20" alt="">
+                </button>
+                <div class="section-label">
+                    <p class="section-label-label">Release notes</p>
+                    <p class="section-label-caption">Draft ready for review</p>
+                </div>
+            </div>
+            <div class="section-label">
+                <p class="section-label-label">Status</p>
+            </div>
+            <button type="button" class="row" id="session-detail-rest-agent">
+                <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Agent</span>
+                    <span class="row-secondary">Writing the draft</span>
+                </span>
+                <span class="row-meta">Running</span>
+            </button>
+            <button type="button" class="row" id="session-detail-rest-branch">
+                <span class="row-mark"><img src="icons/folder.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Branch</span>
+                    <span class="row-secondary">Based on main</span>
+                </span>
+                <span class="row-meta">release-notes-draft</span>
+            </button>
+            <div class="section-label">
+                <p class="section-label-label">Recent activity</p>
+            </div>
+            <button type="button" class="row" id="session-detail-rest-draft">
+                <span class="row-mark"><img src="icons/folder.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Draft updated</span>
+                    <span class="row-secondary">Three sections revised</span>
+                </span>
+                <span class="row-meta">2m</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+            <button type="button" class="row" id="session-detail-rest-review">
+                <span class="row-mark"><img src="icons/search.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Review requested</span>
+                    <span class="row-secondary">Two reviewers added</span>
+                </span>
+                <span class="row-meta">10m</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+            <button type="button" class="row" id="session-detail-rest-started">
+                <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Session started</span>
+                    <span class="row-secondary">Agent picked up the brief</span>
+                </span>
+                <span class="row-meta">1h</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+        </section>
+        <section class="panel session-detail-panel" id="session-detail-focus" aria-label="Session with back focused">
+            <div class="session-detail-header">
+                <button type="button" class="icon-button is-quiet is-focus" id="session-detail-focus-back" aria-label="Back">
+                    <img class="icon-button-glyph" src="icons/chevron-left.svg" width="20" height="20" alt="">
+                </button>
+                <div class="section-label">
+                    <p class="section-label-label">Release notes</p>
+                    <p class="section-label-caption">Draft ready for review</p>
+                </div>
+            </div>
+            <div class="section-label">
+                <p class="section-label-label">Status</p>
+            </div>
+            <button type="button" class="row" id="session-detail-focus-agent">
+                <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Agent</span>
+                    <span class="row-secondary">Writing the draft</span>
+                </span>
+                <span class="row-meta">Running</span>
+            </button>
+            <button type="button" class="row" id="session-detail-focus-branch">
+                <span class="row-mark"><img src="icons/folder.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Branch</span>
+                    <span class="row-secondary">Based on main</span>
+                </span>
+                <span class="row-meta">release-notes-draft</span>
+            </button>
+            <div class="section-label">
+                <p class="section-label-label">Recent activity</p>
+            </div>
+            <button type="button" class="row" id="session-detail-focus-draft">
+                <span class="row-mark"><img src="icons/folder.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Draft updated</span>
+                    <span class="row-secondary">Three sections revised</span>
+                </span>
+                <span class="row-meta">2m</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+            <button type="button" class="row" id="session-detail-focus-review">
+                <span class="row-mark"><img src="icons/search.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Review requested</span>
+                    <span class="row-secondary">Two reviewers added</span>
+                </span>
+                <span class="row-meta">10m</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+            <button type="button" class="row" id="session-detail-focus-started">
+                <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Session started</span>
+                    <span class="row-secondary">Agent picked up the brief</span>
+                </span>
+                <span class="row-meta">1h</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+        </section>
+        <section class="panel session-detail-panel" id="session-detail-empty" aria-label="Session with empty activity">
+            <div class="session-detail-header">
+                <button type="button" class="icon-button is-quiet" id="session-detail-empty-back" aria-label="Back">
+                    <img class="icon-button-glyph" src="icons/chevron-left.svg" width="20" height="20" alt="">
+                </button>
+                <div class="section-label">
+                    <p class="section-label-label">Release notes</p>
+                    <p class="section-label-caption">Draft ready for review</p>
+                </div>
+            </div>
+            <div class="section-label">
+                <p class="section-label-label">Status</p>
+            </div>
+            <button type="button" class="row" id="session-detail-empty-agent">
+                <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Agent</span>
+                    <span class="row-secondary">Picking up the brief</span>
+                </span>
+                <span class="row-meta">Starting</span>
+            </button>
+            <button type="button" class="row" id="session-detail-empty-branch">
+                <span class="row-mark"><img src="icons/folder.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Branch</span>
+                    <span class="row-secondary">Based on main</span>
+                </span>
+                <span class="row-meta">release-notes-draft</span>
+            </button>
+            <div class="section-label">
+                <p class="section-label-label">Recent activity</p>
+            </div>
+            <button type="button" class="row" id="session-detail-empty-none" disabled>
+                <span class="row-mark"><img src="icons/more-muted.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">No activity yet</span>
+                    <span class="row-secondary">Updates will show up here</span>
+                </span>
+            </button>
+        </section>
+    </main>
+</body>
+</html>
