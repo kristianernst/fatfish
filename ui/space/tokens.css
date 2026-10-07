@@ -3,6 +3,7 @@
     --color-bg-panel: #1a1a1a;
     --color-bg-elevated: #121212;
     --color-border-subtle: #1a1a1a;
+    --color-border-default: #2e2e2e;
     --color-text-primary: #e8e8e8;
     --color-text-secondary: #8a8a8a;
     --color-text-tertiary: #6b6b6b;
@@ -16,6 +17,7 @@
     --space-4: 16px;
     --radius-widget: 28px;
     --radius-full: 9999px;
+    --radius-button: 9999px;
     --type-info-size: 15px;
     --type-info-leading: 22px;
     --type-info-quiet-size: 13px;

@@ -1,0 +1,59 @@
+.icon-button {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-button);
+    background: transparent;
+    color: var(--color-icon-default);
+    cursor: pointer;
+    appearance: none;
+}
+
+.icon-button:focus {
+    outline: none;
+}
+
+.icon-button.is-quiet {
+    background: var(--color-bg-elevated);
+    border: 1px solid var(--color-border-subtle);
+}
+
+.icon-button.is-hover,
+.icon-button:hover:not(:disabled):not(.is-disabled):not(.is-focus):not(:focus-visible) {
+    background: var(--color-bg-panel);
+}
+
+.icon-button.is-quiet.is-hover,
+.icon-button.is-quiet:hover:not(:disabled):not(.is-disabled):not(.is-focus):not(:focus-visible) {
+    background: var(--color-bg-panel);
+    border-color: var(--color-border-default);
+}
+
+.icon-button.is-focus,
+.icon-button:focus-visible {
+    background: transparent;
+    border: 2px solid var(--color-accent-control);
+}
+
+.icon-button.is-quiet.is-focus,
+.icon-button.is-quiet:focus-visible {
+    background: var(--color-bg-elevated);
+}
+
+.icon-button:disabled,
+.icon-button.is-disabled {
+    color: var(--color-icon-muted);
+    cursor: default;
+    opacity: 1;
+}
+
+.icon-button-glyph {
+    display: block;
+    flex: none;
+}
