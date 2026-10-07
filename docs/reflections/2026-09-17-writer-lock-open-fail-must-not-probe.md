@@ -18,4 +18,4 @@ Linux OFD locks can leave live search working after a probe close. Error string 
 - Probe after lock-open-fail only when no writer can exist — false; the lock file can be unreadable while a writer is live.
 
 ## Recommended next step
-Keep lock-open-fail fail-closed without touching `journal.db`. Prove writable `F_WRLCK` on a private fd (`exclusive_lock_fd_must_be_writable`). `scripts/check.sh` defaults `RUST_TEST_THREADS=1` because `crash_child` fork+exec can inherit `writer.lock` OFDs and flake parallel reopen.
+Keep lock-open-fail fail-closed without touching `journal.db`. Prove writable `F_WRLCK` on a private fd (`exclusive_lock_fd_must_be_writable`).
