@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Together</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="row.css">
+    <link rel="stylesheet" href="section-label.css">
+    <link rel="stylesheet" href="icon-button.css">
+    <link rel="stylesheet" href="text-field.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .together-plate {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: max-content;
+            margin: 24px;
+        }
+
+        .together-note {
+            width: 400px;
+            margin: 0;
+            color: var(--color-text-tertiary);
+            font-size: var(--type-info-quiet-size);
+            font-weight: 400;
+            line-height: var(--type-info-quiet-leading);
+            letter-spacing: 0;
+        }
+
+        .together-panel {
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-1);
+            width: 400px;
+            height: 463px;
+            padding: var(--space-3);
+            overflow: hidden;
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-canvas);
+        }
+
+        .together-header {
+            display: flex;
+            flex: none;
+            align-items: center;
+            gap: var(--space-2);
+            padding-bottom: var(--space-2);
+        }
+
+        .together-header .text-field {
+            flex: 1 0 0;
+            width: auto;
+            min-width: 0;
+        }
+
+        .together-panel > .section-label,
+        .together-panel > .row {
+            flex: none;
+        }
+    </style>
+</head>
+<body>
+    <svg width="0" height="0" aria-hidden="true">
+        <symbol id="icon-search" viewBox="0 0 20 20">
+            <path d="M17.5 17.5L13.8833 13.8833" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M15.8333 9.16667C15.8333 12.8486 12.8486 15.8333 9.16667 15.8333C5.48477 15.8333 2.5 12.8486 2.5 9.16667C2.5 5.48477 5.48477 2.5 9.16667 2.5C12.8486 2.5 15.8333 5.48477 15.8333 9.16667Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </symbol>
+        <symbol id="icon-plus" viewBox="0 0 20 20">
+            <path d="M4.16667 10H15.8333" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M10 4.16667V15.8333" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </symbol>
+    </svg>
+    <main class="together-plate">
+        <p class="together-note">Four primitives, one panel. One row shows hover, the archived row is disabled.</p>
+        <section class="together-panel" id="together-panel" aria-label="Sessions">
+            <div class="together-header">
+                <label class="text-field">
+                    <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
+                    <input class="text-field-input" id="together-search" type="text" placeholder="Search sessions" aria-label="Search sessions" spellcheck="false" autocomplete="off">
+                </label>
+                <button type="button" class="icon-button is-quiet" id="together-add" aria-label="Add">
+                    <svg class="icon-button-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-plus"/></svg>
+                </button>
+            </div>
+            <div class="section-label" id="together-recent">
+                <p class="section-label-label">Recent sessions</p>
+                <p class="section-label-caption">Newest first.</p>
+            </div>
+            <button type="button" class="row" id="together-fleet">
+                <span class="row-mark"><img src="icons/terminal.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Fleet status</span>
+                    <span class="row-secondary">Three agents running</span>
+                </span>
+                <span class="row-meta">2m</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+            <button type="button" class="row is-hover" id="together-release">
+                <span class="row-mark"><img src="icons/folder.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Release notes</span>
+                    <span class="row-secondary">Draft ready for review</span>
+                </span>
+                <span class="row-meta">1h</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+            <button type="button" class="row" id="together-symposium">
+                <span class="row-mark"><img src="icons/folder.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Symposium deck</span>
+                    <span class="row-secondary">Edited yesterday</span>
+                </span>
+                <span class="row-meta">Mon</span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+            <div class="section-label" id="together-earlier">
+                <p class="section-label-label">Earlier</p>
+            </div>
+            <button type="button" class="row" id="together-archived" disabled>
+                <span class="row-mark"><img src="icons/terminal-muted.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">Archived run</span>
+                    <span class="row-secondary">Read only</span>
+                </span>
+                <span class="row-chevron" aria-hidden="true">
+                    <img class="chevron-rest" src="icons/chevron-muted.svg" alt="">
+                    <img class="chevron-hover" src="icons/chevron.svg" alt="">
+                </span>
+            </button>
+        </section>
+    </main>
+</body>
+</html>
