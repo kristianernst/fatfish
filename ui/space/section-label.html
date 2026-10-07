@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Section label</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="section-label.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .section-label-plate {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: 400px;
+            margin: 24px;
+        }
+    </style>
+</head>
+<body>
+    <main class="section-label-plate">
+        <div class="section-label" id="with-caption">
+            <p class="section-label-label">Recent sessions</p>
+            <p class="section-label-caption">Newest first. Archived sessions stay out of this list.</p>
+        </div>
+        <div class="section-label" id="label-only">
+            <p class="section-label-label">Earlier</p>
+        </div>
+    </main>
+</body>
+</html>
