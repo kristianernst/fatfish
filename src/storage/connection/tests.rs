@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -39,29 +40,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-fn manifest() -> Value {
-    let path = std::env::var_os("FATFISH_SQLCIPHER_TEST_MANIFEST")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test/manifest.json")
-        });
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn commoncrypto_rejects_a_different_or_missing_os_build() {
-    let (library, mut pin) = VerifiedCipher::test_pin(&manifest()).unwrap();
-    let platform = format!("macos/{}", std::env::consts::ARCH);
-    for os_build in [json!("different-build"), Value::Null] {
-        pin["artifacts"][&platform]["os_build"] = os_build;
-        assert!(
-            matches!(VerifiedCipher::load_pinned(Path::new(&library), &pin),
-            Err(reason) if reason == "sqlcipher_build_not_verified")
-        );
     }
 }
 
@@ -263,166 +241,12 @@ fn full_wal_and_memory_temporary_work_hold_at_runtime() {
 }
 
 #[test]
-fn test_manifest_is_source_provider_options_and_artifact_bound() {
-    let original = manifest();
-    let (path, pin) = VerifiedCipher::test_pin(&original).unwrap();
-    assert!(VerifiedCipher::load_pinned(Path::new(&path), &pin).is_ok());
-    for field in [
-        "candidate_version",
-        "commit",
-        "tarball_sha256",
-        "sqlite_source_id",
-    ] {
-        let mut altered = original.clone();
-        altered["source"][field] = json!("mismatch");
-        assert!(VerifiedCipher::test_pin(&altered).is_err());
-    }
-    let mut altered = original.clone();
-    altered["required_compile_options"]
-        .as_array_mut()
-        .unwrap()
-        .pop();
-    assert!(VerifiedCipher::test_pin(&altered).is_err());
-    let mut altered = original.clone();
-    altered["artifact"]["crypto_provider"] = json!("mismatch");
-    assert!(VerifiedCipher::test_pin(&altered).is_err());
-    for field in ["sha256", "crypto_provider_version"] {
-        let mut altered = original.clone();
-        altered["artifact"][field] = json!("mismatch");
-        let (path, pin) = VerifiedCipher::test_pin(&altered).unwrap();
-        assert!(VerifiedCipher::load_pinned(Path::new(&path), &pin).is_err());
-    }
-    assert!(VerifiedCipher::load(Path::new(&path)).is_err());
-    #[cfg(target_os = "macos")]
-    assert!(VerifiedCipher::load(Path::new("/usr/lib/libsqlite3.dylib")).is_err());
-}
-
-#[test]
-fn atomic_replacement_cannot_run_unverified_constructors() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let fixture = Fixture::new();
-    let (source, _) = VerifiedCipher::test_pin(&manifest()).unwrap();
-    let original = fixture.0.join("installation");
-    let replacement = fixture.0.join("replacement");
-    fs::copy(source, &original).unwrap();
-    let mut compiler = Command::new("cc");
-    if cfg!(target_os = "macos") {
-        compiler.arg("-dynamiclib");
-    } else {
-        compiler.args(["-shared", "-fPIC"]);
-    }
-    let mut compiler = compiler
-        .args(["-x", "c", "-", "-o"])
-        .arg(&replacement)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    compiler.stdin.take().unwrap().write_all(
-        b"#include <stdlib.h>\n__attribute__((constructor)) static void init(void) { _Exit(93); }\n"
-    ).unwrap();
-    assert!(compiler.wait_with_output().unwrap().status.success());
-
-    for (mode, expected) in [("control", 93), ("pin_rejection", 0), ("replacement", 0)] {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "storage::connection::tests::library_replacement_child",
-                "--nocapture",
-            ])
-            .env("FATFISH_LIBRARY_REPLACEMENT_MODE", mode)
-            .env("FATFISH_LIBRARY_REPLACEMENT_DIRECTORY", &fixture.0)
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(expected),
-            "library replacement mode: {mode}"
-        );
-    }
-}
-
-#[test]
-fn library_replacement_child() {
-    let Ok(mode) = std::env::var("FATFISH_LIBRARY_REPLACEMENT_MODE") else {
-        return;
-    };
-    let directory =
-        PathBuf::from(std::env::var_os("FATFISH_LIBRARY_REPLACEMENT_DIRECTORY").unwrap());
-    let original = directory.join("installation");
-    let replacement = directory.join("replacement");
-    if mode == "control" {
-        let _ = Library::open(&replacement, None);
-        panic!("replacement constructor did not run");
-    }
-    let (_, pin) = VerifiedCipher::test_pin(&manifest()).unwrap();
-    if mode == "pin_rejection" {
-        assert!(
-            matches!(VerifiedCipher::load_pinned(&replacement, &pin), Err(reason) if reason == "sqlcipher_build_not_verified")
-        );
-        return;
-    }
-    let artifact = LibraryArtifact::snapshot(&original).unwrap().unwrap();
-    let digest = artifact.digest.clone();
-    let snapshot = artifact.directory.0.clone();
-    assert!(
-        fs::metadata(artifact.directory.path())
-            .unwrap()
-            .permissions()
-            .readonly()
-    );
-    assert_eq!(
-        fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777,
-        0o500
-    );
-    fs::rename(&replacement, &original).unwrap();
-    let cipher = VerifiedCipher::load_artifact(artifact, &pin).unwrap();
-    fs::remove_file(&original).unwrap();
-    let report = StorageProbe::inspect_loaded(&cipher.api, &pin).unwrap();
-    assert_eq!(report["artifact_sha256"], digest);
-    assert_eq!(report["storage_test_eligible"], true);
-    let db = cipher.api.connection(Path::new(":memory:"), false).unwrap();
-    drop(cipher);
-    assert!(snapshot.exists());
-    assert_eq!(db.scalar("SELECT 1", &[]).unwrap(), Cell::Integer(1));
-    drop(db);
-    assert!(!snapshot.exists());
-}
-
-#[test]
-fn library_snapshots_are_bounded_and_removed_on_pin_failure() {
-    let (source, mut pin) = VerifiedCipher::test_pin(&manifest()).unwrap();
-    let artifact = LibraryArtifact::snapshot(Path::new(&source))
-        .unwrap()
-        .unwrap();
-    let directory = artifact.directory.0.clone();
-    let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
-    pin["artifacts"][&platform]["sha256"] = json!("mismatch");
-    assert!(VerifiedCipher::load_artifact(artifact, &pin).is_err());
-    assert!(!directory.exists());
-
-    let fixture = Fixture::new();
-    let oversized = fixture.0.join("oversized-library");
-    fs::File::create(&oversized)
-        .unwrap()
-        .set_len(MAX_LIBRARY_BYTES + 1)
-        .unwrap();
-    assert!(
-        matches!(LibraryArtifact::snapshot(&oversized), Err(reason) if reason == "library_size_limit")
-    );
-}
-
-#[test]
 fn linked_self_check_matches_pin() {
     let pin: Value = serde_json::from_str(BUILD).unwrap();
     let report = StorageProbe::inspect_linked().unwrap();
     assert_eq!(report["backend"], "linked");
     assert_eq!(report["build_pinned"], true);
     assert_eq!(report["storage_test_eligible"], true);
-    assert_eq!(report["artifact_sha256"], Value::Null);
     assert!(
         report["cipher_version"]
             .as_str()

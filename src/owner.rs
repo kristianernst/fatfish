@@ -113,13 +113,8 @@ pub struct OwnerControls {
 }
 
 impl OwnerControls {
-    pub fn open(
-        library: &Path,
-        directory: &Path,
-        key: &[u8],
-        create: bool,
-    ) -> Result<Self, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn open(directory: &Path, key: &[u8], create: bool) -> Result<Self, String> {
+        let cipher = VerifiedCipher::linked()?;
         Self::open_with(&cipher, directory, key, create)
     }
 
@@ -377,8 +372,8 @@ impl OwnerControls {
         self.read_records(|journal| journal.search(&self.workspace, query, 10))
     }
 
-    pub fn exercise(library: &Path, directory: &Path) -> Result<Value, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn exercise(directory: &Path) -> Result<Value, String> {
+        let cipher = VerifiedCipher::linked()?;
         Self::exercise_with(&cipher, directory)
     }
 
@@ -1107,17 +1102,5 @@ mod tests {
         assert_eq!(report["release_approved"], false);
         assert!(!directory.exists());
         crate::Report::emit(report);
-    }
-
-    #[test]
-    fn missing_library_does_not_create_the_journal_directory() {
-        let directory =
-            std::env::temp_dir().join(format!("fatfish-bra63-missing-{}", std::process::id()));
-        assert!(!directory.exists());
-        assert!(
-            OwnerControls::exercise(Path::new("/fatfish/nonexistent/library.dylib"), &directory)
-                .is_err()
-        );
-        assert!(!directory.exists());
     }
 }

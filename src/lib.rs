@@ -101,6 +101,8 @@ pub unsafe extern "C" fn ff_check_pixels(
     window::WindowProbe::pixels_match(rgba, width, height, source)
 }
 
+/// `library` stays in the C ABI for the Swift harness but is ignored: SQLCipher is
+/// linked into this crate. It is still decoded so a malformed caller fails closed.
 unsafe fn decode_paths_and_key<'a>(
     library: *const std::ffi::c_char,
     directory: *const std::ffi::c_char,
@@ -135,11 +137,8 @@ pub unsafe extern "C" fn ff_storage_probe(
         return 2;
     }
     // SAFETY: valid strings and key buffer are guaranteed by the native caller.
-    let result = unsafe { decode_paths_and_key(library, directory, key) }.and_then(
-        |(library, directory, key)| {
-            storage::StorageProbe::exercise(library, directory, key, create)
-        },
-    );
+    let result = unsafe { decode_paths_and_key(library, directory, key) }
+        .and_then(|(_, directory, key)| storage::StorageProbe::exercise(directory, key, create));
     match result {
         Ok(report) => {
             Report::emit(report);
@@ -153,18 +152,13 @@ pub unsafe extern "C" fn ff_storage_probe(
     }
 }
 
+/// Inspects the linked SQLCipher. `library` is kept for the C ABI and ignored.
+///
 /// # Safety
-/// `library` is a NUL-terminated UTF-8 string, live for this synchronous call.
+/// Never dereferences `library`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ff_sqlcipher_inspect(library: *const std::ffi::c_char) -> i32 {
-    if library.is_null() {
-        return 2;
-    }
-    // SAFETY: the native caller owns the string for the duration of this call.
-    let result = unsafe { std::ffi::CStr::from_ptr(library) }
-        .to_str()
-        .map_err(|_| "invalid_path".into())
-        .and_then(storage::StorageProbe::inspect);
+pub unsafe extern "C" fn ff_sqlcipher_inspect(_library: *const std::ffi::c_char) -> i32 {
+    let result = storage::StorageProbe::inspect_linked();
     match result {
         Ok(report) => {
             let eligible = report["storage_test_eligible"] == true;
@@ -193,16 +187,10 @@ pub unsafe extern "C" fn ff_journal_probe(
         return 2;
     }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
-    let result = unsafe { decode_paths_and_key(library, directory, key) }.and_then(
-        |(library, directory, key)| {
-            journal::keyed_probe(
-                std::path::Path::new(library),
-                std::path::Path::new(directory),
-                key,
-                create,
-            )
-        },
-    );
+    let result =
+        unsafe { decode_paths_and_key(library, directory, key) }.and_then(|(_, directory, key)| {
+            journal::keyed_probe(std::path::Path::new(directory), key, create)
+        });
     match result {
         Ok(report) => {
             Report::emit(report);
@@ -245,15 +233,8 @@ pub unsafe extern "C" fn ff_journal_hold_open(
         return 2;
     }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
-    let result = unsafe { decode_paths_and_key(library, directory, key) }.and_then(
-        |(library, directory, key)| {
-            journal::hold_open(
-                std::path::Path::new(library),
-                std::path::Path::new(directory),
-                key,
-            )
-        },
-    );
+    let result = unsafe { decode_paths_and_key(library, directory, key) }
+        .and_then(|(_, directory, key)| journal::hold_open(std::path::Path::new(directory), key));
     emit_hold(result)
 }
 
@@ -398,18 +379,16 @@ unsafe fn owner_open(
         return 2;
     }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
-    let result = unsafe { decode_paths_and_key(library, directory, key) }.and_then(
-        |(library, directory, key)| {
-            let library = std::path::Path::new(library);
+    let result =
+        unsafe { decode_paths_and_key(library, directory, key) }.and_then(|(_, directory, key)| {
             let directory = std::path::Path::new(directory);
             match rehearsal {
-                Some((config, ax)) => owner_ui::OwnerPanel::open_rehearsal_with_ax(
-                    library, directory, key, create, config, ax,
-                ),
-                None => owner_ui::OwnerPanel::open_with_key(library, directory, key, create),
+                Some((config, ax)) => {
+                    owner_ui::OwnerPanel::open_rehearsal_with_ax(directory, key, create, config, ax)
+                }
+                None => owner_ui::OwnerPanel::open_with_key(directory, key, create),
             }
-        },
-    );
+        });
     match result {
         Ok(session) => {
             OWNER.with(|slot| *slot.borrow_mut() = Some(session));

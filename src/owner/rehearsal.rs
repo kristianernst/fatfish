@@ -110,7 +110,6 @@ pub(super) struct Rehearsal {
 
 impl OwnerControls {
     pub fn open_rehearsal(
-        library: &Path,
         directory: &Path,
         key: &[u8],
         create: bool,
@@ -118,18 +117,17 @@ impl OwnerControls {
     ) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
-            Self::open_rehearsal_with_ax(library, directory, key, create, config, LiveAx::macos())
+            Self::open_rehearsal_with_ax(directory, key, create, config, LiveAx::macos())
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (library, directory, key, create, config);
+            let _ = (directory, key, create, config);
             Err("rehearsal_platform_unavailable".into())
         }
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn open_rehearsal_with_ax(
-        library: &Path,
         directory: &Path,
         key: &[u8],
         create: bool,
@@ -138,7 +136,7 @@ impl OwnerControls {
     ) -> Result<Self, String> {
         ax.validate_target(&config.target)
             .map_err(|_| "rehearsal_binding_unavailable")?;
-        let cipher = VerifiedCipher::load(library)?;
+        let cipher = VerifiedCipher::linked()?;
         // Loading the cipher may take time; check again before opening a journal.
         ax.validate_target(&config.target)
             .map_err(|_| "rehearsal_binding_unavailable")?;

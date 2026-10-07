@@ -63,13 +63,13 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn create(library: &Path, directory: &Path, key: &[u8]) -> Result<Self, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn create(directory: &Path, key: &[u8]) -> Result<Self, String> {
+        let cipher = VerifiedCipher::linked()?;
         Self::open_with(&cipher, directory, key, true)
     }
 
-    pub fn open(library: &Path, directory: &Path, key: &[u8]) -> Result<Self, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn open(directory: &Path, key: &[u8]) -> Result<Self, String> {
+        let cipher = VerifiedCipher::linked()?;
         Self::open_with(&cipher, directory, key, false)
     }
 

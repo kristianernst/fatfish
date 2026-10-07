@@ -883,34 +883,27 @@ pub struct OwnerPanel {
 }
 
 impl OwnerPanel {
-    pub fn open(library: &Path, directory: &Path) -> Result<Self, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn open(directory: &Path) -> Result<Self, String> {
+        let cipher = VerifiedCipher::linked()?;
         let key = random_key()?;
         Self::open_with(&cipher, directory, key.as_ref(), true)
     }
 
-    pub fn open_with_key(
-        library: &Path,
-        directory: &Path,
-        key: &[u8],
-        create: bool,
-    ) -> Result<Self, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn open_with_key(directory: &Path, key: &[u8], create: bool) -> Result<Self, String> {
+        let cipher = VerifiedCipher::linked()?;
         Self::open_with(&cipher, directory, key, create)
     }
 
     pub fn open_rehearsal(
-        library: &Path,
         directory: &Path,
         key: &[u8],
         create: bool,
         config: RehearsalConfig,
     ) -> Result<Self, String> {
-        Self::open_rehearsal_with_ax(library, directory, key, create, config, None)
+        Self::open_rehearsal_with_ax(directory, key, create, config, None)
     }
 
     pub(crate) fn open_rehearsal_with_ax(
-        library: &Path,
         directory: &Path,
         key: &[u8],
         create: bool,
@@ -920,12 +913,10 @@ impl OwnerPanel {
         let selected = ax.is_some();
         let controls = match ax {
             #[cfg(target_os = "macos")]
-            Some(ax) => {
-                OwnerControls::open_rehearsal_with_ax(library, directory, key, create, config, ax)
-            }
+            Some(ax) => OwnerControls::open_rehearsal_with_ax(directory, key, create, config, ax),
             #[cfg(not(target_os = "macos"))]
             Some(_) => Err("rehearsal_platform_unavailable".into()),
-            None => OwnerControls::open_rehearsal(library, directory, key, create, config),
+            None => OwnerControls::open_rehearsal(directory, key, create, config),
         }?;
         let mut panel = Self::wrap(controls);
         if !create || selected {
@@ -3507,16 +3498,12 @@ impl OwnerPanel {
         }
     }
 
-    pub fn exercise(library: &Path, directory: &Path) -> Result<Value, String> {
-        Self::exercise_to(library, directory, None)
+    pub fn exercise(directory: &Path) -> Result<Value, String> {
+        Self::exercise_to(directory, None)
     }
 
-    pub fn exercise_to(
-        library: &Path,
-        directory: &Path,
-        html_dir: Option<&Path>,
-    ) -> Result<Value, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn exercise_to(directory: &Path, html_dir: Option<&Path>) -> Result<Value, String> {
+        let cipher = VerifiedCipher::linked()?;
         Self::exercise_with(&cipher, directory, html_dir)
     }
 

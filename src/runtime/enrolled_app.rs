@@ -26,8 +26,8 @@ const SOURCE: &str = "00000000-0000-4000-8000-000000000051";
 pub struct EnrolledApp;
 
 impl EnrolledApp {
-    pub fn exercise(library: &Path, directory: &Path) -> Result<Value, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn exercise(directory: &Path) -> Result<Value, String> {
+        let cipher = VerifiedCipher::linked()?;
         Self::exercise_with(&cipher, directory)
     }
 
@@ -522,20 +522,6 @@ mod tests {
         drop(session);
         drop(key);
         drop(cleanup);
-        assert!(!directory.exists());
-    }
-
-    #[test]
-    fn missing_library_does_not_create_the_journal_directory() {
-        let directory = std::env::temp_dir().join(format!(
-            "fatfish-m13-enrolled-missing-{}",
-            std::process::id()
-        ));
-        assert!(!directory.exists());
-        assert!(
-            EnrolledApp::exercise(Path::new("/fatfish/nonexistent/library.dylib"), &directory)
-                .is_err()
-        );
         assert!(!directory.exists());
     }
 }

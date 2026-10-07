@@ -16,7 +16,7 @@ needed.
 ## What is pinned
 
 [`native/sqlcipher-build.json`](../../native/sqlcipher-build.json) is the acceptance pin;
-[`scripts/build-sqlcipher.sh`](../../scripts/build-sqlcipher.sh) is the build recipe. The
+`scripts/build-sqlcipher.sh` was the build recipe (removed in BRA-169; SQLCipher is now statically linked). The
 split keeps one source of truth for each: the script decides how to build, the pin decides
 what the result must be.
 

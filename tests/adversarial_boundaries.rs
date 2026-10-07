@@ -6,13 +6,12 @@ use fatfish_spikes::policy::authority::{Permissions, PolicyAuthority};
 use fatfish_spikes::policy::clock::ManualClock;
 use fatfish_spikes::policy::identity::{Origin, SourceIdentity};
 use fatfish_spikes::policy::ids::SourceId;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const SOURCE: &str = "00000000-0000-4000-8000-000000000004";
-const MISSING_LIBRARY: &str = "/fatfish/nonexistent/library.so";
 
 fn grant() -> String {
     json!({
@@ -99,16 +98,6 @@ fn key() -> [u8; 32] {
     key
 }
 
-fn test_library() -> Option<PathBuf> {
-    let path = std::env::var_os("FATFISH_SQLCIPHER_TEST_MANIFEST")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test/manifest.json")
-        });
-    let manifest: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    Some(PathBuf::from(manifest["artifact"]["path"].as_str()?))
-}
-
 #[test]
 fn pause_invalidates_outstanding_and_closes_admission() {
     let clock = ManualClock::new(0);
@@ -182,21 +171,17 @@ fn permission_change_revokes_the_generation() {
 fn missing_or_unverified_key_never_creates_a_journal() {
     let dir = Temp::new();
     let key = key();
-    assert!(Journal::create(Path::new(MISSING_LIBRARY), &dir.0, &key).is_err());
+    assert!(Journal::create(&dir.0, &[]).is_err());
     assert!(!dir.0.exists());
-    assert!(Journal::create(Path::new(MISSING_LIBRARY), &dir.0, &[]).is_err());
-    assert!(!dir.0.exists());
-    assert!(Journal::open(Path::new(MISSING_LIBRARY), &dir.0, &key).is_err());
+    assert!(Journal::open(&dir.0, &key).is_err());
     assert!(!dir.0.exists());
 
     fs::create_dir_all(&dir.0).unwrap();
     let planted = dir.0.join("journal.db");
     fs::write(&planted, b"SQLite format 3\0bra62fixturecanary").unwrap();
     let before = fs::read(&planted).unwrap();
-    assert!(Journal::open(Path::new(MISSING_LIBRARY), &dir.0, &key).is_err());
+    assert!(Journal::open(&dir.0, &key).is_err());
     assert_eq!(before, fs::read(&planted).unwrap());
-    if let Some(library) = test_library() {
-        assert!(Journal::create(&library, &dir.0, &key).is_err());
-        assert_eq!(before, fs::read(&planted).unwrap());
-    }
+    assert!(Journal::create(&dir.0, &key).is_err());
+    assert_eq!(before, fs::read(&planted).unwrap());
 }
