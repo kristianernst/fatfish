@@ -39,6 +39,57 @@ type BindInteger = unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
 type Key = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
 type Limit = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 
+#[cfg(not(target_os = "macos"))]
+use openssl_sys as _;
+
+/// Symbols from the statically linked SQLCipher (build.rs). Signatures match sqlite3.h.
+mod linked {
+    use std::ffi::{c_char, c_int, c_void};
+    type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
+    unsafe extern "C" {
+        pub(super) fn sqlite3_open_v2(
+            f: *const c_char,
+            db: *mut *mut c_void,
+            flags: c_int,
+            vfs: *const c_char,
+        ) -> c_int;
+        pub(super) fn sqlite3_close(db: *mut c_void) -> c_int;
+        pub(super) fn sqlite3_prepare_v2(
+            db: *mut c_void,
+            sql: *const c_char,
+            n: c_int,
+            stmt: *mut *mut c_void,
+            tail: *mut *const c_char,
+        ) -> c_int;
+        pub(super) fn sqlite3_step(stmt: *mut c_void) -> c_int;
+        pub(super) fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
+        pub(super) fn sqlite3_column_count(stmt: *mut c_void) -> c_int;
+        pub(super) fn sqlite3_column_type(stmt: *mut c_void, i: c_int) -> c_int;
+        pub(super) fn sqlite3_column_text(stmt: *mut c_void, i: c_int) -> *const u8;
+        pub(super) fn sqlite3_column_blob(stmt: *mut c_void, i: c_int) -> *const c_void;
+        pub(super) fn sqlite3_column_bytes(stmt: *mut c_void, i: c_int) -> c_int;
+        pub(super) fn sqlite3_column_int64(stmt: *mut c_void, i: c_int) -> i64;
+        pub(super) fn sqlite3_bind_parameter_count(stmt: *mut c_void) -> c_int;
+        pub(super) fn sqlite3_bind_text(
+            stmt: *mut c_void,
+            i: c_int,
+            v: *const c_char,
+            n: c_int,
+            d: Destructor,
+        ) -> c_int;
+        pub(super) fn sqlite3_bind_blob(
+            stmt: *mut c_void,
+            i: c_int,
+            v: *const c_void,
+            n: c_int,
+            d: Destructor,
+        ) -> c_int;
+        pub(super) fn sqlite3_bind_int64(stmt: *mut c_void, i: c_int, v: i64) -> c_int;
+        pub(super) fn sqlite3_limit(db: *mut c_void, id: c_int, v: c_int) -> c_int;
+        pub(super) fn sqlite3_key(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
+    }
+}
+
 struct SnapshotDirectory(PathBuf);
 
 impl SnapshotDirectory {
@@ -187,7 +238,7 @@ pub(super) struct SqlCipher {
     bind_integer: BindInteger,
     limit: Limit,
     pub(super) key: Option<Key>,
-    _library: Library,
+    _library: Option<Library>,
 }
 
 impl SqlCipher {
@@ -202,11 +253,41 @@ impl SqlCipher {
         Self::from_library(Library::open(&artifact.directory.path(), Some(artifact))?)
     }
 
+    pub(super) fn is_linked(&self) -> bool {
+        self._library.is_none()
+    }
+
     pub(super) fn artifact_sha256(&self) -> Option<&str> {
         self._library
+            .as_ref()?
             .artifact
             .as_ref()
             .map(|artifact| artifact.digest.as_str())
+    }
+
+    /// SQLCipher compiled from the vendored, pinned amalgamation by build.rs.
+    pub(super) fn linked() -> Rc<Self> {
+        use linked::*;
+        Rc::new(Self {
+            open: sqlite3_open_v2,
+            close: sqlite3_close,
+            prepare: sqlite3_prepare_v2,
+            step: sqlite3_step,
+            finalize: sqlite3_finalize,
+            columns: sqlite3_column_count,
+            column_type: sqlite3_column_type,
+            text: sqlite3_column_text,
+            blob: sqlite3_column_blob,
+            bytes: sqlite3_column_bytes,
+            integer: sqlite3_column_int64,
+            parameters: sqlite3_bind_parameter_count,
+            bind_text: sqlite3_bind_text,
+            bind_blob: sqlite3_bind_blob,
+            bind_integer: sqlite3_bind_int64,
+            limit: sqlite3_limit,
+            key: Some(sqlite3_key),
+            _library: None,
+        })
     }
 
     fn from_library(library: Library) -> Result<Rc<Self>, String> {
@@ -230,7 +311,7 @@ impl SqlCipher {
                 bind_integer: library.symbol(c"sqlite3_bind_int64")?,
                 limit: library.symbol(c"sqlite3_limit")?,
                 key: library.symbol(c"sqlite3_key").ok(),
-                _library: library,
+                _library: Some(library),
             }))
         }
     }
@@ -562,6 +643,20 @@ impl VerifiedCipher {
         Self::load_pinned(path, &pin)
     }
 
+    /// Fail-closed self-check of the linked build against the source pin.
+    pub(crate) fn linked() -> Result<Self, String> {
+        let pin = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
+        Self::linked_pinned(&pin)
+    }
+
+    fn linked_pinned(pin: &Value) -> Result<Self, String> {
+        let api = SqlCipher::linked();
+        if StorageProbe::inspect_loaded(&api, pin)?["storage_test_eligible"] != true {
+            return Err("sqlcipher_build_not_verified".into());
+        }
+        Ok(Self { api })
+    }
+
     fn load_pinned(path: &Path, pin: &Value) -> Result<Self, String> {
         let artifact = LibraryArtifact::snapshot(path)?.ok_or("library_unavailable")?;
         Self::load_artifact(artifact, pin)
@@ -604,17 +699,7 @@ impl VerifiedCipher {
 
     #[cfg(test)]
     pub(crate) fn test_fixture() -> Result<Self, String> {
-        let path = std::env::var_os("FATFISH_SQLCIPHER_TEST_MANIFEST")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test/manifest.json")
-            });
-        let manifest: Value = serde_json::from_slice(
-            &fs::read(path).map_err(|_| "sqlcipher_test_fixture_not_built")?,
-        )
-        .map_err(|_| "invalid_test_manifest")?;
-        let (library, pin) = Self::test_pin(&manifest)?;
-        Self::load_pinned(Path::new(&library), &pin)
+        Self::linked()
     }
 
     #[cfg(test)]

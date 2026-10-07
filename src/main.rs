@@ -10,6 +10,14 @@ impl Cli {
         let args: Vec<String> = std::env::args().skip(1).collect();
         match args.as_slice() {
             [cmd] if cmd == "fixtures" => Report::emit(FixtureRunner::run()?),
+            [cmd] if cmd == "sqlcipher-linked" => {
+                let result = StorageProbe::inspect_linked()?;
+                let blocked = result["storage_test_eligible"] != true;
+                Report::emit(result);
+                if blocked {
+                    return Err("sqlcipher_build_not_verified".into());
+                }
+            }
             [cmd, library] if cmd == "sqlcipher-inspect" => {
                 let result = StorageProbe::inspect(library)?;
                 let blocked = result["storage_test_eligible"] != true;

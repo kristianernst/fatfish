@@ -25,6 +25,13 @@ impl StorageProbe {
         Self::inspect_loaded(&api, &pin)
     }
 
+    /// Fail-closed self-check of the statically linked SQLCipher; content-free manifest.
+    pub fn inspect_linked() -> Result<Value, String> {
+        let cipher = VerifiedCipher::linked()?;
+        let pin: Value = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
+        Self::inspect_loaded(&cipher.api, &pin)
+    }
+
     fn inspect_loaded(api: &Rc<SqlCipher>, pin: &Value) -> Result<Value, String> {
         let hash = api.artifact_sha256();
         let db = api.connection(Path::new(":memory:"), false)?;
@@ -70,17 +77,32 @@ impl StorageProbe {
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         let artifact = &pin["artifacts"][&platform];
         let os_build = Self::os_build();
+        let source_pinned = pin["sqlite_source_id"].as_str() == Some(source.as_str())
+            && cipher.split_whitespace().next() == pin["candidate_version"].as_str();
+        // Linked bytes come from the hash-gated amalgamation (build.rs), so the pin
+        // is the source identity plus the crypto provider compiled in.
+        let host = if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "other"
+        };
+        let linked_provider = pin["linked"]["crypto"][host].as_str();
         // CommonCrypto lives in Apple's shared cache and may report "unknown".
         // Its bytes are not covered by our dylib hash; bind eligibility to the OS.
-        let os_pinned = std::env::consts::OS != "macos"
+        let os_pinned = api.is_linked()
+            || std::env::consts::OS != "macos"
             || (os_build.is_some() && artifact["os_build"].as_str() == os_build.as_deref());
-        let pinned = hash.is_some()
-            && os_pinned
-            && artifact["sha256"].as_str() == hash
-            && artifact["crypto_provider"].as_str() == Some(provider.as_str())
-            && artifact["crypto_provider_version"].as_str() == Some(provider_version.as_str())
-            && pin["sqlite_source_id"].as_str() == Some(source.as_str())
-            && cipher.split_whitespace().next() == pin["candidate_version"].as_str();
+        let pinned = source_pinned
+            && if api.is_linked() {
+                linked_provider == Some(provider.as_str())
+            } else {
+                hash.is_some()
+                    && os_pinned
+                    && artifact["sha256"].as_str() == hash
+                    && artifact["crypto_provider"].as_str() == Some(provider.as_str())
+                    && artifact["crypto_provider_version"].as_str()
+                        == Some(provider_version.as_str())
+            };
         let encryption_present = !cipher.is_empty() && api.key.is_some();
         let eligible = encryption_present
             && pinned
@@ -88,7 +110,8 @@ impl StorageProbe {
             && number >= pin["sqlite_minimum_number"].as_u64().unwrap_or(u64::MAX) as u32;
         Ok(
             json!({"spike":"SP-03","kind":"runtime_manifest","status":if eligible {"ELIGIBLE_FOR_SYNTHETIC_TEST"} else {"BLOCKED"},
-            "platform":platform,"artifact_sha256":hash,"cipher_version":cipher,
+            "platform":platform,"backend":if api.is_linked() {"linked"} else {"artifact"},
+            "artifact_sha256":hash,"cipher_version":cipher,
             "os_build":os_build,"os_build_pinned":os_pinned,
             "crypto_provider":provider,"crypto_provider_version":provider_version,"sqlite_version":sqlite,
             "sqlite_source_id":source,"compile_options":options,"missing_compile_options":missing,

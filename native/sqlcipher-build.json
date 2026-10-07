@@ -27,6 +27,12 @@
       "note": "Signed probe artifact; hash includes signature. CommonCrypto reports unknown, so eligibility also pins the kernel OS build. Only Apple system frameworks are dynamically linked. Not a distribution approval."
     }
   },
+  "linked": {
+    "amalgamation_sha256": "8640c653acadf665cce6331646f60b5b74a4690746f2c4a2d8f688a0570a0c0c",
+    "defines": ["SQLITE_HAS_CODEC", "SQLITE_TEMP_STORE=3", "SQLITE_THREADSAFE=1", "SQLITE_ENABLE_FTS5", "SQLITE_OMIT_LOAD_EXTENSION", "SQLITE_ENABLE_DBPAGE_VTAB", "SQLITE_ENABLE_MATH_FUNCTIONS", "SQLITE_ENABLE_PERCENTILE", "HAVE_ISNAN=1", "HAVE_USLEEP=1", "HAVE_LOCALTIME_R=1", "HAVE_GMTIME_R=1", "SQLITE_EXTRA_INIT=sqlcipher_extra_init", "SQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown"],
+    "crypto": {"macos": "commoncrypto", "other": "openssl"},
+    "openssl": "openssl-sys vendored feature (openssl-src), never the system library"
+  },
   "license": "SQLCipher Community BSD-style; LICENSE.md of the pinned tag applies",
   "release_approved": false
 }
