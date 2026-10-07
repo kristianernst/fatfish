@@ -434,10 +434,14 @@ struct Fault {
 #[cfg(test)]
 fn kill_test_process() -> ! {
     // SAFETY: this test-only fault kills its own subprocess; SIGKILL creates no core dump.
-    unsafe {
-        libc::kill(libc::getpid(), libc::SIGKILL);
+    if unsafe { libc::kill(libc::getpid(), libc::SIGKILL) } != 0 {
+        std::process::exit(74);
     }
-    std::process::exit(74)
+    // SIGKILL may be delivered after kill() returns (macOS); never fall through.
+    loop {
+        // SAFETY: pause() only blocks this thread until the pending SIGKILL lands.
+        unsafe { libc::pause() };
+    }
 }
 
 enum CommitError {

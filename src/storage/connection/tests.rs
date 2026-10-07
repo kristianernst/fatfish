@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -9,13 +10,17 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/sqlcipher-test")
-            .join(format!(
-                "fixture-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let directory = parent.join(format!(
+            "fixture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         DirBuilder::new().mode(0o700).create(&directory).unwrap();
         OpenOptions::new()
             .write(true)
@@ -408,4 +413,125 @@ fn library_snapshots_are_bounded_and_removed_on_pin_failure() {
     assert!(
         matches!(LibraryArtifact::snapshot(&oversized), Err(reason) if reason == "library_size_limit")
     );
+}
+
+#[test]
+fn linked_self_check_matches_pin() {
+    let pin: Value = serde_json::from_str(BUILD).unwrap();
+    let report = StorageProbe::inspect_linked().unwrap();
+    assert_eq!(report["backend"], "linked");
+    assert_eq!(report["build_pinned"], true);
+    assert_eq!(report["storage_test_eligible"], true);
+    assert_eq!(report["artifact_sha256"], Value::Null);
+    assert!(
+        report["cipher_version"]
+            .as_str()
+            .unwrap()
+            .starts_with("4.19.0")
+    );
+    assert_eq!(report["sqlite_version"], "3.53.4");
+    assert_eq!(report["sqlite_source_id"], pin["sqlite_source_id"]);
+    assert_eq!(
+        pin["linked"]["amalgamation_sha256"],
+        env!("FATFISH_SQLCIPHER_AMALGAMATION_SHA256")
+    );
+}
+
+#[test]
+fn linked_self_check_fails_closed_on_altered_pin() {
+    let pin: Value = serde_json::from_str(BUILD).unwrap();
+    assert!(VerifiedCipher::linked_pinned(&pin).is_ok());
+    let host = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "other"
+    };
+    let mutations: [(&[&str], Value); 3] = [
+        (&["sqlite_source_id"], json!("2026-01-01 00:00:00 altered")),
+        (&["candidate_version"], json!("4.18.0")),
+        (&["linked", "crypto", host], json!("libtomcrypt")),
+    ];
+    for (path, value) in mutations {
+        let mut altered = pin.clone();
+        *path.iter().fold(&mut altered, |v, k| &mut v[*k]) = value;
+        assert!(
+            matches!(VerifiedCipher::linked_pinned(&altered), Err(reason) if reason == "sqlcipher_build_not_verified")
+        );
+    }
+    let mut altered = pin.clone();
+    altered["required_compile_options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("ENABLE_LOAD_EXTENSION"));
+    assert!(
+        matches!(VerifiedCipher::linked_pinned(&altered), Err(reason) if reason == "sqlcipher_build_not_verified")
+    );
+}
+
+#[test]
+fn linked_compile_options_are_exact() {
+    let pin: Value = serde_json::from_str(BUILD).unwrap();
+    let expected: BTreeSet<&str> = pin["linked"]["defines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|define| define.as_str()?.strip_prefix("SQLITE_"))
+        .collect();
+    let report = StorageProbe::inspect_linked().unwrap();
+    let features: BTreeSet<&str> = report["compile_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|option| {
+            [
+                "ENABLE_",
+                "OMIT_",
+                "HAS_",
+                "EXTRA_",
+                "TEMP_STORE",
+                "THREADSAFE",
+            ]
+            .iter()
+            .any(|prefix| option.starts_with(prefix))
+        })
+        .collect();
+    assert_eq!(features, expected);
+    for required in [
+        "TEMP_STORE=3",
+        "OMIT_LOAD_EXTENSION",
+        "ENABLE_FTS5",
+        "HAS_CODEC",
+        "THREADSAFE=1",
+    ] {
+        assert!(features.contains(required), "{required}");
+    }
+    assert!(
+        !features
+            .iter()
+            .any(|o| o.starts_with("ENABLE_LOAD_EXTENSION"))
+    );
+}
+
+#[test]
+fn linked_has_no_load_extension_and_no_attach() {
+    let cipher = VerifiedCipher::linked().unwrap();
+    let fixture = Fixture::new();
+    let key = StorageProbe::random_key().unwrap();
+    let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
+    assert!(db.query("SELECT load_extension('x')", &[]).is_err());
+    assert!(
+        db.execute("ATTACH DATABASE ':memory:' AS other", &[])
+            .is_err()
+    );
+}
+
+// Linux only: on macOS, Security.framework loads Apple's libsqlite3 into every
+// process, so a global lookup finds that copy whatever we link.
+#[cfg(target_os = "linux")]
+#[test]
+fn linked_symbols_are_not_exported() {
+    // SAFETY: RTLD_DEFAULT lookup of a NUL-terminated name; the result is only compared.
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sqlite3_open_v2".as_ptr()) };
+    assert!(symbol.is_null());
 }

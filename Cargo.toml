@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
+build = "build.rs"
 
 [lib]
 crate-type = ["rlib", "staticlib"]
@@ -20,6 +21,13 @@ zeroize = "=1.9.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.189"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+openssl-sys = { version = "=0.9.117", features = ["vendored"] }
+
+[build-dependencies]
+cc = "=1.6.0"
+sha2 = "=0.11.0"
 
 [profile.release]
 panic = "abort"
