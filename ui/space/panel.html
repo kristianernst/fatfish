@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Panel</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="panel.css">
+    <link rel="stylesheet" href="section-label.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .panel-plate {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: max-content;
+            margin: 24px;
+        }
+
+        .panel-note {
+            width: 400px;
+            margin: 0;
+            color: var(--color-text-tertiary);
+            font-size: var(--type-info-quiet-size);
+            font-weight: 400;
+            line-height: var(--type-info-quiet-leading);
+            letter-spacing: 0;
+        }
+
+        .panel-sample {
+            width: 400px;
+        }
+    </style>
+</head>
+<body>
+    <main class="panel-plate">
+        <p class="panel-note">Canvas fill with a subtle hairline and widget radius. Children stack with a small gap. Width is set by the caller.</p>
+        <section class="panel panel-sample" id="panel-default" aria-label="Sessions">
+            <div class="section-label">
+                <p class="section-label-label">Recent sessions</p>
+                <p class="section-label-caption">Newest first.</p>
+            </div>
+            <div class="section-label">
+                <p class="section-label-label">Earlier</p>
+            </div>
+        </section>
+    </main>
+</body>
+</html>

@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <title>Together</title>
     <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="panel.css">
     <link rel="stylesheet" href="row.css">
     <link rel="stylesheet" href="section-label.css">
     <link rel="stylesheet" href="icon-button.css">
@@ -35,17 +36,8 @@
         }
 
         .together-panel {
-            box-sizing: border-box;
-            display: flex;
-            flex-direction: column;
-            gap: var(--space-1);
             width: 400px;
             height: 463px;
-            padding: var(--space-3);
-            overflow: hidden;
-            border: 1px solid var(--color-border-subtle);
-            border-radius: var(--radius-widget);
-            background: var(--color-bg-canvas);
         }
 
         .together-header {
@@ -80,8 +72,8 @@
         </symbol>
     </svg>
     <main class="together-plate">
-        <p class="together-note">Four primitives, one panel. One row shows hover, the archived row is disabled.</p>
-        <section class="together-panel" id="together-panel" aria-label="Sessions">
+        <p class="together-note">Panel holds four primitives. One row shows hover, the archived row is disabled.</p>
+        <section class="panel together-panel" id="together-panel" aria-label="Sessions">
             <div class="together-header">
                 <label class="text-field">
                     <svg class="text-field-glyph" width="20" height="20" aria-hidden="true"><use href="#icon-search"/></svg>
