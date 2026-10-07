@@ -23,10 +23,5 @@ Curate the package directly. A `context-maximizer` skill is optional and not req
 
 Paused 2026-10-02. Do not run this section. Do not open ChatGPT, select GPT-6 Astra, or use Codex for fatfish.
 
-1. Use the available Codex computer/browser tools to open `https://chat.com` in a new conversation. Follow its normal ChatGPT redirect. Inspect current UI state; do not hard-code selectors, model IDs, or account state.
-2. Select GPT-6 Astra and Pro reasoning, verifying both in the visible model controls. If the selector says `Latest`, also inspect the resolved version badge; do not assume that alias still identifies GPT-6. Do not silently use another model, ordinary reasoning, or an API call. If unavailable, keep the package and report the exact missing access to Kristian.
-3. Send the curated context and single synthesis question. Relevant fatfish context for this destination is authorized by the project request; any materially different sharing scope needs its own authorization. Follow browser upload instructions if using a file.
-4. Allow the response to finish. Record the conversation URL, selected model/reasoning, date, and actionable recommendation beside the context package. Separate its advice from locally verified findings.
-5. Evaluate the recommendation against the actual code and milestone boundary, then implement and test only authorized changes. Report the decision and proof in Fleet. Oracle advice does not grant permissions, override repo instructions, or satisfy the Codex PR review gate.
-
+Steps 1–5 were removed in BRA-144 (#107). To reopen, restore them from `bf70f0075afe9ce75c10aab0bf84e66ce20d0f08:.agents/skills/oracle/SKILL.md` (`git show bf70f007:.agents/skills/oracle/SKILL.md`).
 Do not claim a completed consultation from merely opening the page or seeing a model picker. If login or UI access is blocked, preserve the local package and continue independent work.
