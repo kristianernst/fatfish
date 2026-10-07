@@ -118,6 +118,8 @@ impl Journal {
             return Err("journal_writer_already_open".into());
         }
         let lock = WriterLock(lock);
+        #[cfg(test)]
+        tests::inherit_writer_lock(&lock.0);
         if !create {
             refuse_plaintext_journal(&path)?;
         }

@@ -946,3 +946,28 @@ fn queued_revocation_cannot_be_reaccepted_under_the_same_id() {
     );
     assert!(j.commit_accepted(&id, &allow).is_none());
 }
+
+thread_local! {
+    static INHERITED_WRITER_LOCK: std::cell::RefCell<Option<Option<File>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: when armed, keep a duplicate of the just-locked `writer.lock`
+/// fd, standing in for a child forked during `open_with` before its exec.
+pub(super) fn inherit_writer_lock(lock: &File) {
+    INHERITED_WRITER_LOCK.with(|slot| {
+        if let Some(held) = slot.borrow_mut().as_mut() {
+            *held = Some(lock.try_clone().unwrap());
+        }
+    });
+}
+
+fn arm_inherited_writer_lock() {
+    INHERITED_WRITER_LOCK.with(|slot| *slot.borrow_mut() = Some(None));
+}
+
+fn take_inherited_writer_lock() -> File {
+    INHERITED_WRITER_LOCK
+        .with(|slot| slot.borrow_mut().take().flatten())
+        .expect("open_with took the writer lock")
+}
