@@ -4,6 +4,7 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const JOURNAL_SQL: &str = include_str!("../contracts/m12/001_journal.sql");
@@ -41,8 +42,22 @@ const FROZEN_HANDOFF: &[(&str, &str)] = &[
 const ZERO32: &str = "X'0000000000000000000000000000000000000000000000000000000000000000'";
 const ONE32: &str = "X'0000000000000000000000000000000000000000000000000000000000000001'";
 
+/// Shell built beside the pinned SQLCipher fixture, so FTS5 never depends on the host `sqlite3`.
+fn sqlite3() -> PathBuf {
+    let path = std::env::var_os("FATFISH_SQLCIPHER_TEST_MANIFEST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test/manifest.json")
+        });
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(path).expect("run sh scripts/build-sqlcipher-test.sh first"),
+    )
+    .unwrap();
+    Path::new(manifest["artifact"]["path"].as_str().unwrap()).with_file_name("sqlite3")
+}
+
 fn sqlite(sql: &str) -> Output {
-    let mut child = Command::new("sqlite3")
+    let mut child = Command::new(sqlite3())
         .args(["-batch", "-bail", ":memory:"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
