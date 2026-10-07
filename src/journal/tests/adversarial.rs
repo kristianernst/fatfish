@@ -176,6 +176,17 @@ fn second_open_is_the_single_instance_contract() {
 }
 
 #[test]
+fn writer_lock_release_ignores_inherited_fd() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+    // What a child forked during open or drop holds until its exec.
+    let inherited = journal._lock.0.try_clone().unwrap();
+    drop(journal);
+    assert!(fixture.reopen().is_paused());
+    drop(inherited);
+}
+
+#[test]
 fn rejected_reopen_preserves_live_writer_locks() {
     let fixture = Fixture::new();
     let mut journal = fixture.create();
