@@ -2,7 +2,7 @@ use super::{BUILD, StorageProbe};
 use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -517,18 +517,6 @@ pub(crate) struct VerifiedCipher {
     pub(super) api: Rc<SqlCipher>,
 }
 
-/// SQLITE_OPEN_NOFOLLOW refuses a symlink in any path component (macOS
-/// /var -> /private/var holds every TMPDIR), so a store is opened through its canonical
-/// directory. The file name stays, so the store itself still can't be a link.
-fn canonical_parent(path: &Path) -> PathBuf {
-    match (path.is_absolute(), path.parent(), path.file_name()) {
-        (true, Some(dir), Some(name)) => {
-            fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
-        }
-        _ => path.to_path_buf(),
-    }
-}
-
 impl VerifiedCipher {
     /// Fail-closed self-check of the linked build against the source pin.
     pub(crate) fn linked() -> Result<Self, String> {
@@ -573,9 +561,6 @@ impl VerifiedCipher {
     /// the WAL into heap memory. Either way SQLite creates and changes no `-wal` or `-shm`, and
     /// the caller holds the writer lock, so neither file changes meanwhile.
     pub(crate) fn open_snapshot(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
-        // Through the canonical directory, as `open` (the newer-format probe passes the
-        // caller's directory, which may sit under a symlink).
-        let path = &canonical_parent(path);
         let mut wal = path.as_os_str().to_owned();
         wal.push("-wal");
         let query = match fs::metadata(wal) {
