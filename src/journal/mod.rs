@@ -658,10 +658,10 @@ fn upgrade_store(
     // leaves that to the next open.
     #[cfg(test)]
     let marker = tests::rekey::unlink_target(&marker);
-    if fs::remove_file(&marker).is_ok()
-        && File::open(path.parent().unwrap_or(path))
-            .and_then(|d| d.sync_all())
-            .is_ok()
+    let directory = path.parent().unwrap_or(path);
+    #[cfg(test)]
+    let directory = &tests::rekey::sync_target(directory);
+    if fs::remove_file(&marker).is_ok() && File::open(directory).and_then(|d| d.sync_all()).is_ok()
     {
         #[cfg(test)]
         tests::rekey::marker_synced();

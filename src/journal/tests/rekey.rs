@@ -61,12 +61,14 @@ pub(in crate::journal) fn simulated_free(real: u64, directory: &Path) -> u64 {
     })
 }
 
-/// Test-only: a directory fsync that fails, by syncing a path that is not there.
+/// Test-only: a directory fsync that fails. On Linux the target opens and only the fsync fails
+/// (procfs refuses it), so dropping a sync_all fails a test; elsewhere it is a path that is not
+/// there.
 pub(in crate::journal) fn sync_target(directory: &Path) -> PathBuf {
-    if FAIL_SYNC.get() {
-        directory.join("missing")
-    } else {
-        directory.into()
+    match FAIL_SYNC.get() {
+        true if cfg!(target_os = "linux") => "/proc".into(),
+        true => directory.join("missing"),
+        false => directory.into(),
     }
 }
 
@@ -573,6 +575,26 @@ fn a_failed_marker_unlink_after_the_upgrade_is_retried_on_the_next_open() {
     assert_eq!(fs::read(copy(&f)).unwrap(), original);
     j.expire(&at(7 * 24 + 1)).unwrap();
     assert!(!copy(&f).exists());
+}
+
+#[test]
+fn the_marker_unlink_counts_only_once_the_directory_is_synced() {
+    let f = orphan_fixture();
+    let marker = f.directory.join("journal.upgrade-pending");
+    assert!(open_on(&f, 0).is_err());
+    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
+        panic!("not rekeyed")
+    };
+    db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
+        .unwrap();
+    drop(db);
+    let syncs = MARKER_SYNCS.get();
+    FAIL_SYNC.set(true);
+    let opened = open_on(&f, 10);
+    FAIL_SYNC.set(false);
+    drop(opened.unwrap());
+    assert!(!marker.exists());
+    assert_eq!(MARKER_SYNCS.get(), syncs);
 }
 
 #[test]
