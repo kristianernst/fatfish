@@ -768,3 +768,220 @@ fn a_refused_field_is_named() {
     assert_eq!(note.err().unwrap().field, Some(("locator", Issue::TooLong)));
     assert_eq!(long(r#""ref":7"#), Reject::from("invalid_json"));
 }
+
+/// Every file in the journal directory: its name, length, mode and SHA-256.
+fn journal_files(paths: &Paths) -> Vec<(String, u64, u32, String)> {
+    use sha2::{Digest, Sha256};
+    let mut files: Vec<_> = fs::read_dir(&paths.journal)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .map(|e| {
+            let bytes = fs::read(e.path()).unwrap();
+            let digest = Sha256::digest(&bytes);
+            (
+                e.file_name().into_string().unwrap(),
+                bytes.len() as u64,
+                e.metadata().unwrap().permissions().mode() & 0o777,
+                digest.iter().map(|x| format!("{x:02x}")).collect(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn has(paths: &Paths, name: &str) -> bool {
+    paths.journal.join(name).exists()
+}
+
+const NEWER: &str = "Journal format 4 is newer than this build. Upgrade fatfish";
+
+/// A home whose journal says format 4 (newer than this build), with one note in it.
+fn newer_home() -> Home {
+    let home = Home::new();
+    let mut engine = home.init();
+    engine
+        .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
+        .unwrap();
+    drop(engine);
+    bump_to_four(&home);
+    home
+}
+
+fn bump_to_four(home: &Home) {
+    let cipher = VerifiedCipher::linked().unwrap();
+    let db = cipher
+        .open(&home.paths.journal.join("journal.db"), &home.key(), false)
+        .unwrap();
+    db.execute(
+        "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
+        &[],
+    )
+    .unwrap();
+}
+
+/// A fresh home holding `from`'s key and the named journal files, copied while a writer
+/// holds them open, so the WAL keeps its frames.
+fn copied_home(from: &Home, names: &[&str]) -> Home {
+    let home = Home::new();
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&home.paths.journal)
+        .unwrap();
+    fs::copy(&from.paths.key, &home.paths.key).unwrap();
+    for name in names {
+        fs::copy(from.paths.journal.join(name), home.paths.journal.join(name)).unwrap();
+    }
+    home
+}
+
+fn blocked_with_line(result: Result<impl Sized, Error>) {
+    let refused = result.err().expect("refused");
+    assert_eq!(
+        (
+            refused.code,
+            refused.exit_code(),
+            refused.newer_format.as_deref()
+        ),
+        ("journal_schema_version_blocked", 2, Some(NEWER))
+    );
+}
+
+/// The newer-format refusal reads the stored format through the snapshot view (BRA-206):
+/// neither the dry run nor the open writes a byte or a file beside the journal, and the
+/// upgrade line still comes through.
+#[test]
+fn newer_format_refusal_writes_nothing() {
+    // Closed and checkpointed: no -wal or -shm (the immutable=1 view).
+    let home = newer_home();
+    let before = journal_files(&home.paths);
+    assert!(!has(&home.paths, "journal.db-wal") && !has(&home.paths, "journal.db-shm"));
+    blocked_with_line(Engine::preview_forget(
+        &home.paths,
+        home.clock(),
+        Duration::ZERO,
+        &Selector::All,
+    ));
+    assert_eq!(journal_files(&home.paths), before);
+    blocked_with_line(home.open());
+    assert_eq!(journal_files(&home.paths), before);
+    let probe = journal::stored_format(&home.paths.journal, &home.key());
+    assert_eq!(probe.as_deref(), Ok("4"));
+    assert_eq!(journal_files(&home.paths), before);
+
+    // A live WAL and its index, copied while the writer holds them (the readonly_shm=1 view).
+    let live = Home::new();
+    let mut engine = live.init();
+    engine
+        .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
+        .unwrap();
+    bump_to_four(&live);
+    let names = [
+        "journal.db",
+        "journal.db-wal",
+        "journal.db-shm",
+        "writer.lock",
+    ];
+    let home = copied_home(&live, &names);
+    drop(engine);
+    let before = journal_files(&home.paths);
+    let wal = before.iter().find(|f| f.0 == "journal.db-wal").unwrap();
+    assert!(wal.1 > 0, "live WAL");
+    blocked_with_line(Engine::preview_forget(
+        &home.paths,
+        home.clock(),
+        Duration::ZERO,
+        &Selector::All,
+    ));
+    assert_eq!(journal_files(&home.paths), before);
+    let probe = journal::stored_format(&home.paths.journal, &home.key());
+    assert_eq!(probe.as_deref(), Ok("4"));
+    assert_eq!(journal_files(&home.paths), before);
+    // The open is a writer: its read-write open folds the WAL in and removes both files, as
+    // before. The probe after it adds nothing.
+    blocked_with_line(home.open());
+    assert!(!has(&home.paths, "journal.db-wal") && !has(&home.paths, "journal.db-shm"));
+}
+
+/// WAL frames with no -shm (a killed writer whose index was removed): the snapshot view
+/// refuses it, so the format probe falls back to the main file alone (`open_main_file`) and
+/// still reads a format, and the open still recovers the journal and gives the newer-format
+/// line. Neither returns journal_snapshot_unavailable.
+#[test]
+fn a_wal_without_its_index_is_still_probed_and_recovered() {
+    let live = Home::new();
+    let mut engine = live.init();
+    engine
+        .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
+        .unwrap();
+    bump_to_four(&live);
+    let names = ["journal.db", "journal.db-wal", "writer.lock"];
+    let probed = copied_home(&live, &names);
+    let opened = copied_home(&live, &names);
+    let previewed = copied_home(&live, &names);
+    drop(engine);
+    for home in [&probed, &opened, &previewed] {
+        assert!(
+            fs::metadata(home.paths.journal.join("journal.db-wal"))
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert!(!has(&home.paths, "journal.db-shm"));
+    }
+    // The dry run alone refuses by name and writes nothing (BRA-199).
+    let before = journal_files(&previewed.paths);
+    let preview = Engine::preview_forget(
+        &previewed.paths,
+        previewed.clock(),
+        Duration::ZERO,
+        &Selector::All,
+    );
+    assert_eq!(code(preview), "journal_snapshot_unavailable");
+    assert_eq!(journal_files(&previewed.paths), before);
+    // The probe falls back to the main file alone (immutable=1, #149): it reads the format
+    // there, not the WAL's newer one, and writes nothing beside the journal.
+    let before = journal_files(&probed.paths);
+    let probe = journal::stored_format(&probed.paths.journal, &probed.key());
+    assert_eq!(probe.as_deref(), Ok("3"));
+    assert_eq!(journal_files(&probed.paths), before);
+    // The open recovers the WAL; the newer-format line still comes through.
+    blocked_with_line(opened.open());
+    assert!(!has(&opened.paths, "journal.db-wal") && !has(&opened.paths, "journal.db-shm"));
+
+    // At this build's format the same copy opens and keeps the WAL's rows.
+    let live = Home::new();
+    let mut engine = live.init();
+    engine
+        .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
+        .unwrap();
+    let home = copied_home(&live, &names);
+    drop(engine);
+    assert!(
+        fs::metadata(home.paths.journal.join("journal.db-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    let mut engine = home.open().unwrap();
+    assert_eq!(engine.recent(&Query::default()).unwrap().len(), 1);
+    assert_eq!(engine.forget(&Selector::All), gone(1, 0));
+}
+
+/// A snapshot error other than journal_snapshot_unavailable must stay fail-closed: the probe
+/// must not fall back to the main-file open. Kills the "fallback on any error" mutation of
+/// the BRA-206 match arm.
+#[test]
+fn a_non_unavailable_snapshot_error_does_not_fall_back() {
+    let home = newer_home();
+    let before = journal_files(&home.paths);
+    assert!(!has(&home.paths, "journal.db-wal") && !has(&home.paths, "journal.db-shm"));
+    journal::force_snapshot_probe_error(Some("injected_snapshot_error"));
+    let probe = journal::stored_format(&home.paths.journal, &home.key());
+    journal::force_snapshot_probe_error(None);
+    assert_eq!(probe, Err("injected_snapshot_error".into()));
+    // No fallback: directory byte-identical, still no -wal/-shm.
+    assert_eq!(journal_files(&home.paths), before);
+    assert!(!has(&home.paths, "journal.db-wal") && !has(&home.paths, "journal.db-shm"));
+}

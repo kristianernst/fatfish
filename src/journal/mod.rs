@@ -568,6 +568,21 @@ fn kill_test_process() -> ! {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// When set, `format_read_only` pretends `open_snapshot` failed with this reason so tests
+    /// can pin fail-closed behaviour on non-`journal_snapshot_unavailable` errors (BRA-206).
+    static SNAPSHOT_PROBE_ERROR: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: force the newer-format probe to see a snapshot error other than
+/// `journal_snapshot_unavailable`. Pass `None` to clear.
+#[cfg(test)]
+pub(crate) fn force_snapshot_probe_error(reason: Option<&'static str>) {
+    SNAPSHOT_PROBE_ERROR.set(reason);
+}
+
 enum CommitError {
     Revoked(GapReason),
     Storage,
@@ -686,7 +701,13 @@ fn stored_format_with(
 /// stay byte-identical): through the dry run's snapshot, the WAL included, or with frames but
 /// no `-shm`, which that refuses, from the main file. Call under the writer lock.
 fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<Cell, String> {
-    let db = match cipher.open_snapshot(path, key) {
+    let opened = cipher.open_snapshot(path, key);
+    #[cfg(test)]
+    let opened = match SNAPSHOT_PROBE_ERROR.get() {
+        Some(reason) => Err(reason.into()),
+        None => opened,
+    };
+    let db = match opened {
         Err(code) if code == "journal_snapshot_unavailable" => cipher.open_main_file(path, key),
         opened => opened,
     }?;
