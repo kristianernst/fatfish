@@ -170,6 +170,15 @@ pub enum Selector {
     All,
 }
 
+/// `fatfish forget --dry-run`: how many items match, their first and last
+/// capture times, and whether a pre-upgrade copy exists.
+pub struct Preview {
+    pub count: u64,
+    pub first_at: Option<String>,
+    pub last_at: Option<String>,
+    pub pre_upgrade_copy: bool,
+}
+
 #[derive(Serialize)]
 pub struct Version {
     pub version: &'static str,
@@ -344,19 +353,24 @@ impl Engine {
     /// Returns how many items were forgotten. A forget that matches anything
     /// first deletes the pre-upgrade copy; if it can't, nothing is forgotten.
     pub fn forget(&mut self, selector: &Selector) -> Result<u64, Error> {
-        let scope = match selector {
-            Selector::Id(id) => Forget::Item {
-                workspace: agents(),
-                observation_id: id.clone(),
-            },
-            Selector::Feeder(feeder) => Forget::Source {
-                workspace: agents(),
-                source: source(*feeder),
-            },
-            Selector::All => Forget::All,
-        };
         // Nothing is in flight between calls: each line commits before the next.
-        Ok(self.runtime.sink_mut().forget(&scope, || Ok(()))?)
+        Ok(self
+            .runtime
+            .sink_mut()
+            .forget(&scope(selector), || Ok(()))?)
+    }
+
+    /// What `forget` would delete. Deletes nothing.
+    pub fn preview_forget(&self, selector: &Selector) -> Result<Preview, Error> {
+        let journal = self.runtime.sink();
+        let scope = scope(selector);
+        let (first, last) = journal.forget_range(&scope)?;
+        Ok(Preview {
+            count: journal.preview_forget(&scope)?,
+            first_at: first.as_deref().and_then(second),
+            last_at: last.as_deref().and_then(second),
+            pre_upgrade_copy: journal.has_pre_upgrade_copy(),
+        })
     }
 
     /// Which build is running. Fails closed when the SQLCipher self-check does.
@@ -499,6 +513,26 @@ fn open_waiting(
     }
 }
 
+fn scope(selector: &Selector) -> Forget {
+    match selector {
+        Selector::Id(id) => Forget::Item {
+            workspace: agents(),
+            observation_id: id.clone(),
+        },
+        Selector::Feeder(feeder) => Forget::Source {
+            workspace: agents(),
+            source: source(*feeder),
+        },
+        Selector::All => Forget::All,
+    }
+}
+
+/// An RFC 3339 time to the whole second, as hits show it.
+fn second(at: &str) -> Option<String> {
+    let at = OffsetDateTime::parse(at, &Rfc3339).ok()?;
+    at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok()
+}
+
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
     records
         .iter()
@@ -509,9 +543,7 @@ fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
 fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
     let envelope = &record.envelope;
     let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
-    let at = text(&envelope["time"]["wall_start"])
-        .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok())
-        .and_then(|at| at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok());
+    let at = text(&envelope["time"]["wall_start"]).and_then(|at| second(&at));
     let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone());
     let body = record.text.as_ref().map_or("", |t| t.as_str());
     match (text(&envelope["observation_id"]), feeder, at) {

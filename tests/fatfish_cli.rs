@@ -461,6 +461,54 @@ fn errors_and_version() {
     );
 }
 
+/// `forget --dry-run` says what would go and deletes nothing, the copy included.
+#[test]
+fn forget_dry_run_deletes_nothing() {
+    let home = Home::new("dry");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    for text in ["Swapped the sleep", "Checked the clock"] {
+        let note = ["ingest", "--feeder", "note", "--text", text];
+        assert_eq!(home.run(&note, "", false).code, 0);
+    }
+    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
+    fs::write(&copy, b"copy bytes").unwrap();
+    let ats: Vec<String> = home
+        .run(&["recent"], "", false)
+        .json()
+        .iter()
+        .map(|hit| hit["at"].as_str().unwrap().to_owned())
+        .collect();
+    let all = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(all.code, 0);
+    assert_eq!(
+        all.out,
+        format!(
+            "{{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":2,\"first_at\":{:?},\"last_at\":{:?},\"pre_upgrade_copy\":true}}\n",
+            ats[1], ats[0]
+        )
+    );
+    let tty = home.run(&["forget", "--feeder", "note", "--dry-run"], "", true);
+    let lines = tty.lines();
+    assert_eq!(tty.code, 0);
+    assert!(
+        lines[0].starts_with("Would forget 2 items, captured ") && lines[0].ends_with('.'),
+        "{tty:?}"
+    );
+    assert_eq!(lines[1..], ["The pre-upgrade copy would be deleted too."]);
+    let none = home.run(&["forget", "--feeder", "git", "--dry-run"], "", true);
+    assert_eq!(
+        none.out,
+        "Nothing matches, nothing would be forgotten.\nThe pre-upgrade copy stays.\n"
+    );
+    let id = home.run(&["forget", "--id", "nope", "--dry-run", "--json"], "", true);
+    assert!(
+        id.out
+            .contains("\"would_forget\":0,\"first_at\":null,\"last_at\":null")
+    );
+    assert_eq!(home.run(&["recent"], "", false).lines().len(), 2);
+    assert_eq!(fs::read(&copy).unwrap(), b"copy bytes");
+}
+
 /// A forget that can't delete the pre-upgrade copy forgets nothing, and is retryable.
 #[test]
 fn forget_says_retry_when_the_copy_stays() {

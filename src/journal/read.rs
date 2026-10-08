@@ -173,6 +173,29 @@ impl Journal {
         )?)? as u64)
     }
 
+    /// The first and last capture times (wall start, canonical) of what `forget` would delete.
+    pub fn forget_range(&self, scope: &Forget) -> Result<(Option<String>, Option<String>), String> {
+        let (predicate, values) = forget_predicate(scope)?;
+        let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
+        let rows = self.db.query(
+            &format!(
+                "SELECT min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate}"
+            ),
+            &params,
+        )?;
+        let at = |cell: &Cell| match cell {
+            Cell::Text(at) => Some(at.clone()),
+            _ => None,
+        };
+        Ok(rows
+            .first()
+            .map_or((None, None), |row| (at(&row[0]), at(&row[1]))))
+    }
+
+    pub fn has_pre_upgrade_copy(&self) -> bool {
+        fs::symlink_metadata(self.directory.join("journal.pre-upgrade.db")).is_ok()
+    }
+
     /// The control owner revokes live leases before this removes any history.
     /// Cancelled work is reported once through `take_outcomes` or completion,
     /// including when deletion fails after authority was revoked.

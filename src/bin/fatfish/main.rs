@@ -12,7 +12,9 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
 
-use fatfish_spikes::engine::{Engine, Error, Hit, Init, Line, Paths, Query, Selector, Status};
+use fatfish_spikes::engine::{
+    Engine, Error, Hit, Init, Line, Paths, Preview, Query, Selector, Status,
+};
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
 use serde::Serialize;
@@ -41,7 +43,7 @@ fn options(command: &str) -> &'static [&'static str] {
     match command {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
-        "forget" => &["--id", "--feeder", "--all", "--yes"],
+        "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         _ => &[],
     }
 }
@@ -236,6 +238,9 @@ impl Cli {
                     },
                 )
             }
+            _ if self.args.has("--dry-run") => {
+                self.preview(&engine.preview_forget(&selector.expect("forget selector"))?)
+            }
             _ => {
                 let forgotten = engine.forget(&selector.expect("forget selector"))?;
                 match (self.json, forgotten) {
@@ -423,6 +428,40 @@ impl Cli {
         Ok(0)
     }
 
+    /// `forget --dry-run`: what would go, deleting nothing.
+    fn preview(&self, preview: &Preview) -> Result<u8, Fail> {
+        if self.json {
+            emit(Ordered(&[
+                ("v", json!(1)),
+                ("ok", json!(true)),
+                ("dry_run", json!(true)),
+                ("would_forget", json!(preview.count)),
+                ("first_at", json!(preview.first_at)),
+                ("last_at", json!(preview.last_at)),
+                ("pre_upgrade_copy", json!(preview.pre_upgrade_copy)),
+            ]));
+            return Ok(0);
+        }
+        let day = |at: &Option<String>| rows::day(at.as_deref().unwrap_or(""), &local_offset);
+        let (first, last) = (day(&preview.first_at), day(&preview.last_at));
+        let span = if first == last {
+            first
+        } else {
+            format!("{first} to {last}")
+        };
+        match preview.count {
+            0 => say("Nothing matches, nothing would be forgotten."),
+            1 => say(&format!("Would forget 1 item, captured {span}.")),
+            n => say(&format!("Would forget {n} items, captured {span}.")),
+        }
+        match (preview.pre_upgrade_copy, preview.count) {
+            (false, _) => {}
+            (true, 0) => say("The pre-upgrade copy stays."),
+            (true, _) => say("The pre-upgrade copy would be deleted too."),
+        }
+        Ok(0)
+    }
+
     fn version(&self) -> Result<u8, Fail> {
         let version = Engine::version()?;
         if self.json {
@@ -483,7 +522,7 @@ impl Cli {
         }
         match (ids.as_slice(), feeders.as_slice(), self.args.has("--all")) {
             ([], [], false) => usage("forget needs --id, --feeder or --all. Nothing was forgotten"),
-            ([], [], true) if !self.args.has("--yes") => {
+            ([], [], true) if !self.args.has("--yes") && !self.args.has("--dry-run") => {
                 usage("forget --all needs --yes. Nothing was forgotten")
             }
             ([], [], true) => Ok(Selector::All),
