@@ -156,8 +156,9 @@
             color: var(--color-text-primary);
         }
 
-        .install-copy-status:empty {
-            display: none;
+        /* Always rendered and one line tall, so the live region is never removed and a message doesn't move the layout. */
+        .install-copy-status {
+            min-height: var(--type-info-quiet-leading);
         }
 
         .install-sha {
@@ -392,10 +393,12 @@
             group("First run in the terminal"), wrap(node("div", "install-terms"), ...TERMINALS.map(t => terminal(t))));
 
         // Copy, or select the command for copying by hand; the status line announces either politely.
+        // Clear the line on every click and write the message on the next tick, so a repeat is announced again.
         plate.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", () => {
-            const box = b.closest(".install-command"), say = text => { box.querySelector(".install-copy-status").textContent = text; };
+            const box = b.closest(".install-command"), status = box.querySelector(".install-copy-status");
+            const say = text => setTimeout(() => { status.textContent = text; }, 0);
             const failed = () => { getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
-            say("");
+            status.textContent = "";
             navigator.clipboard?.writeText ? navigator.clipboard.writeText(COMMAND).then(() => say("Copied"), failed) : failed();
         }));
     </script>
