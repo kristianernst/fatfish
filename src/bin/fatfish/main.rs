@@ -250,8 +250,8 @@ impl Cli {
                         ("forgotten", json!(n)),
                     ])),
                     (false, 0) => say("Nothing matched, nothing forgotten."),
-                    (false, 1) => say("Forgot 1 item."),
-                    (false, n) => say(&format!("Forgot {n} items.")),
+                    (false, 1) => say(&format!("Forgot 1 item.\n{}", copy::LEFTOVERS)),
+                    (false, n) => say(&format!("Forgot {n} items.\n{}", copy::LEFTOVERS)),
                 }
                 Ok(0)
             }
