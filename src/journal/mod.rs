@@ -684,8 +684,9 @@ fn upgrade_store(
         // An older copy predates this expiry. Until the rekey commits the store is still the
         // original, so the copy goes first (durably, failing closed) and the fresh one below is
         // as good a restore point. After it, the older copy may be the only one the previous
-        // build opens, so as at the current format only an expiry that deletes records drops it.
-        if db.legacy_key() || records {
+        // build opens, so as at the current format only an expiry that deletes rows (records or
+        // gaps) drops it.
+        if db.legacy_key() || records || gaps {
             drop_pre_upgrade_copy(path.parent().unwrap_or(path), None)?;
         }
         if records || gaps {
