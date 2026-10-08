@@ -196,8 +196,14 @@ impl Journal {
         self.outcomes.extend(cancelled);
         self.check_fault("delete")?;
         // The pre-upgrade copy holds what is about to go; none outlives a forget. A forget that
-        // matches nothing has nothing to purge from it, so the copy keeps its own expiry.
-        let matched = count > 0 || !selected.is_empty();
+        // matches nothing has nothing to purge from it, so the copy keeps its own expiry. A
+        // coverage gap is a row `--all` deletes, so it is a match too.
+        let gaps = matches!(scope, Forget::All)
+            && self
+                .db
+                .scalar("SELECT EXISTS(SELECT 1 FROM coverage_gaps)", &[])?
+                != Cell::Integer(0);
+        let matched = count > 0 || !selected.is_empty() || gaps;
         let now = canonical(&self.now())?;
         drop_pre_upgrade_copy(&self.directory, (!matched).then_some(now.as_str()))?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
