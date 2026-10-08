@@ -274,8 +274,8 @@ old key form and format.
   removes it.
   WAL frames with no `-shm` (a writer killed and its index removed) can't be read without
   writing a new index, so the dry run refuses with `journal_snapshot_unavailable` (exit 2,
-  not retryable as is) and writes nothing; any writer's open, `fatfish recent` for one,
-  recovers the WAL.
+  not retryable as is) and writes nothing; any writer's open recovers the WAL, and so does
+  `fatfish recent`, whose read falls back to the writer's open for this (BRA-187).
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
   WAL).
 - **Leftovers.** `forget` and `expire` also remove a `journal.pre-upgrade.db.partial` left by

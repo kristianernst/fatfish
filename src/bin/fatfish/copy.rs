@@ -37,7 +37,7 @@ pub fn error(code: &str) -> &'static str {
         }
         "journal_missing" => "Key found but no journal",
         "journal_snapshot_unavailable" => {
-            "Dry run would change the journal. Run fatfish recent, then retry"
+            "A dry run can't read the journal without changing it. Run fatfish recent, then retry"
         }
         "journal_gap_feeder_unknown" => "Journal has a gap from an unknown feeder. Upgrade fatfish",
         "budget_invalid" => "Budget must be between 100 and 4000",

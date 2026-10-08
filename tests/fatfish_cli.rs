@@ -582,7 +582,7 @@ fn forget_dry_run_deletes_nothing() {
     let none = home.run(&["forget", "--feeder", "git", "--dry-run"], "", true);
     assert_eq!(
         none.out,
-        "Would forget 0 items\nDry run, nothing was forgotten\n"
+        "Nothing matched\nDry run, nothing was forgotten\n"
     );
     // The copy exists, but a forget that matches nothing keeps it.
     let id = home.run(&["forget", "--id", "nope", "--dry-run", "--json"], "", true);
@@ -729,7 +729,7 @@ fn forget_dry_run_refuses_a_wal_without_its_index() {
         (
             2,
             "{\"v\":1,\"ok\":false,\"code\":\"journal_snapshot_unavailable\",\"retryable\":false}\n",
-            "Dry run would change the journal. Run fatfish recent, then retry\n"
+            "A dry run can't read the journal without changing it. Run fatfish recent, then retry\n"
         )
     );
     let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
@@ -738,7 +738,7 @@ fn forget_dry_run_refuses_a_wal_without_its_index() {
         (
             2,
             "",
-            "Dry run would change the journal. Run fatfish recent, then retry\n"
+            "A dry run can't read the journal without changing it. Run fatfish recent, then retry\n"
         )
     );
     assert_eq!(files(), before);
