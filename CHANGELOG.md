@@ -4,6 +4,13 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-10-08: static SQLCipher, SPACE UI, hygiene sweep
+
+- Platform-neutral engine started (BRA-166): PR1a statically links the pinned SQLCipher 4.19.0 behind `Connection` with a fail-closed self-check (#121). The dlopen loader stays until PR1b; the engine and CLI are still to come.
+- SPACE `ui/space/` primitives and static demos: Row, Section label, Icon button, Text field, Panel, Together panel, Session detail. BRA-152–155, BRA-157, BRA-159, BRA-161, BRA-162 (#99, #101, #103, #105, #112, #113, #115, #116).
+- Journal writer lock released on failed open and drop (BRA-150, #118). SQLCipher test build and `journal_contract` fixes (BRA-147, BRA-158, BRA-164; #108, #109, #119).
+- Hygiene and docs sweep: src helper collapses (BRA-95, BRA-135–138), living-doc stamps (BRA-94, BRA-96, BRA-103, BRA-104, BRA-139–145, BRA-151, BRA-156, BRA-163), Linux `check.sh` prerequisites (BRA-165, BRA-167). PRs #88–#94, #96–#98, #100, #102, #104, #106, #107, #110, #111, #114, #117, #120, #122.
+
 ## 2026-09-30: M1.1–M1.3 on main
 
 - Two-layer changelog (this file plus [M1 notes](docs/changelog/m1.md)). BRA-34.
