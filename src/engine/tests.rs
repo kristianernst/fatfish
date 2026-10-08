@@ -872,7 +872,7 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     );
     let mut engine = home.open().unwrap();
     assert_eq!(engine.recent(&Query::default()).unwrap().len(), 1);
-    assert_eq!(engine.forget(&Selector::All), Ok(1));
+    assert_eq!(engine.forget(&Selector::All), Ok((1, 0)));
 }
 
 /// A snapshot error other than journal_snapshot_unavailable must stay fail-closed: the probe
