@@ -208,7 +208,12 @@ A capture-policy epoch bump is never written as a schema version or a key rotati
 schema or key change never grants capture authority.
 
 Before the first step of any store upgrade (key form or schema) changes the file, the
-writer, under the writer lock, writes `journal.pre-upgrade.db` beside it: a byte-identical,
+writer, under the writer lock, first runs the expiry DELETE on the old store in its own
+transaction (every format this build opens has the expiry tables and columns; secure_delete
+scrubs the freed pages), then `wal_checkpoint(TRUNCATE)`, so neither the WAL nor the copy
+carries an expired row. If that expiry fails, the upgrade stops with
+`journal_migration_failed` (exit 2): the transaction rolls back, no copy is taken and no marker
+is written. Then it writes `journal.pre-upgrade.db` beside the store: a byte-identical,
 verified copy (same key, same directory, 0600). It is written once and never overwritten
 while it is within its 7 days; an expired copy that `expire` has not removed yet is
 replaced by renaming a verified `.partial` over it, never deleted first, so the upgrade
@@ -235,8 +240,9 @@ old key form and format.
   failing closed as in forget, so expired items never outlive their expiry in the copy; a
   leftover `journal.upgrade-pending` at the current format does not keep it. `expire` runs
   only on an open journal, whose store is already at the current format, so no upgrade is
-  genuinely mid-flight there. An upgrade that finds rows already past their expiry therefore
-  loses its copy on the open that completes it, when that open's expire deletes them.
+  genuinely mid-flight there. The one exception is the open that completes the upgrade (the
+  one that removes the marker): its copy was taken after the same expiry ran, so its expire
+  keeps the copy. Every later expire that deletes records drops it.
 - **Forget.** A `forget` that matches anything (a stored row or a pending submission)
   deletes the copy before it deletes rows, and fails with
   `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed;
