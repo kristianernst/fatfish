@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,11 +20,21 @@ impl Dir {
         let dir = std::env::temp_dir().join(format!("fatfish-feed-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("synth-repo")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
         Self(fs::canonicalize(dir).unwrap())
     }
 
     fn repo(&self) -> PathBuf {
         self.0.join("synth-repo")
+    }
+
+    /// TMPDIR for every command: feed-git's buffer must not outlive it.
+    fn tmp(&self) -> PathBuf {
+        self.0.join("tmp")
+    }
+
+    fn tmp_is_empty(&self) -> bool {
+        fs::read_dir(self.tmp()).unwrap().next().is_none()
     }
 
     /// A command with the fatfish home, HOME and git config all inside the temp dir, and git
@@ -40,6 +51,7 @@ impl Dir {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CEILING_DIRECTORIES", &self.0)
+            .env("TMPDIR", self.tmp())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME");
         command
@@ -200,6 +212,7 @@ fn feed_git_stores_recent_commits_once_and_serves_them() {
     let again = dir.feed(&dir.repo());
     assert!(again.status.success(), "{again:?}");
     assert_eq!(statuses(&again), ["dup"; 3]);
+    assert!(dir.tmp_is_empty());
 
     let context = dir.fatfish(&["context", "flaky", "clock", "test"]);
     let context = String::from_utf8(context.stdout).unwrap();
@@ -262,6 +275,89 @@ fn feed_git_splits_more_than_500_commits_across_ingest_calls() {
     let fed = dir.feed(&dir.repo());
     assert!(fed.status.success(), "{fed:?}");
     assert_eq!(statuses(&fed), vec!["ok"; 501]);
+}
+
+/// A `git log` that dies partway (here: after a whole first commit and part of the second)
+/// fails feed-git with git's code and stores nothing, not even the whole first commit; the
+/// buffer is removed.
+#[test]
+fn feed_git_stores_nothing_when_git_log_fails() {
+    let dir = Dir::new("logfail");
+    let day = now() - DAY;
+    dir.import(
+        &[
+            commit("synth", 1, day, "Synthetic commit sent whole", &[]),
+            commit(
+                "synth",
+                2,
+                day + 1,
+                "Synthetic commit git log dies in",
+                &[1],
+            ),
+        ]
+        .concat(),
+    );
+    dir.fatfish(&["init"]);
+    let real = dir
+        .command("sh", &dir.0)
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let fake = dir.0.join("fake-bin");
+    fs::create_dir(&fake).unwrap();
+    fs::write(
+        fake.join("git"),
+        format!(
+            "#!/bin/sh\n\
+             # git, except that log prints all but its last 10 bytes and fails.\n\
+             case \" $* \" in\n\
+             *\" log \"*)\n  \"{real}\" \"$@\" >\"$TMPDIR/full-log\"\n  \
+             size=$(wc -c <\"$TMPDIR/full-log\")\n  \
+             dd if=\"$TMPDIR/full-log\" bs=1 count=$((size - 10)) 2>/dev/null\n  \
+             rm -f \"$TMPDIR/full-log\"\n  exit 128 ;;\n\
+             esac\n\
+             exec \"{real}\" \"$@\"\n",
+            real = real.trim()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(fake.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/feed-git.sh");
+    let mut feed = dir.command("sh", &dir.repo());
+    let path = feed
+        .get_envs()
+        .find(|(k, _)| *k == "PATH")
+        .unwrap()
+        .1
+        .unwrap();
+    let path = format!("{}:{}", fake.display(), path.to_str().unwrap());
+    let fed = feed.env("PATH", path).arg(script).output().unwrap();
+    assert_eq!(fed.status.code(), Some(128), "{fed:?}");
+    assert!(fed.stdout.is_empty(), "{fed:?}");
+    let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(status["sources"][0]["state"], "not_connected");
+    assert!(dir.tmp_is_empty());
+}
+
+/// Control characters in the repo folder's name are dropped from the locator, so the line
+/// is still valid JSON and the commit is stored.
+#[test]
+fn feed_git_strips_control_characters_from_the_folder_name() {
+    let dir = Dir::new("ctlname");
+    let shas = dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
+    let odd = dir.0.join("synth\u{7}\trepo");
+    fs::rename(dir.repo(), &odd).unwrap();
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&odd);
+    assert!(fed.status.success(), "{fed:?}");
+    assert_eq!(statuses(&fed), ["ok"]);
+    let recent = dir.fatfish(&["recent", "--feeder", "git"]);
+    let hit: Value = serde_json::from_slice(&recent.stdout).unwrap();
+    assert_eq!(
+        (&hit["ref"], &hit["locator"]),
+        (&shas[0].as_str().into(), &"synthrepo".into())
+    );
 }
 
 #[test]
