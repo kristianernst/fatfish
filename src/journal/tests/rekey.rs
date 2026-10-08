@@ -17,6 +17,7 @@ thread_local! {
     static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_RESTAMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MARKER_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -26,6 +27,15 @@ pub(in crate::journal) fn restamp_fault() -> std::io::Result<()> {
         Err(std::io::ErrorKind::Other.into())
     } else {
         Ok(())
+    }
+}
+
+/// Test-only: a marker unlink that fails, by unlinking a path that is not there.
+pub(in crate::journal) fn unlink_target(marker: &Path) -> PathBuf {
+    if FAIL_UNLINK.get() {
+        marker.with_extension("missing")
+    } else {
+        marker.into()
     }
 }
 
@@ -520,6 +530,45 @@ fn a_failed_restamp_after_the_upgrade_is_retried_on_the_next_open() {
     let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
     j.expire(&at(7 * 24 - 1)).unwrap();
     assert!(copy(&f).exists());
+    j.expire(&at(7 * 24 + 1)).unwrap();
+    assert!(!copy(&f).exists());
+}
+
+#[test]
+fn a_failed_marker_unlink_after_the_upgrade_is_retried_on_the_next_open() {
+    let f = orphan_fixture();
+    let original = fs::read(f.directory.join("journal.db")).unwrap();
+    let marker = f.directory.join("journal.upgrade-pending");
+    assert!(open_on(&f, 0).is_err());
+    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
+        panic!("not rekeyed")
+    };
+    db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
+        .unwrap();
+    drop(db);
+    let inode = fs::metadata(copy(&f)).unwrap().ino();
+    // The upgrade and the restamp land; only the marker unlink fails. The open succeeds.
+    let syncs = MARKER_SYNCS.get();
+    FAIL_UNLINK.set(true);
+    let opened = open_on(&f, 10);
+    FAIL_UNLINK.set(false);
+    let j = opened.unwrap();
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert!(marker.exists());
+    assert_eq!(MARKER_SYNCS.get(), syncs);
+    drop(j);
+    // The next open verifies again and retries the unlink; the copy is never re-copied.
+    let mut j = open_on(&f, 11).unwrap();
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert!(!marker.exists());
+    assert_eq!(MARKER_SYNCS.get(), syncs + 1);
+    assert_eq!(fs::metadata(copy(&f)).unwrap().ino(), inode);
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    // The copy's 7 days restart from the open that finished the upgrade.
+    let completed = j.clock.as_ref().unwrap().wall_ns();
+    let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
+    j.expire(&at(7 * 24 - 1)).unwrap();
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
     j.expire(&at(7 * 24 + 1)).unwrap();
     assert!(!copy(&f).exists());
 }
