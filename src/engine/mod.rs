@@ -1,0 +1,527 @@
+//! The `fatfish` engine: the `agents` journal behind a fixed, code-owned
+//! policy. Personal capture is unreachable from here: the workspace is a
+//! constant, and a store holding any other workspace is refused.
+
+mod ingest;
+#[cfg(test)]
+mod tests;
+
+pub use ingest::Line;
+
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::json;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use zeroize::Zeroizing;
+
+use crate::journal::{self, Filter, Forget, Journal, Record};
+use crate::policy::authority::PolicyAuthority;
+use crate::policy::clock::{MonotonicClock, WallClock};
+use crate::policy::identity::SourceIdentity;
+use crate::policy::ids::{Feeder, SourceId, WorkspaceId};
+use crate::runtime::adapter::Candidate;
+use crate::runtime::sink::{Sink, wall_utc};
+use crate::runtime::{CaptureOutcome, CaptureRuntime};
+use crate::storage::StorageProbe;
+use crate::storage::host::{fill_random, random_key};
+
+const WORKSPACE: &str = "agents";
+const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true}]}"#;
+const MAX_LINES: usize = 500;
+const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Exit 1: an ingest line, or the whole call, is refused.
+const INGEST: &str = "secret_detected text_too_large unknown_field invalid_json \
+    unsupported_version unknown_feeder empty_text field_too_long field_invalid batch_too_large";
+/// Exit 2: carry on without fatfish, do not retry. The journal's own
+/// refusals (`journal::exit_code`) are all here, so none reads as `internal`.
+const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_invalid \
+    wrong_key journal_schema_version_blocked journal_migration_failed rekey_failed \
+    journal_pre_upgrade_copy_not_removed journal_upgrade_needs_space \
+    sqlcipher_build_not_verified workspace_mismatch internal journal_missing";
+/// Exit 3 and 64.
+const OTHER: &str = "journal_writer_already_open usage budget_invalid";
+
+/// A content-free v1 code. Anything off the lists above becomes `internal`.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Error {
+    pub code: &'static str,
+    /// `Journal format N is newer than this build. Upgrade fatfish`, when that
+    /// is why the journal was refused.
+    pub newer_format: Option<String>,
+}
+
+impl Error {
+    fn of(code: &str) -> Self {
+        let code = match code {
+            "sqlite_query_26" => "wrong_key",
+            "journal_missing_no_reset" => "journal_missing",
+            "inspector_query_invalid" | "inspector_limit_invalid" => "usage",
+            code => codes(INGEST)
+                .chain(codes(BLOCKED))
+                .chain(codes(OTHER))
+                .find(|c| *c == code)
+                .unwrap_or("internal"),
+        };
+        Self {
+            code,
+            newer_format: None,
+        }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self.code {
+            "journal_writer_already_open" => 3,
+            "usage" | "budget_invalid" => 64,
+            code if codes(INGEST).any(|c| c == code) => 1,
+            _ => 2,
+        }
+    }
+
+    /// Only a busy journal is worth retrying.
+    pub fn retryable(&self) -> bool {
+        self.code == "journal_writer_already_open"
+    }
+}
+
+impl From<String> for Error {
+    fn from(code: String) -> Self {
+        Self::of(&code)
+    }
+}
+
+/// Where the key and the journal live: `~/.config/fatfish/agents.key` and
+/// `~/.local/share/fatfish/agents/` by default (the binary resolves those).
+pub struct Paths {
+    pub key: PathBuf,
+    pub journal: PathBuf,
+}
+
+impl Paths {
+    /// `DIR/agents.key` and `DIR/agents/`.
+    pub fn under(home: &Path) -> Result<Self, Error> {
+        let home = std::path::absolute(home).map_err(|_| Error::of("usage"))?;
+        Ok(Self {
+            key: home.join("agents.key"),
+            journal: home.join("agents"),
+        })
+    }
+}
+
+pub enum Init {
+    Created,
+    AlreadyInitialized,
+}
+
+/// Search and recent filters. Out-of-range values are `usage`, never clamped.
+pub struct Query {
+    /// 1 to 50.
+    pub limit: usize,
+    /// `2h`, `1d` or an RFC 3339 time.
+    pub since: Option<String>,
+    /// Empty means every feeder.
+    pub feeders: Vec<Feeder>,
+    /// 40 to 2000.
+    pub snippet_bytes: usize,
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Self {
+            limit: 10,
+            since: None,
+            feeders: Vec::new(),
+            snippet_bytes: 240,
+        }
+    }
+}
+
+/// One search or recent hit, in the v1 JSON field order.
+#[derive(Serialize)]
+pub struct Hit {
+    pub id: String,
+    pub feeder: Feeder,
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+    pub locator: Option<String>,
+    pub at: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Status {
+    Ok(String),
+    /// The stored item's id, or `None` while the first copy is still in flight.
+    Dup(Option<String>),
+    Rejected(&'static str),
+}
+
+pub enum Selector {
+    Id(String),
+    Feeder(Feeder),
+    All,
+}
+
+#[derive(Serialize)]
+pub struct Version {
+    pub version: &'static str,
+    pub git_sha: &'static str,
+    pub journal_format: u32,
+    pub cipher_version: String,
+    pub sqlite_source_id: String,
+    pub crypto_provider: String,
+    pub self_check: &'static str,
+}
+
+pub struct Engine {
+    runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
+}
+
+impl Engine {
+    /// Creates the key and the journal when neither exists. Otherwise it only
+    /// opens: a working setup is `AlreadyInitialized`, a partial or unsafe one
+    /// is refused. Nothing is ever deleted, replaced or repaired.
+    pub fn init(
+        paths: &Paths,
+        clock: Rc<dyn WallClock>,
+        wait: Duration,
+    ) -> Result<(Self, Init), Error> {
+        let exists = |path: &Path| fs::symlink_metadata(path).is_ok();
+        if exists(&paths.key) || exists(&paths.journal) {
+            return Ok((Self::open(paths, clock, wait)?, Init::AlreadyInitialized));
+        }
+        let key = random_key()?;
+        for dir in [paths.key.parent(), paths.journal.parent()]
+            .into_iter()
+            .flatten()
+        {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|_| Error::of("internal"))?;
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&paths.key)
+            .map_err(|_| Error::of("internal"))?;
+        file.write_all(key.as_ref())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| Error::of("internal"))?;
+        drop(Journal::open_at(
+            &paths.journal,
+            key.as_ref(),
+            true,
+            Box::new(clock.clone()),
+        )?);
+        Ok((Self::open(paths, clock, wait)?, Init::Created))
+    }
+
+    /// Key checks, then the journal (waiting up to `wait`, at most 60 s, for
+    /// another writer), then the workspace check. `clock` stamps, reads and
+    /// expires.
+    pub fn open(paths: &Paths, clock: Rc<dyn WallClock>, wait: Duration) -> Result<Self, Error> {
+        if wait > MAX_WAIT {
+            return Err(Error::of("usage"));
+        }
+        let key = read_key(paths)?;
+        let mut journal = open_waiting(paths, &key, &clock, wait)?;
+        if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
+            return Err(Error::of("workspace_mismatch"));
+        }
+        for feeder in [Feeder::Git, Feeder::Note] {
+            let approved = json!({"source_id": source(feeder).as_str(), "kind": "agent",
+                "identity_method": "agent_feeder", "agent": {"feeder": feeder},
+                "approved_label": null, "approved_locator": null});
+            journal.register_source(&agents(), &source(feeder), &approved)?;
+        }
+        let mut authority = PolicyAuthority::new(MonotonicClock::default());
+        authority
+            .activate_policy(POLICY)
+            .map_err(|_| Error::of("internal"))?;
+        let mut runtime = CaptureRuntime::with_sink(authority, journal);
+        runtime.gate_mut().verify_session();
+        runtime.resume().map_err(|_| Error::of("internal"))?;
+        Ok(Self { runtime })
+    }
+
+    /// One result per stdin line, in order. Over 500 lines or 8 MiB, nothing
+    /// is stored (`batch_too_large`).
+    pub fn ingest(&mut self, input: &[u8]) -> Result<Vec<Status>, Error> {
+        let mut lines: Vec<&[u8]> = input.split(|b| *b == b'\n').collect();
+        if lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        if input.len() > MAX_INPUT_BYTES || lines.len() > MAX_LINES {
+            return Err(Error::of("batch_too_large"));
+        }
+        lines
+            .into_iter()
+            .map(|raw| match Line::parse(raw) {
+                Ok(line) => self.store(&line),
+                Err(code) => Ok(Status::Rejected(code)),
+            })
+            .collect()
+    }
+
+    /// Stores one line under its ref's keyed id, so a stored ref is a `dup`.
+    pub fn store(&mut self, line: &Line) -> Result<Status, Error> {
+        let (workspace, source) = (agents(), source(line.feeder));
+        let journal = self.runtime.sink();
+        let id = line
+            .item
+            .reference()
+            .map(|r| journal.ref_submission_id(line.feeder, r));
+        if let Some(id) = &id {
+            // Re-sending a ref must never replace its pending first copy.
+            if self.runtime.in_flight(id) {
+                return Ok(Status::Dup(None));
+            }
+            if let Some(stored) = journal.observation_for(&workspace, &source, id)? {
+                return Ok(Status::Dup(Some(stored)));
+            }
+        }
+        let identity = SourceIdentity::Agent {
+            feeder: line.feeder,
+        };
+        let candidate = || {
+            Ok(Candidate::agent_text(
+                identity.clone(),
+                &line.text,
+                line.item.clone(),
+            ))
+        };
+        let id = match self
+            .runtime
+            .capture_authorized_as(&source, &identity, id, candidate)
+        {
+            CaptureOutcome::Accepted(id) => match self.runtime.complete_accepted(&id) {
+                CaptureOutcome::Submitted(id) => id,
+                _ => return Err(Error::of("internal")),
+            },
+            CaptureOutcome::Submitted(id) => id,
+            _ => return Err(Error::of("internal")),
+        };
+        let stored = self
+            .runtime
+            .sink()
+            .observation_for(&workspace, &source, &id)?;
+        stored.map(Status::Ok).ok_or_else(|| Error::of("internal"))
+    }
+
+    /// Items matching every term, newest first.
+    pub fn search(&self, terms: &str, query: &Query) -> Result<Vec<Hit>, Error> {
+        let filter = self.filter(query)?;
+        let journal = self.runtime.sink();
+        hits(
+            journal.search_filtered(&agents(), terms, &filter, query.limit)?,
+            query,
+        )
+    }
+
+    /// The newest items first.
+    pub fn recent(&self, query: &Query) -> Result<Vec<Hit>, Error> {
+        let filter = self.filter(query)?;
+        hits(
+            self.runtime
+                .sink()
+                .recent(&agents(), &filter, query.limit)?,
+            query,
+        )
+    }
+
+    /// Returns how many items were forgotten. Any forget first deletes the
+    /// pre-upgrade copy; if it can't, nothing is forgotten.
+    pub fn forget(&mut self, selector: &Selector) -> Result<u64, Error> {
+        let scope = match selector {
+            Selector::Id(id) => Forget::Item {
+                workspace: agents(),
+                observation_id: id.clone(),
+            },
+            Selector::Feeder(feeder) => Forget::Source {
+                workspace: agents(),
+                source: source(*feeder),
+            },
+            Selector::All => Forget::All,
+        };
+        // Nothing is in flight between calls: each line commits before the next.
+        Ok(self.runtime.sink_mut().forget(&scope, || Ok(()))?)
+    }
+
+    /// Which build is running. Fails closed when the SQLCipher self-check does.
+    pub fn version() -> Result<Version, Error> {
+        let report = StorageProbe::inspect_linked()?;
+        if report["storage_test_eligible"] != true {
+            return Err(Error::of("sqlcipher_build_not_verified"));
+        }
+        let field = |name: &str| {
+            report[name]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::of("internal"))
+        };
+        Ok(Version {
+            version: env!("CARGO_PKG_VERSION"),
+            git_sha: option_env!("FATFISH_GIT_SHA").unwrap_or("unknown"),
+            journal_format: journal::journal_format(),
+            cipher_version: field("cipher_version")?,
+            sqlite_source_id: field("sqlite_source_id")?,
+            crypto_provider: field("crypto_provider")?,
+            self_check: "ok",
+        })
+    }
+
+    fn filter(&self, query: &Query) -> Result<Filter, Error> {
+        if !(1..=50).contains(&query.limit) || !(40..=2000).contains(&query.snippet_bytes) {
+            return Err(Error::of("usage"));
+        }
+        let since = query.since.as_deref().map(|s| self.since(s)).transpose()?;
+        Ok(Filter {
+            since,
+            feeders: query.feeders.clone(),
+        })
+    }
+
+    /// `2h`, `1d` or an RFC 3339 time, by the engine's clock.
+    fn since(&self, spec: &str) -> Result<String, Error> {
+        let count = |n: &str, unit: u64| n.parse::<u64>().ok()?.checked_mul(unit);
+        let ns = match spec.split_at_checked(spec.len().saturating_sub(1)) {
+            Some((n, "h")) => count(n, 3_600_000_000_000),
+            Some((n, "d")) => count(n, 86_400_000_000_000),
+            _ => None,
+        };
+        match ns {
+            Some(ns) => self
+                .runtime
+                .sink()
+                .wall_now_ns()
+                .checked_sub(ns)
+                .map(wall_utc),
+            None => OffsetDateTime::parse(spec, &Rfc3339)
+                .ok()
+                .map(|_| spec.to_owned()),
+        }
+        .ok_or_else(|| Error::of("usage"))
+    }
+}
+
+fn codes(list: &'static str) -> impl Iterator<Item = &'static str> {
+    list.split_whitespace()
+}
+
+fn agents() -> WorkspaceId {
+    WorkspaceId::parse(WORKSPACE).expect("fixed workspace")
+}
+
+/// One fixed source per feeder, registered on every open.
+fn source(feeder: Feeder) -> SourceId {
+    let id = match feeder {
+        Feeder::Git => "fa7f1500-0000-4000-8000-000000000001",
+        Feeder::Note => "fa7f1500-0000-4000-8000-000000000002",
+    };
+    SourceId::parse(id).expect("fixed source")
+}
+
+/// The key must be a 32-byte regular file this user owns, readable by no one
+/// else, and never a symlink. Its bytes never pass through env or argv.
+fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let journal = fs::symlink_metadata(&paths.journal).is_ok();
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&paths.key)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(Error::of(if journal {
+                "key_missing"
+            } else {
+                "not_initialized"
+            }));
+        }
+        Err(_) => return Err(Error::of("key_invalid")),
+    };
+    let meta = file.metadata().map_err(|_| Error::of("key_invalid"))?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.len() != 32 {
+        return Err(Error::of("key_invalid"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(Error::of("key_permissions_too_open"));
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    file.read_exact(key.as_mut())
+        .map_err(|_| Error::of("key_invalid"))?;
+    Ok(key)
+}
+
+/// Retries a busy journal with jittered backoff, 50 ms doubling to 800 ms,
+/// until `wait` runs out. A newer journal also reports its format, read
+/// under the writer lock.
+fn open_waiting(
+    paths: &Paths,
+    key: &[u8; 32],
+    clock: &Rc<dyn WallClock>,
+    wait: Duration,
+) -> Result<Journal, Error> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match Journal::open_at(&paths.journal, key, false, Box::new(clock.clone())) {
+            Err(code)
+                if code == "journal_writer_already_open" && start.elapsed() + delay <= wait =>
+            {
+                let mut jitter = [0u8];
+                let _ = fill_random(&mut jitter);
+                std::thread::sleep(delay + delay * u32::from(jitter[0]) / 512);
+                delay = (delay * 2).min(Duration::from_millis(800));
+            }
+            Err(code) if code == "journal_schema_version_blocked" => {
+                let stored = journal::stored_format(&paths.journal, key);
+                return Err(Error {
+                    newer_format: stored.ok().and_then(|f| journal::newer_format_line(&f)),
+                    ..Error::of(&code)
+                });
+            }
+            result => return result.map_err(Error::from),
+        }
+    }
+}
+
+fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
+    records
+        .iter()
+        .map(|r| hit(r, query.snippet_bytes))
+        .collect()
+}
+
+fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
+    let envelope = &record.envelope;
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+    let at = text(&envelope["time"]["wall_start"])
+        .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok())
+        .and_then(|at| at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok());
+    let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone());
+    let body = record.text.as_ref().map_or("", |t| t.as_str());
+    match (text(&envelope["observation_id"]), feeder, at) {
+        (Some(id), Ok(feeder), Some(at)) => Ok(Hit {
+            id,
+            feeder,
+            reference: text(&envelope["item"]["ref"]),
+            locator: text(&envelope["item"]["locator"]),
+            at,
+            snippet: journal::snippet(body, snippet_bytes),
+        }),
+        _ => Err(Error::of("internal")),
+    }
+}

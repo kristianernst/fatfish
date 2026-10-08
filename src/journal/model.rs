@@ -4,7 +4,8 @@ use zeroize::Zeroizing;
 
 use crate::policy::epoch::Epochs;
 use crate::policy::ids::{
-    BootId, DeviceId, GapReason, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+    BootId, DeviceId, Feeder, GapReason, Modality, RetentionClass, SourceId, SubmissionId,
+    WorkspaceId,
 };
 
 pub struct Payload {
@@ -98,7 +99,20 @@ pub enum Forget {
         source: SourceId,
     },
     Workspace(WorkspaceId),
+    /// One stored item, by the observation id that search and recent return.
+    Item {
+        workspace: WorkspaceId,
+        observation_id: String,
+    },
     All,
+}
+
+/// Read filters, pushed into SQL: captured at or after `since` (RFC 3339), and
+/// from any of `feeders` (empty means every feeder).
+#[derive(Clone, Debug, Default)]
+pub struct Filter {
+    pub since: Option<String>,
+    pub feeders: Vec<Feeder>,
 }
 
 #[derive(Serialize)]

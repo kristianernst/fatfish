@@ -1,8 +1,11 @@
 use super::*;
+use crate::policy::clock::ManualClock;
 use std::ffi::OsStr;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
+use std::time::SystemTime;
 
 /// Synthetic key of tests/fixtures/journal-format2-passphrase.db, made by main
 /// at c252deb4 (passphrase form, format 2): one committed CANARY observation.
@@ -12,6 +15,32 @@ const DIGEST: &str = "SELECT (SELECT count(*) FROM observations) || ':' || (SELE
 thread_local! {
     static DISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_RESTAMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MARKER_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: restamping the copy fails after the store reached the current format.
+pub(in crate::journal) fn restamp_fault() -> std::io::Result<()> {
+    if FAIL_RESTAMP.get() {
+        Err(std::io::ErrorKind::Other.into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Test-only: counts directory syncs after the upgrade-pending marker is unlinked.
+pub(in crate::journal) fn marker_synced() {
+    MARKER_SYNCS.set(MARKER_SYNCS.get() + 1);
+}
+
+/// Test-only: the pre-upgrade copy fails once `.partial` is on disk.
+pub(in crate::journal) fn copy_fault() -> std::io::Result<()> {
+    if FAIL_COPY.get() {
+        Err(std::io::ErrorKind::Other.into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Test-only: on a simulated disk of `DISK` bytes, free space is what the
@@ -236,9 +265,14 @@ fn crash_mid_rekey_opens_in_exactly_one_form_with_data_intact() {
             // A kill late in the window may land after verification.
             _ => assert!(raw_form || pending.exists()),
         }
+        let marker = f.directory.join("journal.upgrade-pending");
+        // A kill late in the window may land after the upgrade finished.
+        if point != "mid_rekey" {
+            assert_eq!(marker.exists(), point != "partial", "point={point}");
+        }
         let j = f.reopen();
         assert!(
-            !j.db.legacy_key() && !pending.exists() && !partial.exists(),
+            !j.db.legacy_key() && !pending.exists() && !partial.exists() && !marker.exists(),
             "point={point}"
         );
         assert_eq!(digest(&j.db), expected);
@@ -337,8 +371,8 @@ fn main_passphrase_fixture_upgrades_key_then_schema_and_restores() {
     );
 }
 
-#[test]
-fn failed_migration_exits_2_behind_a_restorable_copy() {
+/// Main's store with an orphan row, so its schema step fails after the rekey.
+fn orphan_fixture() -> Fixture {
     let f = main_fixture();
     let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
         panic!("not the passphrase form")
@@ -349,7 +383,12 @@ fn failed_migration_exits_2_behind_a_restorable_copy() {
         &[],
     )
     .unwrap();
-    drop(db);
+    f
+}
+
+#[test]
+fn failed_migration_exits_2_behind_a_restorable_copy() {
+    let f = orphan_fixture();
     let original = fs::read(f.directory.join("journal.db")).unwrap();
     let Err(code) = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false) else {
         panic!("migrated")
@@ -363,8 +402,141 @@ fn failed_migration_exits_2_behind_a_restorable_copy() {
     assert_eq!(scalar(&restore(&f), VERSION), Cell::Text("2".into()));
 }
 
+/// `n` days from now, as an injected wall clock.
+fn days(n: u64) -> Option<Box<dyn WallClock>> {
+    let at = SystemTime::now() + std::time::Duration::from_secs(n * 86_400);
+    let ns = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    Some(Box::new(ManualClock::new(ns as u64)))
+}
+
+fn open_on(f: &Fixture, day: u64) -> Result<Journal, String> {
+    Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), false, days(day))
+}
+
 #[test]
-fn pre_upgrade_copy_is_written_once_and_never_overwritten() {
+fn a_stuck_upgrade_keeps_its_copy_past_the_window() {
+    // Stuck after the rekey commits: the schema step fails, a crash comes
+    // first, or #130's build left a rekeyed format-2 store with no marker.
+    for case in ["failed", "crash", "no_marker"] {
+        let f = orphan_fixture();
+        let original = fs::read(f.directory.join("journal.db")).unwrap();
+        if case == "crash" {
+            crash_upgrade_at(&f, "rekeyed", std::time::Duration::ZERO);
+        }
+        for n in [0, 8, 30] {
+            if case == "no_marker" {
+                let _ = fs::remove_file(f.directory.join("journal.upgrade-pending"));
+            }
+            let opened = open_on(&f, n);
+            assert_eq!(opened.err().as_deref(), Some("journal_migration_failed"));
+            assert_eq!(fs::read(copy(&f)).unwrap(), original, "{case} day={n}");
+        }
+        assert_eq!(scalar(&restore(&f), VERSION), Cell::Text("2".into()));
+    }
+}
+
+#[test]
+fn the_copy_window_restarts_when_the_upgrade_completes() {
+    // With the marker, and without it as #130's build would leave the store.
+    for marker in [true, false] {
+        let f = orphan_fixture();
+        let original = fs::read(f.directory.join("journal.db")).unwrap();
+        assert!(open_on(&f, 0).is_err() && open_on(&f, 10).is_err());
+        if !marker {
+            fs::remove_file(f.directory.join("journal.upgrade-pending")).unwrap();
+        }
+        let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
+            panic!("not rekeyed")
+        };
+        db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
+            .unwrap();
+        drop(db);
+        let mut j = open_on(&f, 10).unwrap();
+        assert_eq!(fs::read(copy(&f)).unwrap(), original, "marker={marker}");
+        let completed = j.clock.as_ref().unwrap().wall_ns();
+        let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
+        j.expire(&at(7 * 24 - 1)).unwrap();
+        assert!(copy(&f).exists(), "marker={marker}");
+        j.expire(&at(7 * 24 + 1)).unwrap();
+        assert!(!copy(&f).exists());
+    }
+    // Resumed with only the rekey verify left, and no step run on this open.
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    crash_upgrade_at(&f, "rekeyed", std::time::Duration::ZERO);
+    drop(open_on(&f, 10).unwrap());
+    assert!(copy(&f).exists());
+}
+
+#[test]
+fn a_failed_restamp_after_the_upgrade_is_retried_on_the_next_open() {
+    let f = orphan_fixture();
+    let original = fs::read(f.directory.join("journal.db")).unwrap();
+    let marker = f.directory.join("journal.upgrade-pending");
+    assert!(open_on(&f, 0).is_err());
+    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
+        panic!("not rekeyed")
+    };
+    db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
+        .unwrap();
+    drop(db);
+    let written = fs::metadata(copy(&f)).unwrap().modified().unwrap();
+    // The store reaches format 3; only the restamp fails. That is no failed migration.
+    FAIL_RESTAMP.set(true);
+    let opened = open_on(&f, 10);
+    FAIL_RESTAMP.set(false);
+    let mut j = opened.unwrap();
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert!(marker.exists());
+    assert_eq!(fs::metadata(copy(&f)).unwrap().modified().unwrap(), written);
+    // The marker keeps the copy past its window until the restamp lands.
+    let opened_at = j.clock.as_ref().unwrap().wall_ns();
+    j.expire(&crate::runtime::sink::wall_utc(
+        opened_at + 30 * 86_400_000_000_000,
+    ))
+    .unwrap();
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    drop(j);
+    // The next open finishes: restamped from its clock, marker unlinked and synced.
+    let syncs = MARKER_SYNCS.get();
+    let mut j = open_on(&f, 11).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(MARKER_SYNCS.get(), syncs + 1);
+    let completed = j.clock.as_ref().unwrap().wall_ns();
+    let stamped = fs::metadata(copy(&f))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    assert!(
+        completed.abs_diff(stamped) < 1_000_000_000,
+        "{completed} {stamped}"
+    );
+    let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
+    j.expire(&at(7 * 24 - 1)).unwrap();
+    assert!(copy(&f).exists());
+    j.expire(&at(7 * 24 + 1)).unwrap();
+    assert!(!copy(&f).exists());
+}
+
+#[test]
+fn the_marker_alone_keeps_the_copy() {
+    // Killed after the marker, before the rekey: current format, no rekey marker.
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
+    let inode = fs::metadata(copy(&f)).unwrap().ino();
+    drop(open_on(&f, 30).unwrap());
+    assert_eq!(fs::metadata(copy(&f)).unwrap().ino(), inode);
+}
+
+#[test]
+fn pre_upgrade_copy_is_written_once_and_replaced_only_once_expired() {
     let f = Fixture::new();
     legacy_journal(&f, 0);
     let path = f.directory.join("journal.db");
@@ -380,6 +552,23 @@ fn pre_upgrade_copy_is_written_once_and_never_overwritten() {
     assert!(!f.reopen().db.legacy_key());
     assert_eq!(fs::read(copy(&f)).unwrap(), original);
     assert!(!f.directory.join("journal.pre-upgrade.db.partial").exists());
+    // Past its window, the next upgrade writes a fresh restore point.
+    let written = OffsetDateTime::parse("2026-09-07T00:00:00Z", &Rfc3339).unwrap();
+    let old = File::options().write(true).open(copy(&f)).unwrap();
+    old.set_modified(written.into()).unwrap();
+    let db = f.cipher.open(&path, f.key.as_ref(), false).unwrap();
+    db.rekey(f.key.as_ref(), false).unwrap();
+    drop(db);
+    let second = fs::read(&path).unwrap();
+    assert!(second != original);
+    // A failed replacement leaves the old copy whole: it is renamed over, never deleted first.
+    FAIL_COPY.set(true);
+    let failed = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    FAIL_COPY.set(false);
+    assert_eq!(failed.err().as_deref(), Some("journal_migration_failed"));
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    drop(f.reopen());
+    assert_eq!(fs::read(copy(&f)).unwrap(), second);
     // A current store needs no upgrade and gets no copy.
     let fresh = Fixture::new();
     drop(fresh.create());
@@ -404,6 +593,13 @@ fn pre_upgrade_copy_expires_after_7_days_and_forget_removes_it() {
     File::create(&partial).unwrap();
     j.expire("2026-09-21T23:59:59Z").unwrap();
     assert!(copy(&f).exists() && !partial.exists());
+    // Never mid-upgrade, however old.
+    for marker in ["journal.upgrade-pending", "journal.rekey-pending"] {
+        File::create(f.directory.join(marker)).unwrap();
+        j.expire("2026-10-30T00:00:00Z").unwrap();
+        assert!(copy(&f).exists(), "{marker}");
+        fs::remove_file(f.directory.join(marker)).unwrap();
+    }
     j.expire("2026-09-22T00:00:00Z").unwrap();
     assert!(!copy(&f).exists());
     drop(j);
@@ -521,6 +717,31 @@ fn upgrade_without_space_for_the_copy_is_refused_and_writes_nothing() {
 }
 
 #[test]
+fn a_failed_copy_leaves_no_partial_and_no_upgrade() {
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    FAIL_COPY.set(true);
+    let failed = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    FAIL_COPY.set(false);
+    let Err(code) = failed else {
+        panic!("upgraded")
+    };
+    assert_eq!(code, "journal_migration_failed");
+    assert!(!f.directory.join("journal.pre-upgrade.db.partial").exists());
+    assert!(!copy(&f).exists());
+    assert!(matches!(forms(&f, f.key.as_ref()), [Err(_), Ok(_)]));
+    // A leftover `.partial` that cannot be removed keeps its own code.
+    File::create(f.directory.join("journal.pre-upgrade.db.partial")).unwrap();
+    FAIL_SYNC.set(true);
+    let failed = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    FAIL_SYNC.set(false);
+    assert_eq!(
+        failed.err().as_deref(),
+        Some("journal_pre_upgrade_copy_not_removed")
+    );
+}
+
+#[test]
 fn newer_journal_is_blocked_with_the_upgrade_line() {
     let f = Fixture::new();
     f.create()
@@ -552,7 +773,10 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     for other in ["3", "2", "04", "+4", "", "x"] {
         assert_eq!(newer_format_line(other), None, "{other}");
     }
-    assert_eq!(exit_code("rekey_failed"), None);
+    for code in ["rekey_failed", "journal_pre_upgrade_copy_not_removed"] {
+        assert_eq!(exit_code(code), Some(2), "{code}");
+    }
+    assert_eq!(exit_code("journal_writer_already_open"), None);
 }
 
 /// Guards against KDF stretching coming back. Wall-clock alone is flaky on a

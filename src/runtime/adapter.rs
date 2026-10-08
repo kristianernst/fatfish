@@ -6,7 +6,7 @@ use crate::policy::identity::SourceIdentity;
 use serde_json::json;
 use zeroize::Zeroize;
 
-use super::sink::{AX_TEXT_PROJECTION, TEXT_PROJECTION};
+use super::sink::{AX_TEXT_PROJECTION, Item, TEXT_PROJECTION};
 
 pub struct Candidate {
     pub identity: SourceIdentity,
@@ -14,6 +14,7 @@ pub struct Candidate {
     input_pixels: u64,
     pub(super) projection: &'static str,
     pub(super) limits_reached: &'static [&'static str],
+    pub(super) item: Option<Box<Item>>,
 }
 
 pub fn approved_text(text: &str) -> Vec<u8> {
@@ -67,7 +68,15 @@ impl Candidate {
             input_pixels,
             projection: TEXT_PROJECTION,
             limits_reached: &[],
+            item: None,
         }
+    }
+
+    /// Text an agent feeder hands in, with its display-only item.
+    pub fn agent_text(identity: SourceIdentity, text: &str, item: Item) -> Self {
+        let mut candidate = Self::from_parts(identity, approved_text(text), 0);
+        candidate.item = Some(Box::new(item));
+        candidate
     }
 
     pub fn ax_text(
@@ -81,6 +90,7 @@ impl Candidate {
             input_pixels: 0,
             projection: AX_TEXT_PROJECTION,
             limits_reached,
+            item: None,
         }
     }
 
