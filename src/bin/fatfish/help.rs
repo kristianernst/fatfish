@@ -134,9 +134,10 @@ Example
 ";
 
 const FORGET: &str = "\
-Usage: fatfish forget --id ID [--json]
-       fatfish forget --feeder F [--json]
+Usage: fatfish forget --id ID [--dry-run] [--json]
+       fatfish forget --feeder F [--dry-run] [--json]
        fatfish forget --all --yes [--json]
+       fatfish forget --all --dry-run [--json]
 
 Delete stored items for good. There is no undo. It says
 how many items it forgot and exits 0, also when nothing
@@ -151,6 +152,9 @@ Options
   --feeder F   Every item from one feeder: git or note
   --all        Every item in the journal
   --yes        Confirm --all
+  --dry-run    Show how many items would go, their first
+               and last capture dates and whether a
+               pre-upgrade copy exists; delete nothing
   --json       Print JSON on a terminal too
 
 Example

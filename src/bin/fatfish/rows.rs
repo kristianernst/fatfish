@@ -62,6 +62,17 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
         .collect()
 }
 
+/// An RFC 3339 time as its local day, like `Oct 7`; `-` if it doesn't parse.
+pub fn day(at: &str, offset: &dyn Fn(i64) -> UtcOffset) -> String {
+    OffsetDateTime::parse(at, &Rfc3339).map_or_else(
+        |_| "-".into(),
+        |at| {
+            let at = at.to_offset(offset(at.unix_timestamp()));
+            format!("{:.3} {}", at.month().to_string(), at.day())
+        },
+    )
+}
+
 /// Every control character becomes a space, runs collapse, ends are trimmed.
 fn one_line(text: &str) -> String {
     let spaced: String = text
@@ -136,6 +147,14 @@ mod tests {
         // Just after midnight local time is today, though still yesterday in UTC.
         let late = hit("2026-10-07T22:30:00Z", Feeder::Git, None, "x");
         assert_eq!(rows(&[late], now, &cest), ["00:30  git  -  x"]);
+    }
+
+    #[test]
+    fn days_are_local() {
+        let cest = |_| UtcOffset::from_hms(2, 0, 0).unwrap();
+        assert_eq!(day("2026-10-07T22:30:00Z", &cest), "Oct 8");
+        assert_eq!(day("2026-09-30T07:12:00Z", &|_| UtcOffset::UTC), "Sep 30");
+        assert_eq!(day("", &cest), "-");
     }
 
     #[test]
