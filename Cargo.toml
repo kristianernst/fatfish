@@ -34,6 +34,10 @@ panic = "abort"
 # Drop the symbol table (-2 MB). build-probe.sh keeps strip=none for macOS (rust-lang/rust#157750).
 strip = true
 
+# Keep host proc-macros and build scripts unstripped (rust-lang/rust#157750).
+[profile.release.build-override]
+strip = false
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
