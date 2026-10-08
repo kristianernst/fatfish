@@ -239,8 +239,9 @@ old key form and format.
   loses its copy on the open that completes it, when that open's expire deletes them.
 - **Forget.** A `forget` that matches anything (a stored row or a pending submission)
   deletes the copy before it deletes rows, and fails with
-  `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed.
-  A forget that matches nothing keeps the copy: its content is a subset of the journal at
+  `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed;
+  `fatfish forget` reports that as exit 2 with `retryable: true` (it is not retryable
+  anywhere else). A forget that matches nothing keeps the copy: its content is a subset of the journal at
   upgrade time, and an earlier forget already deleted the copy if it held matching items.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
   WAL).

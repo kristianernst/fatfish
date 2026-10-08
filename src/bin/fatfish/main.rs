@@ -260,7 +260,11 @@ impl Cli {
             Fail::Usage(_) => ("usage", false, 64),
             Fail::Engine(e) => (
                 e.code,
-                e.retryable(),
+                // forget deletes nothing when the copy stays, so a person can retry it (George,
+                // BRA-199); this code is not retryable anywhere else.
+                e.retryable()
+                    || (self.args.command == "forget"
+                        && e.code == "journal_pre_upgrade_copy_not_removed"),
                 u8::try_from(e.exit_code()).unwrap_or(2),
             ),
         };

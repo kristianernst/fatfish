@@ -461,6 +461,39 @@ fn errors_and_version() {
     );
 }
 
+/// A forget that can't delete the pre-upgrade copy forgets nothing, and is retryable.
+#[test]
+fn forget_says_retry_when_the_copy_stays() {
+    let home = Home::new("copy");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(home.run(&note, "", false).code, 0);
+    // A directory in the copy's place cannot be unlinked as a file.
+    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
+    fs::create_dir(&copy).unwrap();
+    let forget = ["forget", "--all", "--yes"];
+    let piped = home.run(&forget, "", false);
+    assert_eq!(
+        (piped.code, piped.out.as_str()),
+        (
+            2,
+            "{\"v\":1,\"ok\":false,\"code\":\"journal_pre_upgrade_copy_not_removed\",\"retryable\":true}\n"
+        )
+    );
+    let tty = home.run(&forget, "", true);
+    assert_eq!(
+        (tty.code, tty.out.as_str(), tty.err.as_str()),
+        (
+            2,
+            "",
+            "Couldn't delete the pre-upgrade copy; nothing forgotten. Retry\n"
+        )
+    );
+    assert_eq!(home.run(&["recent"], "", false).lines().len(), 1);
+    fs::remove_dir(&copy).unwrap();
+    assert_eq!(home.run(&forget, "", true).out, "Forgot 1 item.\n");
+}
+
 /// `--home`, then `FATFISH_HOME`, then the XDG config and data homes.
 #[test]
 fn paths_follow_home_then_fatfish_home_then_xdg() {
