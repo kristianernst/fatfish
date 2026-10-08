@@ -15,6 +15,8 @@ pub struct Candidate {
     pub(super) projection: &'static str,
     pub(super) limits_reached: &'static [&'static str],
     pub(super) item: Option<Box<Item>>,
+    /// When the item happened, in Unix ns, if not now (a backfilled commit).
+    pub(super) wall_ns: Option<u64>,
 }
 
 pub fn approved_text(text: &str) -> Vec<u8> {
@@ -69,6 +71,7 @@ impl Candidate {
             projection: TEXT_PROJECTION,
             limits_reached: &[],
             item: None,
+            wall_ns: None,
         }
     }
 
@@ -77,6 +80,12 @@ impl Candidate {
         let mut candidate = Self::from_parts(identity, approved_text(text), 0);
         candidate.item = Some(Box::new(item));
         candidate
+    }
+
+    /// Stamps the item at `wall_ns` (start and end) instead of the capture's own wall time.
+    pub fn captured_at(mut self, wall_ns: Option<u64>) -> Self {
+        self.wall_ns = wall_ns;
+        self
     }
 
     pub fn ax_text(
@@ -91,6 +100,7 @@ impl Candidate {
             projection: AX_TEXT_PROJECTION,
             limits_reached,
             item: None,
+            wall_ns: None,
         }
     }
 

@@ -1,7 +1,9 @@
 #!/bin/sh
 # Feed the current repo's commits from the last 30 days into fatfish as
 # feeder git (BRA-189): one ingest line per commit, with the full message
-# as text, the commit sha as ref and the repo folder name as locator.
+# as text, the commit sha as ref, the repo folder name as locator and the
+# committer date, in UTC, as captured (BRA-238). Oldest commits go first, so
+# recent lists the newest commit first.
 # Merge commits are skipped. Options go to fatfish ingest (--json,
 # --home DIR, --wait SECS). A re-run stores nothing new: every line comes
 # back as a dup. If git can't read the history, nothing is stored and the
@@ -14,22 +16,26 @@ top=$(git rev-parse --show-toplevel)
 repo=$(basename "$top" | sed 's/[\\"]/\\&/g')
 total=$(git rev-list --count --no-merges --since="$since" HEAD)
 rs=$(printf '\036')
-skip=0
+left=$total
 code=0
-# fatfish ingest takes at most 500 lines per call.
+# fatfish ingest takes at most 500 lines per call: the oldest 500 left, each time.
 while :; do
-  git -c log.showSignature=false log -z --no-merges --since="$since" \
-    --skip="$skip" --max-count=500 --format='%H %B' |
+  skip=0
+  [ "$left" -le 500 ] || skip=$((left - 500))
+  TZ=UTC0 git -c log.showSignature=false log -z --no-merges --since="$since" \
+    --reverse --skip="$skip" --max-count=$((left - skip)) \
+    --date='format-local:%Y-%m-%dT%H:%M:%SZ' --format='%H %cd %B' |
     tr -d '\001-\010\013-\037' | tr '\t\n\000' " $rs\n" |
     sed -e 's/[\\"]/\\&/g' -e "s/$rs*\$//" -e "s/$rs/\\\\n/g" |
     while IFS= read -r line; do
-      printf '{"v":1,"feeder":"git","text":"%s","ref":"%s","locator":"%s"}\n' \
-        "${line#* }" "${line%% *}" "$repo"
+      rest="${line#* }"
+      printf '{"v":1,"feeder":"git","text":"%s","ref":"%s","locator":"%s","captured":"%s"}\n' \
+        "${rest#* }" "${line%% *}" "$repo" "${rest%% *}"
     done | fatfish ingest "$@" || {
     code=$?
     [ "$code" -eq 1 ] || exit "$code"
   }
-  skip=$((skip + 500))
-  [ "$skip" -lt "$total" ] || break
+  left=$skip
+  [ "$left" -gt 0 ] || break
 done
 exit "$code"

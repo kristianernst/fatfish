@@ -134,7 +134,14 @@ impl Journal {
             let monotonic_start = json_counter(&time["monotonic_start_ns"])?;
             let monotonic_end = json_counter(&time["monotonic_end_ns"])?;
             let captured_domain = json_text(&time["clock_domain_id"])?.to_owned();
-            let expires = expiry(&wall_end, if modality == "text" { 30 } else { 7 })?;
+            let expires = expiry(
+                &wall_end,
+                if modality == "text" {
+                    TEXT_RETENTION_DAYS
+                } else {
+                    7
+                },
+            )?;
             self.db.execute(
                 "INSERT INTO observation_payloads VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 &[
@@ -156,7 +163,7 @@ impl Journal {
             "INSERT INTO observation_expiry VALUES(?1,?2)",
             &[
                 Param::Text(&observation),
-                Param::Text(&expiry(&wall_end, 30)?),
+                Param::Text(&expiry(&wall_end, TEXT_RETENTION_DAYS)?),
             ],
         )?;
         self.db.execute(

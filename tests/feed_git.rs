@@ -8,6 +8,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const DAY: u64 = 86_400;
 
@@ -100,16 +101,25 @@ impl Drop for Dir {
     }
 }
 
-/// One fast-import commit on `branch`, `days` old, after `from` (and merging `merge`).
-fn commit(branch: &str, mark: u32, days: u64, message: &str, from: &[u32]) -> String {
-    let now = SystemTime::now()
+fn now() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_secs();
+        .as_secs()
+}
+
+/// A Unix time in seconds as RFC 3339 UTC, the way search and recent print `at`.
+fn rfc3339(secs: u64) -> String {
+    let at = OffsetDateTime::from_unix_timestamp(secs as i64).unwrap();
+    at.format(&Rfc3339).unwrap()
+}
+
+/// One fast-import commit on `branch`, committed at `at` (Unix seconds, in a +0200 zone so
+/// feed-git has to give it in UTC), after `from` (and merging the rest).
+fn commit(branch: &str, mark: u32, at: u64, message: &str, from: &[u32]) -> String {
     let mut out = format!(
         "commit refs/heads/{branch}\nmark :{mark}\n\
-         committer Synthetic <synthetic@example.invalid> {} +0000\ndata {}\n{message}\n",
-        now - days * DAY,
+         committer Synthetic <synthetic@example.invalid> {at} +0200\ndata {}\n{message}\n",
         message.len()
     );
     for (i, parent) in from.iter().enumerate() {
@@ -136,25 +146,21 @@ fn statuses(out: &Output) -> Vec<String> {
 fn feed_git_stores_recent_commits_once_and_serves_them() {
     let dir = Dir::new("store");
     let body = "Add release checklist\n\nA \"quoted\" word, a back\\slash and a\ttab.";
+    let ago = |days: u64| now() - days * DAY;
+    let times = [ago(40), ago(3), ago(2) + 60, ago(2)];
     let shas = dir.import(
         &[
-            commit(
-                "synth",
-                1,
-                40,
-                "Old synthetic commit outside the window",
-                &[],
-            ),
-            commit("synth", 2, 3, body, &[1]),
+            commit("synth", 1, times[0], "Old commit outside the window", &[]),
+            commit("synth", 2, times[1], body, &[1]),
             commit(
                 "side",
                 3,
-                2,
+                times[2],
                 "Fix flaky clock test: use a manual clock",
                 &[2],
             ),
-            commit("synth", 4, 2, "Rename the snippet helper", &[2]),
-            commit("synth", 5, 1, "Merge branch 'side'", &[4, 3]),
+            commit("synth", 4, times[3], "Rename the snippet helper", &[2]),
+            commit("synth", 5, ago(1), "Merge branch 'side'", &[4, 3]),
         ]
         .concat(),
     );
@@ -163,30 +169,32 @@ fn feed_git_stores_recent_commits_once_and_serves_them() {
     assert!(fed.status.success(), "{fed:?}");
     assert_eq!(statuses(&fed), ["ok"; 3]);
 
+    // Newest commit first, each at its own commit time (BRA-238).
     let recent = dir.fatfish(&["recent", "--feeder", "git", "--snippet-bytes", "2000"]);
-    let mut stored: Vec<(String, String, String)> = String::from_utf8(recent.stdout)
+    let stored: Vec<(String, String, String, String)> = String::from_utf8(recent.stdout)
         .unwrap()
         .lines()
         .map(|l| {
             let v: Value = serde_json::from_str(l).unwrap();
             let s = |k: &str| v[k].as_str().unwrap().to_owned();
-            (s("ref"), s("locator"), s("snippet"))
+            (s("ref"), s("locator"), s("at"), s("snippet"))
         })
         .collect();
-    stored.sort();
-    let mut want = vec![
-        (shas[1].clone(), body.replace('\t', " ")),
+    let want: Vec<_> = [
+        (2, "Fix flaky clock test: use a manual clock".to_owned()),
+        (3, "Rename the snippet helper".into()),
+        (1, body.replace('\t', " ")),
+    ]
+    .into_iter()
+    .map(|(i, text)| {
         (
-            shas[2].clone(),
-            "Fix flaky clock test: use a manual clock".into(),
-        ),
-        (shas[3].clone(), "Rename the snippet helper".into()),
-    ];
-    want.sort();
-    let want: Vec<_> = want
-        .into_iter()
-        .map(|(sha, text)| (sha, "synth-repo".to_owned(), text))
-        .collect();
+            shas[i].clone(),
+            "synth-repo".into(),
+            rfc3339(times[i]),
+            text,
+        )
+    })
+    .collect();
     assert_eq!(stored, want);
 
     let again = dir.feed(&dir.repo());
@@ -203,18 +211,50 @@ fn feed_git_stores_recent_commits_once_and_serves_them() {
 
     let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
     assert_eq!(status["sources"][0]["id"], "git");
-    assert_eq!(status["sources"][0]["state"], "live");
+    // The newest commit is 2 days old: git is idle, not live (BRA-238).
+    assert_eq!(status["sources"][0]["state"], "idle");
     assert_eq!(status["sources"][0]["detail"], "1 repo");
     assert_eq!(status["continuity"], "healthy");
+}
+
+/// BRA-238: a backfill keeps commit times, so `context --since 1d` shows the last day's
+/// work only, not all 30 days fed just now.
+#[test]
+fn context_since_1d_leaves_out_older_backfilled_commits() {
+    let dir = Dir::new("since");
+    let shas = dir.import(
+        &[
+            commit(
+                "synth",
+                1,
+                now() - 3 * DAY,
+                "Draft the release checklist",
+                &[],
+            ),
+            commit("synth", 2, now() - 3600, "Tag the release candidate", &[1]),
+        ]
+        .concat(),
+    );
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert_eq!(statuses(&fed), ["ok"; 2]);
+    let context = dir.fatfish(&["context", "--since", "1d"]);
+    let context = String::from_utf8(context.stdout).unwrap();
+    let bullet = format!("\n- [git {}] Tag the release candidate\n", &shas[1][..7]);
+    assert!(context.contains(&bullet), "{context}");
+    assert!(!context.contains(&shas[0][..7]), "{context}");
+    let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(status["sources"][0]["state"], "live");
 }
 
 #[test]
 fn feed_git_splits_more_than_500_commits_across_ingest_calls() {
     let dir = Dir::new("split");
+    let at = now() - DAY;
     let stream: String = (1..=501)
         .map(|n| {
             let from: &[u32] = if n == 1 { &[] } else { &[n - 1] };
-            commit("synth", n, 1, &format!("Synthetic commit {n}"), from)
+            commit("synth", n, at, &format!("Synthetic commit {n}"), from)
         })
         .collect();
     dir.import(&stream);

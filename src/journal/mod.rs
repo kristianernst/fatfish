@@ -45,6 +45,8 @@ use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 const PRE_UPGRADE_COPY_DAYS: i64 = 7;
+/// How long text and its observation stay: from the capture time, `expires_at_utc`.
+pub const TEXT_RETENTION_DAYS: i64 = 30;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
 const MAX_PENDING_GAPS: usize = 32;

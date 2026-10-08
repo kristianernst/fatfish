@@ -1,7 +1,9 @@
 //! One ingest line (schema v1, BRA-188): `v`, `feeder`, `text`, and an
 //! optional `ref` and `locator`, at the top level or inside `item`, not both.
+//! A git line may also carry `captured` at the top level (BRA-238).
 
 use serde_json::{Map, Value};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
 use crate::policy::ids::Feeder;
@@ -27,6 +29,8 @@ pub struct Line {
     pub(super) feeder: Feeder,
     pub(super) text: Zeroizing<String>,
     pub(super) item: Item,
+    /// When a backfilled commit happened; the engine checks it against its clock.
+    pub(super) captured: Option<OffsetDateTime>,
 }
 
 impl Line {
@@ -44,9 +48,9 @@ impl Line {
             map.keys().all(|k| keys.contains(&k.as_str()))
         };
         let top = if item.is_some() {
-            &["v", "feeder", "text"][..]
+            &["v", "feeder", "text", "captured"][..]
         } else {
-            &["v", "feeder", "text", "ref", "locator"]
+            &["v", "feeder", "text", "captured", "ref", "locator"]
         };
         if !known(&line, top)
             || item
@@ -62,6 +66,21 @@ impl Line {
             Some("git") => Feeder::Git,
             Some("note") => Feeder::Note,
             _ => return Err("unknown_feeder".into()),
+        };
+        // RFC 3339 in UTC, as the contract writes times; only git lines carry one.
+        let captured = match line.get("captured") {
+            None => None,
+            Some(_) if feeder != Feeder::Git => return Err("unknown_field".into()),
+            Some(Value::String(at)) => match OffsetDateTime::parse(at, &Rfc3339) {
+                Ok(at_utc) if at.ends_with('Z') && at.as_bytes()[10] == b'T' => Some(at_utc),
+                _ => {
+                    return Err(Reject {
+                        code: "field_invalid",
+                        field: Some(("captured", Issue::Time)),
+                    });
+                }
+            },
+            Some(_) => return Err("invalid_json".into()),
         };
         let text = match line.remove("text") {
             Some(Value::String(text)) => Zeroizing::new(text),
@@ -81,15 +100,17 @@ impl Line {
             Some(Value::String(value)) => Ok(Some(value.as_str())),
             Some(_) => Err(Reject::from("invalid_json")),
         };
-        Self::new(feeder, text, field("ref")?, field("locator")?).map_err(|mut reject| {
-            if item.is_some() {
-                reject.field = reject.field.map(|(name, issue)| match name {
-                    "ref" => ("item.ref", issue),
-                    _ => ("item.locator", issue),
-                });
-            }
-            reject
-        })
+        let line =
+            Self::new(feeder, text, field("ref")?, field("locator")?).map_err(|mut reject| {
+                if item.is_some() {
+                    reject.field = reject.field.map(|(name, issue)| match name {
+                        "ref" => ("item.ref", issue),
+                        _ => ("item.locator", issue),
+                    });
+                }
+                reject
+            })?;
+        Ok(Self { captured, ..line })
     }
 
     /// A line from flags (`--feeder note --text`), checked like a stdin line.
@@ -121,7 +142,12 @@ impl Line {
         {
             return Err("secret_detected".into());
         }
-        Ok(Self { feeder, text, item })
+        Ok(Self {
+            feeder,
+            text,
+            item,
+            captured: None,
+        })
     }
 }
 
