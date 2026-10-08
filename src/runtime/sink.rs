@@ -44,6 +44,51 @@ pub struct Submission {
     pub monotonic_end_ns: u64,
     pub bytes: Vec<u8>,
     pub limits_reached: &'static [&'static str],
+    pub item: Item,
+}
+
+/// An agent item's own ref (commit SHA, note id) and repo basename, for display
+/// only. It rides in the encrypted envelope, so forget and expire take it too.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Item {
+    reference: Option<String>,
+    locator: Option<String>,
+}
+
+impl Item {
+    /// Over a cap is refused, never truncated. Neither may be empty or hold a
+    /// control character (C0, DEL, C1); a locator is a basename only.
+    pub fn new(reference: Option<&str>, locator: Option<&str>) -> Result<Self, &'static str> {
+        let over = |value: Option<&str>, cap| value.is_some_and(|v| v.len() > cap);
+        if over(reference, 200) || over(locator, 512) {
+            return Err("field_too_long");
+        }
+        let bad = |v: &str| v.is_empty() || v.contains(char::is_control);
+        if reference.is_some_and(bad)
+            || locator.is_some_and(|l| bad(l) || l.contains(['/', '\\']) || l == "." || l == "..")
+        {
+            return Err("field_invalid");
+        }
+        Ok(Self {
+            reference: reference.map(str::to_owned),
+            locator: locator.map(str::to_owned),
+        })
+    }
+
+    pub fn reference(&self) -> Option<&str> {
+        self.reference.as_deref()
+    }
+
+    pub(crate) fn json(&self) -> Option<serde_json::Value> {
+        let mut item = serde_json::Map::new();
+        if let Some(reference) = &self.reference {
+            item.insert("ref".into(), reference.as_str().into());
+        }
+        if let Some(locator) = &self.locator {
+            item.insert("locator".into(), locator.as_str().into());
+        }
+        (!item.is_empty()).then_some(item.into())
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -98,6 +143,11 @@ pub trait Sink {
 
     /// Drop any synthetic retry buffer before fresh acquisition or discard.
     fn drop_retry(&mut self, _id: &SubmissionId) {}
+
+    /// Wall time for capture stamps; a journal with an injected clock answers from it.
+    fn wall_now_ns(&self) -> u64 {
+        wall_now_ns()
+    }
 }
 
 #[derive(Debug)]

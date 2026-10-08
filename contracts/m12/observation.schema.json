@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:fatfish:m12:observation:1",
   "title": "FatFish M1 persisted observation envelope",
-  "description": "Approved persisted metadata only. Not a privileged browser command or a raw capture request.",
+  "description": "Approved persisted metadata only. Not a privileged browser command or a raw capture request. Contract v2.1 adds the optional item object.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -276,6 +276,32 @@
           }
         }
       ]
+    },
+    "item": {
+      "type": "object",
+      "description": "Agent sources only, display only, never indexed: the feeder's ref and the repo basename. The writer enforces the caps in UTF-8 bytes.",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          }
+        }
+      }
     },
     "authorization": {
       "type": "object",

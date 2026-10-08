@@ -396,6 +396,10 @@ pub(crate) fn text_body(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str>
 /// from a native window or an agent feeder.
 pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static str> {
     let source_id = submission.source.as_str();
+    let item = submission.item.json();
+    if item.is_some() && !matches!(submission.identity, SourceIdentity::Agent { .. }) {
+        return Err("runtime_item_unsupported");
+    }
     let (source, extent) = match &submission.identity {
         SourceIdentity::Native {
             bundle_id,
@@ -502,6 +506,9 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
         }],
         "modality_status": {"text": "available", "image": "not_enabled"}
     });
+    if let Some(item) = item {
+        value["item"] = item;
+    }
     if let Err(error) = validate_submitted(&value) {
         zeroize_json(&mut value);
         return Err(error);
