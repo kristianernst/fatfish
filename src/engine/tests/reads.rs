@@ -436,17 +436,28 @@ fn a_read_with_only_gaps_due_expires_them() {
     assert_eq!(gaps.map(|(_, rows)| rows.len()), Some(0));
 }
 
-/// A store a format behind is upgraded by the writer's open (no sources, no resume), then
-/// read: reads never run on a layout they weren't written for.
+/// Every file in the journal directory with its bytes.
+fn files(home: &Home) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(&home.paths.journal)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| (p.clone(), fs::read(p).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// A store a format behind is read at its stored format and never upgraded: with nothing
+/// due, all four reads leave the directory byte for byte (no -wal or -shm either).
 #[test]
-fn a_read_upgrades_an_older_store_first() {
+fn reads_of_an_older_store_write_nothing() {
     let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
     ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("Handoff"));
     drop(engine);
     let cipher = VerifiedCipher::linked().unwrap();
     let path = home.paths.journal.join("journal.db");
     let db = cipher.open(&path, &home.key(), false).unwrap();
-    // Format 2's gap table, which status can't read.
+    // Format 2's gap table, which names no feeder.
     db.execute("ALTER TABLE coverage_gaps DROP COLUMN feeder", &[])
         .unwrap();
     db.execute(
@@ -455,6 +466,7 @@ fn a_read_upgrades_an_older_store_first() {
     )
     .unwrap();
     drop(db);
+    let before = files(&home);
     let reader = reader(&home);
     assert!(matches!(
         reader.status().unwrap().continuity,
@@ -464,10 +476,50 @@ fn a_read_upgrades_an_older_store_first() {
         texts(&reader.recent(&Query::default()).unwrap()),
         ["Handoff"]
     );
+    assert_eq!(
+        reader.search("handoff", &Query::default()).unwrap().len(),
+        1
+    );
+    assert!(
+        reader
+            .context("handoff", &brief(None, 800))
+            .unwrap()
+            .contains("Handoff")
+    );
     drop(reader);
+    assert_eq!(files(&home), before);
+}
+
+/// `init` on an existing journal recovers WAL frames and changes nothing else: a paused
+/// journal stays paused, and nothing is registered, expired or upgraded.
+#[test]
+fn init_on_an_existing_journal_changes_nothing() {
+    let (home, mut engine) = home_at("2026-09-01T06:00:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-09-01T06:00:00Z",
+        &note("Old handoff"),
+    );
+    drop(engine);
+    let cipher = VerifiedCipher::linked().unwrap();
+    let path = home.paths.journal.join("journal.db");
+    let db = cipher.open(&path, &home.key(), false).unwrap();
+    db.execute("UPDATE control_state SET paused=1 WHERE singleton=1", &[])
+        .unwrap();
+    drop(db);
+    // The note is due by now; init leaves that to the next writer or read.
+    home.set("2026-10-08T07:00:00Z");
+    let before = files(&home);
+    let init = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    assert!(matches!(
+        init,
+        Init::AlreadyInitialized { recovered: false }
+    ));
+    assert_eq!(files(&home), before);
     let db = cipher.open_snapshot(&path, &home.key()).unwrap();
-    let version = "SELECT value FROM schema_meta WHERE key='schema_version'";
-    assert_eq!(db.scalar(version, &[]).unwrap(), Cell::Text("3".into()));
+    let paused = "SELECT paused FROM control_state WHERE singleton=1";
+    assert_eq!(db.scalar(paused, &[]).unwrap(), Cell::Integer(1));
 }
 
 /// When the expiry can't run (the journal directory is read-only: no copy unlinked, no
@@ -520,4 +572,23 @@ fn status_names_a_gap_from_an_unknown_feeder() {
         ("journal_gap_feeder_unknown", 2, false)
     );
     assert_eq!(error.feeder.as_deref(), Some("cron"));
+}
+
+/// Items tied on bm25 go newest first (George, 2026-10-08).
+#[test]
+fn context_ties_go_newest_first() {
+    let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
+    for (at, text) in [
+        ("2026-10-08T06:00:00Z", "alpha one"),
+        ("2026-10-08T07:00:00Z", "alpha two"),
+        ("2026-10-08T08:00:00Z", "alpha six"),
+    ] {
+        ingest_at(&home, &mut engine, at, &note(text));
+    }
+    let brief = engine.context("alpha", &brief(None, 800)).unwrap();
+    let at = |text: &str| brief.find(text).unwrap();
+    assert!(
+        at("alpha six") < at("alpha two") && at("alpha two") < at("alpha one"),
+        "{brief}"
+    );
 }

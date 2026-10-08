@@ -197,7 +197,7 @@ fn init_ingest_search_forget_search_empty() {
     let again = home.run(&["init"], "", true);
     assert_eq!(
         (again.code, again.out.as_str()),
-        (0, "Already set up on this device, nothing changed\n")
+        (0, "Already set up on this machine, nothing changed.\n")
     );
     let input = "{\"v\":1,\"feeder\":\"git\",\"text\":\"Fix footer links\",\"ref\":\"abc123\",\"locator\":\"fatfish\"}\n\
         {\"v\":1,\"feeder\":\"note\",\"text\":\"Footer links checked\",\"item\":{\"ref\":\"abc123\"}}\n\
@@ -466,7 +466,7 @@ fn errors_and_version() {
     let missing = home.run(&["recent"], "", false);
     assert_eq!(
         (missing.code, missing.err.as_str()),
-        (2, "Not set up on this device. Run fatfish init to start\n")
+        (2, "Not set up on this machine. Run fatfish init to start\n")
     );
     assert_eq!(
         missing.out,
@@ -684,14 +684,13 @@ fn forget_dry_run_counts_coverage_gaps() {
     );
 }
 
-/// WAL frames with no -shm can't be read without writing an index: the dry run refuses by
-/// name, exit 2, and writes nothing. Any writer's open recovers the WAL.
-#[test]
-fn forget_dry_run_refuses_a_wal_without_its_index() {
+/// A store and its WAL, not its index, copied while a writer holds them, as a writer killed
+/// after its index was removed leaves them.
+fn wal_without_index(name: &str) -> Home {
     use fatfish_spikes::engine::{Engine, Paths};
     use fatfish_spikes::policy::clock::MonotonicClock;
     use std::os::unix::fs::DirBuilderExt;
-    let live = Home::new("wal-live");
+    let live = Home::new(&format!("{name}-live"));
     assert_eq!(live.run(&["init"], "", false).code, 0);
     let paths = Paths::under(&live.0.join("h")).unwrap();
     let clock = std::rc::Rc::new(MonotonicClock::default());
@@ -699,8 +698,7 @@ fn forget_dry_run_refuses_a_wal_without_its_index() {
         Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
     let note = br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#;
     engine.ingest(note).unwrap();
-    // The store and its WAL, not its index, copied while the writer holds them.
-    let home = Home::new("wal-copy");
+    let home = Home::new(name);
     let agents = home.0.join("h/agents");
     fs::DirBuilder::new()
         .mode(0o700)
@@ -713,38 +711,66 @@ fn forget_dry_run_refuses_a_wal_without_its_index() {
     }
     drop(engine);
     assert!(fs::metadata(agents.join("journal.db-wal")).unwrap().len() > 0);
-    let files = || -> Vec<(PathBuf, Vec<u8>)> {
-        let mut files: Vec<_> = fs::read_dir(&agents)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .map(|p| (p.clone(), fs::read(p).unwrap()))
-            .collect();
-        files.sort();
-        files
-    };
-    let before = files();
-    let piped = home.run(&["forget", "--all", "--dry-run"], "", false);
+    home
+}
+
+/// BRA-187, CLI copy v1.9: WAL frames with no -shm can't be read without writing an index, so
+/// the four read commands and the dry run refuse by name (exit 2, retryable) and write
+/// nothing. `fatfish init` recovers the WAL and says so; then they read, and a second init
+/// recovers nothing.
+#[test]
+fn reads_refuse_a_wal_without_its_index_until_init() {
+    let home = wal_without_index("wal");
+    let agents = home.0.join("h/agents");
+    let before = files(&agents);
+    let refused =
+        "{\"v\":1,\"ok\":false,\"code\":\"journal_snapshot_unavailable\",\"retryable\":true}\n";
+    let line = "The journal needs a quick recovery. Run fatfish init, then retry.\n";
+    let reads: [&[&str]; 5] = [
+        &["search", "sleep"],
+        &["recent"],
+        &["context", "sleep"],
+        &["status"],
+        &["forget", "--all", "--dry-run"],
+    ];
+    for args in reads {
+        let piped = home.run(args, "", false);
+        assert_eq!(
+            (piped.code, piped.out.as_str(), piped.err.as_str()),
+            (2, refused, line),
+            "{args:?}"
+        );
+        let tty = home.run(args, "", true);
+        assert_eq!(
+            (tty.code, tty.out.as_str(), tty.err.as_str()),
+            (2, "", line)
+        );
+        assert_eq!(files(&agents), before, "{args:?} wrote the journal");
+    }
+    let init = home.run(&["init"], "", false);
     assert_eq!(
-        (piped.code, piped.out.as_str(), piped.err.as_str()),
+        (init.code, init.out.as_str()),
         (
-            2,
-            "{\"v\":1,\"ok\":false,\"code\":\"journal_snapshot_unavailable\",\"retryable\":false}\n",
-            "A dry run can't read the journal without changing it. Run fatfish recent, then retry\n"
+            0,
+            "{\"v\":1,\"ok\":true,\"status\":\"already_initialized\",\"recovered\":true}\n"
         )
     );
-    let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
-    assert_eq!(
-        (tty.code, tty.out.as_str(), tty.err.as_str()),
-        (
-            2,
-            "",
-            "A dry run can't read the journal without changing it. Run fatfish recent, then retry\n"
-        )
-    );
-    assert_eq!(files(), before);
+    assert!(!agents.join("journal.db-wal").exists() && !agents.join("journal.db-shm").exists());
+    for args in reads {
+        assert_eq!(home.run(args, "", false).code, 0, "{args:?}");
+    }
     assert_eq!(home.run(&["recent"], "", false).lines().len(), 1);
-    let all = home.run(&["forget", "--all", "--dry-run"], "", false);
-    assert_eq!(all.json()[0]["would_forget"], 1);
+    let again = home.run(&["init"], "", false);
+    assert_eq!(
+        again.out,
+        "{\"v\":1,\"ok\":true,\"status\":\"already_initialized\",\"recovered\":false}\n"
+    );
+    let tty = wal_without_index("wal-tty");
+    assert_eq!(tty.run(&["init"], "", true).out, "Journal recovered.\n");
+    assert_eq!(
+        tty.run(&["init"], "", true).out,
+        "Already set up on this machine, nothing changed.\n"
+    );
 }
 
 /// BRA-188's status error goldens, piped and on a terminal, and status-empty, whose text has

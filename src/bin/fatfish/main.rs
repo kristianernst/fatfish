@@ -225,7 +225,7 @@ impl Cli {
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
         if command == "init" {
-            return self.init(Engine::init(paths, clock, wait).map(|(_, init)| init));
+            return self.init(Engine::init(paths, clock, wait));
         }
         if command == "forget" && self.args.has("--dry-run") {
             let selector = selector.expect("forget selector");
@@ -359,13 +359,16 @@ impl Cli {
     fn init(&self, result: Result<Init, Error>) -> Result<u8, Fail> {
         let paths = self.paths.as_ref().expect("init paths");
         match (result?, self.json) {
-            (Init::AlreadyInitialized, true) => emit(Ordered(&[
+            (Init::AlreadyInitialized { recovered }, true) => emit(Ordered(&[
                 ("v", json!(1)),
                 ("ok", json!(true)),
                 ("status", json!("already_initialized")),
+                ("recovered", json!(recovered)),
             ])),
-            (Init::AlreadyInitialized, false) => {
-                say("Already set up on this device, nothing changed")
+            // CLI copy v1.9.
+            (Init::AlreadyInitialized { recovered: true }, false) => say("Journal recovered."),
+            (Init::AlreadyInitialized { recovered: false }, false) => {
+                say("Already set up on this machine, nothing changed.")
             }
             (Init::Created, true) => emit(Ordered(&[
                 ("v", json!(1)),
@@ -732,12 +735,16 @@ struct Okay<T> {
     body: T,
 }
 
-/// The v1 error line. `feeder` names the feeder of `journal_gap_feeder_unknown` (copy v1.8);
-/// the TTY line leaves it out.
+/// The v1 error line. `feeder`, last as in copy v1.8's example, names the feeder of
+/// `journal_gap_feeder_unknown`; the TTY line leaves it out.
 fn error_json(code: &str, retryable: bool, feeder: Option<&str>) -> String {
-    let mut fields = vec![("v", json!(1)), ("ok", json!(false)), ("code", json!(code))];
+    let mut fields = vec![
+        ("v", json!(1)),
+        ("ok", json!(false)),
+        ("code", json!(code)),
+        ("retryable", json!(retryable)),
+    ];
     fields.extend(feeder.map(|feeder| ("feeder", json!(feeder))));
-    fields.push(("retryable", json!(retryable)));
     serde_json::to_string(&Ordered(&fields)).unwrap_or_default()
 }
 
@@ -760,7 +767,7 @@ mod tests {
     fn an_unknown_feeder_is_named_in_json_only() {
         assert_eq!(
             error_json("journal_gap_feeder_unknown", false, Some("cron")),
-            r#"{"v":1,"ok":false,"code":"journal_gap_feeder_unknown","feeder":"cron","retryable":false}"#
+            r#"{"v":1,"ok":false,"code":"journal_gap_feeder_unknown","retryable":false,"feeder":"cron"}"#
         );
         assert_eq!(
             error_json("journal_missing", false, None),

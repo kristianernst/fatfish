@@ -8,7 +8,7 @@ fatfish keeps a local, encrypted journal of work on this
 device and serves it back to agents as context.
 
 Commands
-  init      Set up the key and journal on this device
+  init      Set up the key and journal on this machine
   ingest    Store git commits or notes
   search    Find stored items that match every term
   recent    List the newest stored items
@@ -48,11 +48,12 @@ pub fn command(name: &str) -> Option<&'static str> {
 const INIT: &str = "\
 Usage: fatfish init [--json]
 
-Set up this device: create the key and the journal.
+Set up this machine: create the key and the journal.
 If both already exist and work, nothing changes (exit 0).
 If only part of the setup is there, or the key is not
 safe, nothing changes and init exits 2 with the reason.
-init never deletes, replaces or repairs anything.
+init never deletes or replaces anything. On an existing
+journal it only finishes interrupted writes.
 
   Key      ~/.config/fatfish/agents.key
   Journal  ~/.local/share/fatfish/agents/

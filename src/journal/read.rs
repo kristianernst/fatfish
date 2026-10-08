@@ -178,7 +178,13 @@ impl Journal {
     /// Every stored coverage gap not yet due to expire, oldest first.
     pub fn gaps(&self) -> Result<Vec<Gap>, String> {
         let kept_after = expiry(&canonical(&self.now())?, -7)?;
-        let rows = self.db.query(GAPS_SQL, &[Param::Text(&kept_after)])?;
+        let version = "SELECT value FROM schema_meta WHERE key='schema_version'";
+        // Read at its stored format (BRA-187): format 2's gaps name no feeder.
+        let sql = match self.db.scalar(version, &[])? == Cell::Text(CURRENT_FORMAT.into()) {
+            true => GAPS_SQL,
+            false => GAPS_FORMAT_2_SQL,
+        };
+        let rows = self.db.query(sql, &[Param::Text(&kept_after)])?;
         rows.iter()
             .map(|row| {
                 Ok(Gap {
@@ -548,6 +554,7 @@ pub(super) const ACTIVITY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTIN
 // Rate-limited points kept 7 days: a scan of a handful of rows. Plan pinned.
 // ?1 the oldest wall end expiry keeps.
 pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
+const GAPS_FORMAT_2_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,NULL FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
 // This observation's refs drive and payloads are looked up by key, never scanned by workspace.
 // ?1 observation id, ?2 workspace, ?3 now.
 pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";

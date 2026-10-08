@@ -192,10 +192,11 @@ impl Journal {
 
     /// For the read commands (BRA-187): the store as `forget --dry-run` reads it, under the
     /// writer lock and through a read-only connection, so nothing is registered, resumed,
-    /// checkpointed or upgraded. Rows due to expire still go first (privacy before a
-    /// byte-identical store): expiry alone runs, with its copy-drop rule, and if it fails the
-    /// reads leave due rows out themselves. A store below the current format is refused with
-    /// `journal_needs_upgrade`.
+    /// checkpointed, recovered or upgraded; an older format is read at its stored format. Rows
+    /// due to expire still go first (privacy before a byte-identical store): expiry alone runs,
+    /// with its copy-drop rule, and if it fails the reads leave due rows out themselves. WAL
+    /// frames without their index are refused (`journal_snapshot_unavailable`); `recover`
+    /// (`fatfish init`) fixes that.
     pub fn open_read(
         directory: &Path,
         key: &[u8],
@@ -208,10 +209,6 @@ impl Journal {
             clock,
             _lock,
         } = Snapshot::open_with(&cipher, directory, key, clock)?;
-        let version = "SELECT value FROM schema_meta WHERE key='schema_version'";
-        if db.scalar(version, &[])? != Cell::Text(CURRENT_FORMAT.into()) {
-            return Err("journal_needs_upgrade".into());
-        }
         let now = canonical(&wall_utc(clock.wall_ns()))?;
         let due = read::expired(&db, &now)?;
         if due != (false, false) {
@@ -727,6 +724,37 @@ impl Snapshot {
             _lock: lock,
         })
     }
+}
+
+/// `fatfish init` on a journal that exists (BRA-187): under the writer lock, WAL frames a
+/// killed writer left behind are recovered by a writer's open (which rebuilds a missing index)
+/// and checkpointed by its close. Nothing else is written: no upgrade, expiry, checkpoint of
+/// maintenance, source or control change. With no frames nothing is opened for writing.
+/// Returns whether there were frames to recover.
+pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
+    let cipher = VerifiedCipher::linked()?;
+    if key.len() != 32 || !directory.is_absolute() {
+        return Err("journal_key_or_path_invalid".into());
+    }
+    if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+        return Err("journal_missing_no_reset".into());
+    }
+    let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
+    let path = directory.join("journal.db");
+    refuse_missing_or_empty_journal(&path)?;
+    let _lock = WriterLock::take(&directory, false)?;
+    refuse_plaintext_journal(&path)?;
+    let frames = fs::metadata(directory.join("journal.db-wal")).is_ok_and(|wal| wal.len() > 0);
+    if frames {
+        let db = cipher.open(&path, key, false)?;
+        if !supported_format(&db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?) {
+            return Err("journal_schema_version_blocked".into());
+        }
+    }
+    Ok(frames)
 }
 
 /// The one store-upgrade entry point, run under the writer lock only after the

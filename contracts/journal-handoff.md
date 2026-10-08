@@ -274,8 +274,13 @@ old key form and format.
   removes it.
   WAL frames with no `-shm` (a writer killed and its index removed) can't be read without
   writing a new index, so the dry run refuses with `journal_snapshot_unavailable` (exit 2,
-  not retryable as is) and writes nothing; any writer's open recovers the WAL, and so does
-  `fatfish recent`, whose read falls back to the writer's open for this (BRA-187).
+  `retryable: true`) and writes nothing. The read commands (`status`, `context`, `search`,
+  `recent`) read through the same view and never write the journal either, fallback
+  included (BRA-187): a format-2 store is read at format 2, and WAL frames with no `-shm`
+  get the same refusal. Their one write is expiry of rows already due, under the writer
+  lock, with the copy rule above. `fatfish init` on an existing journal recovers the WAL
+  (a writer's open under the writer lock, then its close) and changes nothing else: no
+  upgrade, expiry, source registration or unpause. Any writer's open recovers it too.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
   WAL).
 - **Leftovers.** `forget` and `expire` also remove a `journal.pre-upgrade.db.partial` left by

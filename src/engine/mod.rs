@@ -94,9 +94,12 @@ impl Error {
         }
     }
 
-    /// Only a busy journal is worth retrying.
+    /// A busy journal, or one that `fatfish init` recovers, is worth retrying.
     pub fn retryable(&self) -> bool {
-        self.code == "journal_writer_already_open"
+        matches!(
+            self.code,
+            "journal_writer_already_open" | "journal_snapshot_unavailable"
+        )
     }
 }
 
@@ -126,7 +129,10 @@ impl Paths {
 
 pub enum Init {
     Created,
-    AlreadyInitialized,
+    /// `recovered`: WAL frames a killed writer left were recovered.
+    AlreadyInitialized {
+        recovered: bool,
+    },
 }
 
 /// Search and recent filters. Out-of-range values are `usage`, never clamped.
@@ -226,16 +232,13 @@ pub struct Engine {
 
 impl Engine {
     /// Creates the key and the journal when neither exists. Otherwise it only
-    /// opens: a working setup is `AlreadyInitialized`, a partial or unsafe one
-    /// is refused. Nothing is ever deleted, replaced or repaired.
-    pub fn init(
-        paths: &Paths,
-        clock: Rc<dyn WallClock>,
-        wait: Duration,
-    ) -> Result<(Self, Init), Error> {
+    /// finishes interrupted writes (WAL recovery) and checks: a working setup is
+    /// `AlreadyInitialized`, a partial or unsafe one is refused. Nothing is ever
+    /// deleted or replaced.
+    pub fn init(paths: &Paths, clock: Rc<dyn WallClock>, wait: Duration) -> Result<Init, Error> {
         let exists = |path: &Path| fs::symlink_metadata(path).is_ok();
         if exists(&paths.key) || exists(&paths.journal) {
-            return Ok((Self::open(paths, clock, wait)?, Init::AlreadyInitialized));
+            return already_initialized(paths, clock, wait);
         }
         let key = random_key()?;
         for dir in [paths.key.parent(), paths.journal.parent()]
@@ -264,7 +267,8 @@ impl Engine {
             true,
             Box::new(clock.clone()),
         )?);
-        Ok((Self::open(paths, clock, wait)?, Init::Created))
+        drop(Self::open(paths, clock, wait)?);
+        Ok(Init::Created)
     }
 
     /// Key checks, then the journal (waiting up to `wait`, at most 60 s, for
@@ -447,8 +451,8 @@ pub trait Reads {
     }
 
     /// A markdown brief for a task (BRA-185 v1.2): items matching any term,
-    /// best bm25 first, or with no terms the newest since `brief.since`,
-    /// packed to `brief.budget` x 4 bytes.
+    /// best bm25 first (ties newest first, then by id), or with no terms the
+    /// newest since `brief.since`, packed to `brief.budget` x 4 bytes.
     fn context(&self, terms: &str, brief: &Brief) -> Result<String, Error> {
         if !(100..=4000).contains(&brief.budget) {
             return Err(Error::of("budget_invalid"));
@@ -512,27 +516,16 @@ impl Reads for Reader {
 }
 
 impl Reader {
-    /// As `Engine::open` waits and checks. A store that needs an upgrade or WAL recovery gets
-    /// the writer's journal open first (no sources, no resume), then is read.
+    /// As `Engine::open` waits and checks, but never writes the journal unless rows are due
+    /// (`Journal::open_read`).
     pub fn open(paths: &Paths, clock: Rc<dyn WallClock>, wait: Duration) -> Result<Self, Error> {
         if wait > MAX_WAIT {
             return Err(Error::of("usage"));
         }
         let key = read_key(paths)?;
-        let open =
-            || match Journal::open_read(&paths.journal, key.as_ref(), Box::new(clock.clone())) {
-                Err(e) if e == "journal_needs_upgrade" || e == "journal_snapshot_unavailable" => {
-                    Ok(None)
-                }
-                opened => opened.map(Some),
-            };
-        let journal = match waiting(paths, &key, wait, open)? {
-            Some(journal) => journal,
-            None => {
-                drop(open_waiting(paths, &key, &clock, wait)?);
-                waiting(paths, &key, wait, open)?.ok_or_else(|| Error::of("internal"))?
-            }
-        };
+        let journal = waiting(paths, &key, wait, || {
+            Journal::open_read(&paths.journal, key.as_ref(), Box::new(clock.clone()))
+        })?;
         if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
             return Err(Error::of("workspace_mismatch"));
         }
@@ -620,6 +613,30 @@ fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
     file.read_exact(key.as_mut())
         .map_err(|_| Error::of("key_invalid"))?;
     Ok(key)
+}
+
+/// `init` on a setup that exists (BRA-187): WAL recovery under the writer lock and nothing
+/// else (no upgrade, expiry, source registration or unpause), then the read-only checks an
+/// open makes (key, format, workspace).
+fn already_initialized(
+    paths: &Paths,
+    clock: Rc<dyn WallClock>,
+    wait: Duration,
+) -> Result<Init, Error> {
+    if wait > MAX_WAIT {
+        return Err(Error::of("usage"));
+    }
+    let key = read_key(paths)?;
+    let recovered = waiting(paths, &key, wait, || {
+        journal::recover(&paths.journal, key.as_ref())
+    })?;
+    let snapshot = waiting(paths, &key, wait, || {
+        Snapshot::open(&paths.journal, key.as_ref(), Box::new(clock.clone()))
+    })?;
+    if snapshot.workspaces()?.iter().any(|w| w != WORKSPACE) {
+        return Err(Error::of("workspace_mismatch"));
+    }
+    Ok(Init::AlreadyInitialized { recovered })
 }
 
 fn open_waiting(

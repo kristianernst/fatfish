@@ -12,7 +12,7 @@ them, encrypted.";
 pub fn error(code: &str) -> &'static str {
     match code {
         "batch_too_large" => "Nothing stored: over 500 lines or 8 MiB. Split the input",
-        "not_initialized" => "Not set up on this device. Run fatfish init to start",
+        "not_initialized" => "Not set up on this machine. Run fatfish init to start",
         "key_missing" => "Journal found but no key",
         "key_permissions_too_open" => "Key file is readable by others",
         "key_invalid" => "Key file is not a 32-byte file you own. Restore the original",
@@ -37,10 +37,10 @@ pub fn error(code: &str) -> &'static str {
         }
         "journal_missing" => "Key found but no journal",
         "journal_snapshot_unavailable" => {
-            "A dry run can't read the journal without changing it. Run fatfish recent, then retry"
+            "The journal needs a quick recovery. Run fatfish init, then retry."
         }
         "journal_gap_feeder_unknown" => {
-            "A newer fatfish wrote part of this journal. Upgrade fatfish to read it"
+            "A newer fatfish wrote part of this journal. Upgrade fatfish to read it."
         }
         "budget_invalid" => "Budget must be between 100 and 4000",
         _ => "fatfish hit an internal error. Run fatfish version to report it",
@@ -101,7 +101,7 @@ mod tests {
         }
         assert_eq!(
             error("journal_gap_feeder_unknown"),
-            "A newer fatfish wrote part of this journal. Upgrade fatfish to read it"
+            "A newer fatfish wrote part of this journal. Upgrade fatfish to read it."
         );
     }
 }

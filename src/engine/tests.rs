@@ -40,9 +40,9 @@ impl Home {
         self.clock.clone()
     }
     fn init(&self) -> Engine {
-        let (engine, init) = Engine::init(&self.paths, self.clock(), Duration::ZERO).unwrap();
+        let init = Engine::init(&self.paths, self.clock(), Duration::ZERO).unwrap();
         assert!(matches!(init, Init::Created));
-        engine
+        self.open().unwrap()
     }
     fn open(&self) -> Result<Engine, Error> {
         Engine::open(&self.paths, self.clock(), Duration::ZERO)
@@ -119,8 +119,11 @@ fn init_creates_once_then_only_opens() {
         (mode(&home.paths.key), mode(&home.paths.journal)),
         (0o600, 0o700)
     );
-    let (_, init) = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
-    assert!(matches!(init, Init::AlreadyInitialized));
+    let init = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    assert!(matches!(
+        init,
+        Init::AlreadyInitialized { recovered: false }
+    ));
 }
 
 #[test]
@@ -496,7 +499,8 @@ fn every_code_has_its_exit_and_anything_else_is_internal() {
     for (code, exit) in exits.chain(other) {
         let error = Error::of(code);
         assert_eq!((error.code, error.exit_code()), (code, exit));
-        assert_eq!(error.retryable(), exit == 3);
+        let recover = code == "journal_snapshot_unavailable";
+        assert_eq!(error.retryable(), exit == 3 || recover, "{code}");
         if let Some(journal) = journal::exit_code(code) {
             assert_eq!(journal, exit);
         }
