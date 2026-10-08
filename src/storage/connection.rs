@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_TEXT_BYTES: usize = 512 * 1024;
@@ -41,6 +42,7 @@ mod linked {
     use std::ffi::{c_char, c_int, c_void};
     type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
     unsafe extern "C" {
+        pub(super) fn sqlite3_initialize() -> c_int;
         pub(super) fn sqlite3_open_v2(
             f: *const c_char,
             db: *mut *mut c_void,
@@ -168,6 +170,15 @@ impl SqlCipher {
     }
 
     fn connect(self: &Rc<Self>, name: Vec<u8>, flags: c_int) -> Result<Connection, String> {
+        // SQLite marks itself initialized before SQLCipher's SQLITE_EXTRA_INIT hook has
+        // run, so a racing first open could key too early (`key_status_1`). The first
+        // caller runs the whole init; the rest wait for it (BRA-201).
+        static INIT: OnceLock<c_int> = OnceLock::new();
+        // SAFETY: no arguments; sqlite3_initialize may be called from any thread.
+        let init = *INIT.get_or_init(|| unsafe { linked::sqlite3_initialize() });
+        if init != 0 {
+            return Err(format!("sqlite_initialize_{}", init & 255));
+        }
         let path = CString::new(name).map_err(|_| "invalid_path")?;
         let mut handle = std::ptr::null_mut();
         const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
