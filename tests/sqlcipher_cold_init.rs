@@ -2,7 +2,7 @@
 //!
 //! Each trial is a fresh child process (this binary re-run with `CHILD` set), where
 //! `THREADS` threads leave a barrier together and run the linked self-check first
-//! thing. Without the once-guard in `SqlCipher::connection`, 0.4-3% of cold trials
+//! thing. Without the once-guard in `SqlCipher::connect`, 0.4-3% of cold trials
 //! failed with `selfcheck_key_status_1`. The default `DEFAULT_TRIALS` (500) is the
 //! gate; `FATFISH_COLD_INIT_TRIALS` overrides it for more or fewer trials.
 use fatfish_spikes::storage::StorageProbe;
