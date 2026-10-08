@@ -18,13 +18,19 @@ What you hand an agent with `fatfish context` goes wherever that agent sends it.
 
 You need Rust 1.91.1 or newer, installed with [rustup](https://rustup.rs): rustup picks up the version this repo pins in `rust-toolchain.toml`. A distro `cargo` (for example from apt) is usually too old and the build fails. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
 
+If your Rust is too old, the install script stops with exit 1 before it builds and prints, for example:
+
+```text
+install: Rust 1.85.1 is older than the required 1.91.1 (rust-toolchain.toml). Install rustup (https://rustup.rs) and run: rustup toolchain install 1.91.1
+```
+
 ```sh
 git clone https://github.com/kristianernst/fatfish.git
 cd fatfish
 sh scripts/install.sh
 ```
 
-The script builds fatfish from this checkout with cargo (the first build takes a few minutes) and installs one file, the `fatfish` binary, to `~/.local/bin`. The build downloads Rust crates from crates.io; the installed binary itself never uses the network. It doesn't need sudo, doesn't edit your shell files, and never touches your key or journal. To install somewhere else, set `FATFISH_BIN_DIR`, for example `FATFISH_BIN_DIR="$HOME/bin" sh scripts/install.sh`. To upgrade, pull and run it again.
+The script builds fatfish from this checkout with cargo (the first build takes a few minutes) and installs one file, the `fatfish` binary, to `~/.local/bin`. The build downloads Rust crates from crates.io; the installed binary itself never uses the network. It doesn't need sudo, doesn't edit your shell files, and never touches your key or journal. To install somewhere else, set `FATFISH_BIN_DIR`, for example `FATFISH_BIN_DIR="$HOME/bin" sh scripts/install.sh`. To upgrade, pull and run it again. A failed install leaves your current fatfish in place.
 
 Without cargo, the script stops with exit 1 and prints:
 
