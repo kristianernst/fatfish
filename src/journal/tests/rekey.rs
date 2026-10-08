@@ -992,6 +992,17 @@ fn legacy_rows(f: &Fixture, days: &[i64]) {
     db.rekey(f.key.as_ref(), false).unwrap();
 }
 
+/// Coverage gaps in the pre-upgrade copy, read from a duplicate like `copy_rows`.
+fn copy_gaps(f: &Fixture) -> Cell {
+    let duplicate = f.directory.with_extension("copy-check.db");
+    fs::copy(copy(f), &duplicate).unwrap();
+    let db = f.cipher.open(&duplicate, f.key.as_ref(), true).unwrap();
+    let gaps = scalar(&db, "SELECT count(*) FROM coverage_gaps");
+    drop(db);
+    fs::remove_file(duplicate).unwrap();
+    gaps
+}
+
 /// Rows in the pre-upgrade copy, read from a duplicate so the copy itself is never opened:
 /// (observations, observation_payloads, payloads, text_search).
 fn copy_rows(f: &Fixture) -> [Cell; 4] {
@@ -1174,6 +1185,40 @@ fn an_older_copy_that_cannot_be_removed_stops_the_upgrade() {
     let j = open_on(&f, 0).unwrap();
     assert_eq!(count(&j, "observations"), 1);
     assert_eq!(copy_rows(&f)[..2], [Cell::Integer(1), Cell::Integer(1)]);
+}
+
+#[test]
+fn after_the_rekey_an_expiry_that_deletes_only_gaps_drops_the_older_copy() {
+    // George's #147 probe: a coverage gap that ends 5 days ago falls due on day 3 (gaps go 7
+    // days after they end). The retry's expiry deletes only that gap, so the copy goes too.
+    let f = orphan_fixture();
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    let wall = format_utc(OffsetDateTime::now_utc() - Duration::days(5));
+    db.execute(
+        "INSERT INTO coverage_gaps VALUES('gap','d1',?1,?1,'paused','all')",
+        &[Param::Text(&wall)],
+    )
+    .unwrap();
+    drop(db);
+    let original = fs::read(f.directory.join("journal.db")).unwrap();
+    assert!(open_on(&f, 0).is_err());
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    assert_eq!(copy_gaps(&f), Cell::Integer(1));
+    assert_eq!(
+        open_on(&f, 3).err().as_deref(),
+        Some("journal_migration_failed")
+    );
+    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
+        panic!("not rekeyed")
+    };
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM coverage_gaps"),
+        Cell::Integer(0)
+    );
+    drop(db);
+    assert_eq!(copy_gaps(&f), Cell::Integer(0));
 }
 
 #[test]
