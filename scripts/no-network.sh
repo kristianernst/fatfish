@@ -30,6 +30,11 @@
 # Accepted (#164 review): in an include_str!/include_bytes! file a tool name
 # split up ("cu" "rl" joined later) or not stored as plain ASCII/UTF-8
 # (UTF-16, escaped, compressed) passes. The scan is for words, not intent.
+# Accepted (#165 review, BRA-226): rg does not follow symlinks, so a .rs
+# file or directory linked in from outside the tree (mod netlink; with
+# src/netlink.rs -> elsewhere) is not scanned. A macro name passed as a
+# token to another macro that calls it (m!(include_str) with $n!(..) in m)
+# is not a use either: it passes.
 #
 # Offline; needs sh, rg, mktemp and rm. Run first by scripts/check.sh and by
 # scripts/supply-chain.sh.
@@ -80,13 +85,16 @@ walk tool -e "$tool" .
 #     ( "path" ) with any blanks or line breaks around the literal dropped,
 #     as rustfmt wraps it; any other form, the rest of the line holding "!");
 #   - #[path = ..] and #[cfg_attr(.., path = ..)] (KIND: path; ARG: the rest
-#     of the line holding "path =");
-#   - one of those macro names after ::, {, a comma or use, not followed by
-#     "!": use std::include_str as inc; or a re-export (KIND: ::, {, , or use).
-#     inc!(..) is not spelled include*!, so the name never gets past use.
+#     of the line holding "path ="); a "]" in a string does not end the
+#     attribute (BRA-226: #[cfg_attr(all(), doc = "]", path = "net.txt")]);
+#   - in a use (up to its ";"), one of those macro names, raw (r#) or not,
+#     right after use, ::, { or a comma and followed by as, a comma, ";" or
+#     "}": use std::include_str as inc; or a re-export (KIND: use). inc!(..)
+#     is not spelled include*!, so the name never gets past use. A field or
+#     argument named include (Opt { include: true }, h(1, include)) is fine.
 inc1='\b(?P<im>include(?:_str|_bytes)?)\s*!(?:\s*(?P<id>[(\[{])\s*(?P<il>"[^"\\\n]*")\s*(?P<ie>[)\]}])|(?P<ix>[^\n]*))'
-inc2='#\s*!?\s*\[[^\]]*\b(?P<pk>path)\s*=(?P<pa>[^\]\n]*)'
-inc3='(?P<rk>::|[{,]|\buse)\s*\b(?P<rn>include(?:_str|_bytes)?)\b\s*[^!\s]'
+inc2='#\s*!?\s*\[(?:[^\]"]|"(?:[^"\\]|\\.)*")*\b(?P<pk>path)\s*=(?P<pa>[^\]\n]*)'
+inc3='\b(?P<rk>use)\b(?:[^;]*?(?:::|[{,]))?\s*(?:r#)?(?P<rn>include(?:_str|_bytes)?)\b\s*(?:as\b|[,;}])'
 walk include --only-matching --multiline \
   --replace '${im}${pk}${rk} ${id}${il}${ie}${ix}${pa}${rn}' \
   -e "$inc1" -e "$inc2" -e "$inc3" .
@@ -221,7 +229,7 @@ while IFS= read -r hit; do
     include | include_str | include_bytes) text="$kind!$arg" ;;
     path) text="#[path =$arg" ;;
     *)
-      text="$kind$arg"
+      text="$kind $arg"
       why="include macro renamed or not called"
       ;;
   esac

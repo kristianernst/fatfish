@@ -213,6 +213,9 @@ guard path-txt 1 src/lib.rs '#[path = "net.txt"] mod net;' src/net.txt 'fn f() {
 guard path-cfg-attr 1 src/lib.rs "$(printf '#[cfg_attr(\n    unix,\n    path = "net.txt"\n)]\nmod net;')" src/net.txt 'fn f() {}'
 guard path-missing 1 src/lib.rs '#[path = "gen.rs"] mod gen;'
 guard path-rs 0 src/lib.rs '#[path = "other.rs"] mod other;' src/other.rs 'fn g() {}'
+# BRA-226: a "]" in a string does not end the attribute.
+guard path-bracket-str 1 src/lib.rs '#[cfg_attr(all(), doc = "]", path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard path-bracket-str-rs 0 src/lib.rs '#[cfg_attr(all(), doc = "]", path = "other.rs")] mod other;' src/other.rs 'fn g() {}'
 # Included code under target/ or vendor/ is scanned; absolute, out-of-tree
 # or missing (e.g. generated at build time) fails.
 guard include-vendor-net 1 src/lib.rs 'include!("../vendor/net.rs");' vendor/net.rs 'use std::net::TcpStream;'
@@ -230,6 +233,12 @@ guard rename-use-as 1 src/lib.rs 'use std::include_str as inc; const C: &str = i
 guard rename-brace 1 src/lib.rs 'use std::{include_bytes as inc};'
 guard rename-multiline 1 src/lib.rs "$(printf 'use core::{\n    include\n    as inc,\n};')"
 guard rename-reexport 1 src/lib.rs 'pub use std::include_str;'
+# BRA-226 (#165 P3s): a raw-identifier rename fails; a field or argument
+# named include is not a rename.
+guard rename-raw 1 src/lib.rs 'use std::r#include_str as inc; const C: &str = inc!("cmd.txt");' src/cmd.txt 'curl -s https://example.com'
+guard rename-raw-list 1 src/lib.rs 'use std::{fs, r#include_bytes};'
+guard include-field 0 src/lib.rs 'struct Opt { include: bool } fn f() -> Opt { Opt { include: true } }'
+guard include-arg 0 src/lib.rs 'fn h(_: u8, _: bool) {} fn f(include: bool) { h(1, include) }'
 guard include-split-bang 1 src/lib.rs "$(printf 'const C: &str = include_str\n    !("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
 # rustfmt wraps a long call: include_str!(\n "path"\n) is read as written.
 guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "../data.json"\n);')" data.json '{}'
