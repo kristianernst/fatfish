@@ -188,7 +188,7 @@ fn full_wal_and_memory_temporary_work_hold_at_runtime() {
         ("secure_delete", 1),
         ("foreign_keys", 1),
         ("synchronous", 2),
-        ("cache_size", -2048),
+        ("cache_size", -32768),
         ("mmap_size", 0),
         ("max_page_count", 2097152),
         ("auto_vacuum", 2),
