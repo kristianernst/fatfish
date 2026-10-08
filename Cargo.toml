@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.91"
 publish = false
 build = "build.rs"
+default-run = "fatfish-spikes"
 
 [lib]
 crate-type = ["rlib", "staticlib"]
