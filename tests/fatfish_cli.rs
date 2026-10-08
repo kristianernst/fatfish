@@ -71,7 +71,7 @@ impl Run {
 /// On a terminal, stdout is a pseudo-terminal; stderr is always a pipe.
 fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
     command.stdin(Stdio::piped()).stderr(Stdio::piped());
-    let mut master = None;
+    let mut terminal = None;
     if tty {
         let (mut m, mut s) = (0, 0);
         let null = std::ptr::null_mut();
@@ -80,9 +80,22 @@ fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
         let opened = unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) };
         assert_eq!(opened, 0);
         // SAFETY: both descriptors were just opened and are owned only here.
-        let (m, s) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
-        command.stdout(s);
-        master = Some(m);
+        let (mut m, s) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
+        command.stdout(s.try_clone().unwrap());
+        // macOS drops unread terminal output when the last slave closes, so the
+        // master is read while the child runs and the slave stays open here
+        // until a NUL written after the child's exit marks the end.
+        let reader = std::thread::spawn(move || {
+            let (mut out, mut chunk) = (Vec::new(), [0u8; 4096]);
+            while out.last() != Some(&0) {
+                let n = m.read(&mut chunk).unwrap();
+                assert_ne!(n, 0, "the terminal closed before the end mark");
+                out.extend_from_slice(&chunk[..n]);
+            }
+            out.pop();
+            out
+        });
+        terminal = Some((s, reader));
     } else {
         command.stdout(Stdio::piped());
     }
@@ -103,13 +116,10 @@ fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
         .unwrap();
     let code = child.wait().unwrap().code().unwrap();
     let mut out = Vec::new();
-    match (master, child.stdout.take()) {
-        // The terminal buffers this little output; EIO once it is drained.
-        (Some(mut m), _) => {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n @ 1..) = m.read(&mut chunk) {
-                out.extend_from_slice(&chunk[..n]);
-            }
+    match (terminal, child.stdout.take()) {
+        (Some((mut s, reader)), _) => {
+            s.write_all(b"\0").unwrap();
+            out = reader.join().unwrap();
         }
         (None, Some(mut pipe)) => drop(pipe.read_to_end(&mut out).unwrap()),
         (None, None) => unreachable!(),
@@ -119,6 +129,17 @@ fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
         out: String::from_utf8(out).unwrap().replace('\r', ""),
         err,
     }
+}
+
+/// Output written just before exit reaches the test whole: on macOS, reading
+/// the terminal only after the exit lost it all (an empty exit 0).
+#[test]
+fn a_terminal_keeps_what_the_child_wrote_before_exiting() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "printf %01000d 7"]);
+    let run = run(command, "", true);
+    assert_eq!((run.code, run.out.len()), (0, 1000));
+    assert!(run.out.ends_with("07"), "{run:?}");
 }
 
 fn fixture(name: &str) -> String {
