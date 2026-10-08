@@ -555,8 +555,9 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
         self.submit_outcome(id.clone(), result)
     }
 
-    /// A native callback that arrived after cancel. The epoch-7 ticket is
-    /// still the one being checked; it is never relabeled.
+    /// A native callback that arrived after cancel. The held ticket is
+    /// validated as issued, never relabeled to a newer epoch. With no held
+    /// acquisition the callback is discarded as a gap.
     pub fn late_callback(&mut self) -> CaptureOutcome {
         let op = match self.late.take() {
             Some(held) => held,
