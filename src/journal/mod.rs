@@ -134,22 +134,7 @@ impl Journal {
         } else {
             refuse_missing_or_empty_journal(&path)?;
         }
-        let lock = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(create)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(directory.join("writer.lock"))
-        {
-            Ok(lock) => lock,
-            Err(_) => return Err("journal_file_unavailable_no_reset".into()),
-        };
-        // SAFETY: the file descriptor stays open for the journal's entire lifetime.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("journal_writer_already_open".into());
-        }
-        let lock = WriterLock(lock);
+        let lock = WriterLock::take(&directory, create)?;
         #[cfg(test)]
         tests::inherit_writer_lock(&lock.0);
         if !create {
@@ -461,6 +446,24 @@ impl Journal {
 /// reopen after a failed open or drop would see `journal_writer_already_open`.
 struct WriterLock(File);
 
+impl WriterLock {
+    fn take(directory: &Path, create: bool) -> Result<Self, String> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(create)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(directory.join("writer.lock"))
+            .map_err(|_| "journal_file_unavailable_no_reset")?;
+        // SAFETY: the file descriptor stays open for as long as this guard lives.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("journal_writer_already_open".into());
+        }
+        Ok(Self(lock))
+    }
+}
+
 impl Drop for WriterLock {
     fn drop(&mut self) {
         // SAFETY: this fd holds the exclusive writer lock until this guard drops.
@@ -568,6 +571,11 @@ pub fn exit_code(code: &str) -> Option<i32> {
     .then_some(2)
 }
 
+/// The journal format this build writes, as `version` reports it.
+pub fn journal_format() -> u32 {
+    CURRENT_FORMAT.parse().expect("numeric format")
+}
+
 /// The TTY line for `journal_schema_version_blocked` when the stored format is
 /// newer than this build; the CLI (BRA-186) prints JSON when piped.
 pub fn newer_format_line(stored: &str) -> Option<String> {
@@ -578,8 +586,10 @@ pub fn newer_format_line(stored: &str) -> Option<String> {
         .then(|| format!("Journal format {n} is newer than this build. Upgrade fatfish"))
 }
 
-/// The stored format, read without upgrading the store.
+/// The stored format, read without upgrading the store. It takes the writer
+/// lock first, so the read can never busy-fail another process's upgrade.
 pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
+    let _lock = WriterLock::take(directory, false)?;
     stored_format_with(&VerifiedCipher::linked()?, directory, key)
 }
 

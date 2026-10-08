@@ -1,3 +1,4 @@
+pub mod engine;
 pub mod fixtures;
 pub mod journal;
 pub mod owner;
