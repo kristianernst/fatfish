@@ -12,9 +12,12 @@ Usage:
              none, every job runs. Only the named PNGs are written.
 
 Needs python3 with Pillow and a local Chrome or Chromium (CHROME=/path/to/chrome
-overrides the lookup). Each job serves this folder on 127.0.0.1, opens one page
-in headless Chrome at a device scale factor of 1 and blocks every request that
-is not to that local server, so nothing is fetched from the network.
+overrides the lookup). Each job serves this folder on 127.0.0.1 and opens one
+page in headless Chrome at a device scale factor of 1. Nothing is fetched from
+the network: Chrome's host resolution is mapped to NOTFOUND for every host
+except 127.0.0.1 (so Chrome's own background downloads fail too), and page
+requests outside the local server are refused. Chrome runs with its profile,
+and TMPDIR, in one temp folder that is deleted when the job ends.
 
 Before it measures or captures, a job waits until every iframe (nested ones
 too) has loaded its own document, every document's fonts are loaded, every
@@ -32,6 +35,7 @@ import json
 import os
 import queue
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -173,8 +177,10 @@ class Chrome:
         self.profile = tempfile.mkdtemp(prefix="render-proofs-")
         # --disable-partial-raster: a tile painted before a late DOM insert (status.html fills in after its
         # fetches) is re-rastered whole, so antialiased edges come out the same on every run, even under load.
+        # --host-resolver-rules: every host but 127.0.0.1 resolves to NOTFOUND, so Chrome can't reach the
+        # network on its own either (it otherwise downloads a model manifest in the background).
         args = ["--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
-                "--disable-partial-raster",
+                "--disable-partial-raster", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                 f"--window-size={size[0]},{size[1]}", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
                 "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync",
                 "--mute-audio", f"--user-data-dir={self.profile}", "about:blank"]
@@ -183,7 +189,10 @@ class Chrome:
         high = lambda fd: (fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10), os.close(fd))[0]
         to_chrome, self._out = map(high, os.pipe())
         self._in, from_chrome = map(high, os.pipe())
-        self.pid = os.posix_spawn(exe, [exe, *args], os.environ, file_actions=[
+        # Chrome's own temp folders go in the profile, so they are deleted with it. setsid puts Chrome in its
+        # own process group, so close() can kill the whole group without touching this script.
+        env = {**os.environ, "TMPDIR": self.profile}
+        self.pid = os.posix_spawn(exe, [exe, *args], env, setsid=True, file_actions=[
             (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
             (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
             (os.POSIX_SPAWN_DUP2, to_chrome, 3),
@@ -237,7 +246,7 @@ class Chrome:
                 break
             time.sleep(0.1)
         else:
-            os.kill(self.pid, 9)
+            os.killpg(self.pid, signal.SIGKILL)
             os.waitpid(self.pid, 0)
         os.close(self._out)
         shutil.rmtree(self.profile, ignore_errors=True)
@@ -349,6 +358,7 @@ def main(argv):
                 print(f"{path} {im.width}x{im.height}")
     finally:
         server.shutdown()
+        server.server_close()
     missing = sorted(wanted - written - set(JOBS))
     if missing:
         sys.exit(f"render-proofs: no such proofs: {', '.join(missing)}")
