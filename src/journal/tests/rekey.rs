@@ -1217,6 +1217,18 @@ fn a_dry_run_reads_without_writing() {
     drop(s);
     assert_eq!(store_state(&f), before);
     assert_eq!(snapshot(&f.directory), dir);
+    // The same WAL without its -shm: readonly_shm can't rebuild the index, so the view is
+    // refused by name and nothing is written. A writer's open recovers it.
+    fs::remove_file(f.directory.join("journal.db-shm")).unwrap();
+    let (before, dir) = (store_state(&f), snapshot(&f.directory));
+    let refused =
+        Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap()).err();
+    assert_eq!(refused.as_deref(), Some("journal_snapshot_unavailable"));
+    assert_eq!(refused.as_deref().and_then(exit_code), Some(2));
+    assert_eq!(store_state(&f), before);
+    assert_eq!(snapshot(&f.directory), dir);
+    drop(f.reopen());
+    assert_eq!(preview(&f), 1);
     // A store that still needs an upgrade (format 2, passphrase form) is read as it is.
     let f = main_fixture();
     let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {

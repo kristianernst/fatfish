@@ -36,6 +36,9 @@ pub fn error(code: &str) -> &'static str {
             "Journal is busy with another fatfish command. Try again soon"
         }
         "journal_missing" => "Key found but no journal",
+        "journal_snapshot_unavailable" => {
+            "Dry run would change the journal. Run fatfish recent, then retry"
+        }
         _ => "fatfish hit an internal error. Run fatfish version to report it",
     }
 }

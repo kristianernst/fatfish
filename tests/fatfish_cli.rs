@@ -552,6 +552,62 @@ fn forget_dry_run_deletes_nothing() {
     );
 }
 
+/// WAL frames with no -shm can't be read without writing an index: the dry run refuses by
+/// name, exit 2, and writes nothing. Any writer's open recovers the WAL.
+#[test]
+fn forget_dry_run_refuses_a_wal_without_its_index() {
+    use fatfish_spikes::engine::{Engine, Paths};
+    use fatfish_spikes::policy::clock::MonotonicClock;
+    use std::os::unix::fs::DirBuilderExt;
+    let live = Home::new("wal-live");
+    assert_eq!(live.run(&["init"], "", false).code, 0);
+    let paths = Paths::under(&live.0.join("h")).unwrap();
+    let clock = std::rc::Rc::new(MonotonicClock::default());
+    let mut engine =
+        Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
+    let note = br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#;
+    engine.ingest(note).unwrap();
+    // The store and its WAL, not its index, copied while the writer holds them.
+    let home = Home::new("wal-copy");
+    let agents = home.0.join("h/agents");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&agents)
+        .unwrap();
+    fs::copy(&paths.key, home.0.join("h/agents.key")).unwrap();
+    for name in ["journal.db", "journal.db-wal", "writer.lock"] {
+        fs::copy(paths.journal.join(name), agents.join(name)).unwrap();
+    }
+    drop(engine);
+    assert!(fs::metadata(agents.join("journal.db-wal")).unwrap().len() > 0);
+    let files = || -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(&agents)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    let piped = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(
+        (piped.code, piped.out.as_str(), piped.err.as_str()),
+        (
+            2,
+            "{\"v\":1,\"ok\":false,\"code\":\"journal_snapshot_unavailable\",\"retryable\":false}\n",
+            "Dry run would change the journal. Run fatfish recent, then retry\n"
+        )
+    );
+    let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
+    assert_eq!((tty.code, tty.out.as_str()), (2, ""));
+    assert_eq!(files(), before);
+    assert_eq!(home.run(&["recent"], "", false).lines().len(), 1);
+    let all = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(all.json()[0]["would_forget"], 1);
+}
+
 /// A forget that can't delete the pre-upgrade copy forgets nothing, and is retryable.
 #[test]
 fn forget_says_retry_when_the_copy_stays() {
