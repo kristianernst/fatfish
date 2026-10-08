@@ -858,7 +858,7 @@ fn status_healthy() {
             (Feeder::Note, "live", 0, Some("2026-10-08T12:00:00Z"), None),
         ]
     );
-    assert!(!health.upgrade_marker_stuck);
+    assert_eq!(health.upgrade_marker, None);
     // 24 hours after its last event a source is still live; a second later it is idle.
     home.set("2026-10-09T12:00:00Z");
     assert_eq!(sources(&engine.status().unwrap())[1].1, "live");
@@ -1011,7 +1011,15 @@ fn status_first_run_and_a_stuck_marker() {
             (Feeder::Note, "not_connected", 0, None, None),
         ]
     );
-    assert!(!health.upgrade_marker_stuck);
-    fs::File::create(home.paths.journal.join("journal.upgrade-pending")).unwrap();
-    assert!(engine.status().unwrap().upgrade_marker_stuck);
+    assert_eq!(health.upgrade_marker, None);
+    // The file that is actually left is named.
+    for name in ["journal.upgrade-pending", "journal.rekey-pending"] {
+        let marker = home.paths.journal.join(name);
+        fs::File::create(&marker).unwrap();
+        assert_eq!(
+            engine.status().unwrap().upgrade_marker,
+            Some(marker.clone())
+        );
+        fs::remove_file(&marker).unwrap();
+    }
 }

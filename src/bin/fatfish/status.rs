@@ -62,9 +62,12 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
             journal.extend(row("Journal", Some(("Gap", None)), Some(&detail)));
         }
     }
-    if health.upgrade_marker_stuck {
-        let detail = "Remove it by hand so the pre-upgrade copy can expire";
-        journal.extend(row("Upgrade marker stuck", None, Some(detail)));
+    if let Some(marker) = &health.upgrade_marker {
+        let marker = crate::shown(marker, false);
+        let detail = format!(
+            "{marker} is left from an interrupted upgrade. Remove it so the pre-upgrade copy can expire."
+        );
+        journal.extend(row("Upgrade marker stuck", None, Some(&detail)));
     }
     if !journal.is_empty() {
         lines.push(String::new());
@@ -149,7 +152,7 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
         ("gap", gap),
         ("sources", format!("[{}]", sources.join(","))),
     ];
-    if health.upgrade_marker_stuck {
+    if health.upgrade_marker.is_some() {
         fields.push(("upgrade_marker_stuck", "true".to_owned()));
     }
     object(&fields)
@@ -256,7 +259,7 @@ mod tests {
             generated_at: at.into(),
             continuity,
             sources,
-            upgrade_marker_stuck: false,
+            upgrade_marker: None,
         }
     }
 
@@ -388,13 +391,13 @@ mod tests {
     fn a_stuck_marker_is_surfaced() {
         for (mut h, at) in [(healthy(), 5), (empty(), 4)] {
             assert!(!json(&h, &cest).contains("upgrade_marker_stuck"));
-            h.upgrade_marker_stuck = true;
+            h.upgrade_marker = Some("/var/fatfish/agents/journal.upgrade-pending".into());
             let lines = text(&h, &cest, None);
             assert_eq!(
                 lines[at..at + 2],
                 [
                     "Upgrade marker stuck",
-                    "  Remove it by hand so the pre-upgrade copy can expire"
+                    "  /var/fatfish/agents/journal.upgrade-pending is left from an interrupted upgrade. Remove it so the pre-upgrade copy can expire."
                 ]
             );
             assert!(json(&h, &cest).ends_with(r#"],"upgrade_marker_stuck":true}"#));

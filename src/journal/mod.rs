@@ -890,9 +890,15 @@ fn copy_expired(copy: &Path, now: &str) -> Result<bool, String> {
 
 /// An upgrade started and has not finished verifying.
 fn upgrading(directory: &Path) -> bool {
+    upgrade_marker(directory).is_some()
+}
+
+/// The marker an upgrade or rekey left in `directory`, if any.
+fn upgrade_marker(directory: &Path) -> Option<PathBuf> {
     ["journal.upgrade-pending", "journal.rekey-pending"]
         .iter()
-        .any(|marker| fs::symlink_metadata(directory.join(marker)).is_ok())
+        .map(|marker| directory.join(marker))
+        .find(|marker| fs::symlink_metadata(marker).is_ok())
 }
 
 /// The unlinks count only once the directory is synced.

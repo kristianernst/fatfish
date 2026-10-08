@@ -170,6 +170,11 @@ impl Journal {
         Ok((last, integer(row[1].clone())? as u64))
     }
 
+    /// The marker behind `upgrade_marker_stuck` in `inspect`, if one is left.
+    pub fn upgrade_marker(&self) -> Option<PathBuf> {
+        upgrade_marker(&self.directory)
+    }
+
     /// Every stored coverage gap, oldest first.
     pub fn gaps(&self) -> Result<Vec<Gap>, String> {
         let rows = self.db.query(GAPS_SQL, &[])?;

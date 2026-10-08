@@ -1,6 +1,8 @@
 //! `fatfish status` (BRA-183 v1.4): continuity from the journal's own gap
 //! records, and each feeder's last retained event. The binary renders it.
 
+use std::path::PathBuf;
+
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{Engine, Error, agents, second, source, wall_utc};
@@ -50,8 +52,9 @@ pub struct Health {
     pub continuity: Continuity,
     /// Git, then note.
     pub sources: [Source; 2],
-    /// The upgrade marker outlived a successful open (`Journal::inspect`).
-    pub upgrade_marker_stuck: bool,
+    /// An upgrade marker that outlived a successful open (`upgrade_marker_stuck` in
+    /// `Journal::inspect`).
+    pub upgrade_marker: Option<PathBuf>,
 }
 
 impl Engine {
@@ -125,7 +128,7 @@ impl Engine {
             generated_at: format(now),
             continuity,
             sources: [git, note],
-            upgrade_marker_stuck: inspection.upgrade_marker_stuck,
+            upgrade_marker: journal.upgrade_marker(),
         })
     }
 }
