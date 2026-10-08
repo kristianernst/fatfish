@@ -893,3 +893,60 @@ fn captured_out_of_window_or_off_git_is_rejected() {
         .collect();
     assert_eq!(stored, ["inside", "now"]);
 }
+
+/// George P2-1 (BRA-242): the window check comes before the dup check, so an already-stored
+/// ref re-sent with a `captured` past retention or in the future is `field_invalid`, not a
+/// `dup`, and the stored copy is left as it was.
+#[test]
+fn a_stored_ref_resent_with_captured_out_of_window_is_refused_not_dup() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let first = engine
+        .ingest(git_captured("c1", "2026-09-30T22:00:00Z").as_bytes())
+        .unwrap();
+    assert!(matches!(first[..], [Status::Ok(_)]), "{first:?}");
+    let refused = |issue| {
+        Status::Rejected(Reject {
+            code: "field_invalid",
+            field: Some(("captured", issue)),
+        })
+    };
+    let again = [
+        git_captured("c1", "2026-09-01T00:00:00Z"),
+        git_captured("c1", "2026-10-01T00:00:01Z"),
+    ]
+    .join("\n");
+    let results = engine.ingest(again.as_bytes()).unwrap();
+    assert_eq!(results, [refused(Issue::Expired), refused(Issue::Future)]);
+    let hits = engine.recent(&Query::default()).unwrap();
+    let stored: Vec<_> = hits
+        .iter()
+        .map(|h| (h.reference.as_deref().unwrap(), h.at.as_str()))
+        .collect();
+    assert_eq!(stored, [("c1", "2026-09-30T22:00:00Z")]);
+}
+
+/// George P3-1 (BRA-242): a `captured` that isn't a real UTC time is `field_invalid`
+/// (`Issue::Time`) and stores nothing: month 13, February 30 (and September 31, which is
+/// inside the window) and a lowercase `z`.
+#[test]
+fn captured_that_is_not_a_real_utc_time_is_refused() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let input = [
+        git_captured("month13", "2026-13-01T00:00:00Z"),
+        git_captured("feb30", "2026-02-30T00:00:00Z"),
+        git_captured("sep31", "2026-09-31T00:00:00Z"),
+        git_captured("lowerz", "2026-09-30T00:00:00z"),
+    ]
+    .join("\n");
+    let results = engine.ingest(input.as_bytes()).unwrap();
+    let time = || {
+        Status::Rejected(Reject {
+            code: "field_invalid",
+            field: Some(("captured", Issue::Time)),
+        })
+    };
+    assert_eq!(results, [time(), time(), time(), time()]);
+    assert!(engine.recent(&Query::default()).unwrap().is_empty());
+}
