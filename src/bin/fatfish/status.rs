@@ -45,7 +45,7 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
         let at = at.as_deref().and_then(local);
         at.map_or_else(|| "-".into(), |at| rows::when(at, Some(at.date()) == today))
     };
-    let mut lines = vec!["fatfish".into(), "Stored on this device, encrypted".into()];
+    let mut lines = vec!["fatfish".into(), "Stored on this machine, encrypted".into()];
     let mut journal = Vec::new();
     match &health.continuity {
         Continuity::FirstRun => lines.push("Capture is off until you connect a source".into()),
@@ -199,7 +199,7 @@ fn label(feeder: Feeder) -> &'static str {
 
 fn detail(source: &Source) -> Option<String> {
     match (source.feeder, source.locators) {
-        (Feeder::Note, _) => Some("This device".into()),
+        (Feeder::Note, _) => Some("This machine".into()),
         (Feeder::Git, 0) => None,
         (Feeder::Git, 1) => Some("1 repo".into()),
         (Feeder::Git, n) => Some(format!("{n} repos")),
@@ -358,13 +358,13 @@ mod tests {
         let idle = page(&h);
         let meta = "Idle, last event Oct 7 14:02";
         let row = format!(
-            "\nNotes{}{meta}\n  This device\n",
+            "\nNotes{}{meta}\n  This machine\n",
             " ".repeat(WIDTH - 5 - meta.len())
         );
         assert!(idle.contains(&row), "{idle}");
         assert!(idle.contains("\n  1 repo\n"), "{idle}");
         let line = json(&h, &cest);
-        assert!(line.contains(r#""state":"idle","detail":"This device","last_event_at":"2026-10-07T14:02:00+02:00""#), "{line}");
+        assert!(line.contains(r#""state":"idle","detail":"This machine","last_event_at":"2026-10-07T14:02:00+02:00""#), "{line}");
         // A gap that opened yesterday, local time.
         let mut g = gap(Some(Feeder::Git));
         if let Continuity::Gap(gap) = &mut g.continuity {

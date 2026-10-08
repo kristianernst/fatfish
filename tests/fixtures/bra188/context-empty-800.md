@@ -1,1 +1,1 @@
-fatfish context for: deploy kubernetes. Nothing relevant on this device yet.
+fatfish context for: deploy kubernetes. Nothing relevant on this machine yet.

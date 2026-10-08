@@ -1,11 +1,11 @@
-//! Help text, copy v1.4 part 1, word for word: the 3b help, which lists
+//! Help text, CLI copy v1.10 part 1, word for word: the 3b help, which lists
 //! context and status now that they ship.
 
 pub const TOP: &str = "\
 Usage: fatfish <command> [options]
 
 fatfish keeps a local, encrypted journal of work on this
-device and serves it back to agents as context.
+machine and serves it back to agents as context.
 
 Commands
   init      Set up the key and journal on this machine

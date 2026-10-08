@@ -378,7 +378,7 @@ impl Cli {
                 ("capture_enabled", json!(false)),
             ])),
             (Init::Created, false) => say(&format!(
-                "Key created\n  {}\nJournal created\n  {}\n\nfatfish\nStored on this device, encrypted\n\
+                "Key created\n  {}\nJournal created\n  {}\n\nfatfish\nStored on this machine, encrypted\n\
                  Capture is off until you connect a source\n\nConnect git to start\n  \
                  cd <repo> && feed-git.sh\nAdd a note\n  fatfish ingest --feeder note --text \"...\"",
                 shown(&paths.key, false),

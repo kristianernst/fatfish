@@ -1,5 +1,5 @@
 fatfish
-Stored on this device, encrypted
+Stored on this machine, encrypted
 
 Journal                                                  Healthy
   Continuous since Oct 1, no gaps
@@ -8,7 +8,7 @@ Sources
 Git                                                         Live
   3 repos
 Notes                                                       Live
-  This device
+  This machine
 
 Not set up
 Shell

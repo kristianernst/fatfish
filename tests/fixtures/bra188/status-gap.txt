@@ -1,5 +1,5 @@
 fatfish
-Stored on this device, encrypted
+Stored on this machine, encrypted
 
 Journal                                                      Gap
   Gap since 09:40, git feeder failed
@@ -8,7 +8,7 @@ Sources
 Git
   Failed at 09:40
 Notes                                                       Live
-  This device
+  This machine
 
 Not set up
 Shell
