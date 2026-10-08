@@ -209,14 +209,26 @@ schema or key change never grants capture authority.
 
 Before the first step of any store upgrade (key form or schema) changes the file, the
 writer, under the writer lock, writes `journal.pre-upgrade.db` beside it: a byte-identical,
-verified copy (same key, same directory, 0600). It is written once and never overwritten;
-if one exists it is kept. It counts toward the store quota while it exists. If the free space
+verified copy (same key, same directory, 0600). It is written once and never overwritten
+while it is within its 7 days; an expired copy that `expire` has not removed yet is
+replaced by renaming a verified `.partial` over it, never deleted first, so the upgrade
+still gets a restore point. Once the copy is in place the writer durably creates
+`journal.upgrade-pending` and removes it only after the last step is verified. While it or
+`journal.rekey-pending` exists, or while the store is below the current format (a store an
+earlier build rekeyed may carry no marker), the store may already differ from the copy, so
+the copy is neither replaced nor expired, however old. The open that completes the upgrade
+re-stamps the copy's mtime after the final verify, then fsyncs the directory, then unlinks
+the marker and fsyncs the directory again, so a power loss cannot bring the marker back and
+re-stamp the copy a second time. The store is already at the current format by then: if the
+re-stamp fails the open still succeeds and the marker stays, so the next open retries it. It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
 old key form and format.
 
-- **Expiry.** `expire` deletes the copy 7 days after it was written, judged by the file's
-  mtime. Items in the copy can therefore outlive their own expiry by up to 7 days.
+- **Expiry.** The copy is kept for 7 days from the completed upgrade, judged by the file's
+  mtime, and is never expired while an upgrade is still pending. `forget` still deletes it
+  immediately. Items in the copy can therefore outlive their own expiry by up to 7 days
+  after the upgrade completes, and for as long as an upgrade stays stuck.
 - **Forget.** Any `forget` deletes the copy before it deletes rows, and fails with
   `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the

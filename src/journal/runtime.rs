@@ -75,6 +75,12 @@ impl Sink for Journal {
         }
     }
 
+    fn wall_now_ns(&self) -> u64 {
+        self.clock
+            .as_ref()
+            .map_or_else(crate::runtime::sink::wall_now_ns, |c| c.wall_ns())
+    }
+
     fn complete(&mut self, id: &SubmissionId, live: Live<'_>) -> DrainResult {
         match self.commit_accepted(id, live) {
             Some(Outcome::Committed { .. } | Outcome::Superseded { .. }) => DrainResult::Committed,
@@ -114,7 +120,7 @@ impl Sink for Journal {
         self.paused = true;
         let result = (|| {
             if self.maintenance_failed {
-                self.expire(&now_utc())?;
+                self.expire(&self.now())?;
             }
             self.check_fault("resume")?;
             transaction(&self.db, || {
