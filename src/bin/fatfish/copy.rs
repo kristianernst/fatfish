@@ -1,0 +1,71 @@
+//! Messages, copy v1.4 part 3: one line each, with its own next step.
+
+use fatfish_spikes::engine::{Issue, Reject};
+
+/// The TTY line for a v1 code. `journal_missing` and a newer journal have
+/// their own lines in main.
+pub fn error(code: &str) -> &'static str {
+    match code {
+        "batch_too_large" => "Nothing stored: over 500 lines or 8 MiB. Split the input",
+        "not_initialized" => "Not set up on this device. Run fatfish init to start",
+        "key_missing" => "Journal found but no key",
+        "key_permissions_too_open" => "Key file is readable by others",
+        "key_invalid" => "Key file is not a 32-byte file you own. Restore the original",
+        "wrong_key" => "This key does not open the journal. Restore the matching key",
+        "journal_schema_version_blocked" => {
+            "This build can't open this journal format. See fatfish version"
+        }
+        "journal_migration_failed" => {
+            "Upgrade failed; journal left as it was. Keep using the old build"
+        }
+        "rekey_failed" => "Key upgrade didn't finish; key file unchanged. Retry or report",
+        "journal_pre_upgrade_copy_not_removed" => {
+            "Couldn't delete the pre-upgrade copy; nothing forgotten. Retry"
+        }
+        "journal_upgrade_needs_space" => {
+            "Not enough disk to upgrade; journal untouched. Free space, retry"
+        }
+        "sqlcipher_build_not_verified" => "Encryption self-check failed. Reinstall fatfish",
+        "workspace_mismatch" => "Journal has data outside agents. Point --home elsewhere",
+        "journal_writer_already_open" => {
+            "Journal is busy with another fatfish command. Try again soon"
+        }
+        "journal_missing" => "Key found but no journal",
+        _ => "fatfish hit an internal error. Run fatfish version to report it",
+    }
+}
+
+/// What follows `Line N not stored: `.
+pub fn rejected(reject: &Reject) -> String {
+    let line = match reject.code {
+        "secret_detected" => "it looks like a secret. Remove it and resend",
+        "text_too_large" => "text is over 32768 bytes. Split it up",
+        "unknown_field" => "unknown field. See fatfish ingest --help",
+        "invalid_json" => "not valid JSON. Fix the line and resend",
+        "unsupported_version" => "v must be 1. Set v to 1 and resend",
+        "unknown_feeder" => "feeder must be git or note",
+        "empty_text" => "text is empty. Add text and resend",
+        _ => return reject.field.map_or_else(|| error("internal").into(), field),
+    };
+    line.into()
+}
+
+/// `field_invalid` and `field_too_long`, naming the field.
+fn field((name, issue): (&str, Issue)) -> String {
+    let reference = name.ends_with("ref");
+    let fix = match (issue, name) {
+        (Issue::TooLong, _) => {
+            let cap = if reference { 200 } else { 512 };
+            return format!("{name} is over {cap} bytes. Shorten it");
+        }
+        (Issue::Empty, "item") => return "item is empty. Leave it out".into(),
+        (Issue::Empty, _) if reference => "is empty. Drop it or fill it in",
+        (Issue::Empty, _) => "is empty. Send the folder name",
+        (Issue::Control, "item.locator") => "has control characters. Cut them",
+        (Issue::Control, _) => "has control characters. Remove them",
+        (Issue::Dots, "item.locator") => "is \".\" or \"..\". Send the name",
+        (Issue::Dots, _) => "is \".\" or \"..\". Send the folder name",
+        (Issue::Path, _) => "is a path. Send the folder name",
+    };
+    format!("{name} {fix}")
+}

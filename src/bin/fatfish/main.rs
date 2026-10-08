@@ -1,0 +1,635 @@
+//! `fatfish`, the agents CLI (BRA-186, 3a): init, ingest, search, recent,
+//! forget and version over the engine. Std-only arguments; every line is
+//! from copy v1.4. Text on a terminal, JSON when piped or with `--json`.
+
+mod copy;
+mod help;
+mod rows;
+
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::Duration;
+
+use fatfish_spikes::engine::{Engine, Error, Hit, Init, Line, Paths, Query, Selector, Status};
+use fatfish_spikes::policy::clock::MonotonicClock;
+use fatfish_spikes::policy::ids::Feeder;
+use serde::Serialize;
+use serde_json::json;
+use time::{OffsetDateTime, UtcOffset};
+use zeroize::Zeroizing;
+
+const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
+/// Options that take a value, and what the missing-value line suggests.
+const VALUES: &[(&str, &str)] = &[
+    ("--home", "DIR"),
+    ("--wait", "5"),
+    ("--limit", "10"),
+    ("--since", "1d"),
+    ("--feeder", "git"),
+    ("--snippet-bytes", "240"),
+    ("--text", "TEXT"),
+    ("--ref", "REF"),
+    ("--locator", "NAME"),
+    ("--id", "ID"),
+];
+
+/// Every option each command takes, besides `--home`, `--wait`, `--json`
+/// and `-h`.
+fn options(command: &str) -> &'static [&'static str] {
+    match command {
+        "ingest" => &["--feeder", "--text", "--ref", "--locator"],
+        "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
+        "forget" => &["--id", "--feeder", "--all", "--yes"],
+        _ => &[],
+    }
+}
+
+enum Fail {
+    /// A `usage` line, exit 64.
+    Usage(String),
+    Engine(Error),
+}
+
+impl From<Error> for Fail {
+    fn from(error: Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+#[derive(Default)]
+struct Args {
+    command: String,
+    words: Vec<String>,
+    options: Vec<(String, Option<String>)>,
+    home: Option<PathBuf>,
+    wait: Option<String>,
+    help: bool,
+}
+
+impl Args {
+    fn parse(raw: &[String]) -> Result<Self, Fail> {
+        let mut args = Self::default();
+        let mut raw = raw.iter();
+        while let Some(arg) = raw.next() {
+            let mut value = || {
+                let example = VALUES.iter().find(|(name, _)| name == arg).map(|v| v.1);
+                raw.next().cloned().ok_or_else(|| {
+                    Fail::Usage(format!(
+                        "{arg} needs a value, for example {arg} {}",
+                        example.unwrap_or("")
+                    ))
+                })
+            };
+            match arg.as_str() {
+                "-h" | "--help" => args.help = true,
+                // Read in main, so a parse error is JSON when asked too.
+                "--json" => {}
+                "--home" => args.home = Some(value()?.into()),
+                "--wait" => args.wait = Some(value()?),
+                option if option.starts_with('-') && option.len() > 1 => {
+                    if !options(&args.command).contains(&option) {
+                        let command = args.command.as_str();
+                        return Err(Fail::Usage(match command {
+                            "" => format!("Unknown option: {option}. See fatfish --help"),
+                            _ => format!(
+                                "Unknown option for {command}: {option}. See fatfish {command} --help"
+                            ),
+                        }));
+                    }
+                    let takes = VALUES.iter().any(|(name, _)| name == arg);
+                    let value = if takes { Some(value()?) } else { None };
+                    args.options.push((option.to_owned(), value));
+                }
+                word if args.command.is_empty() => args.command = word.to_owned(),
+                word => args.words.push(word.to_owned()),
+            }
+        }
+        Ok(args)
+    }
+
+    fn all(&self, name: &str) -> Vec<&str> {
+        let named = self.options.iter().filter(|(option, _)| option == name);
+        named
+            .map(|(_, value)| value.as_deref().unwrap_or(""))
+            .collect()
+    }
+
+    fn one(&self, name: &str) -> Option<&str> {
+        self.all(name).pop()
+    }
+
+    fn has(&self, name: &str) -> bool {
+        !self.all(name).is_empty()
+    }
+
+    /// A number in `range`, else the option's out-of-range line.
+    fn number(
+        &self,
+        name: &str,
+        range: std::ops::RangeInclusive<u64>,
+        line: &str,
+    ) -> Result<Option<u64>, Fail> {
+        let value = match name {
+            "--wait" => self.wait.as_deref(),
+            _ => self.one(name),
+        };
+        value
+            .map(|v| {
+                v.parse()
+                    .ok()
+                    .filter(|n| range.contains(n))
+                    .ok_or_else(|| Fail::Usage(line.into()))
+            })
+            .transpose()
+    }
+}
+
+struct Cli {
+    args: Args,
+    json: bool,
+    paths: Option<Paths>,
+}
+
+fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let json = !std::io::stdout().is_terminal() || raw.iter().any(|a| a == "--json");
+    let (args, parsed) = match Args::parse(&raw) {
+        Ok(args) => (args, Ok(())),
+        Err(fail) => (Args::default(), Err(fail)),
+    };
+    let mut cli = Cli {
+        args,
+        json,
+        paths: None,
+    };
+    let result = parsed.and_then(|()| cli.run());
+    ExitCode::from(result.unwrap_or_else(|fail| cli.fail(fail)))
+}
+
+impl Cli {
+    fn run(&mut self) -> Result<u8, Fail> {
+        let command = self.args.command.clone();
+        if self.args.help {
+            say(help::command(&command).unwrap_or(help::TOP).trim_end());
+            return Ok(0);
+        }
+        if command.is_empty() {
+            eprintln!("{}", help::TOP.trim_end());
+            return Err(Fail::Usage(String::new()));
+        }
+        if help::command(&command).is_none() {
+            return Err(Fail::Usage(match command.as_str() {
+                "context" | "status" | "pause" | "resume" | "served" => {
+                    format!("{command} is not available in this version. See fatfish --help")
+                }
+                _ => format!("Unknown command: {command}. See fatfish --help"),
+            }));
+        }
+        if command != "search"
+            && let Some(word) = self.args.words.first()
+        {
+            return Err(Fail::Usage(format!(
+                "Unknown option for {command}: {word}. See fatfish {command} --help"
+            )));
+        }
+        if command == "version" {
+            return self.version();
+        }
+        let wait = self.args.number(
+            "--wait",
+            0..=60,
+            "--wait must be 0 to 60, for example --wait 5",
+        )?;
+        let wait = Duration::from_secs(wait.unwrap_or(5));
+        let query = self.query()?;
+        let selector = (command == "forget").then(|| self.selector()).transpose()?;
+        let terms = (command == "search").then(|| self.terms()).transpose()?;
+        self.paths = Some(resolve(self.args.home.as_deref())?);
+        let paths = self.paths.as_ref().expect("resolved");
+        let clock = Rc::new(MonotonicClock::default());
+        if command == "init" {
+            return self.init(Engine::init(paths, clock, wait).map(|(_, init)| init));
+        }
+        let mut engine = Engine::open(paths, clock, wait)?;
+        match command.as_str() {
+            "ingest" => self.ingest(&mut engine),
+            "search" => {
+                let terms = terms.unwrap_or_default();
+                let hits = engine
+                    .search(&terms, &query)
+                    .map_err(|e| self.since_usage(e))?;
+                self.hits(
+                    &hits,
+                    "Nothing matched. Try fewer terms or a longer --since",
+                )
+            }
+            "recent" => {
+                let hits = engine.recent(&query).map_err(|e| self.since_usage(e))?;
+                let filtered = self.args.has("--since") || self.args.has("--feeder");
+                self.hits(
+                    &hits,
+                    match filtered {
+                        true => "Nothing matched these filters. Loosen --since or --feeder",
+                        false => "Nothing stored yet. See fatfish ingest --help",
+                    },
+                )
+            }
+            _ => {
+                let forgotten = engine.forget(&selector.expect("forget selector"))?;
+                match (self.json, forgotten) {
+                    (true, n) => emit(Ordered(&[
+                        ("v", json!(1)),
+                        ("ok", json!(true)),
+                        ("forgotten", json!(n)),
+                    ])),
+                    (false, 0) => say("Nothing matched, nothing forgotten."),
+                    (false, 1) => say("Forgot 1 item."),
+                    (false, n) => say(&format!("Forgot {n} items.")),
+                }
+                Ok(0)
+            }
+        }
+    }
+
+    /// One line on stderr (two for a missing journal); the JSON error line on
+    /// stdout when piped.
+    fn fail(&self, fail: Fail) -> u8 {
+        let (code, retryable, exit) = match &fail {
+            Fail::Usage(_) => ("usage", false, 64),
+            Fail::Engine(e) => (
+                e.code,
+                e.retryable(),
+                u8::try_from(e.exit_code()).unwrap_or(2),
+            ),
+        };
+        let init = self.args.command == "init";
+        let mut lines = match fail {
+            Fail::Usage(line) => vec![line],
+            Fail::Engine(Error {
+                newer_format: Some(line),
+                ..
+            }) => vec![line],
+            Fail::Engine(e) => vec![copy::error(e.code).to_owned()],
+        };
+        let key = self.paths.as_ref().map(|p| shown(&p.key, false));
+        let journal = self.paths.as_ref().map(|p| shown(&p.journal, true));
+        if init
+            && matches!(
+                code,
+                "key_permissions_too_open" | "key_missing" | "journal_missing"
+            )
+        {
+            lines[0] += ", nothing changed";
+        }
+        match code {
+            "journal_missing" => lines.push(format!(
+                "Expected the journal at {}",
+                journal.unwrap_or_default()
+            )),
+            "key_permissions_too_open" if init => lines.push(format!(
+                "Fix it with: chmod 600 {}",
+                key.unwrap_or_default()
+            )),
+            "key_missing" if init => lines.push("To start fresh: fatfish init --home DIR".into()),
+            _ => {}
+        }
+        for line in lines.iter().filter(|l| !l.is_empty()) {
+            eprintln!("{line}");
+        }
+        if self.json {
+            emit(Ordered(&[
+                ("v", json!(1)),
+                ("ok", json!(false)),
+                ("code", json!(code)),
+                ("retryable", json!(retryable)),
+            ]));
+        }
+        exit
+    }
+
+    fn init(&self, result: Result<Init, Error>) -> Result<u8, Fail> {
+        let paths = self.paths.as_ref().expect("init paths");
+        match (result?, self.json) {
+            (Init::AlreadyInitialized, true) => emit(Ordered(&[
+                ("v", json!(1)),
+                ("ok", json!(true)),
+                ("status", json!("already_initialized")),
+            ])),
+            (Init::AlreadyInitialized, false) => {
+                say("Already set up on this device, nothing changed")
+            }
+            (Init::Created, true) => emit(Ordered(&[
+                ("v", json!(1)),
+                ("ok", json!(true)),
+                ("key_path", json!(paths.key)),
+                ("journal_path", json!(journal_dir(&paths.journal))),
+                ("capture_enabled", json!(false)),
+            ])),
+            (Init::Created, false) => say(&format!(
+                "Key created\n  {}\nJournal created\n  {}\n\nfatfish\nStored on this device, encrypted\n\
+                 Capture is off until you connect a source\n\nConnect git to start\n  \
+                 cd <repo> && feed-git.sh\nAdd a note\n  fatfish ingest --feeder note --text \"...\"",
+                shown(&paths.key, false),
+                shown(&paths.journal, true),
+            )),
+        }
+        Ok(0)
+    }
+
+    fn ingest(&self, engine: &mut Engine) -> Result<u8, Fail> {
+        let flags = ["--feeder", "--text", "--ref", "--locator"];
+        let statuses = if flags.iter().any(|f| self.args.has(f)) {
+            let (Some("note"), Some(text)) = (self.args.one("--feeder"), self.args.one("--text"))
+            else {
+                return Err(Fail::Usage(
+                    "ingest flags need --feeder note and --text. See fatfish ingest --help".into(),
+                ));
+            };
+            let text = Zeroizing::new(text.to_owned());
+            vec![match Line::new(
+                Feeder::Note,
+                text,
+                self.args.one("--ref"),
+                self.args.one("--locator"),
+            ) {
+                Ok(line) => engine.store(&line)?,
+                Err(reject) => Status::Rejected(reject),
+            }]
+        } else {
+            let mut input = Zeroizing::new(Vec::new());
+            let read = std::io::stdin()
+                .take(MAX_INPUT_BYTES + 1)
+                .read_to_end(&mut input);
+            read.map_err(|_| Error {
+                code: "internal",
+                newer_format: None,
+            })?;
+            engine.ingest(&input)?
+        };
+        let (mut stored, mut dups, mut rejected) = (0, 0, 0);
+        for (n, status) in statuses.iter().enumerate() {
+            let line = n + 1;
+            let (status, id, code) = match status {
+                Status::Ok(id) => ("ok", Some(id.as_str()), None),
+                // A dup whose first copy is still in flight has no id yet.
+                Status::Dup(id) => ("dup", id.as_deref(), None),
+                Status::Rejected(reject) => ("rejected", None, Some(reject)),
+            };
+            match status {
+                "ok" => stored += 1,
+                "dup" => dups += 1,
+                _ => rejected += 1,
+            }
+            if self.json {
+                let mut fields = vec![
+                    ("v", json!(1)),
+                    ("line", json!(line)),
+                    ("status", json!(status)),
+                ];
+                fields.extend(id.map(|id| ("id", json!(id))));
+                fields.extend(code.map(|r| ("code", json!(r.code))));
+                emit(Ordered(&fields));
+            } else if let Some(reject) = code {
+                eprintln!("Line {line} not stored: {}", copy::rejected(reject));
+            }
+        }
+        if !self.json {
+            let plural = if dups == 1 { "duplicate" } else { "duplicates" };
+            say(&format!(
+                "Stored {stored}, {dups} {plural}, {rejected} rejected."
+            ));
+        }
+        Ok(if rejected > 0 { 1 } else { 0 })
+    }
+
+    fn hits(&self, hits: &[Hit], empty: &str) -> Result<u8, Fail> {
+        if self.json {
+            for hit in hits {
+                emit(V1 { v: 1, body: hit });
+            }
+        } else if hits.is_empty() {
+            say(empty);
+        } else {
+            for row in rows::rows(hits, OffsetDateTime::now_utc(), &local_offset) {
+                say(&row);
+            }
+        }
+        Ok(0)
+    }
+
+    fn version(&self) -> Result<u8, Fail> {
+        let version = Engine::version()?;
+        if self.json {
+            let body = Okay {
+                ok: true,
+                body: &version,
+            };
+            emit(V1 { v: 1, body });
+        } else {
+            let sha = version.git_sha.get(..8).unwrap_or(version.git_sha);
+            say(&format!("fatfish {} ({sha})", version.version));
+        }
+        Ok(0)
+    }
+
+    fn query(&self) -> Result<Query, Fail> {
+        let defaults = Query::default();
+        let limit = self.args.number(
+            "--limit",
+            1..=50,
+            "--limit must be 1 to 50, for example --limit 10",
+        )?;
+        let snippet = self.args.number(
+            "--snippet-bytes",
+            40..=2000,
+            "--snippet-bytes must be 40 to 2000, for example 240",
+        )?;
+        let feeders = if self.args.command == "forget" {
+            Vec::new()
+        } else {
+            self.feeders()?
+        };
+        Ok(Query {
+            limit: limit.map_or(defaults.limit, |n| n as usize),
+            since: self.args.one("--since").map(str::to_owned),
+            feeders,
+            snippet_bytes: snippet.map_or(defaults.snippet_bytes, |n| n as usize),
+        })
+    }
+
+    fn feeders(&self) -> Result<Vec<Feeder>, Fail> {
+        let feeder = |name: &str| match name {
+            "git" => Ok(Feeder::Git),
+            "note" => Ok(Feeder::Note),
+            _ => Err(Fail::Usage(
+                "--feeder must be git or note, for example --feeder git".into(),
+            )),
+        };
+        self.args.all("--feeder").into_iter().map(feeder).collect()
+    }
+
+    fn selector(&self) -> Result<Selector, Fail> {
+        let usage = |line: &str| Err(Fail::Usage(line.into()));
+        let feeders = self.feeders()?;
+        let ids = self.args.all("--id");
+        if feeders.len() > 1 {
+            return usage("forget takes one --feeder. Run it once per feeder");
+        }
+        match (ids.as_slice(), feeders.as_slice(), self.args.has("--all")) {
+            ([], [], false) => usage("forget needs --id, --feeder or --all. Nothing was forgotten"),
+            ([], [], true) if !self.args.has("--yes") => {
+                usage("forget --all needs --yes. Nothing was forgotten")
+            }
+            ([], [], true) => Ok(Selector::All),
+            ([id], [], false) => Ok(Selector::Id((*id).to_owned())),
+            ([], [feeder], false) => Ok(Selector::Feeder(*feeder)),
+            _ => usage("forget takes one of --id, --feeder or --all. Nothing was forgotten"),
+        }
+    }
+
+    /// Up to 8 terms and 512 bytes.
+    fn terms(&self) -> Result<String, Fail> {
+        let terms = self.args.words.join(" ");
+        let count = terms.split_whitespace().count();
+        if count == 0 {
+            return Err(Fail::Usage(
+                "search needs terms. See fatfish search --help".into(),
+            ));
+        }
+        if count > 8 {
+            return Err(Fail::Usage(format!(
+                "Too many terms: {count} given, 8 at most. Use fewer words"
+            )));
+        }
+        if terms.len() > 512 {
+            return Err(Fail::Usage(
+                "Terms are over 512 bytes. Use fewer or shorter words".into(),
+            ));
+        }
+        if terms.contains(char::is_control) {
+            return Err(Fail::Usage(
+                "Terms have control characters. Use plain words".into(),
+            ));
+        }
+        Ok(terms)
+    }
+
+    /// The engine's only `usage` left after the checks above is `--since`.
+    fn since_usage(&self, error: Error) -> Fail {
+        match error.code {
+            "usage" => {
+                Fail::Usage("--since takes 2h, 1d or an RFC3339 time, for example 1d".into())
+            }
+            _ => Fail::Engine(error),
+        }
+    }
+}
+
+/// `--home DIR`, else `FATFISH_HOME`, else the XDG config and data homes.
+fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
+    let env = |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(home) = home.map(Path::to_path_buf).or_else(|| env("FATFISH_HOME")) {
+        return Ok(Paths::under(&home)?);
+    }
+    let xdg = |name, fallback| {
+        let dir = env(name).filter(|p| p.is_absolute());
+        dir.or_else(|| env("HOME").map(|home| home.join(fallback)))
+            .ok_or(Fail::Engine(Error {
+                code: "internal",
+                newer_format: None,
+            }))
+    };
+    Ok(Paths {
+        key: xdg("XDG_CONFIG_HOME", ".config")?.join("fatfish/agents.key"),
+        journal: xdg("XDG_DATA_HOME", ".local/share")?.join("fatfish/agents"),
+    })
+}
+
+fn journal_dir(path: &Path) -> String {
+    format!("{}/", path.display())
+}
+
+/// A path for a person: `~` for the home directory, a journal with its `/`.
+fn shown(path: &Path, dir: bool) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let short = home.and_then(|h| path.strip_prefix(h).ok().map(|p| Path::new("~").join(p)));
+    let path = short.as_deref().unwrap_or(path);
+    if dir {
+        journal_dir(path)
+    } else {
+        path.display().to_string()
+    }
+}
+
+unsafe extern "C" {
+    /// POSIX: loads the time zone; localtime_r need not do it itself.
+    fn tzset();
+}
+
+/// The local UTC offset at a Unix time, by the system's time zone.
+fn local_offset(unix: i64) -> UtcOffset {
+    let t = unix as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: tzset only reads TZ and the zone files; localtime_r reads `t`
+    // and writes only into `tm`, which outlives the call.
+    let filled = unsafe {
+        tzset();
+        !libc::localtime_r(&t, tm.as_mut_ptr()).is_null()
+    };
+    let seconds = if filled {
+        // SAFETY: a zeroed tm is valid, and localtime_r filled this one.
+        unsafe { tm.assume_init() }.tm_gmtoff
+    } else {
+        0
+    };
+    i32::try_from(seconds)
+        .ok()
+        .and_then(|s| UtcOffset::from_whole_seconds(s).ok())
+        .unwrap_or(UtcOffset::UTC)
+}
+
+/// JSON objects keep the field order the copy gives (serde_json's own maps
+/// sort their keys): a list of fields, or `v` and `ok` ahead of a struct.
+struct Ordered<'a>(&'a [(&'a str, serde_json::Value)]);
+
+impl Serialize for Ordered<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for (name, value) in self.0 {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+struct V1<T> {
+    v: u8,
+    #[serde(flatten)]
+    body: T,
+}
+
+#[derive(Serialize)]
+struct Okay<T> {
+    ok: bool,
+    #[serde(flatten)]
+    body: T,
+}
+
+fn emit(value: impl Serialize) {
+    if let Ok(line) = serde_json::to_string(&value) {
+        say(&line);
+    }
+}
+
+/// stdout; a closed pipe is not an error worth a panic.
+fn say(text: &str) {
+    let _ = writeln!(std::io::stdout().lock(), "{text}");
+}

@@ -1,0 +1,172 @@
+//! Help text, copy v1.4 part 1, word for word. 3a lists only what it ships.
+
+pub const TOP: &str = "\
+Usage: fatfish <command> [options]
+
+fatfish keeps a local, encrypted journal of work on this
+device and serves it back to agents as context.
+
+Commands
+  init      Set up the key and journal on this device
+  ingest    Store git commits or notes
+  search    Find stored items that match every term
+  recent    List the newest stored items
+  forget    Delete stored items
+  version   Show which release is running
+
+Options for every command
+  --home DIR    Keep the key and journal in DIR
+                (overrides FATFISH_HOME)
+  --wait SECS   Wait up to SECS for a busy journal,
+                0 to 60 (default 5)
+  -h, --help    Show help for fatfish or a command
+
+Output: text on a terminal, JSON when piped or with
+--json.
+
+Example
+  fatfish search auth token --since 7d
+";
+
+pub fn command(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "init" => INIT,
+        "ingest" => INGEST,
+        "search" => SEARCH,
+        "recent" => RECENT,
+        "forget" => FORGET,
+        "version" => VERSION,
+        _ => return None,
+    })
+}
+
+const INIT: &str = "\
+Usage: fatfish init [--json]
+
+Set up this device: create the key and the journal.
+If both already exist and work, nothing changes (exit 0).
+If only part of the setup is there, or the key is not
+safe, nothing changes and init exits 2 with the reason.
+init never deletes, replaces or repairs anything.
+
+  Key      ~/.config/fatfish/agents.key
+  Journal  ~/.local/share/fatfish/agents/
+  With --home DIR, both live under DIR.
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish init
+";
+
+const INGEST: &str = "\
+Usage: fatfish ingest [--json] < lines.jsonl
+       fatfish ingest --feeder note --text TEXT
+                      [--ref REF] [--locator NAME] [--json]
+
+Store git commits or notes. Each stdin line is one JSON
+object with v (1), feeder (git or note), text, and an
+optional ref and locator: at the top level or inside an
+item object, not both. Other fields are rejected.
+Up to 500 lines and 8 MiB per call.
+
+On a terminal it prints one summary line, and one line
+per rejected line on stderr. Piped or with --json, it
+prints one JSON result per line: ok, dup or rejected.
+A ref that is already stored is a dup. If any line is
+rejected, ingest exits 1; the other lines are stored.
+
+Options
+  --feeder note   Store one note from these flags
+  --text TEXT     The note, up to 32768 bytes
+  --ref REF       A new id for this note, up to 200 bytes
+  --locator NAME  The repo folder name, not a full path
+  --json          Print JSON on a terminal too
+
+Example
+  fatfish ingest --feeder note --ref auth-test-clock \\
+    --locator fatfish --text \"Swapped the sleep for a clock\"
+";
+
+const SEARCH: &str = "\
+Usage: fatfish search <terms...> [options]
+
+Find stored items that contain every term. Up to 8 terms
+and 512 bytes. Terms are plain words: quotes and words
+like OR are matched as text.
+
+On a terminal it prints one row per hit: time, feeder,
+locator and snippet. Piped or with --json, it prints one
+JSON line per hit with id, feeder, ref, locator, at and
+snippet. No hits is not an error: exit 0.
+
+Options
+  --limit N          Hits to print, 1 to 50 (default 10)
+  --since T          Only items since T: 2h, 1d or RFC3339
+  --feeder F         Only git or note; repeat for both
+  --snippet-bytes N  Snippet size, 40 to 2000 (default 240)
+  --json             Print JSON on a terminal too
+
+Example
+  fatfish search auth token --since 7d --limit 5
+";
+
+const RECENT: &str = "\
+Usage: fatfish recent [options]
+
+List the newest stored items, newest first.
+
+On a terminal it prints one row per item: time, feeder,
+locator and snippet. Piped or with --json, it prints one
+JSON line per item with id, feeder, ref, locator, at and
+snippet. No items is not an error: exit 0.
+
+Options
+  --limit N          Items to print, 1 to 50 (default 10)
+  --since T          Only items since T: 2h, 1d or RFC3339
+  --feeder F         Only git or note; repeat for both
+  --snippet-bytes N  Snippet size, 40 to 2000 (default 240)
+  --json             Print JSON on a terminal too
+
+Example
+  fatfish recent --since 1d --feeder note
+";
+
+const FORGET: &str = "\
+Usage: fatfish forget --id ID [--json]
+       fatfish forget --feeder F [--json]
+       fatfish forget --all --yes [--json]
+
+Delete stored items for good. There is no undo. It says
+how many items it forgot and exits 0, also when nothing
+matched. One selector is required; with none, nothing
+is forgotten and forget exits 64. Any forget also
+deletes journal.pre-upgrade.db, the rollback copy; if it
+can't, nothing is forgotten and forget exits 2.
+
+Options
+  --id ID      One item, by its id in search or recent JSON
+  --feeder F   Every item from one feeder: git or note
+  --all        Every item in the journal
+  --yes        Confirm --all
+  --json       Print JSON on a terminal too
+
+Example
+  fatfish forget --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15
+";
+
+const VERSION: &str = "\
+Usage: fatfish version [--json]
+
+Show which fatfish release and build is running, and
+the journal format it writes. One line on a terminal,
+JSON when piped or with --json. If the build fails its
+encryption self-check, version exits 2.
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish version
+";
