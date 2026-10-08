@@ -8,7 +8,8 @@ Usage:
              overwrite the committed proofs, then update the changed lines in
              ui/space/proof/SHA256SUMS and run sha256sum -c SHA256SUMS there.
     PROOF    optional proof names (for example install-add-note-build) or job
-             names (install, install-copy, status, sources, first-run). With
+             names (install, install-copy, status, sources, first-run,
+             status-context). With
              none, every job runs. Only the named PNGs are written.
 
 Needs python3 with Pillow and a local Chrome or Chromium (CHROME=/path/to/chrome
@@ -120,6 +121,7 @@ async () => {
 """
 
 FIRST_RUN_NAMES = {1: "install", 2: "init", 3: "status-exit-codes", 4: "connect-live", 5: "agent-context", 6: "agent-got-back"}
+STATUS_CONTEXT_NAMES = {1: "healthy", 2: "journal-missing", 3: "read-only", 4: "feeder-gap", 5: "empty-context", 6: "over-budget"}
 STATUS_NAMES = {"status-healthy": "status-overview", "status-healthy-sources": "status-sources", "status-empty": "status-first-run"}
 
 # page, viewport, ready expression, elements to crop, how a crop is named, optional action.
@@ -141,11 +143,17 @@ JOBS = {
                       crop=".first-cell",
                       name=lambda r: f"{r['id']}-{FIRST_RUN_NAMES[int(r['id'].rsplit('-', 1)[1])]}-build",
                       after=lambda crops: {"first-run-overview": overview([crops[f"first-run-{i}-{n}-build"] for i, n in FIRST_RUN_NAMES.items()])}),
+    "status-context": dict(page="status-context.html", size=(1800, 12000),
+                           ready='document.getElementById("status-context-plate").dataset.ready === "true"',
+                           crop=".first-cell",
+                           name=lambda r: f"{r['id']}-{STATUS_CONTEXT_NAMES[int(r['id'].rsplit('-', 1)[1])]}-build",
+                           after=lambda crops: {"status-context-overview": overview(
+                               [crops[f"status-context-{i}-{n}-build"] for i, n in STATUS_CONTEXT_NAMES.items()])}),
 }
 
 
 def overview(cells, scale=0.5, gap=24, bg=(8, 8, 8)):
-    """The six first-run cells at half size, in flow order, two per row."""
+    """Six cells (first-run, status-context) at half size, in flow order, two per row."""
     small = [c.resize((round(c.width * scale), round(c.height * scale)), Image.LANCZOS) for c in cells]
     rows = [small[i:i + 2] for i in range(0, len(small), 2)]
     w = max(sum(c.width for c in row) + gap * (len(row) + 1) for row in rows)
@@ -326,7 +334,7 @@ def owner(name):
     """The job that renders a proof name."""
     if name.startswith("install-copy-"):
         return "install-copy"
-    for prefix, key in (("install-", "install"), ("status-", "status"), ("sources-", "sources"),
+    for prefix, key in (("install-", "install"), ("status-context-", "status-context"), ("status-", "status"), ("sources-", "sources"),
                         ("forget-", "sources"), ("first-run-", "first-run")):
         if name.startswith(prefix):
             return key

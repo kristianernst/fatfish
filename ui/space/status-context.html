@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>fatfish status and context, six states</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="panel.css">
+    <link rel="stylesheet" href="row.css">
+    <link rel="stylesheet" href="section-label.css">
+    <link rel="stylesheet" href="icon-button.css">
+    <link rel="stylesheet" href="app-frame.css">
+    <style>
+        /* The terminal card and agent transcript styles below are first-run.html's, copied as they are
+           (same class names) so that file stays untouched. Fold both into app-frame.css later. */
+        .first-cell {
+            gap: var(--space-3);
+            width: 1440px;
+        }
+
+        .first-term {
+            box-sizing: border-box;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            gap: var(--space-5) var(--space-7);
+            padding: var(--space-5);
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-surface);
+        }
+
+        .first-block {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-3);
+            max-width: 100%;
+        }
+
+        .first-block p {
+            margin: 0;
+            color: var(--color-text-secondary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .first-block .app-cli {
+            width: auto;
+            padding: 0;
+            border: 0;
+            border-radius: 0;
+            background: none;
+        }
+
+        .first-agent-top {
+            gap: var(--space-3);
+        }
+
+        .first-agent-top img {
+            display: block;
+            width: 20px;
+            height: 20px;
+        }
+
+        .first-agent-title {
+            margin: 0;
+            color: var(--color-text-primary);
+            font-size: var(--type-body-size);
+            line-height: var(--type-body-leading);
+        }
+
+        .first-agent-context {
+            margin: 0 0 0 auto;
+            color: var(--color-text-secondary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .app-frame.is-transcript {
+            height: 1169px;
+        }
+
+        .first-transcript {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-5);
+            padding: 0 var(--space-6);
+        }
+
+        .first-message {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-2);
+            margin: 0;
+        }
+
+        .first-who {
+            color: var(--color-text-secondary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .first-said {
+            margin: 0;
+            color: var(--color-text-primary);
+            font-size: var(--type-info-size);
+            line-height: var(--type-info-leading);
+        }
+
+        .first-message.is-you .first-said {
+            padding: var(--space-4);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-panel);
+        }
+
+        .first-tool {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-3);
+            padding: var(--space-5);
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-surface);
+        }
+
+        .first-tool-head {
+            display: flex;
+            align-items: center;
+            gap: var(--space-2);
+            color: var(--color-text-secondary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .first-tool-head img {
+            display: block;
+            width: 20px;
+            height: 20px;
+        }
+
+        .first-tool .app-cli {
+            width: auto;
+            padding: 0;
+            border: 0;
+            border-radius: 0;
+            background: none;
+            overflow-wrap: anywhere;
+        }
+
+        .first-tool .app-cli.is-command {
+            color: var(--color-text-primary);
+        }
+
+        /* Error headers break the way status.html's do: balanced, so a path never strands its last part. */
+        .app-header.is-error .section-label-caption {
+            text-wrap: balance;
+        }
+    </style>
+</head>
+<body>
+    <main class="app-plate" id="status-context-plate"></main>
+    <script src="app-frame.js"></script>
+    <script>
+        // BRA-228: fatfish status and fatfish context, six states. Copy from status contract v1.7, context
+        // output v1.3 and CLI copy v1.12. The panels read the status fixtures; the context outputs are the
+        // BRA-188 goldens in fixtures/, byte for byte. Synthetic only: user dev on host box.
+        const HOME = "dev@box:~$ ";
+        const REPO = "dev@box:~/code/fatfish$ ";
+        const TASK = "fix auth token refresh test";
+        const call = budget => `fatfish context "${TASK}" --budget ${budget}`;
+        const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        const ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
+        // CLI copy v1.12, the error lines status and context print.
+        const ERRORS = {
+            journal_missing: ["Key found but no journal", "Expected the journal at ~/.local/share/fatfish/agents/"],
+            journal_snapshot_unavailable: ["The journal needs a quick recovery. Run fatfish init, then retry."],
+        };
+        const NOT_SET_UP = ["Not set up", "Shell", "  Parked", "Agent transcripts", "  Parked",
+            "Editor extension", "  Not installed", "Browser extension", "  Not installed"];
+        // The status-healthy and status-gap text goldens (status contract v1.7).
+        const STATUS_HEALTHY = ["fatfish", STORED, "", ["Journal", "Healthy"], "  Continuous since Oct 1, no gaps", "",
+            "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP];
+        const STATUS_GAP = ["fatfish", STORED, "", ["Journal", "Gap"], "  Gap since 09:40, git feeder failed", "",
+            "Sources", "Git", "  Failed at 09:40", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP];
+        const LIVE = ["Live", "Healthy"];
+
+        // Fixture times carry the local offset, so read the wall clock straight from the string (as status.html does).
+        const sameDay = (t, now) => t.slice(0, 10) === now.slice(0, 10);
+        const date = t => `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
+        const when = (t, now) => sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
+        const since = (t, now) => sameDay(t, now) ? t.slice(11, 16) : date(t);
+        const bytes = s => new TextEncoder().encode(s).length;
+        const lines = s => s.replace(/\n$/, "").split("\n");
+
+        // A terminal line: commands start at a prompt. A [left, right] pair is a status row padded to 64
+        // columns, with Live and Healthy in status/live.
+        function termLines(ls) {
+            const pre = node("pre", "app-cli");
+            ls.forEach((l, i) => {
+                if (i) pre.append(document.createTextNode("\n"));
+                if (Array.isArray(l)) {
+                    pre.append(node("span", "", l[0].padEnd(64 - l[1].length)), node("span", LIVE.includes(l[1]) ? "is-live" : "", l[1]));
+                    return;
+                }
+                pre.append(node("span", l.startsWith("dev@box:") ? "is-command" : "", l));
+            });
+            return pre;
+        }
+
+        function terminal(blocks) {
+            return wrap(node("section", "first-term"), ...blocks.map(b =>
+                wrap(node("div", "first-block"), node("p", "", b.label), termLines(b.lines))));
+        }
+
+        // The panels, from a status fixture.
+        function sourceRow(s, now) {
+            const r = { icon: ICONS[s.id], title: s.label };
+            if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
+            if (s.state === "failed") return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
+            return { ...r, detail: s.state === "parked" ? "Parked" : "Not installed", disabled: true };
+        }
+
+        function overview(st) {
+            const now = st.generated_at;
+            const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, now)));
+            const journal = st.continuity === "healthy"
+                ? { icon: "folder", title: "Journal", detail: `Continuous since ${since(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true }
+                : { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}, ${st.gap.feeder} feeder failed`, meta: "Gap", gap: true };
+            return panel(header("fatfish", [STORED], true), row(journal), ...failed, label("Recent sessions"), ...RECENT_LIVE.map(row));
+        }
+
+        function sources(st) {
+            const rows = st.sources.map(s => sourceRow(s, st.generated_at));
+            return panel(header("Sources", ["Pluggable, and kept on this machine"], false),
+                ...rows.filter(r => !r.disabled).map(row), label("Not set up"), ...rows.filter(r => r.disabled).map(row));
+        }
+
+        function errorPanel(st) {
+            const h = header("fatfish", ERRORS[st.code], true);
+            h.classList.add("is-error");
+            return panel(h);
+        }
+
+        function agentTop() {
+            return wrap(node("div", "app-top first-agent-top"),
+                img("agent"),
+                node("p", "first-agent-title", "Agent session"),
+                node("span", "app-pill", "Synthetic"),
+                node("p", "first-agent-context", "A made-up transcript in ~/code/fatfish, for this flow only"));
+        }
+
+        function message(who, text) {
+            return wrap(node("div", `first-message${who === "You" ? " is-you" : ""}`), node("span", "first-who", who), node("p", "first-said", text));
+        }
+
+        function transcript(id, tall, ask, command, output, reply) {
+            const frame = Object.assign(node("div", `app-frame${tall ? " is-transcript" : ""}`), { id });
+            frame.append(agentTop(), wrap(node("div", "first-transcript"),
+                message("You", ask),
+                message("Agent", "AGENTS.md asks for one fatfish context call at the start of a task, so I'm running it with the task's words."),
+                wrap(Object.assign(node("div", "first-tool"), { role: "group", ariaLabel: "Tool call" }),
+                    wrap(node("div", "first-tool-head"), img("terminal"), node("span", "", `Ran a command, exit 0, ${bytes(output)} bytes`)),
+                    node("pre", "app-cli is-command", command), termLines(lines(output))),
+                message("Agent", reply),
+            ));
+            return frame;
+        }
+
+        function cells(f) {
+            const empty = 'fatfish context "deploy kubernetes"';
+            const fix800 = lines(f.fix800), fix200 = lines(f.fix200);
+            return [
+                {
+                    id: "status-context-1",
+                    frame: () => app("status-context-1-app", [overview(f.healthy), sources(f.healthy), gitDetail("live")]),
+                    term: [{ label: "fatfish status, healthy (exit 0)", lines: [`${HOME}fatfish status`, ...STATUS_HEALTHY, `${HOME}echo $?`, "0"] }],
+                    caption: "1 Healthy: fatfish status exits 0. Continuous since Oct 1 with no gaps; Git and Notes live. Lime marks only Live and Healthy. Terminal: the status-healthy golden (status contract v1.7)",
+                },
+                {
+                    id: "status-context-2",
+                    frame: () => app("status-context-2-app", [errorPanel(f.missing)]),
+                    term: [
+                        { label: "fatfish status, key found but no journal (exit 2, journal_missing)", lines: [`${HOME}fatfish status`, ...ERRORS.journal_missing, `${HOME}echo $?`, "2"] },
+                        { label: "Piped, as agents run it: one JSON line on stdout", lines: [`${HOME}fatfish status --json 2>/dev/null`, ...lines(f.missingRaw)] },
+                        { label: "fatfish context stops the same way (exit 2)", lines: [`${HOME}fatfish context "${TASK}"`, ...ERRORS.journal_missing, `${HOME}echo $?`, "2"] },
+                    ],
+                    caption: "2 Journal missing: a key but no journal. status and context exit 2 with the approved two-line message and the expected path. The journal is never recreated and init is not suggested (CLI copy v1.12)",
+                },
+                {
+                    id: "status-context-3",
+                    frame: () => app("status-context-3-app", [errorPanel(f.snapshot)]),
+                    term: [
+                        { label: "A killed writer left the journal mid-write, so status cannot open it read-only (exit 2)", lines: [`${HOME}fatfish status`, ...ERRORS.journal_snapshot_unavailable, `${HOME}echo $?`, "2"] },
+                        { label: "Piped: journal_snapshot_unavailable is retryable", lines: [`${HOME}fatfish context "${TASK}" 2>/dev/null`, ...lines(f.snapshotRaw)] },
+                        { label: "fatfish init finishes the interrupted writes; reads work again (exit 0)", lines: [`${HOME}fatfish init`, "Journal recovered.", `${HOME}fatfish status > /dev/null; echo $?`, "0"] },
+                    ],
+                    caption: "3 Read-only open: reads never write the journal. A killed writer left it mid-write, so the read refuses: journal_snapshot_unavailable, exit 2, retryable. fatfish init recovers it (CLI copy v1.12)",
+                },
+                {
+                    id: "status-context-4",
+                    frame: () => app("status-context-4-app", [overview(f.gap), sources(f.gap), gitDetail("gap")]),
+                    term: [{ label: "fatfish status, git feeder failed (exit 4, gap)", lines: [`${HOME}fatfish status`, ...STATUS_GAP, `${HOME}echo $?`, "4"] }],
+                    caption: "4 Feeder gap: fatfish status exits 4. Gap since 09:40, git feeder failed; Git failed at 09:40, Notes still live. A gap is the only fault. Terminal: the status-gap golden (status contract v1.7)",
+                },
+                {
+                    id: "status-context-5",
+                    frame: () => transcript("status-context-5-app", false, "Add a Kubernetes deploy.", `${empty} --budget 800`, f.empty,
+                        "fatfish has nothing on this yet, so I will start from the repo itself."),
+                    term: [
+                        { label: "The same call on a terminal: the header line alone, exit 0", lines: [`${REPO}${empty} --budget 800`, ...lines(f.empty), `${REPO}echo $?`, "0"] },
+                        { label: "Set up, nothing captured yet: the line uses the panel words", lines: [`${REPO}${empty}`, "fatfish context for: deploy kubernetes. Nothing captured yet."] },
+                    ],
+                    caption: `5 Empty context result: nothing matches, so fatfish context prints the header line alone, no bullets, no trailer, exit 0. Terminal: the context-empty-800 golden, ${bytes(f.empty)} bytes (context output v1.3)`,
+                },
+                {
+                    id: "status-context-6",
+                    frame: () => transcript("status-context-6-app", true, "Fix the flaky auth token refresh test.", call(800), f.fix800,
+                        "The journal already has this fix: b374767 replaced the 50 ms sleep with ManualClock, and n031 says the test is green 200/200 on CI. I'll check the current test still uses ManualClock before changing anything."),
+                    term: [
+                        { label: "The same call on a terminal. Budget 800 is about 3200 bytes (4 x 800)", lines: [
+                            `${REPO}${call(800)} | wc -c`, String(bytes(f.fix800)), `${REPO}${call(800)} | head -1`, fix800[0],
+                            `${REPO}${call(800)} | tail -1`, fix800[fix800.length - 1]] },
+                        { label: `Budget 200 holds ${fix200.length - 2} items in ${bytes(f.fix200)} of 800 bytes`, lines: [
+                            `${REPO}${call(200)} | wc -c`, String(bytes(f.fix200)), `${REPO}${call(200)} | tail -1`, fix200[fix200.length - 1]] },
+                    ],
+                    caption: `6 Over-budget context: more matches than budget 800 holds. The best ${fix800.length - 2} fill ${bytes(f.fix800)} of 3200 bytes, then ${fix800[fix800.length - 1]}. Terminal: the context-fix-800 golden (context output v1.3)`,
+                },
+            ];
+        }
+
+        const plate = document.getElementById("status-context-plate");
+        const text = name => fetch(`fixtures/${name}`).then(r => {
+            if (!r.ok) throw new Error(`fixtures/${name}: ${r.status}`);
+            return r.text();
+        });
+        const NAMES = { healthy: "status-healthy.json", gap: "status-gap.json", missingRaw: "status-journal-missing.json",
+            snapshotRaw: "status-snapshot-unavailable.json", empty: "context-empty-800.md", fix800: "context-fix-800.md", fix200: "context-fix-200.md" };
+        Promise.all(Object.entries(NAMES).map(([k, n]) => text(n).then(t => [k, t]))).then(entries => {
+            const f = Object.fromEntries(entries);
+            Object.assign(f, { healthy: JSON.parse(f.healthy), gap: JSON.parse(f.gap), missing: JSON.parse(f.missingRaw), snapshot: JSON.parse(f.snapshotRaw) });
+            plate.append(node("p", "app-note",
+                "fatfish status and fatfish context, six states (BRA-228). Each frame pairs the app with its terminal card. Linux shell, XDG paths, synthetic content only (the BRA-188 corpus and goldens)."));
+            cells(f).forEach(c => {
+                const cell = Object.assign(node("div", "app-cell first-cell"), { id: c.id });
+                cell.append(c.frame(), terminal(c.term), node("p", "app-note", c.caption));
+                plate.append(cell);
+            });
+            document.fonts.ready.then(() => { plate.dataset.ready = "true"; });
+        }).catch(e => {
+            plate.append(node("p", "app-note", `Couldn't read the fixtures: ${e.message}`));
+        });
+    </script>
+</body>
+</html>
