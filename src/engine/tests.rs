@@ -468,7 +468,7 @@ fn reads_filter_and_refuse_out_of_range_values() {
 fn every_code_has_its_exit_and_anything_else_is_internal() {
     assert_eq!(
         [INGEST, BLOCKED, OTHER].map(|list| codes(list).count()),
-        [10, 15, 3]
+        [10, 16, 3]
     );
     let exits = codes(INGEST)
         .map(|c| (c, 1))
@@ -1146,4 +1146,27 @@ fn reads_never_show_due_rows_when_expiry_fails() {
     mode(0o700).unwrap();
     assert!(home.paths.journal.join("journal.pre-upgrade.db").exists());
     assert!(tables(&home) == before, "the failed expiry deleted rows");
+}
+
+/// A gap naming a feeder this build doesn't know (the store's CHECK bypassed, as a newer
+/// writer might leave it) is refused by its own code, not as internal.
+#[test]
+fn status_names_a_gap_from_an_unknown_feeder() {
+    let (home, engine) = home_at("2026-10-08T06:00:00Z");
+    let journal = engine.runtime.sink();
+    journal.insert_gap("g", "2026-10-08T05:00:00Z", "timeout", Some("note"));
+    drop(engine);
+    let cipher = VerifiedCipher::linked().unwrap();
+    let path = home.paths.journal.join("journal.db");
+    let db = cipher.open(&path, &home.key(), false).unwrap();
+    db.execute("PRAGMA ignore_check_constraints=ON", &[])
+        .unwrap();
+    db.execute("UPDATE coverage_gaps SET feeder='cron'", &[])
+        .unwrap();
+    drop(db);
+    let error = reader(&home).status().err().expect("refused");
+    assert_eq!(
+        (error.code, error.exit_code()),
+        ("journal_gap_feeder_unknown", 2)
+    );
 }

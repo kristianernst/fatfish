@@ -50,7 +50,7 @@ const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_
     wrong_key journal_schema_version_blocked journal_migration_failed rekey_failed \
     journal_pre_upgrade_copy_not_removed journal_upgrade_needs_space \
     sqlcipher_build_not_verified workspace_mismatch internal journal_missing \
-    journal_snapshot_unavailable";
+    journal_snapshot_unavailable journal_gap_feeder_unknown";
 /// Exit 3 and 64.
 const OTHER: &str = "journal_writer_already_open usage budget_invalid";
 
