@@ -20,7 +20,7 @@
             flex-direction: column;
             gap: var(--space-4);
             width: 1280px;
-            margin: var(--space-4);
+            margin: var(--space-5);
         }
 
         .install-plate p {
@@ -40,8 +40,8 @@
             box-sizing: border-box;
             display: flex;
             flex-direction: column;
-            gap: var(--space-4);
-            padding: 32px 80px 80px;
+            gap: var(--space-8);
+            padding: var(--space-5) var(--space-8) var(--space-8);
             overflow: hidden;
             border: 1px solid var(--color-border-subtle);
             border-radius: var(--radius-widget);
@@ -57,14 +57,14 @@
         .install-hero-row {
             display: flex;
             align-items: flex-start;
-            gap: 64px;
+            gap: var(--space-8);
         }
 
         .install-hero {
             display: flex;
             flex: 1 0 0;
             flex-direction: column;
-            gap: 28px;
+            gap: var(--space-5);
             min-width: 0;
         }
 
@@ -105,7 +105,7 @@
             display: flex;
             align-items: center;
             gap: var(--space-3);
-            padding: 6px 6px 6px 24px;
+            padding: var(--space-2) var(--space-2) var(--space-2) var(--space-5);
             border: 1px solid var(--color-border-subtle);
             border-radius: var(--radius-pill);
             background: var(--color-bg-elevated);
@@ -123,9 +123,9 @@
             flex: none;
             align-items: center;
             justify-content: center;
-            gap: 6px;
+            gap: var(--space-2);
             height: 40px;
-            padding: 0 18px 0 14px;
+            padding: 0 var(--space-4);
             border: 0;
             border-radius: var(--radius-widget);
             background: var(--color-accent-control);
@@ -138,7 +138,7 @@
             display: flex;
             flex-wrap: wrap;
             align-items: center;
-            gap: 2px 6px;
+            gap: var(--space-1) var(--space-2);
         }
 
         .install-quiet a {
@@ -148,7 +148,7 @@
         .install-copy:focus-visible,
         .install-quiet a:focus-visible {
             outline: 2px solid var(--color-accent-control);
-            outline-offset: 2px;
+            outline-offset: var(--space-1);
         }
 
         .install-code code::selection {
@@ -168,7 +168,7 @@
             display: flex;
             flex: none;
             flex-direction: column;
-            gap: 24px;
+            gap: var(--space-5);
             width: 456px;
         }
 
@@ -189,8 +189,8 @@
 
         @container (max-width: 600px) {
             .install-page {
-                gap: 40px;
-                padding: 24px 24px 32px;
+                gap: var(--space-5);
+                padding: var(--space-5);
             }
 
             .install-hero-row {
@@ -206,8 +206,8 @@
             .install-code {
                 flex-direction: column;
                 align-items: stretch;
-                gap: 14px;
-                padding: 18px 16px 16px;
+                gap: var(--space-4);
+                padding: var(--space-4);
                 border-radius: var(--radius-widget);
             }
 
@@ -248,7 +248,7 @@
             gap: var(--space-4);
             width: 456px;
             margin: 0;
-            padding: 24px;
+            padding: var(--space-5);
             border: 1px solid var(--color-border-subtle);
             border-radius: var(--radius-widget);
             background: var(--color-bg-surface);
