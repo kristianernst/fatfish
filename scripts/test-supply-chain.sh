@@ -296,9 +296,19 @@ guard path-macro-meta 1 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod ne
 guard path-macro-ident 1 src/lib.rs 'macro_rules! m { ($k:ident) => { #[$k = "net.txt"] mod netx; } } m!(path);' src/net.txt 'fn f() {}'
 guard path-macro-meta-rs 0 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod netx; } } m!(path = "net.rs");' src/net.rs 'fn f() {}'
 guard path-macro-brace 1 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod netx; } } m!{path = "net.txt"};' src/net.txt 'fn f() {}'
-# BRA-232 accepted gap: further-split macro path forms still pass (do not chase).
+# #[$k = ..] (dynamic attribute key) fails closed, even naming an in-repo
+# .rs file (BRA-232).
+guard path-macro-ident-rs 1 src/lib.rs 'macro_rules! m { ($k:ident) => { #[$k = "net.rs"] mod netx; } } m!(path);' src/net.rs 'fn f() {}'
+# BRA-232 accepted gap (do not chase with regex): these leave no path =
+# literal where the guard looks, so they pass today (rustc 1.91.1 builds
+# each and loads src/net.txt as code). A change in the guard shows up here.
 guard path-macro-split-ke 0 src/lib.rs 'macro_rules! m { ($k:ident $e:tt) => { #[$k $e "net.txt"] mod netx; } } m!(path =);' src/net.txt 'fn f() {}'
 guard path-macro-cfg-attr-k 0 src/lib.rs 'macro_rules! m { ($k:ident) => { #[cfg_attr(all(), $k = "net.txt")] mod netx; } } m!(path);' src/net.txt 'fn f() {}'
+guard path-macro-paren 0 src/lib.rs 'macro_rules! m { (($a:meta)) => { #[$a] mod netx; } } m!((path = "net.txt"));' src/net.txt 'fn f() {}'
+guard path-macro-semi 0 src/lib.rs 'macro_rules! m { ($x:tt; $a:meta) => { #[$a] mod netx; } } m!(0; path = "net.txt");' src/net.txt 'fn f() {}'
+guard path-macro-ident-sep 0 src/lib.rs 'macro_rules! m { ($x:ident $a:meta) => { #[$a] mod netx; } } m!(x path = "net.txt");' src/net.txt 'fn f() {}'
+guard path-macro-arrow 0 src/lib.rs 'macro_rules! m { ($x:tt => $a:meta) => { #[$a] mod netx; } } m!(0 => path = "net.txt");' src/net.txt 'fn f() {}'
+guard macro-token-include 0 src/lib.rs 'macro_rules! m { ($x:tt, $n:ident) => { $n!("net.txt"); } } m!(0, include);' src/net.txt 'fn f() {}'
 # rustfmt wraps a long call: include_str!(\n "path"\n) is read as written.
 guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "../data.json"\n);')" data.json '{}'
 guard include-str-wrapped-curl 1 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "cmd.txt"\n);')" src/cmd.txt 'curl -s https://example.com'
