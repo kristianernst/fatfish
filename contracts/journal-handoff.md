@@ -291,7 +291,10 @@ old key form and format.
   (`pre_upgrade_copy`). `fatfish init` on an existing journal recovers the WAL
   (a writer's open under the writer lock, then its close) and changes nothing else: no
   upgrade, expiry, source registration or unpause. It reads the format read-only first, so a
-  newer store is refused before any recovery or checkpoint, its files byte for byte. Any writer's open recovers it too.
+  newer store is refused before any recovery or checkpoint, its files byte for byte, unless
+  the newer format is only in WAL frames with no `-shm`: then recovery merges the WAL and
+  removes `-wal` and `-shm` before it refuses. Nothing is lost (format 4, the rows and
+  integrity survive), but the files change. Any writer's open recovers it too.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
   WAL).
 - **Leftovers.** `forget` and `expire` also remove a `journal.pre-upgrade.db.partial` left by
