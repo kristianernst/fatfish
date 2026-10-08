@@ -967,6 +967,31 @@ fn expiry_that_deletes_records_drops_the_copy() {
     assert_eq!(count(&j, "observations"), 0);
 }
 
+#[test]
+fn expiry_that_deletes_only_gaps_drops_the_copy() {
+    // George's #147 probe: no record is due, but a coverage gap that ended 5 days ago is due
+    // on day 3 (gaps go 7 days after they end).
+    let f = Fixture::new();
+    legacy_rows(&f, &[30]);
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    let wall = format_utc(OffsetDateTime::now_utc() - Duration::days(5));
+    db.execute(
+        "INSERT INTO coverage_gaps VALUES('gap','d1',?1,?1,'paused','all',NULL)",
+        &[Param::Text(&wall)],
+    )
+    .unwrap();
+    drop(db);
+    let mut j = open_on(&f, 0).unwrap();
+    assert_eq!(copy_gaps(&f), Cell::Integer(1));
+    j.expire(&format_utc(OffsetDateTime::now_utc() + Duration::days(3)))
+        .unwrap();
+    assert_eq!(count(&j, "coverage_gaps"), 0);
+    assert_eq!(count(&j, "observations"), 1);
+    assert!(!copy(&f).exists());
+}
+
 /// A passphrase-form store (current format) with one observation per entry of `days`,
 /// each expiring that many days from now.
 fn legacy_rows(f: &Fixture, days: &[i64]) {
