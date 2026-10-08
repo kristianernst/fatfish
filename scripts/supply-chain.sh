@@ -25,10 +25,11 @@
 set -eu
 
 # Resolve a relative FATFISH_CARGO_TOOLS from the caller's cwd, before the cd.
+# ${PWD%/}: run from / gives /x, not //x.
 tools_dir="${FATFISH_CARGO_TOOLS:-}"
 case "$tools_dir" in
   "" | /*) ;;
-  *) tools_dir="$PWD/$tools_dir" ;;
+  *) tools_dir="${PWD%/}/$tools_dir" ;;
 esac
 cd "$(dirname "$0")/.."
 
