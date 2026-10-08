@@ -906,8 +906,8 @@ fn newer_format_refusal_writes_nothing() {
 
 /// WAL frames with no -shm (a killed writer whose index was removed): the snapshot view
 /// refuses it, so the format probe falls back to the main file alone (`open_main_file`) and
-/// still reads the format, and the open still recovers the journal. Neither returns
-/// journal_snapshot_unavailable.
+/// still reads a format, and the open still recovers the journal and gives the newer-format
+/// line. Neither returns journal_snapshot_unavailable.
 #[test]
 fn a_wal_without_its_index_is_still_probed_and_recovered() {
     let live = Home::new();
@@ -940,9 +940,12 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     );
     assert_eq!(code(preview), "journal_snapshot_unavailable");
     assert_eq!(journal_files(&previewed.paths), before);
-    // The probe falls back to the main file alone (immutable=1).
+    // The probe falls back to the main file alone (immutable=1, #149): it reads the format
+    // there, not the WAL's newer one, and writes nothing beside the journal.
+    let before = journal_files(&probed.paths);
     let probe = journal::stored_format(&probed.paths.journal, &probed.key());
-    assert_eq!(probe.as_deref(), Ok("4"));
+    assert_eq!(probe.as_deref(), Ok("3"));
+    assert_eq!(journal_files(&probed.paths), before);
     // The open recovers the WAL; the newer-format line still comes through.
     blocked_with_line(opened.open());
     assert!(!has(&opened.paths, "journal.db-wal") && !has(&opened.paths, "journal.db-shm"));
