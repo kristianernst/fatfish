@@ -538,10 +538,20 @@ impl VerifiedCipher {
 
     fn linked_pinned(pin: &Value) -> Result<Self, String> {
         let api = SqlCipher::linked();
-        if StorageProbe::inspect_loaded(&api, pin)?["storage_test_eligible"] != true {
-            return Err("sqlcipher_build_not_verified".into());
-        }
+        Self::verdict(&StorageProbe::inspect_loaded(&api, pin)?)?;
         Ok(Self { api })
+    }
+
+    /// An ineligible build reports its self-check step code when one failed, so a
+    /// key or provider-read failure is not collapsed into the generic code.
+    fn verdict(manifest: &Value) -> Result<(), String> {
+        if manifest["storage_test_eligible"] == true {
+            return Ok(());
+        }
+        Err(manifest["self_check_error"]
+            .as_str()
+            .unwrap_or("sqlcipher_build_not_verified")
+            .to_owned())
     }
 
     /// Raw-key form first. Only an HMAC/decrypt failure (SQLITE_NOTADB) may mean
@@ -552,7 +562,6 @@ impl VerifiedCipher {
         key: &[u8],
         readonly: bool,
     ) -> Result<Connection, String> {
-        let path = &canonical_parent(path);
         match self.open_as(path, key, readonly, true) {
             Err(reason) if reason == "sqlite_query_26" => self.open_as(path, key, readonly, false),
             opened => opened,
@@ -586,6 +595,16 @@ impl VerifiedCipher {
         })
     }
 
+    /// The main file alone, `immutable=1`: WAL frames are not read and nothing beside it is
+    /// written. For a format check when frames have no `-shm` (`open_snapshot` refuses).
+    pub(crate) fn open_main_file(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
+        let open = |raw| self.keyed(path, key, true, raw, Some("immutable=1"));
+        match open(true) {
+            Err(reason) if reason == "sqlite_query_26" => open(false),
+            opened => opened,
+        }
+    }
+
     pub(crate) fn open_as(
         &self,
         path: &Path,
@@ -607,6 +626,16 @@ impl VerifiedCipher {
         if key.len() != 32 {
             return Err("key_must_be_32_bytes".into());
         }
+        // SQLITE_OPEN_NOFOLLOW refuses a symlink in any path component (macOS
+        // /var -> /private/var holds every TMPDIR), so every open, snapshots included, goes
+        // through the canonical directory. The file name stays, so the store itself still
+        // can't be a link.
+        let path = &match (path.is_absolute(), path.parent(), path.file_name()) {
+            (true, Some(dir), Some(name)) => {
+                fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+            }
+            _ => path.to_path_buf(),
+        };
         if !path.is_absolute()
             || !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         {

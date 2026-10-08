@@ -890,7 +890,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
         ("journal_schema_version_blocked", Some(2))
     );
     let stored = stored_format_with(&f.cipher, &f.directory, f.key.as_ref()).unwrap();
-    // Read through the snapshot view (BRA-206): no -wal or -shm appears and no byte changes.
+    // Read-only through the snapshot: no -wal or -shm is created, nothing changes.
     assert_eq!(snapshot(&f.directory), before);
     assert_eq!(
         newer_format_line(&stored).as_deref(),
@@ -908,6 +908,48 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
 /// Guards against KDF stretching coming back. Wall-clock alone is flaky on a
 /// loaded debug host, so this pins the form (new stores refuse the passphrase
 /// form) and compares raw opens against one PBKDF2 open on the same host.
+/// `recover` (`fatfish init`) checks the format read-only first: a newer store with WAL
+/// frames is refused and `journal.db`, `-wal` and `-shm` stay byte-identical. With its index
+/// the format is read through the WAL (here it lives only there); without one, from the main
+/// file (here format 4 is checkpointed, and later frames follow).
+#[test]
+fn recover_refuses_a_newer_format_before_any_wal_write() {
+    for index in [true, false] {
+        let live = Fixture::new();
+        let j = live.create();
+        let newer = "UPDATE schema_meta SET value='4' WHERE key='schema_version'";
+        j.db.execute(newer, &[]).unwrap();
+        if !index {
+            assert!(checkpoint(&j.db).unwrap());
+            j.db.execute("CREATE TABLE filler(b BLOB NOT NULL)", &[])
+                .unwrap();
+        }
+        // The live files, copied while the writer holds them, as a killed writer leaves them.
+        let mut f = Fixture::new();
+        f.key = live.key.clone();
+        fs::create_dir(&f.directory).unwrap();
+        File::create(f.directory.join("writer.lock")).unwrap();
+        let names: &[&str] = if index {
+            &["journal.db", "journal.db-wal", "journal.db-shm"]
+        } else {
+            &["journal.db", "journal.db-wal"]
+        };
+        for name in names {
+            fs::copy(live.directory.join(name), f.directory.join(name)).unwrap();
+        }
+        drop(j);
+        let wal = fs::metadata(f.directory.join("journal.db-wal")).unwrap();
+        assert!(wal.len() > 0, "index={index}");
+        let before = snapshot(&f.directory);
+        assert_eq!(
+            recover(&f.directory, f.key.as_ref()).err().as_deref(),
+            Some("journal_schema_version_blocked"),
+            "index={index}"
+        );
+        assert_eq!(snapshot(&f.directory), before, "index={index}");
+    }
+}
+
 #[test]
 fn raw_key_opens_skip_kdf_stretching() {
     let f = Fixture::new();

@@ -56,15 +56,14 @@ impl StorageProbe {
         // last: a failed key call must leave an unknown provider (so the pin
         // fails closed), not a failed inspection. The database is in memory and
         // discarded; nothing reaches disk.
-        let keyed = api.key.is_some() && db.key(Self::random_key()?.as_slice(), true).is_ok();
-        let (provider, provider_version) = if keyed {
-            (
-                db.scalar_text("PRAGMA cipher_provider").unwrap_or_default(),
-                db.scalar_text("PRAGMA cipher_provider_version")
-                    .unwrap_or_default(),
+        let (provider, provider_version, self_check_error) = if api.key.is_some() {
+            Self::provider_reads(
+                db.key(Self::random_key()?.as_slice(), true),
+                || db.scalar_text("PRAGMA cipher_provider"),
+                || db.scalar_text("PRAGMA cipher_provider_version"),
             )
         } else {
-            (String::new(), String::new())
+            (String::new(), String::new(), None)
         };
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         let source_pinned = pin["sqlite_source_id"].as_str() == Some(source.as_str())
@@ -76,6 +75,7 @@ impl StorageProbe {
         } else {
             "other"
         };
+        // An empty provider from a read that succeeded is a pin miss (generic code), not a step.
         let pinned =
             source_pinned && pin["linked"]["crypto"][host].as_str() == Some(provider.as_str());
         let encryption_present = !cipher.is_empty() && api.key.is_some();
@@ -89,8 +89,31 @@ impl StorageProbe {
             "crypto_provider":provider,"crypto_provider_version":provider_version,"sqlite_version":sqlite,
             "sqlite_source_id":source,"compile_options":options,"missing_compile_options":missing,
             "encryption_present":encryption_present,"build_pinned":pinned,"storage_test_eligible":eligible,
-            "capture_enabled":false,"disk_database_opened":false}),
+            "self_check_error":self_check_error,"capture_enabled":false,"disk_database_opened":false}),
         )
+    }
+
+    /// The self-check key call and provider reads, in order. A failure leaves the
+    /// provider unknown (so the pin fails closed) and names the failed step: the key
+    /// call's own error code after `selfcheck_`, or a read's after `selfcheck_provider_`
+    /// or `selfcheck_provider_version_`. Only codes from a SQLite return carry its
+    /// status (`selfcheck_key_status_21`, `selfcheck_provider_sqlite_query_1`); shape
+    /// and limit failures such as `_scalar_shape`, `_unexpected_blob` or `_sql_limit`
+    /// carry none. Never key material.
+    fn provider_reads(
+        keyed: Result<(), String>,
+        provider: impl FnOnce() -> Result<String, String>,
+        version: impl FnOnce() -> Result<String, String>,
+    ) -> (String, String, Option<String>) {
+        let reads = keyed.map_err(|e| format!("selfcheck_{e}")).and_then(|()| {
+            let provider = provider().map_err(|e| format!("selfcheck_provider_{e}"))?;
+            let version = version().map_err(|e| format!("selfcheck_provider_version_{e}"))?;
+            Ok((provider, version))
+        });
+        match reads {
+            Ok((provider, version)) => (provider, version, None),
+            Err(code) => (String::new(), String::new(), Some(code)),
+        }
     }
 
     /// Cipher round trip under a key that exists only for this process.
@@ -111,7 +134,10 @@ impl StorageProbe {
         let manifest = Self::inspect_linked()?;
         crate::Report::emit(manifest.clone());
         if manifest["storage_test_eligible"] != true {
-            return Err("unverified_sqlcipher_build_no_store_opened".into());
+            return Err(manifest["self_check_error"]
+                .as_str()
+                .unwrap_or("unverified_sqlcipher_build_no_store_opened")
+                .to_owned());
         }
         let directory = Path::new(directory);
         if !directory.is_absolute() {

@@ -12,7 +12,7 @@ cargo run --locked -- fixtures
 sh scripts/check.sh
 ```
 
-Rust 1.91.1 is pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (with rustfmt and Clippy), which rustup selects automatically. The original M1.0 machine had that compiler only under the `stable` toolchain name; on such a machine use `RUSTUP_TOOLCHAIN=stable` after confirming `rustc +stable --version` is exactly 1.91.1. Dependencies are pinned by `Cargo.lock`. `CARGO_NET_OFFLINE=true` works with the already populated Cargo cache. `sh scripts/check.sh` requires `python3` (the SQLCipher test build, `scripts/sp03_evidence.py` and `scripts/linux_fake_lane_reports.py`).
+Rust 1.91.1 is pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (with rustfmt and Clippy), which rustup selects automatically. The original M1.0 machine had that compiler only under the `stable` toolchain name; on such a machine use `RUSTUP_TOOLCHAIN=stable` after confirming `rustc +stable --version` is exactly 1.91.1. Dependencies are pinned by `Cargo.lock`. `CARGO_NET_OFFLINE=true` works with the already populated Cargo cache. `sh scripts/check.sh` requires `python3` (`scripts/sp03_evidence.py` and `scripts/linux_fake_lane_reports.py`); its tests use the statically linked SQLCipher in-process, with no separate SQLCipher test build (BRA-170).
 
 `fixtures` reports 13 synthetic session transitions, eight geometry cases, and A→B→A rejection. Tests include a late worker released only after the block acknowledgment. These are ordering and geometry experiments, **not observations of OS lock or capture behavior**.
 
@@ -72,9 +72,18 @@ The signed-app private access group (`3UB628Z9X5.org.fatfish.m1.probe`) and enti
 
 ```sh
 cargo run --locked -- sqlcipher-linked
+sh scripts/vendor-sqlcipher.sh --check
 ```
 
-> Since BRA-169 SQLCipher is statically linked from the vendored, hash-pinned amalgamation. The dlopen loader, `sqlcipher-inspect <library>`, the per-platform artifact pins and `scripts/build-sqlcipher.sh` are gone. The two paragraphs below are historical.
+Linked SQLCipher (BRA-166 PR1a/1b, BRA-169): the amalgamation is vendored and
+statically linked. See [`vendor/sqlcipher-4.19.0/PROVENANCE.md`](../../vendor/sqlcipher-4.19.0/PROVENANCE.md)
+and [`build.rs`](../../build.rs). The dlopen loader, per-platform artifact pins and
+`scripts/build-sqlcipher.sh` are gone; restore the old recipe with
+`git show c252deb4:scripts/build-sqlcipher.sh`.
+
+> **Historical (pre-BRA-169):** the two paragraphs below describe the dlopen pin gate
+> (`sqlcipher-inspect <library>`, per-platform artifact hashes, and
+> `scripts/build-sqlcipher.sh`). They are not current practice.
 
 Inspection loads only the explicit local library and opens an in-memory connection, keyed with throwaway OS randomness so the codec reports its provider. It reports the artifact hash, cipher/SQLite version, SQLite source ID, compile options and the runtime crypto provider and version. Nothing reaches disk. A dylib in Apple's shared cache may have no standalone file/hash; it cannot pass the pin gate. The library is executable code and must come from the owner's trusted build, never captured content.
 
@@ -91,9 +100,15 @@ Its key is 32 bytes of OS randomness held in process memory only. That exercises
 Only after the pin gate passes, with the Keychain-backed key on macOS:
 
 ```sh
-"$probe" storage-create /absolute/path/libsqlcipher.dylib /absolute/new/fixture-directory
-"$probe" storage-reopen /absolute/path/libsqlcipher.dylib /absolute/existing/fixture-directory
+"$probe" storage-create "" /absolute/new/fixture-directory
+"$probe" storage-reopen "" /absolute/existing/fixture-directory
 ```
+
+> **Linked build:** the first argument is the old dlopen library path. Under the
+> linked SQLCipher backend the C ABI keeps the parameter for the Swift harness but
+> **refuses** a non-empty path with exit 64 (`LIBRARY_REFUSED` in `src/lib.rs`); pass `""`. Prefer
+> `cargo run --locked -- sqlcipher-linked` and the vendor check / PROVENANCE /
+> `build.rs` pointers above instead of building a standalone dylib.
 
 The parent of the new directory must exist. Creation uses exclusive directory/file creation and restrictive modes; reopen never creates a missing file. This is one synthetic database with a fixed canary and FTS row, not the journal migration. The probe tests memory temp storage, secure-delete, FTS5, WAL, correct-key read, wrong-key and missing-key `SQLITE_NOTADB`, unchanged database hash on wrong-key failure, and correct-key reopen. It scans only its own DB/WAL/SHM/journal, for the synthetic marker and for SQLite's plaintext file header. It does not scan unrelated filesystem content. Full temp-file monitoring, signing changes, crash/reboot and physical lock remain unrun gates. Any failure leaves the existing fixture intact; it never resets or falls back to plaintext. Exit 2 means blocked; exit 0 for a fixture result never marks a release gate passed.
 

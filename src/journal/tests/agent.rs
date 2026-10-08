@@ -232,3 +232,30 @@ fn failed_migration_rolls_back_and_unknown_versions_fail_closed() {
         assert!(before == files(&f.directory), "{version}");
     }
 }
+
+/// BRA-187: the read commands read a format-2 journal at its stored format and key form,
+/// gaps included (no feeder), and write nothing: no upgrade, no rekey, no -wal or -shm.
+#[test]
+fn format_2_journal_reads_read_only() {
+    let (f, db) = format_2();
+    let gap = "INSERT INTO coverage_gaps VALUES('gap','d1',?1,?1,'paused','all')";
+    db.execute(gap, &[Param::Text(LATER)]).unwrap();
+    drop(db);
+    let before = files(&f.directory);
+    let clock = Box::new(ManualClock::new(1_791_446_400_000_000_000)); // 2026-10-08
+    let journal = Journal::open_read(&f.directory, f.key.as_ref(), clock).unwrap();
+    let gaps = journal.gaps().unwrap();
+    assert!(!gaps.is_empty() && gaps.iter().all(|gap| gap.feeder.is_none()));
+    let mut records = 0;
+    for workspace in journal.workspaces().unwrap() {
+        let workspace = WorkspaceId::parse(&workspace).unwrap();
+        records += journal.timeline(&workspace, 10).unwrap().len();
+    }
+    assert_eq!(records, 1);
+    drop(journal);
+    assert!(files(&f.directory) == before);
+    assert_eq!(
+        raw(&f).scalar(VERSION, &[]).unwrap(),
+        Cell::Text("2".into())
+    );
+}

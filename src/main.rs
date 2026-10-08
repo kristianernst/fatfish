@@ -12,10 +12,16 @@ impl Cli {
             [cmd] if cmd == "fixtures" => Report::emit(FixtureRunner::run()?),
             [cmd] if cmd == "sqlcipher-linked" => {
                 let result = StorageProbe::inspect_linked()?;
-                let blocked = result["storage_test_eligible"] != true;
+                // A failed self-check step names itself; otherwise the generic code.
+                let blocked = (result["storage_test_eligible"] != true).then(|| {
+                    result["self_check_error"]
+                        .as_str()
+                        .unwrap_or("sqlcipher_build_not_verified")
+                        .to_owned()
+                });
                 Report::emit(result);
-                if blocked {
-                    return Err("sqlcipher_build_not_verified".into());
+                if let Some(reason) = blocked {
+                    return Err(reason);
                 }
             }
             [cmd, directory] if cmd == "sqlcipher-exercise" => {

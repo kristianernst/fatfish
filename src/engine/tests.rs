@@ -1,9 +1,13 @@
 use super::*;
 use crate::policy::clock::ManualClock;
 use crate::runtime::sink::Item;
-use crate::storage::VerifiedCipher;
 use crate::storage::host::{TempDir, random_uuid};
+use crate::storage::{Cell, VerifiedCipher};
 use std::os::unix::fs::{PermissionsExt, symlink};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+/// PR3b (BRA-187): context, status and the read path.
+mod reads;
 
 /// 2026-10-01T00:00:00Z in Unix nanoseconds.
 const OCT_1: u64 = 1_790_812_800_000_000_000;
@@ -17,20 +21,28 @@ struct Home {
 
 impl Home {
     fn new() -> Self {
+        Self::at(OCT_1)
+    }
+    /// The clock starts at `wall_ns`.
+    fn at(wall_ns: u64) -> Self {
         let dir = std::env::temp_dir().join(format!("fatfish-engine-{}", random_uuid().unwrap()));
         Self {
             paths: Paths::under(&dir).unwrap(),
             _dir: TempDir(dir),
-            clock: Rc::new(ManualClock::new(OCT_1)),
+            clock: Rc::new(ManualClock::new(wall_ns)),
         }
+    }
+    /// Moves the clock forward to an RFC 3339 time.
+    fn set(&self, at: &str) {
+        self.clock.advance(unix_ns(at) - self.clock.wall_ns());
     }
     fn clock(&self) -> Rc<dyn WallClock> {
         self.clock.clone()
     }
     fn init(&self) -> Engine {
-        let (engine, init) = Engine::init(&self.paths, self.clock(), Duration::ZERO).unwrap();
+        let init = Engine::init(&self.paths, self.clock(), Duration::ZERO).unwrap();
         assert!(matches!(init, Init::Created));
-        engine
+        self.open().unwrap()
     }
     fn open(&self) -> Result<Engine, Error> {
         Engine::open(&self.paths, self.clock(), Duration::ZERO)
@@ -38,6 +50,20 @@ impl Home {
     fn key(&self) -> Vec<u8> {
         fs::read(&self.paths.key).unwrap()
     }
+}
+
+fn unix_ns(at: &str) -> u64 {
+    let at = OffsetDateTime::parse(at, &Rfc3339).unwrap();
+    u64::try_from(at.unix_timestamp_nanos()).unwrap()
+}
+
+/// A forget that left any pre-upgrade copy alone.
+fn gone(items: u64, gaps: u64) -> Result<Forgot, Error> {
+    Ok(Forgot {
+        items,
+        gaps,
+        copy_deleted: false,
+    })
 }
 
 fn code<T>(result: Result<T, Error>) -> &'static str {
@@ -78,32 +104,35 @@ fn init_ingest_search_forget_round_trip() {
         (recent.len(), recent[0].feeder, &recent[0].reference),
         (2, Feeder::Note, &None)
     );
-    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok((1, 0)));
+    assert_eq!(engine.forget(&Selector::Id(id.clone())), gone(1, 0));
     assert!(
         engine
             .search("footer canary", &Query::default())
             .unwrap()
             .is_empty()
     );
-    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok((0, 0)));
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), Ok((1, 0)));
+    assert_eq!(engine.forget(&Selector::Id(id.clone())), gone(0, 0));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), gone(1, 0));
     assert!(matches!(engine.ingest(input).unwrap()[0], Status::Ok(_)));
-    assert_eq!(engine.forget(&Selector::All), Ok((2, 0)));
+    assert_eq!(engine.forget(&Selector::All), gone(2, 0));
 }
 
 #[test]
 fn init_creates_once_then_only_opens() {
     let home = Home::new();
     let mut engine = home.init();
-    assert_eq!(engine.forget(&Selector::All), Ok((0, 0)));
+    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
     drop(engine);
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(
         (mode(&home.paths.key), mode(&home.paths.journal)),
         (0o600, 0o700)
     );
-    let (_, init) = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
-    assert!(matches!(init, Init::AlreadyInitialized));
+    let init = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    assert!(matches!(
+        init,
+        Init::AlreadyInitialized { recovered: false }
+    ));
 }
 
 #[test]
@@ -156,10 +185,10 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
     assert!(matches!(outcome, CaptureOutcome::Accepted(_)));
     // Forgetting the feeder cancels the capture in flight, which leaves a coverage gap; the
     // next line stored writes it.
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), Ok((0, 0)));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
     let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
     assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), Ok((1, 0)));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), gone(1, 0));
     drop(engine);
     // Only the gap is left: the dry run counts it and, once a copy exists, names the copy.
     let dry = || {
@@ -172,9 +201,63 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
     fs::write(&copy, b"copy").unwrap();
     assert_eq!(dry(), (0, 1, true));
     let mut engine = home.open().unwrap();
-    assert_eq!(engine.forget(&Selector::All), Ok((0, 1)));
+    assert_eq!(
+        engine.forget(&Selector::All),
+        Ok(Forgot {
+            copy_deleted: true,
+            ..gone(0, 1).unwrap()
+        })
+    );
     assert!(!copy.exists());
-    assert_eq!(engine.forget(&Selector::All), Ok((0, 0)));
+    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
+}
+
+/// George's #149 gate: `copy_deleted` is true exactly when this engine deleted the copy, by its
+/// open's expiry or by the forget, judged under the writer lock, and reported once.
+#[test]
+fn forget_reports_the_copy_only_when_this_engine_deleted_it() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
+    drop(engine);
+    let copy = home.paths.journal.join("journal.pre-upgrade.db");
+    // A copy written `days` before the clock's now.
+    let plant = |days: u64| {
+        fs::write(&copy, b"copy").unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_nanos(OCT_1 - days * 24 * HOUR);
+        let file = fs::File::options().write(true).open(&copy).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    let deleted = |items, gaps| {
+        Ok(Forgot {
+            copy_deleted: true,
+            ..gone(items, gaps).unwrap()
+        })
+    };
+    // No copy, nothing to report.
+    let mut engine = home.open().unwrap();
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
+    drop(engine);
+    // A copy in its window stays through a forget that matches nothing and goes with one that
+    // matches, reported by that forget only.
+    plant(1);
+    let mut engine = home.open().unwrap();
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
+    assert!(copy.exists());
+    assert_eq!(
+        engine.forget(&Selector::Feeder(Feeder::Note)),
+        deleted(1, 0)
+    );
+    assert!(!copy.exists());
+    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
+    drop(engine);
+    // A copy past its window goes with the open's expiry: the forget, matching nothing, says so.
+    plant(8);
+    let mut engine = home.open().unwrap();
+    assert!(!copy.exists());
+    assert_eq!(engine.forget(&Selector::All), deleted(0, 0));
+    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
 }
 
 #[test]
@@ -262,6 +345,11 @@ fn a_newer_or_foreign_journal_is_refused() {
         newer.newer_format.as_deref(),
         Some("Journal format 4 is newer than this build. Upgrade fatfish")
     );
+    let read = Reader::open(&home.paths, home.clock(), Duration::ZERO);
+    assert_eq!(
+        read.err().map(|e| (e.code, e.newer_format)),
+        Some((newer.code, newer.newer_format))
+    );
 
     let home = Home::new();
     drop(home.init());
@@ -281,6 +369,8 @@ fn a_newer_or_foreign_journal_is_refused() {
         .unwrap();
     drop(journal);
     assert_eq!(code(home.open()), "workspace_mismatch");
+    let read = Reader::open(&home.paths, home.clock(), Duration::ZERO);
+    assert_eq!(code(read), "workspace_mismatch");
 }
 
 #[test]
@@ -459,7 +549,7 @@ fn reads_filter_and_refuse_out_of_range_values() {
 fn every_code_has_its_exit_and_anything_else_is_internal() {
     assert_eq!(
         [INGEST, BLOCKED, OTHER].map(|list| codes(list).count()),
-        [10, 15, 3]
+        [10, 16, 3]
     );
     let exits = codes(INGEST)
         .map(|c| (c, 1))
@@ -472,7 +562,8 @@ fn every_code_has_its_exit_and_anything_else_is_internal() {
     for (code, exit) in exits.chain(other) {
         let error = Error::of(code);
         assert_eq!((error.code, error.exit_code()), (code, exit));
-        assert_eq!(error.retryable(), exit == 3);
+        let recover = code == "journal_snapshot_unavailable";
+        assert_eq!(error.retryable(), exit == 3 || recover, "{code}");
         if let Some(journal) = journal::exit_code(code) {
             assert_eq!(journal, exit);
         }
@@ -814,8 +905,8 @@ fn newer_format_refusal_writes_nothing() {
 }
 
 /// WAL frames with no -shm (a killed writer whose index was removed): the snapshot view
-/// refuses it, so the format probe falls back to the plain read-only open and still reads
-/// the format, and the open still recovers the journal. Neither returns
+/// refuses it, so the format probe falls back to the main file alone (`open_main_file`) and
+/// still reads the format, and the open still recovers the journal. Neither returns
 /// journal_snapshot_unavailable.
 #[test]
 fn a_wal_without_its_index_is_still_probed_and_recovered() {
@@ -849,7 +940,7 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     );
     assert_eq!(code(preview), "journal_snapshot_unavailable");
     assert_eq!(journal_files(&previewed.paths), before);
-    // The probe falls back. That open may leave -wal/-shm, as the probe always did.
+    // The probe falls back to the main file alone (immutable=1).
     let probe = journal::stored_format(&probed.paths.journal, &probed.key());
     assert_eq!(probe.as_deref(), Ok("4"));
     // The open recovers the WAL; the newer-format line still comes through.
@@ -872,12 +963,12 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     );
     let mut engine = home.open().unwrap();
     assert_eq!(engine.recent(&Query::default()).unwrap().len(), 1);
-    assert_eq!(engine.forget(&Selector::All), Ok((1, 0)));
+    assert_eq!(engine.forget(&Selector::All), gone(1, 0));
 }
 
 /// A snapshot error other than journal_snapshot_unavailable must stay fail-closed: the probe
-/// must not fall back to the plain read-only open (which would create -wal/-shm). Kills the
-/// "fallback on any error" mutation of the BRA-206 match arm.
+/// must not fall back to the main-file open. Kills the "fallback on any error" mutation of
+/// the BRA-206 match arm.
 #[test]
 fn a_non_unavailable_snapshot_error_does_not_fall_back() {
     let home = newer_home();

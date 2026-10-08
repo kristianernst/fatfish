@@ -19,16 +19,7 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
         .iter()
         .map(|hit| {
             let at = OffsetDateTime::parse(&hit.at, &Rfc3339).map(local);
-            let time = at.map_or_else(
-                |_| "-".into(),
-                |at| {
-                    let clock = format!("{:02}:{:02}", at.hour(), at.minute());
-                    match at.date() == today {
-                        true => clock,
-                        false => format!("{:.3} {} {clock}", at.month().to_string(), at.day()),
-                    }
-                },
-            );
+            let time = at.map_or_else(|_| "-".into(), |at| when(at, at.date() == today));
             let feeder = match hit.feeder {
                 Feeder::Git => "git",
                 Feeder::Note => "note",
@@ -60,6 +51,15 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
             (head + &body).trim_end().to_owned()
         })
         .collect()
+}
+
+/// A local time as `14:02` when it is today, else `Oct 7 14:02` (v1.3).
+pub fn when(at: OffsetDateTime, today: bool) -> String {
+    let clock = format!("{:02}:{:02}", at.hour(), at.minute());
+    match today {
+        true => clock,
+        false => format!("{:.3} {} {clock}", at.month().to_string(), at.day()),
+    }
 }
 
 /// An RFC 3339 time as its local day, like `Oct 7`; `-` if it doesn't parse.
@@ -101,16 +101,33 @@ pub fn preview(preview: &Preview, offset: &dyn Fn(i64) -> UtcOffset) -> Vec<Stri
     lines
 }
 
+/// The real forget's copy line, the past tense of the dry run's "Would also delete the
+/// pre-upgrade copy" (CLI copy v1.11).
+pub const COPY_DELETED: &str = "Also deleted the pre-upgrade copy.";
+
 /// A real forget on a terminal: what it deleted (only `--all` deletes
-/// coverage gaps), then the leftovers note if it deleted anything.
-pub fn forgot(items: u64, gaps: u64) -> String {
-    let forgot = match (items, gaps) {
-        (0, 0) => return "Nothing matched, nothing forgotten.".to_owned(),
-        (_, 0) => some(items, "item"),
-        (0, _) => some(gaps, "coverage gap"),
-        _ => format!("{} and {}", some(items, "item"), some(gaps, "coverage gap")),
-    };
-    format!("Forgot {forgot}.\n{}", crate::copy::LEFTOVERS)
+/// coverage gaps), the copy line when the pre-upgrade copy went (with a match,
+/// or by the open's expiry when nothing matched, as the dry run predicts), then
+/// the leftovers note after any forget that deleted something, the copy alone
+/// included (George, 2026-10-08; CLI copy v1.12).
+pub fn forgot(items: u64, gaps: u64, copy_deleted: bool) -> String {
+    let mut lines = vec![match (items, gaps) {
+        (0, 0) => "Nothing matched, nothing forgotten.".to_owned(),
+        (_, 0) => format!("Forgot {}.", some(items, "item")),
+        (0, _) => format!("Forgot {}.", some(gaps, "coverage gap")),
+        _ => format!(
+            "Forgot {} and {}.",
+            some(items, "item"),
+            some(gaps, "coverage gap")
+        ),
+    }];
+    if copy_deleted {
+        lines.push(COPY_DELETED.to_owned());
+    }
+    if items > 0 || gaps > 0 || copy_deleted {
+        lines.push(crate::copy::LEFTOVERS.to_owned());
+    }
+    lines.join("\n")
 }
 
 fn some(n: u64, what: &str) -> String {
@@ -292,14 +309,23 @@ mod tests {
     #[test]
     fn forgot_lines() {
         let leftovers = |line: &str| format!("{line}\n{}", crate::copy::LEFTOVERS);
-        assert_eq!(forgot(0, 0), "Nothing matched, nothing forgotten.");
-        assert_eq!(forgot(1, 0), leftovers("Forgot 1 item."));
-        assert_eq!(forgot(2, 0), leftovers("Forgot 2 items."));
-        assert_eq!(forgot(0, 1), leftovers("Forgot 1 coverage gap."));
-        assert_eq!(forgot(0, 3), leftovers("Forgot 3 coverage gaps."));
+        assert_eq!(forgot(0, 0, false), "Nothing matched, nothing forgotten.");
+        assert_eq!(forgot(1, 0, false), leftovers("Forgot 1 item."));
+        assert_eq!(forgot(2, 0, false), leftovers("Forgot 2 items."));
+        assert_eq!(forgot(0, 1, false), leftovers("Forgot 1 coverage gap."));
+        assert_eq!(forgot(0, 3, false), leftovers("Forgot 3 coverage gaps."));
         assert_eq!(
-            forgot(2, 1),
+            forgot(2, 1, false),
             leftovers("Forgot 2 items and 1 coverage gap.")
+        );
+        // The copy alone went: the leftovers note too (George, 2026-10-08).
+        assert_eq!(
+            forgot(0, 0, true),
+            leftovers("Nothing matched, nothing forgotten.\nAlso deleted the pre-upgrade copy.")
+        );
+        assert_eq!(
+            forgot(1, 0, true),
+            leftovers("Forgot 1 item.\nAlso deleted the pre-upgrade copy.")
         );
     }
 

@@ -102,8 +102,30 @@ pub unsafe extern "C" fn ff_check_pixels(
     window::WindowProbe::pixels_match(rgba, width, height, source)
 }
 
-/// `library` stays in the C ABI for the Swift harness but is ignored: SQLCipher is
-/// linked into this crate. It is still decoded so a malformed caller fails closed.
+/// Exit code for a refused `library` argument (EX_USAGE).
+const LIBRARY_REFUSED: i32 = 64;
+
+/// `library` stays in the C ABI so the Swift probe links unchanged, but SQLCipher
+/// is linked into this crate. A non-empty path is refused instead of ignored, so
+/// no fail-closed harness case can pass on an ignored input. Callers pass "".
+/// Null is left to each function's own null check.
+///
+/// # Safety
+/// A non-null `library` is a live NUL-terminated string for this call.
+unsafe fn library_refused(library: *const std::ffi::c_char) -> bool {
+    // SAFETY: non-null and NUL-terminated per the ABI; only the first byte is read.
+    !library.is_null() && unsafe { *library } != 0
+}
+
+fn refuse_library() -> i32 {
+    Report::emit(json!({"spike":"SP-03","status":"BLOCKED",
+        "reason":"library_argument_unsupported","capture_enabled":false,
+        "disk_database_opened":false,"reset_attempted":false}));
+    LIBRARY_REFUSED
+}
+
+/// `library` must be empty (see `library_refused`); it is decoded with the other
+/// paths so a malformed caller fails closed.
 unsafe fn decode_paths_and_key<'a>(
     library: *const std::ffi::c_char,
     directory: *const std::ffi::c_char,
@@ -137,6 +159,10 @@ pub unsafe extern "C" fn ff_storage_probe(
     if library.is_null() || directory.is_null() || key.is_null() {
         return 2;
     }
+    // SAFETY: non-null, NUL-terminated per this function's contract.
+    if unsafe { library_refused(library) } {
+        return refuse_library();
+    }
     // SAFETY: valid strings and key buffer are guaranteed by the native caller.
     let result = unsafe { decode_paths_and_key(library, directory, key) }
         .and_then(|(_, directory, key)| storage::StorageProbe::exercise(directory, key, create));
@@ -153,12 +179,17 @@ pub unsafe extern "C" fn ff_storage_probe(
     }
 }
 
-/// Inspects the linked SQLCipher. `library` is kept for the C ABI and ignored.
+/// Inspects the linked SQLCipher. `library` must be null or empty; a non-empty
+/// path is refused with `LIBRARY_REFUSED`, never inspected.
 ///
 /// # Safety
-/// Never dereferences `library`.
+/// A non-null `library` is a live NUL-terminated string; only its first byte is read.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ff_sqlcipher_inspect(_library: *const std::ffi::c_char) -> i32 {
+pub unsafe extern "C" fn ff_sqlcipher_inspect(library: *const std::ffi::c_char) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    if unsafe { library_refused(library) } {
+        return refuse_library();
+    }
     let result = storage::StorageProbe::inspect_linked();
     match result {
         Ok(report) => {
@@ -186,6 +217,10 @@ pub unsafe extern "C" fn ff_journal_probe(
 ) -> i32 {
     if library.is_null() || directory.is_null() || key.is_null() {
         return 2;
+    }
+    // SAFETY: non-null, NUL-terminated per this function's contract.
+    if unsafe { library_refused(library) } {
+        return refuse_library();
     }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
     let result =
@@ -232,6 +267,10 @@ pub unsafe extern "C" fn ff_journal_hold_open(
 ) -> i32 {
     if library.is_null() || directory.is_null() || key.is_null() {
         return 2;
+    }
+    // SAFETY: non-null, NUL-terminated per this function's contract.
+    if unsafe { library_refused(library) } {
+        return refuse_library();
     }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
     let result = unsafe { decode_paths_and_key(library, directory, key) }
@@ -281,6 +320,14 @@ pub unsafe extern "C" fn ff_owner_ax_open(
     token: *const std::ffi::c_char,
     seconds: u64,
 ) -> i32 {
+    // Refuse before decoding the token so a bad token cannot mask the refusal.
+    if library.is_null() || directory.is_null() || key.is_null() {
+        return 2;
+    }
+    // SAFETY: non-null, NUL-terminated per this function's contract.
+    if unsafe { library_refused(library) } {
+        return refuse_library();
+    }
     // SAFETY: the native caller owns the token for this synchronous call.
     let Ok(config) = (unsafe { owner_ax_config(pid, start_ns, token, seconds) }) else {
         return 2;
@@ -379,6 +426,10 @@ unsafe fn owner_open(
     if library.is_null() || directory.is_null() || key.is_null() {
         return 2;
     }
+    // SAFETY: non-null, NUL-terminated per this function's contract.
+    if unsafe { library_refused(library) } {
+        return refuse_library();
+    }
     // SAFETY: valid borrowed strings and 32-byte key are guaranteed by the caller.
     let result =
         unsafe { decode_paths_and_key(library, directory, key) }.and_then(|(_, directory, key)| {
@@ -453,4 +504,112 @@ pub unsafe extern "C" fn ff_owner_view(buf: *mut u8, cap: usize) -> i32 {
         }
         bytes.len() as i32
     })
+}
+
+#[cfg(test)]
+mod library_abi_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    fn new_directory(name: &str) -> (std::path::PathBuf, CString) {
+        let directory = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("fatfish-library-abi-{name}-{}", std::process::id()));
+        assert!(!directory.exists());
+        let path = CString::new(directory.to_str().unwrap()).unwrap();
+        (directory, path)
+    }
+
+    #[test]
+    fn nonempty_library_is_refused_before_any_store_is_touched() {
+        let system = CString::new("/usr/lib/libsqlite3.dylib").unwrap();
+        let key = [70u8; 32];
+        // SAFETY: every path and the synthetic key are live for each call.
+        unsafe {
+            assert_eq!(ff_sqlcipher_inspect(system.as_ptr()), LIBRARY_REFUSED);
+            for (name, open) in [
+                (
+                    "storage",
+                    ff_storage_probe as unsafe extern "C" fn(_, _, _, _) -> i32,
+                ),
+                ("journal", ff_journal_probe),
+                ("owner", ff_owner_open),
+            ] {
+                let (directory, path) = new_directory(name);
+                assert_eq!(
+                    open(system.as_ptr(), path.as_ptr(), key.as_ptr(), true),
+                    LIBRARY_REFUSED,
+                    "{name}"
+                );
+                assert!(!directory.exists(), "{name} touched the store");
+            }
+            let (directory, path) = new_directory("hold");
+            assert_eq!(
+                ff_journal_hold_open(system.as_ptr(), path.as_ptr(), key.as_ptr()),
+                LIBRARY_REFUSED
+            );
+            assert!(!directory.exists());
+        }
+        assert!(OWNER.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn nonempty_library_is_refused_before_the_ax_token_is_decoded() {
+        let system = CString::new("/usr/lib/libsqlite3.dylib").unwrap();
+        let empty = CString::new("").unwrap();
+        let bad_token = CString::new("").unwrap();
+        let key = [71u8; 32];
+        let (directory, path) = new_directory("owner-ax");
+        // SAFETY: every string and the synthetic key are live for each call;
+        // the null token is never dereferenced.
+        unsafe {
+            for token in [bad_token.as_ptr(), std::ptr::null()] {
+                assert_eq!(
+                    ff_owner_ax_open(
+                        system.as_ptr(),
+                        path.as_ptr(),
+                        key.as_ptr(),
+                        true,
+                        0,
+                        0,
+                        token,
+                        0
+                    ),
+                    LIBRARY_REFUSED
+                );
+                // The same bad token with an empty library still fails on the token.
+                assert_eq!(
+                    ff_owner_ax_open(
+                        empty.as_ptr(),
+                        path.as_ptr(),
+                        key.as_ptr(),
+                        true,
+                        0,
+                        0,
+                        token,
+                        0
+                    ),
+                    2
+                );
+            }
+        }
+        assert!(!directory.exists());
+        assert!(OWNER.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn empty_or_null_library_uses_the_linked_build() {
+        let empty = CString::new("").unwrap();
+        // SAFETY: the empty string is live; null is never dereferenced.
+        unsafe {
+            assert_eq!(ff_sqlcipher_inspect(empty.as_ptr()), 0);
+            assert_eq!(ff_sqlcipher_inspect(std::ptr::null()), 0);
+        }
+        let (directory, path) = new_directory("storage-empty");
+        let _cleanup = storage::host::TempDir(directory.clone());
+        // SAFETY: the paths and the synthetic key are live for this call.
+        let status =
+            unsafe { ff_storage_probe(empty.as_ptr(), path.as_ptr(), [71u8; 32].as_ptr(), true) };
+        assert_eq!(status, 0);
+    }
 }

@@ -13,7 +13,7 @@ mod write;
 
 pub use keyed_probe::{exercise as keyed_probe, hold_close, hold_open, hold_sample};
 pub use model::{
-    Acceptance, Filter, Forget, Inspection, JournalSubmission, Outcome, Payload, Record,
+    Acceptance, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload, Record,
 };
 pub use probe::exercise;
 pub use read::snippet;
@@ -69,6 +69,9 @@ pub struct Journal {
     maintenance_failed: bool,
     write_failed: u64,
     clock: Option<Box<dyn WallClock>>,
+    /// Whether a pre-upgrade copy was there when this handle took the writer lock, then at its
+    /// last `pre_upgrade_copy_dropped`.
+    copy_seen: bool,
     #[cfg(test)]
     fault: Option<Fault>,
 }
@@ -137,6 +140,9 @@ impl Journal {
         let lock = WriterLock::take(&directory, create)?;
         #[cfg(test)]
         tests::inherit_writer_lock(&lock.0);
+        // Under the lock, before this open's upgrade or expiry can drop it: no other writer can
+        // delete the copy from here on, so a copy gone later went by this handle's hand.
+        let copy_seen = fs::symlink_metadata(directory.join("journal.pre-upgrade.db")).is_ok();
         if !create {
             refuse_plaintext_journal(&path)?;
         }
@@ -180,14 +186,76 @@ impl Journal {
             owner
         };
         runtime::stored_pause(&db)?;
-        let digest_key = derive_key(key, b"fatfish/journal/payload-digest/v1");
-        let submission_key = derive_key(key, b"fatfish/agents/submission/v1");
-        let mut journal = Self {
+        let mut journal = Self::assemble(db, directory, lock, key, owner_principal_id, clock);
+        journal.copy_seen = copy_seen;
+        if journal.expire(&now).is_err() {
+            // Authentication/version checks already succeeded. Keep recovery and
+            // deletion available even when storage cannot complete maintenance.
+            journal.paused = true;
+            journal.write_failed += 1;
+        }
+        Ok(journal)
+    }
+
+    /// For the read commands (BRA-187): the store as `forget --dry-run` reads it, under the
+    /// writer lock and through a read-only connection, so nothing is registered, resumed,
+    /// checkpointed, recovered or upgraded; an older format is read at its stored format. Rows
+    /// due to expire still go first (privacy before a byte-identical store): expiry alone runs,
+    /// with its copy-drop rule, and if it fails the reads leave due rows out themselves. WAL
+    /// frames without their index are refused (`journal_snapshot_unavailable`); `recover`
+    /// (`fatfish init`) fixes that.
+    pub fn open_read(
+        directory: &Path,
+        key: &[u8],
+        clock: Box<dyn WallClock>,
+    ) -> Result<Self, String> {
+        let cipher = VerifiedCipher::linked()?;
+        let Snapshot {
+            mut db,
+            directory,
+            clock,
+            _lock,
+        } = Snapshot::open_with(&cipher, directory, key, clock)?;
+        let now = canonical(&wall_utc(clock.wall_ns()))?;
+        let due = read::expired(&db, &now)?;
+        if due != (false, false) {
+            // The only writer connection a read opens; it closes before the reads start.
+            drop(db);
+            let path = directory.join("journal.db");
+            let _ = cipher
+                .open(&path, key, false)
+                .and_then(|writer| read::expire_due(&writer, &directory, &now));
+            db = cipher.open_snapshot(&path, key)?;
+        }
+        let owner = text(&db.scalar(
+            "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
+            &[],
+        )?)?
+        .to_owned();
+        Ok(Self::assemble(
+            db,
+            directory,
+            _lock,
+            key,
+            owner,
+            Some(clock),
+        ))
+    }
+
+    fn assemble(
+        db: Connection,
+        directory: PathBuf,
+        lock: WriterLock,
+        key: &[u8],
+        owner_principal_id: String,
+        clock: Option<Box<dyn WallClock>>,
+    ) -> Self {
+        Self {
             db,
             directory,
             _lock: lock,
-            digest_key,
-            submission_key,
+            digest_key: derive_key(key, b"fatfish/journal/payload-digest/v1"),
+            submission_key: derive_key(key, b"fatfish/agents/submission/v1"),
             owner_principal_id,
             pending: BTreeMap::new(),
             outcomes: VecDeque::new(),
@@ -199,16 +267,10 @@ impl Journal {
             maintenance_failed: false,
             write_failed: 0,
             clock,
+            copy_seen: false,
             #[cfg(test)]
             fault: None,
-        };
-        if journal.expire(&now).is_err() {
-            // Authentication/version checks already succeeded. Keep recovery and
-            // deletion available even when storage cannot complete maintenance.
-            journal.paused = true;
-            journal.write_failed += 1;
         }
-        Ok(journal)
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -285,6 +347,19 @@ impl Journal {
             Cell::Null => Ok(None),
             _ => Err("journal_column_type".into()),
         }
+    }
+
+    /// A one-point coverage gap, with the feeder the writer does not fill in yet.
+    #[cfg(test)]
+    pub(crate) fn insert_gap(&self, gap_id: &str, at: &str, reason: &str, feeder: Option<&str>) {
+        let sql = match feeder {
+            Some(_) => "INSERT INTO coverage_gaps VALUES(?1,'test',?2,?2,?3,'all',?4)",
+            None => "INSERT INTO coverage_gaps VALUES(?1,'test',?2,?2,?3,'all',NULL)",
+        };
+        let at = canonical(at).unwrap();
+        let mut params = vec![Param::Text(gap_id), Param::Text(&at), Param::Text(reason)];
+        params.extend(feeder.map(Param::Text));
+        self.db.execute(sql, &params).unwrap();
     }
 
     #[cfg(test)]
@@ -495,7 +570,7 @@ fn kill_test_process() -> ! {
 
 #[cfg(test)]
 thread_local! {
-    /// When set, `stored_format_with` pretends `open_snapshot` failed with this reason so tests
+    /// When set, `format_read_only` pretends `open_snapshot` failed with this reason so tests
     /// can pin fail-closed behaviour on non-`journal_snapshot_unavailable` errors (BRA-206).
     static SNAPSHOT_PROBE_ERROR: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
@@ -603,11 +678,7 @@ pub fn newer_format_line(stored: &str) -> Option<String> {
 }
 
 /// The stored format, read without upgrading the store. It takes the writer
-/// lock first, so the read can never busy-fail another process's upgrade, and
-/// reads through the snapshot view, so it writes nothing beside the store
-/// (BRA-206). Only `journal_snapshot_unavailable` (CANTOPEN under readonly_shm=1,
-/// e.g. a WAL with frames but no -shm, or an unreadable -wal/-shm) falls back to
-/// the plain read-only open, which may create -wal/-shm as this probe always did.
+/// lock first, so the read can never busy-fail another process's upgrade.
 pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
     let _lock = WriterLock::take(directory, false)?;
     stored_format_with(&VerifiedCipher::linked()?, directory, key)
@@ -620,29 +691,30 @@ fn stored_format_with(
 ) -> Result<String, String> {
     let path = directory.join("journal.db");
     refuse_missing_or_empty_journal(&path)?;
-    let opened = cipher.open_snapshot(&path, key);
+    match format_read_only(cipher, &path, key)? {
+        Cell::Text(version) => Ok(version),
+        _ => Err("journal_schema_version_blocked".into()),
+    }
+}
+
+/// The stored format, with nothing written beside the store (`journal.db`, `-wal` and `-shm`
+/// stay byte-identical): through the dry run's snapshot, the WAL included, or with frames but
+/// no `-shm`, which that refuses, from the main file. Call under the writer lock.
+fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<Cell, String> {
+    let opened = cipher.open_snapshot(path, key);
     #[cfg(test)]
     let opened = match SNAPSHOT_PROBE_ERROR.get() {
         Some(reason) => Err(reason.into()),
         None => opened,
     };
     let db = match opened {
-        // Fall back only when open_snapshot mapped the failure to journal_snapshot_unavailable:
-        // that code is SQLITE_CANTOPEN under readonly_shm=1 (a WAL with frames but no -shm — a
-        // killed writer whose index was removed — or, for example, an unreadable -wal/-shm). The
-        // view can't read it without writing an index. Fall back to the plain read-only open,
-        // which may create -wal/-shm beside the store (same as this probe before BRA-206), so
-        // the format is still read. Every other error is returned as it is.
-        Err(reason) if reason == "journal_snapshot_unavailable" => cipher.open(&path, key, true)?,
-        opened => opened?,
-    };
-    match db.scalar(
+        Err(code) if code == "journal_snapshot_unavailable" => cipher.open_main_file(path, key),
+        opened => opened,
+    }?;
+    db.scalar(
         "SELECT value FROM schema_meta WHERE key='schema_version'",
         &[],
-    )? {
-        Cell::Text(version) => Ok(version),
-        _ => Err("journal_schema_version_blocked".into()),
-    }
+    )
 }
 
 /// A read-only view for `forget --dry-run` (BRA-199). It takes the writer lock and opens the
@@ -692,6 +764,46 @@ impl Snapshot {
             _lock: lock,
         })
     }
+}
+
+/// `fatfish init` on a journal that exists (BRA-187): under the writer lock, WAL frames a
+/// killed writer left behind are recovered by a writer's open (which rebuilds a missing index)
+/// and checkpointed by its close. Nothing else is written: no upgrade, expiry, checkpoint of
+/// maintenance, source or control change. With no frames nothing is opened for writing.
+/// Format is checked read-only first: a newer store is refused before any recovery or
+/// checkpoint, so `journal.db`, `-wal` and `-shm` stay byte-identical, unless the newer format
+/// is only in WAL frames with no `-shm`: then the WAL is merged and `-wal`/`-shm` removed
+/// before the refusal. Nothing is lost, but the files change (contracts/journal-handoff.md).
+/// Returns whether there were frames to recover.
+pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
+    let cipher = VerifiedCipher::linked()?;
+    if key.len() != 32 || !directory.is_absolute() {
+        return Err("journal_key_or_path_invalid".into());
+    }
+    if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+        return Err("journal_missing_no_reset".into());
+    }
+    let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
+    let path = directory.join("journal.db");
+    refuse_missing_or_empty_journal(&path)?;
+    let _lock = WriterLock::take(&directory, false)?;
+    refuse_plaintext_journal(&path)?;
+    // The format first, read-only, so a newer store is refused before any recovery or
+    // checkpoint touches it.
+    if !supported_format(&format_read_only(&cipher, &path, key)?) {
+        return Err("journal_schema_version_blocked".into());
+    }
+    let frames = fs::metadata(directory.join("journal.db-wal")).is_ok_and(|wal| wal.len() > 0);
+    if frames {
+        let db = cipher.open(&path, key, false)?;
+        if !supported_format(&db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?) {
+            return Err("journal_schema_version_blocked".into());
+        }
+    }
+    Ok(frames)
 }
 
 /// The one store-upgrade entry point, run under the writer lock only after the
@@ -912,9 +1024,15 @@ fn copy_expired(copy: &Path, now: &str) -> Result<bool, String> {
 
 /// An upgrade started and has not finished verifying.
 fn upgrading(directory: &Path) -> bool {
+    upgrade_marker(directory).is_some()
+}
+
+/// The marker an upgrade or rekey left in `directory`, if any.
+fn upgrade_marker(directory: &Path) -> Option<PathBuf> {
     ["journal.upgrade-pending", "journal.rekey-pending"]
         .iter()
-        .any(|marker| fs::symlink_metadata(directory.join(marker)).is_ok())
+        .map(|marker| directory.join(marker))
+        .find(|marker| fs::symlink_metadata(marker).is_ok())
 }
 
 /// The unlinks count only once the directory is synced.

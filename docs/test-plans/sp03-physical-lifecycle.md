@@ -63,10 +63,10 @@ Leave a fixture key and journal in place for transitions (do **not** finish with
 
 ```sh
 PROBE=target/native/FatFishProbe.app/Contents/MacOS/FatFishProbe
-LIBRARY=/absolute/sqlcipher.dylib
 DIR=/absolute/new-sp03-lifecycle
 "$PROBE" keychain-create   # expect 0, or -25299 if the item already exists
-"$PROBE" journal-create "$LIBRARY" "$DIR"
+# BRA-170: empty library slot selects the linked SQLCipher.
+"$PROBE" journal-create "" "$DIR"
 python3 -B scripts/check-sp03-lifecycle.py snapshot "$DIR"
 ```
 
@@ -76,9 +76,9 @@ For **lock/unlock**, **sleep/wake**, and **fast user switching**, hold the open
 handle, perform the transition, then reopen in a new process:
 
 ```sh
-python3 -B scripts/check-sp03-lifecycle.py hold "$LIBRARY" "$DIR" 120
+python3 -B scripts/check-sp03-lifecycle.py hold "$DIR" 120
 # during the 120s window: lock/unlock, or sleep/wake, or fast user switch
-python3 -B scripts/check-sp03-lifecycle.py after "$LIBRARY" "$DIR"
+python3 -B scripts/check-sp03-lifecycle.py after "$DIR"
 ```
 
 For **logout/login** and **reboot**, the process cannot survive. Snapshot, perform
@@ -99,7 +99,7 @@ create a replacement journal or change fixture bytes.
 
 ```sh
 python3 -B scripts/check-sp03-lifecycle.py isolation \
-  266FD1FCDF092478FD87E76F8B7E49018858E634 "$LIBRARY" "$DIR"
+  266FD1FCDF092478FD87E76F8B7E49018858E634 "$DIR"
 ```
 
 PASS requires: isolation app creates/reads **its own** item (`own_item_os_status:
@@ -117,7 +117,7 @@ After Al returns the new profile and you re-sign:
 
 ```sh
 python3 -B scripts/check-sp03-lifecycle.py record-profile path/to/new.provisionprofile
-python3 -B scripts/check-sp03-lifecycle.py resign "$LIBRARY" "$DIR"
+python3 -B scripts/check-sp03-lifecycle.py resign "$DIR"
 ```
 
 `after` must show `duplicate_create_os_status: -25299` (no silent replace),

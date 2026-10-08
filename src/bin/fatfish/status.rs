@@ -1,0 +1,411 @@
+//! `fatfish status` (BRA-183 v1.4, BRA-188 goldens): text on a terminal, one
+//! JSON line when piped or with `--json`.
+
+use fatfish_spikes::engine::{Continuity, Health, Source, State};
+use fatfish_spikes::policy::ids::Feeder;
+use serde_json::json;
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
+
+use crate::rows;
+
+const WIDTH: usize = 64;
+/// v1 sources that are never connected: (id, label, state, detail).
+const NOT_SET_UP: [(&str, &str, &str, &str); 4] = [
+    ("shell", "Shell", "parked", "Parked"),
+    ("transcript", "Agent transcripts", "parked", "Parked"),
+    (
+        "editor",
+        "Editor extension",
+        "not_installed",
+        "Not installed",
+    ),
+    (
+        "browser",
+        "Browser extension",
+        "not_installed",
+        "Not installed",
+    ),
+];
+
+/// 4 for a gap, else 0.
+pub fn exit(health: &Health) -> u8 {
+    match health.continuity {
+        Continuity::Gap(_) => 4,
+        _ => 0,
+    }
+}
+
+/// `lime` colors Live and Healthy; `None` when color is off.
+pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&str>) -> Vec<String> {
+    let local = |at: &str| local(at, offset);
+    let today = local(&health.generated_at).map(|t| t.date());
+    // Today's events read 14:02, earlier ones Oct 7 14:02 (v1.3).
+    let when = |at: &Option<String>| {
+        let at = at.as_deref().and_then(local);
+        at.map_or_else(|| "-".into(), |at| rows::when(at, Some(at.date()) == today))
+    };
+    let mut lines = vec!["fatfish".into(), "Stored on this machine, encrypted".into()];
+    let mut journal = Vec::new();
+    match &health.continuity {
+        Continuity::FirstRun => lines.push("Capture is off until you connect a source".into()),
+        Continuity::Healthy { since } => {
+            let since = rows::day(since, offset);
+            let detail = format!("Continuous since {since}, no gaps");
+            journal.extend(row("Journal", Some(("Healthy", lime)), Some(&detail)));
+        }
+        Continuity::Gap(gap) => {
+            let mut detail = format!("Gap since {}", when(&Some(gap.since.clone())));
+            if let (Some(feeder), "adapter_unavailable") = (gap.feeder, gap.reason.as_str()) {
+                detail += &format!(", {} feeder failed", id(feeder));
+            }
+            journal.extend(row("Journal", Some(("Gap", None)), Some(&detail)));
+        }
+    }
+    if let Some(marker) = &health.upgrade_marker {
+        let marker = crate::shown(marker, false);
+        let detail = format!(
+            "{marker} is left from an unfinished upgrade. Remove it so the pre-upgrade copy can expire."
+        );
+        journal.extend(row("Upgrade marker stuck", None, Some(&detail)));
+    }
+    if !journal.is_empty() {
+        lines.push(String::new());
+        lines.extend(journal);
+    }
+    lines.extend([String::new(), "Sources".into()]);
+    for source in &health.sources {
+        let (label, detail) = (label(source.feeder), detail(source));
+        let idle = format!("Idle, last event {}", when(&source.last_event_at));
+        let failed = format!("Failed at {}", when(&source.failed_at));
+        lines.extend(match source.state {
+            State::Live => row(label, Some(("Live", lime)), detail.as_deref()),
+            State::Idle => row(label, Some((&idle, None)), detail.as_deref()),
+            State::Failed => row(label, None, Some(&failed)),
+            State::NotConnected => row(label, None, Some("Not connected")),
+        });
+    }
+    lines.extend([String::new(), "Not set up".into()]);
+    for (_, label, _, detail) in NOT_SET_UP {
+        lines.extend(row(label, None, Some(detail)));
+    }
+    lines
+}
+
+/// The status line, fields in the contract's order (serde_json's maps sort
+/// their keys). `upgrade_marker_stuck` is added only when the marker is
+/// stuck, so the goldens stand.
+pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
+    let at = |at: Option<&str>| json!(at.and_then(|at| iso(at, offset))).to_string();
+    let null = || "null".to_owned();
+    let (continuity, since, gap) = match &health.continuity {
+        Continuity::FirstRun => (null(), null(), null()),
+        Continuity::Healthy { since } => (json!("healthy").to_string(), at(Some(since)), null()),
+        Continuity::Gap(gap) => (
+            json!("gap").to_string(),
+            null(),
+            object(&[
+                ("gap_id", json!(gap.gap_id).to_string()),
+                ("since", at(Some(&gap.since))),
+                ("feeder", json!(gap.feeder.map(id)).to_string()),
+                ("reason", json!(gap.reason).to_string()),
+            ]),
+        ),
+    };
+    let source = |id: &str, label: &str, state: &str, detail: Option<String>, last, failed| {
+        object(&[
+            ("id", json!(id).to_string()),
+            ("label", json!(label).to_string()),
+            ("state", json!(state).to_string()),
+            ("detail", json!(detail).to_string()),
+            ("last_event_at", at(last)),
+            ("failed_at", at(failed)),
+        ])
+    };
+    let mut sources: Vec<String> = health
+        .sources
+        .iter()
+        .map(|s| {
+            let (state, detail) = match s.state {
+                State::Live => ("live", detail(s)),
+                State::Idle => ("idle", detail(s)),
+                State::Failed => ("failed", detail(s)),
+                State::NotConnected => ("not_connected", None),
+            };
+            let (last, failed) = (s.last_event_at.as_deref(), s.failed_at.as_deref());
+            source(id(s.feeder), label(s.feeder), state, detail, last, failed)
+        })
+        .collect();
+    for (id, label, state, _) in NOT_SET_UP {
+        sources.push(source(id, label, state, None, None, None));
+    }
+    let captured = health.sources.iter().any(|s| s.last_event_at.is_some());
+    let mut fields = vec![
+        ("v", "1".to_owned()),
+        ("generated_at", at(Some(&health.generated_at))),
+        ("stored_on", json!("this_device").to_string()),
+        ("encrypted", "true".to_owned()),
+        ("capture_enabled", json!(captured).to_string()),
+        ("continuity", continuity),
+        ("continuous_since", since),
+        ("paused", null()),
+        ("gap", gap),
+        ("sources", format!("[{}]", sources.join(","))),
+    ];
+    if health.upgrade_marker.is_some() {
+        fields.push(("upgrade_marker_stuck", "true".to_owned()));
+    }
+    object(&fields)
+}
+
+/// A JSON object from names and already-encoded values, in this order.
+fn object(fields: &[(&str, String)]) -> String {
+    let fields: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("{}:{value}", json!(name)))
+        .collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+fn row(label: &str, meta: Option<(&str, Option<&str>)>, detail: Option<&str>) -> Vec<String> {
+    let mut lines = vec![match meta {
+        Some((meta, color)) => {
+            let pad = WIDTH.saturating_sub(label.len() + meta.len());
+            let meta = match color {
+                Some(on) => format!("{on}{meta}\x1b[0m"),
+                None => meta.to_owned(),
+            };
+            format!("{label}{}{meta}", " ".repeat(pad))
+        }
+        None => label.to_owned(),
+    }];
+    lines.extend(detail.map(|d| format!("  {d}")));
+    lines
+}
+
+fn id(feeder: Feeder) -> &'static str {
+    match feeder {
+        Feeder::Git => "git",
+        Feeder::Note => "note",
+    }
+}
+
+fn label(feeder: Feeder) -> &'static str {
+    match feeder {
+        Feeder::Git => "Git",
+        Feeder::Note => "Notes",
+    }
+}
+
+fn detail(source: &Source) -> Option<String> {
+    match (source.feeder, source.locators) {
+        (Feeder::Note, _) => Some("This machine".into()),
+        (Feeder::Git, 0) => None,
+        (Feeder::Git, 1) => Some("1 repo".into()),
+        (Feeder::Git, n) => Some(format!("{n} repos")),
+    }
+}
+
+fn local(at: &str, offset: &dyn Fn(i64) -> UtcOffset) -> Option<OffsetDateTime> {
+    let at = OffsetDateTime::parse(at, &Rfc3339).ok()?;
+    Some(at.to_offset(offset(at.unix_timestamp())))
+}
+
+/// ISO 8601 with the local offset, `2026-10-08T14:02:00+02:00`.
+fn iso(at: &str, offset: &dyn Fn(i64) -> UtcOffset) -> Option<String> {
+    let t = local(at, offset)?;
+    let (h, m, _) = t.offset().as_hms();
+    let sign = if t.offset().is_negative() { '-' } else { '+' };
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        h.unsigned_abs(),
+        m.unsigned_abs(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fatfish_spikes::engine::Gap;
+
+    fn cest(_: i64) -> UtcOffset {
+        UtcOffset::from_hms(2, 0, 0).unwrap()
+    }
+
+    fn source(feeder: Feeder, state: State, locators: u64, last: Option<&str>) -> Source {
+        Source {
+            feeder,
+            state,
+            locators,
+            last_event_at: last.map(str::to_owned),
+            failed_at: None,
+        }
+    }
+
+    fn health(at: &str, continuity: Continuity, sources: [Source; 2]) -> Health {
+        Health {
+            generated_at: at.into(),
+            continuity,
+            sources,
+            upgrade_marker: None,
+        }
+    }
+
+    fn healthy() -> Health {
+        health(
+            "2026-10-08T13:00:00Z",
+            Continuity::Healthy {
+                since: "2026-10-01T07:12:00Z".into(),
+            },
+            [
+                source(Feeder::Git, State::Live, 3, Some("2026-10-08T12:56:00Z")),
+                source(Feeder::Note, State::Live, 0, Some("2026-10-08T12:00:00Z")),
+            ],
+        )
+    }
+
+    fn gap(feeder: Option<Feeder>) -> Health {
+        let mut git = source(Feeder::Git, State::Live, 3, Some("2026-10-08T07:38:00Z"));
+        if feeder.is_some() {
+            git.state = State::Failed;
+            git.failed_at = Some("2026-10-08T07:40:00Z".into());
+        }
+        health(
+            "2026-10-08T08:05:00Z",
+            Continuity::Gap(Gap {
+                gap_id: "00000000-0000-4000-8000-000000000042".into(),
+                since: "2026-10-08T07:40:00Z".into(),
+                feeder,
+                reason: "adapter_unavailable".into(),
+            }),
+            [
+                git,
+                source(Feeder::Note, State::Live, 0, Some("2026-10-08T06:50:00Z")),
+            ],
+        )
+    }
+
+    fn empty() -> Health {
+        health(
+            "2026-10-08T13:00:00Z",
+            Continuity::FirstRun,
+            [
+                source(Feeder::Git, State::NotConnected, 0, None),
+                source(Feeder::Note, State::NotConnected, 0, None),
+            ],
+        )
+    }
+
+    fn page(health: &Health) -> String {
+        text(health, &cest, None).join("\n") + "\n"
+    }
+
+    /// Byte for byte, text and JSON, at +02:00 as the goldens are.
+    #[test]
+    fn status_matches_the_bra188_goldens() {
+        let cases = [
+            (
+                healthy(),
+                include_str!("../../../tests/fixtures/bra188/status-healthy.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-healthy.json"),
+                0,
+            ),
+            (
+                gap(Some(Feeder::Git)),
+                include_str!("../../../tests/fixtures/bra188/status-gap.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-gap.json"),
+                4,
+            ),
+            (
+                gap(None),
+                include_str!("../../../tests/fixtures/bra188/status-gap-no-feeder.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-gap-no-feeder.json"),
+                4,
+            ),
+            (
+                empty(),
+                include_str!("../../../tests/fixtures/bra188/status-empty.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-empty.json"),
+                0,
+            ),
+        ];
+        for (health, text, json_line, code) in cases {
+            assert_eq!(page(&health), text);
+            assert_eq!(json(&health, &cest) + "\n", json_line);
+            assert_eq!(exit(&health), code);
+            assert!(page(&health).lines().all(|l| l.len() <= WIDTH));
+        }
+    }
+
+    #[test]
+    fn idle_and_earlier_days() {
+        let mut h = healthy();
+        h.sources[1].state = State::Idle;
+        h.sources[1].last_event_at = Some("2026-10-07T12:02:00Z".into());
+        h.sources[0].locators = 1;
+        let idle = page(&h);
+        let meta = "Idle, last event Oct 7 14:02";
+        let row = format!(
+            "\nNotes{}{meta}\n  This machine\n",
+            " ".repeat(WIDTH - 5 - meta.len())
+        );
+        assert!(idle.contains(&row), "{idle}");
+        assert!(idle.contains("\n  1 repo\n"), "{idle}");
+        let line = json(&h, &cest);
+        assert!(line.contains(r#""state":"idle","detail":"This machine","last_event_at":"2026-10-07T14:02:00+02:00""#), "{line}");
+        // A gap that opened yesterday, local time.
+        let mut g = gap(Some(Feeder::Git));
+        if let Continuity::Gap(gap) = &mut g.continuity {
+            gap.since = "2026-10-07T20:15:00Z".into();
+        }
+        g.sources[0].failed_at = Some("2026-10-07T20:15:00Z".into());
+        let yesterday = page(&g);
+        let gap_row = "\n  Gap since Oct 7 22:15, git feeder failed\n";
+        assert!(yesterday.contains(gap_row), "{yesterday}");
+        assert!(
+            yesterday.contains("\n  Failed at Oct 7 22:15\n"),
+            "{yesterday}"
+        );
+        // Any other reason: no feeder in the text, the reason only in JSON.
+        if let Continuity::Gap(gap) = &mut g.continuity {
+            gap.reason = "timeout".into();
+        }
+        assert!(text(&g, &cest, None).contains(&"  Gap since Oct 7 22:15".to_owned()));
+        assert!(json(&g, &cest).contains(r#""feeder":"git","reason":"timeout""#));
+    }
+
+    /// The stuck marker gets its own Journal row and a JSON key that is there only then.
+    #[test]
+    fn a_stuck_marker_is_surfaced() {
+        for (mut h, at) in [(healthy(), 5), (empty(), 4)] {
+            assert!(!json(&h, &cest).contains("upgrade_marker_stuck"));
+            h.upgrade_marker = Some("/var/fatfish/agents/journal.upgrade-pending".into());
+            let lines = text(&h, &cest, None);
+            assert_eq!(
+                lines[at..at + 2],
+                [
+                    "Upgrade marker stuck",
+                    "  /var/fatfish/agents/journal.upgrade-pending is left from an unfinished upgrade. Remove it so the pre-upgrade copy can expire."
+                ]
+            );
+            assert!(json(&h, &cest).ends_with(r#"],"upgrade_marker_stuck":true}"#));
+            assert_eq!(exit(&h), 0);
+        }
+    }
+
+    #[test]
+    fn lime_goes_on_live_and_healthy_only() {
+        let lines = text(&gap(Some(Feeder::Git)), &cest, Some("\x1b[38;5;150m"));
+        let lit: Vec<_> = lines.iter().filter(|l| l.contains('\x1b')).collect();
+        assert_eq!(lit.len(), 1, "{lines:?}");
+        assert!(lit[0].starts_with("Notes") && lit[0].ends_with("\x1b[38;5;150mLive\x1b[0m"));
+        let lines = text(&healthy(), &cest, Some("L"));
+        assert!(lines.contains(&format!("Journal{}LHealthy\x1b[0m", " ".repeat(50))));
+    }
+}

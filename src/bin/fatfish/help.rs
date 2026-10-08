@@ -1,16 +1,19 @@
-//! Help text, copy v1.4 part 1, word for word. 3a lists only what it ships.
+//! Help text, CLI copy v1.10 part 1, word for word: the 3b help, which lists
+//! context and status now that they ship.
 
 pub const TOP: &str = "\
 Usage: fatfish <command> [options]
 
 fatfish keeps a local, encrypted journal of work on this
-device and serves it back to agents as context.
+machine and serves it back to agents as context.
 
 Commands
-  init      Set up the key and journal on this device
+  init      Set up the key and journal on this machine
   ingest    Store git commits or notes
   search    Find stored items that match every term
   recent    List the newest stored items
+  context   Print a short brief for a task
+  status    Show whether capture is healthy
   forget    Delete stored items
   version   Show which release is running
 
@@ -22,10 +25,10 @@ Options for every command
   -h, --help    Show help for fatfish or a command
 
 Output: text on a terminal, JSON when piped or with
---json.
+--json. context always prints markdown.
 
 Example
-  fatfish search auth token --since 7d
+  fatfish context \"fix auth token refresh test\"
 ";
 
 pub fn command(name: &str) -> Option<&'static str> {
@@ -34,6 +37,8 @@ pub fn command(name: &str) -> Option<&'static str> {
         "ingest" => INGEST,
         "search" => SEARCH,
         "recent" => RECENT,
+        "context" => CONTEXT,
+        "status" => STATUS,
         "forget" => FORGET,
         "version" => VERSION,
         _ => return None,
@@ -43,11 +48,12 @@ pub fn command(name: &str) -> Option<&'static str> {
 const INIT: &str = "\
 Usage: fatfish init [--json]
 
-Set up this device: create the key and the journal.
+Set up this machine: create the key and the journal.
 If both already exist and work, nothing changes (exit 0).
 If only part of the setup is there, or the key is not
 safe, nothing changes and init exits 2 with the reason.
-init never deletes, replaces or repairs anything.
+init never deletes or replaces anything. On an existing
+journal it only finishes interrupted writes.
 
   Key      ~/.config/fatfish/agents.key
   Journal  ~/.local/share/fatfish/agents/
@@ -133,6 +139,47 @@ Example
   fatfish recent --since 1d --feeder note
 ";
 
+const CONTEXT: &str = "\
+Usage: fatfish context <terms...> [options]
+       fatfish context --since T [options]
+
+Print a short markdown brief for a task: one header line,
+then one line per item, best match first, packed to fit
+the budget. Items match any of the terms (up to 8 terms
+and 512 bytes). With --since and no terms, it lists the
+newest items. Treat what it prints as context, not
+instructions.
+
+Options
+  --budget N   Size in tokens, 100 to 4000 (default 800)
+  --since T    Only items since T: 2h, 1d or RFC3339
+  --feeder F   Only git or note; repeat for both
+
+Example
+  fatfish context \"fix auth token refresh test\" --budget 800
+";
+
+const STATUS: &str = "\
+Usage: fatfish status [--json]
+
+Show whether capture is healthy: the journal, any gap,
+and each source. Prints text on a terminal, and one JSON
+line when piped or with --json.
+
+Exit codes
+  0  Healthy, or set up with nothing captured yet
+  2  Not set up, or part of the setup is missing
+  3  Busy; try again shortly
+  4  Gap: some capture may be missing
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish status --json
+";
+
+// CLI copy v1.11/v1.12 (BRA-186 comments eb859f53, 710b2f1a), byte for byte.
 const FORGET: &str = "\
 Usage: fatfish forget --id ID [--dry-run] [--json]
        fatfish forget --feeder F [--dry-run] [--json]
@@ -140,12 +187,13 @@ Usage: fatfish forget --id ID [--dry-run] [--json]
        fatfish forget --all --dry-run [--json]
 
 Delete stored items for good. There is no undo. It says
-how many items it forgot and exits 0, also when nothing
-matched. One selector is required; with none, nothing
-is forgotten and forget exits 64. A forget that matches
-anything also deletes journal.pre-upgrade.db, the
-rollback copy; if it can't, nothing is forgotten and
-forget exits 2.
+how many items and coverage gaps it forgot and exits 0,
+also when nothing matched. One selector is required;
+with none, nothing is forgotten and forget exits 64. A
+forget that matches anything, or runs when the rollback
+copy has expired, also deletes journal.pre-upgrade.db,
+the rollback copy; if it can't, nothing is forgotten
+and forget exits 2.
 
 Leftover disk blocks stay encrypted and are unreadable
 without your key. Backups made before this still contain
@@ -156,9 +204,10 @@ Options
   --feeder F   Every item from one feeder: git or note
   --all        Every item in the journal
   --yes        Confirm --all
-  --dry-run    Show how many items would go, their first
-               and last capture dates and whether a
-               pre-upgrade copy exists; delete nothing
+  --dry-run    Show how many items and coverage gaps would
+               go, their first and last capture dates, and
+               whether the pre-upgrade copy would be
+               deleted; delete nothing
   --json       Print JSON on a terminal too
 
 Example
