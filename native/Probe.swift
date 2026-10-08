@@ -501,7 +501,8 @@ final class Probe {
             "owner-controls": 2, "owner-ax-new-window": 2, "owner-ax-rehearsal": 2,
         ]
         if let index = libraryIndex[command], args.count > index, !args[index].isEmpty {
-            Output.blocked("library_argument_unsupported"); exit(64)
+            Output.emit(["spike": "SP-03", "status": "BLOCKED", "reason": "library_argument_unsupported",
+                         "disk_database_opened": false, "reset_attempted": false]); exit(64)
         }
         if command == "preflight", args.count == 1 { SessionSignals.preflight(); return }
         if command == "keychain-create", args.count == 1 {

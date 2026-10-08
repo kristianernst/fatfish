@@ -319,6 +319,14 @@ pub unsafe extern "C" fn ff_owner_ax_open(
     token: *const std::ffi::c_char,
     seconds: u64,
 ) -> i32 {
+    // Refuse before decoding the token so a bad token cannot mask the refusal.
+    if library.is_null() || directory.is_null() || key.is_null() {
+        return 2;
+    }
+    // SAFETY: non-null, NUL-terminated per this function's contract.
+    if unsafe { library_refused(library) } {
+        return refuse_library();
+    }
     // SAFETY: the native caller owns the token for this synchronous call.
     let Ok(config) = (unsafe { owner_ax_config(pid, start_ns, token, seconds) }) else {
         return 2;
@@ -540,6 +548,50 @@ mod library_abi_tests {
             );
             assert!(!directory.exists());
         }
+        assert!(OWNER.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn nonempty_library_is_refused_before_the_ax_token_is_decoded() {
+        let system = CString::new("/usr/lib/libsqlite3.dylib").unwrap();
+        let empty = CString::new("").unwrap();
+        let bad_token = CString::new("").unwrap();
+        let key = [71u8; 32];
+        let (directory, path) = new_directory("owner-ax");
+        // SAFETY: every string and the synthetic key are live for each call;
+        // the null token is never dereferenced.
+        unsafe {
+            for token in [bad_token.as_ptr(), std::ptr::null()] {
+                assert_eq!(
+                    ff_owner_ax_open(
+                        system.as_ptr(),
+                        path.as_ptr(),
+                        key.as_ptr(),
+                        true,
+                        0,
+                        0,
+                        token,
+                        0
+                    ),
+                    LIBRARY_REFUSED
+                );
+                // The same bad token with an empty library still fails on the token.
+                assert_eq!(
+                    ff_owner_ax_open(
+                        empty.as_ptr(),
+                        path.as_ptr(),
+                        key.as_ptr(),
+                        true,
+                        0,
+                        0,
+                        token,
+                        0
+                    ),
+                    2
+                );
+            }
+        }
+        assert!(!directory.exists());
         assert!(OWNER.with(|slot| slot.borrow().is_none()));
     }
 
