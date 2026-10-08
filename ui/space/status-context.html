@@ -10,146 +10,6 @@
     <link rel="stylesheet" href="icon-button.css">
     <link rel="stylesheet" href="app-frame.css">
     <style>
-        /* The terminal card and agent transcript styles below are first-run.html's, copied as they are
-           (same class names) so that file stays untouched. Fold both into app-frame.css later. */
-        .first-cell {
-            gap: var(--space-3);
-            width: 1440px;
-        }
-
-        .first-term {
-            box-sizing: border-box;
-            display: flex;
-            flex-wrap: wrap;
-            align-items: flex-start;
-            gap: var(--space-5) var(--space-7);
-            padding: var(--space-5);
-            border: 1px solid var(--color-border-subtle);
-            border-radius: var(--radius-widget);
-            background: var(--color-bg-surface);
-        }
-
-        .first-block {
-            display: flex;
-            flex-direction: column;
-            gap: var(--space-3);
-            max-width: 100%;
-        }
-
-        .first-block p {
-            margin: 0;
-            color: var(--color-text-secondary);
-            font-size: var(--type-info-quiet-size);
-            line-height: var(--type-info-quiet-leading);
-        }
-
-        .first-block .app-cli {
-            width: auto;
-            padding: 0;
-            border: 0;
-            border-radius: 0;
-            background: none;
-        }
-
-        .first-agent-top {
-            gap: var(--space-3);
-        }
-
-        .first-agent-top img {
-            display: block;
-            width: 20px;
-            height: 20px;
-        }
-
-        .first-agent-title {
-            margin: 0;
-            color: var(--color-text-primary);
-            font-size: var(--type-body-size);
-            line-height: var(--type-body-leading);
-        }
-
-        .first-agent-context {
-            margin: 0 0 0 auto;
-            color: var(--color-text-secondary);
-            font-size: var(--type-info-quiet-size);
-            line-height: var(--type-info-quiet-leading);
-        }
-
-        .app-frame.is-transcript {
-            height: 1169px;
-        }
-
-        .first-transcript {
-            display: flex;
-            flex-direction: column;
-            gap: var(--space-5);
-            padding: 0 var(--space-6);
-        }
-
-        .first-message {
-            display: flex;
-            flex-direction: column;
-            gap: var(--space-2);
-            margin: 0;
-        }
-
-        .first-who {
-            color: var(--color-text-secondary);
-            font-size: var(--type-info-quiet-size);
-            line-height: var(--type-info-quiet-leading);
-        }
-
-        .first-said {
-            margin: 0;
-            color: var(--color-text-primary);
-            font-size: var(--type-info-size);
-            line-height: var(--type-info-leading);
-        }
-
-        .first-message.is-you .first-said {
-            padding: var(--space-4);
-            border-radius: var(--radius-widget);
-            background: var(--color-bg-panel);
-        }
-
-        .first-tool {
-            display: flex;
-            flex-direction: column;
-            gap: var(--space-3);
-            padding: var(--space-5);
-            border: 1px solid var(--color-border-subtle);
-            border-radius: var(--radius-widget);
-            background: var(--color-bg-surface);
-        }
-
-        .first-tool-head {
-            display: flex;
-            align-items: center;
-            gap: var(--space-2);
-            color: var(--color-text-secondary);
-            font-size: var(--type-info-quiet-size);
-            line-height: var(--type-info-quiet-leading);
-        }
-
-        .first-tool-head img {
-            display: block;
-            width: 20px;
-            height: 20px;
-        }
-
-        .first-tool .app-cli {
-            width: auto;
-            padding: 0;
-            border: 0;
-            border-radius: 0;
-            background: none;
-            overflow-wrap: anywhere;
-        }
-
-        .first-tool .app-cli.is-command {
-            color: var(--color-text-primary);
-        }
-
         /* Error headers break the way status.html's do: balanced, so a path never strands its last part. */
         .app-header.is-error .section-label-caption {
             text-wrap: balance;
@@ -167,8 +27,6 @@
         const REPO = "dev@box:~/code/fatfish$ ";
         const TASK = "fix auth token refresh test";
         const call = budget => `fatfish context "${TASK}" --budget ${budget}`;
-        const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        const ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
         // CLI copy v1.12, the error lines status and context print.
         const ERRORS = {
             journal_missing: ["Key found but no journal", "Expected the journal at ~/.local/share/fatfish/agents/"],
@@ -183,11 +41,6 @@
             "Sources", "Git", "  Failed at 09:40", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP];
         const LIVE = ["Live", "Healthy"];
 
-        // Fixture times carry the local offset, so read the wall clock straight from the string (as status.html does).
-        const sameDay = (t, now) => t.slice(0, 10) === now.slice(0, 10);
-        const date = t => `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
-        const when = (t, now) => sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
-        const since = (t, now) => sameDay(t, now) ? t.slice(11, 16) : date(t);
         const bytes = s => new TextEncoder().encode(s).length;
         const lines = s => s.replace(/\n$/, "").split("\n");
 
@@ -211,14 +64,7 @@
                 wrap(node("div", "first-block"), node("p", "", b.label), termLines(b.lines))));
         }
 
-        // The panels, from a status fixture.
-        function sourceRow(s, now) {
-            const r = { icon: ICONS[s.id], title: s.label };
-            if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
-            if (s.state === "failed") return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
-            return { ...r, detail: s.state === "parked" ? "Parked" : "Not installed", disabled: true };
-        }
-
+        // The overview panel, from a status fixture (sourceRow and the time helpers are in app-frame.js).
         function overview(st) {
             const now = st.generated_at;
             const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, now)));
@@ -226,12 +72,6 @@
                 ? { icon: "folder", title: "Journal", detail: `Continuous since ${since(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true }
                 : { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}, ${st.gap.feeder} feeder failed`, meta: "Gap", gap: true };
             return panel(header("fatfish", [STORED], true), row(journal), ...failed, label("Recent sessions"), ...RECENT_LIVE.map(row));
-        }
-
-        function sources(st) {
-            const rows = st.sources.map(s => sourceRow(s, st.generated_at));
-            return panel(header("Sources", ["Pluggable, and kept on this machine"], false),
-                ...rows.filter(r => !r.disabled).map(row), label("Not set up"), ...rows.filter(r => r.disabled).map(row));
         }
 
         function errorPanel(st) {
@@ -271,7 +111,7 @@
             return [
                 {
                     id: "status-context-1",
-                    frame: () => app("status-context-1-app", [overview(f.healthy), sources(f.healthy), gitDetail("live")]),
+                    frame: () => app("status-context-1-app", [overview(f.healthy), sourcesPanel("live", f.healthy), gitDetail("live")]),
                     term: [{ label: "fatfish status, healthy (exit 0)", lines: [`${HOME}fatfish status`, ...STATUS_HEALTHY, `${HOME}echo $?`, "0"] }],
                     caption: "1 Healthy: fatfish status exits 0. Continuous since Oct 1 with no gaps; Git and Notes live. Lime marks only Live and Healthy. Terminal: the status-healthy golden (status contract v1.7)",
                 },
@@ -297,7 +137,7 @@
                 },
                 {
                     id: "status-context-4",
-                    frame: () => app("status-context-4-app", [overview(f.gap), sources(f.gap), gitDetail("gap")]),
+                    frame: () => app("status-context-4-app", [overview(f.gap), sourcesPanel("gap", f.gap), gitDetail("gap")]),
                     term: [{ label: "fatfish status, git feeder failed (exit 4, gap)", lines: [`${HOME}fatfish status`, ...STATUS_GAP, `${HOME}echo $?`, "4"] }],
                     caption: "4 Feeder gap: fatfish status exits 4. Gap since 09:40, git feeder failed; Git failed at 09:40, Notes still live. A gap is the only fault. Terminal: the status-gap golden (status contract v1.7)",
                 },
