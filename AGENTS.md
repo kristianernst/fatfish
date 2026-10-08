@@ -1,5 +1,15 @@
 # Agent instructions (fatfish)
 
+## Mission
+
+fatfish captures my work on my own machine, keeps it encrypted, and serves it back as context. The point is that my agents (and me) can work from what i've actually been doing instead of starting from zero every time. agents are a first-class user here, and to me the cleanest way for them to plug in is the CLI. MCP can sit on top later if it earns its place.
+
+continuity comes first. if capture doesn't work reliably on every device i use, nothing built on top of it matters. privacy is not negotiable either: everything is encrypted, capture is off by default, and nothing personal gets recorded until i explicitly say go.
+
+it should be easy to install, a bit like Goldfish: download it from the web and run it, without me paying for Apple's developer program. Mac first is fine, but fatfish can't be Mac only.
+
+when you pick up work on your own (a feature, a perf improvement, a cleanup), check it against this. does it make capture more reliable, keep it private, or make the context more useful? if yes, go. if it's a small improvement, call it a small improvement. measure it, show it, and pitch anything bigger before building it.
+
 Follow the coding philosophy in `.agents/skills/coding-philosophy/SKILL.md`.
 
 Also:
