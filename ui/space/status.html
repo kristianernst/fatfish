@@ -22,7 +22,7 @@
             align-items: flex-start;
             gap: var(--space-4);
             width: 1248px;
-            margin: 24px;
+            margin: var(--space-5);
         }
 
         .status-note {
@@ -66,6 +66,7 @@
 
         .status-header.is-error .section-label-caption {
             color: var(--color-text-secondary);
+            text-wrap: balance;
         }
 
         .row-meta.is-live {
@@ -90,10 +91,10 @@
         const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "not-initialized", "journal-missing", "broken-key"];
         const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         const ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
-        const STORED = "Stored on this device, encrypted";
+        const STORED = "Stored on this machine, encrypted";
         // BRA-183 v1.2 status contract, broken and not-set-up text.
         const ERRORS = {
-            not_initialized: ["Not set up on this device. Run fatfish init to start"],
+            not_initialized: ["Not set up on this machine. Run fatfish init to start"],
             journal_missing: ["Key found but no journal", "Expected the journal at ~/.local/share/fatfish/agents/"],
             key_permissions_too_open: ["Key file is readable by others"],
             key_missing: ["Journal found but no key"],
@@ -166,7 +167,7 @@
             const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, st.generated_at))).join("");
             const overview = header("fatfish", [STORED], true) + row(journalRow(st)) + failed + label("Recent sessions") + RECENT.map(row).join("");
             if (st.continuity === "gap") return [overview];
-            return [overview, header("Sources", ["Pluggable, and kept on this device"], false) + sources + notSetUp];
+            return [overview, header("Sources", ["Pluggable, and kept on this machine"], false) + sources + notSetUp];
         }
 
         // A fixture that won't load or parse says "read"; one that parses but throws in panels() says "render".

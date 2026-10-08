@@ -221,7 +221,7 @@
         function notesDetail(kind) {
             if (kind === "done") {
                 return detailPanel(
-                    header("Notes", ["This device"], false),
+                    header("Notes", ["This machine"], false),
                     row({ icon: "notes", title: "Still set up", detail: "Idle, 0 items. Forget never disconnects", meta: "Idle" }),
                     row({ icon: "calendar", title: "0 items", detail: "New notes are captured as usual" }),
                     label("Forget"),
@@ -229,7 +229,7 @@
                 );
             }
             return detailPanel(
-                header("Notes", ["This device"], false),
+                header("Notes", ["This machine"], false),
                 row({ icon: "notes", title: "Last event", detail: "Oct 7 18:20", meta: "Live", live: true }),
                 row({ icon: "calendar", title: "39 items", detail: "Sep 12 to Oct 7" }),
                 label("Forget"),
@@ -273,7 +273,7 @@
         function previewSheet(withCopy) {
             const list = node("div", "sources-sheet-list");
             list.append(
-                row({ icon: "notes", title: "39 items", detail: "From Notes on this device" }),
+                row({ icon: "notes", title: "39 items", detail: "From Notes on this machine" }),
                 row({ icon: "calendar", title: "Sep 12 to Oct 7", detail: "First and last capture" }),
             );
             if (withCopy) {
@@ -345,7 +345,7 @@
                     "Git                                                         Live",
                     "  3 repos",
                     "Notes                                                       Live",
-                    "  This device",
+                    "  This machine",
                     "",
                     "Not set up",
                     "Shell",
@@ -376,7 +376,7 @@
                     "Git",
                     "  Failed at 09:40",
                     "Notes                               Idle, last event Oct 7 14:02",
-                    "  This device",
+                    "  This machine",
                     "",
                     "Not set up",
                     "Shell",
