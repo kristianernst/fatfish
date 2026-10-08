@@ -51,6 +51,18 @@ fn options(command: &str) -> &'static [&'static str] {
     }
 }
 
+/// Commands that are named but not shipped in this version.
+const UNAVAILABLE: &[&str] = &["pause", "resume", "served"];
+
+/// A command with no help and no "not available" line.
+fn unknown(command: &str) -> bool {
+    help::command(command).is_none() && !UNAVAILABLE.contains(&command)
+}
+
+fn unknown_line(command: &str) -> String {
+    format!("Unknown command: {command}. See fatfish --help")
+}
+
 enum Fail {
     /// A `usage` line, exit 64.
     Usage(String),
@@ -94,11 +106,15 @@ impl Args {
                 "--json" => args.json = true,
                 "--home" => args.home = Some(value()?.into()),
                 "--wait" => args.wait = Some(value()?),
+                // Aliases for `fatfish version`, so they print its one line.
+                "-V" | "--version" if args.command.is_empty() => args.command = "version".into(),
                 option if option.starts_with('-') && option.len() > 1 => {
                     if !options(&args.command).contains(&option) {
                         let command = args.command.as_str();
                         return Err(Fail::Usage(match command {
                             "" => format!("Unknown option: {option}. See fatfish --help"),
+                            // An unknown command says so, flags or not.
+                            _ if unknown(command) => unknown_line(command),
                             _ => format!(
                                 "Unknown option for {command}: {option}. See fatfish {command} --help"
                             ),
@@ -187,10 +203,10 @@ impl Cli {
         }
         if help::command(&command).is_none() {
             return Err(Fail::Usage(match command.as_str() {
-                "pause" | "resume" | "served" => {
+                c if UNAVAILABLE.contains(&c) => {
                     format!("{command} is not available in this version. See fatfish --help")
                 }
-                _ => format!("Unknown command: {command}. See fatfish --help"),
+                _ => unknown_line(&command),
             }));
         }
         // context always prints markdown, so it has no --json (copy v1.4).

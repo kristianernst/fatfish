@@ -316,6 +316,12 @@ fn usage_lines_exit_64() {
     let home = Home::new("usage");
     let cases: &[(&[&str], &str)] = &[
         (&["frob"], "Unknown command: frob. See fatfish --help"),
+        (&["note"], "Unknown command: note. See fatfish --help"),
+        // Flags on an unknown command don't hide that it is unknown.
+        (
+            &["note", "--text", "x"],
+            "Unknown command: note. See fatfish --help",
+        ),
         (
             &["pause"],
             "pause is not available in this version. See fatfish --help",
@@ -437,6 +443,9 @@ fn usage_lines_exit_64() {
         top.out
             .contains("\n  version   Show which release is running\n")
     );
+    assert!(top.out.contains(
+        "\n  -h, --help    Show help for fatfish or a command\n  -V, --version Show which release is running\n"
+    ));
     // The 3b help: context and status are listed now that they ship.
     assert!(top.out.contains(
         "\n  recent    List the newest stored items\n  context   Print a short brief for a task\n  status    Show whether capture is healthy\n"
@@ -524,6 +533,24 @@ fn errors_and_version() {
         tty.out,
         format!("fatfish 0.1.0 ({})\n", sha.get(..8).unwrap_or(&sha))
     );
+    // --version and -V are `fatfish version`, line for line.
+    for alias in ["--version", "-V"] {
+        let line = home.run(&[alias], "", true);
+        assert_eq!((line.code, line.err.as_str()), (0, ""), "{alias}");
+        assert_eq!(line.out, tty.out, "{alias}");
+        let piped = home.run(&[alias], "", false);
+        assert_eq!((piped.code, &piped.out), (0, &version.out), "{alias}");
+        let bare = run(
+            {
+                let mut c = home.command();
+                c.arg(alias);
+                c
+            },
+            "",
+            true,
+        );
+        assert_eq!((bare.code, &bare.out), (0, &tty.out), "{alias}");
+    }
 }
 
 /// `forget --dry-run` says what would go and deletes nothing, the copy included.
