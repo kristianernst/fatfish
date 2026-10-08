@@ -515,7 +515,9 @@ fn supported_format(version: &Cell) -> bool {
 pub fn exit_code(code: &str) -> Option<i32> {
     matches!(
         code,
-        "journal_schema_version_blocked" | "journal_migration_failed"
+        "journal_schema_version_blocked"
+            | "journal_migration_failed"
+            | "journal_upgrade_needs_space"
     )
     .then_some(2)
 }
@@ -542,7 +544,7 @@ fn stored_format_with(
 ) -> Result<String, String> {
     let path = directory.join("journal.db");
     refuse_missing_or_empty_journal(&path)?;
-    match cipher.open(&path, key, false)?.scalar(
+    match cipher.open(&path, key, true)?.scalar(
         "SELECT value FROM schema_meta WHERE key='schema_version'",
         &[],
     )? {
@@ -570,7 +572,10 @@ fn upgrade_store(
             return Err("journal_migration_failed".into());
         }
         drop(db);
-        keep_pre_upgrade_copy(path).map_err(|_| "journal_migration_failed")?;
+        keep_pre_upgrade_copy(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::StorageFull => "journal_upgrade_needs_space",
+            _ => "journal_migration_failed",
+        })?;
         #[cfg(test)]
         tests::rekey::crash_point("copied");
         db = cipher.open(path, key, false)?;
@@ -632,14 +637,23 @@ fn keep_pre_upgrade_copy(path: &Path) -> std::io::Result<()> {
     if fs::symlink_metadata(&copy).is_ok() {
         return Ok(());
     }
+    let directory = path.parent().unwrap_or(path);
+    let free = free_bytes(directory).map_err(|_| std::io::ErrorKind::Other)?;
+    #[cfg(test)]
+    let free = free.saturating_sub(tests::rekey::taken());
+    if free < FREE_RESERVE.saturating_add(fs::metadata(path)?.len()) {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
     let partial = path.with_extension("pre-upgrade.db.partial");
     create_durably(&partial, Some(path))?;
+    #[cfg(test)]
+    tests::rekey::crash_point("partial");
     if !same_bytes(path, &partial)? {
         fs::remove_file(&partial)?;
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     fs::rename(&partial, &copy)?;
-    File::open(path.parent().unwrap_or(path))?.sync_all()
+    File::open(directory)?.sync_all()
 }
 
 fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
@@ -660,18 +674,31 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Dropped 30 days after it was written, like text observations, or by any forget.
+/// Dropped 7 days after it was written (mtime), or by any forget; a leftover
+/// `.partial` always goes. The unlinks count only once the directory is synced.
 fn drop_pre_upgrade_copy(directory: &Path, now: Option<&str>) -> Result<(), String> {
     let copy = directory.join("journal.pre-upgrade.db");
-    let Ok(written) = fs::symlink_metadata(&copy).and_then(|m| m.modified()) else {
-        return Ok(());
-    };
-    if let Some(now) = now
-        && expiry(&format_utc(written.into()), 30)? > canonical(now)?
-    {
-        return Ok(());
+    let mut doomed = vec![directory.join("journal.pre-upgrade.db.partial")];
+    if let Ok(written) = fs::symlink_metadata(&copy).and_then(|m| m.modified()) {
+        match now {
+            Some(now) if expiry(&format_utc(written.into()), 7)? > canonical(now)? => {}
+            _ => doomed.push(copy),
+        }
     }
-    fs::remove_file(copy).map_err(|_| "journal_pre_upgrade_copy_not_removed".into())
+    let mut removed = false;
+    for file in doomed {
+        match fs::remove_file(file) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("journal_pre_upgrade_copy_not_removed".into()),
+        }
+    }
+    if removed {
+        File::open(directory)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| "journal_pre_upgrade_copy_not_removed")?;
+    }
+    Ok(())
 }
 
 /// A 0600 file, durable with its directory entry before any upgrade step.

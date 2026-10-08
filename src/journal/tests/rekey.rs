@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
@@ -7,6 +8,13 @@ use std::process::Stdio;
 /// at c252deb4 (passphrase form, format 2): one committed CANARY observation.
 const FIXTURE_KEY: [u8; 32] = [0x42; 32];
 const DIGEST: &str = "SELECT (SELECT count(*) FROM observations) || ':' || (SELECT count(*) FROM text_search) || ':' || (SELECT count(*) || ':' || ifnull(sum(length(b)), 0) || ':' || ifnull(group_concat(hex(substr(b, 1, 8)), ''), '') FROM filler)";
+
+thread_local!(static TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Test-only: free bytes the pre-upgrade copy's space check must not count.
+pub(in crate::journal) fn taken() -> u64 {
+    TAKEN.get()
+}
 
 /// Test-only crash hook in `upgrade_store`; inert unless a crash child set it.
 pub(in crate::journal) fn crash_point(point: &str) {
@@ -131,6 +139,15 @@ fn rekey_crash_child() {
     let mut key = Zeroizing::new([0u8; 32]);
     std::io::stdin().read_exact(key.as_mut_slice()).unwrap();
     let cipher = VerifiedCipher::test_fixture().unwrap();
+    if std::env::var("FATFISH_REKEY_CRASH").as_deref() == Ok("hot_wal") {
+        let path = Path::new(&directory).join("journal.db");
+        let db = cipher.open(&path, key.as_ref(), false).unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS filler(b BLOB NOT NULL)", &[])
+            .unwrap();
+        db.execute("INSERT INTO filler VALUES(x'7761')", &[])
+            .unwrap();
+        kill_test_process();
+    }
     let _ = Journal::open_with(&cipher, Path::new(&directory), key.as_ref(), false);
     kill_test_process();
 }
@@ -171,7 +188,7 @@ fn crash_upgrade_at(f: &Fixture, point: &str, window: std::time::Duration) {
 
 #[test]
 fn crash_mid_rekey_opens_in_exactly_one_form_with_data_intact() {
-    let points = ["copied", "rekeyed", "verified"];
+    let points = ["partial", "copied", "rekey", "rekeyed", "verified"];
     let mut tally = BTreeMap::new();
     for point in points
         .into_iter()
@@ -183,6 +200,7 @@ fn crash_mid_rekey_opens_in_exactly_one_form_with_data_intact() {
         // Kill anywhere from mid-rekey to after its commit.
         crash_upgrade_at(&f, point, took * 2);
         let (copy, pending) = (copy(&f), f.directory.join("journal.rekey-pending"));
+        let partial = f.directory.join("journal.pre-upgrade.db.partial");
         let [raw, legacy] = forms(&f, f.key.as_ref());
         assert!(raw.is_ok() != legacy.is_ok(), "point={point}");
         let raw_form = raw.is_ok();
@@ -190,15 +208,24 @@ fn crash_mid_rekey_opens_in_exactly_one_form_with_data_intact() {
         assert_eq!(digest(&db), expected, "point={point}");
         drop(db);
         *tally.entry((point, raw_form)).or_insert(0) += 1;
-        assert_eq!(fs::read(&copy).unwrap(), original, "point={point}");
+        // The copy is renamed into place only once complete.
+        if point == "partial" {
+            assert!(!copy.exists() && partial.exists());
+        } else {
+            assert_eq!(fs::read(&copy).unwrap(), original, "point={point}");
+        }
         match point {
-            "copied" => assert!(!raw_form && !pending.exists()),
+            "partial" | "copied" => assert!(!raw_form && !pending.exists()),
+            "rekey" => assert!(!raw_form && pending.exists()),
             "rekeyed" | "verified" => assert!(raw_form && pending.exists()),
             // A kill late in the window may land after verification.
             _ => assert!(raw_form || pending.exists()),
         }
         let j = f.reopen();
-        assert!(!j.db.legacy_key() && !pending.exists(), "point={point}");
+        assert!(
+            !j.db.legacy_key() && !pending.exists() && !partial.exists(),
+            "point={point}"
+        );
         assert_eq!(digest(&j.db), expected);
         drop(j);
         assert_eq!(fs::read(&copy).unwrap(), original, "point={point}");
@@ -346,7 +373,7 @@ fn pre_upgrade_copy_is_written_once_and_never_overwritten() {
 }
 
 #[test]
-fn pre_upgrade_copy_expires_after_30_days_and_forget_removes_it() {
+fn pre_upgrade_copy_expires_after_7_days_and_forget_removes_it() {
     let f = Fixture::new();
     legacy_journal(&f, 0);
     let mut j = f.reopen();
@@ -357,22 +384,111 @@ fn pre_upgrade_copy_expires_after_30_days_and_forget_removes_it() {
         .unwrap()
         .set_modified(written.into())
         .unwrap();
-    j.expire("2026-10-14T23:59:59Z").unwrap();
-    assert!(copy(&f).exists());
-    j.expire("2026-10-15T00:00:00Z").unwrap();
+    // A crash mid-copy leaves a `.partial`; expire drops it whatever the copy's age.
+    let partial = f.directory.join("journal.pre-upgrade.db.partial");
+    File::create(&partial).unwrap();
+    j.expire("2026-09-21T23:59:59Z").unwrap();
+    assert!(copy(&f).exists() && !partial.exists());
+    j.expire("2026-09-22T00:00:00Z").unwrap();
     assert!(!copy(&f).exists());
     drop(j);
 
     let f = Fixture::new();
     legacy_journal(&f, 0);
     let mut j = f.reopen();
+    let partial = f.directory.join("journal.pre-upgrade.db.partial");
+    File::create(&partial).unwrap();
     assert!(copy(&f).exists());
     j.forget(
         &Forget::Workspace(WorkspaceId::parse("nowhere").unwrap()),
         || Ok(()),
     )
     .unwrap();
-    assert!(!copy(&f).exists());
+    assert!(!copy(&f).exists() && !partial.exists());
+}
+
+#[test]
+fn forget_fails_and_deletes_no_rows_while_the_copy_cannot_be_removed() {
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    let mut j = f.reopen();
+    // A directory in the copy's place cannot be unlinked as a file, even by root.
+    fs::remove_file(copy(&f)).unwrap();
+    fs::create_dir(copy(&f)).unwrap();
+    assert_eq!(
+        j.forget(&Forget::All, || Ok(())),
+        Err("journal_pre_upgrade_copy_not_removed".into())
+    );
+    assert_eq!(count(&j, "observations"), 1);
+    fs::remove_dir(copy(&f)).unwrap();
+    assert_eq!(j.forget(&Forget::All, || Ok(())), Ok(1));
+    assert_eq!(count(&j, "observations"), 0);
+}
+
+#[test]
+fn pre_upgrade_copy_includes_rows_only_in_the_wal() {
+    // Schema step only (raw-key format 2), and key plus schema (main's store).
+    for raw in [true, false] {
+        let f = main_fixture();
+        if raw {
+            let path = f.directory.join("journal.db");
+            let db = f.cipher.open(&path, f.key.as_ref(), false).unwrap();
+            db.rekey(f.key.as_ref(), true).unwrap();
+        }
+        // A writer commits one row and dies before any checkpoint.
+        crash_upgrade_at(&f, "hot_wal", std::time::Duration::ZERO);
+        let wal_row = |from: &Path| {
+            let probe = f.directory.join("probe.db");
+            fs::copy(from, &probe).unwrap();
+            let db = f.cipher.open(&probe, f.key.as_ref(), false).unwrap();
+            let found = scalar(
+                &db,
+                "SELECT count(*) FROM sqlite_schema WHERE name='filler'",
+            );
+            let found = (found == Cell::Integer(1))
+                .then(|| scalar(&db, "SELECT count(*) FROM filler WHERE b=x'7761'"));
+            drop(db);
+            fs::remove_file(&probe).unwrap();
+            found
+        };
+        assert!(
+            fs::metadata(f.directory.join("journal.db-wal"))
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert_eq!(wal_row(&f.directory.join("journal.db")), None, "raw={raw}");
+        let j = f.reopen();
+        assert_eq!(wal_row(&copy(&f)), Some(Cell::Integer(1)), "raw={raw}");
+        assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+        assert_eq!(
+            scalar(&j.db, "SELECT count(*) FROM filler WHERE b=x'7761'"),
+            Cell::Integer(1)
+        );
+    }
+}
+
+#[test]
+fn upgrade_without_space_for_the_copy_is_refused_and_writes_nothing() {
+    let f = main_fixture();
+    let before = snapshot(&f.directory);
+    TAKEN.set(u64::MAX);
+    let refused = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    TAKEN.set(0);
+    let Err(code) = refused else {
+        panic!("upgraded")
+    };
+    assert_eq!(
+        (code.as_str(), exit_code(&code)),
+        ("journal_upgrade_needs_space", Some(2))
+    );
+    assert_eq!(snapshot(&f.directory), before);
+    let [_, Ok(old)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    assert_eq!(scalar(&old, VERSION), Cell::Text("2".into()));
+    drop(old);
+    assert!(!f.reopen().db.legacy_key());
 }
 
 #[test]
@@ -394,7 +510,12 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
         ("journal_schema_version_blocked", Some(2))
     );
     let stored = stored_format_with(&f.cipher, &f.directory, f.key.as_ref()).unwrap();
-    assert_eq!(snapshot(&f.directory), before);
+    // Read-only: the reader leaves SQLite's empty WAL and its index, which only a
+    // writer removes; every other byte is unchanged.
+    let mut after = snapshot(&f.directory);
+    assert_eq!(after.remove(OsStr::new("journal.db-wal")), Some(vec![]));
+    assert!(after.remove(OsStr::new("journal.db-shm")).is_some());
+    assert_eq!(after, before);
     assert_eq!(
         newer_format_line(&stored).as_deref(),
         Some("Journal format 4 is newer than this build. Upgrade fatfish")

@@ -210,8 +210,19 @@ schema or key change never grants capture authority.
 Before the first step of any store upgrade (key form or schema) changes the file, the
 writer, under the writer lock, writes `journal.pre-upgrade.db` beside it: a byte-identical,
 verified copy (same key, same directory, 0600). It is written once and never overwritten;
-if one exists it is kept. It is deleted 30 days after it was written (text retention), and
-any `forget` deletes it. It counts toward the store quota while it exists.
+if one exists it is kept. It counts toward the store quota while it exists. If the free space
+left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
+`journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
+old key form and format.
+
+- **Expiry.** `expire` deletes the copy 7 days after it was written, judged by the file's
+  mtime. Items in the copy can therefore outlive their own expiry by up to 7 days.
+- **Forget.** Any `forget` deletes the copy before it deletes rows, and fails with
+  `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed.
+  Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
+  WAL).
+- **Leftovers.** `forget` and `expire` also remove a `journal.pre-upgrade.db.partial` left by
+  a crash while the copy was being written.
 
 A format-2 journal that fails to migrate (for example a pre-existing orphan row caught by
 `foreign_key_check`) reports the generic `journal_migration_failed` (exit 2). The migration
@@ -220,6 +231,8 @@ be upgraded. Restore: with no fatfish process running, move `journal.db` (and an
 `journal.db-wal` and `journal.db-shm`) aside, then rename `journal.pre-upgrade.db` to
 `journal.db`; the previous build opens it. Inspect it with the previous build, repair the
 offending rows offline, then reopen with this build. Restoring never deletes either file.
+Restoring loses everything written after the copy was made. A later upgrade within the
+7 days keeps the older copy, so restoring then goes back to before the first upgrade.
 
 ## 7. Deliberately not fixed here
 
