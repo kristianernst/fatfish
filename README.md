@@ -16,7 +16,7 @@ What you hand an agent with `fatfish context` goes wherever that agent sends it.
 
 ### Install
 
-You need Rust: `cargo` on your PATH. Get it with [rustup](https://rustup.rs), which also picks up the version this repo pins in `rust-toolchain.toml`. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
+You need Rust: `cargo` on your PATH. Get it with [rustup](https://rustup.rs), which also picks up the version this repo pins in `rust-toolchain.toml`. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/kristianernst/fatfish.git
@@ -33,7 +33,7 @@ install: cargo not found. Install Rust with rustup, then rerun:
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-If the install folder isn't on your PATH, the script ends with `<folder> is not on your PATH. Add it: export PATH="<folder>:$PATH"`. Put the `export` line in `~/.profile` (or your shell's startup file), then open a new terminal. For the default folder it is:
+If the install folder isn't on your PATH, the script says so and prints the line to add, and where to add it. For the default folder the line is:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
