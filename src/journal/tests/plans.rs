@@ -1,0 +1,219 @@
+use super::read::{READ_RECORD_SQL, SEARCH_SQL};
+use super::*;
+
+/// Loop rows of EXPLAIN QUERY PLAN as (alias, detail), outermost first. A subquery's loops
+/// (the feeder filter's json_each) are included; see `joins` for the top-level join loops.
+fn loops(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<(String, String)> {
+    plan_rows(journal, sql, params)
+        .into_iter()
+        .map(|(_, alias, detail)| (alias, detail))
+        .collect()
+}
+
+/// Only the top-level join loops (parent 0), outermost first.
+fn joins(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<(String, String)> {
+    plan_rows(journal, sql, params)
+        .into_iter()
+        .filter(|(parent, _, _)| *parent == 0)
+        .map(|(_, alias, detail)| (alias, detail))
+        .collect()
+}
+
+/// SCAN and SEARCH rows as (parent, alias, detail).
+fn plan_rows(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<(i64, String, String)> {
+    let rows = journal
+        .db
+        .query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+        .unwrap();
+    rows.iter()
+        .filter_map(|row| match (row.get(1), row.last()) {
+            (Some(Cell::Integer(parent)), Some(Cell::Text(detail))) => {
+                Some((*parent, detail.clone()))
+            }
+            _ => None,
+        })
+        .filter_map(|(parent, detail)| {
+            let mut words = detail.split_whitespace();
+            let op = words.next()?;
+            let alias = words.next()?.to_owned();
+            matches!(op, "SCAN" | "SEARCH").then_some((parent, alias, detail))
+        })
+        .collect()
+}
+
+/// The key columns a loop is constrained on, e.g. `(observation_id=? AND modality=?)`.
+fn keys(detail: &str) -> Vec<String> {
+    let inner = detail.rsplit_once('(').map_or("", |(_, rest)| rest);
+    inner
+        .trim_end_matches(')')
+        .split(" AND ")
+        .filter_map(|term| {
+            term.split_once('=')
+                .map(|(column, _)| column.trim().to_owned())
+        })
+        .collect()
+}
+
+/// Every inner loop is a keyed SEARCH on more than the workspace.
+fn inner_loops_are_keyed(plan: &[(String, String)]) {
+    for (alias, detail) in &plan[1..] {
+        let keys = keys(detail);
+        assert!(
+            detail.starts_with("SEARCH") && keys.iter().any(|k| k != "workspace_id"),
+            "{alias} is not a keyed lookup: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn read_record_is_driven_by_the_observation() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+    let params = [
+        Param::Text("id"),
+        Param::Text("personal"),
+        Param::Text(DATE),
+    ];
+    let plan = loops(&journal, READ_RECORD_SQL, &params);
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    let (alias, detail) = &plan[0];
+    assert_eq!(alias, "r", "{plan:?}");
+    assert!(detail.starts_with("SEARCH"), "{plan:?}");
+    assert!(keys(detail).contains(&"observation_id".into()), "{plan:?}");
+    inner_loops_are_keyed(&plan);
+    let (alias, detail) = &plan[1];
+    assert_eq!(alias, "p", "{plan:?}");
+    assert!(keys(detail).contains(&"payload_id".into()), "{plan:?}");
+}
+
+/// FTS matches drive; r, o and e are keyed lookups in that order; the feeder filter's
+/// json_each (a subquery) is the only other loop, and it is the only other SCAN.
+fn assert_search_plan(journal: &Journal, since: &str, feeders: &str) {
+    let params = [
+        Param::Text("\"canary\""),
+        Param::Text("personal"),
+        Param::Text(DATE),
+        Param::Text(since),
+        Param::Text(feeders),
+        Param::Integer(20),
+    ];
+    let plan = joins(journal, SEARCH_SQL, &params);
+    let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
+    assert_eq!(aliases, ["f", "r", "o", "e"], "{plan:?}");
+    let (_, detail) = &plan[0];
+    assert!(detail.contains("VIRTUAL TABLE"), "{plan:?}");
+    inner_loops_are_keyed(&plan);
+    for (alias, key) in [
+        ("r", "payload_id"),
+        ("o", "observation_id"),
+        ("e", "observation_id"),
+    ] {
+        let (_, detail) = plan.iter().find(|(a, _)| a == alias).unwrap();
+        assert!(
+            keys(detail).contains(&key.into()),
+            "{alias} not on {key}: {plan:?}"
+        );
+    }
+    let all = loops(journal, SEARCH_SQL, &params);
+    let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
+    assert!(extra.len() <= 1, "{all:?}");
+    for (alias, _) in &extra {
+        assert_eq!(alias, "json_each", "{all:?}");
+    }
+    let scans: Vec<_> = all
+        .iter()
+        .filter(|(alias, detail)| detail.starts_with("SCAN") && alias != "f")
+        .map(|(alias, _)| alias.as_str())
+        .collect();
+    assert!(scans.iter().all(|alias| *alias == "json_each"), "{all:?}");
+}
+
+#[test]
+fn search_is_driven_by_fts_matches() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+    // Filter unset: no since, every feeder.
+    assert_search_plan(&journal, "", "[]");
+    // Filter set: since and one feeder.
+    assert_search_plan(&journal, DATE, "[\"git\"]");
+}
+
+/// Loads planner statistics as if ANALYZE had seen them: (table, index, stat) rows.
+fn skew(journal: &Journal, stats: &[(&str, &str, &str)]) {
+    journal.db.execute("ANALYZE", &[]).unwrap();
+    journal.db.execute("DELETE FROM sqlite_stat1", &[]).unwrap();
+    for (table, index, stat) in stats {
+        journal
+            .db
+            .execute(
+                "INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES(?1,?2,?3)",
+                &[Param::Text(table), Param::Text(index), Param::Text(stat)],
+            )
+            .unwrap();
+    }
+    journal.db.execute("ANALYZE sqlite_schema", &[]).unwrap();
+}
+
+#[test]
+fn search_join_order_holds_whatever_the_statistics() {
+    // The schema alone already gives f, r, o, e; each CROSS JOIN keeps that order should
+    // statistics ever say otherwise. Few refs and expiry rows tempt r ahead of f; an
+    // unselective observations key tempts e ahead of o.
+    let few_refs = [
+        ("observation_payloads", "payload_refs_by_payload", "2 1"),
+        ("observation_payloads", "payload_refs_by_expiry", "2 1"),
+        (
+            "observation_payloads",
+            "observation_payloads_m1_one_per_modality",
+            "2 1 1",
+        ),
+        (
+            "observations",
+            "sqlite_autoindex_observations_2",
+            "1000000 1 1",
+        ),
+        (
+            "observation_expiry",
+            "sqlite_autoindex_observation_expiry_1",
+            "1 1",
+        ),
+    ];
+    let loose_observations = [
+        (
+            "observation_payloads",
+            "payload_refs_by_payload",
+            "1000000 1",
+        ),
+        (
+            "observations",
+            "sqlite_autoindex_observations_1",
+            "1000000 1000000",
+        ),
+        (
+            "observations",
+            "sqlite_autoindex_observations_2",
+            "1000000 1000000 1000000",
+        ),
+        (
+            "observation_expiry",
+            "sqlite_autoindex_observation_expiry_1",
+            "1000000 1",
+        ),
+    ];
+    for stats in [&few_refs[..], &loose_observations[..]] {
+        let fixture = Fixture::new();
+        let journal = fixture.create();
+        skew(&journal, stats);
+        let params = [
+            Param::Text("\"canary\""),
+            Param::Text("personal"),
+            Param::Text(DATE),
+            Param::Text(DATE),
+            Param::Text("[\"git\"]"),
+            Param::Integer(20),
+        ];
+        let plan = joins(&journal, SEARCH_SQL, &params);
+        let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
+        assert_eq!(aliases, ["f", "r", "o", "e"], "{stats:?}: {plan:?}");
+    }
+}

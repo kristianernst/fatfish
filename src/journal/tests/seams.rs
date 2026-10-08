@@ -79,6 +79,21 @@ fn injected_wall_clock_stamps_reads_and_expires() {
 }
 
 #[test]
+fn ref_submission_id_known_answer() {
+    // Fixed key and inputs; the expected id was computed once from the implementation
+    // (and matches an independent HMAC-SHA256 over the same subkey and parts).
+    let mut f = Fixture::new();
+    f.key = Zeroizing::new([0x42; 32]);
+    let journal = f.create();
+    assert_eq!(
+        journal
+            .ref_submission_id(Feeder::Git, "refcanary7")
+            .as_str(),
+        "9b4208e2-3997-86ff-b641-e8ed259d4b06"
+    );
+}
+
+#[test]
 fn a_ref_dedupes_and_its_item_is_display_only() {
     let f = Fixture::new();
     let mut rt = runtime(&f, &Rc::new(ManualClock::new(OCT_1)));

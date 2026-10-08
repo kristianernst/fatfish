@@ -16,6 +16,22 @@ thread_local! {
     static DISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_RESTAMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MARKER_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: restamping the copy fails after the store reached the current format.
+pub(in crate::journal) fn restamp_fault() -> std::io::Result<()> {
+    if FAIL_RESTAMP.get() {
+        Err(std::io::ErrorKind::Other.into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Test-only: counts directory syncs after the upgrade-pending marker is unlinked.
+pub(in crate::journal) fn marker_synced() {
+    MARKER_SYNCS.set(MARKER_SYNCS.get() + 1);
 }
 
 /// Test-only: the pre-upgrade copy fails once `.partial` is on disk.
@@ -453,6 +469,59 @@ fn the_copy_window_restarts_when_the_upgrade_completes() {
     crash_upgrade_at(&f, "rekeyed", std::time::Duration::ZERO);
     drop(open_on(&f, 10).unwrap());
     assert!(copy(&f).exists());
+}
+
+#[test]
+fn a_failed_restamp_after_the_upgrade_is_retried_on_the_next_open() {
+    let f = orphan_fixture();
+    let original = fs::read(f.directory.join("journal.db")).unwrap();
+    let marker = f.directory.join("journal.upgrade-pending");
+    assert!(open_on(&f, 0).is_err());
+    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
+        panic!("not rekeyed")
+    };
+    db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
+        .unwrap();
+    drop(db);
+    let written = fs::metadata(copy(&f)).unwrap().modified().unwrap();
+    // The store reaches format 3; only the restamp fails. That is no failed migration.
+    FAIL_RESTAMP.set(true);
+    let opened = open_on(&f, 10);
+    FAIL_RESTAMP.set(false);
+    let mut j = opened.unwrap();
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert!(marker.exists());
+    assert_eq!(fs::metadata(copy(&f)).unwrap().modified().unwrap(), written);
+    // The marker keeps the copy past its window until the restamp lands.
+    let opened_at = j.clock.as_ref().unwrap().wall_ns();
+    j.expire(&crate::runtime::sink::wall_utc(
+        opened_at + 30 * 86_400_000_000_000,
+    ))
+    .unwrap();
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    drop(j);
+    // The next open finishes: restamped from its clock, marker unlinked and synced.
+    let syncs = MARKER_SYNCS.get();
+    let mut j = open_on(&f, 11).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(MARKER_SYNCS.get(), syncs + 1);
+    let completed = j.clock.as_ref().unwrap().wall_ns();
+    let stamped = fs::metadata(copy(&f))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    assert!(
+        completed.abs_diff(stamped) < 1_000_000_000,
+        "{completed} {stamped}"
+    );
+    let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
+    j.expire(&at(7 * 24 - 1)).unwrap();
+    assert!(copy(&f).exists());
+    j.expire(&at(7 * 24 + 1)).unwrap();
+    assert!(!copy(&f).exists());
 }
 
 #[test]

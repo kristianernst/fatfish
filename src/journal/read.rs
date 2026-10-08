@@ -76,7 +76,17 @@ impl Journal {
     ) -> Result<Vec<Record>, String> {
         let query = keyword_query(query)?;
         let (since, feeders) = filter_params(filter)?;
-        let rows=Zeroizing::new(self.db.query(&format!("SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND {FILTER} ORDER BY o.device_sequence DESC LIMIT ?6"), &[Param::Text(&query),Param::Text(workspace.as_str()),Param::Text(&canonical(&self.now())?),Param::Text(&since),Param::Text(&feeders),Param::Integer(read_limit(limit)?)])?);
+        let rows = Zeroizing::new(self.db.query(
+            SEARCH_SQL,
+            &[
+                Param::Text(&query),
+                Param::Text(workspace.as_str()),
+                Param::Text(&canonical(&self.now())?),
+                Param::Text(&since),
+                Param::Text(&feeders),
+                Param::Integer(read_limit(limit)?),
+            ],
+        )?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
             .collect()
@@ -89,7 +99,14 @@ impl Journal {
         let id = envelope.0["observation_id"]
             .as_str()
             .ok_or("journal_envelope_invalid")?;
-        let mut rows=Zeroizing::new(self.db.query("SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3", &[Param::Text(id),Param::Text(workspace.as_str()),Param::Text(&canonical(&self.now())?)])?);
+        let mut rows = Zeroizing::new(self.db.query(
+            READ_RECORD_SQL,
+            &[
+                Param::Text(id),
+                Param::Text(workspace.as_str()),
+                Param::Text(&canonical(&self.now())?),
+            ],
+        )?);
         let historical = |kind: &str| {
             if envelope.0["representations"]
                 .as_array()
@@ -254,8 +271,27 @@ impl Journal {
     }
 }
 
-/// `?4` is the canonical `since` ('' for none), `?5` a JSON array of feeders.
-const FILTER: &str = "o.wall_start_utc>=?4 AND (?5='[]' OR json_extract(o.envelope_json,'$.source.agent.feeder') IN (SELECT value FROM json_each(?5)))";
+/// `?4` is the canonical `since` ('' for none), `?5` a JSON array of feeders ('[]' for all).
+macro_rules! filter {
+    () => {
+        "o.wall_start_utc>=?4 AND (?5='[]' OR json_extract(o.envelope_json,'$.source.agent.feeder') IN (SELECT value FROM json_each(?5)))"
+    };
+}
+
+const FILTER: &str = filter!();
+
+// CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive, every other
+// table is a keyed lookup, and the feeder filter's json_each is the only other scan. The
+// planner's own order scanned the workspace first. Plans pinned by journal::tests::plans.
+// ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders, ?6 limit.
+pub(super) const SEARCH_SQL: &str = concat!(
+    "SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
+    filter!(),
+    " ORDER BY o.device_sequence DESC LIMIT ?6"
+);
+// This observation's refs drive and payloads are looked up by key, never scanned by workspace.
+// ?1 observation id, ?2 workspace, ?3 now.
+pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
 
 fn filter_params(filter: &Filter) -> Result<(String, String), String> {
     let since = filter.since.as_deref().map(canonical).transpose()?;

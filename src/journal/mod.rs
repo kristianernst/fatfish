@@ -635,20 +635,31 @@ fn upgrade_store(
     for (_, step) in &SCHEMA_STEPS[from.unwrap_or(SCHEMA_STEPS.len())..] {
         step(&db)?;
     }
+    // The store is at the current format now, so nothing below is a failed migration: if
+    // finishing fails, the marker stays (keeping the copy) and the next open retries it.
     if finishing {
         // The copy's 7 days count from here, when the upgrade is complete.
-        restamp(&path.with_extension("pre-upgrade.db"), now)
-            .map_err(|_| "journal_migration_failed")?;
-    }
-    match fs::remove_file(&marker) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err("journal_migration_failed".into())
+        if restamp(&path.with_extension("pre-upgrade.db"), now).is_err() {
+            return Ok(db);
         }
-        _ => Ok(db),
     }
+    // Unlinked and synced, or a power loss can bring the marker back and the next open would
+    // restamp the copy again, keeping it up to another window. An unlink or sync that fails
+    // leaves that to the next open.
+    if fs::remove_file(&marker).is_ok()
+        && File::open(path.parent().unwrap_or(path))
+            .and_then(|d| d.sync_all())
+            .is_ok()
+    {
+        #[cfg(test)]
+        tests::rekey::marker_synced();
+    }
+    Ok(db)
 }
 
 fn restamp(copy: &Path, now: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    tests::rekey::restamp_fault()?;
     let now = OffsetDateTime::parse(now, &Rfc3339).map_err(std::io::Error::other)?;
     let file = match OpenOptions::new()
         .write(true)

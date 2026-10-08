@@ -217,7 +217,10 @@ still gets a restore point. Once the copy is in place the writer durably creates
 `journal.rekey-pending` exists, or while the store is below the current format (a store an
 earlier build rekeyed may carry no marker), the store may already differ from the copy, so
 the copy is neither replaced nor expired, however old. The open that completes the upgrade
-re-stamps the copy's mtime after the final verify, then fsyncs the directory. It counts toward the store quota while it exists. If the free space
+re-stamps the copy's mtime after the final verify, then fsyncs the directory, then unlinks
+the marker and fsyncs the directory again, so a power loss cannot bring the marker back and
+re-stamp the copy a second time. The store is already at the current format by then: if the
+re-stamp fails the open still succeeds and the marker stays, so the next open retries it. It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
 old key form and format.
