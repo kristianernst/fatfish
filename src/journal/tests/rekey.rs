@@ -1345,8 +1345,9 @@ fn a_dry_run_and_a_writer_exclude_each_other() {
 
 #[test]
 fn a_dry_run_reads_a_journal_under_an_odd_path() {
-    // Space, %, ?, # and non-ASCII must all be percent-encoded in the file: URI, or SQLite
-    // reads them as escapes, the query or the fragment, and opens another path or none.
+    // Only %, ? and # must be percent-encoded in the file: URI, or SQLite reads them as an
+    // escape, the query or the fragment and opens another path or none. Space and non-ASCII
+    // pass through as they are; encoding them too is harmless.
     let parent = Fixture::new();
     fs::create_dir(&parent.directory).unwrap();
     let f = Fixture {
