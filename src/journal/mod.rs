@@ -674,6 +674,8 @@ fn stored_format_with(
     directory: &Path,
     key: &[u8],
 ) -> Result<String, String> {
+    // The snapshot opens don't canonicalize, and NOFOLLOW refuses a symlinked ancestor (#170).
+    let directory = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
     let path = directory.join("journal.db");
     refuse_missing_or_empty_journal(&path)?;
     match format_read_only(cipher, &path, key)? {
