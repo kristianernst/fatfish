@@ -12,7 +12,7 @@ them, encrypted.";
 pub fn error(code: &str) -> &'static str {
     match code {
         "batch_too_large" => "Nothing stored: over 500 lines or 8 MiB. Split the input",
-        "not_initialized" => "Not set up on this device. Run fatfish init to start",
+        "not_initialized" => "Not set up on this machine. Run fatfish init to start",
         "key_missing" => "Journal found but no key",
         "key_permissions_too_open" => "Key file is readable by others",
         "key_invalid" => "Key file is not a 32-byte file you own. Restore the original",
@@ -37,8 +37,12 @@ pub fn error(code: &str) -> &'static str {
         }
         "journal_missing" => "Key found but no journal",
         "journal_snapshot_unavailable" => {
-            "Dry run would change the journal. Run fatfish recent, then retry"
+            "The journal needs a quick recovery. Run fatfish init, then retry."
         }
+        "journal_gap_feeder_unknown" => {
+            "A newer fatfish wrote part of this journal. Upgrade fatfish to read it."
+        }
+        "budget_invalid" => "Budget must be between 100 and 4000",
         _ => "fatfish hit an internal error. Run fatfish version to report it",
     }
 }
@@ -76,4 +80,28 @@ fn field((name, issue): (&str, Issue)) -> String {
         (Issue::Path, _) => "is a path. Send the folder name",
     };
     format!("{name} {fix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every exit-2 refusal but `internal` has its own line.
+    #[test]
+    fn every_refusal_has_its_own_line() {
+        let internal = error("internal");
+        for code in "not_initialized key_missing key_permissions_too_open key_invalid wrong_key \
+            journal_schema_version_blocked journal_migration_failed rekey_failed \
+            journal_pre_upgrade_copy_not_removed journal_upgrade_needs_space \
+            sqlcipher_build_not_verified workspace_mismatch journal_missing \
+            journal_snapshot_unavailable journal_gap_feeder_unknown"
+            .split_whitespace()
+        {
+            assert_ne!(error(code), internal, "{code}");
+        }
+        assert_eq!(
+            error("journal_gap_feeder_unknown"),
+            "A newer fatfish wrote part of this journal. Upgrade fatfish to read it."
+        );
+    }
 }

@@ -234,8 +234,8 @@ re-stamp the copy a second time. The store is already at the current format by t
 re-stamp fails the open still succeeds and the marker stays, so the next open retries it. A
 marker that can never be unlinked would keep the copy re-stamped on every open, so it never
 expires on its own and a later upgrade keeps it unless that upgrade's expiry deletes rows
-(records or gaps): the journal reports it as `upgrade_marker_stuck` in `Journal::inspect`, and `fatfish status` (PR3b) must
-surface it. It counts toward the store quota while it exists. If the free space
+(records or gaps): the journal reports it as `upgrade_marker_stuck` in `Journal::inspect`, and `fatfish status` shows it
+(an `Upgrade marker stuck` row, and `"upgrade_marker_stuck":true` in its JSON). It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
 old key form and format.
@@ -272,10 +272,29 @@ old key form and format.
   due, or the copy's own window has passed with no upgrade marker to restamp it). An open that
   upgrades the store always leaves a copy, fresh or kept and restamped, so there only a match
   removes it.
+  The real forget's `Also deleted the pre-upgrade copy.` is judged under the writer lock: the
+  copy was there when its open took the lock and is gone after the forget (the open's expiry
+  or the match deleted it). No other writer runs in between, so another writer's delete is
+  never claimed (George's #149 gate).
   WAL frames with no `-shm` (a writer killed and its index removed) can't be read without
   writing a new index, so the dry run refuses with `journal_snapshot_unavailable` (exit 2,
-  not retryable as is) and writes nothing; any writer's open, `fatfish recent` for one,
-  recovers the WAL.
+  `retryable: true`) and writes nothing. The read commands (`status`, `context`, `search`,
+  `recent`) read through the same view and never write the journal either, fallback
+  included (BRA-187): a format-2 store is read at format 2, and WAL frames with no `-shm`
+  get the same refusal. Their one write is expiry of rows already due, under the writer
+  lock, with the copy rule above. With no rows due a read opens no writer connection and writes
+  nothing, so it never drops a copy that is merely past its 7 days. That is a deferral, not a
+  leak: the copy is the same encrypted file, unreadable without the key, and the next
+  writer's open (`fatfish ingest` or `fatfish forget`, for example; not `fatfish init`, whose
+  recovery runs no expiry) drops it, since every such open's expiry applies the copy rule
+  above. `fatfish forget --dry-run` already reports that drop
+  (`pre_upgrade_copy`). `fatfish init` on an existing journal recovers the WAL
+  (a writer's open under the writer lock, then its close) and changes nothing else: no
+  upgrade, expiry, source registration or unpause. It reads the format read-only first, so a
+  newer store is refused before any recovery or checkpoint, its files byte for byte, unless
+  the newer format is only in WAL frames with no `-shm`: then recovery merges the WAL and
+  removes `-wal` and `-shm` before it refuses. Nothing is lost (format 4, the rows and
+  integrity survive), but the files change. Any writer's open recovers it too.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
   WAL).
 - **Leftovers.** `forget` and `expire` also remove a `journal.pre-upgrade.db.partial` left by
@@ -285,14 +304,21 @@ A format-2 journal that fails to migrate (for example a pre-existing orphan row 
 `foreign_key_check`) reports the generic `journal_migration_failed` (exit 2). The migration
 is one transaction, so the store stays at format 2 row-for-row, but its key form may already
 be upgraded. Restore: with no fatfish process running, move `journal.db` (and any
-`journal.db-wal` and `journal.db-shm`) aside, then rename `journal.pre-upgrade.db` to
-`journal.db`; the previous build opens it, unless a retry's expiry deleted rows after the
-rekey and so replaced it with a copy of the rekeyed store, which the previous build cannot
-open. Inspect it with the previous build, repair the offending rows offline, then reopen with
-this build. Restoring never deletes either file.
+`journal.db-wal` and `journal.db-shm`) **outside** the journal directory, then rename
+`journal.pre-upgrade.db` to `journal.db`. Do not leave them in a subfolder of the journal
+directory: any directory entry there that is not a plain file makes the next open refuse
+with `journal_unexpected_directory_entry`. The previous build opens the restored store,
+unless a retry's expiry deleted rows after the rekey and so replaced it with a copy of the
+rekeyed store, which the previous build cannot open. Inspect it with the previous build,
+repair the offending rows offline, then reopen with this build. Restoring never deletes
+either file.
 Restoring loses everything written after the copy was made. A later upgrade of a rekeyed
 store keeps the older copy unless its expiry deletes rows (records or gaps), so restoring
 then goes back to before the first upgrade.
+
+Builds older than #130 (BRA-177 raw key) read a raw-key store as a wrong key
+(`sqlite_query_26`). They never reach a format check, so they can never show "format is
+newer" for a store this build wrote.
 
 ## 7. Deliberately not fixed here
 
