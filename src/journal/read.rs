@@ -92,7 +92,7 @@ impl Journal {
         filter: &Filter,
         limit: usize,
     ) -> Result<Vec<Record>, String> {
-        let query = keyword_query(query)?;
+        let query = keyword_query(query, " AND ")?;
         let (since, feeders) = filter_params(filter)?;
         let rows = Zeroizing::new(self.db.query(
             SEARCH_SQL,
@@ -107,6 +107,82 @@ impl Journal {
         )?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
+            .collect()
+    }
+
+    /// `fatfish context` candidates: up to 100 records matching any term, best bm25 first,
+    /// then newest, then id; with no terms, the newest. `true` when there are more.
+    pub fn context(
+        &self,
+        workspace: &WorkspaceId,
+        terms: Option<&str>,
+        filter: &Filter,
+    ) -> Result<(Vec<Record>, bool), String> {
+        let (since, feeders) = filter_params(filter)?;
+        let now = canonical(&self.now())?;
+        let rows = Zeroizing::new(match terms {
+            Some(terms) => self.db.query(
+                CONTEXT_SQL,
+                &[
+                    Param::Text(&keyword_query(terms, " OR ")?),
+                    Param::Text(workspace.as_str()),
+                    Param::Text(&now),
+                    Param::Text(&since),
+                    Param::Text(&feeders),
+                ],
+            )?,
+            None => self.db.query(
+                RECENT_SQL,
+                &[
+                    Param::Text(workspace.as_str()),
+                    Param::Integer(CONTEXT_ROWS + 1),
+                    Param::Text(&now),
+                    Param::Text(&since),
+                    Param::Text(&feeders),
+                ],
+            )?,
+        });
+        let more = rows.len() as i64 > CONTEXT_ROWS;
+        let records = rows.iter().take(CONTEXT_ROWS as usize);
+        let records = records.map(|row| self.read_record(workspace, text(&row[0])?));
+        Ok((records.collect::<Result<_, _>>()?, more))
+    }
+
+    /// A source's newest retained item (wall start, canonical) and how many distinct
+    /// locators its retained items carry.
+    pub fn activity(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+    ) -> Result<(Option<String>, u64), String> {
+        let now = canonical(&self.now())?;
+        let params = [
+            Param::Text(source.as_str()),
+            Param::Text(workspace.as_str()),
+            Param::Text(&now),
+        ];
+        let rows = self.db.query(ACTIVITY_SQL, &params)?;
+        let row = rows.first().ok_or("journal_read_failed")?;
+        let last = match &row[0] {
+            Cell::Text(at) => Some(at.clone()),
+            _ => None,
+        };
+        Ok((last, integer(row[1].clone())? as u64))
+    }
+
+    /// Every stored coverage gap, oldest first.
+    pub fn gaps(&self) -> Result<Vec<Gap>, String> {
+        let rows = self.db.query(GAPS_SQL, &[])?;
+        rows.iter()
+            .map(|row| {
+                Ok(Gap {
+                    gap_id: text(&row[0])?.to_owned(),
+                    wall_start_utc: text(&row[1])?.to_owned(),
+                    wall_end_utc: text(&row[2])?.to_owned(),
+                    reason: text(&row[3])?.to_owned(),
+                    feeder: text(&row[4]).ok().map(str::to_owned),
+                })
+            })
             .collect()
     }
 
@@ -444,6 +520,21 @@ pub(super) const SEARCH_SQL: &str = concat!(
     filter!(),
     " ORDER BY o.device_sequence DESC LIMIT ?6"
 );
+// The search join, with the terms ORed: FTS matches drive (BRA-193: the planner's own order
+// was quadratic), ranked by bm25, then newest, then id. Plan pinned by journal::tests::plans.
+// ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders.
+pub(super) const CONTEXT_SQL: &str = concat!(
+    "SELECT o.envelope_json FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
+    filter!(),
+    " ORDER BY bm25(text_search),o.device_sequence DESC,o.observation_id LIMIT 101"
+);
+/// What `context` uses of the 101 rows it reads; the 101st only says there are more.
+const CONTEXT_ROWS: i64 = 100;
+// The source's rows by a source index; expiry is a keyed lookup. Plan pinned by
+// journal::tests::plans. ?1 source, ?2 workspace, ?3 now.
+pub(super) const ACTIVITY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT json_extract(o.envelope_json,'$.item.locator')) FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
+// Rate-limited points kept 7 days: a scan of a handful of rows. Plan pinned.
+pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps ORDER BY wall_start_utc,gap_id";
 // This observation's refs drive and payloads are looked up by key, never scanned by workspace.
 // ?1 observation id, ?2 workspace, ?3 now.
 pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
@@ -478,7 +569,8 @@ fn read_limit(limit: usize) -> Result<i64, String> {
     }
 }
 
-fn keyword_query(query: &str) -> Result<Zeroizing<String>, String> {
+/// `join` is `" AND "` for search and `" OR "` for context.
+fn keyword_query(query: &str, join: &str) -> Result<Zeroizing<String>, String> {
     let terms: Vec<_> = query.split_whitespace().collect();
     if query.len() > 512
         || terms.is_empty()
@@ -491,7 +583,7 @@ fn keyword_query(query: &str) -> Result<Zeroizing<String>, String> {
     let mut expression = Zeroizing::new(String::new());
     for term in terms {
         if !expression.is_empty() {
-            expression.push_str(" AND ");
+            expression.push_str(join);
         }
         expression.push('"');
         for ch in term.chars() {

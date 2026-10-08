@@ -13,7 +13,7 @@ mod write;
 
 pub use keyed_probe::{exercise as keyed_probe, hold_close, hold_open, hold_sample};
 pub use model::{
-    Acceptance, Filter, Forget, Inspection, JournalSubmission, Outcome, Payload, Record,
+    Acceptance, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload, Record,
 };
 pub use probe::exercise;
 pub use read::snippet;
