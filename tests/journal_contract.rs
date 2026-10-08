@@ -100,7 +100,8 @@ mod linked {
         let mut db = std::ptr::null_mut();
         let mut last = String::new();
         // SAFETY: the strings outlive each call, `last` outlives sqlite3_exec, and
-        // `db` is closed once, after its last use.
+        // `db` is closed exactly once on every path, after its last use (a failed
+        // open still allocates a handle; sqlite3_close(NULL) is a no-op).
         unsafe {
             let open = sqlite3_open_v2(
                 c":memory:".as_ptr(),
@@ -108,7 +109,13 @@ mod linked {
                 SQLITE_OPEN_READWRITE_CREATE,
                 std::ptr::null(),
             );
-            assert_eq!(open, 0, "open :memory:");
+            if open != 0 {
+                let error = CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_string_lossy()
+                    .into_owned();
+                sqlite3_close(db);
+                panic!("open :memory: failed ({open}): {error}");
+            }
             let status = sqlite3_exec(
                 db,
                 sql.as_ptr(),
@@ -122,7 +129,7 @@ mod linked {
                     .to_string_lossy()
                     .into_owned()),
             };
-            sqlite3_close(db);
+            assert_eq!(sqlite3_close(db), 0, "close :memory:");
             result
         }
     }
@@ -193,6 +200,15 @@ SELECT x FROM t WHERE t MATCH 'journal';",
     )
     .expect("FTS5 missing from the linked SQLCipher");
     assert_eq!(hit, "synthetic journal text");
+    // Same strings as the self-check pin (native/sqlcipher-build.json linked.crypto).
+    // SQLCipher reports the provider only once a key has created a codec context.
+    let provider = sqlite("PRAGMA key = 'journal-contract'; PRAGMA cipher_provider;").unwrap();
+    let expected = if cfg!(target_os = "macos") {
+        "commoncrypto"
+    } else {
+        "openssl"
+    };
+    assert_eq!(provider, expected, "PRAGMA cipher_provider");
 }
 
 #[test]
