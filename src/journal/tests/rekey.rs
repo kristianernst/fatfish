@@ -723,6 +723,33 @@ fn a_forget_that_matches_nothing_keeps_the_copy() {
 }
 
 #[test]
+fn forget_all_with_only_gaps_drops_the_copy() {
+    // George's #147 probe: no observation, one coverage gap. --all deletes the gap, so the copy
+    // goes; a narrower forget leaves gaps alone and keeps it.
+    let f = Fixture::new();
+    legacy_rows(&f, &[]);
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    let wall = format_utc(OffsetDateTime::now_utc());
+    db.execute(
+        "INSERT INTO coverage_gaps VALUES('gap','d1',?1,?1,'paused','all',NULL)",
+        &[Param::Text(&wall)],
+    )
+    .unwrap();
+    drop(db);
+    let mut j = open_on(&f, 0).unwrap();
+    assert_eq!(copy_gaps(&f), Cell::Integer(1));
+    let personal = Forget::Workspace(workspace());
+    assert_eq!(j.forget(&personal, || Ok(())), Ok(0));
+    assert_eq!(count(&j, "coverage_gaps"), 1);
+    assert!(copy(&f).exists());
+    assert_eq!(j.forget(&Forget::All, || Ok(())), Ok(0));
+    assert_eq!(count(&j, "coverage_gaps"), 0);
+    assert!(!copy(&f).exists());
+}
+
+#[test]
 fn forget_fails_and_deletes_no_rows_while_the_copy_cannot_be_removed() {
     let f = Fixture::new();
     legacy_journal(&f, 0);
