@@ -194,7 +194,7 @@ pub struct Version {
 }
 
 pub struct Engine {
-    runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
+    pub runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
 }
 
 impl Engine {

@@ -1528,6 +1528,15 @@ fn a_dry_run_matches_as_the_forget_does() {
     assert!(copy(&f).exists());
     assert_eq!(j.forget(&Forget::All, || Ok(())), Ok(0));
     assert!(!copy(&f).exists());
+    // No copy: even when the forget matches, the dry run must not claim one would go.
+    let f = Fixture::new();
+    legacy_rows(&f, &[30]);
+    drop(open_on(&f, 0).unwrap());
+    fs::remove_file(copy(&f)).unwrap();
+    let s = Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap()).unwrap();
+    let (n, g, _, _) = s.preview_forget(&Forget::All).unwrap();
+    assert_eq!((n, g), (1, 0));
+    assert!(!s.forget_drops_copy(n, g).unwrap());
 }
 
 #[test]

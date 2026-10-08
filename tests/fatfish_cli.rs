@@ -558,6 +558,88 @@ fn forget_dry_run_deletes_nothing() {
     );
 }
 
+/// `--all` over coverage gaps alone: the dry run counts them, names the copy only when one
+/// exists, and the real forget reports the gaps it deleted (George's #147 parity).
+#[test]
+fn forget_dry_run_counts_coverage_gaps() {
+    use fatfish_spikes::engine::{Engine, Paths, Selector, Status};
+    use fatfish_spikes::policy::clock::MonotonicClock;
+    use fatfish_spikes::policy::identity::SourceIdentity;
+    use fatfish_spikes::policy::ids::{Feeder, SourceId};
+    use fatfish_spikes::runtime::CaptureOutcome;
+    use fatfish_spikes::runtime::adapter::Candidate;
+    use fatfish_spikes::runtime::sink::Item;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    let home = Home::new("gaps-dry");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let paths = Paths::under(&home.0.join("h")).unwrap();
+    let clock = Rc::new(MonotonicClock::default());
+    let mut engine = Engine::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+    let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
+    let identity = SourceIdentity::Agent {
+        feeder: Feeder::Git,
+    };
+    let source = SourceId::parse("fa7f1500-0000-4000-8000-000000000001").unwrap();
+    let outcome = engine
+        .runtime
+        .capture_authorized_as(&source, &identity, Some(id), || {
+            let item = Item::new(Some("abc"), None).unwrap();
+            Ok(Candidate::agent_text(identity.clone(), "inflight", item))
+        });
+    assert!(matches!(outcome, CaptureOutcome::Accepted(_)));
+    // Cancelling the in-flight capture leaves a coverage gap; the next store writes it.
+    assert_eq!(
+        engine.forget(&Selector::Feeder(Feeder::Git)).unwrap(),
+        (0, 0)
+    );
+    let line =
+        fatfish_spikes::engine::Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
+    assert_eq!(
+        engine.forget(&Selector::Feeder(Feeder::Note)).unwrap(),
+        (1, 0)
+    );
+    drop(engine);
+
+    let dry = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(dry.code, 0);
+    assert_eq!(
+        dry.out,
+        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":false}\n"
+    );
+    let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
+    assert_eq!(
+        tty.out,
+        "Would forget 0 items\nWould also forget 1 coverage gap\nDry run, nothing was forgotten\n"
+    );
+    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
+    fs::write(&copy, b"copy").unwrap();
+    let with_copy = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(
+        with_copy.out,
+        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":true}\n"
+    );
+    let tty_copy = home.run(&["forget", "--all", "--dry-run"], "", true);
+    assert_eq!(
+        tty_copy.out,
+        "Would forget 0 items\nWould also forget 1 coverage gap\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
+    );
+    // Dry runs wrote nothing: the copy and the gap stay.
+    assert_eq!(fs::read(&copy).unwrap(), b"copy");
+    let real = home.run(&["forget", "--all", "--yes"], "", false);
+    assert_eq!(
+        real.out,
+        "{\"v\":1,\"ok\":true,\"forgotten\":0,\"forgotten_gaps\":1}\n"
+    );
+    assert!(!copy.exists());
+    assert_eq!(
+        home.run(&["forget", "--all", "--yes"], "", true).out,
+        "Nothing matched, nothing forgotten.\n"
+    );
+}
+
 /// WAL frames with no -shm can't be read without writing an index: the dry run refuses by
 /// name, exit 2, and writes nothing. Any writer's open recovers the WAL.
 #[test]
