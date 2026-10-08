@@ -6,7 +6,7 @@ impl Journal {
         submission: &JournalSubmission,
         live: Live<'_>,
     ) -> Result<Outcome, CommitError> {
-        self.expire(&now_utc())?;
+        self.expire(&self.now())?;
         self.ensure_capacity(self.new_payload_bytes(submission)?)?;
         self.db.execute("BEGIN IMMEDIATE", &[])?;
         let result = self.write_observation(submission, live);
@@ -221,6 +221,35 @@ impl Journal {
         mac.finalize().into_bytes().into()
     }
 
+    /// A keyed UUIDv8 for a feeder's ref: the same ref sent again dedupes as
+    /// `Superseded`, and the id alone reveals nothing about the ref.
+    pub fn ref_submission_id(&self, feeder: Feeder, reference: &str) -> SubmissionId {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(self.submission_key.as_ref())
+            .expect("fixed HMAC key");
+        let feeder = match feeder {
+            Feeder::Git => "git",
+            Feeder::Note => "note",
+        };
+        for part in [feeder.as_bytes(), reference.as_bytes()] {
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part);
+        }
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&mac.finalize().into_bytes()[..16]);
+        id[6] = (id[6] & 0x0f) | 0x80;
+        id[8] = (id[8] & 0x3f) | 0x80;
+        let h: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let uuid = format!(
+            "{}-{}-{}-{}-{}",
+            &h[..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..]
+        );
+        SubmissionId::parse(&uuid).expect("uuid shape")
+    }
+
     pub(super) fn record_gap(&mut self, submission: &JournalSubmission, reason: GapReason) {
         self.queue_gap(&submission.device, reason);
         self.flush_gaps();
@@ -230,18 +259,15 @@ impl Journal {
         if reason == GapReason::StorageBlocked {
             return;
         }
+        let now = canonical(&self.now()).expect("current UTC date");
         if let Some((_, _, wall)) = self
             .pending_gaps
             .iter_mut()
             .find(|(id, gap, _)| id == device && *gap == reason)
         {
-            *wall = canonical(&now_utc()).expect("current UTC date");
+            *wall = now;
         } else if self.pending_gaps.len() < MAX_PENDING_GAPS {
-            self.pending_gaps.push((
-                device.clone(),
-                reason,
-                canonical(&now_utc()).expect("current UTC date"),
-            ));
+            self.pending_gaps.push((device.clone(), reason, now));
         }
     }
 
@@ -252,7 +278,7 @@ impl Journal {
         }
         // Rate-limit failed checks too. Diagnostics never spend the control reserve.
         self.next_gap_flush = now + GAP_FLUSH_INTERVAL;
-        let cutoff = expiry(&now_utc(), -7).expect("current UTC date");
+        let cutoff = expiry(&self.now(), -7).expect("current UTC date");
         self.pending_gaps.retain(|(_, _, wall)| *wall > cutoff);
         if self.pending_gaps.is_empty() || self.ensure_capacity(0).is_err() {
             return;
@@ -364,7 +390,7 @@ impl Journal {
         submission: &JournalSubmission,
     ) -> Result<bool, String> {
         // Retention and reclaimable WAL take priority over suppressing evidence.
-        self.expire(&now_utc())?;
+        self.expire(&self.now())?;
         let incoming = self.new_payload_bytes(submission)?;
         if !self.payload_budget(incoming)? {
             self.checkpoint()?;

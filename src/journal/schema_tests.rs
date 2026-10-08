@@ -5,7 +5,7 @@ use crate::policy::ids::{
     BootId, DeviceId, Feeder, GrantId, RetentionClass, SourceId, SubmissionId, WorkspaceId,
 };
 use crate::runtime::adapter::approved_text;
-use crate::runtime::sink::{SYNTHETIC_BOOT, SYNTHETIC_DEVICE};
+use crate::runtime::sink::{Item, SYNTHETIC_BOOT, SYNTHETIC_DEVICE};
 
 fn persisted() -> Value {
     serde_json::from_str(include_str!("../../examples/m12/observation-text.json")).unwrap()
@@ -60,6 +60,7 @@ fn runtime_submission() -> Submission {
         monotonic_end_ns: 180_000_000,
         bytes: approved_text("Dansk æøå\n日本語\n👩‍💻"),
         limits_reached: &[],
+        item: Default::default(),
     }
 }
 
@@ -538,4 +539,11 @@ fn app_owned_parsed_text_strings_are_zeroized() {
     let mut value = json!({"sensitive-key": [{"text": "synthetic private text"}]});
     zeroize_json(&mut value);
     assert_eq!(value, json!({}));
+}
+
+#[test]
+fn only_agent_sources_carry_an_item() {
+    let mut submission = runtime_submission();
+    submission.item = Item::new(Some("a1b2c3"), None).unwrap();
+    assert_eq!(from_runtime(&submission), Err("runtime_item_unsupported"));
 }
