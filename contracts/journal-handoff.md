@@ -215,11 +215,11 @@ any `forget` deletes it. It counts toward the store quota while it exists.
 
 A format-2 journal that fails to migrate (for example a pre-existing orphan row caught by
 `foreign_key_check`) reports the generic `journal_migration_failed` (exit 2). The migration
-is one transaction, so the store stays at format 2, but its key form may already be
-upgraded. Restore: with no fatfish process running, move `journal.db` (and any
+is one transaction, so the store stays at format 2 row-for-row, but its key form may already
+be upgraded. Restore: with no fatfish process running, move `journal.db` (and any
 `journal.db-wal` and `journal.db-shm`) aside, then rename `journal.pre-upgrade.db` to
-`journal.db`; the previous build opens it. Repair the offending rows offline, then reopen
-with this build. Restoring never deletes either file.
+`journal.db`; the previous build opens it. Inspect it with the previous build, repair the
+offending rows offline, then reopen with this build. Restoring never deletes either file.
 
 ## 7. Deliberately not fixed here
 

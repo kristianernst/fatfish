@@ -510,7 +510,7 @@ fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
         serde_json::from_str(include_str!("../../examples/m12/observation-image.json")).unwrap();
     assert_eq!(validate_envelope(&image), Ok(()));
     image["source"] = value["source"].clone();
-    assert!(validate_envelope(&image).is_err());
+    assert_eq!(validate_envelope(&image), Err("agent_text_only"));
 }
 
 #[test]
