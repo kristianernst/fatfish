@@ -123,17 +123,34 @@ function overviewEmpty() {
     );
 }
 
-function sourcesPanel(kind) {
+// Fixture times carry the local offset, so read the wall clock straight from the string (as status.html does).
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const SOURCE_ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
+const sameDay = (t, now) => t.slice(0, 10) === now.slice(0, 10);
+const date = t => `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
+const when = (t, now) => sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
+const since = (t, now) => sameDay(t, now) ? t.slice(11, 16) : date(t);
+
+// One Sources row from a status fixture source.
+function sourceRow(s, now) {
+    const r = { icon: SOURCE_ICONS[s.id], title: s.label };
+    if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
+    if (s.state === "failed") return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
+    return { ...r, detail: s.state === "parked" ? "Parked" : "Not installed", disabled: true };
+}
+
+// With a status fixture the rows show what the data says (gap reads fixtures/status-gap.json).
+function sourcesPanel(kind, status) {
     const kids = [header("Sources", ["Pluggable, and kept on this machine"], false)];
+    if (status) {
+        const rows = status.sources.map(s => sourceRow(s, status.generated_at));
+        return panel(...kids, ...rows.filter(r => !r.disabled).map(row), label("Not set up"), ...rows.filter(r => r.disabled).map(row));
+    }
+    if (kind === "gap") throw new Error('sourcesPanel("gap") reads its rows from fixtures/status-gap.json');
     if (kind === "live") {
         kids.push(
             row({ icon: "git", title: "Git", detail: "3 repos", meta: "Live", live: true }),
             row({ icon: "notes", title: "Notes", detail: "This machine", meta: "Live", live: true }),
-        );
-    } else if (kind === "gap") {
-        kids.push(
-            row({ icon: "git", title: "Git", detail: "Failed at 09:40", chevron: true }),
-            row({ icon: "notes", title: "Notes", detail: "This machine", meta: "Idle, last event Oct 7 14:02" }),
         );
     } else if (kind === "done") {
         kids.push(

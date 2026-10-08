@@ -9,8 +9,8 @@ Usage:
              ui/space/proof/SHA256SUMS and run sha256sum -c SHA256SUMS there.
     PROOF    optional proof names (for example install-add-note-build) or job
              names (install, install-copy, status, sources, first-run,
-             status-context). With
-             none, every job runs. Only the named PNGs are written.
+             status-context). With none, every job runs. Only the named
+             PNGs are written.
 
 Needs python3 with Pillow and a local Chrome or Chromium (CHROME=/path/to/chrome
 overrides the lookup). Each job serves this folder on 127.0.0.1 and opens one
