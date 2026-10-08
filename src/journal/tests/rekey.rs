@@ -683,12 +683,36 @@ fn pre_upgrade_copy_expires_after_7_days_and_forget_removes_it() {
     let partial = f.directory.join("journal.pre-upgrade.db.partial");
     File::create(&partial).unwrap();
     assert!(copy(&f).exists());
-    j.forget(
-        &Forget::Workspace(WorkspaceId::parse("nowhere").unwrap()),
-        || Ok(()),
-    )
-    .unwrap();
+    assert_eq!(j.forget(&Forget::All, || Ok(())), Ok(1));
     assert!(!copy(&f).exists() && !partial.exists());
+}
+
+#[test]
+fn a_forget_that_matches_nothing_keeps_the_copy() {
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    let mut j = f.reopen();
+    j.persist_resume().unwrap();
+    let original = fs::read(copy(&f)).unwrap();
+    let nowhere = Forget::Workspace(WorkspaceId::parse("nowhere").unwrap());
+    assert_eq!(j.forget(&nowhere, || Ok(())), Ok(0));
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    // Nothing stored matches, but a pending submission does: the copy goes.
+    let s = submitted(&j, CANARY, "personal", "2026-09-17T08:00:00Z", false);
+    let id = s.id.clone();
+    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
+    let pending = Forget::Period {
+        workspace: workspace(),
+        start_utc: "2026-09-17T07:00:00Z".into(),
+        end_utc: "2026-09-17T09:00:00Z".into(),
+    };
+    assert_eq!(j.forget(&pending, || Ok(())), Ok(0));
+    assert!(!copy(&f).exists());
+    assert_eq!(
+        j.commit_accepted(&id, &allow),
+        Some(Outcome::RevokedInFlight(GapReason::SourceChanged))
+    );
+    assert_eq!(count(&j, "observations"), 1);
 }
 
 #[test]
