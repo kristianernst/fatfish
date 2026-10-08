@@ -226,6 +226,48 @@ mod tests {
         assert_eq!(cut("ab, cd: ef", 9), "ab...");
         assert_eq!(cut("éééé", 6), "é...");
         assert!(cut(&"é".repeat(100), 51).len() <= 51);
+        assert_eq!(cut(&format!("ab {}", "x".repeat(60)), 43), "ab...");
+    }
+
+    #[test]
+    fn refs_and_terms_are_cut() {
+        let long = "r".repeat(30);
+        let item = Item {
+            feeder: Feeder::Note,
+            reference: Some(&long),
+            id: "id",
+            text: "",
+        };
+        assert_eq!(reference(&item), format!("{}...", "r".repeat(21)));
+        let terms = "t".repeat(100);
+        assert_eq!(what(&[&terms], None), format!("{}...", "t".repeat(77)));
+    }
+
+    /// The bullet that doesn't fit is cut to fit only with 80 bytes of room for its snippet:
+    /// 69 at budget 115, 89 at 120.
+    #[test]
+    fn the_last_bullet_is_cut_only_with_room() {
+        let (a, b) = (
+            format!("a {}", "word ".repeat(60)),
+            format!("b {}", "word ".repeat(60)),
+        );
+        let items = [&a, &b].map(|text| Item {
+            feeder: Feeder::Note,
+            reference: Some("r"),
+            id: "id",
+            text,
+        });
+        let tight = pack(&["word"], None, &items, false, false, 115);
+        assert!(
+            tight.ends_with("\n(+1 more; use fatfish search)\n"),
+            "{tight}"
+        );
+        let roomy = pack(&["word"], None, &items, false, false, 120);
+        let last = roomy.lines().last().unwrap();
+        assert!(
+            last.starts_with("- [note r] b word") && last.ends_with("..."),
+            "{roomy}"
+        );
     }
 
     /// Budgets from 100 to 4000 (every 7th, and both ends) hold, for ordinary and adversarial
@@ -286,7 +328,8 @@ mod tests {
     fn window_starts_before_a_late_match() {
         let text = format!("{}needle and the rest", "filler ".repeat(40));
         let shown = window(&text, &["NEEDLE"], 240);
-        assert!(shown.starts_with("...filler"), "{shown}");
+        let nine = format!("...{}needle", "filler ".repeat(9));
+        assert!(shown.starts_with(&nine), "{shown}");
         assert!(shown.contains("needle"), "{shown}");
         assert_eq!(window("needle first", &["needle"], 240), "needle first");
     }

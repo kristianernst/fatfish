@@ -339,7 +339,16 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
         ),
         ("observation_expiry", "metadata_by_expiry", "10 10"),
     ];
-    for stats in [&[][..], &loose_source_index[..]] {
+    // A selective-looking expiry index alone tempts e ahead of o.
+    let tight_expiry = [
+        (
+            "observations",
+            "observations_by_source_time",
+            "1000000 1000000 1",
+        ),
+        ("observation_expiry", "metadata_by_expiry", "10 1"),
+    ];
+    for stats in [&[][..], &loose_source_index[..], &tight_expiry[..]] {
         let fixture = Fixture::new();
         let journal = fixture.create();
         if !stats.is_empty() {

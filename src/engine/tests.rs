@@ -835,6 +835,12 @@ fn status_healthy() {
     ingest_at(
         &home,
         &mut engine,
+        "2026-10-08T12:30:00Z",
+        &git("Again", "a000004", "site"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
         "2026-10-08T12:56:00Z",
         &git("Third", "a000003", "infra"),
     );
@@ -938,12 +944,15 @@ fn status_gap_with_and_without_a_feeder() {
     }
 }
 
-/// A gap opened by a note feeder stays open while only git commits; a pause is never a gap.
+/// A gap opened by a note feeder stays open while only git commits, and the oldest open gap
+/// is the one shown; a gap at its feeder's last event, or a pause, is never a gap. Once all
+/// close, continuous since the newest.
 #[test]
 fn status_gap_rules() {
     let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
     ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("Handoff"));
     let journal = engine.runtime.sink();
+    journal.insert_gap("g0", "2026-10-08T06:00:00Z", "timeout", Some("note"));
     journal.insert_gap("g1", "2026-10-08T06:30:00Z", "paused", None);
     home.set("2026-10-08T07:00:00Z");
     assert!(matches!(
@@ -958,6 +967,8 @@ fn status_gap_rules() {
         "2026-10-08T07:10:00Z",
         &git("A", "c000001", "fatfish"),
     );
+    let journal = engine.runtime.sink();
+    journal.insert_gap("g3", "2026-10-08T07:05:00Z", "timeout", Some("note"));
     let health = engine.status().unwrap();
     let Continuity::Gap(gap) = &health.continuity else {
         panic!("no gap")
@@ -968,6 +979,23 @@ fn status_gap_rules() {
     );
     assert_eq!(sources(&health)[1].1, "failed");
     assert_eq!(sources(&health)[0].1, "live");
+    ingest_at(&home, &mut engine, "2026-10-08T07:20:00Z", &note("Back"));
+    let Continuity::Healthy { since } = engine.status().unwrap().continuity else {
+        panic!("still a gap")
+    };
+    assert_eq!(since, "2026-10-08T07:05:00Z");
+}
+
+/// An empty journal says so; the engine itself refuses budgets outside 100 to 4000.
+#[test]
+fn context_on_an_empty_journal_and_out_of_range_budgets() {
+    let (_home, engine) = home_at("2026-10-08T13:00:00Z");
+    let out = engine.context("deploy", &Brief::default()).unwrap();
+    assert_eq!(out, "fatfish context for: deploy. Nothing captured yet.\n");
+    for budget in [99, 4001] {
+        let error = engine.context("deploy", &brief(None, budget)).unwrap_err();
+        assert_eq!(error.code, "budget_invalid");
+    }
 }
 
 /// BRA-188 status-empty: set up, nothing stored. A stuck upgrade marker is surfaced.

@@ -808,10 +808,34 @@ fn status_goldens() {
         (
             piped.code,
             &json["continuity"],
-            &json["sources"][1]["state"]
+            &json["sources"][1]["state"],
+            &json["capture_enabled"]
         ),
-        (0, &Value::from("healthy"), &Value::from("live"))
+        (
+            0,
+            &Value::from("healthy"),
+            &Value::from("live"),
+            &Value::from(true)
+        )
     );
+    // On a terminal Live and Healthy are lime, unless NO_COLOR is set or TERM is dumb.
+    for (name, value, lime) in [
+        ("TERM", "xterm", true),
+        ("NO_COLOR", "1", false),
+        ("TERM", "dumb", false),
+    ] {
+        let mut c = home.command();
+        c.env("TERM", "xterm")
+            .env_remove("NO_COLOR")
+            .env(name, value);
+        c.arg("--home").arg(home.0.join("h")).arg("status");
+        let tty = run(c, "", true);
+        assert_eq!(
+            (tty.code, tty.out.contains('\x1b')),
+            (0, lime),
+            "{name}={value}"
+        );
+    }
     let key = home.0.join("h/agents.key");
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
@@ -834,6 +858,9 @@ fn status_goldens() {
 #[test]
 fn context_prints_markdown() {
     let home = Home::new("context");
+    // The budget is checked before the journal is opened.
+    let early = home.run(&["context", "a", "--budget", "99"], "", false);
+    assert_eq!(early.code, 64);
     assert_eq!(home.run(&["init"], "", false).code, 0);
     let empty = home.run(&["context", "fix", "auth"], "", false);
     assert_eq!(
