@@ -37,6 +37,7 @@ use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+const PRE_UPGRADE_COPY_DAYS: i64 = 7;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
 const MAX_PENDING_GAPS: usize = 32;
@@ -638,19 +639,32 @@ fn keep_pre_upgrade_copy(path: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let directory = path.parent().unwrap_or(path);
+    // A crash mid-copy leaves a `.partial`; the space check must not count it.
+    let partial = path.with_extension("pre-upgrade.db.partial");
+    if let Err(error) = fs::remove_file(&partial)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    File::open(directory)?.sync_all()?;
     let free = free_bytes(directory).map_err(|_| std::io::ErrorKind::Other)?;
     #[cfg(test)]
-    let free = free.saturating_sub(tests::rekey::taken());
+    let free = tests::rekey::simulated_free(free, directory);
     if free < FREE_RESERVE.saturating_add(fs::metadata(path)?.len()) {
         return Err(std::io::ErrorKind::StorageFull.into());
     }
-    let partial = path.with_extension("pre-upgrade.db.partial");
-    create_durably(&partial, Some(path))?;
-    #[cfg(test)]
-    tests::rekey::crash_point("partial");
-    if !same_bytes(path, &partial)? {
-        fs::remove_file(&partial)?;
-        return Err(std::io::ErrorKind::InvalidData.into());
+    let written = create_durably(&partial, Some(path)).and_then(|()| {
+        #[cfg(test)]
+        tests::rekey::crash_point("partial");
+        if same_bytes(path, &partial)? {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::InvalidData.into())
+        }
+    });
+    if let Err(error) = written {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
     }
     fs::rename(&partial, &copy)?;
     File::open(directory)?.sync_all()
@@ -681,7 +695,9 @@ fn drop_pre_upgrade_copy(directory: &Path, now: Option<&str>) -> Result<(), Stri
     let mut doomed = vec![directory.join("journal.pre-upgrade.db.partial")];
     if let Ok(written) = fs::symlink_metadata(&copy).and_then(|m| m.modified()) {
         match now {
-            Some(now) if expiry(&format_utc(written.into()), 7)? > canonical(now)? => {}
+            Some(now)
+                if expiry(&format_utc(written.into()), PRE_UPGRADE_COPY_DAYS)?
+                    > canonical(now)? => {}
             _ => doomed.push(copy),
         }
     }
@@ -694,6 +710,8 @@ fn drop_pre_upgrade_copy(directory: &Path, now: Option<&str>) -> Result<(), Stri
         }
     }
     if removed {
+        #[cfg(test)]
+        let directory = &tests::rekey::sync_target(directory);
         File::open(directory)
             .and_then(|d| d.sync_all())
             .map_err(|_| "journal_pre_upgrade_copy_not_removed")?;

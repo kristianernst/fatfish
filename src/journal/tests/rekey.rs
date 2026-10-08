@@ -9,11 +9,26 @@ use std::process::Stdio;
 const FIXTURE_KEY: [u8; 32] = [0x42; 32];
 const DIGEST: &str = "SELECT (SELECT count(*) FROM observations) || ':' || (SELECT count(*) FROM text_search) || ':' || (SELECT count(*) || ':' || ifnull(sum(length(b)), 0) || ':' || ifnull(group_concat(hex(substr(b, 1, 8)), ''), '') FROM filler)";
 
-thread_local!(static TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+thread_local! {
+    static DISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-/// Test-only: free bytes the pre-upgrade copy's space check must not count.
-pub(in crate::journal) fn taken() -> u64 {
-    TAKEN.get()
+/// Test-only: on a simulated disk of `DISK` bytes, free space is what the
+/// journal directory leaves of it.
+pub(in crate::journal) fn simulated_free(real: u64, directory: &Path) -> u64 {
+    DISK.get().map_or(real, |disk| {
+        disk.saturating_sub(directory_bytes(directory).unwrap())
+    })
+}
+
+/// Test-only: a directory fsync that fails, by syncing a path that is not there.
+pub(in crate::journal) fn sync_target(directory: &Path) -> PathBuf {
+    if FAIL_SYNC.get() {
+        directory.join("missing")
+    } else {
+        directory.into()
+    }
 }
 
 /// Test-only crash hook in `upgrade_store`; inert unless a crash child set it.
@@ -421,6 +436,13 @@ fn forget_fails_and_deletes_no_rows_while_the_copy_cannot_be_removed() {
     );
     assert_eq!(count(&j, "observations"), 1);
     fs::remove_dir(copy(&f)).unwrap();
+    // An unlink counts only once the directory sync succeeds.
+    File::create(copy(&f)).unwrap();
+    FAIL_SYNC.set(true);
+    let forgot = j.forget(&Forget::All, || Ok(()));
+    FAIL_SYNC.set(false);
+    assert_eq!(forgot, Err("journal_pre_upgrade_copy_not_removed".into()));
+    assert_eq!(count(&j, "observations"), 1);
     assert_eq!(j.forget(&Forget::All, || Ok(())), Ok(1));
     assert_eq!(count(&j, "observations"), 0);
 }
@@ -472,9 +494,9 @@ fn pre_upgrade_copy_includes_rows_only_in_the_wal() {
 fn upgrade_without_space_for_the_copy_is_refused_and_writes_nothing() {
     let f = main_fixture();
     let before = snapshot(&f.directory);
-    TAKEN.set(u64::MAX);
+    DISK.set(Some(0));
     let refused = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
-    TAKEN.set(0);
+    DISK.set(None);
     let Err(code) = refused else {
         panic!("upgraded")
     };
@@ -488,7 +510,14 @@ fn upgrade_without_space_for_the_copy_is_refused_and_writes_nothing() {
     };
     assert_eq!(scalar(&old, VERSION), Cell::Text("2".into()));
     drop(old);
-    assert!(!f.reopen().db.legacy_key());
+    // A crash mid-copy left a full `.partial`; a disk that fits one copy, not two, accepts.
+    let len = fs::metadata(f.directory.join("journal.db")).unwrap().len();
+    let partial = f.directory.join("journal.pre-upgrade.db.partial");
+    fs::write(&partial, vec![0; len as usize]).unwrap();
+    DISK.set(Some(FREE_RESERVE + 2 * len + len / 2));
+    let opened = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    DISK.set(None);
+    assert!(!opened.unwrap().db.legacy_key() && !partial.exists());
 }
 
 #[test]
@@ -510,8 +539,8 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
         ("journal_schema_version_blocked", Some(2))
     );
     let stored = stored_format_with(&f.cipher, &f.directory, f.key.as_ref()).unwrap();
-    // Read-only: the reader leaves SQLite's empty WAL and its index, which only a
-    // writer removes; every other byte is unchanged.
+    // Read-only: the reader leaves SQLite's empty WAL and its 32 KiB index (0600),
+    // which the next writer removes; every other byte is unchanged.
     let mut after = snapshot(&f.directory);
     assert_eq!(after.remove(OsStr::new("journal.db-wal")), Some(vec![]));
     assert!(after.remove(OsStr::new("journal.db-shm")).is_some());
