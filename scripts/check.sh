@@ -12,6 +12,8 @@ sh scripts/no-network.sh
 sh scripts/test-install.sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
+# owner-ui serve is feature-gated (BRA-224); keep clippy clean with it on too.
+cargo clippy --locked --all-targets --features owner-ui -- -D warnings
 # Default-parallel. crash_child raises NOFILE and CLOEXECs inherited fds
 # (BRA-67); do not serialize the suite to hide a child-exit flake.
 cargo test --locked

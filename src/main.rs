@@ -52,10 +52,12 @@ impl Cli {
                     Some(std::path::Path::new(html)),
                 )?)
             }
+            #[cfg(feature = "owner-ui")]
             [cmd, action, directory] if cmd == "owner-ui" && action == "serve" => {
                 let mut session = OwnerPanel::open(std::path::Path::new(directory))?;
                 fatfish_spikes::owner_ui::serve(&mut session, 17463)?;
             }
+            #[cfg(feature = "owner-ui")]
             [cmd, action, directory, port] if cmd == "owner-ui" && action == "serve" => {
                 let port: u16 = port.parse().map_err(|_| "port_invalid")?;
                 let mut session = OwnerPanel::open(std::path::Path::new(directory))?;
@@ -76,7 +78,7 @@ impl Cli {
 
 fn usage() {
     println!(
-        "fatfish synthetic probes\n  cargo run -- fixtures\n  cargo run -- sqlcipher-linked\n  cargo run -- sqlcipher-exercise /absolute/new/fixture-directory\n  cargo run -- journal-exercise /absolute/new/fixture-directory\n  cargo run -- native-text-exercise /absolute/new/fixture-directory\n  cargo run -- enrolled-app-exercise /absolute/new/fixture-directory\n  cargo run -- owner-controls-exercise /absolute/new/fixture-directory\n  cargo run -- owner-ui exercise /absolute/new/fixture-directory [html-directory]\n  cargo run -- owner-ui serve /absolute/new/fixture-directory [port]\n  cargo run -- live-ax-exercise /absolute/new/fixture-directory\n  scripts/build-probe.sh [signing identity]\nSee spikes/M1.0/README.md and docs/test-plans/m1.2-storage.md."
+        "fatfish synthetic probes\n  cargo run -- fixtures\n  cargo run -- sqlcipher-linked\n  cargo run -- sqlcipher-exercise /absolute/new/fixture-directory\n  cargo run -- journal-exercise /absolute/new/fixture-directory\n  cargo run -- native-text-exercise /absolute/new/fixture-directory\n  cargo run -- enrolled-app-exercise /absolute/new/fixture-directory\n  cargo run -- owner-controls-exercise /absolute/new/fixture-directory\n  cargo run -- owner-ui exercise /absolute/new/fixture-directory [html-directory]\n  cargo run --features owner-ui -- owner-ui serve /absolute/new/fixture-directory [port]\n  cargo run -- live-ax-exercise /absolute/new/fixture-directory\n  scripts/build-probe.sh [signing identity]\nSee spikes/M1.0/README.md and docs/test-plans/m1.2-storage.md."
     );
 }
 

@@ -12,6 +12,12 @@ cargo run --locked -- fixtures
 sh scripts/check.sh
 ```
 
+The local owner-ui HTTP inspector (`owner-ui serve`) is behind the cargo feature `owner-ui` (off by default), so default `fatfish-spikes` builds do not link `TcpListener` (BRA-224):
+
+```sh
+cargo run --locked --features owner-ui -- owner-ui serve /absolute/new/fixture-directory [port]
+```
+
 Rust 1.91.1 is pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (with rustfmt and Clippy), which rustup selects automatically. The original M1.0 machine had that compiler only under the `stable` toolchain name; on such a machine use `RUSTUP_TOOLCHAIN=stable` after confirming `rustc +stable --version` is exactly 1.91.1. Dependencies are pinned by `Cargo.lock`. `CARGO_NET_OFFLINE=true` works with the already populated Cargo cache. `sh scripts/check.sh` requires `python3` (`scripts/sp03_evidence.py` and `scripts/linux_fake_lane_reports.py`); its tests use the statically linked SQLCipher in-process, with no separate SQLCipher test build (BRA-170).
 
 `fixtures` reports 13 synthetic session transitions, eight geometry cases, and A→B→A rejection. Tests include a late worker released only after the block acknowledgment. These are ordering and geometry experiments, **not observations of OS lock or capture behavior**.
