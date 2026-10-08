@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+# No-network source guard (BRA-220): offline and cheap, so it runs first.
+sh scripts/no-network.sh
 sh scripts/build-sqlcipher-test.sh
 export FATFISH_SQLCIPHER_TEST_MANIFEST="$(pwd)/target/sqlcipher-test/manifest.json"
 cargo fmt --all -- --check

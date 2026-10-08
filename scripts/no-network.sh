@@ -13,7 +13,8 @@
 # The match is lexical, so a comment naming one of these also fails: reword
 # it. To allow a new socket use, open a ticket and get a ruling first.
 #
-# Offline; needs only sh and rg. Run by scripts/supply-chain.sh.
+# Offline; needs only sh and rg. Run first by scripts/check.sh and by
+# scripts/supply-chain.sh.
 # Usage: sh scripts/no-network.sh [repo-root]   (default: this repo)
 # Exit: 0 clean, 1 on any hit, 2 if rg is missing or fails.
 set -eu

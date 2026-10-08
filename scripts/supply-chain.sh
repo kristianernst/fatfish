@@ -5,8 +5,9 @@
 # BRA-209 / BRA-210.
 #
 # Not part of check.sh: it fetches the RustSec advisory DB (network) and
-# needs tools that check.sh does not. Gates run it on any PR touching
-# Cargo.lock. scripts/test-supply-chain.sh tests the tool lookup offline.
+# needs tools that check.sh does not (check.sh runs only no-network.sh).
+# Gates run it on any PR touching Cargo.lock. scripts/test-supply-chain.sh
+# tests the tool lookup offline.
 #
 # Install (versions used for the BRA-209 audit):
 #   cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2
