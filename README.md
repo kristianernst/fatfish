@@ -6,6 +6,87 @@ Local, Rust-first, single-person work capturer. Text and optional images are fir
 
 **Frozen handoff:** revision 0.1, September 11, 2026. The package table below is that handoff, not the current tree.
 
+## Install and first run
+
+fatfish keeps a local, encrypted journal of your work on this machine and serves it back to your agents as context. You add notes; an agent reads them back with `fatfish context`.
+
+Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.
+
+What you hand an agent with `fatfish context` goes wherever that agent sends it.
+
+### Install
+
+```sh
+git clone https://github.com/kristianernst/fatfish.git
+cd fatfish
+sh scripts/install.sh
+```
+
+The script installs the `fatfish` binary to `~/.local/bin`. It doesn't need sudo.
+
+If your shell can't find `fatfish` afterwards, `~/.local/bin` isn't on your PATH. Add this line to `~/.profile` (or your shell's startup file), then open a new terminal:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+`fatfish version` shows which release is running.
+
+### Set up
+
+```sh
+fatfish init
+```
+
+This creates your key and your journal, and prints where they are:
+
+- Key: `~/.config/fatfish/agents.key`
+- Journal: `~/.local/share/fatfish/agents/`
+
+If `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is set, they go to `$XDG_CONFIG_HOME/fatfish/agents.key` and `$XDG_DATA_HOME/fatfish/agents/` instead. With `--home DIR` or `FATFISH_HOME`, both live under DIR. Running `fatfish init` again changes nothing. `fatfish status` exits 0 once you're set up.
+
+### Add a note and read it back
+
+```sh
+fatfish ingest --feeder note --ref first-note \
+  --locator my-project --text "Chose SQLite for the index because it needs search"
+```
+
+`--ref` is a new id for the note. `--locator` is the repo folder name, not a full path. A ref that is already stored is a duplicate and isn't stored again.
+
+```sh
+fatfish recent                  # the newest items, newest first
+fatfish search sqlite index     # items that contain every term
+fatfish context "index search"  # a short markdown brief for an agent
+```
+
+`context` prints one header line, then one line per item, best match first, packed to fit `--budget` (default 800 tokens). With `--since 1d` and no terms, it lists the newest items. Every command has `--help`.
+
+### Forget
+
+`fatfish forget` deletes stored items for good. There is no undo. Do a dry run first:
+
+```sh
+fatfish forget --feeder note --dry-run
+fatfish forget --feeder note
+```
+
+Pick one selector: `--id ID` (the `id` in `fatfish recent --json` or `fatfish search --json`), `--feeder note`, or `--all --yes`. `fatfish forget --help` covers what else it deletes and what stays on disk.
+
+### Uninstall
+
+Remove the binary:
+
+```sh
+rm ~/.local/bin/fatfish
+```
+
+Your key and journal stay where `fatfish init` put them: `~/.config/fatfish/agents.key` and `~/.local/share/fatfish/agents/` by default. To delete your stored items as well, run `fatfish forget --all --yes` before you remove the binary. The key and journal files stay either way.
+
+### Using fatfish from an agent
+
+[docs/agents-snippet.md](docs/agents-snippet.md) has a section to paste into an AGENTS.md, CLAUDE.md or similar file in your own repos. It tells the agent when to call `fatfish context` and how to add a note.
+
 ## Start here
 
 - [AGENTS.md](AGENTS.md) and `sh scripts/check.sh`
