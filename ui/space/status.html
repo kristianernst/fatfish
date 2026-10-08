@@ -64,6 +64,10 @@
             min-width: 0;
         }
 
+        .status-header.is-error .section-label-caption {
+            color: var(--color-text-secondary);
+        }
+
         .row-meta.is-live {
             color: var(--color-status-live);
         }
@@ -92,6 +96,7 @@
             not_initialized: ["Not set up on this device. Run fatfish init to start"],
             journal_missing: ["Key found but no journal", "Expected the journal at ~/.local/share/fatfish/agents/"],
             key_permissions_too_open: ["Key file is readable by others"],
+            key_missing: ["Journal found but no key"],
         };
         // BRA-188 has no recent fixture, so these are the BRA-183 v1.2 part 3 panel examples.
         const RECENT = [
@@ -101,15 +106,20 @@
         const NOTHING_YET = { icon: "more-muted", title: "Nothing captured yet", detail: "Connect git to start", muted: true };
 
         // Fixture times carry the local offset, so read the wall clock straight from the string.
-        const when = (t, now) => t.slice(0, 10) === now.slice(0, 10) ? t.slice(11, 16) : `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
+        const sameDay = (t, now) => t.slice(0, 10) === now.slice(0, 10);
+        const date = t => `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
+        // Events from an earlier day get date and time; the continuity start keeps the date only, as status-healthy.txt does.
+        const when = (t, now) => sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
+        const since = (t, now) => sameDay(t, now) ? t.slice(11, 16) : date(t);
+        const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
         const label = text => `<div class="section-label"><p class="section-label-label">${text}</p></div>`;
 
-        const header = (title, captions, more) => `
-            <div class="status-header">
+        const header = (title, captions, more, error) => `
+            <div class="status-header${error ? " is-error" : ""}">
                 <div class="section-label">
-                    <p class="section-label-label">${title}</p>
-                    <p class="section-label-caption">${captions.join("<br>")}</p>
+                    <p class="section-label-label">${esc(title)}</p>
+                    <p class="section-label-caption">${captions.map(esc).join("<br>")}</p>
                 </div>
                 ${more ? `<button type="button" class="icon-button is-quiet" aria-label="More"><img class="icon-button-glyph" src="icons/more.svg" width="20" height="20" alt=""></button>` : ""}
             </div>`;
@@ -118,10 +128,10 @@
             <button type="button" class="row${r.gap ? " is-gap" : ""}"${r.muted ? " disabled" : ""}>
                 <span class="row-mark"><img src="icons/${r.icon}.svg" alt=""></span>
                 <span class="row-text">
-                    <span class="row-title">${r.title}</span>
-                    <span class="row-secondary">${r.detail}</span>
+                    <span class="row-title">${esc(r.title)}</span>
+                    <span class="row-secondary">${esc(r.detail)}</span>
                 </span>
-                ${r.meta ? `<span class="row-meta${r.live ? " is-live" : ""}">${r.meta}</span>` : ""}
+                ${r.meta ? `<span class="row-meta${r.live ? " is-live" : ""}">${esc(r.meta)}</span>` : ""}
                 ${r.chevron ? `<span class="row-chevron" aria-hidden="true"><img class="chevron-rest" src="icons/chevron-muted.svg" alt=""><img class="chevron-hover" src="icons/chevron.svg" alt=""></span>` : ""}
             </button>`;
 
@@ -137,14 +147,15 @@
         function journalRow(st) {
             const now = st.generated_at;
             if (st.continuity === "healthy") {
-                return { icon: "folder", title: "Journal", detail: `Continuous since ${when(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true };
+                return { icon: "folder", title: "Journal", detail: `Continuous since ${since(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true };
             }
+            if (!st.gap) return { icon: "folder", title: "Journal", detail: "No gap record", meta: st.continuity };
             const failed = st.gap.reason === "adapter_unavailable" && st.gap.feeder ? `, ${st.gap.feeder} feeder failed` : "";
             return { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}${failed}`, meta: "Gap", gap: true };
         }
 
         function panels(st) {
-            if (st.ok === false) return [header("fatfish", ERRORS[st.code], true)];
+            if (st.ok === false) return [header("fatfish", ERRORS[st.code] || [st.code], true, true)];
             const rows = st.sources.map(s => sourceRow(s, st.generated_at));
             const sources = rows.filter(r => !r.muted).map(row).join("");
             const notSetUp = label("Not set up") + rows.filter(r => r.muted).map(row).join("");
@@ -158,10 +169,11 @@
             return [overview, header("Sources", ["Pluggable, and kept on this device"], false) + sources + notSetUp];
         }
 
-        Promise.all(STATES.map(s => fetch(`fixtures/status-${s}.json`).then(r => r.json()))).then(all => {
-            document.getElementById("status-plate").insertAdjacentHTML("beforeend", all.map((st, i) => panels(st).map((p, j) => `
+        Promise.allSettled(STATES.map(s => fetch(`fixtures/status-${s}.json`).then(r => r.json()).then(panels))).then(all => {
+            const failed = s => [header("fatfish", [`Couldn't read status-${s}.json`], true, true)];
+            document.getElementById("status-plate").insertAdjacentHTML("beforeend", all.map((r, i) => (r.value || failed(STATES[i])).map((p, j) => `
                 <div class="status-cell">
-                    <section class="panel status-panel" id="status-${STATES[i]}${j ? "-sources" : ""}" aria-label="${STATES[i]}">${p}</section>
+                    <section class="panel status-panel" id="status-${STATES[i]}${j ? "-sources" : ""}" aria-label="${STATES[i]}${j ? " sources" : ""}">${p}</section>
                     <p class="status-note">status-${STATES[i]}.json</p>
                 </div>`).join("")).join(""));
         });
