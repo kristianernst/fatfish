@@ -44,6 +44,12 @@
 # _bytes) is checked in a use only, so a field or argument named include
 # (Opt { include: true }, h(1, include)) passes, and so does include passed
 # as a token to another macro (m!(0, include)): the two read the same.
+# Every source rg uses --text (BRA-230): a NUL byte would otherwise make rg
+# skip the whole .rs file as binary (use std::net::TcpStream; // <NUL>
+# would pass). A .rs file that contains a NUL also fails outright.
+# path = ".." after !( / !{ / ![ (macro args) and #[$ident = ..] (dynamic
+# path key) are checked as #[path] too (BRA-230): m!(path = "net.txt") and
+# m!(path) with #[$k = "net.txt"] no longer slip through.
 #
 # Offline; needs sh, rg, mktemp and rm. Run first by scripts/check.sh and by
 # scripts/supply-chain.sh.
@@ -78,7 +84,7 @@ walk() {
   shift
   (
     status=0
-    rg --no-config --no-ignore --hidden --no-heading --line-number \
+    rg --no-config --text --no-ignore --hidden --no-heading --line-number \
       --color never --type rust --glob '!/target/' --glob '!/vendor/' "$@" \
       >"$tmp/$name" || status=$?
     echo "$status" >"$tmp/$name.status"
@@ -107,6 +113,10 @@ walk tool -e "$tool" .
 #     No string or comment is parsed: #[cfg_attr(all(), doc = "]", path =
 #     "net.txt")], doc = r"\", or /* " */ before path cannot hide it
 #     (BRA-226).
+#   - path = after !( / !{ / ![ (a macro argument list; KIND: path), same
+#     string / raw / $ value rule (BRA-230): m!(path = "net.txt") fails;
+#   - #[$ident = ..] (dynamic path key; KIND: path): m!(path) with
+#     #[$k = "net.txt"] in the macro body fails (BRA-230).
 # A use (up to its ";") of include, raw (r#) or not, right after use, ::,
 # { or a comma and followed by as, a comma, ";" or "}", with blanks or
 # comments in between (use core::include as inc; or a re-export), has a
@@ -119,9 +129,11 @@ inc1='\b(?P<im>include(?:_str|_bytes)?)\s*!(?:\s*(?P<id>[(\[{])\s*(?P<il>"[^"\\\
 c='(?:\s|/\*(?s:.*?)\*/|//[^\n]*)*'
 inc2='#\s*!?\s*\['"$c"'(?:r#)?(?P<pk>path)'"$c"'=(?P<pa>[^\S\n]*(?:"[^"\n]*")?[^\]\n,]*)'
 inc3=','"$c"'(?:r#)?(?P<pc>path)'"$c"'='"$c"'(?P<pv>(?:"[^"\n]*"|r#*"|\$)[^\]\n,]*)'
+inc4='!\s*[(\[{]'"$c"'(?:r#)?(?P<pm>path)'"$c"'='"$c"'(?P<pn>(?:"[^"\n]*"|r#*"|\$)[^\]\n,)}]*)'
+inc5='#\s*!?\s*\['"$c"'\$[A-Za-z_][A-Za-z0-9_]*'"$c"'=(?P<pz>[^\S\n]*(?:"[^"\n]*")?[^\]\n,]*)'
 walk include --only-matching --multiline \
-  --replace '${im}${pk}${pc} ${id}${il}${ie}${ix}${pa}${pv}' \
-  -e "$inc1" -e "$inc2" -e "$inc3" .
+  --replace '${im}${pk}${pc}${pm} ${id}${il}${ie}${ix}${pa}${pv}${pn}${pz}' \
+  -e "$inc1" -e "$inc2" -e "$inc3" -e "$inc4" -e "$inc5" .
 # --null (NUL after FILE) so commentonly can read each line safely.
 walk use --null --multiline \
   -e '\buse\b(?:[^;]*?(?:::|[{,]))?'"$c"'(?:r#)?include\b'"$c"'(?:as\b|[,;}])' .
@@ -129,6 +141,9 @@ walk use --null --multiline \
 # around as included), re-exported, or passed as a token to a macro that
 # calls it. Only NAME! is a call (BRA-226).
 walk bare --null --multiline -e '\binclude_(?:str|bytes)\b\s*(?:[^!\s]|\z)' .
+# NUL in a .rs file (BRA-230): fail even if no other pattern hits. --text on
+# the walks above already reads past NUL; this names the file clearly.
+walk nul -a -l -e '\x00' .
 
 # walked NAME WHAT: rg exit status of walk NAME (after wait); 2 if unknown.
 walked() {
@@ -167,7 +182,7 @@ commentonly() {
   [ "$status" -eq 0 ] || return 0
   status=0
   rg --no-config --text --no-filename --no-line-number --color never \
-    --invert-match -e '\x00[0-9]+:[[:blank:]]*//(?://|[^/!"*]|\*+[^"*/]|\**$)(?:[^"*]|\*+[^"*/])*\**$' \
+    --invert-match -e '^[^\x00]*\x00[0-9]+:[[:blank:]]*//(?://|[^/!"*]|\*+[^"*/]|\**$)(?:[^"*]|\*+[^"*/])*\**$' \
     -- "$tmp/$1" >"$tmp/$1.code" || status=$?
   case "$status" in
     0)
@@ -192,7 +207,7 @@ allowed() {
   ok="$2"
   shift 2
   status=0
-  out="$(rg --no-config --line-number --only-matching --color never "$@" \
+  out="$(rg --no-config --text --line-number --only-matching --color never "$@" \
     "$allow")" || status=$?
   case "$status" in
     0) ;;
@@ -241,6 +256,7 @@ scan socket "socket API outside $allow"
 scan tool "network tool in a string literal"
 commentonly bare "include_str/include_bytes not called as NAME!(..) (renamed, re-exported or passed on)"
 commentonly use "include macro renamed or re-exported in a use"
+scan nul "NUL byte in a .rs file (rg would skip it as binary without --text)"
 walked include include
 # Each include!/#[path] must be a "path" literal relative to the file using
 # it (no \), stay inside the repo once "." and ".." are folded, and name an
@@ -260,8 +276,8 @@ flag() {
   k=0
   prev=""
   line="?"
-  rg --no-config --line-number --byte-offset --only-matching --multiline \
-    --color never -e "$inc1" -e "$inc2" -e "$inc3" -- "$1" >"$tmp/lineof" || :
+  rg --no-config --text --line-number --byte-offset --only-matching --multiline \
+    --color never -e "$inc1" -e "$inc2" -e "$inc3" -e "$inc4" -e "$inc5" -- "$1" >"$tmp/lineof" || :
   while IFS=: read -r n o _; do
     [ "$o" != "$prev" ] || continue
     prev="$o"
@@ -371,7 +387,7 @@ done <"$tmp/include"
 # One rg over every include_str!/include_bytes! file.
 if [ $# -gt 0 ]; then
   status=0
-  named="$(rg --no-config --files-with-matches -w \
+  named="$(rg --no-config --text --files-with-matches -w \
     -e 'curl|wget|nc|ssh|scp' -- "$@")" || status=$?
   case "$status" in
     0)
@@ -404,7 +420,7 @@ if [ -n "$code" ]; then
 $code
 EOF
   status=0
-  out="$(rg --no-config --no-heading --with-filename --line-number \
+  out="$(rg --no-config --text --no-heading --with-filename --line-number \
     --color never -e "$net" \
     -e "$tool" -e '\binclude(_str|_bytes)?\b' -e '\bpath\s*=' -- "$@")" ||
     status=$?

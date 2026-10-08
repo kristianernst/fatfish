@@ -142,7 +142,8 @@ guard() {
   printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("127.0.0.1", 0)); }\n' \
     >"$tmp/tree/src/owner_ui/html.rs"
   mkdir -p "$(dirname "$tmp/tree/$3")"
-  printf '%s\n' "$4" >>"$tmp/tree/$3"
+  # \001 in TEXT stands for a NUL byte (a shell string cannot hold one).
+  printf '%s\n' "$4" | tr '\001' '\000' >>"$tmp/tree/$3"
   if [ $# -gt 4 ]; then
     mkdir -p "$(dirname "$tmp/tree/$5")"
     printf '%s\n' "$6" >"$tmp/tree/$5"
@@ -285,6 +286,16 @@ guard doctest-inner-use-include 1 src/lib.rs "$(printf '//! ```\n//! use core::i
 guard doctest-indented 1 src/lib.rs "$(printf 'mod m {\n    /// ```\n    /// use std::include_bytes as inc;\n    /// ```\n    pub fn f() {}\n}')"
 guard comment-four-slash 0 src/lib.rs "$(printf '//// use std::include_str as inc; include_bytes too\nfn f() {}')"
 guard comment-empty 0 src/lib.rs "$(printf '//\n// include_str\n//\nfn f() {}')"
+# NUL byte makes rg skip a .rs file as binary without --text (BRA-230).
+guard nul-tcp 1 src/lib.rs "$(printf 'use std::net::TcpStream; // \001')"
+guard nul-curl 1 src/lib.rs "$(printf 'fn f() { std::process::Command::new("curl"); } // \001')"
+guard nul-include 1 src/lib.rs "$(printf 'include!("evil.txt"); // \001')" src/evil.txt 'fn g() {}'
+guard nul-only 1 src/lib.rs "$(printf 'fn f() {} // \001')"
+# Macro-split path forms (BRA-230): #[$a] / $k = ".." must not slip through.
+guard path-macro-meta 1 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod netx; } } m!(path = "net.txt");' src/net.txt 'fn f() {}'
+guard path-macro-ident 1 src/lib.rs 'macro_rules! m { ($k:ident) => { #[$k = "net.txt"] mod netx; } } m!(path);' src/net.txt 'fn f() {}'
+guard path-macro-meta-rs 0 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod netx; } } m!(path = "net.rs");' src/net.rs 'fn f() {}'
+guard path-macro-brace 1 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod netx; } } m!{path = "net.txt"};' src/net.txt 'fn f() {}'
 # rustfmt wraps a long call: include_str!(\n "path"\n) is read as written.
 guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "../data.json"\n);')" data.json '{}'
 guard include-str-wrapped-curl 1 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "cmd.txt"\n);')" src/cmd.txt 'curl -s https://example.com'
