@@ -243,9 +243,10 @@ impl Journal {
         // Expired records must not live on in the pre-upgrade copy: it goes first, as in forget,
         // so a copy that cannot be removed deletes nothing and the next expire retries both. The
         // journal is open, so its store is at the current format and no upgrade is genuinely
-        // mid-flight; a leftover upgrade marker does not keep the copy here. An open that took
-        // the copy never gets here with records due: upgrade_store expired them first. Every
-        // other copy predates this expiry, so it goes, even on the open that removes the marker.
+        // mid-flight; a leftover upgrade marker does not keep the copy here. An open that ran
+        // an upgrade step never gets here with records due: upgrade_store expired them first and
+        // dropped any older copy that held them. Every other copy predates this expiry, so it
+        // goes, even on a later open that only removes a stuck marker.
         if records {
             drop_pre_upgrade_copy(&self.directory, None)?;
         }
