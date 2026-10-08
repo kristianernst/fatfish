@@ -567,10 +567,16 @@ impl VerifiedCipher {
             _ => "immutable=1",
         };
         let open = |raw| self.keyed(path, key, true, raw, Some(query));
-        match open(true) {
+        let opened = match open(true) {
             Err(reason) if reason == "sqlite_query_26" => open(false),
             opened => opened,
-        }
+        };
+        // A WAL with frames but no -shm: readonly_shm refuses (SQLITE_CANTOPEN) rather than
+        // build the index, and so writes nothing. Only a writer's open can recover it.
+        opened.map_err(|reason| match (query, reason.as_str()) {
+            ("readonly_shm=1", "sqlite_query_14") => "journal_snapshot_unavailable".into(),
+            _ => reason,
+        })
     }
 
     pub(crate) fn open_as(

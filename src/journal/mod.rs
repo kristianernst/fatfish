@@ -567,6 +567,7 @@ pub fn exit_code(code: &str) -> Option<i32> {
             | "journal_upgrade_needs_space"
             | "rekey_failed"
             | "journal_pre_upgrade_copy_not_removed"
+            | "journal_snapshot_unavailable"
     )
     .then_some(2)
 }
