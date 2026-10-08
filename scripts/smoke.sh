@@ -39,7 +39,11 @@ export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/home/.config" XDG_DATA_HOME="$tmp/home/.local/share"
 export XDG_STATE_HOME="$tmp/home/.local/state" XDG_CACHE_HOME="$tmp/home/.cache"
 export FATFISH_HOME="$ff"
+# Anything fatfish or a library puts in the runtime dir lands here too, not
+# in the session's real /run/user/<uid>.
+export XDG_RUNTIME_DIR="$tmp/run"
 mkdir -p "$HOME"
+mkdir -m 700 "$tmp/run"
 for d in "$ff" "$XDG_CONFIG_HOME/fatfish" "$XDG_DATA_HOME/fatfish"; do
   case "$d" in
     "$real_config" | "$real_config"/* | "$real_data" | "$real_data"/*)

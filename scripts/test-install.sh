@@ -4,16 +4,23 @@
 #   - both scripts parse (sh -n, and dash -n where dash exists);
 #   - no cargo on PATH: install.sh exits non-zero and prints the rustup line;
 #   - an unsupported OS (fake uname): install.sh refuses;
+#   - fake rustc older than the rust-toolchain.toml pin: exit 1 before cargo
+#     runs; equal or newer (numeric compare): builds; no rustc: exit 1;
 #   - fake cargo + fake built binary: install.sh installs it atomically into
 #     FATFISH_BIN_DIR and prints its --version; twice (rerun = upgrade, by
 #     rename: the inode changes);
-#   - a binary whose --version prints nothing: install.sh fails;
+#   - a binary whose --version prints nothing, installed over a good one:
+#     install.sh fails, the old binary stays, no temp file is left;
 #   - a binary without --version (exit 64): the version command is used,
 #     silently (no note on stderr), and must print something too;
 #   - a binary that prints JSON (as the CLI does when piped): the install line
-#     is the terminal form "fatfish 0.1.0 (bae07250)", never raw JSON;
+#     is the terminal form "fatfish 0.1.0 (bae07250)", never raw JSON; JSON
+#     with no version fails and installs nothing;
+#   - TERM during the version check (under dash): no temp file is left;
 #   - PATH hint: none when the dir is on PATH with a trailing slash or through
-#     a symlink; otherwise it names ~/.profile and the export line.
+#     a symlink; otherwise it names ~/.profile (Linux) or ~/.zshrc (Darwin)
+#     first, and the export line;
+#   - smoke.sh runs fatfish with XDG_RUNTIME_DIR in its temp dir, mode 700.
 set -eu
 cd "$(dirname "$0")/.."
 root="$(pwd -P)"
@@ -64,8 +71,13 @@ rm "$bin/uname"
 mv "$bin/uname.real" "$bin/uname"
 
 # Fake toolchain: cargo "builds" by leaving $tmp/target/release/fatfish alone.
-fake cargo 'exit 0'
+# The fake cargo leaves a mark, to prove when install.sh never got that far.
+# The fake rustc reports the rust-toolchain.toml pin.
+pin="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$root/rust-toolchain.toml")"
+fake cargo ": >\"$tmp/cargo.ran\""
 fake rustup 'exit 0'
+rustc_says() { fake rustc "echo '$1'"; }
+rustc_says "rustc $pin (fake 2025-11-07)"
 for tool in cc make perl; do fake "$tool" 'exit 0'; done
 fake xcode-select 'echo /Library/Developer/CommandLineTools'
 mkdir -p "$tmp/target/release"
@@ -87,9 +99,58 @@ set -- $inodes
 [ ! -e "$tmp/home/.config" ] && [ ! -e "$tmp/home/.local/share" ] ||
   bad "install.sh wrote under HOME"
 
+# Rust version, checked before cargo runs: older than the pin dies (exit 1,
+# cargo never invoked, the old binary kept); equal and newer build. Versions
+# compare numerically, field by field (1.100.0 is newer than 1.91.1).
+case "$pin" in
+  [0-9]*.[0-9]*.[0-9]*)
+    maj="${pin%%.*}"
+    min="${pin#*.}"
+    pat="${min#*.}"
+    min="${min%%.*}"
+    cp "$tmp/dest/fatfish" "$tmp/prev"
+    olds="$maj.$((min - 1)).$pat $maj.0.0"
+    [ "$pat" -eq 0 ] || olds="$olds $maj.$min.$((pat - 1))"
+    for v in $olds; do
+      rm -f "$tmp/cargo.ran"
+      rustc_says "rustc $v (4eb161250 2025-03-15) (built from a source tarball)"
+      install
+      want="install: Rust $v is older than the required $pin (rust-toolchain.toml). Install rustup (https://rustup.rs) and run: rustup toolchain install $pin"
+      if [ "$st" -ne 1 ] || [ -e "$tmp/cargo.ran" ] || ! grep -qxF "$want" "$tmp/err" ||
+        ! cmp -s "$tmp/prev" "$tmp/dest/fatfish"; then
+        bad "rustc $v < $pin: want exit 1 before cargo runs, with the rustup line (exit $st)"
+      fi
+    done
+    for v in "$pin" "$maj.$min.$((pat + 1))" "$maj.$((min + 1)).0" "$maj.$((min + 100)).0" "$((maj + 1)).0.0"; do
+      rm -f "$tmp/cargo.ran"
+      rustc_says "rustc $v (fake 2025-11-07)"
+      install
+      if [ "$st" -ne 0 ] || [ ! -e "$tmp/cargo.ran" ] || grep -q 'older than' "$tmp/err"; then
+        bad "rustc $v >= $pin: want a build and exit 0 (exit $st)"
+      fi
+    done
+    ;;
+  *) echo "test-install: note: pin '$pin' is not x.y.z; Rust version cases skipped" >&2 ;;
+esac
+rm -f "$tmp/cargo.ran" "$bin/rustc"
+install
+[ "$st" -eq 1 ] && [ ! -e "$tmp/cargo.ran" ] && grep -qF "rustc not found. Install rustup (https://rustup.rs) and run: rustup toolchain install $pin" "$tmp/err" ||
+  bad "no rustc: want exit 1 before cargo runs (exit $st)"
+rustc_says "rustc from somewhere"
+install
+[ "$st" -eq 0 ] && grep -q "cannot read a version from 'rustc from somewhere'" "$tmp/err" ||
+  bad "unparseable rustc --version: want a warning and the build (exit $st)"
+rustc_says "rustc $pin (fake 2025-11-07)"
+
+# A build that fails the check must not replace a working install: the
+# 9.9.9 binary stays, and no .fatfish.* temp file is left behind.
 printf '#!/bin/sh\nexit 0\n' >"$tmp/target/release/fatfish"
 install
-[ "$st" -ne 0 ] && grep -q 'printed nothing' "$tmp/err" || bad "silent --version: want a failure (exit $st)"
+if [ "$st" -eq 0 ] || ! grep -q "printed nothing; $tmp/dest/fatfish left unchanged\$" "$tmp/err" ||
+  [ "$("$tmp/dest/fatfish" --version)" != "fatfish 9.9.9 (test)" ] || [ "$(ls -A "$tmp/dest")" != fatfish ]; then
+  ls -A "$tmp/dest" | sed 's/^/  dest: /' >>"$tmp/err"
+  bad "silent build over a good install: want a failure, the old 9.9.9 kept, no temp file (exit $st)"
+fi
 
 # A build without --version (usage, exit 64) falls back to the version command.
 printf '#!/bin/sh\n[ "$1" = version ] || exit 64\necho "fatfish 9.9.8 (old)"\n' \
@@ -119,10 +180,40 @@ if [ "$st" -ne 0 ] || ! grep -q 'Installed .*: fatfish 0.1.0 (bae07250)$' "$tmp/
   sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
   bad "JSON version fallback: want 'fatfish 0.1.0 (bae07250)' and no JSON (exit $st)"
 fi
+# JSON with no version field is not a working build either: fail, install
+# nothing.
+cp "$tmp/dest/fatfish" "$tmp/prev"
 printf '#!/bin/sh\necho '"'%s'"'\n' '{"v":1,"ok":true}' >"$tmp/target/release/fatfish"
 install
-[ "$st" -eq 0 ] && ! grep -q '{' "$tmp/out" && grep -q "^Installed $tmp/dest/fatfish\$" "$tmp/out" ||
-  bad "JSON without a version: want a bare Installed line, no JSON (exit $st)"
+if [ "$st" -eq 0 ] || grep -q 'Installed' "$tmp/out" ||
+  ! grep -q "printed JSON with no version; $tmp/dest/fatfish left unchanged\$" "$tmp/err" ||
+  ! cmp -s "$tmp/prev" "$tmp/dest/fatfish" || [ "$(ls -A "$tmp/dest")" != fatfish ]; then
+  sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+  bad "JSON without a version: want a failure and the old binary kept (exit $st)"
+fi
+
+# Interrupted (TERM) while the new build's --version runs: the EXIT cleanup
+# still removes the temp file. dash skips EXIT traps on a signal unless the
+# signal is trapped, so run this one under dash where it exists. The fake
+# blocks on a FIFO until the TERM has been sent.
+cp "$tmp/dest/fatfish" "$tmp/prev"
+mkfifo "$tmp/fifo"
+printf '#!/bin/sh\n: >"%s"\nread x <"%s"\necho "fatfish 9.9.6 (slow)"\n' "$tmp/started" "$tmp/fifo" \
+  >"$tmp/target/release/fatfish"
+shell=/bin/sh
+if command -v dash >/dev/null 2>&1; then shell="$(command -v dash)"; fi
+env -i HOME="$tmp/home" PATH="$bin" CARGO_TARGET_DIR="$tmp/target" FATFISH_BIN_DIR="$tmp/dest" \
+  "$shell" "$root/scripts/install.sh" >"$tmp/out" 2>"$tmp/err" &
+pid=$!
+while [ ! -e "$tmp/started" ] && kill -0 "$pid" 2>/dev/null; do :; done
+kill -TERM "$pid" 2>/dev/null || :
+if [ -e "$tmp/started" ]; then echo go >"$tmp/fifo"; fi
+st=0
+wait "$pid" || st=$?
+if [ "$st" -eq 0 ] || [ "$(ls -A "$tmp/dest")" != fatfish ] || ! cmp -s "$tmp/prev" "$tmp/dest/fatfish"; then
+  ls -A "$tmp/dest" | sed 's/^/  dest: /' >>"$tmp/err"
+  bad "TERM during the check ($shell): want a failure, no temp file, the old binary kept (exit $st)"
+fi
 
 # PATH hint: none when the dir is on PATH, even with a trailing slash or
 # through a symlink; otherwise it says where the export line goes.
@@ -145,11 +236,22 @@ nohint "symlink to the dir on PATH"
 install PATH="$bin:$tmp/link/"
 nohint "symlink to the dir on PATH, trailing slash"
 install
-if [ "$st" -ne 0 ] || ! grep -q "^$tmp/dest is not on your PATH. Add this line to ~/.profile or your shell's rc file (~/.bashrc, ~/.zshrc)" "$tmp/out" ||
+if [ "$st" -ne 0 ] || ! grep -qx "$tmp/dest is not on your PATH. Add this line to ~/.profile or your shell's rc file (~/.bashrc, ~/.zshrc), then open a new terminal:" "$tmp/out" ||
   ! grep -qx "  export PATH=\"$tmp/dest:\$PATH\"" "$tmp/out"; then
   sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
   bad "dir not on PATH: want the ~/.profile hint naming $tmp/dest (exit $st)"
 fi
+# macOS (fake uname Darwin): zsh is the default shell, so ~/.zshrc comes first.
+mv "$bin/uname" "$bin/uname.real"
+fake uname 'echo Darwin'
+install
+if [ "$st" -ne 0 ] || ! grep -qx "$tmp/dest is not on your PATH. Add this line to ~/.zshrc (zsh is the macOS default) or your shell's rc file (~/.bash_profile, ~/.profile), then open a new terminal:" "$tmp/out" ||
+  ! grep -qx "  export PATH=\"$tmp/dest:\$PATH\"" "$tmp/out"; then
+  sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+  bad "Darwin, dir not on PATH: want the ~/.zshrc-first hint (exit $st)"
+fi
+rm "$bin/uname"
+mv "$bin/uname.real" "$bin/uname"
 # Default dir (FATFISH_BIN_DIR empty = unset): the hint shows $HOME/.local/bin
 # literally, as the README does.
 install FATFISH_BIN_DIR=
@@ -157,6 +259,27 @@ if [ "$st" -ne 0 ] || [ ! -x "$tmp/home/.local/bin/fatfish" ] ||
   ! grep -qx '  export PATH="$HOME/.local/bin:$PATH"' "$tmp/out"; then
   sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
   bad "default dir: want ~/.local/bin and the \$HOME/.local/bin hint (exit $st)"
+fi
+
+# smoke.sh gives fatfish its own XDG_RUNTIME_DIR, mode 700, inside its temp
+# dir (not the caller's). The fake records its env and fails init, so smoke
+# stops at the first step.
+cat >"$tmp/envfish" <<EOF
+#!/bin/sh
+{ echo "\$FATFISH_HOME"; echo "\$XDG_RUNTIME_DIR"; ls -ld "\$XDG_RUNTIME_DIR"; } >"$tmp/env.rec" 2>&1
+exit 1
+EOF
+chmod +x "$tmp/envfish"
+mkdir -p "$tmp/smokehome" "$tmp/callerrun"
+st=0
+env -i PATH="$PATH" HOME="$tmp/smokehome" XDG_RUNTIME_DIR="$tmp/callerrun" \
+  /bin/sh "$root/scripts/smoke.sh" "$tmp/envfish" >"$tmp/out" 2>"$tmp/err" || st=$?
+ffhome="$(sed -n 1p "$tmp/env.rec" 2>/dev/null)"
+rundir="$(sed -n 2p "$tmp/env.rec" 2>/dev/null)"
+if [ "$st" -ne 1 ] || ! grep -q '^FAIL init' "$tmp/out" || [ -z "$ffhome" ] ||
+  [ "$rundir" != "${ffhome%/ff}/run" ] || ! sed -n 3p "$tmp/env.rec" | grep -q '^drwx------'; then
+  sed 's/^/  env: /' "$tmp/env.rec" >>"$tmp/err" 2>/dev/null || :
+  bad "smoke.sh: want XDG_RUNTIME_DIR=<its temp dir>/run, mode 700 (exit $st)"
 fi
 
 if [ "$fails" -ne 0 ]; then
