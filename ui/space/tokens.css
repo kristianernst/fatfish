@@ -1,4 +1,5 @@
 :root {
+    /* Dark values only: light mode is defined in Figma only for now, and Light text/tertiary on Light bg/canvas fails AA at 3.17:1. */
     --color-bg-canvas: #080808;
     --color-bg-panel: #1a1a1a;
     --color-bg-elevated: #121212;
