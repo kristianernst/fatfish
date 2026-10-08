@@ -41,6 +41,14 @@ impl Journal {
         Ok(report)
     }
 
+    /// Every workspace this store holds.
+    pub fn workspaces(&self) -> Result<Vec<String>, String> {
+        let rows = self.db.query("SELECT workspace_id FROM workspaces", &[])?;
+        rows.iter()
+            .map(|row| text(&row[0]).map(str::to_owned))
+            .collect()
+    }
+
     pub fn timeline(&self, workspace: &WorkspaceId, limit: usize) -> Result<Vec<Record>, String> {
         self.recent(workspace, &Filter::default(), limit)
     }
