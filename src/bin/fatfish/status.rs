@@ -65,7 +65,7 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
     if let Some(marker) = &health.upgrade_marker {
         let marker = crate::shown(marker, false);
         let detail = format!(
-            "{marker} is left from an interrupted upgrade. Remove it so the pre-upgrade copy can expire."
+            "{marker} is left from an unfinished upgrade. Remove it so the pre-upgrade copy can expire."
         );
         journal.extend(row("Upgrade marker stuck", None, Some(&detail)));
     }
@@ -397,7 +397,7 @@ mod tests {
                 lines[at..at + 2],
                 [
                     "Upgrade marker stuck",
-                    "  /var/fatfish/agents/journal.upgrade-pending is left from an interrupted upgrade. Remove it so the pre-upgrade copy can expire."
+                    "  /var/fatfish/agents/journal.upgrade-pending is left from an unfinished upgrade. Remove it so the pre-upgrade copy can expire."
                 ]
             );
             assert!(json(&h, &cest).ends_with(r#"],"upgrade_marker_stuck":true}"#));
