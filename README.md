@@ -16,7 +16,7 @@ What you hand an agent with `fatfish context` goes wherever that agent sends it.
 
 ### Install
 
-You need Rust: `cargo` on your PATH. Get it with [rustup](https://rustup.rs), which also picks up the version this repo pins in `rust-toolchain.toml`. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
+You need Rust 1.91.1 or newer, installed with [rustup](https://rustup.rs): rustup picks up the version this repo pins in `rust-toolchain.toml`. A distro `cargo` (for example from apt) is usually too old and the build fails. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/kristianernst/fatfish.git
@@ -24,7 +24,7 @@ cd fatfish
 sh scripts/install.sh
 ```
 
-The script builds fatfish from this checkout with cargo (the first build takes a few minutes) and installs one file, the `fatfish` binary, to `~/.local/bin`. It doesn't need sudo, doesn't edit your shell files, and never touches your key or journal. To install somewhere else, set `FATFISH_BIN_DIR`, for example `FATFISH_BIN_DIR="$HOME/bin" sh scripts/install.sh`. To upgrade, pull and run it again.
+The script builds fatfish from this checkout with cargo (the first build takes a few minutes) and installs one file, the `fatfish` binary, to `~/.local/bin`. The build downloads Rust crates from crates.io; the installed binary itself never uses the network. It doesn't need sudo, doesn't edit your shell files, and never touches your key or journal. To install somewhere else, set `FATFISH_BIN_DIR`, for example `FATFISH_BIN_DIR="$HOME/bin" sh scripts/install.sh`. To upgrade, pull and run it again.
 
 Without cargo, the script stops with exit 1 and prints:
 
@@ -52,7 +52,7 @@ This creates your key and your journal, and prints where they are:
 - Key: `~/.config/fatfish/agents.key`
 - Journal: `~/.local/share/fatfish/agents/`
 
-If `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is set, they go to `$XDG_CONFIG_HOME/fatfish/agents.key` and `$XDG_DATA_HOME/fatfish/agents/` instead. With `--home DIR` or `FATFISH_HOME`, both live under DIR. Running `fatfish init` again changes nothing. `fatfish status` exits 0 once you're set up.
+If `XDG_CONFIG_HOME` is set (an absolute path), the key goes to `$XDG_CONFIG_HOME/fatfish/agents.key`; if `XDG_DATA_HOME` is set, the journal goes to `$XDG_DATA_HOME/fatfish/agents/`. With `--home DIR` or `FATFISH_HOME`, both live under DIR. Running `fatfish init` again changes nothing. `fatfish status` exits 0 once you're set up.
 
 ### Add a note and read it back
 
@@ -80,7 +80,7 @@ fatfish forget --feeder note --dry-run
 fatfish forget --feeder note
 ```
 
-Pick one selector: `--id ID` (the `id` in `fatfish recent --json` or `fatfish search --json`), `--feeder note`, or `--all --yes`. `fatfish forget --help` covers what else it deletes and what stays on disk.
+Pick one selector: `--id ID` (the `id` in `fatfish recent --json` or `fatfish search --json`), `--feeder note`, or `--all --yes` (preview it with `--all --dry-run`). `fatfish forget --help` covers what else it deletes and what stays on disk.
 
 ### Uninstall
 
@@ -90,7 +90,7 @@ The install script installs one file, the binary. Remove it:
 rm ~/.local/bin/fatfish
 ```
 
-If you installed with `FATFISH_BIN_DIR`, remove `fatfish` from that folder instead. The build itself stays in the clone's `target/` folder until you delete the clone.
+If you installed with `FATFISH_BIN_DIR`, remove `fatfish` from that folder instead. The build itself stays in the clone's `target/` folder (or `$CARGO_TARGET_DIR`, if you set it) until you delete it.
 
 Your key and journal stay where `fatfish init` put them: `~/.config/fatfish/agents.key` and `~/.local/share/fatfish/agents/` by default. To delete your stored items as well, run `fatfish forget --all --yes` before you remove the binary. The key and journal files stay either way.
 
