@@ -18,7 +18,11 @@
 #     wget, nc, ssh or scp. include_str or include_bytes anywhere not
 #     followed by "!" fails (use std::include_str as inc;, a re-export, a
 #     token passed to another macro: m!(0, include_str)): inc!(..) or $n!(..)
-#     would not be seen. So does a use or re-export of include.
+#     would not be seen. So does a use or re-export of include. Those two
+#     skip a comment-only line (BRA-227): a plain // first, blanks aside,
+#     and no " or */ after it, so no string or /* */ it may sit in ends
+#     there. /// and //! (doc comments, not ////) are not skipped: a
+#     doctest in them compiles and runs.
 # One exception: src/owner_ui/html.rs may use std::net::TcpListener (the
 # owner UI spike server), every bind there must be called directly as
 # bind( (no fn pointer, turbofish or space), and every bind( must be exactly
@@ -28,7 +32,9 @@
 # .gitignore / rg config can hide a file.
 #
 # The match is lexical, so a comment naming one of these also fails: reword
-# it. To allow a new socket use, open a ticket and get a ruling first.
+# it (bar the comment-only lines above; a /* */ comment or a // after code
+# still counts). To allow a new socket use, open a ticket and get a ruling
+# first.
 # Accepted (#164 review): in an include_str!/include_bytes! file a tool name
 # split up ("cu" "rl" joined later) or not stored as plain ASCII/UTF-8
 # (UTF-16, escaped, compressed) passes. The scan is for words, not intent.
@@ -87,33 +93,42 @@ walk tool -e "$tool" .
 #   - include!/include_str!/include_bytes! calls (KIND: the macro name; ARG:
 #     ( "path" ) with any blanks or line breaks around the literal dropped,
 #     as rustfmt wraps it; any other form, the rest of the line holding "!");
-#   - path (raw or not) then "=" right after "#[" or "#![" (#[path = ..])
-#     or after any comma (#[cfg_attr(.., path = ..)]), with blanks or
-#     comments in between (KIND: path; ARG: the "path" literal if one
-#     follows on that line, then the rest up to a ",", "]" or line end).
+#   - path (raw or not) then "=" right after "#[" or "#![" (#[path = ..]),
+#     with blanks or comments in between (KIND: path; ARG: the "path"
+#     literal if one follows on that line, then the rest up to a ",", "]"
+#     or line end): any value but a checked literal fails;
+#   - path (raw or not) then "=" after any comma (#[cfg_attr(.., path =
+#     ..)]), then a string literal (raw or not) or a macro variable ($p),
+#     with blanks or comments in between (KIND: path; ARG: from the literal
+#     or $ up to a ",", "]" or line end). rustc takes a literal only (a
+#     macro call or any other value in #[path] is a hard error), so
+#     format!("{path}", path = p) passes, but path = "x" (not "*.rs") or
+#     path = $p fails (BRA-227).
 #     No string or comment is parsed: #[cfg_attr(all(), doc = "]", path =
 #     "net.txt")], doc = r"\", or /* " */ before path cannot hide it
-#     (BRA-226). A format argument named path (format!("{path}", path = p))
-#     fails too: rename it;
-#   - in a use (up to its ";"), include, raw (r#) or not, right after use,
-#     ::, { or a comma and followed by as, a comma, ";" or "}", with blanks
-#     or comments in between: use core::include as inc; or a re-export
-#     (KIND: use). inc!(..) is not spelled include!, so the name never gets
-#     past use. A field or argument named include is fine.
-# include_str and include_bytes not followed by "!" (blanks aside) have a
-# walk of their own (bare): any such hit fails.
+#     (BRA-226).
+# A use (up to its ";") of include, raw (r#) or not, right after use, ::,
+# { or a comma and followed by as, a comma, ";" or "}", with blanks or
+# comments in between (use core::include as inc; or a re-export), has a
+# walk of its own (use): inc!(..) is not spelled include!, so the name never
+# gets past use. A field or argument named include is fine. So do
+# include_str and include_bytes not followed by "!" (blanks aside) (bare).
+# Any hit of those two fails, bar a comment-only line (see commentonly).
 inc1='\b(?P<im>include(?:_str|_bytes)?)\s*!(?:\s*(?P<id>[(\[{])\s*(?P<il>"[^"\\\n]*")\s*(?P<ie>[)\]}])|(?P<ix>[^\n]*))'
 # c: blanks and comments (/* */ not nested, // to the line end).
 c='(?:\s|/\*(?s:.*?)\*/|//[^\n]*)*'
-inc2='(?:#\s*!?\s*\[|,)'"$c"'(?:r#)?(?P<pk>path)'"$c"'=(?P<pa>[^\S\n]*(?:"[^"\n]*")?[^\]\n,]*)'
-inc3='\b(?P<rk>use)\b(?:[^;]*?(?:::|[{,]))?'"$c"'(?:r#)?(?P<rn>include)\b'"$c"'(?:as\b|[,;}])'
+inc2='#\s*!?\s*\['"$c"'(?:r#)?(?P<pk>path)'"$c"'=(?P<pa>[^\S\n]*(?:"[^"\n]*")?[^\]\n,]*)'
+inc3=','"$c"'(?:r#)?(?P<pc>path)'"$c"'='"$c"'(?P<pv>(?:"[^"\n]*"|r#*"|\$)[^\]\n,]*)'
 walk include --only-matching --multiline \
-  --replace '${im}${pk}${rk} ${id}${il}${ie}${ix}${pa}${rn}' \
+  --replace '${im}${pk}${pc} ${id}${il}${ie}${ix}${pa}${pv}' \
   -e "$inc1" -e "$inc2" -e "$inc3" .
+# --null (NUL after FILE) so commentonly can read each line safely.
+walk use --null --multiline \
+  -e '\buse\b(?:[^;]*?(?:::|[{,]))?'"$c"'(?:r#)?include\b'"$c"'(?:as\b|[,;}])' .
 # include_str/include_bytes as a bare name: renamed by a use (comments
 # around as included), re-exported, or passed as a token to a macro that
 # calls it. Only NAME! is a call (BRA-226).
-walk bare --multiline -e '\binclude_(?:str|bytes)\b\s*(?:[^!\s]|\z)' .
+walk bare --null --multiline -e '\binclude_(?:str|bytes)\b\s*(?:[^!\s]|\z)' .
 
 # walked NAME WHAT: rg exit status of walk NAME (after wait); 2 if unknown.
 walked() {
@@ -138,6 +153,36 @@ scan() {
     while IFS= read -r line; do echo "  $line" >&2; done <"$tmp/$1"
     fails=$((fails + 1))
   fi
+}
+
+# commentonly NAME WHAT: scan, but drop each line of a hit of --null walk
+# NAME that is comment-only: a plain "//" first (blanks aside), then no '"'
+# and no "*/". Such a line holds no code: it is a // comment, or a string or
+# /* */ comment that does not end on that line (BRA-227). A doc comment
+# (/// or //!, not ////) is not skipped: its ``` blocks are doctests that
+# compile and run. A hit fails if any of its lines is left (rg prints every
+# line of a multi-line hit).
+commentonly() {
+  walked "$1" "$2"
+  [ "$status" -eq 0 ] || return 0
+  status=0
+  rg --no-config --text --no-filename --no-line-number --color never \
+    --invert-match -e '\x00[0-9]+:[[:blank:]]*//(?://|[^/!"*]|\*+[^"*/]|\**$)(?:[^"*]|\*+[^"*/])*\**$' \
+    -- "$tmp/$1" >"$tmp/$1.code" || status=$?
+  case "$status" in
+    0)
+      echo "no-network: FAIL $2" >&2
+      rg --no-config --text --no-filename --no-line-number --color never \
+        --replace : -e '\x00' -- "$tmp/$1.code" >"$tmp/$1.show" || :
+      while IFS= read -r line; do echo "  $line" >&2; done <"$tmp/$1.show"
+      fails=$((fails + 1))
+      ;;
+    1) ;;
+    *)
+      echo "no-network: rg failed (exit $status) on: $2" >&2
+      exit 2
+      ;;
+  esac
 }
 
 # allowed WHAT OK-RE RG-ARGS...: rg -o RG-ARGS over $allow; each match
@@ -194,7 +239,8 @@ fi
 wait
 scan socket "socket API outside $allow"
 scan tool "network tool in a string literal"
-scan bare "include_str/include_bytes not called as NAME!(..) (renamed, re-exported or passed on)"
+commentonly bare "include_str/include_bytes not called as NAME!(..) (renamed, re-exported or passed on)"
+commentonly use "include macro renamed or re-exported in a use"
 walked include include
 # Each include!/#[path] must be a "path" literal relative to the file using
 # it (no \), stay inside the repo once "." and ".." are folded, and name an
@@ -244,10 +290,10 @@ while IFS= read -r hit; do
   why=""
   case "$kind" in
     include | include_str | include_bytes) text="$kind!$arg" ;;
-    path) text="#[path =$arg" ;;
+    path) text="path = ${arg#"${arg%%[![:space:]]*}"}" ;;
     *)
       text="$kind $arg"
-      why="include macro renamed or not called"
+      why="unexpected include walk hit"
       ;;
   esac
   # The literal: after blanks, "path" for #[path]; ( [ or {, "path", then

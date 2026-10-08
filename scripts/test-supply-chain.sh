@@ -253,6 +253,38 @@ guard macro-token-brace 1 src/lib.rs 'macro_rules! m { {$n:ident} => { const C: 
 guard macro-token-arg 1 src/lib.rs 'macro_rules! m { ($x:tt, $n:ident) => { const C: &str = $n!("cmd.txt"); } } m!(0, include_str);' src/cmd.txt 'curl -s https://example.com'
 guard macro-token-bytes 1 src/lib.rs "$(printf 'm!(\n    include_bytes\n);')"
 guard include-split-bang 1 src/lib.rs "$(printf 'const C: &str = include_str\n    !("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
+# BRA-227 (#166 follow-up): a format argument named path passes; after a
+# comma, path = then a string literal or a macro variable is still read as
+# #[path] (rustc builds each of these). Neither break form hides it.
+guard path-format-named 0 src/lib.rs 'fn f(p: &str) -> String { format!("{path}", path = p) }'
+guard path-format-named-wrapped 0 src/lib.rs "$(printf 'fn f(p: &str) -> String {\n    format!(\n        "{path}/x",\n        path = p,\n    )\n}')"
+guard path-format-literal 1 src/lib.rs 'fn f() -> String { format!("{path}", path = "x") }'
+guard path-format-then-raw-str 1 src/lib.rs 'fn f(p: &str) -> String { format!("{path}", path = p) } #[cfg_attr(all(), doc = r"\", path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard path-format-then-comment-quote 1 src/lib.rs 'fn f(p: &str) -> String { format!("{path}", path = p) } #[cfg_attr(all(), /* " */ path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard path-cfg-attr-raw-lit 1 src/lib.rs '#[cfg_attr(all(), path = r"net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard path-cfg-attr-comment-lit 1 src/lib.rs '#[cfg_attr(all(), path = /* c */ "net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard path-cfg-attr-wrapped-lit 1 src/lib.rs "$(printf '#[cfg_attr(all(), path =\n    "net.txt")]\nmod netx;')" src/net.txt 'fn f() {}'
+guard path-cfg-attr-macro-var 1 src/lib.rs 'macro_rules! m { ($p:literal) => { #[cfg_attr(all(), path = $p)] mod netx; } } m!("net.txt");' src/net.txt 'fn f() {}'
+# A comment-only line (// first, no " or */ after it) naming include_str,
+# include_bytes or a use of include passes; code after a string or /* */
+# that ends on such a line, or a hit running on into code, still fails.
+guard comment-use-include 0 src/lib.rs "$(printf '// we use include, include_str and include_bytes as needed\nfn f() {}')"
+guard comment-include-str 0 src/lib.rs "$(printf 'fn f() {\n    // include_str is called by g\n}')"
+guard comment-str-close 1 src/lib.rs "$(printf 'const S: &str = "\n// "; use std::include_str as inc; const C: &str = inc!("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
+guard comment-block-close 1 src/lib.rs "$(printf '/*\n// */ use core::include as inc;')"
+guard comment-use-spill 1 src/lib.rs "$(printf '// we use {\npub use core::include as inc;')"
+guard comment-after-code 1 src/lib.rs 'use std::include_bytes as inc; // include_bytes'
+# A /// or //! doc comment is not comment-only: its ``` block is a doctest
+# that compiles and runs (BRA-227 review). //// is a plain comment again.
+guard doctest-use-as 1 src/lib.rs "$(printf '/// ```\n/// use std::include_str as inc;\n/// let c = inc!("cmd.txt");\n/// ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
+guard doctest-macro-token 1 src/lib.rs "$(printf '/// ```\n/// macro_rules! m { ($n:ident) => { $n!("cmd.txt") } }\n/// let c = m!(include_str);\n/// ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
+guard doctest-use-include 1 src/lib.rs "$(printf '/// ```\n/// use core::include as inc;\n/// inc!("net.txt");\n/// ```\npub fn f() {}')" src/net.txt 'fn g() {}'
+guard doctest-inner-use-as 1 src/lib.rs "$(printf '//! ```\n//! use std::include_str as inc;\n//! let c = inc!("cmd.txt");\n//! ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
+guard doctest-inner-macro-token 1 src/lib.rs "$(printf '//! ```\n//! macro_rules! m { ($n:ident) => { $n!("cmd.txt") } }\n//! let c = m!(include_str);\n//! ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
+guard doctest-inner-use-include 1 src/lib.rs "$(printf '//! ```\n//! use core::include as inc;\n//! inc!("net.txt");\n//! ```\npub fn f() {}')" src/net.txt 'fn g() {}'
+guard doctest-indented 1 src/lib.rs "$(printf 'mod m {\n    /// ```\n    /// use std::include_bytes as inc;\n    /// ```\n    pub fn f() {}\n}')"
+guard comment-four-slash 0 src/lib.rs "$(printf '//// use std::include_str as inc; include_bytes too\nfn f() {}')"
+guard comment-empty 0 src/lib.rs "$(printf '//\n// include_str\n//\nfn f() {}')"
 # rustfmt wraps a long call: include_str!(\n "path"\n) is read as written.
 guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "../data.json"\n);')" data.json '{}'
 guard include-str-wrapped-curl 1 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "cmd.txt"\n);')" src/cmd.txt 'curl -s https://example.com'
