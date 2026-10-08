@@ -6,8 +6,8 @@ rust-version = "1.91"
 publish = false
 build = "build.rs"
 
-[lib]
-crate-type = ["rlib", "staticlib"]
+# rlib only: scripts/build-probe.sh builds the Swift probe's staticlib with
+# `cargo rustc --crate-type staticlib`, so dev/test builds skip it (BRA-213).
 
 [dependencies]
 hmac = { version = "=0.13.0", features = ["zeroize"] }
