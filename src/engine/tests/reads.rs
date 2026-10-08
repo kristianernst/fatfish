@@ -663,3 +663,72 @@ fn context_ties_go_newest_first() {
         "{brief}"
     );
 }
+
+/// BRA-242 (a): after a git backfill, continuous-since is the oldest backfilled commit and
+/// git's last event is the newest commit, not the time they were fed (BRA-238 `captured`).
+#[test]
+fn status_after_a_git_backfill_uses_commit_times() {
+    let (_home, mut engine) = home_at("2026-10-08T07:00:00Z");
+    let commit = |sha: &str, at: &str| {
+        format!(
+            r#"{{"v":1,"feeder":"git","text":"Backfilled {sha}","ref":"{sha}","locator":"site","captured":"{at}"}}"#
+        )
+    };
+    let backfill = [
+        commit("b000001", "2026-09-20T08:00:00Z"),
+        commit("b000002", "2026-10-03T09:30:00Z"),
+        commit("b000003", "2026-10-07T18:15:00Z"),
+    ]
+    .join("\n");
+    let results = engine.ingest(backfill.as_bytes()).unwrap();
+    assert!(
+        results.iter().all(|r| matches!(r, Status::Ok(_))),
+        "{results:?}"
+    );
+    let health = engine.status().unwrap();
+    let Continuity::Healthy { since } = &health.continuity else {
+        panic!("not healthy")
+    };
+    assert_eq!(since, "2026-09-20T08:00:00Z");
+    assert_eq!(
+        sources(&health),
+        [
+            (Feeder::Git, "live", 1, Some("2026-10-07T18:15:00Z"), None),
+            (Feeder::Note, "not_connected", 0, None, None),
+        ]
+    );
+}
+
+/// BRA-242 (b): a note sending `captured` is refused `unknown_field` and stores nothing, so
+/// continuous-since and status are as they were.
+#[test]
+fn a_note_with_captured_is_refused_and_status_is_unchanged() {
+    let (home, mut engine) = home_at("2026-10-08T07:00:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T07:00:00Z",
+        &note("First note"),
+    );
+    home.set("2026-10-08T08:00:00Z");
+    let before = engine.status().unwrap();
+    let backdated =
+        r#"{"v":1,"feeder":"note","text":"Backdated note","captured":"2026-09-20T08:00:00Z"}"#;
+    let results = engine.ingest(backdated.as_bytes()).unwrap();
+    let after = engine.status().unwrap();
+    let since = |health: &Health| match &health.continuity {
+        Continuity::Healthy { since } => since.clone(),
+        _ => panic!("not healthy"),
+    };
+    assert_eq!(since(&after), "2026-10-08T07:00:00Z");
+    assert_eq!(since(&after), since(&before));
+    assert_eq!(sources(&after), sources(&before));
+    assert_eq!(
+        sources(&after),
+        [
+            (Feeder::Git, "not_connected", 0, None, None),
+            (Feeder::Note, "live", 0, Some("2026-10-08T07:00:00Z"), None),
+        ]
+    );
+    assert_eq!(results, [Status::Rejected(Reject::from("unknown_field"))]);
+}

@@ -360,6 +360,50 @@ fn feed_git_strips_control_characters_from_the_folder_name() {
     );
 }
 
+/// BRA-242 (c): one refused commit doesn't stop feed-git. The repo's oldest commit, in the
+/// first batch of 500, is dated tomorrow, so ingest refuses it (`field_invalid`) and exits 1;
+/// feed-git still sends the second batch, stores every other commit, and exits 1.
+#[test]
+fn feed_git_keeps_going_after_a_refused_commit() {
+    let dir = Dir::new("refused");
+    let at = now() - DAY;
+    let stream: String = (1..=501)
+        .map(|n| {
+            let (from, when): (&[u32], u64) = if n == 1 {
+                (&[], now() + DAY)
+            } else {
+                (&[n - 1], at + u64::from(n))
+            };
+            commit("synth", n, when, &format!("Synthetic commit {n}"), from)
+        })
+        .collect();
+    dir.import(&stream);
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert_eq!(fed.status.code(), Some(1), "{fed:?}");
+    let lines: Vec<Value> = String::from_utf8(fed.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let stored = lines.iter().filter(|l| l["status"] == "ok").count();
+    let calls = lines.iter().filter(|l| l["line"] == 1).count();
+    let rejected: Vec<_> = lines.iter().filter(|l| l["status"] == "rejected").collect();
+    assert_eq!((stored, calls), (500, 2));
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(
+        (&rejected[0]["line"], &rejected[0]["code"]),
+        (&1.into(), &"field_invalid".into())
+    );
+    assert_eq!(
+        statuses(&dir.feed(&dir.repo()))
+            .iter()
+            .filter(|s| *s == "dup")
+            .count(),
+        500
+    );
+}
+
 #[test]
 fn feed_git_outside_a_repo_fails_and_stores_nothing() {
     let dir = Dir::new("norepo");
