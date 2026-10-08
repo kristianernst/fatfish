@@ -56,15 +56,14 @@ impl StorageProbe {
         // last: a failed key call must leave an unknown provider (so the pin
         // fails closed), not a failed inspection. The database is in memory and
         // discarded; nothing reaches disk.
-        let keyed = api.key.is_some() && db.key(Self::random_key()?.as_slice(), true).is_ok();
-        let (provider, provider_version) = if keyed {
-            (
-                db.scalar_text("PRAGMA cipher_provider").unwrap_or_default(),
-                db.scalar_text("PRAGMA cipher_provider_version")
-                    .unwrap_or_default(),
+        let (provider, provider_version, self_check_error) = if api.key.is_some() {
+            Self::provider_reads(
+                db.key(Self::random_key()?.as_slice(), true),
+                || db.scalar_text("PRAGMA cipher_provider"),
+                || db.scalar_text("PRAGMA cipher_provider_version"),
             )
         } else {
-            (String::new(), String::new())
+            (String::new(), String::new(), None)
         };
         let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         let source_pinned = pin["sqlite_source_id"].as_str() == Some(source.as_str())
@@ -89,8 +88,28 @@ impl StorageProbe {
             "crypto_provider":provider,"crypto_provider_version":provider_version,"sqlite_version":sqlite,
             "sqlite_source_id":source,"compile_options":options,"missing_compile_options":missing,
             "encryption_present":encryption_present,"build_pinned":pinned,"storage_test_eligible":eligible,
-            "capture_enabled":false,"disk_database_opened":false}),
+            "self_check_error":self_check_error,"capture_enabled":false,"disk_database_opened":false}),
         )
+    }
+
+    /// The self-check key call and provider reads, in order. A failure leaves the
+    /// provider unknown (so the pin fails closed) and names the failed step with its
+    /// SQLite status, e.g. `selfcheck_key_status_21` or
+    /// `selfcheck_provider_sqlite_query_1`. Never key material.
+    fn provider_reads(
+        keyed: Result<(), String>,
+        provider: impl FnOnce() -> Result<String, String>,
+        version: impl FnOnce() -> Result<String, String>,
+    ) -> (String, String, Option<String>) {
+        let reads = keyed.map_err(|e| format!("selfcheck_{e}")).and_then(|()| {
+            let provider = provider().map_err(|e| format!("selfcheck_provider_{e}"))?;
+            let version = version().map_err(|e| format!("selfcheck_provider_version_{e}"))?;
+            Ok((provider, version))
+        });
+        match reads {
+            Ok((provider, version)) => (provider, version, None),
+            Err(code) => (String::new(), String::new(), Some(code)),
+        }
     }
 
     /// Cipher round trip under a key that exists only for this process.

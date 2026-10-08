@@ -499,10 +499,20 @@ impl VerifiedCipher {
 
     fn linked_pinned(pin: &Value) -> Result<Self, String> {
         let api = SqlCipher::linked();
-        if StorageProbe::inspect_loaded(&api, pin)?["storage_test_eligible"] != true {
-            return Err("sqlcipher_build_not_verified".into());
-        }
+        Self::verdict(&StorageProbe::inspect_loaded(&api, pin)?)?;
         Ok(Self { api })
+    }
+
+    /// An ineligible build reports its self-check step code when one failed, so a
+    /// key or provider-read failure is not collapsed into the generic code.
+    fn verdict(manifest: &Value) -> Result<(), String> {
+        if manifest["storage_test_eligible"] == true {
+            return Ok(());
+        }
+        Err(manifest["self_check_error"]
+            .as_str()
+            .unwrap_or("sqlcipher_build_not_verified")
+            .to_owned())
     }
 
     /// Raw-key form first. Only an HMAC/decrypt failure (SQLITE_NOTADB) may mean

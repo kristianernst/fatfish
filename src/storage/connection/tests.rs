@@ -359,3 +359,58 @@ fn linked_symbols_are_not_exported() {
     let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sqlite3_open_v2".as_ptr()) };
     assert!(symbol.is_null());
 }
+
+#[test]
+fn self_check_names_a_failed_key_or_provider_read() {
+    let api = SqlCipher::linked();
+    let db = api.connection(Path::new(":memory:"), false).unwrap();
+    db.key(&[7u8; 32], true).unwrap();
+    let failing = || db.scalar_text("SELECT provider FROM selfcheck_missing_table");
+    let provider = || db.scalar_text("PRAGMA cipher_provider");
+    let version = || db.scalar_text("PRAGMA cipher_provider_version");
+    let unreached = || -> Result<String, String> { panic!("read after a failed step") };
+    // Real SQLite error (SQLITE_ERROR, 1) from each provider read.
+    assert_eq!(
+        StorageProbe::provider_reads(Ok(()), failing, unreached),
+        (
+            String::new(),
+            String::new(),
+            Some("selfcheck_provider_sqlite_query_1".into())
+        )
+    );
+    assert_eq!(
+        StorageProbe::provider_reads(Ok(()), provider, failing),
+        (
+            String::new(),
+            String::new(),
+            Some("selfcheck_provider_version_sqlite_query_1".into())
+        )
+    );
+    // A failed key call stops before any provider read.
+    assert_eq!(
+        StorageProbe::provider_reads(Err("key_status_21".into()), unreached, unreached),
+        (
+            String::new(),
+            String::new(),
+            Some("selfcheck_key_status_21".into())
+        )
+    );
+    let (name, number, error) = StorageProbe::provider_reads(Ok(()), provider, version);
+    assert!(!name.is_empty() && !number.is_empty() && error.is_none());
+}
+
+#[test]
+fn linked_pinned_reports_the_self_check_code() {
+    let blocked = |error: Value| json!({"storage_test_eligible": false, "self_check_error": error});
+    assert_eq!(
+        VerifiedCipher::verdict(&blocked(json!("selfcheck_provider_sqlite_query_1"))),
+        Err("selfcheck_provider_sqlite_query_1".into())
+    );
+    assert_eq!(
+        VerifiedCipher::verdict(&blocked(Value::Null)),
+        Err("sqlcipher_build_not_verified".into())
+    );
+    let manifest = StorageProbe::inspect_linked().unwrap();
+    assert_eq!(manifest["self_check_error"], Value::Null);
+    assert_eq!(VerifiedCipher::verdict(&manifest), Ok(()));
+}
