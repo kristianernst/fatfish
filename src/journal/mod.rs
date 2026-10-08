@@ -588,7 +588,10 @@ pub fn newer_format_line(stored: &str) -> Option<String> {
 }
 
 /// The stored format, read without upgrading the store. It takes the writer
-/// lock first, so the read can never busy-fail another process's upgrade.
+/// lock first, so the read can never busy-fail another process's upgrade, and
+/// reads through the snapshot view, so it writes nothing beside the store
+/// (BRA-206). Only a WAL with frames but no -shm falls back to the plain
+/// read-only open, which may create -wal/-shm as this probe always did.
 pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
     let _lock = WriterLock::take(directory, false)?;
     stored_format_with(&VerifiedCipher::linked()?, directory, key)
@@ -601,7 +604,15 @@ fn stored_format_with(
 ) -> Result<String, String> {
     let path = directory.join("journal.db");
     refuse_missing_or_empty_journal(&path)?;
-    match cipher.open(&path, key, true)?.scalar(
+    let db = match cipher.open_snapshot(&path, key) {
+        // A WAL with frames but no -shm (a killed writer whose index was removed): the view
+        // can't read it without writing an index. Fall back to the plain read-only open, which
+        // may create -wal/-shm beside the store (same as this probe before BRA-206), so the
+        // format is still read. Every other error is returned as it is.
+        Err(reason) if reason == "journal_snapshot_unavailable" => cipher.open(&path, key, true)?,
+        opened => opened?,
+    };
+    match db.scalar(
         "SELECT value FROM schema_meta WHERE key='schema_version'",
         &[],
     )? {

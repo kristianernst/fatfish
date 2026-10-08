@@ -1,6 +1,5 @@
 use super::*;
 use crate::policy::clock::ManualClock;
-use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
@@ -891,12 +890,8 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
         ("journal_schema_version_blocked", Some(2))
     );
     let stored = stored_format_with(&f.cipher, &f.directory, f.key.as_ref()).unwrap();
-    // Read-only: the reader leaves SQLite's empty WAL and its 32 KiB index (0600),
-    // which the next writer removes; every other byte is unchanged.
-    let mut after = snapshot(&f.directory);
-    assert_eq!(after.remove(OsStr::new("journal.db-wal")), Some(vec![]));
-    assert!(after.remove(OsStr::new("journal.db-shm")).is_some());
-    assert_eq!(after, before);
+    // Read through the snapshot view (BRA-206): no -wal or -shm appears and no byte changes.
+    assert_eq!(snapshot(&f.directory), before);
     assert_eq!(
         newer_format_line(&stored).as_deref(),
         Some("Journal format 4 is newer than this build. Upgrade fatfish")
