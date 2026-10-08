@@ -2,8 +2,11 @@
 //!
 //! Each trial is a fresh child process (this binary re-run with `CHILD` set to a
 //! marker naming its parent's pid), where `THREADS` threads leave a barrier together
-//! and run the linked self-check first thing. Without the once-guard in
-//! `SqlCipher::connection`, 0.4-3% of cold trials failed with `selfcheck_key_status_1`.
+//! and run the linked self-check first thing. A child that passes prints `SENTINEL`
+//! on stdout, and the parent counts a trial as passed only with that line, so a child
+//! that ran no test (for example, `TEST` drifted from the fn name) fails. Without the
+//! once-guard in `SqlCipher::connection`, 0.4-3% of cold trials failed with
+//! `selfcheck_key_status_1`.
 //! The default `DEFAULT_TRIALS` (500) is the gate; `FATFISH_COLD_INIT_TRIALS` overrides
 //! it with a positive integer.
 use fatfish_spikes::storage::StorageProbe;
@@ -16,6 +19,7 @@ const TRIALS: &str = "FATFISH_COLD_INIT_TRIALS";
 const DEFAULT_TRIALS: usize = 500;
 const THREADS: usize = 32;
 const TEST: &str = "concurrent_first_self_check_in_a_cold_process";
+const SENTINEL: &str = "COLD_INIT_OK";
 
 /// One cold trial: every thread's self-check must pass. Returns the failures.
 fn trial() -> Vec<String> {
@@ -68,6 +72,8 @@ fn concurrent_first_self_check_in_a_cold_process() {
         );
         let failures = trial();
         assert!(failures.is_empty(), "COLD_INIT_FAILURES {failures:?}");
+        // On its own line so libtest's "test ... " prefix can't run into it.
+        println!("\n{SENTINEL}");
         return;
     }
     let trials = trials();
@@ -89,6 +95,13 @@ fn concurrent_first_self_check_in_a_cold_process() {
                 .unwrap_or("child failed without a report")
                 .to_owned();
             failed.push(format!("trial {index}: {line}"));
+        } else if !String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.trim() == SENTINEL)
+        {
+            failed.push(format!(
+                "trial {index}: child produced no {SENTINEL} sentinel; TEST name may not match the test fn"
+            ));
         }
     }
     assert!(
