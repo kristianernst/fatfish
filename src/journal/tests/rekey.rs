@@ -1265,3 +1265,50 @@ fn a_dry_run_and_a_writer_exclude_each_other() {
     drop(j);
     assert!(view().is_ok());
 }
+
+#[test]
+fn a_dry_run_reads_a_journal_under_an_odd_path() {
+    // Space, %, ?, # and non-ASCII must all be percent-encoded in the file: URI, or SQLite
+    // reads them as escapes, the query or the fragment, and opens another path or none.
+    let parent = Fixture::new();
+    fs::create_dir(&parent.directory).unwrap();
+    let f = Fixture {
+        directory: parent.directory.join("a b%25?#é"),
+        cipher: VerifiedCipher::test_fixture().unwrap(),
+        key: crate::storage::host::random_key().unwrap(),
+    };
+    let mut j = f.create();
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    commit(&mut j, s);
+    drop(j);
+    let all = Forget::Workspace(workspace());
+    let main = f.directory.join("journal.db").to_str().unwrap().to_owned();
+    let names = || -> Vec<_> {
+        let entries = fs::read_dir(&parent.directory).unwrap();
+        entries.map(|e| e.unwrap().file_name()).collect()
+    };
+    // Closed and checkpointed (immutable=1), then a live WAL (readonly_shm=1).
+    for hot in [false, true] {
+        if hot {
+            crash_upgrade_at(&f, "hot_wal", std::time::Duration::ZERO);
+        }
+        let (before, dir, beside) = (store_state(&f), snapshot(&f.directory), names());
+        assert_eq!(before[1].is_some(), hot, "{before:?}");
+        let s =
+            Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap()).unwrap();
+        assert_eq!(s.preview_forget(&all).unwrap().0, 1, "hot={hot}");
+        let file = "SELECT file FROM pragma_database_list WHERE name='main'";
+        assert_eq!(scalar(&s.db, file), Cell::Text(main.clone()));
+        if hot {
+            // The WAL's frames are read: the killed writer's table lives only there.
+            let filler = scalar(&s.db, "SELECT count(*) FROM filler");
+            assert_eq!(filler, Cell::Integer(1));
+        }
+        drop(s);
+        assert_eq!(store_state(&f), before, "hot={hot}");
+        assert_eq!(snapshot(&f.directory), dir, "hot={hot}");
+        // Nothing beside the journal directory either.
+        assert_eq!(names(), beside, "hot={hot}");
+    }
+}
