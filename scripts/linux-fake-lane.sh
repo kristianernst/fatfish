@@ -13,10 +13,8 @@ unset FATFISH_LIVE_AX FATFISH_LIVE_AX_PID FATFISH_LIVE_AX_WINDOW FATFISH_LIVE_AX
 
 case "$(uname -s)" in
   Linux)
-    if [ ! -f /usr/include/openssl/ssl.h ]; then
-      echo "BLOCKED: missing libssl-dev (SQLCipher test fixture). Exact fix: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libssl-dev" >&2
-      exit 2
-    fi
+    # No libssl-dev check: since BRA-170 there is no separate SQLCipher test build;
+    # tests use the linked SQLCipher and its vendored OpenSSL (openssl-sys).
     ;;
   Darwin)
     echo "linux-fake-lane: Darwin host still run_class=fake_acquisition; live_ax stays BRA-61/64." >&2

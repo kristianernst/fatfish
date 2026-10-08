@@ -39,13 +39,10 @@ Require exit 0 from both scripts. Reports must show
 ## Fail closed
 
 - `FATFISH_LIVE_AX=1` exits 2. Unset it; this lane cannot promote live AX.
-- Missing OpenSSL headers on Linux exits 2:
-  `sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libssl-dev`
-  ([BRA-57](https://linear.app/brainf/issue/BRA-57)).
 - Output that labels `live_ax` / `physical` / `personal_authz` / `signed_fixture`
   is rejected, including when libtest prefixes `test <name> ... ` on the same
   line as `Report::emit` JSON (`RUST_TEST_THREADS=1` / single-CPU).
-- The SQLCipher test fixture is not the production pin in `native/sqlcipher-build.json`. The CLI exits 2 unless the library matches that pin.
+- Tests and the CLI use the same statically linked SQLCipher, built from the amalgamation pinned in `native/sqlcipher-build.json`; there is no separate test build (BRA-170). The CLI exits 2 unless the library matches that pin.
 
 ## Gate labels
 
