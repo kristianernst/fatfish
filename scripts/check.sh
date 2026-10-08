@@ -8,6 +8,8 @@ if ! command -v rg >/dev/null 2>&1; then
   exit 2
 fi
 sh scripts/no-network.sh
+# install.sh / smoke.sh: parse + fake-toolchain cases, no build (BRA-235).
+sh scripts/test-install.sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 # Default-parallel. crash_child raises NOFILE and CLOEXECs inherited fds
