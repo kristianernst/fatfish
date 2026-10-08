@@ -98,6 +98,11 @@ pub trait Sink {
 
     /// Drop any synthetic retry buffer before fresh acquisition or discard.
     fn drop_retry(&mut self, _id: &SubmissionId) {}
+
+    /// Wall time for capture stamps; a journal with an injected clock answers from it.
+    fn wall_now_ns(&self) -> u64 {
+        wall_now_ns()
+    }
 }
 
 #[derive(Debug)]

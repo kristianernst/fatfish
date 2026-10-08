@@ -209,8 +209,9 @@ schema or key change never grants capture authority.
 
 Before the first step of any store upgrade (key form or schema) changes the file, the
 writer, under the writer lock, writes `journal.pre-upgrade.db` beside it: a byte-identical,
-verified copy (same key, same directory, 0600). It is written once and never overwritten;
-if one exists it is kept. It counts toward the store quota while it exists. If the free space
+verified copy (same key, same directory, 0600). It is written once and never overwritten
+while it is within its 7 days; an expired copy that `expire` has not removed yet is
+replaced, so the upgrade still gets a restore point. It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
 old key form and format.

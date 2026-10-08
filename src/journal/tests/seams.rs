@@ -1,0 +1,141 @@
+use super::*;
+use crate::policy::authority::PolicyAuthority;
+use crate::policy::clock::ManualClock;
+use crate::runtime::adapter::Candidate;
+use std::rc::Rc;
+
+const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true}]}"#;
+/// 2026-10-01T00:00:00Z in Unix nanoseconds.
+const OCT_1: u64 = 1_790_812_800_000_000_000;
+const HOUR: u64 = 3_600_000_000_000;
+const DAY: u64 = 24 * HOUR;
+
+type Runtime = CaptureRuntime<Journal, PolicyAuthority<ManualClock>>;
+
+fn agents() -> WorkspaceId {
+    WorkspaceId::parse("agents").unwrap()
+}
+
+fn source(feeder: Feeder) -> SourceId {
+    let id = match feeder {
+        Feeder::Git => "00000000-0000-4000-8000-000000000044",
+        Feeder::Note => "00000000-0000-4000-8000-000000000045",
+    };
+    SourceId::parse(id).unwrap()
+}
+
+fn runtime(f: &Fixture, wall: &Rc<ManualClock>) -> Runtime {
+    let clock = Some(Box::new(wall.clone()) as Box<dyn WallClock>);
+    let mut journal =
+        Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), true, clock).unwrap();
+    for feeder in [Feeder::Git, Feeder::Note] {
+        let approved = json!({"source_id": source(feeder).as_str(), "kind": "agent",
+            "identity_method": "agent_feeder", "agent": {"feeder": feeder},
+            "approved_label": null, "approved_locator": null});
+        journal
+            .register_source(&agents(), &source(feeder), &approved)
+            .unwrap();
+    }
+    let mut authority = PolicyAuthority::new(ManualClock::new(1));
+    authority.activate_policy(POLICY).unwrap();
+    let mut runtime = CaptureRuntime::with_sink(authority, journal);
+    runtime.gate_mut().verify_session();
+    runtime.resume().unwrap();
+    runtime
+}
+
+fn ingest(rt: &mut Runtime, feeder: Feeder, id: Option<SubmissionId>) -> bool {
+    let identity = SourceIdentity::Agent { feeder };
+    let candidate = || Ok(Candidate::agent_text(identity.clone(), "seamcanary"));
+    let outcome = match rt.capture_authorized_as(&source(feeder), &identity, id, candidate) {
+        CaptureOutcome::Accepted(id) => rt.complete_accepted(&id),
+        other => other,
+    };
+    matches!(outcome, CaptureOutcome::Submitted(_))
+}
+
+#[test]
+fn injected_wall_clock_stamps_reads_and_expires() {
+    let f = Fixture::new();
+    let wall = Rc::new(ManualClock::new(OCT_1));
+    let mut rt = runtime(&f, &wall);
+    assert!(ingest(&mut rt, Feeder::Git, None));
+    let rows = rt.sink().timeline(&agents(), 10).unwrap();
+    assert_eq!(
+        rows[0].envelope["time"]["wall_start"],
+        "2026-10-01T00:00:00.000000000Z"
+    );
+    // Text is kept 30 days from capture by the injected clock, not the system's.
+    wall.advance(29 * DAY);
+    assert_eq!(
+        rt.sink().search(&agents(), "seamcanary", 10).unwrap().len(),
+        1
+    );
+    wall.advance(2 * DAY);
+    assert!(rt.sink().timeline(&agents(), 10).unwrap().is_empty());
+    assert!(ingest(&mut rt, Feeder::Note, None));
+    assert_eq!(count(rt.sink(), "observations"), 1);
+}
+
+#[test]
+fn a_ref_dedupes_and_forget_takes_one_item_by_id() {
+    let f = Fixture::new();
+    let mut rt = runtime(&f, &Rc::new(ManualClock::new(OCT_1)));
+    let id = rt.sink().ref_submission_id(Feeder::Git, "refcanary7");
+    assert_eq!(id, rt.sink().ref_submission_id(Feeder::Git, "refcanary7"));
+    assert_ne!(id, rt.sink().ref_submission_id(Feeder::Note, "refcanary7"));
+    assert_ne!(id, rt.sink().ref_submission_id(Feeder::Git, "refcanary8"));
+    assert_eq!(&id.as_str()[14..15], "8");
+    for _ in 0..2 {
+        assert!(ingest(&mut rt, Feeder::Git, Some(id.clone())));
+    }
+    assert!(ingest(&mut rt, Feeder::Note, None));
+    let rows = rt.sink().timeline(&agents(), 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].envelope["adapter"]["submission_id"], id.as_str());
+    let observation_id = rows[1].envelope["observation_id"].as_str().unwrap().into();
+    let item = Forget::Item {
+        workspace: agents(),
+        observation_id,
+    };
+    assert_eq!(rt.sink_mut().forget(&item, || Ok(())), Ok(1));
+    let rows = rt.sink().timeline(&agents(), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].envelope["source"]["agent"]["feeder"], "note");
+}
+
+#[test]
+fn recent_and_search_filter_by_since_and_feeder() {
+    let f = Fixture::new();
+    let wall = Rc::new(ManualClock::new(OCT_1));
+    let mut rt = runtime(&f, &wall);
+    for feeder in [Feeder::Git, Feeder::Note, Feeder::Git] {
+        assert!(ingest(&mut rt, feeder, None));
+        wall.advance(HOUR);
+    }
+    let read = |since: Option<&str>, feeders: &[Feeder]| {
+        let filter = Filter {
+            since: since.map(str::to_owned),
+            feeders: feeders.to_vec(),
+        };
+        let journal = rt.sink();
+        let recent = journal.recent(&agents(), &filter, 10).unwrap().len();
+        let found = journal.search_filtered(&agents(), "seamcanary", &filter, 10);
+        assert_eq!(found.unwrap().len(), recent);
+        recent
+    };
+    assert_eq!(read(None, &[]), 3);
+    assert_eq!(read(None, &[Feeder::Git]), 2);
+    assert_eq!(read(None, &[Feeder::Note]), 1);
+    assert_eq!(read(None, &[Feeder::Git, Feeder::Note]), 3);
+    assert_eq!(read(Some("2026-10-01T01:00:00Z"), &[]), 2);
+    assert_eq!(read(Some("2026-10-01T03:00:00+02:00"), &[Feeder::Git]), 1);
+}
+
+#[test]
+fn snippet_cuts_on_a_utf8_boundary_with_ascii_dots() {
+    assert_eq!(snippet("short", 40), "short");
+    assert_eq!(snippet("abcdefgh", 6), "abc...");
+    assert_eq!(snippet("aéééé", 5), "a...");
+    assert_eq!(snippet("aéééé", 6), "aé...");
+}

@@ -12,6 +12,16 @@ const DIGEST: &str = "SELECT (SELECT count(*) FROM observations) || ':' || (SELE
 thread_local! {
     static DISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only: the pre-upgrade copy fails once `.partial` is on disk.
+pub(in crate::journal) fn copy_fault() -> std::io::Result<()> {
+    if FAIL_COPY.get() {
+        Err(std::io::ErrorKind::Other.into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Test-only: on a simulated disk of `DISK` bytes, free space is what the
@@ -364,7 +374,7 @@ fn failed_migration_exits_2_behind_a_restorable_copy() {
 }
 
 #[test]
-fn pre_upgrade_copy_is_written_once_and_never_overwritten() {
+fn pre_upgrade_copy_is_written_once_and_replaced_only_once_expired() {
     let f = Fixture::new();
     legacy_journal(&f, 0);
     let path = f.directory.join("journal.db");
@@ -380,6 +390,17 @@ fn pre_upgrade_copy_is_written_once_and_never_overwritten() {
     assert!(!f.reopen().db.legacy_key());
     assert_eq!(fs::read(copy(&f)).unwrap(), original);
     assert!(!f.directory.join("journal.pre-upgrade.db.partial").exists());
+    // Past its window, the next upgrade writes a fresh restore point.
+    let written = OffsetDateTime::parse("2026-09-07T00:00:00Z", &Rfc3339).unwrap();
+    let old = File::options().write(true).open(copy(&f)).unwrap();
+    old.set_modified(written.into()).unwrap();
+    let db = f.cipher.open(&path, f.key.as_ref(), false).unwrap();
+    db.rekey(f.key.as_ref(), false).unwrap();
+    drop(db);
+    let second = fs::read(&path).unwrap();
+    assert!(second != original);
+    drop(f.reopen());
+    assert_eq!(fs::read(copy(&f)).unwrap(), second);
     // A current store needs no upgrade and gets no copy.
     let fresh = Fixture::new();
     drop(fresh.create());
@@ -521,6 +542,22 @@ fn upgrade_without_space_for_the_copy_is_refused_and_writes_nothing() {
 }
 
 #[test]
+fn a_failed_copy_leaves_no_partial_and_no_upgrade() {
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    FAIL_COPY.set(true);
+    let failed = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    FAIL_COPY.set(false);
+    let Err(code) = failed else {
+        panic!("upgraded")
+    };
+    assert_eq!(code, "journal_migration_failed");
+    assert!(!f.directory.join("journal.pre-upgrade.db.partial").exists());
+    assert!(!copy(&f).exists());
+    assert!(matches!(forms(&f, f.key.as_ref()), [Err(_), Ok(_)]));
+}
+
+#[test]
 fn newer_journal_is_blocked_with_the_upgrade_line() {
     let f = Fixture::new();
     f.create()
@@ -552,7 +589,10 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     for other in ["3", "2", "04", "+4", "", "x"] {
         assert_eq!(newer_format_line(other), None, "{other}");
     }
-    assert_eq!(exit_code("rekey_failed"), None);
+    for code in ["rekey_failed", "journal_pre_upgrade_copy_not_removed"] {
+        assert_eq!(exit_code(code), Some(2), "{code}");
+    }
+    assert_eq!(exit_code("journal_writer_already_open"), None);
 }
 
 /// Guards against KDF stretching coming back. Wall-clock alone is flaky on a

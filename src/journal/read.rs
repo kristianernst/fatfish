@@ -2,7 +2,7 @@ use super::*;
 
 impl Journal {
     pub fn inspect(&self, workspace: &WorkspaceId) -> Result<Inspection, String> {
-        let now = canonical(&now_utc())?;
+        let now = canonical(&self.now())?;
         let params = [Param::Text(workspace.as_str()), Param::Text(&now)];
         let oldest = self.db.scalar("SELECT min(o.wall_start_utc) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2)", &params)?;
         let mut report=Inspection {
@@ -42,7 +42,17 @@ impl Journal {
     }
 
     pub fn timeline(&self, workspace: &WorkspaceId, limit: usize) -> Result<Vec<Record>, String> {
-        let rows=Zeroizing::new(self.db.query("SELECT envelope_json FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 ORDER BY o.device_sequence DESC LIMIT ?2", &[Param::Text(workspace.as_str()),Param::Integer(read_limit(limit)?),Param::Text(&canonical(&now_utc())?)])?);
+        self.recent(workspace, &Filter::default(), limit)
+    }
+
+    pub fn recent(
+        &self,
+        workspace: &WorkspaceId,
+        filter: &Filter,
+        limit: usize,
+    ) -> Result<Vec<Record>, String> {
+        let (since, feeders) = filter_params(filter)?;
+        let rows=Zeroizing::new(self.db.query(&format!("SELECT envelope_json FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND {FILTER} ORDER BY o.device_sequence DESC LIMIT ?2"), &[Param::Text(workspace.as_str()),Param::Integer(read_limit(limit)?),Param::Text(&canonical(&self.now())?),Param::Text(&since),Param::Text(&feeders)])?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
             .collect()
@@ -54,8 +64,19 @@ impl Journal {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Record>, String> {
+        self.search_filtered(workspace, query, &Filter::default(), limit)
+    }
+
+    pub fn search_filtered(
+        &self,
+        workspace: &WorkspaceId,
+        query: &str,
+        filter: &Filter,
+        limit: usize,
+    ) -> Result<Vec<Record>, String> {
         let query = keyword_query(query)?;
-        let rows=Zeroizing::new(self.db.query("SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?4 AND e.expires_at_utc>?4 ORDER BY o.device_sequence DESC LIMIT ?3", &[Param::Text(&query),Param::Text(workspace.as_str()),Param::Integer(read_limit(limit)?),Param::Text(&canonical(&now_utc())?)])?);
+        let (since, feeders) = filter_params(filter)?;
+        let rows=Zeroizing::new(self.db.query(&format!("SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND {FILTER} ORDER BY o.device_sequence DESC LIMIT ?6"), &[Param::Text(&query),Param::Text(workspace.as_str()),Param::Text(&canonical(&self.now())?),Param::Text(&since),Param::Text(&feeders),Param::Integer(read_limit(limit)?)])?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
             .collect()
@@ -68,7 +89,7 @@ impl Journal {
         let id = envelope.0["observation_id"]
             .as_str()
             .ok_or("journal_envelope_invalid")?;
-        let mut rows=Zeroizing::new(self.db.query("SELECT p.modality,p.data FROM observation_payloads r JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3", &[Param::Text(id),Param::Text(workspace.as_str()),Param::Text(&canonical(&now_utc())?)])?);
+        let mut rows=Zeroizing::new(self.db.query("SELECT p.modality,p.data FROM observation_payloads r JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3", &[Param::Text(id),Param::Text(workspace.as_str()),Param::Text(&canonical(&self.now())?)])?);
         let historical = |kind: &str| {
             if envelope.0["representations"]
                 .as_array()
@@ -233,6 +254,27 @@ impl Journal {
     }
 }
 
+/// `?4` is the canonical `since` ('' for none), `?5` a JSON array of feeders.
+const FILTER: &str = "o.wall_start_utc>=?4 AND (?5='[]' OR json_extract(o.envelope_json,'$.source.agent.feeder') IN (SELECT value FROM json_each(?5)))";
+
+fn filter_params(filter: &Filter) -> Result<(String, String), String> {
+    let since = filter.since.as_deref().map(canonical).transpose()?;
+    let feeders = serde_json::to_string(&filter.feeders).map_err(|_| "read_filter_invalid")?;
+    Ok((since.unwrap_or_default(), feeders))
+}
+
+/// At most `max` bytes: longer text is cut on a UTF-8 boundary and ends in ASCII "...".
+pub fn snippet(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max.saturating_sub(3);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
 fn read_limit(limit: usize) -> Result<i64, String> {
     if (1..=100).contains(&limit) {
         Ok(limit as i64)
@@ -290,6 +332,13 @@ fn forget_predicate(scope: &Forget) -> Result<(&'static str, Vec<String>), Strin
             vec![workspace.as_str().into(), source.as_str().into()],
         ),
         Forget::Workspace(workspace) => ("workspace_id=?1", vec![workspace.as_str().into()]),
+        Forget::Item {
+            workspace,
+            observation_id,
+        } => (
+            "workspace_id=?1 AND observation_id=?2",
+            vec![workspace.as_str().into(), observation_id.clone()],
+        ),
         Forget::All => ("1", vec![]),
     })
 }
@@ -312,6 +361,8 @@ fn forget_matches_submission(
             submission.workspace == *workspace && submission.source == *source
         }
         Forget::Workspace(workspace) => submission.workspace == *workspace,
+        // A pending submission has no observation id yet.
+        Forget::Item { .. } => false,
         Forget::All => true,
     })
 }

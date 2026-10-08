@@ -26,7 +26,7 @@ use self::adapter::{AcquireStart, Candidate, FakeAdapter, approved_text_utf8_byt
 use self::ax::BoundAcquireError;
 use self::sink::{
     DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE,
-    Sink, Submission, SubmitResult, TEXT_ENCODING, TestSink, payload_digest, wall_now_ns, wall_utc,
+    Sink, Submission, SubmitResult, TEXT_ENCODING, TestSink, payload_digest, wall_utc,
 };
 
 pub mod adapter;
@@ -336,6 +336,21 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
     where
         F: FnOnce() -> Result<Candidate, BoundAcquireError>,
     {
+        self.capture_authorized_as(source, identity, None, acquire)
+    }
+
+    /// [`Self::capture_authorized`] under the caller's id, so a re-sent item
+    /// dedupes in the sink. The id must not still be in flight.
+    pub fn capture_authorized_as<F>(
+        &mut self,
+        source: &SourceId,
+        identity: &SourceIdentity,
+        id: Option<SubmissionId>,
+        acquire: F,
+    ) -> CaptureOutcome
+    where
+        F: FnOnce() -> Result<Candidate, BoundAcquireError>,
+    {
         self.accounts.attempts += 1;
         if !matches!(self.pause, PauseState::Running) {
             self.accounts.denied += 1;
@@ -366,7 +381,7 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
             return CaptureOutcome::Denied(reason);
         }
         self.reserved_bytes += reserved;
-        let id = mint_submission_id();
+        let id = id.unwrap_or_else(mint_submission_id);
         self.submissions.insert(
             id.clone(),
             TrackedSubmission {
@@ -381,7 +396,7 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
             ticket,
             reserved,
             monotonic_start_ns: self.gate.now_ns(),
-            wall_start_ns: wall_now_ns(),
+            wall_start_ns: self.sink.wall_now_ns(),
         };
         match acquire() {
             Ok(candidate) => {
@@ -499,7 +514,7 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
             ticket,
             reserved,
             monotonic_start_ns: self.gate.now_ns(),
-            wall_start_ns: wall_now_ns(),
+            wall_start_ns: self.sink.wall_now_ns(),
         };
         match self.adapter.acquire(matches!(want, Want::Image(_))) {
             AcquireStart::Failed => {
@@ -728,7 +743,7 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
         let bytes = candidate.into_bytes();
         let keyed_digest = payload_digest(&workspace, modality, encoding, &bytes);
         let monotonic_end_ns = self.gate.now_ns().max(monotonic_start_ns.saturating_add(1));
-        let wall_end_ns = wall_now_ns().max(wall_start_ns.saturating_add(1));
+        let wall_end_ns = self.sink.wall_now_ns().max(wall_start_ns.saturating_add(1));
         let result = self.sink.submit(
             Submission {
                 id: id.clone(),

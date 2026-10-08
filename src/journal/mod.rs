@@ -12,8 +12,11 @@ mod tests;
 mod write;
 
 pub use keyed_probe::{exercise as keyed_probe, hold_close, hold_open, hold_sample};
-pub use model::{Acceptance, Forget, Inspection, JournalSubmission, Outcome, Payload, Record};
+pub use model::{
+    Acceptance, Filter, Forget, Inspection, JournalSubmission, Outcome, Payload, Record,
+};
 pub use probe::exercise;
+pub use read::snippet;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -29,9 +32,13 @@ use sha2::Sha256;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::policy::clock::WallClock;
 use crate::policy::document::CompiledPolicy;
 use crate::policy::epoch::{Epochs, PolicyEpoch};
-use crate::policy::ids::{DeviceId, GapReason, Modality, SourceId, SubmissionId, WorkspaceId};
+use crate::policy::ids::{
+    DeviceId, Feeder, GapReason, Modality, SourceId, SubmissionId, WorkspaceId,
+};
+use crate::runtime::sink::wall_utc;
 use crate::storage::host::random_uuid as random_id;
 use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 
@@ -60,6 +67,7 @@ pub struct Journal {
     paused: bool,
     maintenance_failed: bool,
     write_failed: u64,
+    clock: Option<Box<dyn WallClock>>,
     #[cfg(test)]
     fault: Option<Fault>,
 }
@@ -75,11 +83,32 @@ impl Journal {
         Self::open_with(&cipher, directory, key, false)
     }
 
+    /// Stamps, reads and expiry follow `clock` instead of the system time.
+    pub fn open_at(
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+        clock: Box<dyn WallClock>,
+    ) -> Result<Self, String> {
+        let cipher = VerifiedCipher::linked()?;
+        Self::open_clocked(&cipher, directory, key, create, Some(clock))
+    }
+
     pub(crate) fn open_with(
         cipher: &VerifiedCipher,
         directory: &Path,
         key: &[u8],
         create: bool,
+    ) -> Result<Self, String> {
+        Self::open_clocked(cipher, directory, key, create, None)
+    }
+
+    fn open_clocked(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+        clock: Option<Box<dyn WallClock>>,
     ) -> Result<Self, String> {
         if key.len() != 32 || !directory.is_absolute() {
             return Err("journal_key_or_path_invalid".into());
@@ -125,6 +154,9 @@ impl Journal {
         if !create {
             refuse_plaintext_journal(&path)?;
         }
+        let now = clock
+            .as_ref()
+            .map_or_else(now_utc, |c| wall_utc(c.wall_ns()));
         let mut db = cipher.open(&path, key, false)?;
         let owner_principal_id = if create {
             let owner = random_id()?;
@@ -158,7 +190,7 @@ impl Journal {
                 Cell::Text(value) if (8..=128).contains(&value.len()) => value,
                 _ => return Err("journal_schema_version_blocked".into()),
             };
-            db = upgrade_store(cipher, &path, key, db, &version)?;
+            db = upgrade_store(cipher, &path, key, db, &version, &now)?;
             owner
         };
         runtime::stored_pause(&db)?;
@@ -178,10 +210,11 @@ impl Journal {
             paused: true,
             maintenance_failed: false,
             write_failed: 0,
+            clock,
             #[cfg(test)]
             fault: None,
         };
-        if journal.expire(&now_utc()).is_err() {
+        if journal.expire(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
             // deletion available even when storage cannot complete maintenance.
             journal.paused = true;
@@ -192,6 +225,12 @@ impl Journal {
 
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    fn now(&self) -> String {
+        self.clock
+            .as_ref()
+            .map_or_else(now_utc, |c| wall_utc(c.wall_ns()))
     }
 
     /// Trusted enrollment/control input, never called by a submission or a reader.
@@ -519,6 +558,8 @@ pub fn exit_code(code: &str) -> Option<i32> {
         "journal_schema_version_blocked"
             | "journal_migration_failed"
             | "journal_upgrade_needs_space"
+            | "rekey_failed"
+            | "journal_pre_upgrade_copy_not_removed"
     )
     .then_some(2)
 }
@@ -562,6 +603,7 @@ fn upgrade_store(
     key: &[u8],
     mut db: Connection,
     version: &Cell,
+    now: &str,
 ) -> Result<Connection, String> {
     let from = SCHEMA_STEPS
         .iter()
@@ -573,7 +615,7 @@ fn upgrade_store(
             return Err("journal_migration_failed".into());
         }
         drop(db);
-        keep_pre_upgrade_copy(path).map_err(|error| match error.kind() {
+        keep_pre_upgrade_copy(path, now).map_err(|error| match error.kind() {
             std::io::ErrorKind::StorageFull => "journal_upgrade_needs_space",
             _ => "journal_migration_failed",
         })?;
@@ -632,21 +674,18 @@ fn checkpoint(db: &Connection) -> Result<bool, String> {
 }
 
 /// The restore point for every store upgrade: written once under the writer
-/// lock, verified byte-identical, never overwritten (journal-handoff.md).
-fn keep_pre_upgrade_copy(path: &Path) -> std::io::Result<()> {
+/// lock, verified byte-identical, never overwritten while it is within its
+/// window (journal-handoff.md).
+fn keep_pre_upgrade_copy(path: &Path, now: &str) -> std::io::Result<()> {
     let copy = path.with_extension("pre-upgrade.db");
+    let directory = path.parent().unwrap_or(path);
+    // An expired copy goes, so this upgrade still gets a restore point. So does
+    // a `.partial` from a crash mid-copy, which the space check must not count.
+    drop_pre_upgrade_copy(directory, Some(now)).map_err(std::io::Error::other)?;
     if fs::symlink_metadata(&copy).is_ok() {
         return Ok(());
     }
-    let directory = path.parent().unwrap_or(path);
-    // A crash mid-copy leaves a `.partial`; the space check must not count it.
     let partial = path.with_extension("pre-upgrade.db.partial");
-    if let Err(error) = fs::remove_file(&partial)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error);
-    }
-    File::open(directory)?.sync_all()?;
     let free = free_bytes(directory).map_err(|_| std::io::ErrorKind::Other)?;
     #[cfg(test)]
     let free = tests::rekey::simulated_free(free, directory);
@@ -656,6 +695,8 @@ fn keep_pre_upgrade_copy(path: &Path) -> std::io::Result<()> {
     let written = create_durably(&partial, Some(path)).and_then(|()| {
         #[cfg(test)]
         tests::rekey::crash_point("partial");
+        #[cfg(test)]
+        tests::rekey::copy_fault()?;
         if same_bytes(path, &partial)? {
             Ok(())
         } else {
@@ -688,7 +729,7 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Dropped 7 days after it was written (mtime), or by any forget; a leftover
+/// Dropped `PRE_UPGRADE_COPY_DAYS` after it was written (mtime), or by any forget; a leftover
 /// `.partial` always goes. The unlinks count only once the directory is synced.
 fn drop_pre_upgrade_copy(directory: &Path, now: Option<&str>) -> Result<(), String> {
     let copy = directory.join("journal.pre-upgrade.db");

@@ -63,6 +63,7 @@ mod quota;
 pub(super) mod rekey;
 mod resume;
 mod retry;
+mod seams;
 
 const CANARY: &str = "journalcanaryeightyseven";
 const DATE: &str = "2026-09-15T08:00:00.000000000Z";

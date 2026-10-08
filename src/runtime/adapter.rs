@@ -70,6 +70,11 @@ impl Candidate {
         }
     }
 
+    /// Text an agent feeder hands in.
+    pub fn agent_text(identity: SourceIdentity, text: &str) -> Self {
+        Self::from_parts(identity, approved_text(text), 0)
+    }
+
     pub fn ax_text(
         identity: SourceIdentity,
         bytes: Vec<u8>,
