@@ -240,9 +240,10 @@ old key form and format.
   failing closed as in forget, so expired items never outlive their expiry in the copy; a
   leftover `journal.upgrade-pending` at the current format does not keep it. `expire` runs
   only on an open journal, whose store is already at the current format, so no upgrade is
-  genuinely mid-flight there. The one exception is the open that completes the upgrade (the
-  one that removes the marker): its copy was taken after the same expiry ran, so its expire
-  keeps the copy. Every later expire that deletes records drops it.
+  genuinely mid-flight there. The open that takes the copy expires the store first, so its
+  own expire finds nothing due and keeps the copy. Any other open, including one that only
+  retries a stuck marker, holds a copy taken before its expiry, so an expire there that
+  deletes records drops it.
 - **Forget.** A `forget` that matches anything (a stored row or a pending submission)
   deletes the copy before it deletes rows, and fails with
   `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed;

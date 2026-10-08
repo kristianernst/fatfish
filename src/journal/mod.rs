@@ -144,7 +144,6 @@ impl Journal {
             .as_ref()
             .map_or_else(now_utc, |c| wall_utc(c.wall_ns()));
         let mut db = cipher.open(&path, key, false)?;
-        let mut completed = false;
         let owner_principal_id = if create {
             let owner = random_id()?;
             transaction(&db, || {
@@ -177,7 +176,7 @@ impl Journal {
                 Cell::Text(value) if (8..=128).contains(&value.len()) => value,
                 _ => return Err("journal_schema_version_blocked".into()),
             };
-            (db, completed) = upgrade_store(cipher, &path, key, db, &version, &now)?;
+            db = upgrade_store(cipher, &path, key, db, &version, &now)?;
             owner
         };
         runtime::stored_pause(&db)?;
@@ -203,7 +202,7 @@ impl Journal {
             #[cfg(test)]
             fault: None,
         };
-        if journal.expire_keeping(&now, completed).is_err() {
+        if journal.expire(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
             // deletion available even when storage cannot complete maintenance.
             journal.paused = true;
@@ -660,8 +659,7 @@ impl Snapshot {
 }
 
 /// The one store-upgrade entry point, run under the writer lock only after the
-/// store proves to be a journal: key format first, then the schema steps. Also
-/// says whether this open completed an upgrade (its marker is gone).
+/// store proves to be a journal: key format first, then the schema steps.
 fn upgrade_store(
     cipher: &VerifiedCipher,
     path: &Path,
@@ -669,7 +667,7 @@ fn upgrade_store(
     mut db: Connection,
     version: &Cell,
     now: &str,
-) -> Result<(Connection, bool), String> {
+) -> Result<Connection, String> {
     let marker = path.with_extension("upgrade-pending");
     let from = SCHEMA_STEPS
         .iter()
@@ -711,7 +709,7 @@ fn upgrade_store(
     if finishing {
         // The copy's 7 days count from here, when the upgrade is complete.
         if restamp(&path.with_extension("pre-upgrade.db"), now).is_err() {
-            return Ok((db, false));
+            return Ok(db);
         }
     }
     // Unlinked and synced, or a power loss can bring the marker back and the next open would
@@ -727,7 +725,7 @@ fn upgrade_store(
         #[cfg(test)]
         tests::rekey::marker_synced();
     }
-    Ok((db, finishing && !upgrading(path.parent().unwrap_or(path))))
+    Ok(db)
 }
 
 fn restamp(copy: &Path, now: &str) -> std::io::Result<()> {

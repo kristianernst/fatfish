@@ -220,20 +220,14 @@ impl Journal {
     }
 
     pub fn expire(&mut self, now: &str) -> Result<(), String> {
-        self.expire_keeping(now, false)
-    }
-
-    /// `keep_copy` is set only by the open that completed an upgrade: the copy it just
-    /// restamped holds no rows that were expired when it was taken.
-    pub(super) fn expire_keeping(&mut self, now: &str, keep_copy: bool) -> Result<(), String> {
         let result = self
-            .expire_inner(now, keep_copy)
+            .expire_inner(now)
             .and(drop_pre_upgrade_copy(&self.directory, Some(now)));
         self.maintenance_failed = result.is_err();
         result
     }
 
-    fn expire_inner(&mut self, now: &str, keep_copy: bool) -> Result<(), String> {
+    fn expire_inner(&mut self, now: &str) -> Result<(), String> {
         let now = canonical(now)?;
         let (records, gaps) = expired(&self.db, &now)?;
         if !records && !gaps {
@@ -249,9 +243,10 @@ impl Journal {
         // Expired records must not live on in the pre-upgrade copy: it goes first, as in forget,
         // so a copy that cannot be removed deletes nothing and the next expire retries both. The
         // journal is open, so its store is at the current format and no upgrade is genuinely
-        // mid-flight; a leftover upgrade marker does not keep the copy here. Only the open that
-        // completed the upgrade keeps it: its copy was taken after the same expiry ran.
-        if records && !keep_copy {
+        // mid-flight; a leftover upgrade marker does not keep the copy here. An open that took
+        // the copy never gets here with records due: upgrade_store expired them first. Every
+        // other copy predates this expiry, so it goes, even on the open that removes the marker.
+        if records {
             drop_pre_upgrade_copy(&self.directory, None)?;
         }
         delete_expired(&self.db, &now)?;
