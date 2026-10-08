@@ -222,7 +222,10 @@ fn init_ingest_search_forget_search_empty() {
         "Nothing matched these filters. Loosen --since or --feeder\n"
     );
     let all = home.run(&["forget", "--all", "--yes", "--json"], "", true);
-    assert_eq!(all.out, "{\"v\":1,\"ok\":true,\"forgotten\":1}\n");
+    assert_eq!(
+        all.out,
+        "{\"v\":1,\"ok\":true,\"forgotten\":1,\"forgotten_gaps\":0}\n"
+    );
     assert_eq!(
         home.run(&["forget", "--feeder", "note"], "", true).out,
         "Nothing matched, nothing forgotten.\n"
@@ -510,7 +513,7 @@ fn forget_dry_run_deletes_nothing() {
     assert_eq!(
         all.out,
         format!(
-            "{{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":2,\"first_at\":{:?},\"last_at\":{:?},\"pre_upgrade_copy\":true}}\n",
+            "{{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":2,\"would_forget_gaps\":0,\"first_at\":{:?},\"last_at\":{:?},\"pre_upgrade_copy\":true}}\n",
             ats[1], ats[0]
         )
     );
@@ -537,10 +540,13 @@ fn forget_dry_run_deletes_nothing() {
         none.out,
         "Would forget 0 items\nDry run, nothing was forgotten\n"
     );
+    // The copy exists, but a forget that matches nothing keeps it.
     let id = home.run(&["forget", "--id", "nope", "--dry-run", "--json"], "", true);
     assert!(
-        id.out
-            .contains("\"would_forget\":0,\"first_at\":null,\"last_at\":null")
+        id.out.contains(
+            "\"would_forget\":0,\"would_forget_gaps\":0,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":false"
+        ),
+        "{id:?}"
     );
     // The dry runs wrote nothing: not the store, its WAL state or the copy.
     assert_eq!(journal(&home), before);

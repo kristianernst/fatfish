@@ -264,6 +264,14 @@ old key form and format.
   so there is no upgrade, expiry, checkpoint or maintenance, and `journal.db`, `-wal` and
   `-shm` stay byte for byte. A store that still needs an upgrade is read at its stored format;
   rows already due to expire are not counted, since the real forget's open deletes them first.
+  For `--all` it also counts the coverage gaps the forget deletes (`would_forget_gaps`; the real
+  forget reports `forgotten_gaps`). It decides the match with the forget's own predicate (an
+  item or a gap; it holds the writer lock, so no submission is in flight to match), and its copy
+  line and `pre_upgrade_copy` are true exactly when the forget leaves no copy where one exists:
+  the forget matches, or, on a store at the current format, the open's expiry drops it (rows
+  due, or the copy's own window has passed with no upgrade marker to restamp it). An open that
+  upgrades the store always leaves a copy, fresh or kept and restamped, so there only a match
+  removes it.
   WAL frames with no `-shm` (a writer killed and its index removed) can't be read without
   writing a new index, so the dry run refuses with `journal_snapshot_unavailable` (exit 2,
   not retryable as is) and writes nothing; any writer's open, `fatfish recent` for one,

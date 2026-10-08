@@ -171,10 +171,12 @@ pub enum Selector {
     All,
 }
 
-/// `fatfish forget --dry-run`: how many items match, their first and last
-/// capture times, and whether a pre-upgrade copy exists.
+/// `fatfish forget --dry-run`: how many items and coverage gaps match, the
+/// items' first and last capture times, and whether the forget would delete
+/// the pre-upgrade copy.
 pub struct Preview {
     pub count: u64,
+    pub gaps: u64,
     pub first_at: Option<String>,
     pub last_at: Option<String>,
     pub pre_upgrade_copy: bool,
@@ -351,14 +353,14 @@ impl Engine {
         )
     }
 
-    /// Returns how many items were forgotten. A forget that matches anything
-    /// first deletes the pre-upgrade copy; if it can't, nothing is forgotten.
-    pub fn forget(&mut self, selector: &Selector) -> Result<u64, Error> {
+    /// Returns how many items and coverage gaps were forgotten. A forget that
+    /// matches anything first deletes the pre-upgrade copy; if it can't,
+    /// nothing is forgotten.
+    pub fn forget(&mut self, selector: &Selector) -> Result<(u64, u64), Error> {
+        let (journal, scope) = (self.runtime.sink_mut(), scope(selector));
+        let gaps = journal.preview_forget_gaps(&scope)?;
         // Nothing is in flight between calls: each line commits before the next.
-        Ok(self
-            .runtime
-            .sink_mut()
-            .forget(&scope(selector), || Ok(()))?)
+        Ok((journal.forget(&scope, || Ok(()))?, gaps))
     }
 
     /// What `forget` would delete, read without opening the engine: no upgrade, expiry,
@@ -380,12 +382,13 @@ impl Engine {
         if snapshot.workspaces()?.iter().any(|w| w != WORKSPACE) {
             return Err(Error::of("workspace_mismatch"));
         }
-        let (count, first, last) = snapshot.preview_forget(&scope(selector))?;
+        let (count, gaps, first, last) = snapshot.preview_forget(&scope(selector))?;
         Ok(Preview {
             count,
+            gaps,
             first_at: first.as_deref().and_then(second),
             last_at: last.as_deref().and_then(second),
-            pre_upgrade_copy: snapshot.has_pre_upgrade_copy(),
+            pre_upgrade_copy: snapshot.forget_drops_copy(count, gaps)?,
         })
     }
 

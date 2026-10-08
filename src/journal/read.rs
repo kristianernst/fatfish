@@ -173,6 +173,11 @@ impl Journal {
         )?)? as u64)
     }
 
+    /// How many coverage gaps `forget` would delete: every one for `--all`, none otherwise.
+    pub fn preview_forget_gaps(&self, scope: &Forget) -> Result<u64, String> {
+        forget_gaps(&self.db, scope, None)
+    }
+
     /// The control owner revokes live leases before this removes any history.
     /// Cancelled work is reported once through `take_outcomes` or completion,
     /// including when deletion fails after authority was revoked.
@@ -182,6 +187,7 @@ impl Journal {
         invalidate: impl FnOnce() -> Result<(), GapReason>,
     ) -> Result<u64, String> {
         let count = self.preview_forget(scope)?;
+        let gaps = self.preview_forget_gaps(scope)?;
         let (predicate, values) = forget_predicate(scope)?;
         let mut selected = Vec::new();
         for submission in self.pending.values() {
@@ -196,14 +202,8 @@ impl Journal {
         self.outcomes.extend(cancelled);
         self.check_fault("delete")?;
         // The pre-upgrade copy holds what is about to go; none outlives a forget. A forget that
-        // matches nothing has nothing to purge from it, so the copy keeps its own expiry. A
-        // coverage gap is a row `--all` deletes, so it is a match too.
-        let gaps = matches!(scope, Forget::All)
-            && self
-                .db
-                .scalar("SELECT EXISTS(SELECT 1 FROM coverage_gaps)", &[])?
-                != Cell::Integer(0);
-        let matched = count > 0 || !selected.is_empty() || gaps;
+        // matches nothing has nothing to purge from it, so the copy keeps its own expiry.
+        let matched = forget_matches(count, gaps, !selected.is_empty());
         let now = canonical(&self.now())?;
         drop_pre_upgrade_copy(&self.directory, (!matched).then_some(now.as_str()))?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
@@ -293,14 +293,14 @@ impl Snapshot {
             .collect()
     }
 
-    /// How many items `forget` would delete, with their first and last capture times (wall
-    /// start, canonical). Rows already due to expire are left out: the real forget's open
-    /// deletes them first.
+    /// How many items and coverage gaps `forget` would delete, with the items' first and last
+    /// capture times (wall start, canonical). Rows already due to expire are left out: the real
+    /// forget's open deletes them first.
     pub fn preview_forget(
         &self,
         scope: &Forget,
-    ) -> Result<(u64, Option<String>, Option<String>), String> {
-        let now = canonical(&wall_utc(self.clock.wall_ns()))?;
+    ) -> Result<(u64, u64, Option<String>, Option<String>), String> {
+        let now = self.now()?;
         let (predicate, values) = forget_predicate(scope)?;
         let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         params.push(Param::Text(&now));
@@ -314,12 +314,69 @@ impl Snapshot {
             _ => None,
         };
         let row = rows.first().ok_or("journal_read_failed")?;
-        Ok((integer(row[0].clone())? as u64, at(&row[1]), at(&row[2])))
+        let gaps = forget_gaps(&self.db, scope, Some(&now))?;
+        Ok((
+            integer(row[0].clone())? as u64,
+            gaps,
+            at(&row[1]),
+            at(&row[2]),
+        ))
     }
 
-    pub fn has_pre_upgrade_copy(&self) -> bool {
-        fs::symlink_metadata(self.directory.join("journal.pre-upgrade.db")).is_ok()
+    /// Whether the forget of `items` and `gaps` (as previewed) leaves no pre-upgrade copy where
+    /// one exists now. A forget that matches anything drops it. The snapshot holds the writer
+    /// lock, so no submission is in flight to match. An open that upgrades the store always
+    /// leaves a copy, fresh or kept and restamped. Otherwise the open expires as
+    /// `Journal::expire` does: rows (records or gaps) due take the copy with them, and so does
+    /// the copy's own expiry unless an upgrade marker restamps it.
+    pub fn forget_drops_copy(&self, items: u64, gaps: u64) -> Result<bool, String> {
+        let copy = self.directory.join("journal.pre-upgrade.db");
+        if fs::symlink_metadata(&copy).is_err() {
+            return Ok(false);
+        }
+        let matched = forget_matches(items, gaps, false);
+        let version = self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?;
+        if self.db.legacy_key() || version != Cell::Text(CURRENT_FORMAT.into()) {
+            return Ok(matched);
+        }
+        let now = self.now()?;
+        let (records, due_gaps) = expired(&self.db, &now)?;
+        Ok(matched
+            || records
+            || due_gaps
+            || !upgrading(&self.directory) && copy_expired(&copy, &now)?)
     }
+
+    fn now(&self) -> Result<String, String> {
+        canonical(&wall_utc(self.clock.wall_ns()))
+    }
+}
+
+/// Whether a forget matches anything, and so deletes the pre-upgrade copy first: a stored item,
+/// a stored coverage gap, or an in-flight submission. The forget and its dry run both decide
+/// with this.
+fn forget_matches(items: u64, gaps: u64, pending: bool) -> bool {
+    items > 0 || gaps > 0 || pending
+}
+
+/// How many coverage gaps a forget of `scope` deletes: every one for `--all`, none otherwise.
+/// With `due`, the gaps expiry at `due` deletes first are left out.
+fn forget_gaps(db: &Connection, scope: &Forget, due: Option<&str>) -> Result<u64, String> {
+    if !matches!(scope, Forget::All) {
+        return Ok(0);
+    }
+    let before = due.map(|now| expiry(now, -7)).transpose()?;
+    let gaps = match &before {
+        Some(before) => db.scalar(
+            "SELECT count(*) FROM coverage_gaps WHERE wall_end_utc>?1",
+            &[Param::Text(before)],
+        )?,
+        None => db.scalar("SELECT count(*) FROM coverage_gaps", &[])?,
+    };
+    Ok(integer(gaps)? as u64)
 }
 
 /// What expiry deletes at `now` (canonical): (records, coverage gaps). Every format this build
