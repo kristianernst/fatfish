@@ -1025,6 +1025,30 @@ fn forget_says_retry_when_the_copy_stays() {
     );
 }
 
+/// The journal reports canonical paths, so under a symlinked HOME the stuck marker is still
+/// shown from `~` (George's P2 on #149).
+#[test]
+fn a_stuck_marker_reads_from_a_symlinked_home() {
+    let home = Home::new("linked-home");
+    let link = home.0.join("link");
+    std::os::unix::fs::symlink(&home.0, &link).unwrap();
+    let fatfish = |arg: &str, tty: bool| {
+        let mut command = home.command();
+        command.env("HOME", &link).arg(arg);
+        run(command, "", tty)
+    };
+    assert_eq!(fatfish("init", false).code, 0);
+    let agents = home.0.join(".local/share/fatfish/agents");
+    File::create(agents.join("journal.upgrade-pending")).unwrap();
+    let status = fatfish("status", true);
+    assert!(
+        status.out.contains(
+            "\n  ~/.local/share/fatfish/agents/journal.upgrade-pending is left from an unfinished upgrade."
+        ),
+        "{status:?}"
+    );
+}
+
 /// `--home`, then `FATFISH_HOME`, then the XDG config and data homes.
 #[test]
 fn paths_follow_home_then_fatfish_home_then_xdg() {
