@@ -26,3 +26,6 @@ python3 -B scripts/linux_fake_lane_reports.py --self-test
 if [ "$(uname -s)" = Darwin ]; then
   sh scripts/build-probe.sh
 fi
+# BRA-220(c): Linux unshare -rn CLI smoke (byte-identical + optional strace).
+# Offline harness first; the real smoke builds fatfish and runs on Linux only.
+sh scripts/test-unshare-smoke.sh
