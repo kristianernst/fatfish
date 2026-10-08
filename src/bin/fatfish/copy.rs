@@ -39,7 +39,9 @@ pub fn error(code: &str) -> &'static str {
         "journal_snapshot_unavailable" => {
             "A dry run can't read the journal without changing it. Run fatfish recent, then retry"
         }
-        "journal_gap_feeder_unknown" => "Journal has a gap from an unknown feeder. Upgrade fatfish",
+        "journal_gap_feeder_unknown" => {
+            "A newer fatfish wrote part of this journal. Upgrade fatfish to read it"
+        }
         "budget_invalid" => "Budget must be between 100 and 4000",
         _ => "fatfish hit an internal error. Run fatfish version to report it",
     }
@@ -97,5 +99,9 @@ mod tests {
         {
             assert_ne!(error(code), internal, "{code}");
         }
+        assert_eq!(
+            error("journal_gap_feeder_unknown"),
+            "A newer fatfish wrote part of this journal. Upgrade fatfish to read it"
+        );
     }
 }

@@ -516,7 +516,8 @@ fn status_names_a_gap_from_an_unknown_feeder() {
     drop(db);
     let error = reader(&home).status().err().expect("refused");
     assert_eq!(
-        (error.code, error.exit_code()),
-        ("journal_gap_feeder_unknown", 2)
+        (error.code, error.exit_code(), error.retryable()),
+        ("journal_gap_feeder_unknown", 2, false)
     );
+    assert_eq!(error.feeder.as_deref(), Some("cron"));
 }

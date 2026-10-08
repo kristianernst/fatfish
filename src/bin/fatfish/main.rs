@@ -312,6 +312,10 @@ impl Cli {
                 u8::try_from(e.exit_code()).unwrap_or(2),
             ),
         };
+        let feeder = match &fail {
+            Fail::Engine(e) => e.feeder.clone(),
+            Fail::Usage(_) => None,
+        };
         let init = self.args.command == "init";
         let mut lines = match fail {
             Fail::Usage(line) => vec![line],
@@ -347,12 +351,7 @@ impl Cli {
             eprintln!("{line}");
         }
         if self.json {
-            emit(Ordered(&[
-                ("v", json!(1)),
-                ("ok", json!(false)),
-                ("code", json!(code)),
-                ("retryable", json!(retryable)),
-            ]));
+            say(&error_json(code, retryable, feeder.as_deref()));
         }
         exit
     }
@@ -413,6 +412,7 @@ impl Cli {
             read.map_err(|_| Error {
                 code: "internal",
                 newer_format: None,
+                feeder: None,
             })?;
             engine.ingest(&input)?
         };
@@ -606,6 +606,7 @@ impl Cli {
                 .ok_or(Fail::Engine(Error {
                     code: "budget_invalid",
                     newer_format: None,
+                    feeder: None,
                 }))?,
         };
         let brief = Brief {
@@ -643,6 +644,7 @@ fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
             .ok_or(Fail::Engine(Error {
                 code: "internal",
                 newer_format: None,
+                feeder: None,
             }))
     };
     Ok(Paths {
@@ -730,6 +732,15 @@ struct Okay<T> {
     body: T,
 }
 
+/// The v1 error line. `feeder` names the feeder of `journal_gap_feeder_unknown` (copy v1.8);
+/// the TTY line leaves it out.
+fn error_json(code: &str, retryable: bool, feeder: Option<&str>) -> String {
+    let mut fields = vec![("v", json!(1)), ("ok", json!(false)), ("code", json!(code))];
+    fields.extend(feeder.map(|feeder| ("feeder", json!(feeder))));
+    fields.push(("retryable", json!(retryable)));
+    serde_json::to_string(&Ordered(&fields)).unwrap_or_default()
+}
+
 fn emit(value: impl Serialize) {
     if let Ok(line) = serde_json::to_string(&value) {
         say(&line);
@@ -739,4 +750,22 @@ fn emit(value: impl Serialize) {
 /// stdout; a closed pipe is not an error worth a panic.
 fn say(text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{text}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_feeder_is_named_in_json_only() {
+        assert_eq!(
+            error_json("journal_gap_feeder_unknown", false, Some("cron")),
+            r#"{"v":1,"ok":false,"code":"journal_gap_feeder_unknown","feeder":"cron","retryable":false}"#
+        );
+        assert_eq!(
+            error_json("journal_missing", false, None),
+            r#"{"v":1,"ok":false,"code":"journal_missing","retryable":false}"#
+        );
+        assert!(!copy::error("journal_gap_feeder_unknown").contains("cron"));
+    }
 }

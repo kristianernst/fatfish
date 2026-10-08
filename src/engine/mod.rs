@@ -61,6 +61,9 @@ pub struct Error {
     /// `Journal format N is newer than this build. Upgrade fatfish`, when that
     /// is why the journal was refused.
     pub newer_format: Option<String>,
+    /// The feeder a stored gap names that this build doesn't know
+    /// (`journal_gap_feeder_unknown`), for the JSON line only.
+    pub feeder: Option<String>,
 }
 
 impl Error {
@@ -78,6 +81,7 @@ impl Error {
         Self {
             code,
             newer_format: None,
+            feeder: None,
         }
     }
 
