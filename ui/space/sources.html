@@ -8,134 +8,8 @@
     <link rel="stylesheet" href="row.css">
     <link rel="stylesheet" href="section-label.css">
     <link rel="stylesheet" href="icon-button.css">
+    <link rel="stylesheet" href="app-frame.css">
     <style>
-        body {
-            margin: 0;
-            background: var(--color-bg-canvas);
-            color: var(--color-text-primary);
-            font-family: Inter, sans-serif;
-        }
-
-        .sources-plate {
-            display: flex;
-            flex-direction: column;
-            gap: var(--space-5);
-            width: max-content;
-            margin: var(--space-5);
-        }
-
-        .sources-note {
-            margin: 0;
-            max-width: 1440px;
-            color: var(--color-text-secondary);
-            font-size: var(--type-info-quiet-size);
-            line-height: var(--type-info-quiet-leading);
-        }
-
-        .sources-cell {
-            display: flex;
-            flex-direction: column;
-            gap: var(--space-2);
-        }
-
-        .sources-app {
-            position: relative;
-            box-sizing: border-box;
-            width: 1440px;
-            height: 860px;
-            overflow: hidden;
-            border: 1px solid var(--color-border-subtle);
-            border-radius: var(--radius-widget);
-            background: var(--color-bg-canvas);
-        }
-
-        .sources-top {
-            display: flex;
-            align-items: center;
-            height: 148px;
-            padding: 0 var(--space-6);
-        }
-
-        .sources-wordmark {
-            margin: 0;
-            color: var(--color-text-primary);
-            font: 500 20px / 24px Inter, sans-serif;
-        }
-
-        .sources-device {
-            display: flex;
-            align-items: center;
-            gap: var(--space-2);
-            margin-left: auto;
-            color: var(--color-text-secondary);
-            font-size: var(--type-info-quiet-size);
-            line-height: var(--type-info-quiet-leading);
-        }
-
-        .sources-device img {
-            display: block;
-            width: 20px;
-            height: 20px;
-        }
-
-        .sources-body {
-            display: flex;
-            gap: var(--space-5);
-            padding: 0 var(--space-6);
-        }
-
-        .sources-panel {
-            width: 400px;
-            height: fit-content;
-        }
-
-        .sources-panel.is-detail {
-            width: 528px;
-        }
-
-        .sources-panel > * {
-            flex: none;
-        }
-
-        .sources-header {
-            display: flex;
-            align-items: center;
-            gap: var(--space-2);
-            padding-bottom: var(--space-2);
-        }
-
-        .sources-header .section-label {
-            flex: 1 0 0;
-            width: auto;
-            min-width: 0;
-        }
-
-        .row-meta.is-live {
-            color: var(--color-status-live);
-        }
-
-        .row.is-gap .row-mark {
-            border-color: var(--color-border-strong);
-        }
-
-        .row.is-gap .row-secondary,
-        .row.is-gap .row-meta {
-            color: var(--color-text-primary);
-        }
-
-        .row.is-disabled .row-title,
-        .row.is-disabled .row-secondary,
-        .row.is-disabled .row-meta {
-            color: var(--color-text-secondary);
-        }
-
-        .sources-scrim {
-            position: absolute;
-            inset: 0;
-            background: var(--color-bg-overlay);
-            opacity: 0.55;
-        }
-
         .sources-sheet {
             position: absolute;
             top: 50%;
@@ -325,30 +199,14 @@
             cursor: default;
         }
 
-        .sources-cli {
-            box-sizing: border-box;
-            width: 1440px;
-            margin: 0;
-            padding: var(--space-5);
-            border: 1px solid var(--color-border-subtle);
-            border-radius: var(--radius-widget);
-            background: var(--color-bg-surface);
-            color: var(--color-text-secondary);
-            font: 13px / 20px "Geist Mono", ui-monospace, monospace;
-            white-space: pre-wrap;
-        }
-
-        .sources-cli .is-command {
-            color: var(--color-text-primary);
-        }
     </style>
 </head>
 <body>
-    <main class="sources-plate" id="sources-plate"></main>
+    <main class="app-plate" id="sources-plate"></main>
+    <script src="app-frame.js"></script>
     <script>
         // BRA-199 sources + forget as a ui/space composition. Copy from CLI copy v1.6 /
         // status contract v1.5 / BRA-199 design v1.1. Synthetic only. "Now" is Oct 8 15:00.
-        const STORED = "Stored on this device, encrypted";
         const LEFTOVER = [
             "Leftover disk blocks stay encrypted and are unreadable without your key.",
             "Backups made before this still contain them, encrypted.",
@@ -359,172 +217,6 @@
             "without your key. Backups made before this still contain",
             "them, encrypted.",
         ];
-
-        const node = (tag, className = "", text = "") => Object.assign(document.createElement(tag), { className, textContent: text });
-        const wrap = (el, ...kids) => (el.append(...kids), el);
-        const img = (src, cls = "") => Object.assign(node("img", cls), { src: `icons/${src}.svg`, width: 20, height: 20, alt: "" });
-
-        function label(text, caption) {
-            const el = node("div", "section-label");
-            el.append(node("p", "section-label-label", text));
-            if (caption) el.append(node("p", "section-label-caption", caption));
-            return el;
-        }
-
-        function header(title, captions, more) {
-            const el = node("div", "sources-header");
-            const sec = label(title);
-            if (captions?.length) {
-                const cap = node("p", "section-label-caption");
-                captions.forEach((c, i) => {
-                    if (i) cap.append(document.createElement("br"));
-                    cap.append(document.createTextNode(c));
-                });
-                sec.append(cap);
-            }
-            el.append(sec);
-            if (more) {
-                const b = Object.assign(node("button", "icon-button is-quiet"), { type: "button", ariaLabel: "More" });
-                b.append(img("more", "icon-button-glyph"));
-                el.append(b);
-            }
-            return el;
-        }
-
-        function row(r) {
-            const b = Object.assign(node("button", `row${r.gap ? " is-gap" : ""}${r.disabled ? " is-disabled" : ""}`), {
-                type: "button",
-                disabled: !!r.disabled,
-            });
-            const mark = node("span", "row-mark");
-            mark.append(img(r.icon));
-            const text = node("span", "row-text");
-            text.append(node("span", "row-title", r.title));
-            if (r.detail) text.append(node("span", "row-secondary", r.detail));
-            b.append(mark, text);
-            if (r.meta) b.append(node("span", `row-meta${r.live ? " is-live" : ""}`, r.meta));
-            if (r.chevron) {
-                const ch = Object.assign(node("span", "row-chevron"), { ariaHidden: "true" });
-                ch.append(img("chevron-muted", "chevron-rest"), img("chevron", "chevron-hover"));
-                b.append(ch);
-            }
-            return b;
-        }
-
-        function topBar() {
-            return wrap(node("div", "sources-top"),
-                node("p", "sources-wordmark", "fatfish"),
-                wrap(node("div", "sources-device"), img("lock"), node("span", "", STORED)));
-        }
-
-        function panel(...kids) {
-            return wrap(node("section", "panel sources-panel"), ...kids);
-        }
-
-        function detailPanel(...kids) {
-            return wrap(node("section", "panel sources-panel is-detail"), ...kids);
-        }
-
-        function parked() {
-            return [
-                label("Not set up"),
-                row({ icon: "terminal-muted", title: "Shell", detail: "Parked", disabled: true }),
-                row({ icon: "agent-muted", title: "Agent transcripts", detail: "Parked", disabled: true }),
-                row({ icon: "editor-muted", title: "Editor extension", detail: "Not installed", disabled: true }),
-                row({ icon: "browser-muted", title: "Browser extension", detail: "Not installed", disabled: true }),
-            ];
-        }
-
-        const RECENT_LIVE = [
-            { icon: "git", title: "fatfish", detail: "42 events, git + note", meta: "4m", chevron: true },
-            { icon: "notes", title: "site", detail: "3 notes", meta: "1h", chevron: true },
-        ];
-        const RECENT_DONE = [
-            { icon: "git", title: "fatfish", detail: "40 events, git", meta: "4m", chevron: true },
-            { icon: "git", title: "infra", detail: "6 events, git", meta: "2h", chevron: true },
-        ];
-        const REPOS_LIVE = [
-            { icon: "folder", title: "fatfish", detail: "Last event 14:56" },
-            { icon: "folder", title: "site", detail: "Last event Oct 7 14:02" },
-            { icon: "folder", title: "infra", detail: "Last event Oct 6 09:12" },
-        ];
-        const REPOS_GAP = [
-            { icon: "folder", title: "fatfish", detail: "Last event 09:38" },
-            { icon: "folder", title: "site", detail: "Last event Oct 7 14:02" },
-            { icon: "folder", title: "infra", detail: "Last event Oct 6 09:12" },
-        ];
-
-        function overviewHealthy(recent = RECENT_LIVE) {
-            return panel(
-                header("fatfish", [STORED], true),
-                row({ icon: "folder", title: "Journal", detail: "Continuous since Oct 1, no gaps", meta: "Healthy", live: true }),
-                label("Recent sessions"),
-                ...recent.map(row),
-            );
-        }
-
-        function overviewGap() {
-            return panel(
-                header("fatfish", [STORED], true),
-                row({ icon: "folder", title: "Journal", detail: "Gap since 09:40, git feeder failed", meta: "Gap", gap: true }),
-                row({ icon: "git", title: "Git", detail: "Failed at 09:40", chevron: true }),
-                label("Recent sessions"),
-                ...RECENT_LIVE.map(row),
-            );
-        }
-
-        function overviewEmpty() {
-            return panel(
-                header("fatfish", [STORED, "Capture is off until you connect a source"], true),
-                label("Recent sessions"),
-                row({ icon: "more-muted", title: "Nothing captured yet", detail: "Connect git to start", disabled: true }),
-            );
-        }
-
-        function sourcesPanel(kind) {
-            const kids = [header("Sources", ["Pluggable, and kept on this device"], false)];
-            if (kind === "live") {
-                kids.push(
-                    row({ icon: "git", title: "Git", detail: "3 repos", meta: "Live", live: true }),
-                    row({ icon: "notes", title: "Notes", detail: "This device", meta: "Live", live: true }),
-                );
-            } else if (kind === "gap") {
-                kids.push(
-                    row({ icon: "git", title: "Git", detail: "Failed at 09:40", chevron: true }),
-                    row({ icon: "notes", title: "Notes", detail: "This device", meta: "Idle, last event Oct 7 14:02" }),
-                );
-            } else if (kind === "done") {
-                kids.push(
-                    row({ icon: "git", title: "Git", detail: "3 repos", meta: "Live", live: true }),
-                    row({ icon: "notes", title: "Notes", detail: "This device, 0 items", meta: "Idle" }),
-                );
-            } else {
-                kids.push(
-                    row({ icon: "git", title: "Git", detail: "Not connected", chevron: true }),
-                    row({ icon: "notes", title: "Notes", detail: "Not connected", chevron: true }),
-                );
-            }
-            kids.push(...parked());
-            return panel(...kids);
-        }
-
-        function gitDetail(kind) {
-            if (kind === "empty") {
-                return detailPanel(
-                    header("Git", ["Not connected"], false),
-                    row({ icon: "terminal", title: "Connect git to start", detail: "See fatfish ingest --help", chevron: true }),
-                );
-            }
-            const failed = kind === "gap";
-            return detailPanel(
-                header("Git", [failed ? "Failed at 09:40" : "3 repos"], false),
-                ...(failed ? [] : [row({ icon: "git", title: "Last event", detail: "14:56", meta: "Live", live: true })]),
-                label("Repos", "Folder names only, never paths"),
-                ...(failed ? REPOS_GAP : REPOS_LIVE).map(row),
-                label("Forget"),
-                row({ icon: "trash", title: "Forget git items", detail: "Permanent. You see what goes first", chevron: true }),
-            );
-        }
 
         function notesDetail(kind) {
             if (kind === "done") {
@@ -626,19 +318,8 @@
             );
         }
 
-        function app(id, columns, overlay) {
-            const frame = Object.assign(node("div", "sources-app"), { id });
-            frame.append(topBar(), wrap(node("div", "sources-body"), ...columns));
-            if (overlay) {
-                // The done toast is non-modal: no scrim.
-                if (!overlay.classList.contains("is-toast")) frame.append(node("div", "sources-scrim"));
-                frame.append(overlay);
-            }
-            return frame;
-        }
-
         function cli(lines) {
-            const pre = node("pre", "sources-cli");
+            const pre = node("pre", "app-cli");
             lines.forEach((line, i) => {
                 const span = node("span", line.startsWith("$ ") ? "is-command" : "", line);
                 if (i) pre.append(document.createTextNode("\n"));
@@ -832,11 +513,11 @@
         ];
 
         const plate = document.getElementById("sources-plate");
-        plate.append(node("p", "sources-note",
+        plate.append(node("p", "app-note",
             "Sources and forget. Status copy follows the status contract; exit 2 is not_initialized, not an empty journal. Forget copy follows the CLI copy. Synthetic data."));
         CELLS.forEach(c => {
-            const cell = Object.assign(node("div", "sources-cell"), { id: c.id });
-            cell.append(c.frame(), node("p", "sources-note", c.note));
+            const cell = Object.assign(node("div", "app-cell"), { id: c.id });
+            cell.append(c.frame(), node("p", "app-note", c.note));
             if (c.cli) cell.append(cli(c.cli));
             plate.append(cell);
         });
