@@ -582,7 +582,7 @@ fn forget_dry_run_deletes_nothing() {
     let none = home.run(&["forget", "--feeder", "git", "--dry-run"], "", true);
     assert_eq!(
         none.out,
-        "Nothing matched\nDry run, nothing was forgotten\n"
+        "Would forget 0 items\nDry run, nothing was forgotten\n"
     );
     // The copy exists, but a forget that matches nothing keeps it.
     let id = home.run(&["forget", "--id", "nope", "--dry-run", "--json"], "", true);

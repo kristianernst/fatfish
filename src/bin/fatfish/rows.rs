@@ -84,7 +84,7 @@ pub fn preview(preview: &Preview, offset: &dyn Fn(i64) -> UtcOffset) -> Vec<Stri
         format!("{first} to {last}")
     };
     let mut lines = vec![match preview.count {
-        0 => "Nothing matched".to_owned(),
+        0 => "Would forget 0 items".to_owned(),
         1 => format!("Would forget 1 item, captured {span}"),
         n => format!("Would forget {n} items, captured {span}"),
     }];
@@ -250,7 +250,7 @@ mod tests {
         let none = p(0, 0, None, None, false);
         assert_eq!(
             preview(&none, &cest),
-            ["Nothing matched", "Dry run, nothing was forgotten"]
+            ["Would forget 0 items", "Dry run, nothing was forgotten"]
         );
         let gaps = p(0, 3, None, None, true);
         assert_eq!(
