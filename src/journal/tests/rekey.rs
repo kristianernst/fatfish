@@ -1068,7 +1068,7 @@ fn expired_rows_never_reach_the_copy() {
     let copied = fs::read(copy(&f)).unwrap();
     assert_eq!(fs::read(f.directory.join("journal.db")).unwrap(), copied);
     assert_eq!(copy_rows(&f), NONE);
-    // The open that completes the upgrade keeps that copy.
+    // Nothing is due when the retry opens the same day, so the copy stays.
     let j = open_on(&f, 0).unwrap();
     assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
     assert_eq!(count(&j, "observations"), 0);
@@ -1076,39 +1076,48 @@ fn expired_rows_never_reach_the_copy() {
 }
 
 #[test]
-fn the_open_that_completes_the_upgrade_keeps_its_copy() {
-    // Only the open that removes the marker is exempt; one whose unlink fails again is not.
+fn only_the_open_that_took_the_copy_keeps_it() {
+    // Rows due at -1, +2 and +4 days. The open that takes the copy expires first, so the copy
+    // never holds the first row and that open keeps it.
+    let f = Fixture::new();
+    legacy_rows(&f, &[-1, 2, 4]);
+    let j = open_on(&f, 0).unwrap();
+    assert!(!j.db.legacy_key() && !marker_of(&f).exists());
+    assert_eq!(count(&j, "observations"), 2);
+    drop(j);
+    let two = Cell::Integer(2);
+    assert_eq!(copy_rows(&f)[..2], [two.clone(), two.clone()]);
+    // Any later open whose expiry deletes records drops it.
+    let j = open_on(&f, 3).unwrap();
+    assert_eq!(count(&j, "observations"), 1);
+    assert!(!copy(&f).exists());
+    drop(j);
+    // A stuck marker: day 0 takes the copy but its unlink fails. The day-3 open retries the
+    // marker; the copy predates the row that expired on day 2, so that open drops it too,
+    // whether its unlink now succeeds or fails again.
     for stuck in [false, true] {
         let f = Fixture::new();
-        // Expired a day ago, due on day 2, due on day 4.
         legacy_rows(&f, &[-1, 2, 4]);
-        let marker = f.directory.join("journal.upgrade-pending");
-        // Day 0 upgrades, but its marker unlink fails, so this open does not complete it.
         FAIL_UNLINK.set(true);
         let opened = open_on(&f, 0);
         FAIL_UNLINK.set(false);
         let j = opened.unwrap();
-        assert!(!j.db.legacy_key() && marker.exists());
+        assert!(!j.db.legacy_key() && marker_of(&f).exists());
         assert_eq!(count(&j, "observations"), 2);
         drop(j);
-        let two = Cell::Integer(2);
-        assert_eq!(copy_rows(&f)[..2], [two.clone(), two]);
-        // Day 3 removes the marker, completing the upgrade: its expiry keeps the copy.
+        assert_eq!(copy_rows(&f)[..2], [two.clone(), two.clone()]);
         FAIL_UNLINK.set(stuck);
         let opened = open_on(&f, 3);
         FAIL_UNLINK.set(false);
         let j = opened.unwrap();
-        assert_eq!(marker.exists(), stuck);
+        assert_eq!(marker_of(&f).exists(), stuck);
         assert_eq!(count(&j, "observations"), 1);
-        assert_eq!(copy(&f).exists(), !stuck, "stuck={stuck}");
-        drop(j);
-        if !stuck {
-            // Any later expiry that deletes records drops it.
-            let j = open_on(&f, 5).unwrap();
-            assert_eq!(count(&j, "observations"), 0);
-            assert!(!copy(&f).exists());
-        }
+        assert!(!copy(&f).exists(), "stuck={stuck}");
     }
+}
+
+fn marker_of(f: &Fixture) -> PathBuf {
+    f.directory.join("journal.upgrade-pending")
 }
 
 #[test]
