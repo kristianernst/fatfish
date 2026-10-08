@@ -1236,3 +1236,20 @@ fn a_dry_run_reads_without_writing() {
     assert_eq!(preview(&f), 0);
     assert_eq!(snapshot(&f.directory), dir);
 }
+
+#[test]
+fn a_dry_run_and_a_writer_exclude_each_other() {
+    // immutable=1 is safe only because no writer can run beside the view: both take the
+    // writer lock.
+    let f = Fixture::new();
+    drop(f.create());
+    let view = || Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap());
+    let s = view().unwrap();
+    let busy = Some("journal_writer_already_open");
+    assert_eq!(open_on(&f, 0).err().as_deref(), busy);
+    drop(s);
+    let j = open_on(&f, 0).unwrap();
+    assert_eq!(view().err().as_deref(), busy);
+    drop(j);
+    assert!(view().is_ok());
+}
