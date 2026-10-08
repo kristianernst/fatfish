@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -37,6 +37,7 @@ use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+const PRE_UPGRADE_COPY_DAYS: i64 = 7;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
 const MAX_PENDING_GAPS: usize = 32;
@@ -124,7 +125,7 @@ impl Journal {
         if !create {
             refuse_plaintext_journal(&path)?;
         }
-        let db = cipher.open(&path, key, false)?;
+        let mut db = cipher.open(&path, key, false)?;
         let owner_principal_id = if create {
             let owner = random_id()?;
             transaction(&db, || {
@@ -157,7 +158,7 @@ impl Journal {
                 Cell::Text(value) if (8..=128).contains(&value.len()) => value,
                 _ => return Err("journal_schema_version_blocked".into()),
             };
-            upgrade_store(&db, &version)?;
+            db = upgrade_store(cipher, &path, key, db, &version)?;
             owner
         };
         runtime::stored_pause(&db)?;
@@ -510,16 +511,229 @@ fn supported_format(version: &Cell) -> bool {
     at(CURRENT_FORMAT) || SCHEMA_STEPS.iter().any(|(from, _)| at(from))
 }
 
-/// The one store-upgrade entry point, run only after the store proves to be a
-/// journal. A key-format step belongs before the schema steps.
-fn upgrade_store(db: &Connection, version: &Cell) -> Result<(), String> {
+/// Exit code for the journal refusals the CLI allowlists (BRA-186), so neither
+/// ever reports as `internal`.
+pub fn exit_code(code: &str) -> Option<i32> {
+    matches!(
+        code,
+        "journal_schema_version_blocked"
+            | "journal_migration_failed"
+            | "journal_upgrade_needs_space"
+    )
+    .then_some(2)
+}
+
+/// The TTY line for `journal_schema_version_blocked` when the stored format is
+/// newer than this build; the CLI (BRA-186) prints JSON when piped.
+pub fn newer_format_line(stored: &str) -> Option<String> {
+    let (Ok(n), Ok(current)) = (stored.parse::<u32>(), CURRENT_FORMAT.parse::<u32>()) else {
+        return None;
+    };
+    (n > current && n.to_string() == stored)
+        .then(|| format!("Journal format {n} is newer than this build. Upgrade fatfish"))
+}
+
+/// The stored format, read without upgrading the store.
+pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
+    stored_format_with(&VerifiedCipher::linked()?, directory, key)
+}
+
+fn stored_format_with(
+    cipher: &VerifiedCipher,
+    directory: &Path,
+    key: &[u8],
+) -> Result<String, String> {
+    let path = directory.join("journal.db");
+    refuse_missing_or_empty_journal(&path)?;
+    match cipher.open(&path, key, true)?.scalar(
+        "SELECT value FROM schema_meta WHERE key='schema_version'",
+        &[],
+    )? {
+        Cell::Text(version) => Ok(version),
+        _ => Err("journal_schema_version_blocked".into()),
+    }
+}
+
+/// The one store-upgrade entry point, run under the writer lock only after the
+/// store proves to be a journal: key format first, then the schema steps.
+fn upgrade_store(
+    cipher: &VerifiedCipher,
+    path: &Path,
+    key: &[u8],
+    mut db: Connection,
+    version: &Cell,
+) -> Result<Connection, String> {
     let from = SCHEMA_STEPS
         .iter()
         .position(|(from, _)| *version == Cell::Text((*from).into()));
+    if db.legacy_key() || from.is_some() {
+        // Fold the WAL in and close first: the copy is then complete, and its
+        // descriptor cannot drop SQLite's POSIX locks on the live file.
+        if !checkpoint(&db)? {
+            return Err("journal_migration_failed".into());
+        }
+        drop(db);
+        keep_pre_upgrade_copy(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::StorageFull => "journal_upgrade_needs_space",
+            _ => "journal_migration_failed",
+        })?;
+        #[cfg(test)]
+        tests::rekey::crash_point("copied");
+        db = cipher.open(path, key, false)?;
+    }
+    let db = upgrade_key(cipher, path, key, db)?;
     for (_, step) in &SCHEMA_STEPS[from.unwrap_or(SCHEMA_STEPS.len())..] {
-        step(db)?;
+        step(&db)?;
+    }
+    Ok(db)
+}
+
+/// Passphrase form to raw-key form. The pending marker makes a crash after the
+/// commit re-run verification on the next open.
+fn upgrade_key(
+    cipher: &VerifiedCipher,
+    path: &Path,
+    key: &[u8],
+    mut db: Connection,
+) -> Result<Connection, String> {
+    let pending = path.with_extension("rekey-pending");
+    if db.legacy_key() {
+        create_durably(&pending, None).map_err(|_| "rekey_failed")?;
+        #[cfg(test)]
+        tests::rekey::crash_point("rekey");
+        // One write transaction: a crash leaves either form, never a mix.
+        db.rekey(key, true)?;
+        drop(db);
+        #[cfg(test)]
+        tests::rekey::crash_point("rekeyed");
+        db = cipher.open(path, key, false)?;
+        if db.legacy_key() {
+            return Err("rekey_failed".into());
+        }
+    }
+    // cipher_integrity_check reads the main file, so it runs after the checkpoint.
+    if fs::symlink_metadata(&pending).is_ok() {
+        if !checkpoint(&db)?
+            || db.query("PRAGMA quick_check", &[])? != [vec![Cell::Text("ok".into())]]
+            || !db.query("PRAGMA cipher_integrity_check", &[])?.is_empty()
+        {
+            return Err("rekey_failed".into());
+        }
+        #[cfg(test)]
+        tests::rekey::crash_point("verified");
+        fs::remove_file(&pending).map_err(|_| "rekey_failed")?;
+    }
+    Ok(db)
+}
+
+fn checkpoint(db: &Connection) -> Result<bool, String> {
+    let rows = db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
+    Ok(rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0)))
+}
+
+/// The restore point for every store upgrade: written once under the writer
+/// lock, verified byte-identical, never overwritten (journal-handoff.md).
+fn keep_pre_upgrade_copy(path: &Path) -> std::io::Result<()> {
+    let copy = path.with_extension("pre-upgrade.db");
+    if fs::symlink_metadata(&copy).is_ok() {
+        return Ok(());
+    }
+    let directory = path.parent().unwrap_or(path);
+    // A crash mid-copy leaves a `.partial`; the space check must not count it.
+    let partial = path.with_extension("pre-upgrade.db.partial");
+    if let Err(error) = fs::remove_file(&partial)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    File::open(directory)?.sync_all()?;
+    let free = free_bytes(directory).map_err(|_| std::io::ErrorKind::Other)?;
+    #[cfg(test)]
+    let free = tests::rekey::simulated_free(free, directory);
+    if free < FREE_RESERVE.saturating_add(fs::metadata(path)?.len()) {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    let written = create_durably(&partial, Some(path)).and_then(|()| {
+        #[cfg(test)]
+        tests::rekey::crash_point("partial");
+        if same_bytes(path, &partial)? {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::InvalidData.into())
+        }
+    });
+    if let Err(error) = written {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
+    }
+    fs::rename(&partial, &copy)?;
+    File::open(directory)?.sync_all()
+}
+
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Dropped 7 days after it was written (mtime), or by any forget; a leftover
+/// `.partial` always goes. The unlinks count only once the directory is synced.
+fn drop_pre_upgrade_copy(directory: &Path, now: Option<&str>) -> Result<(), String> {
+    let copy = directory.join("journal.pre-upgrade.db");
+    let mut doomed = vec![directory.join("journal.pre-upgrade.db.partial")];
+    if let Ok(written) = fs::symlink_metadata(&copy).and_then(|m| m.modified()) {
+        match now {
+            Some(now)
+                if expiry(&format_utc(written.into()), PRE_UPGRADE_COPY_DAYS)?
+                    > canonical(now)? => {}
+            _ => doomed.push(copy),
+        }
+    }
+    let mut removed = false;
+    for file in doomed {
+        match fs::remove_file(file) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("journal_pre_upgrade_copy_not_removed".into()),
+        }
+    }
+    if removed {
+        #[cfg(test)]
+        let directory = &tests::rekey::sync_target(directory);
+        File::open(directory)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| "journal_pre_upgrade_copy_not_removed")?;
     }
     Ok(())
+}
+
+/// A 0600 file, durable with its directory entry before any upgrade step.
+fn create_durably(to: &Path, from: Option<&Path>) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(to)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    if let Some(from) = from {
+        std::io::copy(&mut File::open(from)?, &mut file)?;
+    }
+    file.sync_all()?;
+    File::open(to.parent().unwrap_or(to))?.sync_all()
 }
 
 /// Rebuilding `sources` needs foreign keys off; it is a no-op inside a transaction.

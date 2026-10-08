@@ -154,6 +154,8 @@ impl Journal {
         });
         self.outcomes.extend(cancelled);
         self.check_fault("delete")?;
+        // The pre-upgrade copy holds what is about to go; none outlives a forget.
+        drop_pre_upgrade_copy(&self.directory, None)?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         transaction(&self.db, || {
             self.db.execute(
@@ -174,7 +176,9 @@ impl Journal {
     }
 
     pub fn expire(&mut self, now: &str) -> Result<(), String> {
-        let result = self.expire_inner(now);
+        let result = self
+            .expire_inner(now)
+            .and(drop_pre_upgrade_copy(&self.directory, Some(now)));
         self.maintenance_failed = result.is_err();
         result
     }

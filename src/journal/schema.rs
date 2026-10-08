@@ -86,6 +86,14 @@ fn validate(
     schema: &Result<Validator, &'static str>,
     error: &'static str,
 ) -> Result<(), &'static str> {
+    // Ahead of the schema, whose agent if/then would report only `error`. Reject-only.
+    if value["source"]["kind"] == "agent"
+        && value["representations"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|r| r["kind"] == "image"))
+    {
+        return Err("agent_text_only");
+    }
     if !schema.as_ref().map_err(|error| *error)?.is_valid(value) {
         return Err(error);
     }
@@ -127,9 +135,6 @@ fn validate(
         if modality == "image" {
             image_geometry(representation, kind)?;
         }
-    }
-    if kind == "agent" && present.contains("image") {
-        return Err("agent_text_only");
     }
     for modality in ["text", "image"] {
         if (value["modality_status"][modality] == "available") != present.contains(modality) {

@@ -180,6 +180,17 @@ fn format_2_journal_migrates_every_row_and_rowid_once() {
 }
 
 #[test]
+fn sql_format_stamps_match_current_format() {
+    // New stores and the last schema step both land on CURRENT_FORMAT.
+    let stamp =
+        format!("UPDATE schema_meta SET value='{CURRENT_FORMAT}' WHERE key='schema_version';");
+    for sql in [EXTENSION, MIGRATE_3] {
+        assert_eq!(sql.matches("key='schema_version'").count(), 1);
+        assert!(sql.contains(&stamp));
+    }
+}
+
+#[test]
 fn failed_migration_rolls_back_and_unknown_versions_fail_closed() {
     let (f, db) = format_2();
     db.execute("PRAGMA foreign_keys=OFF", &[]).unwrap();
