@@ -1,11 +1,13 @@
 //! BRA-201: the first SQLite use in a process must not race SQLCipher's own init.
 //!
-//! Each trial is a fresh child process (this binary re-run with `CHILD` set), where
-//! `THREADS` threads leave a barrier together and run the linked self-check first
-//! thing. Without the once-guard in `SqlCipher::connection`, 0.4-3% of cold trials
-//! failed with `selfcheck_key_status_1`. The default `DEFAULT_TRIALS` (500) is the
-//! gate; `FATFISH_COLD_INIT_TRIALS` overrides it for more or fewer trials.
+//! Each trial is a fresh child process (this binary re-run with `CHILD` set to a
+//! marker naming its parent's pid), where `THREADS` threads leave a barrier together
+//! and run the linked self-check first thing. Without the once-guard in
+//! `SqlCipher::connection`, 0.4-3% of cold trials failed with `selfcheck_key_status_1`.
+//! The default `DEFAULT_TRIALS` (500) is the gate; `FATFISH_COLD_INIT_TRIALS` overrides
+//! it with a positive integer.
 use fatfish_spikes::storage::StorageProbe;
+use std::env::VarError;
 use std::process::Command;
 use std::sync::{Arc, Barrier};
 
@@ -37,23 +39,45 @@ fn trial() -> Vec<String> {
         .collect()
 }
 
+/// The value a parent gives its children. Only a process whose parent is that pid
+/// runs as a child, so a stray `CHILD` in the parent's own environment never matches.
+fn child_marker(parent: u32) -> String {
+    format!("child-of-{parent}")
+}
+
+/// `DEFAULT_TRIALS` when unset; anything but a positive integer fails the gate.
+fn trials() -> usize {
+    match std::env::var(TRIALS) {
+        Err(VarError::NotPresent) => DEFAULT_TRIALS,
+        Ok(value) => match value.parse() {
+            Ok(trials) if trials > 0 => trials,
+            _ => panic!("{TRIALS}={value:?} must be a positive integer"),
+        },
+        Err(VarError::NotUnicode(value)) => panic!("{TRIALS}={value:?} must be a positive integer"),
+    }
+}
+
 #[test]
 fn concurrent_first_self_check_in_a_cold_process() {
-    if std::env::var_os(CHILD).is_some() {
+    if let Some(marker) = std::env::var_os(CHILD) {
+        // A leaked value must not turn the gate into one quiet trial.
+        assert_eq!(
+            marker.to_str(),
+            Some(child_marker(std::os::unix::process::parent_id()).as_str()),
+            "{CHILD} is set but this process was not spawned by the cold-init gate; unset it"
+        );
         let failures = trial();
         assert!(failures.is_empty(), "COLD_INIT_FAILURES {failures:?}");
         return;
     }
-    let trials = std::env::var(TRIALS)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(DEFAULT_TRIALS);
+    let trials = trials();
+    let marker = child_marker(std::process::id());
     let exe = std::env::current_exe().unwrap();
     let mut failed = Vec::new();
     for index in 0..trials {
         let output = Command::new(&exe)
             .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
+            .env(CHILD, &marker)
             .output()
             .unwrap();
         if !output.status.success() {
