@@ -1,11 +1,52 @@
 #!/bin/sh
 # BRA-220(c): runtime no-network smoke for the shipped fatfish CLI on Linux.
 # Under unshare -rn (no network namespace), CLI output must be byte-identical
-# to a normal run. Optional strace asserts no non-loopback / non-AF_UNIX
-# connect(). Darwin and other OSes skip (exit 0) so check.sh stays green.
+# to a normal run. strace asserts every connect() is AF_UNIX or exact loopback
+# (sin_addr 127.0.0.1 / sin6_addr ::1). Missing strace warns and skips that
+# check. If user namespaces are unavailable, exit before comparing output.
+# Darwin and other OSes skip (exit 0) so check.sh stays green.
 # Usage: sh scripts/unshare-smoke.sh
+#        sh scripts/unshare-smoke.sh --check-connect   # strace lines on stdin
 set -eu
 cd "$(dirname "$0")/.."
+
+# 0 when this connect() line is AF_UNIX or exact loopback. The address is the
+# quoted sin_addr / sin6_addr value strace parsed, not a substring of the line.
+connect_line_allowed() {
+  line=$1
+  case "$line" in
+    *sa_family=AF_UNIX*) return 0 ;;
+  esac
+  v4=$(printf '%s\n' "$line" | sed -n 's/.*sin_addr=inet_addr("\([^"]*\)").*/\1/p')
+  if [ -n "$v4" ]; then
+    if [ "$v4" = "127.0.0.1" ]; then
+      return 0
+    fi
+    return 1
+  fi
+  v6=$(printf '%s\n' "$line" | sed -n 's/.*inet_pton(AF_INET6, "\([^"]*\)", &sin6_addr).*/\1/p')
+  if [ -n "$v6" ]; then
+    if [ "$v6" = "::1" ]; then
+      return 0
+    fi
+    return 1
+  fi
+  return 1
+}
+
+if [ "${1:-}" = "--check-connect" ]; then
+  bad=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *connect\(*) ;;
+      *) continue ;;
+    esac
+    if ! connect_line_allowed "$line"; then
+      bad=1
+    fi
+  done
+  exit "$bad"
+fi
 
 if [ "$(uname -s)" != Linux ]; then
   echo "unshare-smoke: skip (not Linux)"
@@ -17,9 +58,16 @@ if ! command -v unshare >/dev/null 2>&1; then
   exit 2
 fi
 
-# Prefer an explicit target dir so this never races another agent's target/.
-target_dir="${CARGO_TARGET_DIR:-/workspace/target-lars-220c}"
-export CARGO_TARGET_DIR="$target_dir"
+if ! unshare -rn true >/dev/null 2>&1; then
+  echo "unshare-smoke: user namespaces unavailable" >&2
+  exit 2
+fi
+
+# CARGO_TARGET_DIR when set; otherwise cargo's target/ in this repo.
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  CARGO_TARGET_DIR="$PWD/target"
+fi
+export CARGO_TARGET_DIR
 export PATH="${HOME}/.cargo/bin:${PATH}"
 
 echo "unshare-smoke: cargo build --locked --bin fatfish (CARGO_TARGET_DIR=$CARGO_TARGET_DIR)"
@@ -86,21 +134,18 @@ if command -v strace >/dev/null 2>&1; then
     sed 's/^/  stderr: /' "$tmp/strace.err" >&2
     exit 1
   fi
-  # Every connect(...) line must be AF_UNIX or IPv4/IPv6 loopback.
+  # Every connect(...) line must be AF_UNIX or exact 127.0.0.1 / ::1.
   bad=0
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       *connect\(*) ;;
       *) continue ;;
     esac
-    case "$line" in
-      *sa_family=AF_UNIX*) continue ;;
-      *127.0.0.1*) continue ;;
-      *::1*) continue ;;
-    esac
-    echo "unshare-smoke: FAIL non-loopback / non-AF_UNIX connect under unshare -rn:" >&2
-    echo "  $line" >&2
-    bad=1
+    if ! connect_line_allowed "$line"; then
+      echo "unshare-smoke: FAIL non-loopback / non-AF_UNIX connect under unshare -rn:" >&2
+      echo "  $line" >&2
+      bad=1
+    fi
   done <"$strace_log"
   if [ "$bad" -ne 0 ]; then
     exit 1
@@ -113,7 +158,7 @@ if command -v strace >/dev/null 2>&1; then
   done <"$strace_log"
   echo "unshare-smoke: strace connect lines=$connects (all loopback/AF_UNIX or none)"
 else
-  echo "unshare-smoke: strace not found; skipped connect check"
+  echo "unshare-smoke: WARNING: connect check skipped because strace isn't installed" >&2
 fi
 
 echo "unshare-smoke: ok"
