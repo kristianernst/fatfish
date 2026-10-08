@@ -832,3 +832,20 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     assert_eq!(engine.recent(&Query::default()).unwrap().len(), 1);
     assert_eq!(engine.forget(&Selector::All), Ok(1));
 }
+
+/// A snapshot error other than journal_snapshot_unavailable must stay fail-closed: the probe
+/// must not fall back to the plain read-only open (which would create -wal/-shm). Kills the
+/// "fallback on any error" mutation of the BRA-206 match arm.
+#[test]
+fn a_non_unavailable_snapshot_error_does_not_fall_back() {
+    let home = newer_home();
+    let before = journal_files(&home.paths);
+    assert!(!has(&home.paths, "journal.db-wal") && !has(&home.paths, "journal.db-shm"));
+    journal::force_snapshot_probe_error(Some("injected_snapshot_error"));
+    let probe = journal::stored_format(&home.paths.journal, &home.key());
+    journal::force_snapshot_probe_error(None);
+    assert_eq!(probe, Err("injected_snapshot_error".into()));
+    // No fallback: directory byte-identical, still no -wal/-shm.
+    assert_eq!(journal_files(&home.paths), before);
+    assert!(!has(&home.paths, "journal.db-wal") && !has(&home.paths, "journal.db-shm"));
+}

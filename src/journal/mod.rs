@@ -493,6 +493,21 @@ fn kill_test_process() -> ! {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// When set, `stored_format_with` pretends `open_snapshot` failed with this reason so tests
+    /// can pin fail-closed behaviour on non-`journal_snapshot_unavailable` errors (BRA-206).
+    static SNAPSHOT_PROBE_ERROR: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: force the newer-format probe to see a snapshot error other than
+/// `journal_snapshot_unavailable`. Pass `None` to clear.
+#[cfg(test)]
+pub(crate) fn force_snapshot_probe_error(reason: Option<&'static str>) {
+    SNAPSHOT_PROBE_ERROR.set(reason);
+}
+
 enum CommitError {
     Revoked(GapReason),
     Storage,
@@ -590,8 +605,9 @@ pub fn newer_format_line(stored: &str) -> Option<String> {
 /// The stored format, read without upgrading the store. It takes the writer
 /// lock first, so the read can never busy-fail another process's upgrade, and
 /// reads through the snapshot view, so it writes nothing beside the store
-/// (BRA-206). Only a WAL with frames but no -shm falls back to the plain
-/// read-only open, which may create -wal/-shm as this probe always did.
+/// (BRA-206). Only `journal_snapshot_unavailable` (CANTOPEN under readonly_shm=1,
+/// e.g. a WAL with frames but no -shm, or an unreadable -wal/-shm) falls back to
+/// the plain read-only open, which may create -wal/-shm as this probe always did.
 pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
     let _lock = WriterLock::take(directory, false)?;
     stored_format_with(&VerifiedCipher::linked()?, directory, key)
@@ -604,11 +620,19 @@ fn stored_format_with(
 ) -> Result<String, String> {
     let path = directory.join("journal.db");
     refuse_missing_or_empty_journal(&path)?;
-    let db = match cipher.open_snapshot(&path, key) {
-        // A WAL with frames but no -shm (a killed writer whose index was removed): the view
-        // can't read it without writing an index. Fall back to the plain read-only open, which
-        // may create -wal/-shm beside the store (same as this probe before BRA-206), so the
-        // format is still read. Every other error is returned as it is.
+    let opened = cipher.open_snapshot(&path, key);
+    #[cfg(test)]
+    let opened = match SNAPSHOT_PROBE_ERROR.get() {
+        Some(reason) => Err(reason.into()),
+        None => opened,
+    };
+    let db = match opened {
+        // Fall back only when open_snapshot mapped the failure to journal_snapshot_unavailable:
+        // that code is SQLITE_CANTOPEN under readonly_shm=1 (a WAL with frames but no -shm — a
+        // killed writer whose index was removed — or, for example, an unreadable -wal/-shm). The
+        // view can't read it without writing an index. Fall back to the plain read-only open,
+        // which may create -wal/-shm beside the store (same as this probe before BRA-206), so
+        // the format is still read. Every other error is returned as it is.
         Err(reason) if reason == "journal_snapshot_unavailable" => cipher.open(&path, key, true)?,
         opened => opened?,
     };
