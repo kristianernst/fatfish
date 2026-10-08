@@ -4,6 +4,7 @@
     --color-bg-panel: #1a1a1a;
     --color-bg-elevated: #121212;
     --color-bg-surface: #0a0a0a;
+    --color-bg-overlay: #050505;
     --color-border-subtle: #1a1a1a;
     --color-border-default: #2e2e2e;
     --color-border-strong: #4a4a4a;
@@ -22,6 +23,7 @@
     --space-3: 12px;
     --space-4: 16px;
     --space-5: 24px;
+    --space-6: 32px;
     --space-8: 64px;
     --radius-widget: 28px;
     --radius-full: 9999px;
@@ -31,4 +33,6 @@
     --type-info-leading: 22px;
     --type-info-quiet-size: 13px;
     --type-info-quiet-leading: 19px;
+    --type-body-size: 18px;
+    --type-body-leading: 28px;
 }
