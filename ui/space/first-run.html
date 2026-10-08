@@ -10,6 +10,10 @@
     <link rel="stylesheet" href="icon-button.css">
     <link rel="stylesheet" href="app-frame.css">
     <style>
+        .section-label-caption .is-mono {
+            font-family: "Geist Mono", ui-monospace, monospace;
+        }
+
         .first-cell {
             gap: var(--space-3);
             width: 1440px;
@@ -234,15 +238,21 @@
 
         function terminal(blocks) {
             return wrap(node("section", "first-term"), ...blocks.map(b =>
-                wrap(Object.assign(node("div", "first-block"), { ariaLabel: b.label }), node("p", "", b.label), termLines(b.lines))));
+                wrap(node("div", "first-block"), node("p", "", b.label), termLines(b.lines))));
+        }
+
+        // Fills el with text, setting each `quoted` command in mono.
+        function withMono(el, text) {
+            text.split("`").forEach((part, i) => part && el.append(i % 2 ? node("span", "is-mono", part) : document.createTextNode(part)));
+            return el;
         }
 
         // Frame 1: the install plates, unchanged, from install.html.
-        function installPlate(id, w, h) {
+        function installPlate(id, w, h, title) {
             const box = Object.assign(node("div", "first-install"), { id: `first-${id}` });
             box.style.width = `${w}px`;
             box.style.height = `${h}px`;
-            const frame = Object.assign(document.createElement("iframe"), { src: "install.html", title: id, tabIndex: -1 });
+            const frame = Object.assign(document.createElement("iframe"), { src: "install.html", title, tabIndex: -1 });
             frame.addEventListener("load", () => {
                 const d = frame.contentDocument;
                 const place = () => {
@@ -267,7 +277,7 @@
                     node("span", "is-mono", "fatfish context"), document.createTextNode(" goes wherever that agent sends it.")));
             network.classList.add("is-wrap");
             return detailPanel(
-                header("On this device", ["Where fatfish keeps your journal"], false),
+                header("On this machine", ["Where fatfish keeps your journal"], false),
                 row({ icon: "lock", title: STORED, detail: "Encrypted journal, key file on this device" }),
                 label("Created by fatfish init"),
                 row({ icon: "lock", title: "Key created", detail: "~/.config/fatfish/agents.key" }),
@@ -280,12 +290,18 @@
         }
 
         function getStarted() {
+            const agents = label("Agents");
+            agents.append(withMono(node("p", "section-label-caption"), "What `fatfish context` returns before anything is captured"));
+            const empty = row({ icon: "agent-muted", title: "Nothing captured yet", detail: "-", disabled: true });
+            const detail = empty.querySelector(".row-secondary");
+            detail.textContent = "";
+            withMono(detail, "`fatfish context` answers with the header line only");
             return detailPanel(
                 header("Get started", [CAPTURE_OFF], false),
                 row({ icon: "notes", title: "Add a note", detail: 'fatfish ingest --feeder note --text "..."' }),
                 row({ icon: "git", title: "Connect git to start", detail: "cd <repo> && feed-git.sh", meta: AFTER_GO }),
-                label("Agents", "What fatfish context returns before the first event"),
-                row({ icon: "agent-muted", title: "Nothing captured yet", detail: "fatfish context answers with the header line only", disabled: true }),
+                agents,
+                empty,
             );
         }
 
@@ -318,14 +334,14 @@
 
         function thisCall() {
             return detailPanel(
-                header("This call", ["Ranked, best first. Folder names only"], false),
+                header("Results", ["Ranked, best first. Folder names only"], false),
                 row({ icon: "notes", title: "Auth token refresh test is green 200/200...", detail: "note n031, Oct 7 12:10" }),
                 row({ icon: "git", title: "Fix flaky auth token refresh test on slow...", detail: "git 0a71bea, infra, Oct 2 09:52" }),
                 row({ icon: "git", title: "Add token refresh test for auth middleware", detail: "git 2fe2526, fatfish, Oct 1 10:02" }),
                 row({ icon: "git", title: "Fix flaky auth token refresh test on slow...", detail: "git b374767, fatfish, Oct 2 09:15" }),
                 row({ icon: "git", title: "Add auth token cache: regression test", detail: "git 8320a0d, fatfish, Sep 15 11:36" }),
                 row({ icon: "git", title: "Fix auth middleware dropping the refreshed...", detail: "git d592456, fatfish, Oct 6 14:50" }),
-                row({ icon: "more-muted", title: "14 more in this call", detail: "Same ranking, lower down", disabled: true }),
+                row({ icon: "more-muted", title: "14 more results", detail: "Same ranking, further down", disabled: true }),
             );
         }
 
@@ -338,7 +354,8 @@
                 id: "first-run-1",
                 wide: true,
                 frame: () => wrap(node("div", "first-installs"),
-                    installPlate("install-download-desktop", 1280, 689), installPlate("install-download-narrow", 400, 1035)),
+                    installPlate("install-download-desktop", 1280, 689, "Install page, desktop"),
+                    installPlate("install-download-narrow", 400, 1035, "Install page, narrow")),
                 term: [
                     { label: "Install from a terminal (Linux). The installer's own output isn't specified yet", lines: [
                         `${HOME}curl -fsSL https://fatfish.example/install | sh`, `${HOME}command -v fatfish`, "/home/dev/.local/bin/fatfish",
