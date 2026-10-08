@@ -27,9 +27,6 @@ case "$(uname -s)" in
     ;;
 esac
 
-sh scripts/build-sqlcipher-test.sh
-export FATFISH_SQLCIPHER_TEST_MANIFEST="$(pwd)/target/sqlcipher-test/manifest.json"
-
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 run() {
