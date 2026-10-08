@@ -220,7 +220,11 @@ the copy is neither replaced nor expired, however old. The open that completes t
 re-stamps the copy's mtime after the final verify, then fsyncs the directory, then unlinks
 the marker and fsyncs the directory again, so a power loss cannot bring the marker back and
 re-stamp the copy a second time. The store is already at the current format by then: if the
-re-stamp fails the open still succeeds and the marker stays, so the next open retries it. It counts toward the store quota while it exists. If the free space
+re-stamp fails the open still succeeds and the marker stays, so the next open retries it. A
+marker that can never be unlinked would keep the copy re-stamped on every open, so it never
+expires on its own and a later upgrade keeps it instead of taking a fresh one: the journal
+reports it as `upgrade_marker_stuck` in `Journal::inspect`, and `fatfish status` (PR3b) must
+surface it. It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
 old key form and format.

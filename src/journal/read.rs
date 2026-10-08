@@ -21,6 +21,7 @@ impl Journal {
                 &[],
             )? != Cell::Integer(0),
             paused: self.paused,
+            upgrade_marker_stuck: upgrading(&self.directory),
         };
         let rows=self.db.query("SELECT modality,count(*),sum(encoded_bytes) FROM payloads p WHERE workspace_id=?1 AND EXISTS(SELECT 1 FROM observation_payloads r JOIN observation_expiry e USING(observation_id) WHERE r.payload_id=p.payload_id AND r.expires_at_utc>?2 AND e.expires_at_utc>?2) GROUP BY modality",&params)?;
         for row in rows {
