@@ -232,7 +232,7 @@ impl Journal {
             if matches!(scope, Forget::All) {
                 self.db.execute("DELETE FROM coverage_gaps", &[])?;
             }
-            self.collect_orphans()
+            collect_orphans(&self.db)
         })?;
         if matches!(scope, Forget::All) {
             self.pending_gaps.clear();
@@ -243,21 +243,22 @@ impl Journal {
     }
 
     pub fn expire(&mut self, now: &str) -> Result<(), String> {
+        self.expire_keeping(now, false)
+    }
+
+    /// `keep_copy` is set only by the open that completed an upgrade: the copy it just
+    /// restamped holds no rows that were expired when it was taken.
+    pub(super) fn expire_keeping(&mut self, now: &str, keep_copy: bool) -> Result<(), String> {
         let result = self
-            .expire_inner(now)
+            .expire_inner(now, keep_copy)
             .and(drop_pre_upgrade_copy(&self.directory, Some(now)));
         self.maintenance_failed = result.is_err();
         result
     }
 
-    fn expire_inner(&mut self, now: &str) -> Result<(), String> {
+    fn expire_inner(&mut self, now: &str, keep_copy: bool) -> Result<(), String> {
         let now = canonical(now)?;
-        let gaps_before = expiry(&now, -7)?;
-        let records=self.db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",&[Param::Text(&now)])? != Cell::Integer(0);
-        let gaps = self.db.scalar(
-            "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
-            &[Param::Text(&gaps_before)],
-        )? != Cell::Integer(0);
+        let (records, gaps) = expired(&self.db, &now)?;
         if !records && !gaps {
             if self.db.scalar(
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
@@ -271,33 +272,14 @@ impl Journal {
         // Expired records must not live on in the pre-upgrade copy: it goes first, as in forget,
         // so a copy that cannot be removed deletes nothing and the next expire retries both. The
         // journal is open, so its store is at the current format and no upgrade is genuinely
-        // mid-flight; a leftover upgrade marker does not keep the copy here.
-        if records {
+        // mid-flight; a leftover upgrade marker does not keep the copy here. Only the open that
+        // completed the upgrade keeps it: its copy was taken after the same expiry ran.
+        if records && !keep_copy {
             drop_pre_upgrade_copy(&self.directory, None)?;
         }
-        transaction(&self.db, || {
-            self.db.execute(
-                "DELETE FROM observation_payloads WHERE expires_at_utc<=?1",
-                &[Param::Text(&now)],
-            )?;
-            self.db.execute("DELETE FROM observations WHERE observation_id IN (SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1)", &[Param::Text(&now)])?;
-            self.db.execute(
-                "DELETE FROM coverage_gaps WHERE wall_end_utc<=?1",
-                &[Param::Text(&gaps_before)],
-            )?;
-            self.collect_orphans()
-        })?;
+        delete_expired(&self.db, &now)?;
         let _ = self.checkpoint();
         Ok(())
-    }
-
-    fn collect_orphans(&self) -> Result<(), String> {
-        self.db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
-        self.db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
-        self.db.execute(
-            "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
-            &[],
-        )
     }
 
     pub fn checkpoint(&mut self) -> Result<bool, String> {
@@ -324,6 +306,46 @@ impl Journal {
         let _ = self.truncate_wal()?;
         Ok(())
     }
+}
+
+/// What expiry deletes at `now` (canonical): (records, coverage gaps). Every format this build
+/// opens has these tables and columns (format 2 differs only in `sources` and
+/// `coverage_gaps.feeder`), so it also runs on the old store before an upgrade copies it.
+pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String> {
+    let records=db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",&[Param::Text(now)])? != Cell::Integer(0);
+    let gaps = db.scalar(
+        "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
+        &[Param::Text(&expiry(now, -7)?)],
+    )? != Cell::Integer(0);
+    Ok((records, gaps))
+}
+
+/// The expiry DELETE, in its own transaction; secure_delete scrubs the freed pages.
+pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
+    let gaps_before = expiry(now, -7)?;
+    transaction(db, || {
+        db.execute(
+            "DELETE FROM observation_payloads WHERE expires_at_utc<=?1",
+            &[Param::Text(now)],
+        )?;
+        #[cfg(test)]
+        tests::rekey::expire_fault()?;
+        db.execute("DELETE FROM observations WHERE observation_id IN (SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1)", &[Param::Text(now)])?;
+        db.execute(
+            "DELETE FROM coverage_gaps WHERE wall_end_utc<=?1",
+            &[Param::Text(&gaps_before)],
+        )?;
+        collect_orphans(db)
+    })
+}
+
+fn collect_orphans(db: &Connection) -> Result<(), String> {
+    db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
+    db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
+    db.execute(
+        "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
+        &[],
+    )
 }
 
 /// `?4` is the canonical `since` ('' for none), `?5` a JSON array of feeders ('[]' for all).

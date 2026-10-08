@@ -19,12 +19,22 @@ thread_local! {
     static FAIL_RESTAMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MARKER_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_EXPIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test-only: restamping the copy fails after the store reached the current format.
 pub(in crate::journal) fn restamp_fault() -> std::io::Result<()> {
     if FAIL_RESTAMP.get() {
         Err(std::io::ErrorKind::Other.into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Test-only: the expiry transaction fails after its first DELETE.
+pub(in crate::journal) fn expire_fault() -> Result<(), String> {
+    if FAIL_EXPIRE.get() {
+        Err("expire_fault".into())
     } else {
         Ok(())
     }
@@ -976,4 +986,160 @@ fn expiry_that_deletes_records_drops_the_copy() {
     fs::remove_dir(copy(&f)).unwrap();
     j.expire("2026-11-02T00:00:00Z").unwrap();
     assert_eq!(count(&j, "observations"), 0);
+}
+
+/// A passphrase-form store (current format) with one observation per entry of `days`,
+/// each expiring that many days from now.
+fn legacy_rows(f: &Fixture, days: &[i64]) {
+    let mut j = f.create();
+    for (i, day) in days.iter().enumerate() {
+        let s = submitted(&j, &format!("{CANARY}{i}"), "personal", DATE, false);
+        register(&mut j, &s);
+        let (id, _) = commit(&mut j, s);
+        let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*day));
+        for table in ["observation_expiry", "observation_payloads"] {
+            j.db.execute(
+                &format!("UPDATE {table} SET expires_at_utc=?1 WHERE observation_id=?2"),
+                &[Param::Text(&at), Param::Text(&id)],
+            )
+            .unwrap();
+        }
+    }
+    drop(j);
+    let db = f
+        .cipher
+        .open(&f.directory.join("journal.db"), f.key.as_ref(), false)
+        .unwrap();
+    db.rekey(f.key.as_ref(), false).unwrap();
+}
+
+/// Rows in the pre-upgrade copy, read from a duplicate so the copy itself is never opened:
+/// (observations, observation_payloads, payloads, text_search).
+fn copy_rows(f: &Fixture) -> [Cell; 4] {
+    let duplicate = f.directory.with_extension("copy-check.db");
+    fs::copy(copy(f), &duplicate).unwrap();
+    let db = f.cipher.open(&duplicate, f.key.as_ref(), true).unwrap();
+    let rows = [
+        "observations",
+        "observation_payloads",
+        "payloads",
+        "text_search",
+    ]
+    .map(|table| scalar(&db, &format!("SELECT count(*) FROM {table}")));
+    drop(db);
+    fs::remove_file(duplicate).unwrap();
+    rows
+}
+
+fn past_expiry(db: &Connection) {
+    for table in ["observation_expiry", "observation_payloads"] {
+        db.execute(
+            &format!("UPDATE {table} SET expires_at_utc='2026-01-01T00:00:00.000000000Z'"),
+            &[],
+        )
+        .unwrap();
+    }
+}
+
+const NONE: [Cell; 4] = [
+    Cell::Integer(0),
+    Cell::Integer(0),
+    Cell::Integer(0),
+    Cell::Integer(0),
+];
+
+#[test]
+fn expired_rows_never_reach_the_copy() {
+    // Format 2, main's store: the expiry runs on the old store and the WAL is folded in and
+    // truncated before the copy is taken.
+    let f = main_fixture();
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    past_expiry(&db);
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM observations"),
+        Cell::Integer(1)
+    );
+    drop(db);
+    crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
+    let wal = f.directory.join("journal.db-wal");
+    assert!(fs::metadata(&wal).map_or(true, |m| m.len() == 0));
+    let copied = fs::read(copy(&f)).unwrap();
+    assert_eq!(fs::read(f.directory.join("journal.db")).unwrap(), copied);
+    assert_eq!(copy_rows(&f), NONE);
+    // The open that completes the upgrade keeps that copy.
+    let j = open_on(&f, 0).unwrap();
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert_eq!(count(&j, "observations"), 0);
+    assert_eq!(fs::read(copy(&f)).unwrap(), copied);
+}
+
+#[test]
+fn the_open_that_completes_the_upgrade_keeps_its_copy() {
+    // Only the open that removes the marker is exempt; one whose unlink fails again is not.
+    for stuck in [false, true] {
+        let f = Fixture::new();
+        // Expired a day ago, due on day 2, due on day 4.
+        legacy_rows(&f, &[-1, 2, 4]);
+        let marker = f.directory.join("journal.upgrade-pending");
+        // Day 0 upgrades, but its marker unlink fails, so this open does not complete it.
+        FAIL_UNLINK.set(true);
+        let opened = open_on(&f, 0);
+        FAIL_UNLINK.set(false);
+        let j = opened.unwrap();
+        assert!(!j.db.legacy_key() && marker.exists());
+        assert_eq!(count(&j, "observations"), 2);
+        drop(j);
+        let two = Cell::Integer(2);
+        assert_eq!(copy_rows(&f)[..2], [two.clone(), two]);
+        // Day 3 removes the marker, completing the upgrade: its expiry keeps the copy.
+        FAIL_UNLINK.set(stuck);
+        let opened = open_on(&f, 3);
+        FAIL_UNLINK.set(false);
+        let j = opened.unwrap();
+        assert_eq!(marker.exists(), stuck);
+        assert_eq!(count(&j, "observations"), 1);
+        assert_eq!(copy(&f).exists(), !stuck, "stuck={stuck}");
+        drop(j);
+        if !stuck {
+            // Any later expiry that deletes records drops it.
+            let j = open_on(&f, 5).unwrap();
+            assert_eq!(count(&j, "observations"), 0);
+            assert!(!copy(&f).exists());
+        }
+    }
+}
+
+#[test]
+fn a_failed_expiry_before_the_copy_aborts_the_upgrade() {
+    let f = main_fixture();
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    past_expiry(&db);
+    drop(db);
+    let before = snapshot(&f.directory);
+    FAIL_EXPIRE.set(true);
+    let opened = open_on(&f, 0);
+    FAIL_EXPIRE.set(false);
+    let code = opened.err().unwrap();
+    assert_eq!(
+        (code.as_str(), exit_code(&code)),
+        ("journal_migration_failed", Some(2))
+    );
+    // No copy, no marker, and the old store as it was, expired row included.
+    assert_eq!(snapshot(&f.directory), before);
+    let [_, Ok(old)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    assert_eq!(scalar(&old, VERSION), Cell::Text("2".into()));
+    assert_eq!(
+        scalar(&old, "SELECT count(*) FROM observations"),
+        Cell::Integer(1)
+    );
+    drop(old);
+    let j = open_on(&f, 0).unwrap();
+    assert_eq!(count(&j, "observations"), 0);
+    assert_eq!(copy_rows(&f), NONE);
 }
