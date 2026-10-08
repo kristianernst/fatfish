@@ -148,8 +148,9 @@ fn item_caps_are_bytes_and_a_locator_is_a_basename() {
         Item::new(None, Some(&"b".repeat(513))),
         Err("field_too_long")
     );
+    // A trailing newline too, whatever a schema regex's `$` would allow.
     let controls = [
-        "a\0b", "a\nb", "a\x1bb", "a\x01b", "a\x7fb", "a\u{85}b", "a\u{9f}b",
+        "a\n", "a\0b", "a\nb", "a\x1bb", "a\x01b", "a\x7fb", "a\u{85}b", "a\u{9f}b",
     ];
     for reference in [""].iter().chain(&controls) {
         assert_eq!(Item::new(Some(reference), None), Err("field_invalid"));
@@ -173,6 +174,8 @@ fn item_caps_are_bytes_and_a_locator_is_a_basename() {
         (json!({"ref": "a", "locator": "..."}), true),
         (json!({"ref": "a", "locator": "a\u{85}b"}), false),
         (json!({"ref": "a\nb", "locator": "fatfish"}), false),
+        (json!({"ref": "a\n", "locator": "fatfish"}), false),
+        (json!({"ref": "a", "locator": "fatfish\n"}), false),
         (json!({"ref": "a\u{7f}b"}), false),
         (json!({"ref": "a\u{a0}b"}), true),
         (json!({"ref": "a", "agent": "ryan"}), false),

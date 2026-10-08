@@ -76,7 +76,7 @@ impl Journal {
     ) -> Result<Vec<Record>, String> {
         let query = keyword_query(query)?;
         let (since, feeders) = filter_params(filter)?;
-        let rows=Zeroizing::new(self.db.query(&format!("SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND {FILTER} ORDER BY o.device_sequence DESC LIMIT ?6"), &[Param::Text(&query),Param::Text(workspace.as_str()),Param::Text(&canonical(&self.now())?),Param::Text(&since),Param::Text(&feeders),Param::Integer(read_limit(limit)?)])?);
+        let rows=Zeroizing::new(self.db.query(&format!("SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND {FILTER} ORDER BY o.device_sequence DESC LIMIT ?6"), &[Param::Text(&query),Param::Text(workspace.as_str()),Param::Text(&canonical(&self.now())?),Param::Text(&since),Param::Text(&feeders),Param::Integer(read_limit(limit)?)])?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
             .collect()
@@ -89,7 +89,7 @@ impl Journal {
         let id = envelope.0["observation_id"]
             .as_str()
             .ok_or("journal_envelope_invalid")?;
-        let mut rows=Zeroizing::new(self.db.query("SELECT p.modality,p.data FROM observation_payloads r JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3", &[Param::Text(id),Param::Text(workspace.as_str()),Param::Text(&canonical(&self.now())?)])?);
+        let mut rows=Zeroizing::new(self.db.query("SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3", &[Param::Text(id),Param::Text(workspace.as_str()),Param::Text(&canonical(&self.now())?)])?);
         let historical = |kind: &str| {
             if envelope.0["representations"]
                 .as_array()

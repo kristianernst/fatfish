@@ -214,14 +214,18 @@ while it is within its 7 days; an expired copy that `expire` has not removed yet
 replaced by renaming a verified `.partial` over it, never deleted first, so the upgrade
 still gets a restore point. Once the copy is in place the writer durably creates
 `journal.upgrade-pending` and removes it only after the last step is verified. While it or
-`journal.rekey-pending` exists the store may already differ from the copy, so the copy is
-neither replaced nor expired, however old. It counts toward the store quota while it exists. If the free space
+`journal.rekey-pending` exists, or while the store is below the current format (a store an
+earlier build rekeyed may carry no marker), the store may already differ from the copy, so
+the copy is neither replaced nor expired, however old. The open that completes the upgrade
+re-stamps the copy's mtime after the final verify, then fsyncs the directory. It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
 old key form and format.
 
-- **Expiry.** `expire` deletes the copy 7 days after it was written, judged by the file's
-  mtime, unless an upgrade is still pending. Items in the copy can therefore outlive their own expiry by up to 7 days.
+- **Expiry.** The copy is kept for 7 days from the completed upgrade, judged by the file's
+  mtime, and is never expired while an upgrade is still pending. `forget` still deletes it
+  immediately. Items in the copy can therefore outlive their own expiry by up to 7 days
+  after the upgrade completes, and for as long as an upgrade stays stuck.
 - **Forget.** Any `forget` deletes the copy before it deletes rows, and fails with
   `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the

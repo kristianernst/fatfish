@@ -613,14 +613,18 @@ fn upgrade_store(
     let from = SCHEMA_STEPS
         .iter()
         .position(|(from, _)| *version == Cell::Text((*from).into()));
+    let mut finishing = upgrading(path.parent().unwrap_or(path));
     if db.legacy_key() || from.is_some() {
+        finishing = true;
         // Fold the WAL in and close first: the copy is then complete, and its
         // descriptor cannot drop SQLite's POSIX locks on the live file.
         if !checkpoint(&db)? {
             return Err("journal_migration_failed".into());
         }
         drop(db);
-        keep_pre_upgrade_copy(path, now)?;
+        // Below the current format the store may be mid-upgrade even with no
+        // marker (a store #130's build rekeyed), so its copy must stay too.
+        keep_pre_upgrade_copy(path, now, from.is_some())?;
         // From here the store may differ from its copy, which must then stay.
         create_durably(&marker, None).map_err(|_| "journal_migration_failed")?;
         #[cfg(test)]
@@ -631,12 +635,32 @@ fn upgrade_store(
     for (_, step) in &SCHEMA_STEPS[from.unwrap_or(SCHEMA_STEPS.len())..] {
         step(&db)?;
     }
+    if finishing {
+        // The copy's 7 days count from here, when the upgrade is complete.
+        restamp(&path.with_extension("pre-upgrade.db"), now)
+            .map_err(|_| "journal_migration_failed")?;
+    }
     match fs::remove_file(&marker) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             Err("journal_migration_failed".into())
         }
         _ => Ok(db),
     }
+}
+
+fn restamp(copy: &Path, now: &str) -> std::io::Result<()> {
+    let now = OffsetDateTime::parse(now, &Rfc3339).map_err(std::io::Error::other)?;
+    let file = match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(copy)
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        file => file?,
+    };
+    file.set_modified(now.into())?;
+    file.sync_all()?;
+    File::open(copy.parent().unwrap_or(copy))?.sync_all()
 }
 
 /// Passphrase form to raw-key form. The pending marker makes a crash after the
@@ -684,14 +708,17 @@ fn checkpoint(db: &Connection) -> Result<bool, String> {
 
 /// The restore point for every store upgrade: written under the writer lock
 /// and verified byte-identical (journal-handoff.md). It is replaced only once
-/// expired and while no upgrade is under way, by renaming over it.
-fn keep_pre_upgrade_copy(path: &Path, now: &str) -> Result<(), String> {
+/// expired and while no upgrade is under way (no marker, current format), by
+/// renaming over it.
+fn keep_pre_upgrade_copy(path: &Path, now: &str, old_format: bool) -> Result<(), String> {
     let copy = path.with_extension("pre-upgrade.db");
     let directory = path.parent().unwrap_or(path);
     // A crash mid-copy leaves a `.partial`; the space check must not count it.
     let partial = path.with_extension("pre-upgrade.db.partial");
     remove_durably(directory, [partial.clone()])?;
-    if fs::symlink_metadata(&copy).is_ok() && (upgrading(directory) || !copy_expired(&copy, now)?) {
+    if fs::symlink_metadata(&copy).is_ok()
+        && (old_format || upgrading(directory) || !copy_expired(&copy, now)?)
+    {
         return Ok(());
     }
     let failed = |error: std::io::Error| match error.kind() {

@@ -2,6 +2,7 @@ use super::*;
 use crate::policy::clock::ManualClock;
 use std::ffi::OsStr;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::time::SystemTime;
@@ -385,35 +386,84 @@ fn failed_migration_exits_2_behind_a_restorable_copy() {
     assert_eq!(scalar(&restore(&f), VERSION), Cell::Text("2".into()));
 }
 
+/// `n` days from now, as an injected wall clock.
+fn days(n: u64) -> Option<Box<dyn WallClock>> {
+    let at = SystemTime::now() + std::time::Duration::from_secs(n * 86_400);
+    let ns = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    Some(Box::new(ManualClock::new(ns as u64)))
+}
+
+fn open_on(f: &Fixture, day: u64) -> Result<Journal, String> {
+    Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), false, days(day))
+}
+
 #[test]
 fn a_stuck_upgrade_keeps_its_copy_past_the_window() {
-    let days = |n: u64| {
-        let at = SystemTime::now() + std::time::Duration::from_secs(n * 86_400);
-        let ns = at
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        Some(Box::new(ManualClock::new(ns as u64)) as Box<dyn WallClock>)
-    };
-    // Stuck after the rekey commits: the schema step fails, or a crash comes first.
-    for crash in [false, true] {
+    // Stuck after the rekey commits: the schema step fails, a crash comes
+    // first, or #130's build left a rekeyed format-2 store with no marker.
+    for case in ["failed", "crash", "no_marker"] {
         let f = orphan_fixture();
         let original = fs::read(f.directory.join("journal.db")).unwrap();
-        if crash {
+        if case == "crash" {
             crash_upgrade_at(&f, "rekeyed", std::time::Duration::ZERO);
         }
         for n in [0, 8, 30] {
-            let opened =
-                Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), false, days(n));
+            if case == "no_marker" {
+                let _ = fs::remove_file(f.directory.join("journal.upgrade-pending"));
+            }
+            let opened = open_on(&f, n);
             assert_eq!(opened.err().as_deref(), Some("journal_migration_failed"));
-            assert_eq!(
-                fs::read(copy(&f)).unwrap(),
-                original,
-                "crash={crash} day={n}"
-            );
+            assert_eq!(fs::read(copy(&f)).unwrap(), original, "{case} day={n}");
         }
         assert_eq!(scalar(&restore(&f), VERSION), Cell::Text("2".into()));
     }
+}
+
+#[test]
+fn the_copy_window_restarts_when_the_upgrade_completes() {
+    // With the marker, and without it as #130's build would leave the store.
+    for marker in [true, false] {
+        let f = orphan_fixture();
+        let original = fs::read(f.directory.join("journal.db")).unwrap();
+        assert!(open_on(&f, 0).is_err() && open_on(&f, 10).is_err());
+        if !marker {
+            fs::remove_file(f.directory.join("journal.upgrade-pending")).unwrap();
+        }
+        let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
+            panic!("not rekeyed")
+        };
+        db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
+            .unwrap();
+        drop(db);
+        let mut j = open_on(&f, 10).unwrap();
+        assert_eq!(fs::read(copy(&f)).unwrap(), original, "marker={marker}");
+        let completed = j.clock.as_ref().unwrap().wall_ns();
+        let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
+        j.expire(&at(7 * 24 - 1)).unwrap();
+        assert!(copy(&f).exists(), "marker={marker}");
+        j.expire(&at(7 * 24 + 1)).unwrap();
+        assert!(!copy(&f).exists());
+    }
+    // Resumed with only the rekey verify left, and no step run on this open.
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    crash_upgrade_at(&f, "rekeyed", std::time::Duration::ZERO);
+    drop(open_on(&f, 10).unwrap());
+    assert!(copy(&f).exists());
+}
+
+#[test]
+fn the_marker_alone_keeps_the_copy() {
+    // Killed after the marker, before the rekey: current format, no rekey marker.
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
+    let inode = fs::metadata(copy(&f)).unwrap().ino();
+    drop(open_on(&f, 30).unwrap());
+    assert_eq!(fs::metadata(copy(&f)).unwrap().ino(), inode);
 }
 
 #[test]
