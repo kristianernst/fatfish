@@ -8,6 +8,10 @@ impl Journal {
     ) -> Result<Outcome, CommitError> {
         // In a batch, `begin_batch` already expired and reserved capacity for every item.
         let (begin, commit) = if self.batch {
+            // Outside a transaction a savepoint would open and commit its own.
+            if !self.batch_open() {
+                return Err(CommitError::Storage);
+            }
             ("SAVEPOINT item", "RELEASE item")
         } else {
             self.expire(&self.now())?;
@@ -51,6 +55,12 @@ impl Journal {
         self.db.execute("BEGIN IMMEDIATE", &[])?;
         self.batch = true;
         Ok(())
+    }
+
+    /// Whether the batch transaction is still open. SQLite rolls it back by itself after
+    /// some errors (SQLITE_FULL, SQLITE_IOERR).
+    pub fn batch_open(&self) -> bool {
+        !self.db.is_autocommit()
     }
 
     /// Commits the batch. On failure none of it is stored.
@@ -485,6 +495,18 @@ impl Journal {
                 kill_test_process();
             }
             return Err("injected_storage_fault".into());
+        }
+        #[cfg(test)]
+        if let Some((at, hits)) = self.rollback.as_mut()
+            && *at == point
+        {
+            *hits -= 1;
+            if *hits == 0 {
+                self.rollback = None;
+                // Stands in for SQLite rolling the whole transaction back by itself.
+                self.db.execute("ROLLBACK", &[])?;
+                return Err("injected_sqlite_rollback".into());
+            }
         }
         let _ = point;
         Ok(())

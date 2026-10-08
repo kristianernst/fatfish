@@ -340,6 +340,11 @@ impl Engine {
                         Ok(status) => statuses.push(status),
                         Err(error) => {
                             failed.get_or_insert(error);
+                            // SQLite rolled the whole batch back by itself: write nothing
+                            // more, and the COMMIT below fails.
+                            if !self.runtime.sink().batch_open() {
+                                break;
+                            }
                         }
                     }
                 }

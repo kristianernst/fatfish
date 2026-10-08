@@ -76,6 +76,9 @@ pub struct Journal {
     batch: bool,
     #[cfg(test)]
     fault: Option<Fault>,
+    /// Test hook: a bare ROLLBACK at the nth hit of this fault point.
+    #[cfg(test)]
+    rollback: Option<(&'static str, u32)>,
 }
 
 impl Journal {
@@ -273,6 +276,8 @@ impl Journal {
             batch: false,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            rollback: None,
         }
     }
 
@@ -371,6 +376,11 @@ impl Journal {
             point,
             crash: false,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_sqlite_rollback(&mut self, point: &'static str, hit: u32) {
+        self.rollback = Some((point, hit));
     }
 
     pub fn approved_policy(&self) -> Result<String, String> {

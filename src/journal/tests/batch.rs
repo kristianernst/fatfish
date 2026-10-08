@@ -88,6 +88,27 @@ fn a_failed_item_rolls_back_alone_and_the_batch_commits() {
     );
 }
 
+/// Once SQLite has rolled the batch back by itself, the next item's savepoint must not open
+/// (and commit) a transaction of its own.
+#[test]
+fn a_savepoint_never_opens_its_own_transaction() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let s = submitted(&j, "batchlostone", "personal", &now_utc(), false);
+    register(&mut j, &s);
+    j.begin_batch(1 << 20).unwrap();
+    commit(&mut j, s);
+    j.db.execute("ROLLBACK", &[]).unwrap();
+    assert!(!j.batch_open());
+    let s = submitted(&j, "batchlosttwo", "personal", &now_utc(), false);
+    let id = s.id.clone();
+    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
+    assert_eq!(j.commit_accepted(&id, &allow), Some(Outcome::WriteFailed));
+    assert!(j.commit_batch().is_err());
+    drop(j);
+    assert_clean(&f.reopen(), 0);
+}
+
 #[test]
 fn synchronous_is_full_on_the_write_connection() {
     let f = Fixture::new();

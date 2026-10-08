@@ -222,6 +222,49 @@ fn no_line_is_acked_before_its_batch_commits() {
     ));
 }
 
+/// BRA-221: when SQLite rolls the batch back by itself after line 2's rows, the call stops at
+/// once, acks nothing and stores nothing; no later line commits on its own.
+#[test]
+fn a_batch_sqlite_rolled_back_stops_and_stores_nothing() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let batch = br#"{"v":1,"feeder":"git","text":"rolledone","ref":"r1"}
+{"v":1,"feeder":"git","text":"rolledtwo","ref":"r2"}
+{"v":1,"feeder":"git","text":"rolledthree","ref":"r3"}
+"#;
+    engine
+        .runtime
+        .sink_mut()
+        .inject_sqlite_rollback("before_commit", 2);
+    let error = engine.ingest(batch).unwrap_err();
+    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    assert_eq!(
+        engine.runtime.sink().write_failed_count(),
+        1,
+        "line 3 never ran"
+    );
+    let nothing = |engine: &Engine| {
+        assert!(engine.recent(&Query::default()).unwrap().is_empty());
+        for marker in ["rolledone", "rolledtwo", "rolledthree"] {
+            assert_eq!(engine.runtime.sink().page_hits(marker), 0, "{marker}");
+        }
+    };
+    nothing(&engine);
+    drop(engine);
+    let mut engine = home.open().unwrap();
+    nothing(&engine);
+    assert!(matches!(
+        engine.ingest(batch).unwrap()[..],
+        [Status::Ok(_), Status::Ok(_), Status::Ok(_)]
+    ));
+    let records = engine.runtime.sink().timeline(&agents(), 10).unwrap();
+    let sequences: Vec<_> = records
+        .iter()
+        .map(|r| r.envelope["device_sequence"].as_str().unwrap())
+        .collect();
+    assert_eq!(sequences, ["3", "2", "1"], "no sequence gap");
+}
+
 #[test]
 fn forget_all_counts_the_coverage_gaps_it_deletes() {
     let home = Home::new();
