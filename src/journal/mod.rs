@@ -750,7 +750,9 @@ impl Snapshot {
 /// and checkpointed by its close. Nothing else is written: no upgrade, expiry, checkpoint of
 /// maintenance, source or control change. With no frames nothing is opened for writing.
 /// Format is checked read-only first: a newer store is refused before any recovery or
-/// checkpoint, so `journal.db`, `-wal` and `-shm` stay byte-identical.
+/// checkpoint, so `journal.db`, `-wal` and `-shm` stay byte-identical, unless the newer format
+/// is only in WAL frames with no `-shm`: then the WAL is merged and `-wal`/`-shm` removed
+/// before the refusal. Nothing is lost, but the files change (contracts/journal-handoff.md).
 /// Returns whether there were frames to recover.
 pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
     let cipher = VerifiedCipher::linked()?;
