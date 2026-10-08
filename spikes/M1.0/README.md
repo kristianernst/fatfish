@@ -105,8 +105,8 @@ Only after the pin gate passes, with the Keychain-backed key on macOS:
 ```
 
 > **Linked build:** the first argument is the old dlopen library path. Under the
-> linked SQLCipher backend the C ABI still accepts it for the Swift harness but
-> **ignores** it (`ff_storage_probe` / `VerifiedCipher::linked()`). Prefer
+> linked SQLCipher backend the C ABI keeps the parameter for the Swift harness but
+> **refuses** a non-empty path with exit 64 (`LIBRARY_REFUSED` in `src/lib.rs`); pass `""`. Prefer
 > `cargo run --locked -- sqlcipher-linked` and the vendor check / PROVENANCE /
 > `build.rs` pointers above instead of building a standalone dylib.
 
