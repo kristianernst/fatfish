@@ -179,6 +179,7 @@ Example
   fatfish status --json
 ";
 
+// CLI copy v1.11/v1.12 (BRA-186 comments eb859f53, 710b2f1a), byte for byte.
 const FORGET: &str = "\
 Usage: fatfish forget --id ID [--dry-run] [--json]
        fatfish forget --feeder F [--dry-run] [--json]
@@ -186,12 +187,13 @@ Usage: fatfish forget --id ID [--dry-run] [--json]
        fatfish forget --all --dry-run [--json]
 
 Delete stored items for good. There is no undo. It says
-how many items it forgot and exits 0, also when nothing
-matched. One selector is required; with none, nothing
-is forgotten and forget exits 64. A forget that matches
-anything also deletes journal.pre-upgrade.db, the
-rollback copy; if it can't, nothing is forgotten and
-forget exits 2.
+how many items and coverage gaps it forgot and exits 0,
+also when nothing matched. One selector is required;
+with none, nothing is forgotten and forget exits 64. A
+forget that matches anything, or runs when the rollback
+copy has expired, also deletes journal.pre-upgrade.db,
+the rollback copy; if it can't, nothing is forgotten
+and forget exits 2.
 
 Leftover disk blocks stay encrypted and are unreadable
 without your key. Backups made before this still contain
@@ -202,9 +204,10 @@ Options
   --feeder F   Every item from one feeder: git or note
   --all        Every item in the journal
   --yes        Confirm --all
-  --dry-run    Show how many items would go, their first
-               and last capture dates and whether a
-               pre-upgrade copy exists; delete nothing
+  --dry-run    Show how many items and coverage gaps would
+               go, their first and last capture dates, and
+               whether the pre-upgrade copy would be
+               deleted; delete nothing
   --json       Print JSON on a terminal too
 
 Example

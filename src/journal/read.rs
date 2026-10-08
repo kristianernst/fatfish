@@ -274,6 +274,17 @@ impl Journal {
         scope: &Forget,
         invalidate: impl FnOnce() -> Result<(), GapReason>,
     ) -> Result<u64, String> {
+        self.forget_counted(scope, invalidate)
+            .map(|(items, _)| items)
+    }
+
+    /// `forget`, also returning how many coverage gaps it deleted (counted once, under the
+    /// writer lock, before the delete).
+    pub fn forget_counted(
+        &mut self,
+        scope: &Forget,
+        invalidate: impl FnOnce() -> Result<(), GapReason>,
+    ) -> Result<(u64, u64), String> {
         let count = self.preview_forget(scope)?;
         let gaps = self.preview_forget_gaps(scope)?;
         let (predicate, values) = forget_predicate(scope)?;
@@ -310,7 +321,7 @@ impl Journal {
         }
         // Logical deletion has committed even if an external reader pins the WAL.
         let _ = self.checkpoint();
-        Ok(count)
+        Ok((count, gaps))
     }
 
     pub fn expire(&mut self, now: &str) -> Result<(), String> {

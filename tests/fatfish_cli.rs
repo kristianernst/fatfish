@@ -596,10 +596,12 @@ fn forget_dry_run_deletes_nothing() {
     assert_eq!(journal(&home), before);
     assert_eq!(home.run(&["recent"], "", false).lines().len(), 2);
     assert_eq!(fs::read(&copy).unwrap(), b"copy bytes");
+    // The real forget matches, so the copy goes, and it says so (George's #147 gate, P3).
     assert_eq!(
         home.run(&["forget", "--feeder", "note"], "", true).out,
-        format!("Forgot 2 items.\n{LEFTOVERS}")
+        format!("Forgot 2 items.\nAlso deleted the pre-upgrade copy.\n{LEFTOVERS}")
     );
+    assert!(!copy.exists());
 }
 
 /// `--all` over coverage gaps alone: the dry run counts them, names the copy only when one
@@ -1096,4 +1098,242 @@ fn reads_change_nothing_when_nothing_is_due() {
             assert_eq!(files(&agents), before, "{args:?} wrote the journal");
         }
     }
+}
+
+impl Home {
+    /// A byte-for-byte copy of this home's key and journal in a new home, so a dry run and a
+    /// real forget can run on identical journals. The copy's mtime is set by the caller.
+    fn twin(&self, name: &str) -> Home {
+        use std::os::unix::fs::DirBuilderExt;
+        let twin = Home::new(name);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(twin.0.join("h/agents"))
+            .unwrap();
+        fs::copy(self.0.join("h/agents.key"), twin.0.join("h/agents.key")).unwrap();
+        for entry in fs::read_dir(self.0.join("h/agents")).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(
+                &path,
+                twin.0.join("h/agents").join(path.file_name().unwrap()),
+            )
+            .unwrap();
+        }
+        twin
+    }
+
+    fn copy(&self) -> PathBuf {
+        self.0.join("h/agents/journal.pre-upgrade.db")
+    }
+
+    /// A pre-upgrade copy written `days` ago.
+    fn plant_copy(&self, days: u64) {
+        let copy = self.copy();
+        fs::write(&copy, b"copy bytes").unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        File::options()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+}
+
+/// George's #147 gate, P2: the dry run and the real forget agree on identical journals for
+/// `--id`, `--feeder note` and a selector that matches nothing, not only `--all`: the same
+/// counts, and the copy line exactly when the real forget deletes the copy.
+#[test]
+fn forget_dry_run_and_forget_agree_on_identical_journals() {
+    let base = Home::new("parity");
+    assert_eq!(base.run(&["init"], "", false).code, 0);
+    let git = r#"{"v":1,"feeder":"git","text":"Fixed the flaky clock test","ref":"0123456789abcdef0123456789abcdef01234567","locator":"fatfish"}"#;
+    assert_eq!(base.run(&["ingest"], &format!("{git}\n"), false).code, 0);
+    for text in ["Swapped the sleep", "Checked the clock"] {
+        let note = ["ingest", "--feeder", "note", "--text", text];
+        assert_eq!(base.run(&note, "", false).code, 0);
+    }
+    let recent = base.run(&["recent"], "", false).json();
+    assert_eq!(recent.len(), 3);
+    let id = recent[0]["id"].as_str().unwrap().to_owned();
+    let cases: [(&[&str], u64); 4] = [
+        (&["--id", &id], 1),
+        (&["--feeder", "note"], 2),
+        (&["--feeder", "git"], 1),
+        (&["--id", "nope"], 0),
+    ];
+    for (n, (selector, items)) in cases.into_iter().enumerate() {
+        base.plant_copy(0);
+        let (dry, real) = (
+            base.twin(&format!("parity-dry-{n}")),
+            base.twin(&format!("parity-real-{n}")),
+        );
+        let before = files(&dry.0.join("h/agents"));
+        let preview = dry.run(&[&["forget"], selector, &["--dry-run"]].concat(), "", false);
+        assert_eq!(preview.code, 0, "{selector:?} {preview:?}");
+        let preview = &preview.json()[0];
+        assert_eq!(
+            files(&dry.0.join("h/agents")),
+            before,
+            "{selector:?}: the dry run wrote"
+        );
+        let forgot = real.run(&[&["forget"], selector].concat(), "", false);
+        assert_eq!(forgot.code, 0, "{selector:?} {forgot:?}");
+        let forgot = &forgot.json()[0];
+        assert_eq!(preview["would_forget"], items, "{selector:?}");
+        assert_eq!(forgot["forgotten"], items, "{selector:?}");
+        assert_eq!(
+            preview["would_forget_gaps"], forgot["forgotten_gaps"],
+            "{selector:?}"
+        );
+        // A fresh copy goes only with a match.
+        assert_eq!(preview["pre_upgrade_copy"], items > 0, "{selector:?}");
+        assert_eq!(real.copy().exists(), items == 0, "{selector:?}");
+        let left = real.run(&["recent"], "", false).json().len() as u64;
+        assert_eq!(left, 3 - items, "{selector:?}");
+    }
+    // The terminal lines say the same on both sides.
+    base.plant_copy(0);
+    let (dry, real) = (base.twin("parity-dry-tty"), base.twin("parity-real-tty"));
+    let preview = dry.run(&["forget", "--feeder", "note", "--dry-run"], "", true);
+    let lines = preview.lines();
+    assert!(
+        lines[0].starts_with("Would forget 2 items, captured "),
+        "{preview:?}"
+    );
+    assert_eq!(
+        lines[1..],
+        [
+            "Would also delete the pre-upgrade copy",
+            "Dry run, nothing was forgotten"
+        ]
+    );
+    assert_eq!(
+        real.run(&["forget", "--feeder", "note"], "", true).out,
+        format!("Forgot 2 items.\nAlso deleted the pre-upgrade copy.\n{LEFTOVERS}")
+    );
+    let nothing = base.twin("parity-nothing-tty");
+    assert_eq!(
+        nothing.run(&["forget", "--id", "nope"], "", true).out,
+        "Nothing matched, nothing forgotten.\n"
+    );
+    assert!(nothing.copy().exists());
+}
+
+/// George's #147 gate, P2 and P3: a copy past its own window with nothing matched. The dry
+/// run predicts the open's expiry deletes it, and the real forget says it did, in the same
+/// words in the past tense (CLI copy v1.11), then the leftovers note, since the copy's disk
+/// blocks are left over too (George, 2026-10-08). The CLI golden for the copy-only run.
+#[test]
+fn a_due_copy_goes_and_both_forgets_say_so() {
+    let base = Home::new("due-copy");
+    assert_eq!(base.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(base.run(&note, "", false).code, 0);
+    let (dry, tty, piped) = (
+        base.twin("due-dry"),
+        base.twin("due-tty"),
+        base.twin("due-piped"),
+    );
+    for home in [&dry, &tty, &piped] {
+        home.plant_copy(9);
+    }
+    let before = files(&dry.0.join("h/agents"));
+    let preview = dry.run(&["forget", "--id", "nope", "--dry-run"], "", false);
+    assert_eq!(
+        (preview.code, preview.out.as_str()),
+        (
+            0,
+            "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":0,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":true}\n"
+        )
+    );
+    assert_eq!(
+        dry.run(&["forget", "--id", "nope", "--dry-run"], "", true)
+            .out,
+        "Would forget 0 items\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
+    );
+    assert_eq!(files(&dry.0.join("h/agents")), before);
+    let real = tty.run(&["forget", "--id", "nope"], "", true);
+    assert_eq!(
+        (real.code, real.out.as_str()),
+        (
+            0,
+            format!("Nothing matched, nothing forgotten.\nAlso deleted the pre-upgrade copy.\n{LEFTOVERS}")
+                .as_str()
+        )
+    );
+    assert!(!tty.copy().exists());
+    let real = piped.run(&["forget", "--id", "nope"], "", false);
+    assert_eq!(
+        real.out,
+        "{\"v\":1,\"ok\":true,\"forgotten\":0,\"forgotten_gaps\":0}\n"
+    );
+    assert!(!piped.copy().exists());
+    assert_eq!(tty.run(&["recent"], "", false).json().len(), 1);
+    // forget --help says so too (CLI copy v1.11).
+    let help = tty.run(&["forget", "--help"], "", true).out;
+    assert!(help.contains("A\nforget that matches anything, or runs when the rollback\ncopy has expired, also deletes journal.pre-upgrade.db,"), "{help}");
+    assert!(help.contains("  --dry-run    Show how many items and coverage gaps would\n               go, their first and last capture dates, and\n               whether the pre-upgrade copy would be\n               deleted; delete nothing\n"), "{help}");
+}
+
+/// CLI copy v1.12 (BRA-186 comment 710b2f1a), the real forget's terminal goldens: match
+/// without the copy, match plus the copy, the copy alone (nothing matched, the expired copy
+/// deleted) and nothing deleted. The leftovers note follows exactly the runs that deleted
+/// something; a dry run never gets it.
+#[test]
+fn forget_tty_goldens_v1_12() {
+    const NOTE: &str = "Leftover disk blocks stay encrypted and are unreadable\n\
+without your key. Backups made before this still contain\n\
+them, encrypted.\n";
+    let base = Home::new("v112");
+    assert_eq!(base.run(&["init"], "", false).code, 0);
+    for text in ["Swapped the sleep", "Checked the clock"] {
+        let note = ["ingest", "--feeder", "note", "--text", text];
+        assert_eq!(base.run(&note, "", false).code, 0);
+    }
+    let golden = |name: &str, copy_days: Option<u64>, args: &[&str], want: String| {
+        let home = base.twin(&format!("v112-{name}"));
+        if let Some(days) = copy_days {
+            home.plant_copy(days);
+        }
+        let run = home.run(args, "", true);
+        assert_eq!((run.code, run.out), (0, want), "{name}");
+        home
+    };
+    golden(
+        "match",
+        None,
+        &["forget", "--feeder", "note"],
+        format!("Forgot 2 items.\n{NOTE}"),
+    );
+    let both = golden(
+        "match-copy",
+        Some(0),
+        &["forget", "--feeder", "note"],
+        format!("Forgot 2 items.\nAlso deleted the pre-upgrade copy.\n{NOTE}"),
+    );
+    assert!(!both.copy().exists());
+    let copy_only = golden(
+        "copy-only",
+        Some(9),
+        &["forget", "--id", "nope"],
+        format!("Nothing matched, nothing forgotten.\nAlso deleted the pre-upgrade copy.\n{NOTE}"),
+    );
+    assert!(!copy_only.copy().exists());
+    assert_eq!(copy_only.run(&["recent"], "", false).json().len(), 2);
+    let nothing = golden(
+        "nothing",
+        Some(0),
+        &["forget", "--id", "nope"],
+        "Nothing matched, nothing forgotten.\n".to_owned(),
+    );
+    assert!(nothing.copy().exists());
+    golden(
+        "dry-copy-only",
+        Some(9),
+        &["forget", "--id", "nope", "--dry-run"],
+        "Would forget 0 items\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
+            .to_owned(),
+    );
 }

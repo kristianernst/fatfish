@@ -227,6 +227,9 @@ pub struct Version {
 }
 
 pub struct Engine {
+    /// Not API: public only so `tests/fatfish_cli.rs`, a separate crate that
+    /// `pub(crate)` or `#[cfg(test)]` can't reach, can plant a coverage gap.
+    #[doc(hidden)]
     pub runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
 }
 
@@ -367,10 +370,11 @@ impl Engine {
     /// matches anything first deletes the pre-upgrade copy; if it can't,
     /// nothing is forgotten.
     pub fn forget(&mut self, selector: &Selector) -> Result<(u64, u64), Error> {
-        let (journal, scope) = (self.runtime.sink_mut(), scope(selector));
-        let gaps = journal.preview_forget_gaps(&scope)?;
         // Nothing is in flight between calls: each line commits before the next.
-        Ok((journal.forget(&scope, || Ok(()))?, gaps))
+        Ok(self
+            .runtime
+            .sink_mut()
+            .forget_counted(&scope(selector), || Ok(()))?)
     }
 
     /// What `forget` would delete, read without opening the engine: no upgrade, expiry,

@@ -280,8 +280,13 @@ impl Cli {
                 )
             }
             _ => {
+                // The copy goes with a match, or with the open's expiry when nothing matched
+                // (the dry run's "Would also delete the pre-upgrade copy"); say so either way.
+                let copy = paths.journal.join("journal.pre-upgrade.db");
+                let had_copy = std::fs::symlink_metadata(&copy).is_ok();
                 let mut engine = Engine::open(paths, clock, wait)?;
                 let (items, gaps) = engine.forget(&selector.expect("forget selector"))?;
+                let copy_deleted = had_copy && std::fs::symlink_metadata(&copy).is_err();
                 if self.json {
                     emit(Ordered(&[
                         ("v", json!(1)),
@@ -290,7 +295,7 @@ impl Cli {
                         ("forgotten_gaps", json!(gaps)),
                     ]));
                 } else {
-                    say(&rows::forgot(items, gaps));
+                    say(&rows::forgot(items, gaps, copy_deleted));
                 }
                 Ok(0)
             }
