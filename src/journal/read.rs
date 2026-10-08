@@ -173,29 +173,6 @@ impl Journal {
         )?)? as u64)
     }
 
-    /// The first and last capture times (wall start, canonical) of what `forget` would delete.
-    pub fn forget_range(&self, scope: &Forget) -> Result<(Option<String>, Option<String>), String> {
-        let (predicate, values) = forget_predicate(scope)?;
-        let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
-        let rows = self.db.query(
-            &format!(
-                "SELECT min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate}"
-            ),
-            &params,
-        )?;
-        let at = |cell: &Cell| match cell {
-            Cell::Text(at) => Some(at.clone()),
-            _ => None,
-        };
-        Ok(rows
-            .first()
-            .map_or((None, None), |row| (at(&row[0]), at(&row[1]))))
-    }
-
-    pub fn has_pre_upgrade_copy(&self) -> bool {
-        fs::symlink_metadata(self.directory.join("journal.pre-upgrade.db")).is_ok()
-    }
-
     /// The control owner revokes live leases before this removes any history.
     /// Cancelled work is reported once through `take_outcomes` or completion,
     /// including when deletion fails after authority was revoked.
@@ -305,6 +282,43 @@ impl Journal {
         self.db.execute("PRAGMA incremental_vacuum", &[])?;
         let _ = self.truncate_wal()?;
         Ok(())
+    }
+}
+
+impl Snapshot {
+    pub fn workspaces(&self) -> Result<Vec<String>, String> {
+        let rows = self.db.query("SELECT workspace_id FROM workspaces", &[])?;
+        rows.iter()
+            .map(|row| text(&row[0]).map(str::to_owned))
+            .collect()
+    }
+
+    /// How many items `forget` would delete, with their first and last capture times (wall
+    /// start, canonical). Rows already due to expire are left out: the real forget's open
+    /// deletes them first.
+    pub fn preview_forget(
+        &self,
+        scope: &Forget,
+    ) -> Result<(u64, Option<String>, Option<String>), String> {
+        let now = canonical(&wall_utc(self.clock.wall_ns()))?;
+        let (predicate, values) = forget_predicate(scope)?;
+        let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
+        params.push(Param::Text(&now));
+        let sql = format!(
+            "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
+            params.len()
+        );
+        let rows = self.db.query(&sql, &params)?;
+        let at = |cell: &Cell| match cell {
+            Cell::Text(at) => Some(at.clone()),
+            _ => None,
+        };
+        let row = rows.first().ok_or("journal_read_failed")?;
+        Ok((integer(row[0].clone())? as u64, at(&row[1]), at(&row[2])))
+    }
+
+    pub fn has_pre_upgrade_copy(&self) -> bool {
+        fs::symlink_metadata(self.directory.join("journal.pre-upgrade.db")).is_ok()
     }
 }
 

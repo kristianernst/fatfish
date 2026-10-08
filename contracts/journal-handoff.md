@@ -249,6 +249,11 @@ old key form and format.
   `fatfish forget` reports that as exit 2 with `retryable: true` (it is not retryable
   anywhere else). A forget that matches nothing keeps the copy: its content is a subset of the journal at
   upgrade time, and an earlier forget already deleted the copy if it held matching items.
+  `fatfish forget --dry-run` writes nothing: it reads through `Snapshot` (writer lock, a
+  query_only connection opened `immutable=1` with no WAL frames, `readonly_shm=1` with them),
+  so there is no upgrade, expiry, checkpoint or maintenance, and `journal.db`, `-wal` and
+  `-shm` stay byte for byte. A store that still needs an upgrade is read at its stored format;
+  rows already due to expire are not counted, since the real forget's open deletes them first.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
   WAL).
 - **Leftovers.** `forget` and `expire` also remove a `journal.pre-upgrade.db.partial` left by

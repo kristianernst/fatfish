@@ -21,7 +21,7 @@ use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
-use crate::journal::{self, Filter, Forget, Journal, Record};
+use crate::journal::{self, Filter, Forget, Journal, Record, Snapshot};
 use crate::policy::authority::PolicyAuthority;
 use crate::policy::clock::{MonotonicClock, WallClock};
 use crate::policy::identity::SourceIdentity;
@@ -360,16 +360,31 @@ impl Engine {
             .forget(&scope(selector), || Ok(()))?)
     }
 
-    /// What `forget` would delete. Deletes nothing.
-    pub fn preview_forget(&self, selector: &Selector) -> Result<Preview, Error> {
-        let journal = self.runtime.sink();
-        let scope = scope(selector);
-        let (first, last) = journal.forget_range(&scope)?;
+    /// What `forget` would delete, read without opening the engine: no upgrade, expiry,
+    /// checkpoint or maintenance, so the journal stays byte for byte as it was (BRA-199). A
+    /// store that still needs an upgrade is read at its stored format.
+    pub fn preview_forget(
+        paths: &Paths,
+        clock: Rc<dyn WallClock>,
+        wait: Duration,
+        selector: &Selector,
+    ) -> Result<Preview, Error> {
+        if wait > MAX_WAIT {
+            return Err(Error::of("usage"));
+        }
+        let key = read_key(paths)?;
+        let snapshot = waiting(paths, &key, wait, || {
+            Snapshot::open(&paths.journal, key.as_ref(), Box::new(clock.clone()))
+        })?;
+        if snapshot.workspaces()?.iter().any(|w| w != WORKSPACE) {
+            return Err(Error::of("workspace_mismatch"));
+        }
+        let (count, first, last) = snapshot.preview_forget(&scope(selector))?;
         Ok(Preview {
-            count: journal.preview_forget(&scope)?,
+            count,
             first_at: first.as_deref().and_then(second),
             last_at: last.as_deref().and_then(second),
-            pre_upgrade_copy: journal.has_pre_upgrade_copy(),
+            pre_upgrade_copy: snapshot.has_pre_upgrade_copy(),
         })
     }
 
@@ -480,19 +495,30 @@ fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
     Ok(key)
 }
 
-/// Retries a busy journal with jittered backoff, 50 ms doubling to 800 ms,
-/// until `wait` runs out. A newer journal also reports its format, read
-/// under the writer lock.
 fn open_waiting(
     paths: &Paths,
     key: &[u8; 32],
     clock: &Rc<dyn WallClock>,
     wait: Duration,
 ) -> Result<Journal, Error> {
+    waiting(paths, key, wait, || {
+        Journal::open_at(&paths.journal, key, false, Box::new(clock.clone()))
+    })
+}
+
+/// Retries a busy journal with jittered backoff, 50 ms doubling to 800 ms,
+/// until `wait` runs out. A newer journal also reports its format, read
+/// under the writer lock.
+fn waiting<T>(
+    paths: &Paths,
+    key: &[u8; 32],
+    wait: Duration,
+    mut open: impl FnMut() -> Result<T, String>,
+) -> Result<T, Error> {
     let start = Instant::now();
     let mut delay = Duration::from_millis(50);
     loop {
-        match Journal::open_at(&paths.journal, key, false, Box::new(clock.clone())) {
+        match open() {
             Err(code)
                 if code == "journal_writer_already_open" && start.elapsed() + delay <= wait =>
             {
