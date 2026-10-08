@@ -16,15 +16,24 @@ What you hand an agent with `fatfish context` goes wherever that agent sends it.
 
 ### Install
 
+You need Rust: `cargo` on your PATH. Get it with [rustup](https://rustup.rs), which also picks up the version this repo pins in `rust-toolchain.toml`. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
+
 ```sh
 git clone https://github.com/kristianernst/fatfish.git
 cd fatfish
 sh scripts/install.sh
 ```
 
-The script installs the `fatfish` binary to `~/.local/bin`. It doesn't need sudo.
+The script builds fatfish from this checkout with cargo (the first build takes a few minutes) and installs one file, the `fatfish` binary, to `~/.local/bin`. It doesn't need sudo, doesn't edit your shell files, and never touches your key or journal. To install somewhere else, set `FATFISH_BIN_DIR`, for example `FATFISH_BIN_DIR="$HOME/bin" sh scripts/install.sh`. To upgrade, pull and run it again.
 
-If your shell can't find `fatfish` afterwards, `~/.local/bin` isn't on your PATH. Add this line to `~/.profile` (or your shell's startup file), then open a new terminal:
+Without cargo, the script stops with exit 1 and prints:
+
+```text
+install: cargo not found. Install Rust with rustup, then rerun:
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+If the install folder isn't on your PATH, the script ends with `<folder> is not on your PATH. Add it: export PATH="<folder>:$PATH"`. Put the `export` line in `~/.profile` (or your shell's startup file), then open a new terminal. For the default folder it is:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -75,11 +84,13 @@ Pick one selector: `--id ID` (the `id` in `fatfish recent --json` or `fatfish se
 
 ### Uninstall
 
-Remove the binary:
+The install script installs one file, the binary. Remove it:
 
 ```sh
 rm ~/.local/bin/fatfish
 ```
+
+If you installed with `FATFISH_BIN_DIR`, remove `fatfish` from that folder instead. The build itself stays in the clone's `target/` folder until you delete the clone.
 
 Your key and journal stay where `fatfish init` put them: `~/.config/fatfish/agents.key` and `~/.local/share/fatfish/agents/` by default. To delete your stored items as well, run `fatfish forget --all --yes` before you remove the binary. The key and journal files stay either way.
 
