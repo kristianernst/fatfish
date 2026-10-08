@@ -3,15 +3,15 @@
 //! Each trial is a fresh child process (this binary re-run with `CHILD` set), where
 //! `THREADS` threads leave a barrier together and run the linked self-check first
 //! thing. Without the once-guard in `SqlCipher::connection`, 0.4-3% of cold trials
-//! failed with `selfcheck_key_status_1`. `FATFISH_COLD_INIT_TRIALS` sets the trial
-//! count (default `DEFAULT_TRIALS`; use 500 or more for the stress run).
+//! failed with `selfcheck_key_status_1`. The default `DEFAULT_TRIALS` (500) is the
+//! gate; `FATFISH_COLD_INIT_TRIALS` overrides it for more or fewer trials.
 use fatfish_spikes::storage::StorageProbe;
 use std::process::Command;
 use std::sync::{Arc, Barrier};
 
 const CHILD: &str = "FATFISH_COLD_INIT_CHILD";
 const TRIALS: &str = "FATFISH_COLD_INIT_TRIALS";
-const DEFAULT_TRIALS: usize = 200;
+const DEFAULT_TRIALS: usize = 500;
 const THREADS: usize = 32;
 const TEST: &str = "concurrent_first_self_check_in_a_cold_process";
 
