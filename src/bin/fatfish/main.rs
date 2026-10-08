@@ -666,8 +666,13 @@ fn journal_dir(path: &Path) -> String {
 
 /// A path for a person: `~` for the home directory, a journal with its `/`.
 fn shown(path: &Path, dir: bool) -> String {
+    // The journal reports canonical paths (macOS /var -> /private/var); HOME may be a link.
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let short = home.and_then(|h| path.strip_prefix(h).ok().map(|p| Path::new("~").join(p)));
+    let canonical = home.as_ref().and_then(|h| std::fs::canonicalize(h).ok());
+    let short = [home, canonical]
+        .into_iter()
+        .flatten()
+        .find_map(|h| path.strip_prefix(h).ok().map(|p| Path::new("~").join(p)));
     let path = short.as_deref().unwrap_or(path);
     if dir {
         journal_dir(path)
