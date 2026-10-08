@@ -14,9 +14,11 @@ Follow [`AGENTS.md`](AGENTS.md) for branching, PRs, review, and merge (Graphite 
 - Check the real exit code (a plain `| tee` hides it):
   `bash -o pipefail -c 'export PATH="$HOME/.cargo/bin:$PATH"; sh scripts/check.sh 2>&1 | tee /tmp/fatfish-check.log'; echo EXIT:$?`
 
-## Supply-chain check (optional)
+## Supply-chain check
 
-`sh scripts/supply-chain.sh` runs `cargo deny` against `deny.toml` (and `cargo audit` when installed). It is **not** part of `check.sh`: it needs network (RustSec DB) and tools that check.sh does not. Install with `cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2`, or set `FATFISH_CARGO_TOOLS` to a directory that contains them (e.g. `/workspace/lars-cargo-tools/bin`).
+`sh scripts/supply-chain.sh` runs `cargo deny` against `deny.toml` (and `cargo audit` when installed). It is **not** part of `check.sh`: it needs network (RustSec DB) and tools that check.sh does not. Gates run it on any PR that touches `Cargo.lock`.
+
+Install with `cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2`, or install into another root and point `FATFISH_CARGO_TOOLS` at its `bin/` (e.g. on the Debian box: `FATFISH_CARGO_TOOLS=/workspace/lars-cargo-tools/bin sh scripts/supply-chain.sh`). The script has no built-in tools directory. It looks up `cargo-deny` / `cargo-audit` in `$FATFISH_CARGO_TOOLS`, then `~/.cargo/bin`, then `PATH`, prints the path and version of each binary it runs, and keeps rustup's `cargo` from `~/.cargo/bin`. A missing `cargo-audit` is a `WARNING:` on stderr, not a failure. `sh scripts/test-supply-chain.sh` checks that lookup offline with fake tools.
 
 ## Coding
 Follow `AGENTS.md`, `coding-philosophy`, and `agent-report-back`. Synthetic inputs and default-deny for M1 capture work. No real-work recording.
