@@ -98,9 +98,9 @@ unset FATFISH_CARGO_TOOLS
 
 # 4. No cargo anywhere (no ~/.cargo/bin, PATH without /usr/bin): CARGO is
 #    left as the caller had it, never exported empty. The override dir's
-#    cargo is not used.
+#    cargo is not used. The no-network guard needs mktemp and rm.
 mkdir -p "$tmp/nocargo"
-for tool in sh dirname sed; do
+for tool in sh dirname sed mktemp rm; do
   ln -s "$(command -v "$tool")" "$tmp/nocargo/$tool"
 done
 ln -s "$rg_bin" "$tmp/nocargo/rg"
@@ -202,12 +202,43 @@ guard bind-space 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use st
 # include!/include_str!/include_bytes! (BRA-223): files the Rust scan misses.
 guard include-txt 1 src/lib.rs 'include!("evil.txt");'
 guard include-concat 1 src/lib.rs 'include!(concat!(env!("OUT_DIR"), "/net.rs"));'
-guard include-rs 0 src/lib.rs 'include!("other.rs");'
+guard include-rs 0 src/lib.rs 'include!("other.rs");' src/other.rs 'fn g() {}'
 guard include-str-curl 1 src/lib.rs 'const C: &str = include_str!("cmd.txt");' src/cmd.txt 'set -e; curl -s https://example.com'
 guard include-bytes-ssh 1 src/lib.rs 'const C: &[u8] = include_bytes!("../payload.bin");' payload.bin 'ssh host'
 guard include-str-missing 1 src/lib.rs 'const C: &str = include_str!("gone.txt");'
 guard include-str-var 1 src/lib.rs 'const C: &str = include_str!(concat!(env!("OUT_DIR"), "/c.txt"));'
 guard include-str-data 0 src/lib.rs 'const C: &str = include_str!("../data.json");' data.json '{"ncat": "sshd"}'
+# BRA-225 (#164 P3s). #[path] loads code too: an in-tree "*.rs" file only.
+guard path-txt 1 src/lib.rs '#[path = "net.txt"] mod net;' src/net.txt 'fn f() {}'
+guard path-cfg-attr 1 src/lib.rs "$(printf '#[cfg_attr(\n    unix,\n    path = "net.txt"\n)]\nmod net;')" src/net.txt 'fn f() {}'
+guard path-missing 1 src/lib.rs '#[path = "gen.rs"] mod gen;'
+guard path-rs 0 src/lib.rs '#[path = "other.rs"] mod other;' src/other.rs 'fn g() {}'
+# Included code under target/ or vendor/ is scanned; absolute, out-of-tree
+# or missing (e.g. generated at build time) fails.
+guard include-vendor-net 1 src/lib.rs 'include!("../vendor/net.rs");' vendor/net.rs 'use std::net::TcpStream;'
+guard include-target-curl 1 src/lib.rs 'include!("../target/gen.rs");' target/gen.rs 'fn f() { Command::new("curl"); }'
+guard include-vendor-nested 1 src/lib.rs 'include!("../vendor/a.rs");' vendor/a.rs 'include!("b.rs");'
+guard path-vendor-net 1 src/lib.rs '#[path = "../vendor/net.rs"] mod net;' vendor/net.rs 'use std::net::TcpStream;'
+guard include-vendor-clean 0 src/lib.rs 'include!("../vendor/ok.rs");' vendor/ok.rs 'fn ok() {}'
+# ../net.rs is next to the tree, outside it.
+guard include-abs 1 src/lib.rs "include!(\"$tmp/net.rs\");" ../net.rs 'use std::net::TcpStream;'
+guard include-outside 1 src/lib.rs 'include!("../../net.rs");' ../net.rs 'use std::net::TcpStream;'
+guard include-str-abs 1 src/lib.rs "const C: &str = include_str!(\"$tmp/data.txt\");" ../data.txt 'plain text'
+guard include-rs-missing 1 src/lib.rs 'include!("gone.rs");'
+# A renamed or split include macro fails.
+guard rename-use-as 1 src/lib.rs 'use std::include_str as inc; const C: &str = inc!("cmd.txt");' src/cmd.txt 'curl -s https://example.com'
+guard rename-brace 1 src/lib.rs 'use std::{include_bytes as inc};'
+guard rename-multiline 1 src/lib.rs "$(printf 'use core::{\n    include\n    as inc,\n};')"
+guard rename-reexport 1 src/lib.rs 'pub use std::include_str;'
+guard include-split-bang 1 src/lib.rs "$(printf 'const C: &str = include_str\n    !("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
+# rustfmt wraps a long call: include_str!(\n "path"\n) is read as written.
+guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "../data.json"\n);')" data.json '{}'
+guard include-str-wrapped-curl 1 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "cmd.txt"\n);')" src/cmd.txt 'curl -s https://example.com'
+guard include-split-paren 1 src/lib.rs "$(printf 'const C: &str = include_str!\n    ("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
+# Loopback lock: the whole bind( argument, not only its start.
+guard bind-replace 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0".replace("127.0.0.1", "0.0.0.0")); }')"
+guard bind-tuple-expr 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("127.0.0.1".replace("127.0.0.1", "0.0.0.0"), 0)); }')"
+guard bind-loopback-port 0 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f(port: u16) { TcpListener::bind(("127.0.0.1", port)); }')"
 # The guard runs before cargo-deny: a hit stops supply-chain.sh there.
 mkdir -p "$tmp/repo/scripts" "$tmp/repo/src"
 cp "$script" "$tmp/repo/scripts/supply-chain.sh"

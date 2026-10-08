@@ -9,22 +9,29 @@
 #   - any string literal whose first word is curl, wget, nc, ssh or scp (bare
 #     name or a path ending in it): Command::new("curl"), let t = "curl",
 #     "sh" "-c" "curl ..." would bypass the crate bans by shelling out.
-#   - include!/include_str!/include_bytes! (BRA-223): they pull in files the
-#     Rust scan does not see. include! (code) of anything but a "*.rs"
-#     literal fails. include_str!/include_bytes! must name a "path" literal
-#     whose file does not contain the word curl, wget, nc, ssh or scp.
+#   - include!/include_str!/include_bytes! and #[path] (BRA-223, BRA-225):
+#     they pull in files the Rust scan does not see as written. Each must be
+#     a "path" literal, relative to the file using it, that stays inside the
+#     repo and names an existing file. include! and #[path] load code: a
+#     "*.rs" file only, scanned too if under target/ or vendor/.
+#     include_str!/include_bytes! files must not contain the word curl,
+#     wget, nc, ssh or scp. A use or re-export of one of these macro names
+#     (use std::include_str as inc;) fails: inc!(..) would not be seen.
 # One exception: src/owner_ui/html.rs may use std::net::TcpListener (the
 # owner UI spike server), every bind there must be called directly as
-# bind( (no fn pointer, turbofish or space), and every bind( must be to
-# 127.0.0.1. Nothing else there.
+# bind( (no fn pointer, turbofish or space), and every bind( must be exactly
+# bind(("127.0.0.1", PORT)) or bind("127.0.0.1:PORT"). Nothing else there.
 #
 # rg runs with --no-ignore --hidden --no-config: no .ignore / .rgignore /
 # .gitignore / rg config can hide a file.
 #
 # The match is lexical, so a comment naming one of these also fails: reword
 # it. To allow a new socket use, open a ticket and get a ruling first.
+# Accepted (#164 review): in an include_str!/include_bytes! file a tool name
+# split up ("cu" "rl" joined later) or not stored as plain ASCII/UTF-8
+# (UTF-16, escaped, compressed) passes. The scan is for words, not intent.
 #
-# Offline; needs only sh and rg. Run first by scripts/check.sh and by
+# Offline; needs sh, rg, mktemp and rm. Run first by scripts/check.sh and by
 # scripts/supply-chain.sh.
 # Usage: sh scripts/no-network.sh [repo-root]   (default: this repo)
 # Exit: 0 clean, 1 on any hit, 2 if rg is missing or fails.
@@ -41,27 +48,72 @@ fi
 
 allow=src/owner_ui/html.rs
 fails=0
+net='\b(std::net|tokio::net|TcpStream|TcpListener|UdpSocket|ToSocketAddrs|libc::(socket|connect|sendto|getaddrinfo)|AF_INET6?)\b'
+# A string literal whose first word is a network tool (optionally a path
+# ending in it): "curl", "/usr/bin/curl -s ..", r#"wget"#. "ncat-not-nc" is
+# fine. Lexical: a closing quote followed by one of these names also hits.
+tool='"\s*(?:[^"\s]*/)?(?:curl|wget|nc|ssh|scp)(?:\.exe)?(?:[\s"\\]|$)'
 
-# scan WHAT RG-ARGS...: run rg over the Rust sources; any match is a failure.
-scan() {
-  what="$1"
+# walk NAME RG-ARGS...: start rg over the Rust sources in the background,
+# output in $tmp/NAME, exit status in $tmp/NAME.status. The three walks and
+# the $allow checks run at the same time (BRA-225: guard wall time).
+tmp="$(mktemp -d)" || exit 2
+trap 'wait; rm -rf "$tmp"' EXIT
+walk() {
+  name="$1"
   shift
-  status=0
-  out="$(rg --no-config --no-ignore --hidden --no-heading --line-number \
-    --color never --type rust --glob '!/target/' --glob '!/vendor/' "$@")" ||
-    status=$?
+  (
+    status=0
+    rg --no-config --no-ignore --hidden --no-heading --line-number \
+      --color never --type rust --glob '!/target/' --glob '!/vendor/' "$@" \
+      >"$tmp/$name" || status=$?
+    echo "$status" >"$tmp/$name.status"
+  ) &
+}
+walk socket --glob "!/$allow" -e "$net" .
+walk tool -e "$tool" .
+# include!/include_str!/include_bytes! and #[path] pull in files the other
+# scans do not see as written (BRA-223, BRA-225). One multi-line walk lists
+# each as one "FILE:LINE:KIND ARG" line (with --replace rg misnumbers a hit
+# that follows a multi-line one; see flag):
+#   - include!/include_str!/include_bytes! calls (KIND: the macro name; ARG:
+#     ( "path" ) with any blanks or line breaks around the literal dropped,
+#     as rustfmt wraps it; any other form, the rest of the line holding "!");
+#   - #[path = ..] and #[cfg_attr(.., path = ..)] (KIND: path; ARG: the rest
+#     of the line holding "path =");
+#   - one of those macro names after ::, {, a comma or use, not followed by
+#     "!": use std::include_str as inc; or a re-export (KIND: ::, {, , or use).
+#     inc!(..) is not spelled include*!, so the name never gets past use.
+inc1='\b(?P<im>include(?:_str|_bytes)?)\s*!(?:\s*(?P<id>[(\[{])\s*(?P<il>"[^"\\\n]*")\s*(?P<ie>[)\]}])|(?P<ix>[^\n]*))'
+inc2='#\s*!?\s*\[[^\]]*\b(?P<pk>path)\s*=(?P<pa>[^\]\n]*)'
+inc3='(?P<rk>::|[{,]|\buse)\s*\b(?P<rn>include(?:_str|_bytes)?)\b\s*[^!\s]'
+walk include --only-matching --multiline \
+  --replace '${im}${pk}${rk} ${id}${il}${ie}${ix}${pa}${rn}' \
+  -e "$inc1" -e "$inc2" -e "$inc3" .
+
+# walked NAME WHAT: rg exit status of walk NAME (after wait); 2 if unknown.
+walked() {
+  status=2
+  if [ -f "$tmp/$1.status" ]; then
+    read -r status <"$tmp/$1.status" || status=2
+  fi
   case "$status" in
-    0)
-      echo "no-network: FAIL $what" >&2
-      printf '%s\n' "$out" | while IFS= read -r line; do echo "  $line" >&2; done
-      fails=$((fails + 1))
-      ;;
-    1) ;;
+    0 | 1) ;;
     *)
-      echo "no-network: rg failed (exit $status) on: $what" >&2
+      echo "no-network: rg failed (exit $status) on: $2" >&2
       exit 2
       ;;
   esac
+}
+
+# scan NAME WHAT: any match of walk NAME is a failure.
+scan() {
+  walked "$1" "$2"
+  if [ "$status" -eq 0 ]; then
+    echo "no-network: FAIL $2" >&2
+    while IFS= read -r line; do echo "  $line" >&2; done <"$tmp/$1"
+    fails=$((fails + 1))
+  fi
 }
 
 # allowed WHAT OK-RE RG-ARGS...: rg -o RG-ARGS over $allow; each match
@@ -97,83 +149,210 @@ allowed() {
   esac
 }
 
-net='\b(std::net|tokio::net|TcpStream|TcpListener|UdpSocket|ToSocketAddrs|libc::(socket|connect|sendto|getaddrinfo)|AF_INET6?)\b'
-scan "socket API outside $allow" --glob "!/$allow" -e "$net" .
 if [ -f "$allow" ]; then
   # In the allowlisted file: TcpListener only. List every socket token
   # (std::net::TcpListener as one token), then drop the TcpListener ones;
   # whatever is left (UdpSocket, std::net::IpAddr, std::net::*, ...) fails.
   allowed "socket API other than TcpListener in $allow" \
     '^[0-9]+:(std::net::)?TcpListener$' -e "\bstd::net::TcpListener\b|$net"
-  # Loopback only: each bind( up to its first ")" must start with
-  # ("127.0.0.1", or "127.0.0.1:. ("0.0.0.0", 0), a variable, ... fail.
+  # Loopback only: each bind( up to its first ")" and the ")"s after it must
+  # be exactly bind(("127.0.0.1", PORT)) or bind("127.0.0.1:DIGITS"), PORT
+  # a name or digits. ("0.0.0.0", 0), a variable, "127.0.0.1:0".replace(..),
+  # ("127.0.0.1", f(x)), ... fail (BRA-225: only the start was checked).
   allowed "bind to other than 127.0.0.1 in $allow" \
-    '^[0-9]+:bind\(\(?"127\.0\.0\.1[":]' -e '\bbind\([^)]*'
+    '^[0-9]+:bind\((\("127\.0\.0\.1", *([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\)|"127\.0\.0\.1:[0-9]+")\)$' \
+    -e '\bbind\([^)]*\)*'
   # So every bind must be a direct bind( call, or the check above misses it:
   # let b = TcpListener::bind; b(("0.0.0.0", p)), bind::<..>(..), bind (..).
   allowed "bind not called directly in $allow" '^[0-9]+:bind\($' -e '\bbind\b.?'
 fi
-# A string literal whose first word is a network tool (optionally a path
-# ending in it): "curl", "/usr/bin/curl -s ..", r#"wget"#. "ncat-not-nc" is
-# fine. Lexical: a closing quote followed by one of these names also hits.
-scan "network tool in a string literal" \
-  -e '"\s*(?:[^"\s]*/)?(?:curl|wget|nc|ssh|scp)(?:\.exe)?(?:[\s"\\]|$)' .
 
-# include!/include_str!/include_bytes! (up to the first closing bracket) in
-# the Rust sources. include! must be of a "*.rs" literal. include_str! and
-# include_bytes! must be of a "path" literal (relative to the file using it)
-# naming a file that does not contain a network tool's name as a word: that
-# text is a string literal too, e.g. fed to sh -c.
-status=0
-incs="$(rg --no-config --no-ignore --hidden --no-heading --line-number \
-  --only-matching --color never --type rust --glob '!/target/' \
-  --glob '!/vendor/' -e '\binclude(_str|_bytes)?\s*!\s*[(\[{][^)\]}]*' .)" ||
-  status=$?
-case "$status" in
-  0 | 1) ;;
-  *)
-    echo "no-network: rg failed (exit $status) on: include" >&2
-    exit 2
-    ;;
-esac
+wait
+scan socket "socket API outside $allow"
+scan tool "network tool in a string literal"
+walked include include
+# Each include!/#[path] must be a "path" literal relative to the file using
+# it (no \), stay inside the repo once "." and ".." are folded, and name an
+# existing file: a file generated at build time cannot be scanned.
+# include! and #[path] load code: "*.rs" only. Under target/ or vendor/ (not
+# scanned above) that file is scanned below. include_str!/include_bytes!
+# files are scanned below for a network tool's name as a word: their text is
+# a string literal too, e.g. fed to sh -c. Pure sh per hit, then one rg per
+# list (BRA-225: one rg per include made the guard 5x slower).
 bad=""
+data=""
+code=""
+# flag FILE K TEXT: add "FILE:LINE:TEXT" to $bad for the K-th include walk
+# hit in FILE. Failures only: the same walk on FILE without --replace prints
+# every line of a hit, each with the right line number and the hit's offset.
+flag() {
+  k=0
+  prev=""
+  line="?"
+  rg --no-config --line-number --byte-offset --only-matching --multiline \
+    --color never -e "$inc1" -e "$inc2" -e "$inc3" -- "$1" >"$tmp/lineof" || :
+  while IFS=: read -r n o _; do
+    [ "$o" != "$prev" ] || continue
+    prev="$o"
+    k=$((k + 1))
+    if [ "$k" -eq "$2" ]; then
+      line="$n"
+      break
+    fi
+  done <"$tmp/lineof"
+  bad="$bad  $1:$line:$3
+"
+}
+set --
+file=""
 while IFS= read -r hit; do
   [ -n "$hit" ] || continue
-  file="${hit%%:*}"
-  call="${hit#*:*:}"
-  path="$(printf '%s\n' "$call" |
-    sed -n 's/^[^"]*[(\[{][[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p')"
-  case "$path" in
-    /*) target="$path" ;;
-    *) target="$(dirname "$file")/$path" ;;
+  if [ "${hit%%:*}" = "$file" ]; then
+    nth=$((nth + 1))
+  else
+    file="${hit%%:*}"
+    nth=1
+  fi
+  rest="${hit#*:*:}"
+  kind="${rest%% *}"
+  arg="${rest#* }"
+  why=""
+  case "$kind" in
+    include | include_str | include_bytes) text="$kind!$arg" ;;
+    path) text="#[path =$arg" ;;
+    *)
+      text="$kind$arg"
+      why="include macro renamed or not called"
+      ;;
   esac
-  ok=no
-  case "$call" in
-    include_*)
-      if [ -n "$path" ] && [ -f "$target" ]; then
-        status=0
-        rg --no-config -q -w -e 'curl|wget|nc|ssh|scp' "$target" || status=$?
-        case "$status" in
-          0) ;;
-          1) ok=yes ;;
-          *)
-            echo "no-network: rg failed (exit $status) on: $target" >&2
-            exit 2
-            ;;
-        esac
+  # The literal: after blanks, "path" for #[path]; ( [ or {, "path", then
+  # only ) ] or } for a macro (the walk dropped the blanks in between).
+  lit=""
+  a="${arg#"${arg%%[![:space:]]*}"}"
+  if [ "$kind" != path ]; then
+    case "$a" in
+      [\(\[{]*) a="${a#?}" ;;
+      *) a="" ;;
+    esac
+  fi
+  case "$a" in
+    \"*\"*)
+      lit="${a#\"}"
+      tail="${lit#*\"}"
+      lit="${lit%%\"*}"
+      if [ "$kind" != path ]; then
+        case "$tail" in [\)\]}]) ;; *) lit="" ;; esac
       fi
       ;;
-    *) case "$path" in *?.rs) ok=yes ;; esac ;;
   esac
-  if [ "$ok" = no ]; then
-    bad="$bad  $hit
-"
+  # Fold "." and ".." in DIR/lit into $t; climbing above the repo root fails.
+  # (Inside an inline mod m { } block rustc resolves #[path] from DIR/m: that
+  # file is a .rs in the scan unless it lands in target/ or vendor/.)
+  t=""
+  case "$lit" in
+    "" | /* | *\\*) [ -n "$why" ] || why="not a relative \"path\" literal" ;;
+    *)
+      rest="${file%/*}/$lit/"
+      while [ -n "$rest" ]; do
+        seg="${rest%%/*}"
+        rest="${rest#*/}"
+        case "$seg" in
+          "" | .) ;;
+          ..)
+            if [ -z "$t" ]; then
+              [ -n "$why" ] || why="outside the repo"
+              break
+            fi
+            case "$t" in */*) t="${t%/*}" ;; *) t="" ;; esac
+            ;;
+          *) t="${t:+$t/}$seg" ;;
+        esac
+      done
+      ;;
+  esac
+  if [ -z "$why" ]; then
+    case "$kind:$t" in
+      include_*) ;;
+      *:*?.rs) ;;
+      *) why="loads a non-.rs file as code" ;;
+    esac
   fi
-done <<EOF
-$incs
+  if [ -z "$why" ] && [ ! -f "$t" ]; then
+    why="no such file: $t"
+  fi
+  if [ -z "$why" ]; then
+    case "$kind:$t" in
+      include_*)
+        set -- "$@" "$t"
+        data="$data$t	$file	$nth	$text
+"
+        ;;
+      *:[Tt][Aa][Rr][Gg][Ee][Tt]/* | *:[Vv][Ee][Nn][Dd][Oo][Rr]/*)
+        code="$code$t
+"
+        ;;
+    esac
+  fi
+  if [ -n "$why" ]; then
+    flag "$file" "$nth" "$text ($why)"
+  fi
+done <"$tmp/include"
+# One rg over every include_str!/include_bytes! file.
+if [ $# -gt 0 ]; then
+  status=0
+  named="$(rg --no-config --files-with-matches -w \
+    -e 'curl|wget|nc|ssh|scp' -- "$@")" || status=$?
+  case "$status" in
+    0)
+      while IFS='	' read -r t file nth text; do
+        case "
+$named
+" in
+          *"
+$t
+"*) flag "$file" "$nth" "$text ($t names a network tool)" ;;
+        esac
+      done <<EOF
+$data
 EOF
+      ;;
+    1) ;;
+    *)
+      echo "no-network: rg failed (exit $status) on: include_str!/include_bytes! files" >&2
+      exit 2
+      ;;
+  esac
+fi
+# One rg over every included .rs under target/ or vendor/: no socket API or
+# tool literal, and (not resolved again) no include*/#[path] of its own.
+if [ -n "$code" ]; then
+  set --
+  while IFS= read -r t; do
+    [ -z "$t" ] || set -- "$@" "$t"
+  done <<EOF
+$code
+EOF
+  status=0
+  out="$(rg --no-config --no-heading --with-filename --line-number \
+    --color never -e "$net" \
+    -e "$tool" -e '\binclude(_str|_bytes)?\b' -e '\bpath\s*=' -- "$@")" ||
+    status=$?
+  case "$status" in
+    0)
+      bad="$bad$(printf '%s\n' "$out" | while IFS= read -r line; do
+        echo "  $line (included from outside the scan)"
+      done)
+"
+      ;;
+    1) ;;
+    *)
+      echo "no-network: rg failed (exit $status) on: included target/ vendor/ files" >&2
+      exit 2
+      ;;
+  esac
+fi
 if [ -n "$bad" ]; then
-  echo "no-network: FAIL include! of other than a \"*.rs\" literal, or include_str!/include_bytes! of a missing file or one naming a network tool" >&2
+  echo "no-network: FAIL include!/include_str!/include_bytes!/#[path] not a checked in-tree literal, or pulling in network code or a network tool name" >&2
   printf '%s' "$bad" >&2
   fails=$((fails + 1))
 fi
