@@ -58,6 +58,7 @@ mod crash;
 mod deletion;
 mod gaps;
 mod maintenance;
+mod plans;
 mod quota;
 mod resume;
 mod retry;
