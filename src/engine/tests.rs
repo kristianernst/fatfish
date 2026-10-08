@@ -317,7 +317,10 @@ fn ingest_rejects_lines_by_code_and_stores_no_secret() {
         .map(|(_, c)| *c)
         .chain(secrets.iter().map(|_| "secret_detected"));
     for (result, code) in results.iter().zip(expected) {
-        assert_eq!(*result, Status::Rejected(code));
+        assert!(
+            matches!(result, Status::Rejected(r) if r.code == code),
+            "{code}"
+        );
     }
     assert!(
         results[cases.len() + secrets.len()..]
@@ -494,4 +497,141 @@ fn the_engine_imports_nothing_personal_or_native() {
             assert!(!source.contains(banned), "{} uses {banned}", path.display());
         }
     }
+}
+
+/// The committed schema and reject goldens are Ive's BRA-188 v1.6 files,
+/// byte for byte (pinned here: SHA256SUMS.txt lists frozen files only), and
+/// `Line::parse` accepts exactly the lines the schema accepts. (The schema
+/// can't see byte caps or secrets, so no case here turns on those.)
+#[test]
+fn the_parser_matches_the_ingest_schema() {
+    use sha2::{Digest, Sha256};
+    let raw = include_bytes!("../../schemas/ingest-line.v1.schema.json");
+    let ive: [(&[u8], &str); 3] = [
+        (
+            raw,
+            "5cd3051b0bd48bc8af2ec27943963f16c0b86a3121970f75016e107618868271",
+        ),
+        (
+            include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),
+            "24518e223c607809d57f875957c1c32f84e395c7d3e8d1b5176dfb7935b4b09a",
+        ),
+        (
+            include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.expected.json"),
+            "3f869d061f7c51cbd53c2da3bc8c874476c27adf15c0fa19ebdb94b5c6ed2262",
+        ),
+    ];
+    for (bytes, want) in ive {
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(digest, want);
+    }
+    let schema = jsonschema::draft202012::new(&serde_json::from_slice(raw).unwrap()).unwrap();
+    let rejects = include_str!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl");
+    let (long_ref, long_locator) = ("r".repeat(201), "l".repeat(513));
+    let fields = [
+        r#""ref":"a1b2""#,
+        r#""locator":"fatfish""#,
+        r#""ref":"a1b2","locator":"fat fish.rs""#,
+        r#""item":{"ref":"a1b2"}"#,
+        r#""item":{"locator":"...x"}"#,
+        r#""ref":"..""#,
+        r#""item":{"ref":"a1b2","locator":"fatfish"}"#,
+        r#""ref":"ünï","item":{"locator":"fatfish"}"#,
+        r#""item":{"ref":"a1b2","agent":"x"}"#,
+        r#""agent":"x""#,
+        r#""item":"a1b2""#,
+        r#""ref":7"#,
+        r#""ref":"""#,
+        r#""item":{"ref":""}"#,
+        r#""locator":"a/b""#,
+        r#""item":{"locator":"a\\b"}"#,
+        r#""locator":"..""#,
+        r#""ref":"a\u0000""#,
+        r#""ref":"a\u009f""#,
+        &format!(r#""ref":"{long_ref}""#),
+        &format!(r#""item":{{"locator":"{long_locator}"}}"#),
+    ];
+    let mut lines: Vec<String> = fields
+        .iter()
+        .map(|f| format!(r#"{{"v":1,"feeder":"git","text":"Fix the footer",{f}}}"#))
+        .chain(rejects.lines().map(str::to_owned))
+        .collect();
+    lines.extend(
+        [
+            r#"{"v":1,"feeder":"note","text":"Plain note"}"#,
+            r#"{"v":2,"feeder":"note","text":"Plain note"}"#,
+            r#"{"v":1,"feeder":"mail","text":"Plain note"}"#,
+            r#"{"v":1,"feeder":"note","text":""}"#,
+            r#"{"v":1,"feeder":"note"}"#,
+            r#"["v",1]"#,
+        ]
+        .map(str::to_owned),
+    );
+    let mut rejected = 0;
+    for line in &lines {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        let parsed = Line::parse(line.as_bytes());
+        rejected += usize::from(parsed.is_err());
+        assert_eq!(schema.is_valid(&value), parsed.is_ok(), "{line}");
+    }
+    assert_eq!(rejected, 28);
+}
+
+/// A refused ref, locator or item names its field the way the copy does, so
+/// the bin can print Ive's lines (BRA-188 v1.6 cases, plus the size caps).
+#[test]
+fn a_refused_field_is_named() {
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/bra188/ingest-reject.v1.expected.json"
+    ))
+    .unwrap();
+    let rejects = include_str!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl");
+    let issues = [
+        Issue::Control,
+        Issue::Dots,
+        Issue::Empty,
+        Issue::Dots,
+        Issue::Control,
+        Issue::Control,
+        Issue::Control,
+        Issue::Control,
+        Issue::Control,
+    ];
+    for ((line, case), issue) in rejects
+        .lines()
+        .zip(expected["cases"].as_array().unwrap())
+        .zip(issues)
+    {
+        let reject = Line::parse(line.as_bytes()).err().unwrap();
+        assert_eq!(reject.code, case["code"]);
+        assert_eq!(reject.field.map(|(name, _)| name), case["field"].as_str());
+        assert_eq!(reject.field.map(|(_, i)| i), Some(issue), "{line}");
+    }
+    let long = |field: &str| {
+        let line = format!(r#"{{"v":1,"feeder":"git","text":"x",{field}}}"#);
+        Line::parse(line.as_bytes()).err().unwrap()
+    };
+    let ref_201 = format!(r#""item":{{"ref":"{}","locator":"a/b"}}"#, "r".repeat(201));
+    let reject = long(&ref_201);
+    assert_eq!(
+        (reject.code, reject.field),
+        ("field_too_long", Some(("item.ref", Issue::TooLong)))
+    );
+    let locator = long(r#""ref":"","locator":"a\\b""#);
+    assert_eq!(locator.field, Some(("ref", Issue::Empty)));
+    let over = format!(r#""ref":"","locator":"{}""#, "l".repeat(513));
+    assert_eq!(long(&over).field, Some(("locator", Issue::TooLong)));
+    let path = long(r#""ref":"a1","locator":"a\\b""#);
+    assert_eq!(path.field, Some(("locator", Issue::Path)));
+    let note = Line::new(
+        Feeder::Note,
+        Zeroizing::new("x".into()),
+        None,
+        Some(&"l".repeat(513)),
+    );
+    assert_eq!(note.err().unwrap().field, Some(("locator", Issue::TooLong)));
+    assert_eq!(long(r#""ref":7"#), Reject::from("invalid_json"));
 }
