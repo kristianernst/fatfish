@@ -21,6 +21,9 @@ esac
 CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-none} \
   SDKROOT="$sdk" MACOSX_DEPLOYMENT_TARGET=14.0 \
   cargo rustc --locked --release --lib --crate-type staticlib
+# Where cargo just wrote the staticlib. A relative CARGO_TARGET_DIR is relative to the
+# repo root, which is cargo's cwd here (cd above), and the swiftc call below runs there too.
+staticlib="${CARGO_TARGET_DIR:-target}/release/libfatfish_spikes.a"
 mkdir -p "$app/Contents/MacOS"
 cp "$info" "$app/Contents/Info.plist"
 rm -f "$app/Contents/embedded.provisionprofile"
@@ -35,7 +38,7 @@ fi
 xcrun swiftc -sdk "$sdk" -target "$swift_target" -swift-version 5 \
   -module-cache-path target/swift-cache -parse-as-library -warnings-as-errors \
   -import-objc-header native/Probe.h native/Probe.swift native/Owner.swift \
-  target/release/libfatfish_spikes.a -framework AppKit -framework ScreenCaptureKit \
+  "$staticlib" -framework AppKit -framework ScreenCaptureKit \
   -framework Security -framework CoreFoundation -framework LocalAuthentication -framework IOKit -o "$app/Contents/MacOS/FatFishProbe"
 if [ -n "$profile" ]; then
   codesign --force --sign "$identity" --options runtime --timestamp=none \
