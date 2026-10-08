@@ -122,8 +122,8 @@ fn trailer(hidden: usize, more: bool) -> String {
 }
 
 /// A paragraph break after text without closing punctuation becomes `. `;
-/// every other run of whitespace and C0/DEL control characters becomes one
-/// space, and the ends are trimmed.
+/// every other run of whitespace and control characters (C0, DEL, C1) becomes
+/// one space, and the ends are trimmed.
 fn collapse(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut joined = String::with_capacity(text.len());
@@ -152,7 +152,7 @@ fn collapse(text: &str) -> String {
     let spaced: String = joined
         .chars()
         .map(|c| match c {
-            '\0'..='\x1f' | '\x7f' => ' ',
+            '\0'..='\x1f' | '\x7f'..='\u{9f}' => ' ',
             c => c,
         })
         .collect();
@@ -215,6 +215,10 @@ mod tests {
         assert_eq!(collapse("Done.\n \n\n  next"), "Done. next");
         assert_eq!(collapse("a \t\n\t\n b"), "a. b");
         assert_eq!(collapse("one\ntwo\x1b[31m\x7f end "), "one two [31m end");
+        assert_eq!(
+            collapse("a\u{80}b\u{9b}31m\u{9f}c\u{a0}d"),
+            "a b 31m c\u{a0}d"
+        );
         assert_eq!(collapse("list:\n\n- x"), "list: - x");
     }
 
