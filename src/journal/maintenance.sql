@@ -9,4 +9,4 @@ CREATE TABLE journal_maintenance (
     cleanup_pending INTEGER NOT NULL CHECK(cleanup_pending IN (0,1))
 ) STRICT;
 INSERT INTO journal_maintenance VALUES(1,0);
-UPDATE schema_meta SET value='2' WHERE key='schema_version';
+UPDATE schema_meta SET value='3' WHERE key='schema_version';

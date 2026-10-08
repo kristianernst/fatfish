@@ -55,7 +55,15 @@ impl Journal {
         limit: usize,
     ) -> Result<Vec<Record>, String> {
         let query = keyword_query(query)?;
-        let rows=Zeroizing::new(self.db.query("SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?4 AND e.expires_at_utc>?4 ORDER BY o.device_sequence DESC LIMIT ?3", &[Param::Text(&query),Param::Text(workspace.as_str()),Param::Integer(read_limit(limit)?),Param::Text(&canonical(&now_utc())?)])?);
+        let rows = Zeroizing::new(self.db.query(
+            SEARCH_SQL,
+            &[
+                Param::Text(&query),
+                Param::Text(workspace.as_str()),
+                Param::Integer(read_limit(limit)?),
+                Param::Text(&canonical(&now_utc())?),
+            ],
+        )?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
             .collect()
@@ -68,7 +76,14 @@ impl Journal {
         let id = envelope.0["observation_id"]
             .as_str()
             .ok_or("journal_envelope_invalid")?;
-        let mut rows=Zeroizing::new(self.db.query("SELECT p.modality,p.data FROM observation_payloads r JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3", &[Param::Text(id),Param::Text(workspace.as_str()),Param::Text(&canonical(&now_utc())?)])?);
+        let mut rows = Zeroizing::new(self.db.query(
+            READ_RECORD_SQL,
+            &[
+                Param::Text(id),
+                Param::Text(workspace.as_str()),
+                Param::Text(&canonical(&now_utc())?),
+            ],
+        )?);
         let historical = |kind: &str| {
             if envelope.0["representations"]
                 .as_array()
@@ -139,6 +154,8 @@ impl Journal {
         });
         self.outcomes.extend(cancelled);
         self.check_fault("delete")?;
+        // The pre-upgrade copy holds what is about to go; none outlives a forget.
+        drop_pre_upgrade_copy(&self.directory, None)?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         transaction(&self.db, || {
             self.db.execute(
@@ -159,7 +176,9 @@ impl Journal {
     }
 
     pub fn expire(&mut self, now: &str) -> Result<(), String> {
-        let result = self.expire_inner(now);
+        let result = self
+            .expire_inner(now)
+            .and(drop_pre_upgrade_copy(&self.directory, Some(now)));
         self.maintenance_failed = result.is_err();
         result
     }
@@ -228,6 +247,13 @@ impl Journal {
         Ok(())
     }
 }
+
+// CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive, every other
+// table is a keyed lookup. The planner's own order scanned the workspace first. Plans pinned by
+// journal::tests::plans.
+pub(super) const SEARCH_SQL: &str = "SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?4 AND e.expires_at_utc>?4 ORDER BY o.device_sequence DESC LIMIT ?3";
+// This observation's refs drive and payloads are looked up by key, never scanned by workspace.
+pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
 
 fn read_limit(limit: usize) -> Result<i64, String> {
     if (1..=100).contains(&limit) {

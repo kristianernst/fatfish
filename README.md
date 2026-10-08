@@ -1,6 +1,6 @@
 # fatfish
 
-Private, Rust-first, single-person work capturer. Text and optional images are first-class evidence. Memory interpretation, model inference, synchronization, company sharing, and autonomous action are outside this milestone.
+Local, Rust-first, single-person work capturer. Text and optional images are first-class evidence. Memory interpretation, model inference, synchronization, company sharing, and autonomous action are outside this milestone.
 
 **Software on main:** M1.1 policy, M1.2 encrypted journal, M1.3 native text through one-app live AX. Capture stays synthetic and default-deny. No real-work recording. The operator `live_ax` class, physical lifecycle, and personal-session authorization stay NOT_RUN.
 

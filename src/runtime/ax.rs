@@ -74,7 +74,9 @@ impl AxTarget {
                 process_instance_id: process_instance_id.clone(),
                 window_token: window_token.clone(),
             }),
-            SourceIdentity::Browser { .. } | SourceIdentity::Editor { .. } => None,
+            SourceIdentity::Browser { .. }
+            | SourceIdentity::Editor { .. }
+            | SourceIdentity::Agent { .. } => None,
         }
     }
 

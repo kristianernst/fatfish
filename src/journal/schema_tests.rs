@@ -2,7 +2,7 @@ use super::*;
 use crate::policy::epoch::{Epochs, PolicyEpoch, SessionEpoch, SourceEpoch};
 use crate::policy::identity::{EditorResource, Origin};
 use crate::policy::ids::{
-    BootId, DeviceId, GrantId, RetentionClass, SourceId, SubmissionId, WorkspaceId,
+    BootId, DeviceId, Feeder, GrantId, RetentionClass, SourceId, SubmissionId, WorkspaceId,
 };
 use crate::runtime::adapter::approved_text;
 use crate::runtime::sink::{SYNTHETIC_BOOT, SYNTHETIC_DEVICE};
@@ -69,6 +69,7 @@ fn frozen_examples_validate_and_derive_the_submit_shape() {
         persisted(),
         paired(),
         serde_json::from_str(include_str!("../../examples/m12/observation-image.json")).unwrap(),
+        serde_json::from_str(include_str!("../../examples/m12/observation-agent.json")).unwrap(),
     ] {
         assert_eq!(validate_envelope(&value), Ok(()));
         let submit = submitted(value);
@@ -468,6 +469,48 @@ fn runtime_projection_copies_native_provenance_and_rejects_missing_adapter_metad
         ax["representations"][0]["editable_state"],
         "draft_unsubmitted"
     );
+}
+
+#[test]
+fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
+    let mut submission = runtime_submission();
+    submission.identity = SourceIdentity::Agent {
+        feeder: Feeder::Note,
+    };
+    let value = from_runtime(&submission).unwrap();
+    assert_eq!(validate_submitted(&value), Ok(()));
+    assert_eq!(
+        value["source"],
+        json!({"source_id": submission.source.as_str(), "kind": "agent",
+            "identity_method": "agent_feeder", "agent": {"feeder": "note"},
+            "approved_label": null, "approved_locator": null})
+    );
+    assert_eq!(value["representations"][0]["extent"], "explicit_document");
+    for (field, bad) in [
+        ("application", json!({"bundle_id": "b"})),
+        ("source_token", json!("w1")),
+        ("agent", json!({"feeder": "shell"})),
+        ("identity_method", json!("native_process_window")),
+    ] {
+        let mut wrong = value.clone();
+        wrong["source"][field] = bad;
+        assert!(validate_submitted(&wrong).is_err(), "{field}");
+    }
+    let mut native = from_runtime(&runtime_submission()).unwrap();
+    native["source"]["agent"] = json!({"feeder": "git"});
+    assert!(validate_submitted(&native).is_err());
+    let source = native["source"].as_object_mut().unwrap();
+    source.remove("agent");
+    source.remove("application");
+    assert!(validate_submitted(&native).is_err());
+    submission.projection_version = AX_TEXT_PROJECTION;
+    let ax = from_runtime(&submission);
+    assert_eq!(ax, Err("runtime_projection_unsupported"));
+    let mut image: Value =
+        serde_json::from_str(include_str!("../../examples/m12/observation-image.json")).unwrap();
+    assert_eq!(validate_envelope(&image), Ok(()));
+    image["source"] = value["source"].clone();
+    assert_eq!(validate_envelope(&image), Err("agent_text_only"));
 }
 
 #[test]

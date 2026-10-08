@@ -71,7 +71,8 @@ them.
 
 A grant names a selector, a workspace, and what it permits. Both capabilities default to
 off: absent `text` is no text, absent `images` is no images. A deny names a selector and
-nothing else, because a deny that can be argued with is not a deny.
+nothing else, because a deny that can be argued with is not a deny. The `agent_feeder`
+selector names an allowlisted agent-workspace feeder (`git` or `note`); it is not native capture.
 
 Path rules compare case in the direction that denies more. A deny matches either spelling of
 a case-varying path, because a case-insensitive volume opens `/atlas/PRIVATE/secret` and
@@ -90,7 +91,7 @@ caps in that file are authoritative and tested against; the grant block is not.
 | `unsupported_version` | `schema_version` is read before the document is parsed, so a future vocabulary is refused as a version rather than misread as a malformed version 1 |
 | `malformed` | not JSON, missing a required field, carrying a field this build does not know, or carrying a value that does not parse at all — an unusable origin, a workspace label outside its pattern. The parser's own message is discarded: it can quote the value it rejected |
 | `duplicate_grant_id` | `authorization.grant_ids` would stop identifying which rule applied |
-| `invalid_rule` | a selector that parses but policy cannot compare: an unbounded identifier, or a path prefix that is relative or contains a traversal segment |
+| `invalid_rule` | a selector that parses but policy cannot compare: an unbounded identifier, or a path prefix that is relative or contains a traversal segment. Also reviewed images on an `agent_feeder` grant: agent feeders are text only |
 | `grants_hard_exclusion` | a grant naming a built-in exclusion. The exclusion wins, and the document does not activate |
 | `automatic_visual_unavailable` | automatic visuals on a browser or editor selector. M1 does not ship them (§10.5), and silently downgrading the grant to reviewed would be a different permission than the owner wrote |
 
@@ -116,8 +117,8 @@ Evaluation follows §5.2 in order, and the first stop wins: global stop and sess
 built-in exclusions, workspace assignment, identity validity, explicit deny rules, explicit
 allow rules, then modality restrictions. The OS permission checked at the global stop is the
 one the adapter uses for that request: Accessibility for native text, Screen Recording for
-any image. Browser and editor text do not require Accessibility; those adapters do not read
-through AX. Where several grants match, the most restrictive
+any image. Browser, editor and agent-feeder text do not require Accessibility; those adapters
+do not read through AX. Where several grants match, the most restrictive
 applicable result wins — capabilities are intersected, never unioned — and every grant that
 had to permit the read is named on the ticket, because `authorization.grant_ids` is an
 array. Grants that disagree about the workspace suppress the capture instead of picking one.
