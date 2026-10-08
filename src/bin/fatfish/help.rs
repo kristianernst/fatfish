@@ -23,6 +23,7 @@ Options for every command
   --wait SECS   Wait up to SECS for a busy journal,
                 0 to 60 (default 5)
   -h, --help    Show help for fatfish or a command
+  -V, --version Show which release is running
 
 Output: text on a terminal, JSON when piped or with
 --json. context always prints markdown.
