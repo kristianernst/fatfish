@@ -72,6 +72,8 @@ pub struct Journal {
     /// Whether a pre-upgrade copy was there when this handle took the writer lock, then at its
     /// last `pre_upgrade_copy_dropped`.
     copy_seen: bool,
+    /// Inside `begin_batch`..`commit_batch`: items commit as savepoints.
+    batch: bool,
     #[cfg(test)]
     fault: Option<Fault>,
 }
@@ -268,6 +270,7 @@ impl Journal {
             write_failed: 0,
             clock,
             copy_seen: false,
+            batch: false,
             #[cfg(test)]
             fault: None,
         }

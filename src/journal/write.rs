@@ -6,23 +6,64 @@ impl Journal {
         submission: &JournalSubmission,
         live: Live<'_>,
     ) -> Result<Outcome, CommitError> {
-        self.expire(&self.now())?;
-        self.ensure_capacity(self.new_payload_bytes(submission)?)?;
-        self.db.execute("BEGIN IMMEDIATE", &[])?;
+        // In a batch, `begin_batch` already expired and reserved capacity for every item.
+        let (begin, commit) = if self.batch {
+            ("SAVEPOINT item", "RELEASE item")
+        } else {
+            self.expire(&self.now())?;
+            self.ensure_capacity(self.new_payload_bytes(submission)?)?;
+            ("BEGIN IMMEDIATE", "COMMIT")
+        };
+        self.db.execute(begin, &[])?;
         let result = self.write_observation(submission, live);
         match result {
-            Ok(value) => match self.db.execute("COMMIT", &[]) {
+            Ok(value) => match self.db.execute(commit, &[]) {
                 Ok(()) => Ok(value),
                 Err(_) => {
-                    let _ = self.db.execute("ROLLBACK", &[]);
+                    self.rollback_item();
                     Err(CommitError::Storage)
                 }
             },
             Err(error) => {
-                let _ = self.db.execute("ROLLBACK", &[]);
+                self.rollback_item();
                 Err(error)
             }
         }
+    }
+
+    /// Undoes only this item: its savepoint in a batch, else its transaction.
+    fn rollback_item(&self) {
+        if self.batch {
+            let _ = self.db.execute("ROLLBACK TO item", &[]);
+            let _ = self.db.execute("RELEASE item", &[]);
+        } else {
+            let _ = self.db.execute("ROLLBACK", &[]);
+        }
+    }
+
+    /// Opens one write transaction for a batch; `incoming` (its input size) sizes the one
+    /// capacity check for all of it. Until `commit_batch`, each item commits as a savepoint
+    /// inside it, so a failed item rolls back alone and nothing of the batch is durable
+    /// before its one COMMIT.
+    pub fn begin_batch(&mut self, incoming: u64) -> Result<(), String> {
+        self.expire(&self.now())?;
+        self.ensure_capacity(incoming)?;
+        self.db.execute("BEGIN IMMEDIATE", &[])?;
+        self.batch = true;
+        Ok(())
+    }
+
+    /// Commits the batch. On failure none of it is stored.
+    pub fn commit_batch(&mut self) -> Result<(), String> {
+        self.batch = false;
+        let result = self
+            .check_fault("batch_commit")
+            .and_then(|()| self.db.execute("COMMIT", &[]));
+        if result.is_err() {
+            let _ = self.db.execute("ROLLBACK", &[]);
+        }
+        self.flush_gaps();
+        result
     }
 
     fn write_observation(
@@ -283,7 +324,8 @@ impl Journal {
 
     pub(super) fn flush_gaps(&mut self) {
         let now = Instant::now();
-        if self.pending_gaps.is_empty() || now < self.next_gap_flush {
+        // Gaps flush in their own transaction, after the batch commits.
+        if self.batch || self.pending_gaps.is_empty() || now < self.next_gap_flush {
             return;
         }
         // Rate-limit failed checks too. Diagnostics never spend the control reserve.
