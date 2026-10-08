@@ -338,9 +338,10 @@ fn status_first_run_and_a_stuck_marker() {
     for name in ["journal.upgrade-pending", "journal.rekey-pending"] {
         let marker = home.paths.journal.join(name);
         fs::File::create(&marker).unwrap();
+        // The journal's own directory is canonical (macOS /var -> /private/var).
         assert_eq!(
             engine.status().unwrap().upgrade_marker,
-            Some(marker.clone())
+            Some(fs::canonicalize(&marker).unwrap())
         );
         fs::remove_file(&marker).unwrap();
     }
