@@ -26,6 +26,7 @@ const DEFINES: &[(&str, Option<&str>)] = &[
 fn main() {
     println!("cargo:rerun-if-changed={AMALGAMATION}");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER");
     let bytes = std::fs::read(AMALGAMATION).expect("BLOCKED: vendored SQLCipher missing");
     let digest: String = Sha256::digest(&bytes)
         .iter()
@@ -52,5 +53,19 @@ fn main() {
             build.include(std::env::var("DEP_OPENSSL_INCLUDE").expect("BLOCKED: vendored OpenSSL"));
         }
     }
-    build.compile("fatfish_sqlcipher");
+    if !clippy_check() {
+        build.compile("fatfish_sqlcipher");
+    }
+}
+
+/// True when this run belongs to `cargo clippy`. Cargo hashes
+/// RUSTC_WORKSPACE_WRAPPER (clippy-driver) into the metadata of every
+/// workspace-member unit, this build script's run included, so clippy gets its
+/// own OUT_DIR and would compile the amalgamation a second time. That run only
+/// feeds check-mode rustc, which never links, so the archive is skipped there.
+/// Build and test runs have no wrapper and still compile and link it (BRA-213).
+fn clippy_check() -> bool {
+    std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|wrapper| {
+        std::path::Path::new(&wrapper).file_stem() == Some("clippy-driver".as_ref())
+    })
 }
