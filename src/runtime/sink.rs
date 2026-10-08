@@ -56,14 +56,16 @@ pub struct Item {
 }
 
 impl Item {
-    /// Over a cap is refused, never truncated. A locator is a basename only.
+    /// Over a cap is refused, never truncated. Neither may be empty or hold a
+    /// control character (C0, DEL, C1); a locator is a basename only.
     pub fn new(reference: Option<&str>, locator: Option<&str>) -> Result<Self, &'static str> {
         let over = |value: Option<&str>, cap| value.is_some_and(|v| v.len() > cap);
         if over(reference, 200) || over(locator, 512) {
             return Err("field_too_long");
         }
-        if reference.is_some_and(str::is_empty)
-            || locator.is_some_and(|l| l.is_empty() || l.contains(['/', '\\']))
+        let bad = |v: &str| v.is_empty() || v.contains(char::is_control);
+        if reference.is_some_and(bad)
+            || locator.is_some_and(|l| bad(l) || l.contains(['/', '\\']) || l == "." || l == "..")
         {
             return Err("field_invalid");
         }

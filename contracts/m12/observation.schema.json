@@ -286,13 +286,20 @@
         "ref": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 200
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
         },
         "locator": {
           "type": "string",
           "minLength": 1,
           "maxLength": 512,
-          "pattern": "^[^/\\\\]+$"
+          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          }
         }
       }
     },

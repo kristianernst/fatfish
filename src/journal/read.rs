@@ -264,9 +264,13 @@ fn filter_params(filter: &Filter) -> Result<(String, String), String> {
 }
 
 /// At most `max` bytes: longer text is cut on a UTF-8 boundary and ends in ASCII "...".
+/// Under 3 bytes there is room for dots only.
 pub fn snippet(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
+    }
+    if max < 3 {
+        return ".".repeat(max);
     }
     let mut end = max.saturating_sub(3);
     while !text.is_char_boundary(end) {

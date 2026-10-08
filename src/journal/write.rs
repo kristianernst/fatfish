@@ -224,17 +224,13 @@ impl Journal {
     /// A keyed UUIDv8 for a feeder's ref: the same ref sent again dedupes as
     /// `Superseded`, and the id alone reveals nothing about the ref.
     pub fn ref_submission_id(&self, feeder: Feeder, reference: &str) -> SubmissionId {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(self.digest_key.as_ref())
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(self.submission_key.as_ref())
             .expect("fixed HMAC key");
         let feeder = match feeder {
             Feeder::Git => "git",
             Feeder::Note => "note",
         };
-        for part in [
-            b"fatfish/agents/submission/v1",
-            feeder.as_bytes(),
-            reference.as_bytes(),
-        ] {
+        for part in [feeder.as_bytes(), reference.as_bytes()] {
             mac.update(&(part.len() as u64).to_be_bytes());
             mac.update(part);
         }

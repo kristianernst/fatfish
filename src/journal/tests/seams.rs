@@ -87,6 +87,27 @@ fn a_ref_dedupes_and_its_item_is_display_only() {
     assert_ne!(id, rt.sink().ref_submission_id(Feeder::Note, "refcanary7"));
     assert_ne!(id, rt.sink().ref_submission_id(Feeder::Git, "refcanary8"));
     assert_eq!(&id.as_str()[14..15], "8");
+    // Keyed by its own subkey, never the payload-digest one.
+    let mac = |key: &[u8], parts: &[&[u8]]| {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap();
+        parts.iter().for_each(|part| mac.update(part));
+        mac.finalize().into_bytes()
+    };
+    let subkey = mac(f.key.as_ref(), &[b"fatfish/agents/submission/v1"]);
+    let tag = mac(
+        &subkey,
+        &[
+            &3u64.to_be_bytes(),
+            b"git",
+            &10u64.to_be_bytes(),
+            b"refcanary7",
+        ],
+    );
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&tag[..16]);
+    (uuid[6], uuid[8]) = ((uuid[6] & 0x0f) | 0x80, (uuid[8] & 0x3f) | 0x80);
+    let hex: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(id.as_str().replace('-', ""), hex);
     let item = Item::new(Some("refcanary7"), Some("fatfish")).unwrap();
     for _ in 0..2 {
         assert!(ingest(&mut rt, Feeder::Git, Some(id.clone()), item.clone()));
@@ -127,15 +148,33 @@ fn item_caps_are_bytes_and_a_locator_is_a_basename() {
         Item::new(None, Some(&"b".repeat(513))),
         Err("field_too_long")
     );
-    assert_eq!(Item::new(Some(""), None), Err("field_invalid"));
-    for locator in ["", "example/fatfish", "a\\b"] {
+    let controls = [
+        "a\0b", "a\nb", "a\x1bb", "a\x01b", "a\x7fb", "a\u{85}b", "a\u{9f}b",
+    ];
+    for reference in [""].iter().chain(&controls) {
+        assert_eq!(Item::new(Some(reference), None), Err("field_invalid"));
+    }
+    for locator in ["", ".", "..", "example/fatfish", "a\\b"]
+        .iter()
+        .chain(&controls)
+    {
         assert_eq!(Item::new(None, Some(locator)), Err("field_invalid"));
+    }
+    for fine in ["...", ".fatfish", "a b", "fatfish\u{a0}"] {
+        assert!(Item::new(Some(fine), Some(fine)).is_ok());
     }
     let mut envelope: Value =
         serde_json::from_str(include_str!("../../../examples/m12/observation-agent.json")).unwrap();
     for (item, valid) in [
         (json!({"ref": "a", "locator": "fatfish"}), true),
         (json!({"ref": "a", "locator": "example/fatfish"}), false),
+        (json!({"ref": "a", "locator": ".."}), false),
+        (json!({"ref": "a", "locator": "."}), false),
+        (json!({"ref": "a", "locator": "..."}), true),
+        (json!({"ref": "a", "locator": "a\u{85}b"}), false),
+        (json!({"ref": "a\nb", "locator": "fatfish"}), false),
+        (json!({"ref": "a\u{7f}b"}), false),
+        (json!({"ref": "a\u{a0}b"}), true),
         (json!({"ref": "a", "agent": "ryan"}), false),
         (json!({}), false),
     ] {
@@ -178,4 +217,7 @@ fn snippet_cuts_on_a_utf8_boundary_with_ascii_dots() {
     assert_eq!(snippet("abcdefgh", 6), "abc...");
     assert_eq!(snippet("aéééé", 5), "a...");
     assert_eq!(snippet("aéééé", 6), "aé...");
+    for max in 0..=3 {
+        assert_eq!(snippet("abcdefgh", max), ".".repeat(max));
+    }
 }

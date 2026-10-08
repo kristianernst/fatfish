@@ -211,13 +211,17 @@ Before the first step of any store upgrade (key form or schema) changes the file
 writer, under the writer lock, writes `journal.pre-upgrade.db` beside it: a byte-identical,
 verified copy (same key, same directory, 0600). It is written once and never overwritten
 while it is within its 7 days; an expired copy that `expire` has not removed yet is
-replaced, so the upgrade still gets a restore point. It counts toward the store quota while it exists. If the free space
+replaced by renaming a verified `.partial` over it, never deleted first, so the upgrade
+still gets a restore point. Once the copy is in place the writer durably creates
+`journal.upgrade-pending` and removes it only after the last step is verified. While it or
+`journal.rekey-pending` exists the store may already differ from the copy, so the copy is
+neither replaced nor expired, however old. It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
 old key form and format.
 
 - **Expiry.** `expire` deletes the copy 7 days after it was written, judged by the file's
-  mtime. Items in the copy can therefore outlive their own expiry by up to 7 days.
+  mtime, unless an upgrade is still pending. Items in the copy can therefore outlive their own expiry by up to 7 days.
 - **Forget.** Any `forget` deletes the copy before it deletes rows, and fails with
   `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the

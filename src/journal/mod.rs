@@ -59,6 +59,7 @@ pub struct Journal {
     directory: PathBuf,
     _lock: WriterLock,
     digest_key: Zeroizing<[u8; 32]>,
+    submission_key: Zeroizing<[u8; 32]>,
     owner_principal_id: String,
     pending: BTreeMap<SubmissionId, JournalSubmission>,
     outcomes: VecDeque<(SubmissionId, Outcome)>,
@@ -194,12 +195,14 @@ impl Journal {
             owner
         };
         runtime::stored_pause(&db)?;
-        let digest_key = derive_key(key);
+        let digest_key = derive_key(key, b"fatfish/journal/payload-digest/v1");
+        let submission_key = derive_key(key, b"fatfish/agents/submission/v1");
         let mut journal = Self {
             db,
             directory,
             _lock: lock,
             digest_key,
+            submission_key,
             owner_principal_id,
             pending: BTreeMap::new(),
             outcomes: VecDeque::new(),
@@ -518,10 +521,11 @@ fn refuse_plaintext_journal(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn derive_key(key: &[u8]) -> Zeroizing<[u8; 32]> {
+/// One HMAC subkey per purpose, so no keyed value can stand in for another.
+fn derive_key(key: &[u8], purpose: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut mac =
         <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(b"fatfish/journal/payload-digest/v1");
+    mac.update(purpose);
     Zeroizing::new(mac.finalize().into_bytes().into())
 }
 
@@ -605,6 +609,7 @@ fn upgrade_store(
     version: &Cell,
     now: &str,
 ) -> Result<Connection, String> {
+    let marker = path.with_extension("upgrade-pending");
     let from = SCHEMA_STEPS
         .iter()
         .position(|(from, _)| *version == Cell::Text((*from).into()));
@@ -615,10 +620,9 @@ fn upgrade_store(
             return Err("journal_migration_failed".into());
         }
         drop(db);
-        keep_pre_upgrade_copy(path, now).map_err(|error| match error.kind() {
-            std::io::ErrorKind::StorageFull => "journal_upgrade_needs_space",
-            _ => "journal_migration_failed",
-        })?;
+        keep_pre_upgrade_copy(path, now)?;
+        // From here the store may differ from its copy, which must then stay.
+        create_durably(&marker, None).map_err(|_| "journal_migration_failed")?;
         #[cfg(test)]
         tests::rekey::crash_point("copied");
         db = cipher.open(path, key, false)?;
@@ -627,7 +631,12 @@ fn upgrade_store(
     for (_, step) in &SCHEMA_STEPS[from.unwrap_or(SCHEMA_STEPS.len())..] {
         step(&db)?;
     }
-    Ok(db)
+    match fs::remove_file(&marker) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err("journal_migration_failed".into())
+        }
+        _ => Ok(db),
+    }
 }
 
 /// Passphrase form to raw-key form. The pending marker makes a crash after the
@@ -673,24 +682,27 @@ fn checkpoint(db: &Connection) -> Result<bool, String> {
     Ok(rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0)))
 }
 
-/// The restore point for every store upgrade: written once under the writer
-/// lock, verified byte-identical, never overwritten while it is within its
-/// window (journal-handoff.md).
-fn keep_pre_upgrade_copy(path: &Path, now: &str) -> std::io::Result<()> {
+/// The restore point for every store upgrade: written under the writer lock
+/// and verified byte-identical (journal-handoff.md). It is replaced only once
+/// expired and while no upgrade is under way, by renaming over it.
+fn keep_pre_upgrade_copy(path: &Path, now: &str) -> Result<(), String> {
     let copy = path.with_extension("pre-upgrade.db");
     let directory = path.parent().unwrap_or(path);
-    // An expired copy goes, so this upgrade still gets a restore point. So does
-    // a `.partial` from a crash mid-copy, which the space check must not count.
-    drop_pre_upgrade_copy(directory, Some(now)).map_err(std::io::Error::other)?;
-    if fs::symlink_metadata(&copy).is_ok() {
+    // A crash mid-copy leaves a `.partial`; the space check must not count it.
+    let partial = path.with_extension("pre-upgrade.db.partial");
+    remove_durably(directory, [partial.clone()])?;
+    if fs::symlink_metadata(&copy).is_ok() && (upgrading(directory) || !copy_expired(&copy, now)?) {
         return Ok(());
     }
-    let partial = path.with_extension("pre-upgrade.db.partial");
-    let free = free_bytes(directory).map_err(|_| std::io::ErrorKind::Other)?;
+    let failed = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::StorageFull => "journal_upgrade_needs_space",
+        _ => "journal_migration_failed",
+    };
+    let free = free_bytes(directory).map_err(|_| "journal_migration_failed")?;
     #[cfg(test)]
     let free = tests::rekey::simulated_free(free, directory);
-    if free < FREE_RESERVE.saturating_add(fs::metadata(path)?.len()) {
-        return Err(std::io::ErrorKind::StorageFull.into());
+    if free < FREE_RESERVE.saturating_add(fs::metadata(path).map_err(failed)?.len()) {
+        return Err("journal_upgrade_needs_space".into());
     }
     let written = create_durably(&partial, Some(path)).and_then(|()| {
         #[cfg(test)]
@@ -705,10 +717,11 @@ fn keep_pre_upgrade_copy(path: &Path, now: &str) -> std::io::Result<()> {
     });
     if let Err(error) = written {
         let _ = fs::remove_file(&partial);
-        return Err(error);
+        return Err(failed(error).into());
     }
-    fs::rename(&partial, &copy)?;
-    File::open(directory)?.sync_all()
+    fs::rename(&partial, &copy)
+        .and_then(|()| File::open(directory)?.sync_all())
+        .map_err(|error| failed(error).into())
 }
 
 fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
@@ -730,20 +743,41 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
 }
 
 /// Dropped `PRE_UPGRADE_COPY_DAYS` after it was written (mtime), or by any forget; a leftover
-/// `.partial` always goes. The unlinks count only once the directory is synced.
+/// `.partial` always goes. Mid-upgrade the copy may be the only restore point, so
+/// it never expires then.
 fn drop_pre_upgrade_copy(directory: &Path, now: Option<&str>) -> Result<(), String> {
     let copy = directory.join("journal.pre-upgrade.db");
-    let mut doomed = vec![directory.join("journal.pre-upgrade.db.partial")];
-    if let Ok(written) = fs::symlink_metadata(&copy).and_then(|m| m.modified()) {
-        match now {
-            Some(now)
-                if expiry(&format_utc(written.into()), PRE_UPGRADE_COPY_DAYS)?
-                    > canonical(now)? => {}
-            _ => doomed.push(copy),
+    let partial = directory.join("journal.pre-upgrade.db.partial");
+    let doomed = match now {
+        Some(now) if upgrading(directory) || !copy_expired(&copy, now)? => vec![partial],
+        _ => vec![partial, copy],
+    };
+    remove_durably(directory, doomed)
+}
+
+fn copy_expired(copy: &Path, now: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(copy).and_then(|m| m.modified()) {
+        Ok(written) => {
+            Ok(expiry(&format_utc(written.into()), PRE_UPGRADE_COPY_DAYS)? <= canonical(now)?)
         }
+        Err(_) => Ok(false),
     }
+}
+
+/// An upgrade started and has not finished verifying.
+fn upgrading(directory: &Path) -> bool {
+    ["journal.upgrade-pending", "journal.rekey-pending"]
+        .iter()
+        .any(|marker| fs::symlink_metadata(directory.join(marker)).is_ok())
+}
+
+/// The unlinks count only once the directory is synced.
+fn remove_durably(
+    directory: &Path,
+    files: impl IntoIterator<Item = PathBuf>,
+) -> Result<(), String> {
     let mut removed = false;
-    for file in doomed {
+    for file in files {
         match fs::remove_file(file) {
             Ok(()) => removed = true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
