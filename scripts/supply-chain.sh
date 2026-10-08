@@ -14,6 +14,7 @@
 #
 # Tool lookup (cargo-deny, cargo-audit), first hit wins:
 #   $FATFISH_CARGO_TOOLS, then ~/.cargo/bin, then PATH.
+# A relative FATFISH_CARGO_TOOLS is taken from the directory you run in.
 # There is no built-in tools dir; set FATFISH_CARGO_TOOLS for one.
 # `cargo` itself is rustup's (~/.cargo/bin first in PATH); a cargo in
 # $FATFISH_CARGO_TOOLS is never used. The tools run by absolute path, so
@@ -22,15 +23,24 @@
 # Exit: 0 clean (warnings allowed, e.g. duplicates); non-zero on any
 # advisory, license, source or ban error, or if cargo-deny is missing.
 set -eu
+
+# Resolve a relative FATFISH_CARGO_TOOLS from the caller's cwd, before the cd.
+tools_dir="${FATFISH_CARGO_TOOLS:-}"
+case "$tools_dir" in
+  "" | /*) ;;
+  *) tools_dir="$PWD/$tools_dir" ;;
+esac
 cd "$(dirname "$0")/.."
 
 # rustup's cargo must win over an older distro cargo (see CONTRIBUTING).
 PATH="$HOME/.cargo/bin:$PATH"
 export PATH
-CARGO="$(command -v cargo || true)"
-export CARGO
+# No cargo found: leave CARGO alone rather than export it empty.
+if cargo_bin="$(command -v cargo)"; then
+  CARGO="$cargo_bin"
+  export CARGO
+fi
 
-tools_dir="${FATFISH_CARGO_TOOLS:-}"
 if [ -n "$tools_dir" ] && [ ! -d "$tools_dir" ]; then
   echo "WARNING: supply-chain: FATFISH_CARGO_TOOLS=$tools_dir is not a directory; ignored." >&2
   tools_dir=
