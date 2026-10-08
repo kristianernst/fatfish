@@ -113,7 +113,7 @@
         const since = (t, now) => sameDay(t, now) ? t.slice(11, 16) : date(t);
         const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
-        const label = text => `<div class="section-label"><p class="section-label-label">${text}</p></div>`;
+        const label = text => `<div class="section-label"><p class="section-label-label">${esc(text)}</p></div>`;
 
         const header = (title, captions, more, error) => `
             <div class="status-header${error ? " is-error" : ""}">

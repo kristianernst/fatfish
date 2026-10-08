@@ -20,7 +20,7 @@
             flex-direction: column;
             gap: var(--space-4);
             width: 1280px;
-            margin: 24px;
+            margin: var(--space-5);
         }
 
         .install-plate p {
@@ -40,8 +40,8 @@
             box-sizing: border-box;
             display: flex;
             flex-direction: column;
-            gap: 72px;
-            padding: 32px 80px 80px;
+            gap: var(--space-8);
+            padding: var(--space-5) var(--space-8) var(--space-8);
             overflow: hidden;
             border: 1px solid var(--color-border-subtle);
             border-radius: var(--radius-widget);
@@ -57,14 +57,14 @@
         .install-hero-row {
             display: flex;
             align-items: flex-start;
-            gap: 64px;
+            gap: var(--space-8);
         }
 
         .install-hero {
             display: flex;
             flex: 1 0 0;
             flex-direction: column;
-            gap: 28px;
+            gap: var(--space-5);
             min-width: 0;
         }
 
@@ -86,14 +86,14 @@
         .install-download {
             display: flex;
             flex-direction: column;
-            gap: 10px;
+            gap: var(--space-2);
             color: var(--color-text-secondary);
             font-size: var(--type-info-quiet-size);
             line-height: var(--type-info-quiet-leading);
         }
 
         .install-download {
-            gap: 6px;
+            gap: var(--space-1);
         }
 
         .install-command-label {
@@ -105,7 +105,7 @@
             display: flex;
             align-items: center;
             gap: var(--space-3);
-            padding: 6px 6px 6px 24px;
+            padding: var(--space-2) var(--space-2) var(--space-2) var(--space-5);
             border: 1px solid var(--color-border-subtle);
             border-radius: var(--radius-pill);
             background: var(--color-bg-elevated);
@@ -123,9 +123,9 @@
             flex: none;
             align-items: center;
             justify-content: center;
-            gap: 6px;
+            gap: var(--space-2);
             height: 40px;
-            padding: 0 18px 0 14px;
+            padding: 0 var(--space-4);
             border: 0;
             border-radius: var(--radius-widget);
             background: var(--color-accent-control);
@@ -138,7 +138,7 @@
             display: flex;
             flex-wrap: wrap;
             align-items: center;
-            gap: 2px 6px;
+            gap: var(--space-1) var(--space-2);
         }
 
         .install-quiet a {
@@ -148,7 +148,16 @@
         .install-copy:focus-visible,
         .install-quiet a:focus-visible {
             outline: 2px solid var(--color-accent-control);
-            outline-offset: 2px;
+            outline-offset: var(--space-1);
+        }
+
+        .install-code code::selection {
+            background: var(--color-border-strong);
+            color: var(--color-text-primary);
+        }
+
+        .install-copy-status:empty {
+            display: none;
         }
 
         .install-sha {
@@ -159,7 +168,7 @@
             display: flex;
             flex: none;
             flex-direction: column;
-            gap: 24px;
+            gap: var(--space-5);
             width: 456px;
         }
 
@@ -180,8 +189,8 @@
 
         @container (max-width: 600px) {
             .install-page {
-                gap: 40px;
-                padding: 24px 24px 32px;
+                gap: var(--space-5);
+                padding: var(--space-5);
             }
 
             .install-hero-row {
@@ -197,8 +206,8 @@
             .install-code {
                 flex-direction: column;
                 align-items: stretch;
-                gap: 14px;
-                padding: 18px 16px 16px;
+                gap: var(--space-4);
+                padding: var(--space-4);
                 border-radius: var(--radius-widget);
             }
 
@@ -239,7 +248,7 @@
             gap: var(--space-4);
             width: 456px;
             margin: 0;
-            padding: 24px;
+            padding: var(--space-5);
             border: 1px solid var(--color-border-subtle);
             border-radius: var(--radius-widget);
             background: var(--color-bg-surface);
@@ -320,29 +329,22 @@
         ];
         const LIVE = ["Live", "Healthy"];
 
-        const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
-        const icon = (name, cls = "") => `<img class="${cls}" src="icons/${name}.svg" width="20" height="20" alt="">`;
+        // Every piece of text goes in through textContent; innerHTML only ever sees the static DOWNLOAD markup.
+        const node = (tag, className = "", textContent = "") => Object.assign(document.createElement(tag), { className, textContent });
+        const wrap = (e, ...kids) => (e.append(...kids), e);
 
         function terminal(t, lines = t.lines, id = `install-${t.id}`, label = t.caption) {
-            const body = lines.map((l, i) => {
-                const command = typeof l === "string" && (l.startsWith("$ ") || String(lines[i - 1]).endsWith("\\"));
-                if (Array.isArray(l)) {
-                    return `<span><span>${esc(l[0])}</span><span${LIVE.includes(l[1]) ? ' class="is-live"' : ""}>${esc(l[1])}</span></span>`;
-                }
-                return `<span${command ? ' class="is-command"' : ""}>${esc(l)}</span>`;
-            }).join("");
-            return `<section class="install-term" id="${esc(id)}" aria-label="${esc(label)}"><p>${esc(t.caption)}</p><pre>${body}</pre></section>`;
+            return wrap(Object.assign(node("section", "install-term"), { id, ariaLabel: label }), node("p", "", t.caption), wrap(node("pre"), ...lines.map((l, i) => Array.isArray(l)
+                ? wrap(node("span"), node("span", "", l[0]), node("span", LIVE.includes(l[1]) ? "is-live" : "", l[1]))
+                : node("span", l.startsWith("$ ") || String(lines[i - 1]).endsWith("\\") ? "is-command" : "", l))));
         }
 
-        const fact = f => `
-            <div class="install-fact">
-                <span class="row-mark">${icon(f.icon)}</span>
-                <span class="row-text"><span class="row-title">${esc(f.title)}</span><span class="row-secondary">${esc(f.detail)}</span></span>
-            </div>`;
+        const fact = f => wrap(node("div", "install-fact"), wrap(node("span", "row-mark"), Object.assign(node("img"), { src: `icons/${f.icon}.svg`, width: 20, height: 20, alt: "" })),
+            wrap(node("span", "row-text"), node("span", "row-title", f.title), node("span", "row-secondary", f.detail)));
 
         // One template; the frame width decides the layout through the container query.
-        const download = (variant, label) => `
-            <section class="install-frame is-${variant}" id="install-download-${variant}" aria-label="${esc(label)}">
+        const DOWNLOAD = `
+            <section class="install-frame">
                 <div class="install-page">
                     <p class="install-wordmark">fatfish</p>
                     <div class="install-hero-row">
@@ -352,10 +354,11 @@
                             <div class="install-command">
                                 <p class="install-command-label">Install from a terminal</p>
                                 <div class="install-code">
-                                    <code>${esc(COMMAND).replaceAll("/", "/<wbr>")}</code>
-                                    <button type="button" class="install-copy" data-copy aria-label="Copy install command, ${esc(variant)} layout">${icon("copy-inverse")}Copy</button>
+                                    <code></code>
+                                    <button type="button" class="install-copy" data-copy><img src="icons/copy-inverse.svg" width="20" height="20" alt="">Copy</button>
                                 </div>
-                                <p class="install-quiet"><a href="https://fatfish.example/install">Read the script first</a><span aria-hidden="true">·</span><span class="install-sha">sha256 ${esc(SHA256.slice(0, 12))}</span></p>
+                                <p class="install-copy-status" role="status" aria-live="polite"></p>
+                                <p class="install-quiet"><a href="https://fatfish.example/install">Read the script first</a><span aria-hidden="true">·</span><span class="install-sha"></span></p>
                                 <p>Then run fatfish init</p>
                             </div>
                             <div class="install-download">
@@ -364,21 +367,37 @@
                             </div>
                         </div>
                         <div class="install-aside">
-                            ${terminal(TERMINALS[0], TERMINALS[0].lines.slice(0, 9), `install-card-${variant}`, `First run card, ${variant} layout`)}
-                            <div class="install-facts">${FACTS.map(fact).join("")}</div>
+                            <div class="install-facts"></div>
                         </div>
                     </div>
                 </div>
             </section>`;
 
-        const group = text => `<div class="section-label"><p class="section-label-label">${esc(text)}</p></div>`;
+        const group = text => wrap(node("div", "section-label"), node("p", "section-label-label", text));
 
-        document.getElementById("install-plate").innerHTML = group("Download page")
-            + download("desktop", "Download page, desktop") + download("narrow", "Download page, narrow")
-            + group("First run in the terminal")
-            + `<div class="install-terms">${TERMINALS.map(t => terminal(t)).join("")}</div>`;
+        function frame(variant, label) {
+            const f = Object.assign(node("template"), { innerHTML: DOWNLOAD }).content.firstElementChild;
+            Object.assign(f, { id: `install-download-${variant}`, ariaLabel: label }).classList.add(`is-${variant}`);
+            f.querySelector("[data-copy]").ariaLabel = `Copy install command, ${variant} layout`;
+            COMMAND.split("/").forEach((part, i) => f.querySelector("code").append(...(i ? ["/", node("wbr")] : []), part));
+            f.querySelector(".install-sha").textContent = `sha256 ${SHA256.slice(0, 12)}`;
+            f.querySelector(".install-aside").prepend(terminal(TERMINALS[0], TERMINALS[0].lines.slice(0, 9),
+                `install-card-${variant}`, `First run card, ${variant} layout`));
+            f.querySelector(".install-facts").append(...FACTS.map(fact));
+            return f;
+        }
 
-        document.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", () => navigator.clipboard?.writeText(COMMAND)));
+        const plate = document.getElementById("install-plate");
+        plate.append(group("Download page"), frame("desktop", "Download page, desktop"), frame("narrow", "Download page, narrow"),
+            group("First run in the terminal"), wrap(node("div", "install-terms"), ...TERMINALS.map(t => terminal(t))));
+
+        // Copy, or select the command for copying by hand; the status line announces either politely.
+        plate.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", () => {
+            const box = b.closest(".install-command"), say = text => { box.querySelector(".install-copy-status").textContent = text; };
+            const failed = () => { getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
+            say("");
+            navigator.clipboard?.writeText ? navigator.clipboard.writeText(COMMAND).then(() => say("Copied"), failed) : failed();
+        }));
     </script>
 </body>
 </html>
