@@ -29,6 +29,11 @@ openssl-sys = { version = "=0.9.117", features = ["vendored"] }
 cc = "=1.6.0"
 sha2 = "=0.11.0"
 
+# Line tables keep file:line in panics and backtraces without full debuginfo's
+# link time and target size (BRA-213). `test` inherits `dev`.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 panic = "abort"
 
