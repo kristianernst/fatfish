@@ -656,6 +656,8 @@ fn upgrade_store(
     // Unlinked and synced, or a power loss can bring the marker back and the next open would
     // restamp the copy again, keeping it up to another window. An unlink or sync that fails
     // leaves that to the next open.
+    #[cfg(test)]
+    let marker = tests::rekey::unlink_target(&marker);
     if fs::remove_file(&marker).is_ok()
         && File::open(path.parent().unwrap_or(path))
             .and_then(|d| d.sync_all())
