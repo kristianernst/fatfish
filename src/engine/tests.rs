@@ -271,6 +271,11 @@ fn a_newer_or_foreign_journal_is_refused() {
         newer.newer_format.as_deref(),
         Some("Journal format 4 is newer than this build. Upgrade fatfish")
     );
+    let read = Reader::open(&home.paths, home.clock(), Duration::ZERO);
+    assert_eq!(
+        read.err().map(|e| (e.code, e.newer_format)),
+        Some((newer.code, newer.newer_format))
+    );
 
     let home = Home::new();
     drop(home.init());
@@ -290,6 +295,8 @@ fn a_newer_or_foreign_journal_is_refused() {
         .unwrap();
     drop(journal);
     assert_eq!(code(home.open()), "workspace_mismatch");
+    let read = Reader::open(&home.paths, home.clock(), Duration::ZERO);
+    assert_eq!(code(read), "workspace_mismatch");
 }
 
 #[test]
@@ -1024,8 +1031,9 @@ fn status_first_run_and_a_stuck_marker() {
     }
 }
 
-/// A note from Sep 1 with a gap after it, a note from Sep 20, and a pre-upgrade copy; the
-/// writer is closed and the clock is at Oct 8, past the first note's 30 days and the gap's 7.
+/// A note from Sep 1 with a gap after it, a note from Sep 20, gaps either side of 7 days, and
+/// a pre-upgrade copy; the writer is closed and the clock is at Oct 8, past the first note's
+/// 30 days and the first gap's 7.
 fn store_with_rows_due() -> Home {
     let (home, mut engine) = home_at("2026-09-01T06:00:00Z");
     ingest_at(
@@ -1040,9 +1048,12 @@ fn store_with_rows_due() -> Home {
         "2026-09-20T06:00:00Z",
         &note("New handoff"),
     );
-    // After the last ingest, whose commit would expire it.
+    // After the last ingest, whose commit would expire it. Gaps go 7 days after they end:
+    // on Oct 8 07:00, g-edge just went, g-kept stays.
     let journal = engine.runtime.sink();
     journal.insert_gap("g-old", "2026-09-01T07:00:00Z", "timeout", Some("note"));
+    journal.insert_gap("g-edge", "2026-10-01T07:00:00Z", "paused", None);
+    journal.insert_gap("g-kept", "2026-10-01T07:00:01Z", "paused", None);
     drop(engine);
     fs::write(home.paths.journal.join("journal.pre-upgrade.db"), b"copy").unwrap();
     home.set("2026-10-08T07:00:00Z");
@@ -1072,6 +1083,11 @@ fn reader(home: &Home) -> Reader {
     Reader::open(&home.paths, home.clock(), Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
+fn gap_ids(reader: &Reader) -> Vec<String> {
+    let gaps = reader.journal().gaps().unwrap();
+    gaps.into_iter().map(|gap| gap.gap_id).collect()
+}
+
 fn texts(hits: &[Hit]) -> Vec<&str> {
     hits.iter().map(|hit| hit.snippet.as_str()).collect()
 }
@@ -1088,6 +1104,7 @@ fn a_read_with_rows_due_only_expires_them() {
         texts(&reader.recent(&Query::default()).unwrap()),
         ["New handoff"]
     );
+    assert_eq!(gap_ids(&reader), ["g-kept"]);
     drop(reader);
     assert!(!home.paths.journal.join("journal.pre-upgrade.db").exists());
     let after = tables(&home);
@@ -1111,13 +1128,66 @@ fn a_read_with_rows_due_only_expires_them() {
     assert_eq!(
         changed,
         [
-            ("coverage_gaps", 1),
+            ("coverage_gaps", 2),
             ("observation_expiry", 1),
             ("observation_payloads", 1),
             ("observations", 1),
             ("payloads", 1),
         ]
     );
+}
+
+/// Gaps due alone are expired too, and the copy goes with them (#147's rows rule).
+#[test]
+fn a_read_with_only_gaps_due_expires_them() {
+    let (home, mut engine) = home_at("2026-10-01T06:00:00Z");
+    ingest_at(&home, &mut engine, "2026-10-01T06:00:00Z", &note("Handoff"));
+    let journal = engine.runtime.sink();
+    journal.insert_gap("g", "2026-09-20T06:00:00Z", "paused", None);
+    drop(engine);
+    let copy = home.paths.journal.join("journal.pre-upgrade.db");
+    fs::write(&copy, b"copy").unwrap();
+    home.set("2026-10-08T07:00:00Z");
+    drop(reader(&home));
+    assert!(!copy.exists());
+    let gaps = tables(&home)
+        .into_iter()
+        .find(|(name, _)| name == "coverage_gaps");
+    assert_eq!(gaps.map(|(_, rows)| rows.len()), Some(0));
+}
+
+/// A store a format behind is upgraded by the writer's open (no sources, no resume), then
+/// read: reads never run on a layout they weren't written for.
+#[test]
+fn a_read_upgrades_an_older_store_first() {
+    let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
+    ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("Handoff"));
+    drop(engine);
+    let cipher = VerifiedCipher::linked().unwrap();
+    let path = home.paths.journal.join("journal.db");
+    let db = cipher.open(&path, &home.key(), false).unwrap();
+    // Format 2's gap table, which status can't read.
+    db.execute("ALTER TABLE coverage_gaps DROP COLUMN feeder", &[])
+        .unwrap();
+    db.execute(
+        "UPDATE schema_meta SET value='2' WHERE key='schema_version'",
+        &[],
+    )
+    .unwrap();
+    drop(db);
+    let reader = reader(&home);
+    assert!(matches!(
+        reader.status().unwrap().continuity,
+        Continuity::Healthy { .. }
+    ));
+    assert_eq!(
+        texts(&reader.recent(&Query::default()).unwrap()),
+        ["Handoff"]
+    );
+    drop(reader);
+    let db = cipher.open_snapshot(&path, &home.key()).unwrap();
+    let version = "SELECT value FROM schema_meta WHERE key='schema_version'";
+    assert_eq!(db.scalar(version, &[]).unwrap(), Cell::Text("3".into()));
 }
 
 /// When the expiry can't run (the journal directory is read-only: no copy unlinked, no
@@ -1137,11 +1207,11 @@ fn reads_never_show_due_rows_when_expiry_fails() {
     assert!(reader.search("old", &Query::default()).unwrap().is_empty());
     let brief = reader.context("old", &brief(None, 800)).unwrap();
     assert!(!brief.contains("Old"), "{brief}");
-    assert!(reader.journal().gaps().unwrap().is_empty());
+    assert_eq!(gap_ids(&reader), ["g-kept"]);
     let Continuity::Healthy { since } = reader.status().unwrap().continuity else {
         panic!("not healthy")
     };
-    assert_eq!(since, "2026-09-20T06:00:00Z");
+    assert_eq!(since, "2026-10-01T07:00:01Z");
     drop(reader);
     mode(0o700).unwrap();
     assert!(home.paths.journal.join("journal.pre-upgrade.db").exists());
