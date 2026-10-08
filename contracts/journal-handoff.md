@@ -202,16 +202,24 @@ each other:
 |---|---|---|---|
 | `policy_epoch`, `source_epoch`, `session_epoch` | policy authority | live capture authority generation | invalidates tickets and in-flight submissions; no data migration |
 | `schema_version` | journal writer | on-disk structure (stored format 3 = contract v2; format 2 upgrades on open) | requires a tested migration path; never changes authority |
-| key generation | key lifecycle (SP-03) | which key opens the store (raw-key form; a legacy passphrase-form store is rekeyed once on open, behind a `.pre-rekey` copy removed only after a verified reopen) | wrong or missing key is a hard stop: no plaintext fallback, no reset |
+| key generation | key lifecycle (SP-03) | which key opens the store (raw-key form; a legacy passphrase-form store is rekeyed once on open and verified before the open succeeds) | wrong or missing key is a hard stop: no plaintext fallback, no reset |
 
 A capture-policy epoch bump is never written as a schema version or a key rotation, and a
 schema or key change never grants capture authority.
 
+Before the first step of any store upgrade (key form or schema) changes the file, the
+writer, under the writer lock, writes `journal.pre-upgrade.db` beside it: a byte-identical,
+verified copy (same key, same directory, 0600). It is written once and never overwritten;
+if one exists it is kept. It is deleted 30 days after it was written (text retention), and
+any `forget` deletes it. It counts toward the store quota while it exists.
+
 A format-2 journal that fails to migrate (for example a pre-existing orphan row caught by
-`foreign_key_check`) reports the generic `journal_migration_failed`. The migration is one
-transaction, so the store stays at format 2, byte-for-byte usable by the previous build.
-Recovery: keep the file, export or inspect it with the previous build, repair the offending
-rows offline, then reopen with this build. Never delete or reset the store.
+`foreign_key_check`) reports the generic `journal_migration_failed` (exit 2). The migration
+is one transaction, so the store stays at format 2, but its key form may already be
+upgraded. Restore: with no fatfish process running, move `journal.db` (and any
+`journal.db-wal` and `journal.db-shm`) aside, then rename `journal.pre-upgrade.db` to
+`journal.db`; the previous build opens it. Repair the offending rows offline, then reopen
+with this build. Restoring never deletes either file.
 
 ## 7. Deliberately not fixed here
 

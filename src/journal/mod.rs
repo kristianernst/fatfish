@@ -510,49 +510,94 @@ fn supported_format(version: &Cell) -> bool {
     at(CURRENT_FORMAT) || SCHEMA_STEPS.iter().any(|(from, _)| at(from))
 }
 
+/// Exit code for the journal refusals the CLI allowlists (BRA-186), so neither
+/// ever reports as `internal`.
+pub fn exit_code(code: &str) -> Option<i32> {
+    matches!(
+        code,
+        "journal_schema_version_blocked" | "journal_migration_failed"
+    )
+    .then_some(2)
+}
+
+/// The TTY line for `journal_schema_version_blocked` when the stored format is
+/// newer than this build; the CLI (BRA-186) prints JSON when piped.
+pub fn newer_format_line(stored: &str) -> Option<String> {
+    let (Ok(n), Ok(current)) = (stored.parse::<u32>(), CURRENT_FORMAT.parse::<u32>()) else {
+        return None;
+    };
+    (n > current && n.to_string() == stored)
+        .then(|| format!("Journal format {n} is newer than this build. Upgrade fatfish"))
+}
+
+/// The stored format, read without upgrading the store.
+pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
+    stored_format_with(&VerifiedCipher::linked()?, directory, key)
+}
+
+fn stored_format_with(
+    cipher: &VerifiedCipher,
+    directory: &Path,
+    key: &[u8],
+) -> Result<String, String> {
+    let path = directory.join("journal.db");
+    refuse_missing_or_empty_journal(&path)?;
+    match cipher.open(&path, key, false)?.scalar(
+        "SELECT value FROM schema_meta WHERE key='schema_version'",
+        &[],
+    )? {
+        Cell::Text(version) => Ok(version),
+        _ => Err("journal_schema_version_blocked".into()),
+    }
+}
+
 /// The one store-upgrade entry point, run under the writer lock only after the
 /// store proves to be a journal: key format first, then the schema steps.
 fn upgrade_store(
     cipher: &VerifiedCipher,
     path: &Path,
     key: &[u8],
-    db: Connection,
+    mut db: Connection,
     version: &Cell,
 ) -> Result<Connection, String> {
-    let db = upgrade_key(cipher, path, key, db)?;
     let from = SCHEMA_STEPS
         .iter()
         .position(|(from, _)| *version == Cell::Text((*from).into()));
+    if db.legacy_key() || from.is_some() {
+        // Fold the WAL in and close first: the copy is then complete, and its
+        // descriptor cannot drop SQLite's POSIX locks on the live file.
+        if !checkpoint(&db)? {
+            return Err("journal_migration_failed".into());
+        }
+        drop(db);
+        keep_pre_upgrade_copy(path).map_err(|_| "journal_migration_failed")?;
+        #[cfg(test)]
+        tests::rekey::crash_point("copied");
+        db = cipher.open(path, key, false)?;
+    }
+    let db = upgrade_key(cipher, path, key, db)?;
     for (_, step) in &SCHEMA_STEPS[from.unwrap_or(SCHEMA_STEPS.len())..] {
         step(&db)?;
     }
     Ok(db)
 }
 
-/// Passphrase form to raw-key form, behind a durable `.pre-rekey` copy.
+/// Passphrase form to raw-key form. The pending marker makes a crash after the
+/// commit re-run verification on the next open.
 fn upgrade_key(
     cipher: &VerifiedCipher,
     path: &Path,
     key: &[u8],
     mut db: Connection,
 ) -> Result<Connection, String> {
-    let backup = path.with_extension("db.pre-rekey");
+    let pending = path.with_extension("rekey-pending");
     if db.legacy_key() {
-        // Fold the WAL in and close first: the copy is then complete, and its
-        // descriptor cannot drop SQLite's POSIX locks on the live file.
-        if !checkpoint(&db)? {
-            return Err("rekey_failed".into());
-        }
-        drop(db);
-        copy_durably(path, &backup).map_err(|_| "rekey_failed")?;
-        #[cfg(test)]
-        tests::rekey::crash_point("copied");
-        let legacy = cipher.open(path, key, false)?;
+        create_durably(&pending, None).map_err(|_| "rekey_failed")?;
         #[cfg(test)]
         tests::rekey::crash_point("rekey");
         // One write transaction: a crash leaves either form, never a mix.
-        legacy.rekey(key, true)?;
-        drop(legacy);
+        db.rekey(key, true)?;
+        drop(db);
         #[cfg(test)]
         tests::rekey::crash_point("rekeyed");
         db = cipher.open(path, key, false)?;
@@ -560,9 +605,8 @@ fn upgrade_key(
             return Err("rekey_failed".into());
         }
     }
-    // Survives a crash after the rekey commit. cipher_integrity_check reads the
-    // main file, so it runs after the checkpoint; only then is the copy removed.
-    if fs::symlink_metadata(&backup).is_ok() {
+    // cipher_integrity_check reads the main file, so it runs after the checkpoint.
+    if fs::symlink_metadata(&pending).is_ok() {
         if !checkpoint(&db)?
             || db.query("PRAGMA quick_check", &[])? != [vec![Cell::Text("ok".into())]]
             || !db.query("PRAGMA cipher_integrity_check", &[])?.is_empty()
@@ -571,7 +615,7 @@ fn upgrade_key(
         }
         #[cfg(test)]
         tests::rekey::crash_point("verified");
-        fs::remove_file(&backup).map_err(|_| "rekey_failed")?;
+        fs::remove_file(&pending).map_err(|_| "rekey_failed")?;
     }
     Ok(db)
 }
@@ -581,18 +625,69 @@ fn checkpoint(db: &Connection) -> Result<bool, String> {
     Ok(rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0)))
 }
 
-/// A 0600 copy that is durable before the rekey starts.
-fn copy_durably(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut copy = OpenOptions::new()
+/// The restore point for every store upgrade: written once under the writer
+/// lock, verified byte-identical, never overwritten (journal-handoff.md).
+fn keep_pre_upgrade_copy(path: &Path) -> std::io::Result<()> {
+    let copy = path.with_extension("pre-upgrade.db");
+    if fs::symlink_metadata(&copy).is_ok() {
+        return Ok(());
+    }
+    let partial = path.with_extension("pre-upgrade.db.partial");
+    create_durably(&partial, Some(path))?;
+    if !same_bytes(path, &partial)? {
+        fs::remove_file(&partial)?;
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    fs::rename(&partial, &copy)?;
+    File::open(path.parent().unwrap_or(path))?.sync_all()
+}
+
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Dropped 30 days after it was written, like text observations, or by any forget.
+fn drop_pre_upgrade_copy(directory: &Path, now: Option<&str>) -> Result<(), String> {
+    let copy = directory.join("journal.pre-upgrade.db");
+    let Ok(written) = fs::symlink_metadata(&copy).and_then(|m| m.modified()) else {
+        return Ok(());
+    };
+    if let Some(now) = now
+        && expiry(&format_utc(written.into()), 30)? > canonical(now)?
+    {
+        return Ok(());
+    }
+    fs::remove_file(copy).map_err(|_| "journal_pre_upgrade_copy_not_removed".into())
+}
+
+/// A 0600 file, durable with its directory entry before any upgrade step.
+fn create_durably(to: &Path, from: Option<&Path>) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(to)?;
-    copy.set_permissions(fs::Permissions::from_mode(0o600))?;
-    std::io::copy(&mut File::open(from)?, &mut copy)?;
-    copy.sync_all()?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    if let Some(from) = from {
+        std::io::copy(&mut File::open(from)?, &mut file)?;
+    }
+    file.sync_all()?;
     File::open(to.parent().unwrap_or(to))?.sync_all()
 }
 

@@ -82,6 +82,47 @@ fn snapshot(directory: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
         .collect()
 }
 
+fn copy(f: &Fixture) -> PathBuf {
+    f.directory.join("journal.pre-upgrade.db")
+}
+
+fn scalar(db: &Connection, sql: &str) -> Cell {
+    db.scalar(sql, &[]).unwrap()
+}
+
+const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'";
+
+/// The frozen store main wrote, under its synthetic key.
+fn main_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    f.key = Zeroizing::new(FIXTURE_KEY);
+    fs::create_dir(&f.directory).unwrap();
+    fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/journal-format2-passphrase.db"
+        ),
+        f.directory.join("journal.db"),
+    )
+    .unwrap();
+    File::create(f.directory.join("writer.lock")).unwrap();
+    f
+}
+
+/// The documented restore: move the journal aside, rename the copy into place.
+/// Returns the restored store, which opens only in the passphrase form.
+fn restore(f: &Fixture) -> Connection {
+    let path = f.directory.join("journal.db");
+    fs::rename(&path, f.directory.join("journal.db.aside")).unwrap();
+    fs::rename(copy(f), &path).unwrap();
+    let [Err(e), Ok(old)] = forms(f, f.key.as_ref()) else {
+        panic!("restored store is not in the passphrase form")
+    };
+    assert_eq!(e, "sqlite_query_26");
+    assert_eq!(scalar(&old, "PRAGMA quick_check"), Cell::Text("ok".into()));
+    old
+}
+
 #[test]
 fn rekey_crash_child() {
     let Ok(directory) = std::env::var("FATFISH_REKEY_DIRECTORY") else {
@@ -138,9 +179,10 @@ fn crash_mid_rekey_opens_in_exactly_one_form_with_data_intact() {
     {
         let f = Fixture::new();
         let (expected, took) = legacy_journal(&f, 8);
+        let original = fs::read(f.directory.join("journal.db")).unwrap();
         // Kill anywhere from mid-rekey to after its commit.
         crash_upgrade_at(&f, point, took * 2);
-        let backup = f.directory.join("journal.db.pre-rekey");
+        let (copy, pending) = (copy(&f), f.directory.join("journal.rekey-pending"));
         let [raw, legacy] = forms(&f, f.key.as_ref());
         assert!(raw.is_ok() != legacy.is_ok(), "point={point}");
         let raw_form = raw.is_ok();
@@ -148,16 +190,18 @@ fn crash_mid_rekey_opens_in_exactly_one_form_with_data_intact() {
         assert_eq!(digest(&db), expected, "point={point}");
         drop(db);
         *tally.entry((point, raw_form)).or_insert(0) += 1;
+        assert_eq!(fs::read(&copy).unwrap(), original, "point={point}");
         match point {
-            "copied" => assert!(!raw_form && backup.exists()),
-            "rekeyed" | "verified" => assert!(raw_form && backup.exists()),
-            // Still the passphrase form: the copy must be there.
-            _ => assert!(raw_form || backup.exists()),
+            "copied" => assert!(!raw_form && !pending.exists()),
+            "rekeyed" | "verified" => assert!(raw_form && pending.exists()),
+            // A kill late in the window may land after verification.
+            _ => assert!(raw_form || pending.exists()),
         }
         let j = f.reopen();
-        assert!(!j.db.legacy_key() && !backup.exists(), "point={point}");
+        assert!(!j.db.legacy_key() && !pending.exists(), "point={point}");
         assert_eq!(digest(&j.db), expected);
         drop(j);
+        assert_eq!(fs::read(&copy).unwrap(), original, "point={point}");
         assert!(matches!(forms(&f, f.key.as_ref()), [Ok(_), Err(e)] if e == "sqlite_query_26"));
         scan_encrypted(&f.directory, CANARY.as_bytes());
     }
@@ -165,13 +209,13 @@ fn crash_mid_rekey_opens_in_exactly_one_form_with_data_intact() {
 }
 
 #[test]
-fn pre_rekey_copy_is_kept_until_a_verified_raw_reopen() {
+fn rekey_is_verified_before_success_and_the_copy_is_kept() {
     let f = Fixture::new();
     let (expected, _) = legacy_journal(&f, 2);
     crash_upgrade_at(&f, "rekeyed", std::time::Duration::ZERO);
-    let backup = f.directory.join("journal.db.pre-rekey");
+    let pending = f.directory.join("journal.rekey-pending");
     assert_eq!(
-        fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        fs::metadata(copy(&f)).unwrap().permissions().mode() & 0o777,
         0o600
     );
     // A live reader blocks the TRUNCATE checkpoint, so verification cannot finish.
@@ -185,11 +229,11 @@ fn pre_rekey_copy_is_kept_until_a_verified_raw_reopen() {
     assert!(
         matches!(Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false), Err(e) if e == "rekey_failed")
     );
-    assert!(backup.exists());
+    assert!(pending.exists());
     drop(reader);
-    // The copy is the pre-rekey store, still in the passphrase form.
+    // The copy is the pre-upgrade store, still in the passphrase form.
     let probe = f.directory.join("probe.db");
-    fs::copy(&backup, &probe).unwrap();
+    fs::copy(copy(&f), &probe).unwrap();
     let old = f
         .cipher
         .open_as(&probe, f.key.as_ref(), false, false)
@@ -197,7 +241,7 @@ fn pre_rekey_copy_is_kept_until_a_verified_raw_reopen() {
     assert_eq!(digest(&old), expected);
     drop(old);
     let j = f.reopen();
-    assert!(!backup.exists() && !j.db.legacy_key());
+    assert!(!pending.exists() && copy(&f).exists() && !j.db.legacy_key());
     assert_eq!(digest(&j.db), expected);
 }
 
@@ -224,41 +268,141 @@ fn wrong_raw_key_and_wrong_passphrase_fail_closed() {
 }
 
 #[test]
-fn main_passphrase_fixture_upgrades_key_then_schema() {
-    let f = Fixture::new();
-    fs::create_dir(&f.directory).unwrap();
+fn main_passphrase_fixture_upgrades_key_then_schema_and_restores() {
+    let f = main_fixture();
     let path = f.directory.join("journal.db");
-    fs::copy(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/journal-format2-passphrase.db"
-        ),
-        &path,
-    )
-    .unwrap();
-    File::create(f.directory.join("writer.lock")).unwrap();
-    let key = Zeroizing::new(FIXTURE_KEY);
+    let original = fs::read(&path).unwrap();
     assert!(
-        matches!(f.cipher.open_as(&path, key.as_ref(), false, true), Err(e) if e == "sqlite_query_26")
+        matches!(f.cipher.open_as(&path, f.key.as_ref(), false, true), Err(e) if e == "sqlite_query_26")
     );
-    let j = Journal::open_with(&f.cipher, &f.directory, key.as_ref(), false).unwrap();
+    let j = f.reopen();
     assert!(!j.db.legacy_key());
-    assert_eq!(
-        j.db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[]
-        )
-        .unwrap(),
-        Cell::Text("3".into())
-    );
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
     assert_eq!(
         (count(&j, "observations"), count(&j, "text_search")),
         (1, 1)
     );
     drop(j);
-    assert!(!f.directory.join("journal.db.pre-rekey").exists());
-    assert!(matches!(forms(&f, key.as_ref()), [Ok(_), Err(e)] if e == "sqlite_query_26"));
+    assert!(matches!(forms(&f, f.key.as_ref()), [Ok(_), Err(e)] if e == "sqlite_query_26"));
     scan_encrypted(&f.directory, CANARY.as_bytes());
+    // One copy before both steps; restoring it gives main's store back.
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    let old = restore(&f);
+    assert_eq!(scalar(&old, VERSION), Cell::Text("2".into()));
+    assert_eq!(
+        scalar(&old, "SELECT count(*) FROM observations"),
+        Cell::Integer(1)
+    );
+}
+
+#[test]
+fn failed_migration_exits_2_behind_a_restorable_copy() {
+    let f = main_fixture();
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    db.execute("PRAGMA foreign_keys=OFF", &[]).unwrap();
+    db.execute(
+        "INSERT INTO sources VALUES('orphan','nowhere','native','{}')",
+        &[],
+    )
+    .unwrap();
+    drop(db);
+    let original = fs::read(f.directory.join("journal.db")).unwrap();
+    let Err(code) = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false) else {
+        panic!("migrated")
+    };
+    assert_eq!(
+        (code.as_str(), exit_code(&code)),
+        ("journal_migration_failed", Some(2))
+    );
+    // The key step committed, so only the copy still opens in the old build.
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    assert_eq!(scalar(&restore(&f), VERSION), Cell::Text("2".into()));
+}
+
+#[test]
+fn pre_upgrade_copy_is_written_once_and_never_overwritten() {
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    let path = f.directory.join("journal.db");
+    let original = fs::read(&path).unwrap();
+    drop(f.reopen());
+    // Another passphrase-form store needing an upgrade keeps the first copy.
+    f.cipher
+        .open(&path, f.key.as_ref(), false)
+        .unwrap()
+        .rekey(f.key.as_ref(), false)
+        .unwrap();
+    assert!(fs::read(&path).unwrap() != original);
+    assert!(!f.reopen().db.legacy_key());
+    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    assert!(!f.directory.join("journal.pre-upgrade.db.partial").exists());
+    // A current store needs no upgrade and gets no copy.
+    let fresh = Fixture::new();
+    drop(fresh.create());
+    drop(fresh.reopen());
+    assert!(!copy(&fresh).exists());
+}
+
+#[test]
+fn pre_upgrade_copy_expires_after_30_days_and_forget_removes_it() {
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    let mut j = f.reopen();
+    let written = OffsetDateTime::parse("2026-09-15T00:00:00Z", &Rfc3339).unwrap();
+    File::options()
+        .write(true)
+        .open(copy(&f))
+        .unwrap()
+        .set_modified(written.into())
+        .unwrap();
+    j.expire("2026-10-14T23:59:59Z").unwrap();
+    assert!(copy(&f).exists());
+    j.expire("2026-10-15T00:00:00Z").unwrap();
+    assert!(!copy(&f).exists());
+    drop(j);
+
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    let mut j = f.reopen();
+    assert!(copy(&f).exists());
+    j.forget(
+        &Forget::Workspace(WorkspaceId::parse("nowhere").unwrap()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(!copy(&f).exists());
+}
+
+#[test]
+fn newer_journal_is_blocked_with_the_upgrade_line() {
+    let f = Fixture::new();
+    f.create()
+        .db
+        .execute(
+            "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
+            &[],
+        )
+        .unwrap();
+    let before = snapshot(&f.directory);
+    let Err(code) = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false) else {
+        panic!("opened")
+    };
+    assert_eq!(
+        (code.as_str(), exit_code(&code)),
+        ("journal_schema_version_blocked", Some(2))
+    );
+    let stored = stored_format_with(&f.cipher, &f.directory, f.key.as_ref()).unwrap();
+    assert_eq!(snapshot(&f.directory), before);
+    assert_eq!(
+        newer_format_line(&stored).as_deref(),
+        Some("Journal format 4 is newer than this build. Upgrade fatfish")
+    );
+    for other in ["3", "2", "04", "+4", "", "x"] {
+        assert_eq!(newer_format_line(other), None, "{other}");
+    }
+    assert_eq!(exit_code("rekey_failed"), None);
 }
 
 /// Guards against KDF stretching coming back. Wall-clock alone is flaky on a
