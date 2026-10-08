@@ -2,8 +2,11 @@
 //! policy. Personal capture is unreachable from here: the workspace is a
 //! constant, and a store holding any other workspace is refused.
 
+mod ingest;
 #[cfg(test)]
 mod tests;
+
+pub use ingest::Line;
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -14,18 +17,24 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
-use crate::journal::{self, Forget, Journal};
+use crate::journal::{self, Filter, Forget, Journal, Record};
 use crate::policy::authority::PolicyAuthority;
 use crate::policy::clock::{MonotonicClock, WallClock};
+use crate::policy::identity::SourceIdentity;
 use crate::policy::ids::{Feeder, SourceId, WorkspaceId};
-use crate::runtime::CaptureRuntime;
+use crate::runtime::adapter::Candidate;
+use crate::runtime::sink::{Sink, wall_utc};
+use crate::runtime::{CaptureOutcome, CaptureRuntime};
 use crate::storage::StorageProbe;
 use crate::storage::host::{fill_random, random_key};
 
 const WORKSPACE: &str = "agents";
 const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true}]}"#;
+const MAX_LINES: usize = 500;
+const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// Exit 1: an ingest line, or the whole call, is refused.
@@ -109,6 +118,49 @@ impl Paths {
 pub enum Init {
     Created,
     AlreadyInitialized,
+}
+
+/// Search and recent filters. Out-of-range values are `usage`, never clamped.
+pub struct Query {
+    /// 1 to 50.
+    pub limit: usize,
+    /// `2h`, `1d` or an RFC 3339 time.
+    pub since: Option<String>,
+    /// Empty means every feeder.
+    pub feeders: Vec<Feeder>,
+    /// 40 to 2000.
+    pub snippet_bytes: usize,
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Self {
+            limit: 10,
+            since: None,
+            feeders: Vec::new(),
+            snippet_bytes: 240,
+        }
+    }
+}
+
+/// One search or recent hit, in the v1 JSON field order.
+#[derive(Serialize)]
+pub struct Hit {
+    pub id: String,
+    pub feeder: Feeder,
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+    pub locator: Option<String>,
+    pub at: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Status {
+    Ok(String),
+    /// The stored item's id, or `None` while the first copy is still in flight.
+    Dup(Option<String>),
+    Rejected(&'static str),
 }
 
 pub enum Selector {
@@ -203,6 +255,91 @@ impl Engine {
         Ok(Self { runtime })
     }
 
+    /// One result per stdin line, in order. Over 500 lines or 8 MiB, nothing
+    /// is stored (`batch_too_large`).
+    pub fn ingest(&mut self, input: &[u8]) -> Result<Vec<Status>, Error> {
+        let mut lines: Vec<&[u8]> = input.split(|b| *b == b'\n').collect();
+        if lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        if input.len() > MAX_INPUT_BYTES || lines.len() > MAX_LINES {
+            return Err(Error::of("batch_too_large"));
+        }
+        lines
+            .into_iter()
+            .map(|raw| match Line::parse(raw) {
+                Ok(line) => self.store(&line),
+                Err(code) => Ok(Status::Rejected(code)),
+            })
+            .collect()
+    }
+
+    /// Stores one line under its ref's keyed id, so a stored ref is a `dup`.
+    pub fn store(&mut self, line: &Line) -> Result<Status, Error> {
+        let (workspace, source) = (agents(), source(line.feeder));
+        let journal = self.runtime.sink();
+        let id = line
+            .item
+            .reference()
+            .map(|r| journal.ref_submission_id(line.feeder, r));
+        if let Some(id) = &id {
+            // Re-sending a ref must never replace its pending first copy.
+            if self.runtime.in_flight(id) {
+                return Ok(Status::Dup(None));
+            }
+            if let Some(stored) = journal.observation_for(&workspace, &source, id)? {
+                return Ok(Status::Dup(Some(stored)));
+            }
+        }
+        let identity = SourceIdentity::Agent {
+            feeder: line.feeder,
+        };
+        let candidate = || {
+            Ok(Candidate::agent_text(
+                identity.clone(),
+                &line.text,
+                line.item.clone(),
+            ))
+        };
+        let id = match self
+            .runtime
+            .capture_authorized_as(&source, &identity, id, candidate)
+        {
+            CaptureOutcome::Accepted(id) => match self.runtime.complete_accepted(&id) {
+                CaptureOutcome::Submitted(id) => id,
+                _ => return Err(Error::of("internal")),
+            },
+            CaptureOutcome::Submitted(id) => id,
+            _ => return Err(Error::of("internal")),
+        };
+        let stored = self
+            .runtime
+            .sink()
+            .observation_for(&workspace, &source, &id)?;
+        stored.map(Status::Ok).ok_or_else(|| Error::of("internal"))
+    }
+
+    /// Items matching every term, newest first.
+    pub fn search(&self, terms: &str, query: &Query) -> Result<Vec<Hit>, Error> {
+        let filter = self.filter(query)?;
+        let journal = self.runtime.sink();
+        hits(
+            journal.search_filtered(&agents(), terms, &filter, query.limit)?,
+            query,
+        )
+    }
+
+    /// The newest items first.
+    pub fn recent(&self, query: &Query) -> Result<Vec<Hit>, Error> {
+        let filter = self.filter(query)?;
+        hits(
+            self.runtime
+                .sink()
+                .recent(&agents(), &filter, query.limit)?,
+            query,
+        )
+    }
+
     /// Returns how many items were forgotten. Any forget first deletes the
     /// pre-upgrade copy; if it can't, nothing is forgotten.
     pub fn forget(&mut self, selector: &Selector) -> Result<u64, Error> {
@@ -242,6 +379,39 @@ impl Engine {
             crypto_provider: field("crypto_provider")?,
             self_check: "ok",
         })
+    }
+
+    fn filter(&self, query: &Query) -> Result<Filter, Error> {
+        if !(1..=50).contains(&query.limit) || !(40..=2000).contains(&query.snippet_bytes) {
+            return Err(Error::of("usage"));
+        }
+        let since = query.since.as_deref().map(|s| self.since(s)).transpose()?;
+        Ok(Filter {
+            since,
+            feeders: query.feeders.clone(),
+        })
+    }
+
+    /// `2h`, `1d` or an RFC 3339 time, by the engine's clock.
+    fn since(&self, spec: &str) -> Result<String, Error> {
+        let count = |n: &str, unit: u64| n.parse::<u64>().ok()?.checked_mul(unit);
+        let ns = match spec.split_at_checked(spec.len().saturating_sub(1)) {
+            Some((n, "h")) => count(n, 3_600_000_000_000),
+            Some((n, "d")) => count(n, 86_400_000_000_000),
+            _ => None,
+        };
+        match ns {
+            Some(ns) => self
+                .runtime
+                .sink()
+                .wall_now_ns()
+                .checked_sub(ns)
+                .map(wall_utc),
+            None => OffsetDateTime::parse(spec, &Rfc3339)
+                .ok()
+                .map(|_| spec.to_owned()),
+        }
+        .ok_or_else(|| Error::of("usage"))
     }
 }
 
@@ -325,5 +495,33 @@ fn open_waiting(
             }
             result => return result.map_err(Error::from),
         }
+    }
+}
+
+fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
+    records
+        .iter()
+        .map(|r| hit(r, query.snippet_bytes))
+        .collect()
+}
+
+fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
+    let envelope = &record.envelope;
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+    let at = text(&envelope["time"]["wall_start"])
+        .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok())
+        .and_then(|at| at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok());
+    let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone());
+    let body = record.text.as_ref().map_or("", |t| t.as_str());
+    match (text(&envelope["observation_id"]), feeder, at) {
+        (Some(id), Ok(feeder), Some(at)) => Ok(Hit {
+            id,
+            feeder,
+            reference: text(&envelope["item"]["ref"]),
+            locator: text(&envelope["item"]["locator"]),
+            at,
+            snippet: journal::snippet(body, snippet_bytes),
+        }),
+        _ => Err(Error::of("internal")),
     }
 }

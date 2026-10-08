@@ -75,6 +75,10 @@ impl Item {
         })
     }
 
+    pub fn reference(&self) -> Option<&str> {
+        self.reference.as_deref()
+    }
+
     pub(crate) fn json(&self) -> Option<serde_json::Value> {
         let mut item = serde_json::Map::new();
         if let Some(reference) = &self.reference {
