@@ -394,13 +394,18 @@
 
         // Copy, or select the command for copying by hand; the status line announces either politely.
         // Clear the line on every click and write the message on the next tick, so a repeat is announced again.
-        plate.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", () => {
-            const box = b.closest(".install-command"), status = box.querySelector(".install-copy-status");
-            const say = text => setTimeout(() => { status.textContent = text; }, 0);
-            const failed = () => { getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
-            status.textContent = "";
-            navigator.clipboard?.writeText ? navigator.clipboard.writeText(COMMAND).then(() => say("Copied"), failed) : failed();
-        }));
+        // A newer click cancels any pending write, so a fast double click can't land a stale message after the clear.
+        plate.querySelectorAll("[data-copy]").forEach(b => {
+            let clicks = 0, timer = 0;
+            b.addEventListener("click", () => {
+                const box = b.closest(".install-command"), status = box.querySelector(".install-copy-status"), click = ++clicks;
+                const say = text => { if (click !== clicks) return; clearTimeout(timer); timer = setTimeout(() => { status.textContent = text; }, 0); };
+                const failed = () => { getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
+                clearTimeout(timer);
+                status.textContent = "";
+                navigator.clipboard?.writeText ? navigator.clipboard.writeText(COMMAND).then(() => say("Copied"), failed) : failed();
+            });
+        });
     </script>
 </body>
 </html>

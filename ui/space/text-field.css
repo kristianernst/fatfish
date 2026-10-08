@@ -41,11 +41,6 @@
     flex: none;
 }
 
-.text-field.is-hover:not(:has(:disabled)),
-.text-field:hover:not(:has(:disabled)):not(.is-focus):not(:has(:focus-visible)) {
-    border-color: var(--color-border-input);
-}
-
 .text-field.is-focus,
 .text-field:has(:focus-visible) {
     padding: calc(var(--space-3) - 2px) calc(var(--space-4) - 2px);
