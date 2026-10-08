@@ -39,6 +39,7 @@ pub fn error(code: &str) -> &'static str {
         "journal_snapshot_unavailable" => {
             "Dry run would change the journal. Run fatfish recent, then retry"
         }
+        "budget_invalid" => "Budget must be between 100 and 4000",
         _ => "fatfish hit an internal error. Run fatfish version to report it",
     }
 }

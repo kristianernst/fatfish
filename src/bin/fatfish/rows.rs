@@ -19,16 +19,7 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
         .iter()
         .map(|hit| {
             let at = OffsetDateTime::parse(&hit.at, &Rfc3339).map(local);
-            let time = at.map_or_else(
-                |_| "-".into(),
-                |at| {
-                    let clock = format!("{:02}:{:02}", at.hour(), at.minute());
-                    match at.date() == today {
-                        true => clock,
-                        false => format!("{:.3} {} {clock}", at.month().to_string(), at.day()),
-                    }
-                },
-            );
+            let time = at.map_or_else(|_| "-".into(), |at| when(at, at.date() == today));
             let feeder = match hit.feeder {
                 Feeder::Git => "git",
                 Feeder::Note => "note",
@@ -60,6 +51,15 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
             (head + &body).trim_end().to_owned()
         })
         .collect()
+}
+
+/// A local time as `14:02` when it is today, else `Oct 7 14:02` (v1.3).
+pub fn when(at: OffsetDateTime, today: bool) -> String {
+    let clock = format!("{:02}:{:02}", at.hour(), at.minute());
+    match today {
+        true => clock,
+        false => format!("{:.3} {} {clock}", at.month().to_string(), at.day()),
+    }
 }
 
 /// An RFC 3339 time as its local day, like `Oct 7`; `-` if it doesn't parse.

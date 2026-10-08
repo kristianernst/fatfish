@@ -1,10 +1,11 @@
-//! `fatfish`, the agents CLI (BRA-186, 3a): init, ingest, search, recent,
-//! forget and version over the engine. Std-only arguments; every line is
+//! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, search,
+//! recent, context, status, forget and version over the engine. Std-only arguments; every line is
 //! from copy v1.4. Text on a terminal, JSON when piped or with `--json`.
 
 mod copy;
 mod help;
 mod rows;
+mod status;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish_spikes::engine::{
-    Engine, Error, Hit, Init, Line, Paths, Preview, Query, Selector, Status,
+    Brief, Engine, Error, Hit, Init, Line, Paths, Preview, Query, Selector, Status,
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
@@ -35,6 +36,7 @@ const VALUES: &[(&str, &str)] = &[
     ("--ref", "REF"),
     ("--locator", "NAME"),
     ("--id", "ID"),
+    ("--budget", "800"),
 ];
 
 /// Every option each command takes, besides `--home`, `--wait`, `--json`
@@ -44,6 +46,7 @@ fn options(command: &str) -> &'static [&'static str] {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
+        "context" => &["--budget", "--since", "--feeder"],
         _ => &[],
     }
 }
@@ -68,6 +71,7 @@ struct Args {
     home: Option<PathBuf>,
     wait: Option<String>,
     help: bool,
+    json: bool,
 }
 
 impl Args {
@@ -87,7 +91,7 @@ impl Args {
             match arg.as_str() {
                 "-h" | "--help" => args.help = true,
                 // Read in main, so a parse error is JSON when asked too.
-                "--json" => {}
+                "--json" => args.json = true,
                 "--home" => args.home = Some(value()?.into()),
                 "--wait" => args.wait = Some(value()?),
                 option if option.starts_with('-') && option.len() > 1 => {
@@ -183,13 +187,19 @@ impl Cli {
         }
         if help::command(&command).is_none() {
             return Err(Fail::Usage(match command.as_str() {
-                "context" | "status" | "pause" | "resume" | "served" => {
+                "pause" | "resume" | "served" => {
                     format!("{command} is not available in this version. See fatfish --help")
                 }
                 _ => format!("Unknown command: {command}. See fatfish --help"),
             }));
         }
-        if command != "search"
+        // context always prints markdown, so it has no --json (copy v1.4).
+        if command == "context" && self.args.json {
+            return Err(Fail::Usage(
+                "Unknown option for context: --json. See fatfish context --help".into(),
+            ));
+        }
+        if !matches!(command.as_str(), "search" | "context")
             && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -208,6 +218,9 @@ impl Cli {
         let query = self.query()?;
         let selector = (command == "forget").then(|| self.selector()).transpose()?;
         let terms = (command == "search").then(|| self.terms()).transpose()?;
+        let brief = (command == "context")
+            .then(|| self.brief(&query))
+            .transpose()?;
         self.paths = Some(resolve(self.args.home.as_deref())?);
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
@@ -230,6 +243,29 @@ impl Cli {
                     &hits,
                     "Nothing matched. Try fewer terms or a longer --since",
                 )
+            }
+            "context" => {
+                let (terms, brief) = brief.expect("context brief");
+                let brief = engine
+                    .context(&terms, &brief)
+                    .map_err(|e| self.since_usage(e))?;
+                let _ = std::io::stdout().lock().write_all(brief.as_bytes());
+                Ok(0)
+            }
+            "status" => {
+                let health = engine.status()?;
+                if self.json {
+                    say(&status::json(&health, &local_offset));
+                } else {
+                    let lime = color().then_some(match std::env::var("COLORTERM").as_deref() {
+                        Ok("truecolor" | "24bit") => "\x1b[38;2;184;204;122m",
+                        _ => "\x1b[38;5;150m",
+                    });
+                    for line in status::text(&health, &local_offset, lime) {
+                        say(&line);
+                    }
+                }
+                Ok(status::exit(&health))
             }
             "recent" => {
                 let hits = engine.recent(&query).map_err(|e| self.since_usage(e))?;
@@ -547,6 +583,37 @@ impl Cli {
         Ok(terms)
     }
 
+    /// context's terms (none needs --since) and options. The budget is
+    /// checked before the journal opens, as the engine checks it.
+    fn brief(&self, query: &Query) -> Result<(String, Brief), Fail> {
+        let terms = match self.args.words.join(" ").split_whitespace().count() {
+            0 if !self.args.has("--since") => {
+                return Err(Fail::Usage(
+                    "context needs terms or --since. See fatfish context --help".into(),
+                ));
+            }
+            0 => String::new(),
+            _ => self.terms()?,
+        };
+        let budget = match self.args.one("--budget") {
+            None => Brief::default().budget,
+            Some(n) => n
+                .parse()
+                .ok()
+                .filter(|n| (100..=4000).contains(n))
+                .ok_or(Fail::Engine(Error {
+                    code: "budget_invalid",
+                    newer_format: None,
+                }))?,
+        };
+        let brief = Brief {
+            budget,
+            since: query.since.clone(),
+            feeders: query.feeders.clone(),
+        };
+        Ok((terms, brief))
+    }
+
     /// The engine's only `usage` left after the checks above is `--since`.
     fn since_usage(&self, error: Error) -> Fail {
         match error.code {
@@ -623,6 +690,13 @@ fn local_offset(unix: i64) -> UtcOffset {
         .ok()
         .and_then(|s| UtcOffset::from_whole_seconds(s).ok())
         .unwrap_or(UtcOffset::UTC)
+}
+
+/// Color is off when NO_COLOR is set and not empty, or TERM is dumb
+/// (BRA-183 v1.4); status calls this only on a terminal.
+fn color() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    !set("NO_COLOR") && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
 }
 
 /// JSON objects keep the field order the copy gives (serde_json's own maps
