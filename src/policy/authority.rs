@@ -390,7 +390,7 @@ impl<C: Clock> PolicyAuthority<C> {
         match want {
             Want::Text => match kind {
                 SourceKind::Native => self.permissions.accessibility,
-                SourceKind::Browser | SourceKind::Editor => true,
+                SourceKind::Browser | SourceKind::Editor | SourceKind::Agent => true,
             },
             Want::Image(_) => self.permissions.screen_recording,
         }

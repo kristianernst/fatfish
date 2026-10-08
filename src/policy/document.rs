@@ -2,7 +2,7 @@
 
 use super::admission::{DenyReason, ImageCaptureMode, MAX_AUTHORIZING_GRANTS, Want};
 use super::identity::{EditorResource, Origin, SourceIdentity, bounded, traversal_free};
-use super::ids::{GrantId, SourceKind, WorkspaceId};
+use super::ids::{Feeder, GrantId, SourceKind, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 /// Only vocabulary this build understands. Another version is refused, not
@@ -115,6 +115,9 @@ enum Selector {
         workspace_root_id: String,
         path_prefix: String,
     },
+    AgentFeeder {
+        feeder: Feeder,
+    },
 }
 
 pub struct CompiledPolicy {
@@ -147,6 +150,12 @@ impl CompiledPolicy {
                 // editors (§10.5). Refuse the grant rather than silently
                 // downgrading it to reviewed.
                 return Err(PolicyError::AutomaticVisualUnavailable);
+            }
+            if grant.images != ImageGrant::Deny
+                && matches!(grant.selector, Selector::AgentFeeder { .. })
+            {
+                // Agent feeders carry text only.
+                return Err(PolicyError::InvalidRule);
             }
         }
         for selector in &document.denies {
@@ -182,6 +191,7 @@ impl CompiledPolicy {
                     return Err(DenyReason::HardExcluded);
                 }
             }
+            SourceIdentity::Agent { .. } => {}
         }
         Ok(())
     }
@@ -254,6 +264,7 @@ impl Selector {
                 workspace_root_id,
                 path_prefix,
             } => bounded(workspace_root_id, 100) && valid_prefix(path_prefix),
+            Selector::AgentFeeder { .. } => true,
         };
         if ok {
             Ok(())
@@ -330,6 +341,9 @@ impl Selector {
                     resource: EditorResource::CanonicalFile(path),
                 },
             ) => workspace_root_id == actual && path_within(path_prefix, path, case),
+            (Selector::AgentFeeder { feeder }, SourceIdentity::Agent { feeder: actual }) => {
+                feeder == actual
+            }
             _ => false,
         }
     }

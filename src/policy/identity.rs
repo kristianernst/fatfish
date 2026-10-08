@@ -1,7 +1,7 @@
 //! Normalized source identity. Policy compares parsed values; window titles are
 //! not identity.
 
-use super::ids::{InvalidId, SourceKind};
+use super::ids::{Feeder, InvalidId, SourceKind};
 use serde::Deserialize;
 use std::fmt;
 
@@ -110,6 +110,8 @@ pub enum SourceIdentity {
         workspace_root_id: String,
         resource: EditorResource,
     },
+    /// Agent-workspace feeder, not native capture.
+    Agent { feeder: Feeder },
 }
 
 impl SourceIdentity {
@@ -118,6 +120,7 @@ impl SourceIdentity {
             SourceIdentity::Native { .. } => SourceKind::Native,
             SourceIdentity::Browser { .. } => SourceKind::Browser,
             SourceIdentity::Editor { .. } => SourceKind::Editor,
+            SourceIdentity::Agent { .. } => SourceKind::Agent,
         }
     }
 
@@ -158,6 +161,7 @@ impl SourceIdentity {
                         EditorResource::Unresolved => false,
                     }
             }
+            SourceIdentity::Agent { .. } => true,
         };
         if ok { Ok(()) } else { Err(INVALID) }
     }
@@ -191,6 +195,9 @@ impl SourceIdentity {
                     ..
                 },
             ) => workspace_root_id == other,
+            (SourceIdentity::Agent { feeder }, SourceIdentity::Agent { feeder: other }) => {
+                feeder == other
+            }
             _ => false,
         }
     }
