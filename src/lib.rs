@@ -511,8 +511,9 @@ mod library_abi_tests {
     use std::ffi::CString;
 
     fn new_directory(name: &str) -> (std::path::PathBuf, CString) {
-        let directory =
-            std::env::temp_dir().join(format!("fatfish-library-abi-{name}-{}", std::process::id()));
+        let directory = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("fatfish-library-abi-{name}-{}", std::process::id()));
         assert!(!directory.exists());
         let path = CString::new(directory.to_str().unwrap()).unwrap();
         (directory, path)
