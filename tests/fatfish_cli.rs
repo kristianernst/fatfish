@@ -601,7 +601,14 @@ fn forget_dry_run_refuses_a_wal_without_its_index() {
         )
     );
     let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
-    assert_eq!((tty.code, tty.out.as_str()), (2, ""));
+    assert_eq!(
+        (tty.code, tty.out.as_str(), tty.err.as_str()),
+        (
+            2,
+            "",
+            "Dry run would change the journal. Run fatfish recent, then retry\n"
+        )
+    );
     assert_eq!(files(), before);
     assert_eq!(home.run(&["recent"], "", false).lines().len(), 1);
     let all = home.run(&["forget", "--all", "--dry-run"], "", false);
