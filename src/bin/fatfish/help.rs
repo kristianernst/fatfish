@@ -74,8 +74,11 @@ Usage: fatfish ingest [--json] < lines.jsonl
 Store git commits or notes. Each stdin line is one JSON
 object with v (1), feeder (git or note), text, and an
 optional ref and locator: at the top level or inside an
-item object, not both. Other fields are rejected.
-Up to 500 lines and 8 MiB per call.
+item object, not both. A git line may also carry
+captured at the top level: its commit time in UTC, like
+2026-10-08T21:16:11Z, within the last 30 days. Without
+it, an item is dated when it's stored. Other fields are
+rejected. Up to 500 lines and 8 MiB per call.
 
 On a terminal it prints one summary line, and one line
 per rejected line on stderr. Piped or with --json, it
