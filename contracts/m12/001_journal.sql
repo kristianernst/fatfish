@@ -9,7 +9,7 @@ CREATE TABLE schema_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 ) STRICT;
-INSERT INTO schema_meta VALUES ('schema_version', '1');
+INSERT INTO schema_meta VALUES ('schema_version', '2');
 INSERT INTO schema_meta VALUES ('digest_scheme_version', '1');
 
 CREATE TABLE workspaces (
@@ -22,7 +22,7 @@ CREATE TABLE workspaces (
 CREATE TABLE sources (
   source_id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
-  kind TEXT NOT NULL CHECK(kind IN ('native','browser','editor')),
+  kind TEXT NOT NULL CHECK(kind IN ('native','browser','editor','agent')),
   approved_identity_json TEXT NOT NULL CHECK(json_valid(approved_identity_json)),
   UNIQUE(source_id, workspace_id)
 ) STRICT;
@@ -105,7 +105,9 @@ CREATE TABLE coverage_gaps (
     'policy_excluded','paused','session_unverified','source_changed',
     'permission_missing','adapter_unavailable','timeout','queue_full',
     'storage_blocked','size_limit','sampling_gap')),
-  modality TEXT NOT NULL CHECK(modality IN ('text','image','all'))
+  modality TEXT NOT NULL CHECK(modality IN ('text','image','all')),
+  -- Allowlisted agent feeder id; NULL for native and pre-v2 gaps.
+  feeder TEXT CHECK(feeder IN ('git','note'))
   -- No source title, URL, input text, or path in a suppressed gap.
 ) STRICT;
 

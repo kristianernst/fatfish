@@ -262,7 +262,7 @@ impl Journal {
                 let reason = serde_json::to_value(reason).map_err(|_| "gap_reason_invalid")?;
                 // One latest writer-time point per pair; no inferred continuous gap.
                 self.db.execute(
-                    "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,?4,'all')",
+                    "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,?4,'all',NULL)",
                     &[
                         Param::Text(&random_id()?),
                         Param::Text(device.as_str()),

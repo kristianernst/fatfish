@@ -15,7 +15,7 @@ use fatfish_spikes::policy::authority::{CaptureState, Permissions, PolicyAuthori
 use fatfish_spikes::policy::clock::{Clock, ManualClock};
 use fatfish_spikes::policy::document::PolicyError;
 use fatfish_spikes::policy::identity::{EditorResource, Origin, SourceIdentity};
-use fatfish_spikes::policy::ids::{Modality, RetentionClass, SourceId, WorkspaceId};
+use fatfish_spikes::policy::ids::{Feeder, Modality, RetentionClass, SourceId, WorkspaceId};
 use serde_json::{Value, json};
 
 const NOTES: &str = "com.fixture.Notes";
@@ -1739,4 +1739,56 @@ fn automatic_browser_grant() -> String {
         }],
     })
     .to_string()
+}
+
+#[test]
+fn agent_feeders_admit_text_and_never_images() {
+    let grant = |images: &str| {
+        format!(
+            r#"{{"schema_version":1,"capture_enabled":true,"grants":[{{"id":"agents-git","workspace_id":"agents","selector":{{"kind":"agent_feeder","feeder":"git"}},"text":true{images}}}]}}"#
+        )
+    };
+    let clock = ManualClock::new(0);
+    let mut authority = PolicyAuthority::new(&clock);
+    let reviewed = grant(r#","images":"reviewed_only""#);
+    assert_eq!(
+        authority.activate_policy(&reviewed),
+        Err(PolicyError::InvalidRule)
+    );
+    let automatic = grant(r#","images":"automatic_native""#);
+    let refused = Err(PolicyError::AutomaticVisualUnavailable);
+    assert_eq!(authority.activate_policy(&automatic), refused);
+    let mut authority = ready(&grant(""), &clock);
+    let git = source();
+    let note = SourceId::parse("00000000-0000-4000-8000-000000000045").unwrap();
+    let mut admit = |source: &SourceId, feeder, want| {
+        let identity = SourceIdentity::Agent { feeder };
+        authority.admit(&Request {
+            source,
+            identity: &identity,
+            want,
+        })
+    };
+    assert!(matches!(
+        admit(&git, Feeder::Git, Want::Text),
+        Decision::Admit(_)
+    ));
+    let modes = [
+        ImageCaptureMode::Reviewed,
+        ImageCaptureMode::AutomaticNative,
+    ];
+    for mode in modes {
+        assert!(matches!(
+            admit(&git, Feeder::Git, Want::Image(mode)),
+            Decision::Deny(DenyReason::ModalityNotGranted)
+        ));
+    }
+    assert!(matches!(
+        admit(&git, Feeder::Note, Want::Text),
+        Decision::Deny(DenyReason::SourceRebound)
+    ));
+    assert!(matches!(
+        admit(&note, Feeder::Note, Want::Text),
+        Decision::Deny(DenyReason::NoGrant)
+    ));
 }

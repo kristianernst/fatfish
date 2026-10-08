@@ -103,6 +103,15 @@ pub enum SourceKind {
     Native,
     Browser,
     Editor,
+    Agent,
+}
+
+/// Allowlisted agent-workspace feeder: an id, never a repo, path or agent name.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feeder {
+    Git,
+    Note,
 }
 
 /// Text and images are separately authorized (INV-07).

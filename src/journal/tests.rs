@@ -53,6 +53,7 @@ fn close_inherited(cmd: &mut Command) {
 }
 
 mod adversarial;
+mod agent;
 mod blackbox;
 mod crash;
 mod deletion;
@@ -863,7 +864,7 @@ fn newer_or_interrupted_schema_blocks_without_reinterpretation() {
     let j = f.create();
     let result: Result<(), String> = transaction(&j.db, || {
         j.db.execute("CREATE TABLE interrupted (id INTEGER)", &[])?;
-        j.db.execute("UPDATE schema_meta SET value='3'", &[])?;
+        j.db.execute("UPDATE schema_meta SET value='4'", &[])?;
         Err("injected_migration_failure".into())
     });
     assert!(result.is_err());
@@ -883,7 +884,7 @@ fn newer_or_interrupted_schema_blocks_without_reinterpretation() {
             &[]
         )
         .unwrap(),
-        Cell::Text("2".into())
+        Cell::Text("3".into())
     );
 }
 

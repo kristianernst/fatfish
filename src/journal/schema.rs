@@ -106,6 +106,7 @@ fn validate(
         "native" => "native_process_window",
         "browser" => "browser_sender_document",
         "editor" => "editor_resource",
+        "agent" => "agent_feeder",
         _ => return Err(error),
     };
     if value["source"]["identity_method"] != identity_method {
@@ -383,15 +384,39 @@ pub(crate) fn text_body(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str>
     Ok(body)
 }
 
-/// Submitted metadata for synthetic-text (`synthetic-runtime`) or ax-text (`live-ax`).
+/// Submitted metadata for synthetic-text (`synthetic-runtime`) or ax-text (`live-ax`),
+/// from a native window or an agent feeder.
 pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static str> {
-    let SourceIdentity::Native {
-        bundle_id,
-        process_instance_id,
-        window_token,
-    } = &submission.identity
-    else {
-        return Err("runtime_provenance_missing");
+    let source_id = submission.source.as_str();
+    let (source, extent) = match &submission.identity {
+        SourceIdentity::Native {
+            bundle_id,
+            process_instance_id,
+            window_token,
+        } => (
+            json!({
+                "source_id": source_id,
+                "kind": "native",
+                "application": {"bundle_id": bundle_id, "process_instance_id": process_instance_id},
+                "identity_method": "native_process_window",
+                "source_token": window_token,
+                "approved_label": null,
+                "approved_locator": null
+            }),
+            "window_text",
+        ),
+        SourceIdentity::Agent { feeder } => (
+            json!({
+                "source_id": source_id,
+                "kind": "agent",
+                "identity_method": "agent_feeder",
+                "agent": {"feeder": feeder},
+                "approved_label": null,
+                "approved_locator": null
+            }),
+            "explicit_document",
+        ),
+        _ => return Err("runtime_provenance_missing"),
     };
     if submission.modality != Modality::Text
         || submission.encoding != TEXT_ENCODING
@@ -437,15 +462,7 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
             "version": env!("CARGO_PKG_VERSION"),
             "submission_id": submission.id.as_str()
         },
-        "source": {
-            "source_id": submission.source.as_str(),
-            "kind": "native",
-            "application": {"bundle_id": bundle_id, "process_instance_id": process_instance_id},
-            "identity_method": "native_process_window",
-            "source_token": window_token,
-            "approved_label": null,
-            "approved_locator": null
-        },
+        "source": source,
         "authorization": {
             "policy_version": 1,
             "policy_epoch": submission.epochs.policy.get().to_string(),
@@ -468,7 +485,7 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
                 "limits_reached": submission.limits_reached
             },
             "kind": "text",
-            "extent": "window_text",
+            "extent": extent,
             "approved_text_utf8_bytes": utf8_bytes,
             "editable_state": editable_state
         }],

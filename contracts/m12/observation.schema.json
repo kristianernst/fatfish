@@ -65,7 +65,8 @@
           "enum": [
             "native",
             "browser",
-            "editor"
+            "editor",
+            "agent"
           ]
         },
         "application": {
@@ -93,7 +94,8 @@
           "enum": [
             "native_process_window",
             "browser_sender_document",
-            "editor_resource"
+            "editor_resource",
+            "agent_feeder"
           ]
         },
         "source_token": {
@@ -163,14 +165,28 @@
             "workspace_root_id",
             "resource_scheme"
           ]
+        },
+        "agent": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "feeder": {
+              "type": "string",
+              "enum": [
+                "git",
+                "note"
+              ]
+            }
+          },
+          "required": [
+            "feeder"
+          ]
         }
       },
       "required": [
         "source_id",
         "kind",
-        "application",
         "identity_method",
-        "source_token",
         "approved_label",
         "approved_locator"
       ],
@@ -223,6 +239,38 @@
             "not": {
               "required": [
                 "editor"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "agent"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "agent"
+            ],
+            "properties": {
+              "identity_method": {
+                "const": "agent_feeder"
+              },
+              "application": false,
+              "source_token": false
+            }
+          },
+          "else": {
+            "required": [
+              "application",
+              "source_token"
+            ],
+            "not": {
+              "required": [
+                "agent"
               ]
             }
           }

@@ -43,6 +43,7 @@ const MAX_PENDING_GAPS: usize = 32;
 const GAP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const SCHEMA: &str = include_str!("../../contracts/m12/001_journal.sql");
 const EXTENSION: &str = include_str!("maintenance.sql");
+const MIGRATE_3: &str = include_str!("migrate_3.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
 
 pub struct Journal {
@@ -136,26 +137,28 @@ impl Journal {
             })?;
             owner
         } else {
-            // There is no shipped version to upgrade yet. Never reinterpret an
-            // illustrative v1 database or overwrite an interrupted initialization.
-            if db.scalar(
+            // Only format 2 upgrades, after it proves to be a journal. Never
+            // reinterpret a contract-only, newer or interrupted database.
+            let version = db.scalar(
                 "SELECT value FROM schema_meta WHERE key='schema_version'",
                 &[],
-            )? != Cell::Text("2".into())
-            {
+            )?;
+            if version != Cell::Text("2".into()) && version != Cell::Text("3".into()) {
                 return Err("journal_schema_version_blocked".into());
             }
             db.query(
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
                 &[],
             )?;
-            match db.scalar(
+            let owner = match db.scalar(
                 "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
                 &[],
             )? {
                 Cell::Text(value) if (8..=128).contains(&value.len()) => value,
                 _ => return Err("journal_schema_version_blocked".into()),
-            }
+            };
+            upgrade_store(&db, &version)?;
+            owner
         };
         runtime::stored_pause(&db)?;
         let digest_key = derive_key(key);
@@ -494,6 +497,33 @@ fn transaction<T>(db: &Connection, body: impl FnOnce() -> Result<T, String>) -> 
             Err(error)
         }
     }
+}
+
+/// The one store-upgrade entry point, run only after the store proves to be a
+/// journal. Steps run in order; a key-format step belongs before the schema step.
+fn upgrade_store(db: &Connection, version: &Cell) -> Result<(), String> {
+    if *version == Cell::Text("2".into()) {
+        migrate_3(db)?;
+    }
+    Ok(())
+}
+
+/// Rebuilding `sources` needs foreign keys off; it is a no-op inside a transaction.
+fn migrate_3(db: &Connection) -> Result<(), String> {
+    db.execute("PRAGMA foreign_keys=OFF", &[])?;
+    let migrated = transaction(db, || {
+        execute_script(db, MIGRATE_3)?;
+        if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
+            Ok(())
+        } else {
+            Err("journal_migration_failed".into())
+        }
+    });
+    db.execute("PRAGMA foreign_keys=ON", &[])?;
+    if db.scalar("PRAGMA foreign_keys", &[])? != Cell::Integer(1) {
+        return Err("journal_migration_failed".into());
+    }
+    migrated
 }
 
 fn execute_script(db: &Connection, sql: &str) -> Result<(), String> {
