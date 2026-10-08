@@ -24,6 +24,8 @@ const DEFINES: &[(&str, Option<&str>)] = &[
 ];
 
 fn main() {
+    git_sha();
+
     println!("cargo:rerun-if-changed={AMALGAMATION}");
     println!("cargo:rerun-if-changed=build.rs");
     let bytes = std::fs::read(AMALGAMATION).expect("BLOCKED: vendored SQLCipher missing");
@@ -53,4 +55,25 @@ fn main() {
         }
     }
     build.compile("fatfish_sqlcipher");
+}
+
+/// The commit `fatfish version` reports. Rebuilt when HEAD moves.
+fn git_sha() {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        out.status.success().then(|| text.trim().to_owned())
+    };
+    for name in ["HEAD", "refs/heads", "packed-refs"] {
+        let path = git(&["rev-parse", "--git-path", name]);
+        if let Some(path) = path.filter(|p| std::path::Path::new(p).exists()) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let sha = git(&["rev-parse", "HEAD"])
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    println!(
+        "cargo:rustc-env=FATFISH_GIT_SHA={}",
+        sha.as_deref().unwrap_or("unknown")
+    );
 }

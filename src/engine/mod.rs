@@ -6,7 +6,8 @@ mod ingest;
 #[cfg(test)]
 mod tests;
 
-pub use ingest::Line;
+pub use crate::runtime::sink::Issue;
+pub use ingest::{Line, Reject};
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -160,7 +161,7 @@ pub enum Status {
     Ok(String),
     /// The stored item's id, or `None` while the first copy is still in flight.
     Dup(Option<String>),
-    Rejected(&'static str),
+    Rejected(Reject),
 }
 
 pub enum Selector {
