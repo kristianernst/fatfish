@@ -43,7 +43,7 @@ else
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
   [ -z "$missing" ] ||
-    die "missing:$missing (needed to build the vendored OpenSSL). Debian/Ubuntu: apt install build-essential perl"
+    die "missing:$missing (needed to build the vendored OpenSSL). Debian/Ubuntu: sudo apt install build-essential perl"
 fi
 
 echo "install: building fatfish (the first build takes a few minutes)" >&2
@@ -68,15 +68,62 @@ ask=--version
 status=0
 version="$("$bindir/fatfish" --version 2>/dev/null)" || status=$?
 if [ "$status" -eq 64 ]; then
-  echo "install: this build has no --version yet; checking fatfish version" >&2
   ask=version
   status=0
   version="$("$bindir/fatfish" version)" || status=$?
 fi
 [ "$status" -eq 0 ] || die "$bindir/fatfish $ask exited $status"
 [ -n "$version" ] || die "$bindir/fatfish $ask printed nothing"
-echo "Installed $bindir/fatfish: $version"
-case ":$PATH:" in
-  *":$bindir:"*) ;;
-  *) echo "$bindir is not on your PATH. Add it: export PATH=\"$bindir:\$PATH\"" ;;
+# stdout is a pipe here, so the CLI answers in JSON (it has no flag to force
+# text). Rebuild its terminal line, "fatfish 0.1.0 (bae07250)", with sed.
+case "$version" in
+  *"{"*)
+    v="$(printf '%s\n' "$version" | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | sed -n 1p)"
+    sha="$(printf '%s\n' "$version" | sed -n 's/.*"git_sha": *"\([^"]\{1,8\}\)[^"]*".*/\1/p' | sed -n 1p)"
+    if [ -z "$v" ]; then
+      version=""
+    elif [ -n "$sha" ]; then
+      version="fatfish $v ($sha)"
+    else
+      version="fatfish $v"
+    fi
+    ;;
 esac
+if [ -n "$version" ]; then
+  echo "Installed $bindir/fatfish: $version"
+else
+  echo "Installed $bindir/fatfish"
+fi
+
+# PATH hint, only when no PATH entry is the install dir. Compare without
+# trailing slashes and with symlinks resolved (pwd -P), so ~/.local/bin/ or a
+# symlink to it counts as on PATH.
+canon() {
+  c="$1"
+  while :; do
+    case "$c" in
+      / | "") break ;;
+      */) c="${c%/}" ;;
+      *) break ;;
+    esac
+  done
+  if [ -d "$c" ]; then
+    r="$(CDPATH='' cd "$c" 2>/dev/null && pwd -P)" && c="$r"
+  fi
+  printf '%s\n' "$c"
+}
+want="$(canon "$bindir")"
+onpath=no
+oldifs="$IFS"
+IFS=:
+set -f
+for p in $PATH; do
+  [ -n "$p" ] && [ "$(canon "$p")" = "$want" ] && onpath=yes && break
+done
+set +f
+IFS="$oldifs"
+if [ "$onpath" = no ]; then
+  [ -n "${FATFISH_BIN_DIR:-}" ] && show="$bindir" || show='$HOME/.local/bin'
+  echo "$bindir is not on your PATH. Add this line to ~/.profile or your shell's rc file (~/.bashrc, ~/.zshrc), then open a new terminal:"
+  echo "  export PATH=\"$show:\$PATH\""
+fi

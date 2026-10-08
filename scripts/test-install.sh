@@ -9,7 +9,11 @@
 #     rename: the inode changes);
 #   - a binary whose --version prints nothing: install.sh fails;
 #   - a binary without --version (exit 64): the version command is used,
-#     and must print something too.
+#     silently (no note on stderr), and must print something too;
+#   - a binary that prints JSON (as the CLI does when piped): the install line
+#     is the terminal form "fatfish 0.1.0 (bae07250)", never raw JSON;
+#   - PATH hint: none when the dir is on PATH with a trailing slash or through
+#     a symlink; otherwise it names ~/.profile and the export line.
 set -eu
 cd "$(dirname "$0")/.."
 root="$(pwd -P)"
@@ -91,10 +95,69 @@ install
 printf '#!/bin/sh\n[ "$1" = version ] || exit 64\necho "fatfish 9.9.8 (old)"\n' \
   >"$tmp/target/release/fatfish"
 install
+if grep -q 'no --version' "$tmp/out" "$tmp/err" || grep -qv '^install: building fatfish' "$tmp/err"; then
+  bad "version fallback: want it silent (stderr: only the building line)"
+fi
 [ "$st" -eq 0 ] && grep -q 'fatfish 9.9.8 (old)' "$tmp/out" || bad "no --version: want the version command (exit $st)"
 printf '#!/bin/sh\n[ "$1" = version ] || exit 64\n' >"$tmp/target/release/fatfish"
 install
 [ "$st" -ne 0 ] && grep -q 'version printed nothing' "$tmp/err" || bad "no --version, silent version: want a failure (exit $st)"
+
+# The CLI answers in JSON when stdout is a pipe, as it is for install.sh: the
+# install line must be the terminal form, never raw JSON, both for a JSON
+# --version and for the exit-64 fallback to the version command.
+json='{"v":1,"ok":true,"version":"0.1.0","git_sha":"bae072505cf4b2d57055ad041056d2e7b41f0801","journal_format":3,"cipher_version":"4.19.0 community"}'
+printf '#!/bin/sh\necho '"'%s'"'\n' "$json" >"$tmp/target/release/fatfish"
+install
+if [ "$st" -ne 0 ] || ! grep -q 'Installed .*: fatfish 0.1.0 (bae07250)$' "$tmp/out" || grep -q '{' "$tmp/out"; then
+  sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+  bad "JSON --version: want 'fatfish 0.1.0 (bae07250)' and no JSON (exit $st)"
+fi
+printf '#!/bin/sh\n[ "$1" = version ] || exit 64\necho '"'%s'"'\n' "$json" >"$tmp/target/release/fatfish"
+install
+if [ "$st" -ne 0 ] || ! grep -q 'Installed .*: fatfish 0.1.0 (bae07250)$' "$tmp/out" || grep -q '{' "$tmp/out"; then
+  sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+  bad "JSON version fallback: want 'fatfish 0.1.0 (bae07250)' and no JSON (exit $st)"
+fi
+printf '#!/bin/sh\necho '"'%s'"'\n' '{"v":1,"ok":true}' >"$tmp/target/release/fatfish"
+install
+[ "$st" -eq 0 ] && ! grep -q '{' "$tmp/out" && grep -q "^Installed $tmp/dest/fatfish\$" "$tmp/out" ||
+  bad "JSON without a version: want a bare Installed line, no JSON (exit $st)"
+
+# PATH hint: none when the dir is on PATH, even with a trailing slash or
+# through a symlink; otherwise it says where the export line goes.
+printf '#!/bin/sh\necho "fatfish 9.9.9 (test)"\n' >"$tmp/target/release/fatfish"
+nohint() {
+  if [ "$st" -ne 0 ] || grep -q 'not on your PATH' "$tmp/out"; then
+    sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+    bad "$1: want exit 0 and no PATH hint (exit $st)"
+  fi
+}
+install PATH="$bin:$tmp/dest"
+nohint "dir on PATH"
+install PATH="$bin:$tmp/dest/"
+nohint "dir on PATH with a trailing slash"
+install PATH="$bin:$tmp/dest//:/nowhere"
+nohint "dir on PATH with two trailing slashes"
+ln -s "$tmp/dest" "$tmp/link"
+install PATH="$bin:$tmp/link"
+nohint "symlink to the dir on PATH"
+install PATH="$bin:$tmp/link/"
+nohint "symlink to the dir on PATH, trailing slash"
+install
+if [ "$st" -ne 0 ] || ! grep -q "^$tmp/dest is not on your PATH. Add this line to ~/.profile or your shell's rc file (~/.bashrc, ~/.zshrc)" "$tmp/out" ||
+  ! grep -qx "  export PATH=\"$tmp/dest:\$PATH\"" "$tmp/out"; then
+  sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+  bad "dir not on PATH: want the ~/.profile hint naming $tmp/dest (exit $st)"
+fi
+# Default dir (FATFISH_BIN_DIR empty = unset): the hint shows $HOME/.local/bin
+# literally, as the README does.
+install FATFISH_BIN_DIR=
+if [ "$st" -ne 0 ] || [ ! -x "$tmp/home/.local/bin/fatfish" ] ||
+  ! grep -qx '  export PATH="$HOME/.local/bin:$PATH"' "$tmp/out"; then
+  sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+  bad "default dir: want ~/.local/bin and the \$HOME/.local/bin hint (exit $st)"
+fi
 
 if [ "$fails" -ne 0 ]; then
   echo "test-install: $fails check(s) failed" >&2
