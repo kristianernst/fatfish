@@ -293,7 +293,7 @@
         const COMMAND = "curl -fsSL https://fatfish.example/install | sh";
         const SHA256 = "0000000000000000000000000000000000000000000000000000000000000000";
         const FACTS = [
-            { icon: "lock", title: "Stored on this device, encrypted", detail: "Encrypted journal, key file on this device" },
+            { icon: "lock", title: "Stored on this machine, encrypted", detail: "Encrypted journal, key file on this machine" },
             { icon: "power", title: "Capture is off until you connect a source", detail: "Connect git or add a note when you're ready" },
             { icon: "terminal", title: "Works with your agents through the CLI", detail: 'fatfish context "<task>" --budget 800' },
         ];
@@ -302,10 +302,10 @@
         // Install doc v1.3 part 2. A [left, right] pair is a status row with its state at the right edge.
         const TERMINALS = [
             { id: "init", caption: "First run", lines: ["$ fatfish init", "Key created", "  ~/.config/fatfish/agents.key",
-                "Journal created", "  ~/.local/share/fatfish/agents/", "", "fatfish", "Stored on this device, encrypted",
+                "Journal created", "  ~/.local/share/fatfish/agents/", "", "fatfish", "Stored on this machine, encrypted",
                 "Capture is off until you connect a source", "", "Connect git to start", "  cd <repo> && feed-git.sh",
                 "Add a note", '  fatfish ingest --feeder note --text "..."'] },
-            { id: "init-again", caption: "Running it again", lines: ["$ fatfish init", "Already set up on this device, nothing changed",
+            { id: "init-again", caption: "Running it again", lines: ["$ fatfish init", "Already set up on this machine, nothing changed.",
                 "$ echo $?", "0", "$ fatfish init | cat", '{"v":1,"ok":true,"status":"already_initialized"}'] },
             { id: "key-permissions", caption: "Key file readable by others", lines: ["$ chmod 644 ~/.config/fatfish/agents.key",
                 "$ fatfish init", "Key file is readable by others, nothing changed",
@@ -315,7 +315,7 @@
             { id: "journal-missing", caption: "Key, but no journal", lines: ["$ fatfish init", "Key found but no journal, nothing changed",
                 "Expected the journal at ~/.local/share/fatfish/agents/", "$ echo $?", "2"] },
             { id: "status-first-run", caption: "Before connecting anything", lines: ["$ fatfish status", "fatfish",
-                "Stored on this device, encrypted", "Capture is off until you connect a source", "", "Sources", "Git",
+                "Stored on this machine, encrypted", "Capture is off until you connect a source", "", "Sources", "Git",
                 "  Not connected", "Notes", "  Not connected", "", ...NOT_SET_UP, "$ echo $?", "0"] },
             { id: "connect-git", caption: "Connect git", lines: ["$ cd ~/code/fatfish && feed-git.sh",
                 "42 commits from fatfish: 42 new, 0 already stored", "$ cd ~/code/site && feed-git.sh",
@@ -325,8 +325,8 @@
             { id: "add-note", caption: "Add a note", lines: ["$ fatfish ingest --feeder note \\",
                 '    --text "Release checklist: tag, notes, smoke test"', "Stored 1, 0 duplicates, 0 rejected."] },
             { id: "status-after", caption: "Then fatfish status", lines: ["$ fatfish status", "fatfish",
-                "Stored on this device, encrypted", "", ["Journal", "Healthy"], "  Continuous since 15:02, no gaps", "",
-                "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This device", "", ...NOT_SET_UP] },
+                "Stored on this machine, encrypted", "", ["Journal", "Healthy"], "  Continuous since 15:02, no gaps", "",
+                "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP] },
         ];
         const LIVE = ["Live", "Healthy"];
 
@@ -350,7 +350,7 @@
                     <p class="install-wordmark">fatfish</p>
                     <div class="install-hero-row">
                         <div class="install-hero">
-                            <h1 class="install-pitch">Your work, kept on this device, served back as context</h1>
+                            <h1 class="install-pitch">Your work, kept on this machine, served back as context</h1>
                             <p class="install-support">An encrypted journal of your work that stays on this machine, for you and your agents.</p>
                             <div class="install-command">
                                 <p class="install-command-label">Install from a terminal</p>

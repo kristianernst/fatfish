@@ -1,5 +1,5 @@
 /* Shared fatfish app-frame helpers for the ui/space plates. Synthetic only. */
-const STORED = "Stored on this device, encrypted";
+const STORED = "Stored on this machine, encrypted";
 const node = (tag, className = "", text = "") => Object.assign(document.createElement(tag), { className, textContent: text });
 const wrap = (el, ...kids) => (el.append(...kids), el);
 const img = (src, cls = "") => Object.assign(node("img", cls), { src: `icons/${src}.svg`, width: 20, height: 20, alt: "" });
@@ -124,21 +124,21 @@ function overviewEmpty() {
 }
 
 function sourcesPanel(kind) {
-    const kids = [header("Sources", ["Pluggable, and kept on this device"], false)];
+    const kids = [header("Sources", ["Pluggable, and kept on this machine"], false)];
     if (kind === "live") {
         kids.push(
             row({ icon: "git", title: "Git", detail: "3 repos", meta: "Live", live: true }),
-            row({ icon: "notes", title: "Notes", detail: "This device", meta: "Live", live: true }),
+            row({ icon: "notes", title: "Notes", detail: "This machine", meta: "Live", live: true }),
         );
     } else if (kind === "gap") {
         kids.push(
             row({ icon: "git", title: "Git", detail: "Failed at 09:40", chevron: true }),
-            row({ icon: "notes", title: "Notes", detail: "This device", meta: "Idle, last event Oct 7 14:02" }),
+            row({ icon: "notes", title: "Notes", detail: "This machine", meta: "Idle, last event Oct 7 14:02" }),
         );
     } else if (kind === "done") {
         kids.push(
             row({ icon: "git", title: "Git", detail: "3 repos", meta: "Live", live: true }),
-            row({ icon: "notes", title: "Notes", detail: "This device, 0 items", meta: "Idle" }),
+            row({ icon: "notes", title: "Notes", detail: "This machine, 0 items", meta: "Idle" }),
         );
     } else {
         kids.push(

@@ -278,7 +278,7 @@
             network.classList.add("is-wrap");
             return detailPanel(
                 header("On this machine", ["Where fatfish keeps your journal"], false),
-                row({ icon: "lock", title: STORED, detail: "Encrypted journal, key file on this device" }),
+                row({ icon: "lock", title: STORED, detail: "Encrypted journal, key file on this machine" }),
                 label("Created by fatfish init"),
                 row({ icon: "lock", title: "Key created", detail: "~/.config/fatfish/agents.key" }),
                 row({ icon: "folder", title: "Journal created", detail: "~/.local/share/fatfish/agents/" }),
@@ -347,7 +347,7 @@
 
         const STATUS_EMPTY = ["fatfish", STORED, CAPTURE_OFF, "", "Sources", "Git", "  Not connected", "Notes", "  Not connected", "", ...NOT_SET_UP];
         const STATUS_LIVE = ["fatfish", STORED, "", ["Journal", "Healthy"], "  Continuous since Oct 8, no gaps", "",
-            "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This device", "", ...NOT_SET_UP];
+            "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP];
 
         const CELLS = [
             {
@@ -372,7 +372,7 @@
                     { label: "fatfish init (exit 0)", lines: [`${HOME}fatfish init`, ...INIT_LINES, "", "fatfish", STORED, CAPTURE_OFF, "",
                         "Connect git to start", "  cd <repo> && feed-git.sh", "Add a note", '  fatfish ingest --feeder note --text "..."'] },
                     { label: "Running it again changes nothing (exit 0)", lines: [`${HOME}fatfish init`,
-                        "Already set up on this device, nothing changed", `${HOME}echo $?`, "0"] },
+                        "Already set up on this machine, nothing changed.", `${HOME}echo $?`, "0"] },
                 ],
                 caption: "2 fatfish init: key and journal created at the XDG paths. Privacy beat: where the journal lives, that it is encrypted, and that what you hand an agent goes wherever the agent sends it (CLI copy v1.5, cleared by George)",
             },
@@ -381,10 +381,10 @@
                 frame: () => app("first-run-3-app", [overviewEmpty(), sourcesPanel("empty"), getStarted()]),
                 term: [
                     { label: "fatfish status after init, nothing connected yet (exit 0)", lines: [`${HOME}fatfish status`, ...STATUS_EMPTY, `${HOME}echo $?`, "0"] },
-                    { label: "Empty, before the first event (exit 0)", lines: [`${HOME}fatfish recent`, "Nothing stored yet. See fatfish ingest --help",
+                    { label: "Empty, nothing captured yet (exit 0)", lines: [`${HOME}fatfish recent`, "Nothing stored yet. See fatfish ingest --help",
                         `${HOME}${CONTEXT_CALL}`, "fatfish context for: fix auth token refresh test. Nothing captured yet."] },
                     { label: "Before init, with no key (exit 2, not_initialized)", lines: [`${HOME}fatfish status`,
-                        "Not set up on this device. Run fatfish init to start", `${HOME}echo $?`, "2"] },
+                        "Not set up on this machine. Run fatfish init to start", `${HOME}echo $?`, "2"] },
                 ],
                 caption: "3 Status after init, nothing connected: exit 0 (status contract v1.5). Before init: exit 2, not_initialized. Empty states for recent and context. Git connect is marked after dogfood go",
             },
