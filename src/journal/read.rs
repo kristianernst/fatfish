@@ -60,7 +60,16 @@ impl Journal {
         limit: usize,
     ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
-        let rows=Zeroizing::new(self.db.query(&format!("SELECT envelope_json FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND {FILTER} ORDER BY o.device_sequence DESC LIMIT ?2"), &[Param::Text(workspace.as_str()),Param::Integer(read_limit(limit)?),Param::Text(&canonical(&self.now())?),Param::Text(&since),Param::Text(&feeders)])?);
+        let rows = Zeroizing::new(self.db.query(
+            RECENT_SQL,
+            &[
+                Param::Text(workspace.as_str()),
+                Param::Integer(read_limit(limit)?),
+                Param::Text(&canonical(&self.now())?),
+                Param::Text(&since),
+                Param::Text(&feeders),
+            ],
+        )?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
             .collect()
@@ -286,7 +295,14 @@ macro_rules! filter {
     };
 }
 
-const FILTER: &str = filter!();
+// The workspace's observations drive and expiry is a keyed lookup; CROSS JOIN keeps that order
+// should statistics favour scanning every workspace's expiry first. Plan pinned by
+// journal::tests::plans. ?1 workspace, ?2 limit, ?3 now, ?4 since, ?5 feeders.
+pub(super) const RECENT_SQL: &str = concat!(
+    "SELECT envelope_json FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
+    filter!(),
+    " ORDER BY o.device_sequence DESC LIMIT ?2"
+);
 
 // CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive, every other
 // table is a keyed lookup, and the feeder filter's json_each is the only other scan. The
