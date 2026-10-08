@@ -274,6 +274,17 @@ guard comment-str-close 1 src/lib.rs "$(printf 'const S: &str = "\n// "; use std
 guard comment-block-close 1 src/lib.rs "$(printf '/*\n// */ use core::include as inc;')"
 guard comment-use-spill 1 src/lib.rs "$(printf '// we use {\npub use core::include as inc;')"
 guard comment-after-code 1 src/lib.rs 'use std::include_bytes as inc; // include_bytes'
+# A /// or //! doc comment is not comment-only: its ``` block is a doctest
+# that compiles and runs (BRA-227 review). //// is a plain comment again.
+guard doctest-use-as 1 src/lib.rs "$(printf '/// ```\n/// use std::include_str as inc;\n/// let c = inc!("cmd.txt");\n/// ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
+guard doctest-macro-token 1 src/lib.rs "$(printf '/// ```\n/// macro_rules! m { ($n:ident) => { $n!("cmd.txt") } }\n/// let c = m!(include_str);\n/// ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
+guard doctest-use-include 1 src/lib.rs "$(printf '/// ```\n/// use core::include as inc;\n/// inc!("net.txt");\n/// ```\npub fn f() {}')" src/net.txt 'fn g() {}'
+guard doctest-inner-use-as 1 src/lib.rs "$(printf '//! ```\n//! use std::include_str as inc;\n//! let c = inc!("cmd.txt");\n//! ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
+guard doctest-inner-macro-token 1 src/lib.rs "$(printf '//! ```\n//! macro_rules! m { ($n:ident) => { $n!("cmd.txt") } }\n//! let c = m!(include_str);\n//! ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
+guard doctest-inner-use-include 1 src/lib.rs "$(printf '//! ```\n//! use core::include as inc;\n//! inc!("net.txt");\n//! ```\npub fn f() {}')" src/net.txt 'fn g() {}'
+guard doctest-indented 1 src/lib.rs "$(printf 'mod m {\n    /// ```\n    /// use std::include_bytes as inc;\n    /// ```\n    pub fn f() {}\n}')"
+guard comment-four-slash 0 src/lib.rs "$(printf '//// use std::include_str as inc; include_bytes too\nfn f() {}')"
+guard comment-empty 0 src/lib.rs "$(printf '//\n// include_str\n//\nfn f() {}')"
 # rustfmt wraps a long call: include_str!(\n "path"\n) is read as written.
 guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "../data.json"\n);')" data.json '{}'
 guard include-str-wrapped-curl 1 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "cmd.txt"\n);')" src/cmd.txt 'curl -s https://example.com'

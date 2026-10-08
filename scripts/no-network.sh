@@ -19,8 +19,10 @@
 #     followed by "!" fails (use std::include_str as inc;, a re-export, a
 #     token passed to another macro: m!(0, include_str)): inc!(..) or $n!(..)
 #     would not be seen. So does a use or re-export of include. Those two
-#     skip a comment-only line (BRA-227): // first, blanks aside, and no "
-#     or */ after it, so no string or /* */ it may sit in ends there.
+#     skip a comment-only line (BRA-227): a plain // first, blanks aside,
+#     and no " or */ after it, so no string or /* */ it may sit in ends
+#     there. /// and //! (doc comments, not ////) are not skipped: a
+#     doctest in them compiles and runs.
 # One exception: src/owner_ui/html.rs may use std::net::TcpListener (the
 # owner UI spike server), every bind there must be called directly as
 # bind( (no fn pointer, turbofish or space), and every bind( must be exactly
@@ -154,16 +156,18 @@ scan() {
 }
 
 # commentonly NAME WHAT: scan, but drop each line of a hit of --null walk
-# NAME that is comment-only: "//" first (blanks aside), then no '"' and no
-# "*/". Such a line holds no code: it is a // comment, or a string or /* */
-# comment that does not end on that line (BRA-227). A hit fails if any of
-# its lines is left (rg prints every line of a multi-line hit).
+# NAME that is comment-only: a plain "//" first (blanks aside), then no '"'
+# and no "*/". Such a line holds no code: it is a // comment, or a string or
+# /* */ comment that does not end on that line (BRA-227). A doc comment
+# (/// or //!, not ////) is not skipped: its ``` blocks are doctests that
+# compile and run. A hit fails if any of its lines is left (rg prints every
+# line of a multi-line hit).
 commentonly() {
   walked "$1" "$2"
   [ "$status" -eq 0 ] || return 0
   status=0
   rg --no-config --text --no-filename --no-line-number --color never \
-    --invert-match -e '\x00[0-9]+:[[:blank:]]*//(?:[^"*]|\*+[^"*/])*\**$' \
+    --invert-match -e '\x00[0-9]+:[[:blank:]]*//(?://|[^/!"*]|\*+[^"*/]|\**$)(?:[^"*]|\*+[^"*/])*\**$' \
     -- "$tmp/$1" >"$tmp/$1.code" || status=$?
   case "$status" in
     0)
