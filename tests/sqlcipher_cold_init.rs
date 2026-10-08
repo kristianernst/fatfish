@@ -5,7 +5,7 @@
 //! and run the linked self-check first thing. A child that passes prints `SENTINEL`
 //! on stdout, and the parent counts a trial as passed only with that line, so a child
 //! that ran no test (for example, `TEST` drifted from the fn name) fails. Without the
-//! once-guard in `SqlCipher::connection`, 0.4-3% of cold trials failed with
+//! once-guard in `SqlCipher::connect`, 0.4-3% of cold trials failed with
 //! `selfcheck_key_status_1`.
 //! The default `DEFAULT_TRIALS` (500) is the gate; `FATFISH_COLD_INIT_TRIALS` overrides
 //! it with a positive integer.

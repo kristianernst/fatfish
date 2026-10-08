@@ -1,0 +1,21 @@
+fatfish
+Stored on this machine, encrypted
+
+Journal                                                      Gap
+  Gap since 09:40
+
+Sources
+Git                                                         Live
+  3 repos
+Notes                                                       Live
+  This machine
+
+Not set up
+Shell
+  Parked
+Agent transcripts
+  Parked
+Editor extension
+  Not installed
+Browser extension
+  Not installed

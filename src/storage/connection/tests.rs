@@ -373,6 +373,29 @@ fn a_symlinked_parent_opens_but_a_symlinked_store_is_refused() {
     assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
 }
 
+#[test]
+fn snapshot_opens_follow_a_symlinked_parent_but_not_a_symlinked_store() {
+    let cipher = VerifiedCipher::test_fixture().unwrap();
+    let fixture = Fixture::new();
+    let key = StorageProbe::random_key().unwrap();
+    drop(cipher.open(&fixture.path(), key.as_slice(), false).unwrap());
+    // Every keyed open goes through the canonical directory, not only `open`.
+    let parent = fixture.0.join("parent");
+    std::os::unix::fs::symlink(&fixture.0, &parent).unwrap();
+    let through = parent.join("encrypted.db");
+    assert!(cipher.open_snapshot(&through, key.as_slice()).is_ok());
+    assert!(cipher.open_main_file(&through, key.as_slice()).is_ok());
+    assert!(cipher.open_as(&through, key.as_slice(), true, true).is_ok());
+    let store = fixture.0.join("store.db");
+    std::os::unix::fs::symlink(fixture.path(), &store).unwrap();
+    for opened in [
+        cipher.open_snapshot(&store, key.as_slice()),
+        cipher.open_main_file(&store, key.as_slice()),
+    ] {
+        assert_eq!(opened.err().as_deref(), Some("reserved_database_required"));
+    }
+}
+
 // Linux only: on macOS, Security.framework loads Apple's libsqlite3 into every
 // process, so a global lookup finds that copy whatever we link.
 #[cfg(target_os = "linux")]

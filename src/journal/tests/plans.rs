@@ -1,4 +1,4 @@
-use super::read::{READ_RECORD_SQL, SEARCH_SQL};
+use super::read::{ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, RECENT_SQL, SEARCH_SQL};
 use super::*;
 
 /// Loop rows of EXPLAIN QUERY PLAN as (alias, detail), outermost first. A subquery's loops
@@ -97,7 +97,23 @@ fn assert_search_plan(journal: &Journal, since: &str, feeders: &str) {
         Param::Text(feeders),
         Param::Integer(20),
     ];
-    let plan = joins(journal, SEARCH_SQL, &params);
+    assert_fts_first(journal, SEARCH_SQL, &params);
+}
+
+/// Context ORs its terms; its join is search's, so the same plan holds.
+fn assert_context_plan(journal: &Journal, since: &str, feeders: &str) {
+    let params = [
+        Param::Text("\"canary\" OR \"footer\""),
+        Param::Text("personal"),
+        Param::Text(DATE),
+        Param::Text(since),
+        Param::Text(feeders),
+    ];
+    assert_fts_first(journal, CONTEXT_SQL, &params);
+}
+
+fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
+    let plan = joins(journal, sql, params);
     let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
     assert_eq!(aliases, ["f", "r", "o", "e"], "{plan:?}");
     let (_, detail) = &plan[0];
@@ -114,7 +130,7 @@ fn assert_search_plan(journal: &Journal, since: &str, feeders: &str) {
             "{alias} not on {key}: {plan:?}"
         );
     }
-    let all = loops(journal, SEARCH_SQL, &params);
+    let all = loops(journal, sql, params);
     let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
     assert!(extra.len() <= 1, "{all:?}");
     for (alias, _) in &extra {
@@ -136,6 +152,14 @@ fn search_is_driven_by_fts_matches() {
     assert_search_plan(&journal, "", "[]");
     // Filter set: since and one feeder.
     assert_search_plan(&journal, DATE, "[\"git\"]");
+}
+
+#[test]
+fn context_is_driven_by_fts_matches() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+    assert_context_plan(&journal, "", "[]");
+    assert_context_plan(&journal, DATE, "[\"git\"]");
 }
 
 /// Loads planner statistics as if ANALYZE had seen them: (table, index, stat) rows.
@@ -215,5 +239,130 @@ fn search_join_order_holds_whatever_the_statistics() {
         let plan = joins(&journal, SEARCH_SQL, &params);
         let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
         assert_eq!(aliases, ["f", "r", "o", "e"], "{stats:?}: {plan:?}");
+        let plan = joins(&journal, CONTEXT_SQL, &params[..5]);
+        let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
+        assert_eq!(aliases, ["f", "r", "o", "e"], "{stats:?}: {plan:?}");
     }
+}
+
+/// The workspace's observations drive, by workspace and since; expiry is a keyed lookup and
+/// the feeder filter's json_each is the only other loop.
+fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
+    let params = [
+        Param::Text("personal"),
+        Param::Integer(20),
+        Param::Text(DATE),
+        Param::Text(since),
+        Param::Text(feeders),
+    ];
+    let plan = joins(journal, RECENT_SQL, &params);
+    let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
+    assert_eq!(aliases, ["o", "e"], "{plan:?}");
+    let (_, detail) = &plan[0];
+    assert!(detail.starts_with("SEARCH"), "{plan:?}");
+    assert!(keys(detail).contains(&"workspace_id".into()), "{plan:?}");
+    inner_loops_are_keyed(&plan);
+    assert!(
+        keys(&plan[1].1).contains(&"observation_id".into()),
+        "{plan:?}"
+    );
+    let all = loops(journal, RECENT_SQL, &params);
+    let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
+    assert!(
+        extra.iter().all(|(alias, _)| alias == "json_each"),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn recent_is_driven_by_the_workspace_whatever_the_statistics() {
+    // An unselective expiry index tempts a scan of every workspace's expiry ahead of o.
+    let loose_expiry_index = [
+        (
+            "observations",
+            "observations_by_scope_time",
+            "1000000 1000000 1000000 1",
+        ),
+        ("observation_expiry", "metadata_by_expiry", "10 10"),
+        (
+            "observation_expiry",
+            "sqlite_autoindex_observation_expiry_1",
+            "10 1",
+        ),
+    ];
+    for stats in [&[][..], &loose_expiry_index[..]] {
+        let fixture = Fixture::new();
+        let journal = fixture.create();
+        if !stats.is_empty() {
+            skew(&journal, stats);
+        }
+        // Filter unset, then since and one feeder.
+        assert_recent_plan(&journal, "", "[]");
+        assert_recent_plan(&journal, DATE, "[\"git\"]");
+    }
+}
+
+/// One source's rows drive, by an index on its source; expiry is a keyed lookup and nothing
+/// else is read.
+fn assert_activity_plan(journal: &Journal) {
+    let params = [
+        Param::Text("git"),
+        Param::Text("personal"),
+        Param::Text(DATE),
+    ];
+    let plan = loops(journal, ACTIVITY_SQL, &params);
+    let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
+    assert_eq!(aliases, ["o", "e"], "{plan:?}");
+    let (_, detail) = &plan[0];
+    assert!(detail.starts_with("SEARCH"), "{plan:?}");
+    assert!(keys(detail).contains(&"source_id".into()), "{plan:?}");
+    inner_loops_are_keyed(&plan);
+    assert!(
+        keys(&plan[1].1).contains(&"observation_id".into()),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn activity_is_driven_by_the_source_whatever_the_statistics() {
+    // A source index that looks unselective tempts the workspace index or an expiry scan.
+    let loose_source_index = [
+        (
+            "observations",
+            "observations_by_source_time",
+            "1000000 1000000 1",
+        ),
+        (
+            "observations",
+            "observations_by_scope_time",
+            "1000000 2 1 1",
+        ),
+        ("observation_expiry", "metadata_by_expiry", "10 10"),
+    ];
+    // A selective-looking expiry index alone tempts e ahead of o.
+    let tight_expiry = [
+        (
+            "observations",
+            "observations_by_source_time",
+            "1000000 1000000 1",
+        ),
+        ("observation_expiry", "metadata_by_expiry", "10 1"),
+    ];
+    for stats in [&[][..], &loose_source_index[..], &tight_expiry[..]] {
+        let fixture = Fixture::new();
+        let journal = fixture.create();
+        if !stats.is_empty() {
+            skew(&journal, stats);
+        }
+        assert_activity_plan(&journal);
+    }
+}
+
+#[test]
+fn gaps_are_one_scan_of_the_gap_table() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+    let plan = loops(&journal, GAPS_SQL, &[Param::Text(DATE)]);
+    assert_eq!(plan.len(), 1, "{plan:?}");
+    assert!(plan[0].1.starts_with("SCAN coverage_gaps"), "{plan:?}");
 }
