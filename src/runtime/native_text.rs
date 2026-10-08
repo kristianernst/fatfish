@@ -24,8 +24,8 @@ const SOURCE: &str = "00000000-0000-4000-8000-000000000049";
 pub struct SyntheticNativeText;
 
 impl SyntheticNativeText {
-    pub fn exercise(library: &Path, directory: &Path) -> Result<Value, String> {
-        let cipher = VerifiedCipher::load(library)?;
+    pub fn exercise(directory: &Path) -> Result<Value, String> {
+        let cipher = VerifiedCipher::linked()?;
         Self::exercise_with(&cipher, directory)
     }
 

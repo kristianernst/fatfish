@@ -11,13 +11,8 @@ const CANARY: &str = "fatfishkeychainjournalcanary48";
 
 /// Persistent synthetic fixture for separate Keychain-backed process launches.
 /// The caller owns key acquisition; no key is generated, replaced or persisted here.
-pub fn exercise(
-    library: &Path,
-    directory: &Path,
-    key: &[u8],
-    create: bool,
-) -> Result<Value, String> {
-    let cipher = VerifiedCipher::load(library)?;
+pub fn exercise(directory: &Path, key: &[u8], create: bool) -> Result<Value, String> {
+    let cipher = VerifiedCipher::linked()?;
     exercise_with(&cipher, directory, key, create)
 }
 
@@ -97,8 +92,8 @@ fn workspace() -> Result<WorkspaceId, String> {
 }
 
 /// Keep one keyed journal open for physical-transition sampling. Harness only.
-pub fn hold_open(library: &Path, directory: &Path, key: &[u8]) -> Result<Value, String> {
-    let cipher = VerifiedCipher::load(library)?;
+pub fn hold_open(directory: &Path, key: &[u8]) -> Result<Value, String> {
+    let cipher = VerifiedCipher::linked()?;
     hold_open_with(&cipher, directory, key)
 }
 

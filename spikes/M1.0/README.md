@@ -71,10 +71,10 @@ The candidate backend is the Data Protection Keychain, `WhenUnlockedThisDeviceOn
 The signed-app private access group (`3UB628Z9X5.org.fatfish.m1.probe`) and entitlements are validated for the development identity in the [BRA-48 signed harness](../../acceptance/sp03-macos-signed-harness.md); isolation from a second independently signed app is only partly evidenced: BRA-72 equivalent-policy disposable fixtures (partial), and BRA-60 reports signed d8ebd62 passed independent signed-app read isolation with the journal open (evidence outside the repo). The repo matrix row and update/delete isolation stay NOT_RUN (BRA-60 Holding). Do not treat the accessibility constant as a verified macOS screen-lock guarantee. Test keyboard/menu/idle lock, user switching, sleep/wake, logout/restart, and another signed app's inability to read the item. Record OSStatus with an external operator transition timestamp. Failed key retrieval leaves storage closed. The harness closes each SQLCipher connection before returning and retains no key across commands; holding a database across native session transitions is an M1.2 gate, not a completed test here.
 
 ```sh
-cargo run --locked -- sqlcipher-inspect /absolute/path/libsqlcipher.dylib
-# Negative control, expected exit 2:
-cargo run --locked -- sqlcipher-inspect /usr/lib/libsqlite3.dylib
+cargo run --locked -- sqlcipher-linked
 ```
+
+> Since BRA-169 SQLCipher is statically linked from the vendored, hash-pinned amalgamation. The dlopen loader, `sqlcipher-inspect <library>`, the per-platform artifact pins and `scripts/build-sqlcipher.sh` are gone. The two paragraphs below are historical.
 
 Inspection loads only the explicit local library and opens an in-memory connection, keyed with throwaway OS randomness so the codec reports its provider. It reports the artifact hash, cipher/SQLite version, SQLite source ID, compile options and the runtime crypto provider and version. Nothing reaches disk. A dylib in Apple's shared cache may have no standalone file/hash; it cannot pass the pin gate. The library is executable code and must come from the owner's trusted build, never captured content.
 
@@ -83,7 +83,7 @@ Inspection loads only the explicit local library and opens an in-memory connecti
 On a host with a recorded artifact, the platform-neutral round trip is:
 
 ```sh
-cargo run --locked -- sqlcipher-exercise /absolute/path/library /absolute/new/fixture-directory
+cargo run --locked -- sqlcipher-exercise /absolute/new/fixture-directory
 ```
 
 Its key is 32 bytes of OS randomness held in process memory only. That exercises the cipher, not the key lifecycle; the Keychain gate is unaffected.

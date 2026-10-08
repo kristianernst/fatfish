@@ -7,8 +7,8 @@ use crate::storage::host::{TempDir, random_key};
 
 /// Drives the test inspector on synthetic input and emits counts/booleans only.
 /// The new fixture directory is removed after the process-only key is released.
-pub fn exercise(library: &Path, directory: &Path) -> Result<Value, String> {
-    let cipher = VerifiedCipher::load(library)?;
+pub fn exercise(directory: &Path) -> Result<Value, String> {
+    let cipher = VerifiedCipher::linked()?;
     exercise_with(&cipher, directory)
 }
 

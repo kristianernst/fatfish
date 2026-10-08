@@ -1,7 +1,6 @@
 use fatfish_spikes::{
     fixtures::FixtureRunner,
     session::{SessionProbe, Signal},
-    storage::StorageProbe,
     window::{Geometry, WindowProbe},
 };
 use std::sync::{Arc, Barrier, Mutex};
@@ -93,39 +92,4 @@ fn native_epoch_discards_callback_after_transition() {
     fatfish_spikes::ff_session_event(3);
     // SAFETY: pixels is initialized immutable RGBA and lives through the call.
     assert!(!unsafe { fatfish_spikes::ff_check_pixels(pixels.as_ptr(), 4, 1, 1, 1, epoch) });
-}
-
-#[test]
-fn missing_library_cannot_create_or_reset_store() {
-    let path = std::env::temp_dir().join(format!("fatfish-missing-library-{}", std::process::id()));
-    assert!(!path.exists());
-    let result = StorageProbe::exercise(
-        "/fatfish/nonexistent/library.dylib",
-        path.to_str().unwrap(),
-        &[1; 32],
-        true,
-    );
-    assert!(result.is_err());
-    assert!(!path.exists());
-}
-
-#[cfg(target_os = "macos")]
-const PLATFORM_SQLITE: &str = "/usr/lib/libsqlite3.dylib";
-#[cfg(target_os = "linux")]
-const PLATFORM_SQLITE: &str = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0";
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn platform_sqlite_is_rejected_before_any_disk_database() {
-    let report = StorageProbe::inspect(PLATFORM_SQLITE).unwrap();
-    assert_eq!(report["encryption_present"], false);
-    assert_eq!(report["storage_test_eligible"], false);
-    let directory =
-        std::env::temp_dir().join(format!("fatfish-plain-sqlite-{}", std::process::id()));
-    assert!(!directory.exists());
-    assert!(
-        StorageProbe::exercise(PLATFORM_SQLITE, directory.to_str().unwrap(), &[1; 32], true)
-            .is_err()
-    );
-    assert!(!directory.exists());
 }

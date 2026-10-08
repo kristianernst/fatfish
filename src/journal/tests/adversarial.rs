@@ -64,15 +64,6 @@ fn exclusive_lock_fd_must_be_writable() {
 #[test]
 fn missing_wrong_and_unavailable_keys_never_replace_a_journal() {
     let fixture = Fixture::new();
-    assert!(
-        Journal::create(
-            Path::new("/workspace/no-sqlcipher-bra62.so"),
-            &fixture.directory,
-            fixture.key.as_ref()
-        )
-        .is_err()
-    );
-    assert!(!fixture.directory.exists());
     assert!(Journal::open_with(&fixture.cipher, &fixture.directory, &[], true).is_err());
     assert!(!fixture.directory.exists());
     assert_eq!(

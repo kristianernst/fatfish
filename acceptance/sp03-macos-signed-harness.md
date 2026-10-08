@@ -75,6 +75,8 @@ fixture and still reports `physical_lock: NOT_RUN`.
 
 ## Reproduce
 
+> **Historical (pre-BRA-169):** these steps build and pin a dlopen SQLCipher artifact with `scripts/build-sqlcipher.sh`. BRA-169 removed that script, the per-platform artifact pins and the loader. SQLCipher is now statically linked (`cargo run --locked -- sqlcipher-linked`), so this run is not reproducible as written. The evidence above is unchanged. Restore the old recipe with `git show c252deb4:scripts/build-sqlcipher.sh`.
+
 Run from this worktree on the intended Mac. These are explicit synthetic Keychain
 operations; they are not part of the ordinary `scripts/check.sh` loop.
 

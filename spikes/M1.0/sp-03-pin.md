@@ -1,5 +1,7 @@
 # SP-03 pin and Linux encryption evidence — BRA-42
 
+> **Historical (pre-BRA-169):** this page describes the dlopen artifact pin: `scripts/build-sqlcipher.sh`, `sqlcipher-inspect <library>` and the per-platform artifact hashes. BRA-169 removed all three. SQLCipher is now statically linked from the vendored amalgamation (`linked` in `native/sqlcipher-build.json`; check it with `cargo run --locked -- sqlcipher-linked`). The present tense below describes the BRA-42 state, and the evidence is unchanged.
+
 **macOS follow-up:** [BRA-48 signed-harness evidence](../../acceptance/sp03-macos-signed-harness.md)
 records the macOS artifact, provisioned Keychain round trip and journal failures.
 The Linux run below is historical; its missing-certificate/artifact observations
@@ -16,7 +18,7 @@ needed.
 ## What is pinned
 
 [`native/sqlcipher-build.json`](../../native/sqlcipher-build.json) is the acceptance pin;
-[`scripts/build-sqlcipher.sh`](../../scripts/build-sqlcipher.sh) is the build recipe. The
+`scripts/build-sqlcipher.sh` was the build recipe (removed in BRA-169; SQLCipher is now statically linked). The
 split keeps one source of truth for each: the script decides how to build, the pin decides
 what the result must be.
 
@@ -61,6 +63,8 @@ control is the last line of the evidence file.
 
 ## Build and linkage on this host
 
+> **Historical (pre-BRA-169):** `scripts/build-sqlcipher.sh` no longer exists (`git show c252deb4:scripts/build-sqlcipher.sh`).
+
 `sh scripts/build-sqlcipher.sh` verifies the tarball hash, then configures
 `--with-tempstore=always --fts5 --disable-load-extension --disable-static --disable-tcl`
 with `-DSQLITE_HAS_CODEC`, the two `SQLITE_EXTRA_*` hooks SQLCipher requires, and the
@@ -75,6 +79,8 @@ or OpenSSL will produce a different hash and must record its own artifact entry 
 review.
 
 ## Evidence
+
+> **Historical (pre-BRA-169):** the commands in this table take a `<library>` argument that the current CLI no longer accepts. `sqlcipher-inspect` is gone, and today `sqlcipher-exercise` takes only `/absolute/new/dir`.
 
 Content-free JSON lines are in [`evidence/sqlcipher-linux.jsonl`](evidence/sqlcipher-linux.jsonl).
 

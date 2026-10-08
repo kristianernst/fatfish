@@ -72,37 +72,32 @@ tar xzf "$tarball" -C "$out"
   make -j"$(getconf _NPROCESSORS_ONLN)" > build.log
 )
 
-# Inspection opens memory only and remains ineligible under the production pin.
-status=0
-cargo run --quiet --locked -- sqlcipher-inspect "$source/$library" > "$out/inspection.json" || status=$?
-[ "$status" = 0 ] || [ "$status" = 2 ] || exit "$status"
+# Identity comes from the shell of the same build, on in-memory databases only.
 python3 - "$out" "$source/$library" <<'PY'
 import hashlib, json, pathlib, platform, subprocess, sys
 out, artifact = map(pathlib.Path, sys.argv[1:])
 pin = json.loads(pathlib.Path('native/sqlcipher-build.json').read_text())
-reports = [json.loads(line) for line in (out / 'inspection.json').read_text().splitlines()]
-report = next((item for item in reports if item.get('kind') == 'runtime_manifest'), None)
-if report is None:
-    sys.exit('BLOCKED: SQLCipher test inspection did not return a manifest')
+def query(sql):
+    return subprocess.check_output([str(artifact.with_name('sqlite3')), ':memory:'], input=sql, text=True).splitlines()
+cipher, source_id, options = query('PRAGMA cipher_version;'), query('SELECT sqlite_source_id();'), query('PRAGMA compile_options;')
+provider_report = query("PRAGMA key='fatfish-test-only';\nPRAGMA cipher_provider;\nPRAGMA cipher_provider_version;")[-2:]
 required = pin['required_compile_options'] + ['ENABLE_DBPAGE_VTAB']
 provider = {'Darwin': 'commoncrypto', 'Linux': 'openssl'}[platform.system()]
-valid = (report['encryption_present'] and report['disk_database_opened'] is False
-         and report['sqlite_source_id'] == pin['sqlite_source_id']
-         and report['cipher_version'].split()[0] == pin['candidate_version']
-         and report['crypto_provider'] == provider and report['crypto_provider_version']
-         and set(required) <= set(report['compile_options']))
+valid = (len(cipher) == 1 and cipher[0].split()[0] == pin['candidate_version']
+         and source_id == [pin['sqlite_source_id']]
+         and len(provider_report) == 2 and provider_report[0] == provider and provider_report[1]
+         and set(required) <= set(options))
 if not valid:
     sys.exit('BLOCKED: SQLCipher test build identity mismatch')
+host = {'Darwin': 'macos', 'Linux': 'linux'}[platform.system()] + '/' + {'arm64': 'aarch64'}.get(platform.machine(), platform.machine())
 digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-if digest != report['artifact_sha256']:
-    sys.exit('BLOCKED: SQLCipher test artifact changed during inspection')
 manifest = {
     'kind': 'sqlcipher_test_fixture', 'release_approved': False,
     'source': {key: pin[key] for key in ('candidate_version', 'commit', 'tarball_sha256', 'sqlite_source_id')},
-    'platform': report['platform'], 'required_compile_options': required,
+    'platform': host, 'required_compile_options': required,
     'recipe_sha256': hashlib.sha256(pathlib.Path('scripts/build-sqlcipher-test.sh').read_bytes()).hexdigest(),
     'artifact': {'path': str(artifact), 'sha256': digest, 'crypto_provider': provider,
-                 'crypto_provider_version': report['crypto_provider_version']},
+                 'crypto_provider_version': provider_report[1]},
     'compiler': subprocess.check_output(['cc', '--version'], text=True).splitlines()[0],
     'os_release': platform.release(),
     'os_build': subprocess.check_output(['sw_vers', '-buildVersion'], text=True).strip() if platform.system() == 'Darwin' else platform.version(),
