@@ -341,8 +341,8 @@ impl Engine {
         )
     }
 
-    /// Returns how many items were forgotten. Any forget first deletes the
-    /// pre-upgrade copy; if it can't, nothing is forgotten.
+    /// Returns how many items were forgotten. A forget that matches anything
+    /// first deletes the pre-upgrade copy; if it can't, nothing is forgotten.
     pub fn forget(&mut self, selector: &Selector) -> Result<u64, Error> {
         let scope = match selector {
             Selector::Id(id) => Forget::Item {

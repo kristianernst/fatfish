@@ -141,9 +141,10 @@ Usage: fatfish forget --id ID [--json]
 Delete stored items for good. There is no undo. It says
 how many items it forgot and exits 0, also when nothing
 matched. One selector is required; with none, nothing
-is forgotten and forget exits 64. Any forget also
-deletes journal.pre-upgrade.db, the rollback copy; if it
-can't, nothing is forgotten and forget exits 2.
+is forgotten and forget exits 64. A forget that matches
+anything also deletes journal.pre-upgrade.db, the
+rollback copy; if it can't, nothing is forgotten and
+forget exits 2.
 
 Options
   --id ID      One item, by its id in search or recent JSON

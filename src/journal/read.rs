@@ -195,8 +195,11 @@ impl Journal {
         });
         self.outcomes.extend(cancelled);
         self.check_fault("delete")?;
-        // The pre-upgrade copy holds what is about to go; none outlives a forget.
-        drop_pre_upgrade_copy(&self.directory, None)?;
+        // The pre-upgrade copy holds what is about to go; none outlives a forget. A forget that
+        // matches nothing has nothing to purge from it, so the copy keeps its own expiry.
+        let matched = count > 0 || !selected.is_empty();
+        let now = canonical(&self.now())?;
+        drop_pre_upgrade_copy(&self.directory, (!matched).then_some(now.as_str()))?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         transaction(&self.db, || {
             self.db.execute(

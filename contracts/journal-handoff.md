@@ -233,8 +233,11 @@ old key form and format.
   mtime, and is never expired while an upgrade is still pending. `forget` still deletes it
   immediately. Items in the copy can therefore outlive their own expiry by up to 7 days
   after the upgrade completes, and for as long as an upgrade stays stuck.
-- **Forget.** Any `forget` deletes the copy before it deletes rows, and fails with
+- **Forget.** A `forget` that matches anything (a stored row or a pending submission)
+  deletes the copy before it deletes rows, and fails with
   `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed.
+  A forget that matches nothing keeps the copy: its content is a subset of the journal at
+  upgrade time, and an earlier forget already deleted the copy if it held matching items.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
   WAL).
 - **Leftovers.** `forget` and `expire` also remove a `journal.pre-upgrade.db.partial` left by
