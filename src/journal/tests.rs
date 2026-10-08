@@ -336,6 +336,21 @@ fn count(journal: &Journal, table: &str) -> i64 {
     )
     .unwrap()
 }
+impl Journal {
+    /// Decrypted pages holding `marker`, for canary scans outside this module.
+    pub(crate) fn page_hits(&self, marker: &str) -> usize {
+        let pages = Zeroizing::new(
+            self.db
+                .query("SELECT data FROM sqlite_dbpage('main')", &[])
+                .unwrap(),
+        );
+        pages
+            .iter()
+            .filter(|row| matches!(row.as_slice(), [Cell::Blob(page)] if page.windows(marker.len()).any(|w| w == marker.as_bytes())))
+            .count()
+    }
+}
+
 fn scan_encrypted(directory: &Path, marker: &[u8]) {
     for entry in fs::read_dir(directory).unwrap() {
         let bytes = fs::read(entry.unwrap().path()).unwrap();
