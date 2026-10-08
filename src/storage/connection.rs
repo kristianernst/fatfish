@@ -582,7 +582,8 @@ impl Connection {
             "PRAGMA temp_store=MEMORY",
             "PRAGMA secure_delete=ON",
             "PRAGMA foreign_keys=ON",
-            "PRAGMA cache_size=-2048",
+            // 32 MiB: hot index pages stay decrypted across reads, not re-HMACed per query.
+            "PRAGMA cache_size=-32768",
             "PRAGMA mmap_size=0",
             "PRAGMA synchronous=FULL",
             "PRAGMA busy_timeout=0",
