@@ -219,9 +219,9 @@ with `journal_pre_upgrade_copy_not_removed` (exit 2) before anything is expired,
 marked, and the fresh copy is as good a restore point. Once the rekey has committed but the
 store is still below the current format (a failed schema step, or a store an earlier build
 rekeyed), the older copy may be the only store the previous build opens, so it stays unless
-this expiry deletes records; then it goes first in the same way and the fresh copy is of the
-rekeyed store, which the previous build cannot open: privacy wins over that restore point.
-If the expiry fails, the upgrade stops with `journal_migration_failed` (exit 2): the
+this expiry deletes rows (records or gaps); then it goes first in the same way and the fresh
+copy is of the rekeyed store, which the previous build cannot open: privacy wins over that
+restore point. If the expiry fails, the upgrade stops with `journal_migration_failed` (exit 2): the
 transaction rolls back, no copy is taken and no marker is written. Then it writes
 `journal.pre-upgrade.db` beside the store: a byte-identical, verified copy (same key, same
 directory, 0600). Once the copy is in place the writer durably creates
@@ -233,8 +233,8 @@ the marker and fsyncs the directory again, so a power loss cannot bring the mark
 re-stamp the copy a second time. The store is already at the current format by then: if the
 re-stamp fails the open still succeeds and the marker stays, so the next open retries it. A
 marker that can never be unlinked would keep the copy re-stamped on every open, so it never
-expires on its own and a later upgrade keeps it unless that upgrade's expiry deletes records:
-the journal reports it as `upgrade_marker_stuck` in `Journal::inspect`, and `fatfish status` (PR3b) must
+expires on its own and a later upgrade keeps it unless that upgrade's expiry deletes rows
+(records or gaps): the journal reports it as `upgrade_marker_stuck` in `Journal::inspect`, and `fatfish status` (PR3b) must
 surface it. It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
@@ -242,17 +242,18 @@ old key form and format.
 
 - **Expiry.** The copy is kept for 7 days from the completed upgrade, judged by the file's
   mtime, and that rule never expires it while an upgrade is still pending. But whenever
-  `expire` deletes any records it deletes the copy first, by the same durable removal and
-  failing closed as in forget, so expired items never outlive their expiry in the copy; a
-  leftover `journal.upgrade-pending` at the current format does not keep it. `expire` runs
-  only on an open journal, whose store is already at the current format, so no upgrade is
-  genuinely mid-flight there. An open that enters the upgrade expires the store first, after
+  `expire` deletes any rows (records or gaps) it deletes the copy first, by the same durable
+  removal and failing closed as in forget, so expired rows never outlive their expiry in the
+  copy; a leftover `journal.upgrade-pending` at the current format does not keep it.
+  `expire` runs only on an open journal, whose store is already at the current format, so no
+  upgrade is genuinely mid-flight there. An open that enters the upgrade expires the store first, after
   dropping any older copy that held what it expired, so its own expire finds nothing due and
   keeps the copy. Any other open holds a copy taken before its expiry, so an expire there
-  that deletes records drops it: a later-day open after the rekey committed, such as one that
-  only retries a stuck marker, is a retry whose expiry drops the copy. Privacy wins over the
-  restore point.
-- **Forget.** A `forget` that matches anything (a stored row or a pending submission)
+  that deletes rows (records or gaps) drops it: a later-day open after the rekey committed,
+  such as one that only retries a stuck marker, is a retry whose expiry drops the copy.
+  Privacy wins over the restore point.
+- **Forget.** A `forget` that matches anything (a stored observation, a pending submission,
+  or for `--all`, which also deletes every coverage gap, a stored gap)
   deletes the copy before it deletes rows, and fails with
   `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed;
   `fatfish forget` reports that as exit 2 with `retryable: true` (it is not retryable
@@ -277,13 +278,13 @@ A format-2 journal that fails to migrate (for example a pre-existing orphan row 
 is one transaction, so the store stays at format 2 row-for-row, but its key form may already
 be upgraded. Restore: with no fatfish process running, move `journal.db` (and any
 `journal.db-wal` and `journal.db-shm`) aside, then rename `journal.pre-upgrade.db` to
-`journal.db`; the previous build opens it, unless a retry's expiry deleted records after the
+`journal.db`; the previous build opens it, unless a retry's expiry deleted rows after the
 rekey and so replaced it with a copy of the rekeyed store, which the previous build cannot
 open. Inspect it with the previous build, repair the offending rows offline, then reopen with
 this build. Restoring never deletes either file.
 Restoring loses everything written after the copy was made. A later upgrade of a rekeyed
-store keeps the older copy unless its expiry deletes records, so restoring then goes back to
-before the first upgrade.
+store keeps the older copy unless its expiry deletes rows (records or gaps), so restoring
+then goes back to before the first upgrade.
 
 ## 7. Deliberately not fixed here
 
