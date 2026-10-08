@@ -556,11 +556,13 @@ fn a_failed_marker_unlink_after_the_upgrade_is_retried_on_the_next_open() {
     assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
     assert!(marker.exists());
     assert_eq!(MARKER_SYNCS.get(), syncs);
+    assert!(j.inspect(&workspace()).unwrap().upgrade_marker_stuck);
     drop(j);
     // The next open verifies again and retries the unlink; the copy is never re-copied.
     let mut j = open_on(&f, 11).unwrap();
     assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
     assert!(!marker.exists());
+    assert!(!j.inspect(&workspace()).unwrap().upgrade_marker_stuck);
     assert_eq!(MARKER_SYNCS.get(), syncs + 1);
     assert_eq!(fs::metadata(copy(&f)).unwrap().ino(), inode);
     assert_eq!(fs::read(copy(&f)).unwrap(), original);
