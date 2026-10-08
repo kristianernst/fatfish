@@ -610,6 +610,55 @@ fn stored_format_with(
     }
 }
 
+/// A read-only view for `forget --dry-run` (BRA-199). It takes the writer lock and opens the
+/// store query_only, so it never upgrades, expires, checkpoints or repairs anything. It reads
+/// the store at its stored format and key form: the forget predicates use only `observations`
+/// and `observation_expiry` columns that every format this build opens has.
+pub struct Snapshot {
+    db: Connection,
+    directory: PathBuf,
+    clock: Box<dyn WallClock>,
+    _lock: WriterLock,
+}
+
+impl Snapshot {
+    pub fn open(directory: &Path, key: &[u8], clock: Box<dyn WallClock>) -> Result<Self, String> {
+        Self::open_with(&VerifiedCipher::linked()?, directory, key, clock)
+    }
+
+    pub(crate) fn open_with(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+        key: &[u8],
+        clock: Box<dyn WallClock>,
+    ) -> Result<Self, String> {
+        if key.len() != 32 || !directory.is_absolute() {
+            return Err("journal_key_or_path_invalid".into());
+        }
+        if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+            return Err("journal_missing_no_reset".into());
+        }
+        let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
+        let path = directory.join("journal.db");
+        refuse_missing_or_empty_journal(&path)?;
+        let lock = WriterLock::take(&directory, false)?;
+        refuse_plaintext_journal(&path)?;
+        let db = cipher.open_snapshot(&path, key)?;
+        if !supported_format(&db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?) {
+            return Err("journal_schema_version_blocked".into());
+        }
+        Ok(Self {
+            db,
+            directory,
+            clock,
+            _lock: lock,
+        })
+    }
+}
+
 /// The one store-upgrade entry point, run under the writer lock only after the
 /// store proves to be a journal: key format first, then the schema steps. Also
 /// says whether this open completed an upgrade (its marker is gone).

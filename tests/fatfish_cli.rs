@@ -495,6 +495,16 @@ fn forget_dry_run_deletes_nothing() {
         .iter()
         .map(|hit| hit["at"].as_str().unwrap().to_owned())
         .collect();
+    let journal = |home: &Home| -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(home.0.join("h/agents"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = journal(&home);
     let all = home.run(&["forget", "--all", "--dry-run"], "", false);
     assert_eq!(all.code, 0);
     assert_eq!(
@@ -532,6 +542,8 @@ fn forget_dry_run_deletes_nothing() {
         id.out
             .contains("\"would_forget\":0,\"first_at\":null,\"last_at\":null")
     );
+    // The dry runs wrote nothing: not the store, its WAL state or the copy.
+    assert_eq!(journal(&home), before);
     assert_eq!(home.run(&["recent"], "", false).lines().len(), 2);
     assert_eq!(fs::read(&copy).unwrap(), b"copy bytes");
     assert_eq!(

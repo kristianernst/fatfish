@@ -214,6 +214,10 @@ impl Cli {
         if command == "init" {
             return self.init(Engine::init(paths, clock, wait).map(|(_, init)| init));
         }
+        if command == "forget" && self.args.has("--dry-run") {
+            let selector = selector.expect("forget selector");
+            return self.preview(&Engine::preview_forget(paths, clock, wait, &selector)?);
+        }
         let mut engine = Engine::open(paths, clock, wait)?;
         match command.as_str() {
             "ingest" => self.ingest(&mut engine),
@@ -237,9 +241,6 @@ impl Cli {
                         false => "Nothing stored yet. See fatfish ingest --help",
                     },
                 )
-            }
-            _ if self.args.has("--dry-run") => {
-                self.preview(&engine.preview_forget(&selector.expect("forget selector"))?)
             }
             _ => {
                 let forgotten = engine.forget(&selector.expect("forget selector"))?;

@@ -1143,3 +1143,87 @@ fn a_failed_expiry_before_the_copy_aborts_the_upgrade() {
     assert_eq!(count(&j, "observations"), 0);
     assert_eq!(copy_rows(&f), NONE);
 }
+
+/// journal.db and its WAL state: each file absent, or its length and SHA-256.
+fn store_state(f: &Fixture) -> Vec<Option<(u64, String)>> {
+    use sha2::Digest;
+    ["journal.db", "journal.db-wal", "journal.db-shm"]
+        .iter()
+        .map(|name| {
+            fs::read(f.directory.join(name)).ok().map(|b| {
+                let digest = Sha256::digest(&b);
+                (
+                    b.len() as u64,
+                    digest.iter().map(|x| format!("{x:02x}")).collect(),
+                )
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_dry_run_reads_without_writing() {
+    let all = Forget::Workspace(workspace());
+    let preview = |f: &Fixture| {
+        let s =
+            Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap()).unwrap();
+        s.preview_forget(&all).unwrap().0
+    };
+    // A closed, checkpointed store at the current format, one of its two rows expired.
+    let f = Fixture::new();
+    let mut j = f.create();
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let s = submitted(&j, &format!("{CANARY}{i}"), "personal", DATE, false);
+        register(&mut j, &s);
+        ids.push(commit(&mut j, s).0);
+    }
+    for table in ["observation_expiry", "observation_payloads"] {
+        j.db.execute(
+            &format!("UPDATE {table} SET expires_at_utc='2026-01-01T00:00:00.000000000Z' WHERE observation_id=?1"),
+            &[Param::Text(&ids[0])],
+        )
+        .unwrap();
+    }
+    drop(j);
+    let (before, dir) = (store_state(&f), snapshot(&f.directory));
+    assert_eq!(before[1..], [None, None], "closed and checkpointed");
+    assert_eq!(preview(&f), 1);
+    assert_eq!(store_state(&f), before);
+    assert_eq!(snapshot(&f.directory), dir);
+    // A live WAL, left by a writer killed after a commit.
+    crash_upgrade_at(&f, "hot_wal", std::time::Duration::ZERO);
+    let (before, dir) = (store_state(&f), snapshot(&f.directory));
+    assert!(
+        before[1].as_ref().is_some_and(|(len, _)| *len > 0),
+        "live WAL"
+    );
+    let s = Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap()).unwrap();
+    assert_eq!(s.preview_forget(&all).unwrap().0, 1);
+    // The WAL's frames are read: the table the killed writer made lives only there.
+    assert_eq!(
+        scalar(&s.db, "SELECT count(*) FROM filler"),
+        Cell::Integer(1)
+    );
+    drop(s);
+    assert_eq!(store_state(&f), before);
+    assert_eq!(snapshot(&f.directory), dir);
+    // A store that still needs an upgrade (format 2, passphrase form) is read as it is.
+    let f = main_fixture();
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    assert_eq!(scalar(&db, VERSION), Cell::Text("2".into()));
+    drop(db);
+    let dir = snapshot(&f.directory);
+    assert_eq!(preview(&f), 1);
+    assert_eq!(snapshot(&f.directory), dir);
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    past_expiry(&db);
+    drop(db);
+    let dir = snapshot(&f.directory);
+    assert_eq!(preview(&f), 0);
+    assert_eq!(snapshot(&f.directory), dir);
+}
