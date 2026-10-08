@@ -2,6 +2,7 @@ use super::*;
 use crate::policy::authority::PolicyAuthority;
 use crate::policy::clock::ManualClock;
 use crate::runtime::adapter::Candidate;
+use crate::runtime::sink::Item;
 use std::rc::Rc;
 
 const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true}]}"#;
@@ -44,9 +45,9 @@ fn runtime(f: &Fixture, wall: &Rc<ManualClock>) -> Runtime {
     runtime
 }
 
-fn ingest(rt: &mut Runtime, feeder: Feeder, id: Option<SubmissionId>) -> bool {
+fn ingest(rt: &mut Runtime, feeder: Feeder, id: Option<SubmissionId>, item: Item) -> bool {
     let identity = SourceIdentity::Agent { feeder };
-    let candidate = || Ok(Candidate::agent_text(identity.clone(), "seamcanary"));
+    let candidate = || Ok(Candidate::agent_text(identity.clone(), "seamcanary", item));
     let outcome = match rt.capture_authorized_as(&source(feeder), &identity, id, candidate) {
         CaptureOutcome::Accepted(id) => rt.complete_accepted(&id),
         other => other,
@@ -59,7 +60,7 @@ fn injected_wall_clock_stamps_reads_and_expires() {
     let f = Fixture::new();
     let wall = Rc::new(ManualClock::new(OCT_1));
     let mut rt = runtime(&f, &wall);
-    assert!(ingest(&mut rt, Feeder::Git, None));
+    assert!(ingest(&mut rt, Feeder::Git, None, Item::default()));
     let rows = rt.sink().timeline(&agents(), 10).unwrap();
     assert_eq!(
         rows[0].envelope["time"]["wall_start"],
@@ -73,12 +74,12 @@ fn injected_wall_clock_stamps_reads_and_expires() {
     );
     wall.advance(2 * DAY);
     assert!(rt.sink().timeline(&agents(), 10).unwrap().is_empty());
-    assert!(ingest(&mut rt, Feeder::Note, None));
+    assert!(ingest(&mut rt, Feeder::Note, None, Item::default()));
     assert_eq!(count(rt.sink(), "observations"), 1);
 }
 
 #[test]
-fn a_ref_dedupes_and_forget_takes_one_item_by_id() {
+fn a_ref_dedupes_and_its_item_is_display_only() {
     let f = Fixture::new();
     let mut rt = runtime(&f, &Rc::new(ManualClock::new(OCT_1)));
     let id = rt.sink().ref_submission_id(Feeder::Git, "refcanary7");
@@ -86,13 +87,24 @@ fn a_ref_dedupes_and_forget_takes_one_item_by_id() {
     assert_ne!(id, rt.sink().ref_submission_id(Feeder::Note, "refcanary7"));
     assert_ne!(id, rt.sink().ref_submission_id(Feeder::Git, "refcanary8"));
     assert_eq!(&id.as_str()[14..15], "8");
+    let item = Item::new(Some("refcanary7"), Some("fatfish")).unwrap();
     for _ in 0..2 {
-        assert!(ingest(&mut rt, Feeder::Git, Some(id.clone())));
+        assert!(ingest(&mut rt, Feeder::Git, Some(id.clone()), item.clone()));
     }
-    assert!(ingest(&mut rt, Feeder::Note, None));
+    assert!(ingest(&mut rt, Feeder::Note, None, Item::default()));
     let rows = rt.sink().timeline(&agents(), 10).unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].envelope["adapter"]["submission_id"], id.as_str());
+    assert_eq!(
+        rows[1].envelope["item"],
+        json!({"ref": "refcanary7", "locator": "fatfish"})
+    );
+    assert!(rows[0].envelope.get("item").is_none());
+    assert!(
+        rt.sink()
+            .search(&agents(), "refcanary7", 10)
+            .unwrap()
+            .is_empty()
+    );
     let observation_id = rows[1].envelope["observation_id"].as_str().unwrap().into();
     let item = Forget::Item {
         workspace: agents(),
@@ -101,7 +113,35 @@ fn a_ref_dedupes_and_forget_takes_one_item_by_id() {
     assert_eq!(rt.sink_mut().forget(&item, || Ok(())), Ok(1));
     let rows = rt.sink().timeline(&agents(), 10).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].envelope["source"]["agent"]["feeder"], "note");
+    assert!(rows[0].envelope.get("item").is_none());
+}
+
+#[test]
+fn item_caps_are_bytes_and_a_locator_is_a_basename() {
+    assert!(Item::new(Some(&"a".repeat(200)), Some(&"b".repeat(512))).is_ok());
+    assert_eq!(
+        Item::new(Some(&"é".repeat(101)), None),
+        Err("field_too_long")
+    );
+    assert_eq!(
+        Item::new(None, Some(&"b".repeat(513))),
+        Err("field_too_long")
+    );
+    assert_eq!(Item::new(Some(""), None), Err("field_invalid"));
+    for locator in ["", "example/fatfish", "a\\b"] {
+        assert_eq!(Item::new(None, Some(locator)), Err("field_invalid"));
+    }
+    let mut envelope: Value =
+        serde_json::from_str(include_str!("../../../examples/m12/observation-agent.json")).unwrap();
+    for (item, valid) in [
+        (json!({"ref": "a", "locator": "fatfish"}), true),
+        (json!({"ref": "a", "locator": "example/fatfish"}), false),
+        (json!({"ref": "a", "agent": "ryan"}), false),
+        (json!({}), false),
+    ] {
+        envelope["item"] = item;
+        assert_eq!(schema::validate_envelope(&envelope).is_ok(), valid);
+    }
 }
 
 #[test]
@@ -110,7 +150,7 @@ fn recent_and_search_filter_by_since_and_feeder() {
     let wall = Rc::new(ManualClock::new(OCT_1));
     let mut rt = runtime(&f, &wall);
     for feeder in [Feeder::Git, Feeder::Note, Feeder::Git] {
-        assert!(ingest(&mut rt, feeder, None));
+        assert!(ingest(&mut rt, feeder, None, Item::default()));
         wall.advance(HOUR);
     }
     let read = |since: Option<&str>, feeders: &[Feeder]| {

@@ -44,6 +44,45 @@ pub struct Submission {
     pub monotonic_end_ns: u64,
     pub bytes: Vec<u8>,
     pub limits_reached: &'static [&'static str],
+    pub item: Item,
+}
+
+/// An agent item's own ref (commit SHA, note id) and repo basename, for display
+/// only. It rides in the encrypted envelope, so forget and expire take it too.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Item {
+    reference: Option<String>,
+    locator: Option<String>,
+}
+
+impl Item {
+    /// Over a cap is refused, never truncated. A locator is a basename only.
+    pub fn new(reference: Option<&str>, locator: Option<&str>) -> Result<Self, &'static str> {
+        let over = |value: Option<&str>, cap| value.is_some_and(|v| v.len() > cap);
+        if over(reference, 200) || over(locator, 512) {
+            return Err("field_too_long");
+        }
+        if reference.is_some_and(str::is_empty)
+            || locator.is_some_and(|l| l.is_empty() || l.contains(['/', '\\']))
+        {
+            return Err("field_invalid");
+        }
+        Ok(Self {
+            reference: reference.map(str::to_owned),
+            locator: locator.map(str::to_owned),
+        })
+    }
+
+    pub(crate) fn json(&self) -> Option<serde_json::Value> {
+        let mut item = serde_json::Map::new();
+        if let Some(reference) = &self.reference {
+            item.insert("ref".into(), reference.as_str().into());
+        }
+        if let Some(locator) = &self.locator {
+            item.insert("locator".into(), locator.as_str().into());
+        }
+        (!item.is_empty()).then_some(item.into())
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]

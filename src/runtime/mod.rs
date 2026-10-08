@@ -25,8 +25,9 @@ use crate::policy::scripted::ScriptedGate;
 use self::adapter::{AcquireStart, Candidate, FakeAdapter, approved_text_utf8_bytes};
 use self::ax::BoundAcquireError;
 use self::sink::{
-    DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, SYNTHETIC_BOOT, SYNTHETIC_DEVICE,
-    Sink, Submission, SubmitResult, TEXT_ENCODING, TestSink, payload_digest, wall_utc,
+    DrainResult, FailResult, IMAGE_ENCODING, IMAGE_PROJECTION, Item, SYNTHETIC_BOOT,
+    SYNTHETIC_DEVICE, Sink, Submission, SubmitResult, TEXT_ENCODING, TestSink, payload_digest,
+    wall_utc,
 };
 
 pub mod adapter;
@@ -707,7 +708,7 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
         Ok(())
     }
 
-    fn finish(&mut self, op: HeldOp, candidate: Candidate) -> CaptureOutcome {
+    fn finish(&mut self, op: HeldOp, mut candidate: Candidate) -> CaptureOutcome {
         let HeldOp {
             id,
             ticket,
@@ -734,6 +735,10 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
             candidate.projection
         };
         let limits_reached = candidate.limits_reached;
+        let item = candidate
+            .item
+            .take()
+            .map_or_else(Item::default, |item| *item);
         let modality = if image {
             Modality::Image
         } else {
@@ -765,6 +770,7 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
                 monotonic_end_ns,
                 bytes,
                 limits_reached,
+                item,
             },
             &|source, epochs| {
                 self.gate
