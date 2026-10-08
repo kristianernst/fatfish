@@ -383,8 +383,8 @@ impl Cli {
             ])),
             (Init::Created, false) => say(&format!(
                 "Key created\n  {}\nJournal created\n  {}\n\nfatfish\nStored on this machine, encrypted\n\
-                 Capture is off until you connect a source\n\nConnect git to start\n  \
-                 cd <repo> && feed-git.sh\nAdd a note\n  fatfish ingest --feeder note --text \"...\"",
+                 Capture is off until you connect a source\n\nAdd a note\n  \
+                 fatfish ingest --feeder note --text \"...\"",
                 shown(&paths.key, false),
                 shown(&paths.journal, true),
             )),

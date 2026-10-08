@@ -261,11 +261,12 @@ fn init_ingest_search_forget_search_empty() {
 fn notes_from_flags_name_the_field() {
     let home = Home::new("flags");
     let init = home.run(&["init"], "", true);
-    assert!(
-        init.out.starts_with(
-            "Key created\n  ~/h/agents.key\nJournal created\n  ~/h/agents/\n\nfatfish\n"
-        ),
-        "{init:?}"
+    // No git feeder ships before PR4, so the only next step is a note.
+    assert_eq!(
+        init.out,
+        "Key created\n  ~/h/agents.key\nJournal created\n  ~/h/agents/\n\nfatfish\n\
+        Stored on this machine, encrypted\nCapture is off until you connect a source\n\n\
+        Add a note\n  fatfish ingest --feeder note --text \"...\"\n"
     );
     let flags = [
         "ingest",
