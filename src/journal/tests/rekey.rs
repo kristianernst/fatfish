@@ -626,48 +626,27 @@ fn the_marker_unlink_counts_only_once_the_directory_is_synced() {
 }
 
 #[test]
-fn the_marker_alone_keeps_the_copy() {
-    // Killed after the marker, before the rekey: current format, no rekey marker.
-    let f = Fixture::new();
-    legacy_journal(&f, 0);
-    crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
-    let inode = fs::metadata(copy(&f)).unwrap().ino();
-    drop(open_on(&f, 30).unwrap());
-    assert_eq!(fs::metadata(copy(&f)).unwrap().ino(), inode);
-}
-
-#[test]
-fn pre_upgrade_copy_is_written_once_and_replaced_only_once_expired() {
+fn an_upgrade_before_the_rekey_replaces_an_older_copy() {
     let f = Fixture::new();
     legacy_journal(&f, 0);
     let path = f.directory.join("journal.db");
     let original = fs::read(&path).unwrap();
     drop(f.reopen());
-    // Another passphrase-form store needing an upgrade keeps the first copy.
-    f.cipher
-        .open(&path, f.key.as_ref(), false)
-        .unwrap()
-        .rekey(f.key.as_ref(), false)
-        .unwrap();
-    assert!(fs::read(&path).unwrap() != original);
-    assert!(!f.reopen().db.legacy_key());
     assert_eq!(fs::read(copy(&f)).unwrap(), original);
     assert!(!f.directory.join("journal.pre-upgrade.db.partial").exists());
-    // Past its window, the next upgrade writes a fresh restore point.
-    let written = OffsetDateTime::parse("2026-09-07T00:00:00Z", &Rfc3339).unwrap();
-    let old = File::options().write(true).open(copy(&f)).unwrap();
-    old.set_modified(written.into()).unwrap();
+    // Another passphrase-form store needing an upgrade, inside the first copy's 7 days.
     let db = f.cipher.open(&path, f.key.as_ref(), false).unwrap();
     db.rekey(f.key.as_ref(), false).unwrap();
     drop(db);
     let second = fs::read(&path).unwrap();
     assert!(second != original);
-    // A failed replacement leaves the old copy whole: it is renamed over, never deleted first.
+    // The older copy goes first, so a failed copy leaves none and no upgrade.
     FAIL_COPY.set(true);
     let failed = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
     FAIL_COPY.set(false);
     assert_eq!(failed.err().as_deref(), Some("journal_migration_failed"));
-    assert_eq!(fs::read(copy(&f)).unwrap(), original);
+    assert!(!copy(&f).exists());
+    assert!(matches!(forms(&f, f.key.as_ref()), [Err(_), Ok(_)]));
     drop(f.reopen());
     assert_eq!(fs::read(copy(&f)).unwrap(), second);
     // A current store needs no upgrade and gets no copy.
@@ -1068,7 +1047,7 @@ fn expired_rows_never_reach_the_copy() {
     let copied = fs::read(copy(&f)).unwrap();
     assert_eq!(fs::read(f.directory.join("journal.db")).unwrap(), copied);
     assert_eq!(copy_rows(&f), NONE);
-    // Nothing is due when the retry opens the same day, so the copy stays.
+    // Nothing is due when the retry opens the same day, so its fresh copy is the same store.
     let j = open_on(&f, 0).unwrap();
     assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
     assert_eq!(count(&j, "observations"), 0);
@@ -1118,6 +1097,104 @@ fn only_the_open_that_took_the_copy_keeps_it() {
 
 fn marker_of(f: &Fixture) -> PathBuf {
     f.directory.join("journal.upgrade-pending")
+}
+
+#[test]
+fn a_retry_before_the_rekey_replaces_the_older_copy() {
+    // George's #147 probe, and the same after a rekey_failed. The first open expires what is
+    // due on its day and takes the copy; the retry, later, expires one more row. The older copy
+    // still holds that row, so the retry drops it before its expiry and takes a fresh one.
+    for case in ["copied", "rekey_failed"] {
+        let f = Fixture::new();
+        let retry = if case == "copied" {
+            // The crash child's clock is 2026-09-15, when the -10 day row is not due yet.
+            legacy_rows(&f, &[-30, -10, 4]);
+            crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
+            0
+        } else {
+            legacy_rows(&f, &[-30, 4, 10]);
+            // A directory in the rekey marker's place cannot be created as a file.
+            let pending = f.directory.join("journal.rekey-pending");
+            fs::create_dir(&pending).unwrap();
+            assert_eq!(open_on(&f, 0).err().as_deref(), Some("rekey_failed"));
+            fs::remove_dir(&pending).unwrap();
+            5
+        };
+        assert!(marker_of(&f).exists(), "{case}");
+        let (one, two) = (Cell::Integer(1), Cell::Integer(2));
+        assert_eq!(copy_rows(&f)[..2], [two.clone(), two], "{case}");
+        let j = open_on(&f, retry).unwrap();
+        assert!(!j.db.legacy_key() && !marker_of(&f).exists(), "{case}");
+        assert_eq!(count(&j, "observations"), 1, "{case}");
+        assert_eq!(copy_rows(&f)[..2], [one.clone(), one], "{case}");
+        // Its 7 days count from this open.
+        let completed = j.clock.as_ref().unwrap().wall_ns();
+        let stamped = fs::metadata(copy(&f))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        assert!(completed.abs_diff(stamped) < 1_000_000_000, "{case}");
+    }
+}
+
+#[test]
+fn an_older_copy_that_cannot_be_removed_stops_the_upgrade() {
+    let f = Fixture::new();
+    legacy_rows(&f, &[-1, 4]);
+    let rows = || {
+        let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+            panic!("not the passphrase form")
+        };
+        scalar(&db, "SELECT count(*) FROM observations")
+    };
+    // A directory in the copy's place cannot be unlinked; an unlink counts only once synced.
+    for sync in [false, true] {
+        if sync {
+            File::create(copy(&f)).unwrap();
+        } else {
+            fs::create_dir(copy(&f)).unwrap();
+        }
+        FAIL_SYNC.set(sync);
+        let opened = open_on(&f, 0);
+        FAIL_SYNC.set(false);
+        assert_eq!(
+            opened.err().as_deref(),
+            Some("journal_pre_upgrade_copy_not_removed")
+        );
+        // Nothing expired, copied or marked.
+        assert_eq!(rows(), Cell::Integer(2), "sync={sync}");
+        assert!(!marker_of(&f).exists(), "sync={sync}");
+        if !sync {
+            fs::remove_dir(copy(&f)).unwrap();
+        }
+    }
+    let j = open_on(&f, 0).unwrap();
+    assert_eq!(count(&j, "observations"), 1);
+    assert_eq!(copy_rows(&f)[..2], [Cell::Integer(1), Cell::Integer(1)]);
+}
+
+#[test]
+fn after_the_rekey_an_expiry_that_deletes_records_drops_the_older_copy() {
+    // The schema step fails after the rekey commits, so the copy is the only store the previous
+    // build opens. A retry keeps it (a_stuck_upgrade_keeps_its_copy_past_the_window) until its
+    // expiry deletes records: then privacy wins over that restore point.
+    let f = orphan_fixture();
+    let original = fs::read(f.directory.join("journal.db")).unwrap();
+    assert!(open_on(&f, 0).is_err());
+    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
+        panic!("not rekeyed")
+    };
+    past_expiry(&db);
+    drop(db);
+    assert_eq!(
+        open_on(&f, 0).err().as_deref(),
+        Some("journal_migration_failed")
+    );
+    assert!(fs::read(copy(&f)).unwrap() != original);
+    assert_eq!(copy_rows(&f), NONE);
 }
 
 #[test]

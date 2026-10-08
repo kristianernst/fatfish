@@ -680,21 +680,24 @@ fn upgrade_store(
         // (secure_delete scrubs the freed pages), and the checkpoint below truncates the WAL.
         // If that fails nothing is copied or marked, and the rollback leaves the store as it was.
         let at = canonical(now)?;
-        read::expired(&db, &at)
-            .and_then(|due| match due {
-                (false, false) => Ok(()),
-                _ => read::delete_expired(&db, &at),
-            })
-            .map_err(|_| "journal_migration_failed")?;
+        let (records, gaps) = read::expired(&db, &at).map_err(|_| "journal_migration_failed")?;
+        // An older copy predates this expiry. Until the rekey commits the store is still the
+        // original, so the copy goes first (durably, failing closed) and the fresh one below is
+        // as good a restore point. After it, the older copy may be the only one the previous
+        // build opens, so as at the current format only an expiry that deletes records drops it.
+        if db.legacy_key() || records {
+            drop_pre_upgrade_copy(path.parent().unwrap_or(path), None)?;
+        }
+        if records || gaps {
+            read::delete_expired(&db, &at).map_err(|_| "journal_migration_failed")?;
+        }
         // Fold the WAL in and close first: the copy is then complete, and its
         // descriptor cannot drop SQLite's POSIX locks on the live file.
         if !checkpoint(&db)? {
             return Err("journal_migration_failed".into());
         }
         drop(db);
-        // Below the current format the store may be mid-upgrade even with no
-        // marker (a store #130's build rekeyed), so its copy must stay too.
-        keep_pre_upgrade_copy(path, now, from.is_some())?;
+        keep_pre_upgrade_copy(path)?;
         // From here the store may differ from its copy, which must then stay.
         create_durably(&marker, None).map_err(|_| "journal_migration_failed")?;
         #[cfg(test)]
@@ -790,18 +793,15 @@ fn checkpoint(db: &Connection) -> Result<bool, String> {
 }
 
 /// The restore point for every store upgrade: written under the writer lock
-/// and verified byte-identical (journal-handoff.md). It is replaced only once
-/// expired and while no upgrade is under way (no marker, current format), by
-/// renaming over it.
-fn keep_pre_upgrade_copy(path: &Path, now: &str, old_format: bool) -> Result<(), String> {
+/// and verified byte-identical (journal-handoff.md). A copy still here is one
+/// `upgrade_store` kept for a store already rekeyed, and it stays.
+fn keep_pre_upgrade_copy(path: &Path) -> Result<(), String> {
     let copy = path.with_extension("pre-upgrade.db");
     let directory = path.parent().unwrap_or(path);
     // A crash mid-copy leaves a `.partial`; the space check must not count it.
     let partial = path.with_extension("pre-upgrade.db.partial");
     remove_durably(directory, [partial.clone()])?;
-    if fs::symlink_metadata(&copy).is_ok()
-        && (old_format || upgrading(directory) || !copy_expired(&copy, now)?)
-    {
+    if fs::symlink_metadata(&copy).is_ok() {
         return Ok(());
     }
     let failed = |error: std::io::Error| match error.kind() {
