@@ -50,6 +50,11 @@
 # path = ".." after !( / !{ / ![ (macro args) and #[$ident = ..] (dynamic
 # path key) are checked as #[path] too (BRA-230): m!(path = "net.txt") and
 # m!(path) with #[$k = "net.txt"] no longer slip through.
+# Accepted (BRA-232): further-split macro path forms are an accepted gap —
+# do not chase with regex. #[$k $e "x"] (string baked in the macro body;
+# call is m!(path =) with no following literal) and cfg_attr(.., $k = ..)
+# (dynamic key after the comma) both pass today; assert that in
+# test-supply-chain.sh.
 #
 # Offline; needs sh, rg, mktemp and rm. Run first by scripts/check.sh and by
 # scripts/supply-chain.sh.
