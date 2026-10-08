@@ -608,7 +608,7 @@ fn forget_dry_run_deletes_nothing() {
 /// exists, and the real forget reports the gaps it deleted (George's #147 parity).
 #[test]
 fn forget_dry_run_counts_coverage_gaps() {
-    use fatfish_spikes::engine::{Engine, Paths, Selector, Status};
+    use fatfish_spikes::engine::{Engine, Forgot, Paths, Selector, Status};
     use fatfish_spikes::policy::clock::MonotonicClock;
     use fatfish_spikes::policy::identity::SourceIdentity;
     use fatfish_spikes::policy::ids::{Feeder, SourceId};
@@ -638,14 +638,22 @@ fn forget_dry_run_counts_coverage_gaps() {
     // Cancelling the in-flight capture leaves a coverage gap; the next store writes it.
     assert_eq!(
         engine.forget(&Selector::Feeder(Feeder::Git)).unwrap(),
-        (0, 0)
+        Forgot {
+            items: 0,
+            gaps: 0,
+            copy_deleted: false
+        }
     );
     let line =
         fatfish_spikes::engine::Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
     assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
     assert_eq!(
         engine.forget(&Selector::Feeder(Feeder::Note)).unwrap(),
-        (1, 0)
+        Forgot {
+            items: 1,
+            gaps: 0,
+            copy_deleted: false
+        }
     );
     drop(engine);
 
@@ -725,9 +733,12 @@ fn reads_refuse_a_wal_without_its_index_until_init() {
     let home = wal_without_index("wal");
     let agents = home.0.join("h/agents");
     let before = files(&agents);
-    let refused =
-        "{\"v\":1,\"ok\":false,\"code\":\"journal_snapshot_unavailable\",\"retryable\":true}\n";
-    let line = "The journal needs a quick recovery. Run fatfish init, then retry.\n";
+    // BRA-188 goldens: the same refusal for every read and the dry run.
+    let (refused, line) = (
+        fixture("status-journal-snapshot-unavailable.json"),
+        fixture("status-journal-snapshot-unavailable.txt"),
+    );
+    let (refused, line) = (refused.as_str(), line.as_str());
     let reads: [&[&str]; 5] = [
         &["search", "sleep"],
         &["recent"],
@@ -773,6 +784,31 @@ fn reads_refuse_a_wal_without_its_index_until_init() {
         tty.run(&["init"], "", true).out,
         "Already set up on this machine, nothing changed.\n"
     );
+}
+
+/// `fatfish init` on an intact journal with no rows due leaves the directory byte-identical.
+#[test]
+fn init_on_an_intact_journal_changes_nothing() {
+    let home = Home::new("init-intact");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(home.run(&note, "", false).code, 0);
+    let agents = home.0.join("h/agents");
+    let before = files(&agents);
+    let piped = home.run(&["init"], "", false);
+    assert_eq!(
+        (piped.code, piped.out.as_str()),
+        (
+            0,
+            "{\"v\":1,\"ok\":true,\"status\":\"already_initialized\",\"recovered\":false}\n"
+        )
+    );
+    let tty = home.run(&["init"], "", true);
+    assert_eq!(
+        (tty.code, tty.out.as_str()),
+        (0, "Already set up on this machine, nothing changed.\n")
+    );
+    assert_eq!(files(&agents), before);
 }
 
 /// BRA-188's status error goldens, piped and on a terminal, and status-empty, whose text has
@@ -1219,6 +1255,51 @@ fn forget_dry_run_and_forget_agree_on_identical_journals() {
         "Nothing matched, nothing forgotten.\n"
     );
     assert!(nothing.copy().exists());
+}
+
+/// George's #149 gate: "Also deleted the pre-upgrade copy." is judged under the writer lock. A
+/// forget that starts while another writer holds the lock, and sees the copy, then waits while
+/// that writer deletes it (a forget that matched), deleted nothing itself and says only that.
+#[test]
+fn a_copy_another_writer_deleted_is_not_claimed() {
+    use fatfish_spikes::engine::{Engine, Paths, Selector};
+    use fatfish_spikes::policy::clock::MonotonicClock;
+    use std::time::Duration;
+    let home = Home::new("copy-race");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(home.run(&note, "", false).code, 0);
+    home.plant_copy(0);
+    let paths = Paths::under(&home.0.join("h")).unwrap();
+    let clock = std::rc::Rc::new(MonotonicClock::default());
+    let mut other = Engine::open(&paths, clock, Duration::ZERO).unwrap();
+    let mut command = home.command();
+    command
+        .arg("--home")
+        .arg(home.0.join("h"))
+        .args(["forget", "--all", "--yes", "--wait", "30"]);
+    let waiting = std::thread::spawn(move || run(command, "", true));
+    // A sleep, not a signal: the waiting forget is the real binary in another process, and
+    // while it waits it retries a non-blocking flock with backoff, closing the lock file in
+    // between, so it leaves nothing to observe (no flock waiter in /proc/locks, no held fd,
+    // no output). A deterministic signal would need a test hook in the shipped binary. The
+    // sleep only gives the B12 break time to look at the copy before the lock; this code
+    // passes however late the forget starts.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !waiting.is_finished(),
+        "the forget did not wait for the lock"
+    );
+    let forgot = other.forget(&Selector::All).unwrap();
+    assert_eq!((forgot.items, forgot.copy_deleted), (1, true));
+    drop(other);
+    let run = waiting.join().unwrap();
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (0, "Nothing matched, nothing forgotten.\n"),
+        "{run:?}"
+    );
+    assert!(!home.copy().exists());
 }
 
 /// George's #147 gate, P2 and P3: a copy past its own window with nothing matched. The dry

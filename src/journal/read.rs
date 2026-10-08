@@ -324,6 +324,17 @@ impl Journal {
         Ok((count, gaps))
     }
 
+    /// Whether this handle deleted the pre-upgrade copy since it took the writer lock (its open's
+    /// expiry, or a forget), or since the last call: the copy was there then and is gone now.
+    /// Only a writer holding the lock deletes it, so this is never another writer's delete
+    /// (BRA-187, George's #149 gate: "Also deleted the pre-upgrade copy." is always true).
+    pub fn pre_upgrade_copy_dropped(&mut self) -> bool {
+        let present = fs::symlink_metadata(self.directory.join("journal.pre-upgrade.db")).is_ok();
+        let dropped = self.copy_seen && !present;
+        self.copy_seen = present;
+        dropped
+    }
+
     pub fn expire(&mut self, now: &str) -> Result<(), String> {
         let result = self
             .expire_inner(now)

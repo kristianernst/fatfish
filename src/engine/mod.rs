@@ -226,7 +226,19 @@ pub struct Version {
     pub self_check: &'static str,
 }
 
+/// What a real `forget` deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forgot {
+    pub items: u64,
+    pub gaps: u64,
+    /// A pre-upgrade copy was there when this engine took the writer lock (or at its last
+    /// forget) and is gone now: its open's expiry or this forget deleted it, never another
+    /// writer, which can't run while this engine holds the lock.
+    pub copy_deleted: bool,
+}
+
 pub struct Engine {
+    // Test-only, not stable API: may change or go without notice.
     /// Not API: public only so `tests/fatfish_cli.rs`, a separate crate that
     /// `pub(crate)` or `#[cfg(test)]` can't reach, can plant a coverage gap.
     #[doc(hidden)]
@@ -366,15 +378,18 @@ impl Engine {
         stored.map(Status::Ok).ok_or_else(|| Error::of("internal"))
     }
 
-    /// Returns how many items and coverage gaps were forgotten. A forget that
-    /// matches anything first deletes the pre-upgrade copy; if it can't,
-    /// nothing is forgotten.
-    pub fn forget(&mut self, selector: &Selector) -> Result<(u64, u64), Error> {
+    /// Returns how many items and coverage gaps were forgotten, and whether this engine deleted
+    /// the pre-upgrade copy. A forget that matches anything first deletes the copy; if it
+    /// can't, nothing is forgotten.
+    pub fn forget(&mut self, selector: &Selector) -> Result<Forgot, Error> {
         // Nothing is in flight between calls: each line commits before the next.
-        Ok(self
-            .runtime
-            .sink_mut()
-            .forget_counted(&scope(selector), || Ok(()))?)
+        let journal = self.runtime.sink_mut();
+        let (items, gaps) = journal.forget_counted(&scope(selector), || Ok(()))?;
+        Ok(Forgot {
+            items,
+            gaps,
+            copy_deleted: journal.pre_upgrade_copy_dropped(),
+        })
     }
 
     /// What `forget` would delete, read without opening the engine: no upgrade, expiry,

@@ -579,6 +579,16 @@ impl VerifiedCipher {
         })
     }
 
+    /// The main file alone, `immutable=1`: WAL frames are not read and nothing beside it is
+    /// written. For a format check when frames have no `-shm` (`open_snapshot` refuses).
+    pub(crate) fn open_main_file(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
+        let open = |raw| self.keyed(path, key, true, raw, Some("immutable=1"));
+        match open(true) {
+            Err(reason) if reason == "sqlite_query_26" => open(false),
+            opened => opened,
+        }
+    }
+
     pub(crate) fn open_as(
         &self,
         path: &Path,

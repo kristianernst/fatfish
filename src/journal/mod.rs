@@ -69,6 +69,9 @@ pub struct Journal {
     maintenance_failed: bool,
     write_failed: u64,
     clock: Option<Box<dyn WallClock>>,
+    /// Whether a pre-upgrade copy was there when this handle took the writer lock, then at its
+    /// last `pre_upgrade_copy_dropped`.
+    copy_seen: bool,
     #[cfg(test)]
     fault: Option<Fault>,
 }
@@ -137,6 +140,9 @@ impl Journal {
         let lock = WriterLock::take(&directory, create)?;
         #[cfg(test)]
         tests::inherit_writer_lock(&lock.0);
+        // Under the lock, before this open's upgrade or expiry can drop it: no other writer can
+        // delete the copy from here on, so a copy gone later went by this handle's hand.
+        let copy_seen = fs::symlink_metadata(directory.join("journal.pre-upgrade.db")).is_ok();
         if !create {
             refuse_plaintext_journal(&path)?;
         }
@@ -181,6 +187,7 @@ impl Journal {
         };
         runtime::stored_pause(&db)?;
         let mut journal = Self::assemble(db, directory, lock, key, owner_principal_id, clock);
+        journal.copy_seen = copy_seen;
         if journal.expire(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
             // deletion available even when storage cannot complete maintenance.
@@ -260,6 +267,7 @@ impl Journal {
             maintenance_failed: false,
             write_failed: 0,
             clock,
+            copy_seen: false,
             #[cfg(test)]
             fault: None,
         }
@@ -668,13 +676,24 @@ fn stored_format_with(
 ) -> Result<String, String> {
     let path = directory.join("journal.db");
     refuse_missing_or_empty_journal(&path)?;
-    match cipher.open(&path, key, true)?.scalar(
-        "SELECT value FROM schema_meta WHERE key='schema_version'",
-        &[],
-    )? {
+    match format_read_only(cipher, &path, key)? {
         Cell::Text(version) => Ok(version),
         _ => Err("journal_schema_version_blocked".into()),
     }
+}
+
+/// The stored format, with nothing written beside the store (`journal.db`, `-wal` and `-shm`
+/// stay byte-identical): through the dry run's snapshot, the WAL included, or with frames but
+/// no `-shm`, which that refuses, from the main file. Call under the writer lock.
+fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<Cell, String> {
+    let db = match cipher.open_snapshot(path, key) {
+        Err(code) if code == "journal_snapshot_unavailable" => cipher.open_main_file(path, key),
+        opened => opened,
+    }?;
+    db.scalar(
+        "SELECT value FROM schema_meta WHERE key='schema_version'",
+        &[],
+    )
 }
 
 /// A read-only view for `forget --dry-run` (BRA-199). It takes the writer lock and opens the
@@ -730,6 +749,8 @@ impl Snapshot {
 /// killed writer left behind are recovered by a writer's open (which rebuilds a missing index)
 /// and checkpointed by its close. Nothing else is written: no upgrade, expiry, checkpoint of
 /// maintenance, source or control change. With no frames nothing is opened for writing.
+/// Format is checked read-only first: a newer store is refused before any recovery or
+/// checkpoint, so `journal.db`, `-wal` and `-shm` stay byte-identical.
 /// Returns whether there were frames to recover.
 pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
     let cipher = VerifiedCipher::linked()?;
@@ -744,6 +765,11 @@ pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
     refuse_missing_or_empty_journal(&path)?;
     let _lock = WriterLock::take(&directory, false)?;
     refuse_plaintext_journal(&path)?;
+    // The format first, read-only, so a newer store is refused before any recovery or
+    // checkpoint touches it.
+    if !supported_format(&format_read_only(&cipher, &path, key)?) {
+        return Err("journal_schema_version_blocked".into());
+    }
     let frames = fs::metadata(directory.join("journal.db-wal")).is_ok_and(|wal| wal.len() > 0);
     if frames {
         let db = cipher.open(&path, key, false)?;

@@ -57,6 +57,15 @@ fn unix_ns(at: &str) -> u64 {
     u64::try_from(at.unix_timestamp_nanos()).unwrap()
 }
 
+/// A forget that left any pre-upgrade copy alone.
+fn gone(items: u64, gaps: u64) -> Result<Forgot, Error> {
+    Ok(Forgot {
+        items,
+        gaps,
+        copy_deleted: false,
+    })
+}
+
 fn code<T>(result: Result<T, Error>) -> &'static str {
     result.err().expect("refused").code
 }
@@ -95,24 +104,24 @@ fn init_ingest_search_forget_round_trip() {
         (recent.len(), recent[0].feeder, &recent[0].reference),
         (2, Feeder::Note, &None)
     );
-    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok((1, 0)));
+    assert_eq!(engine.forget(&Selector::Id(id.clone())), gone(1, 0));
     assert!(
         engine
             .search("footer canary", &Query::default())
             .unwrap()
             .is_empty()
     );
-    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok((0, 0)));
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), Ok((1, 0)));
+    assert_eq!(engine.forget(&Selector::Id(id.clone())), gone(0, 0));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), gone(1, 0));
     assert!(matches!(engine.ingest(input).unwrap()[0], Status::Ok(_)));
-    assert_eq!(engine.forget(&Selector::All), Ok((2, 0)));
+    assert_eq!(engine.forget(&Selector::All), gone(2, 0));
 }
 
 #[test]
 fn init_creates_once_then_only_opens() {
     let home = Home::new();
     let mut engine = home.init();
-    assert_eq!(engine.forget(&Selector::All), Ok((0, 0)));
+    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
     drop(engine);
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(
@@ -176,10 +185,10 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
     assert!(matches!(outcome, CaptureOutcome::Accepted(_)));
     // Forgetting the feeder cancels the capture in flight, which leaves a coverage gap; the
     // next line stored writes it.
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), Ok((0, 0)));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
     let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
     assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), Ok((1, 0)));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), gone(1, 0));
     drop(engine);
     // Only the gap is left: the dry run counts it and, once a copy exists, names the copy.
     let dry = || {
@@ -192,9 +201,63 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
     fs::write(&copy, b"copy").unwrap();
     assert_eq!(dry(), (0, 1, true));
     let mut engine = home.open().unwrap();
-    assert_eq!(engine.forget(&Selector::All), Ok((0, 1)));
+    assert_eq!(
+        engine.forget(&Selector::All),
+        Ok(Forgot {
+            copy_deleted: true,
+            ..gone(0, 1).unwrap()
+        })
+    );
     assert!(!copy.exists());
-    assert_eq!(engine.forget(&Selector::All), Ok((0, 0)));
+    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
+}
+
+/// George's #149 gate: `copy_deleted` is true exactly when this engine deleted the copy, by its
+/// open's expiry or by the forget, judged under the writer lock, and reported once.
+#[test]
+fn forget_reports_the_copy_only_when_this_engine_deleted_it() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
+    drop(engine);
+    let copy = home.paths.journal.join("journal.pre-upgrade.db");
+    // A copy written `days` before the clock's now.
+    let plant = |days: u64| {
+        fs::write(&copy, b"copy").unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_nanos(OCT_1 - days * 24 * HOUR);
+        let file = fs::File::options().write(true).open(&copy).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    let deleted = |items, gaps| {
+        Ok(Forgot {
+            copy_deleted: true,
+            ..gone(items, gaps).unwrap()
+        })
+    };
+    // No copy, nothing to report.
+    let mut engine = home.open().unwrap();
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
+    drop(engine);
+    // A copy in its window stays through a forget that matches nothing and goes with one that
+    // matches, reported by that forget only.
+    plant(1);
+    let mut engine = home.open().unwrap();
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
+    assert!(copy.exists());
+    assert_eq!(
+        engine.forget(&Selector::Feeder(Feeder::Note)),
+        deleted(1, 0)
+    );
+    assert!(!copy.exists());
+    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
+    drop(engine);
+    // A copy past its window goes with the open's expiry: the forget, matching nothing, says so.
+    plant(8);
+    let mut engine = home.open().unwrap();
+    assert!(!copy.exists());
+    assert_eq!(engine.forget(&Selector::All), deleted(0, 0));
+    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
 }
 
 #[test]

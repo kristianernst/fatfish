@@ -234,12 +234,6 @@ mod tests {
     use super::*;
     use fatfish_spikes::engine::Gap;
 
-    macro_rules! golden {
-        ($name:literal) => {
-            include_str!(concat!("../../../tests/fixtures/bra188/", $name))
-        };
-    }
-
     fn cest(_: i64) -> UtcOffset {
         UtcOffset::from_hms(2, 0, 0).unwrap()
     }
@@ -318,26 +312,26 @@ mod tests {
         let cases = [
             (
                 healthy(),
-                golden!("status-healthy.txt"),
-                golden!("status-healthy.json"),
+                include_str!("../../../tests/fixtures/bra188/status-healthy.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-healthy.json"),
                 0,
             ),
             (
                 gap(Some(Feeder::Git)),
-                golden!("status-gap.txt"),
-                golden!("status-gap.json"),
+                include_str!("../../../tests/fixtures/bra188/status-gap.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-gap.json"),
                 4,
             ),
             (
                 gap(None),
-                golden!("status-gap-no-feeder.txt"),
-                golden!("status-gap-no-feeder.json"),
+                include_str!("../../../tests/fixtures/bra188/status-gap-no-feeder.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-gap-no-feeder.json"),
                 4,
             ),
             (
                 empty(),
-                golden!("status-empty.txt"),
-                golden!("status-empty.json"),
+                include_str!("../../../tests/fixtures/bra188/status-empty.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-empty.json"),
                 0,
             ),
         ];
