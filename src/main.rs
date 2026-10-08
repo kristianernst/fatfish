@@ -12,10 +12,16 @@ impl Cli {
             [cmd] if cmd == "fixtures" => Report::emit(FixtureRunner::run()?),
             [cmd] if cmd == "sqlcipher-linked" => {
                 let result = StorageProbe::inspect_linked()?;
-                let blocked = result["storage_test_eligible"] != true;
+                // A failed self-check step names itself; otherwise the generic code.
+                let blocked = (result["storage_test_eligible"] != true).then(|| {
+                    result["self_check_error"]
+                        .as_str()
+                        .unwrap_or("sqlcipher_build_not_verified")
+                        .to_owned()
+                });
                 Report::emit(result);
-                if blocked {
-                    return Err("sqlcipher_build_not_verified".into());
+                if let Some(reason) = blocked {
+                    return Err(reason);
                 }
             }
             [cmd, directory] if cmd == "sqlcipher-exercise" => {
@@ -78,5 +84,21 @@ fn main() {
     if let Err(reason) = Cli::run() {
         Report::emit(json!({"status":"BLOCKED","reason":reason,"capture_enabled":false}));
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `[profile.dev] debug = "line-tables-only"` (BRA-213) must still resolve
+    /// backtrace frames in this crate to file:line. With `debug = 0` this fails.
+    #[test]
+    fn backtrace_keeps_file_and_line() {
+        let (backtrace, line) = (std::backtrace::Backtrace::force_capture(), line!());
+        let rendered = backtrace.to_string();
+        let location = format!("{}:{line}:", file!());
+        assert!(
+            rendered.contains(&location),
+            "no {location} frame in backtrace:\n{rendered}"
+        );
     }
 }

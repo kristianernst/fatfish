@@ -115,6 +115,15 @@ pub struct Filter {
     pub feeders: Vec<Feeder>,
 }
 
+/// A stored coverage gap. Content-free by schema: `feeder` is `git`, `note` or none.
+pub struct Gap {
+    pub gap_id: String,
+    pub wall_start_utc: String,
+    pub wall_end_utc: String,
+    pub reason: String,
+    pub feeder: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct Inspection {
     pub observations: u64,

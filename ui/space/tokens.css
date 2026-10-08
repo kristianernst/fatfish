@@ -1,20 +1,31 @@
 :root {
+    /* Dark values only: light mode is defined in Figma only for now, and Light text/tertiary on Light bg/canvas fails AA at 3.17:1. */
     --color-bg-canvas: #080808;
     --color-bg-panel: #1a1a1a;
     --color-bg-elevated: #121212;
+    --color-bg-surface: #0a0a0a;
+    --color-bg-overlay: #050505;
     --color-border-subtle: #1a1a1a;
     --color-border-default: #2e2e2e;
+    --color-border-strong: #4a4a4a;
+    --color-border-input: #6b6b6b;
     --color-text-primary: #e8e8e8;
     --color-text-secondary: #8a8a8a;
     --color-text-tertiary: #6b6b6b;
+    --color-text-inverse: #080808;
     --color-icon-default: #b0b0b0;
     --color-icon-muted: #6b6b6b;
     --color-accent-control: #a8b0b8;
+    --color-status-live: #b8cc7a;
     --space-0: 0;
     --space-1: 4px;
     --space-2: 8px;
     --space-3: 12px;
     --space-4: 16px;
+    --space-5: 24px;
+    --space-6: 32px;
+    --space-7: 48px;
+    --space-8: 64px;
     --radius-widget: 28px;
     --radius-full: 9999px;
     --radius-button: 9999px;
@@ -23,4 +34,6 @@
     --type-info-leading: 22px;
     --type-info-quiet-size: 13px;
     --type-info-quiet-leading: 19px;
+    --type-body-size: 18px;
+    --type-body-leading: 28px;
 }

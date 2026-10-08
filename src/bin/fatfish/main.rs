@@ -1,10 +1,11 @@
-//! `fatfish`, the agents CLI (BRA-186, 3a): init, ingest, search, recent,
-//! forget and version over the engine. Std-only arguments; every line is
+//! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, search,
+//! recent, context, status, forget and version over the engine. Std-only arguments; every line is
 //! from copy v1.4. Text on a terminal, JSON when piped or with `--json`.
 
 mod copy;
 mod help;
 mod rows;
+mod status;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish_spikes::engine::{
-    Engine, Error, Hit, Init, Line, Paths, Preview, Query, Selector, Status,
+    Brief, Engine, Error, Hit, Init, Line, Paths, Preview, Query, Reader, Reads, Selector, Status,
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
@@ -35,6 +36,7 @@ const VALUES: &[(&str, &str)] = &[
     ("--ref", "REF"),
     ("--locator", "NAME"),
     ("--id", "ID"),
+    ("--budget", "800"),
 ];
 
 /// Every option each command takes, besides `--home`, `--wait`, `--json`
@@ -44,8 +46,21 @@ fn options(command: &str) -> &'static [&'static str] {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
+        "context" => &["--budget", "--since", "--feeder"],
         _ => &[],
     }
+}
+
+/// Commands that are named but not shipped in this version.
+const UNAVAILABLE: &[&str] = &["pause", "resume", "served"];
+
+/// A command with no help and no "not available" line.
+fn unknown(command: &str) -> bool {
+    help::command(command).is_none() && !UNAVAILABLE.contains(&command)
+}
+
+fn unknown_line(command: &str) -> String {
+    format!("Unknown command: {command}. See fatfish --help")
 }
 
 enum Fail {
@@ -68,6 +83,7 @@ struct Args {
     home: Option<PathBuf>,
     wait: Option<String>,
     help: bool,
+    json: bool,
 }
 
 impl Args {
@@ -87,14 +103,18 @@ impl Args {
             match arg.as_str() {
                 "-h" | "--help" => args.help = true,
                 // Read in main, so a parse error is JSON when asked too.
-                "--json" => {}
+                "--json" => args.json = true,
                 "--home" => args.home = Some(value()?.into()),
                 "--wait" => args.wait = Some(value()?),
+                // Aliases for `fatfish version`, so they print its one line.
+                "-V" | "--version" if args.command.is_empty() => args.command = "version".into(),
                 option if option.starts_with('-') && option.len() > 1 => {
                     if !options(&args.command).contains(&option) {
                         let command = args.command.as_str();
                         return Err(Fail::Usage(match command {
                             "" => format!("Unknown option: {option}. See fatfish --help"),
+                            // An unknown command says so, flags or not.
+                            _ if unknown(command) => unknown_line(command),
                             _ => format!(
                                 "Unknown option for {command}: {option}. See fatfish {command} --help"
                             ),
@@ -183,13 +203,19 @@ impl Cli {
         }
         if help::command(&command).is_none() {
             return Err(Fail::Usage(match command.as_str() {
-                "context" | "status" | "pause" | "resume" | "served" => {
+                c if UNAVAILABLE.contains(&c) => {
                     format!("{command} is not available in this version. See fatfish --help")
                 }
-                _ => format!("Unknown command: {command}. See fatfish --help"),
+                _ => unknown_line(&command),
             }));
         }
-        if command != "search"
+        // context always prints markdown, so it has no --json (copy v1.4).
+        if command == "context" && self.args.json {
+            return Err(Fail::Usage(
+                "Unknown option for context: --json. See fatfish context --help".into(),
+            ));
+        }
+        if !matches!(command.as_str(), "search" | "context")
             && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -208,22 +234,26 @@ impl Cli {
         let query = self.query()?;
         let selector = (command == "forget").then(|| self.selector()).transpose()?;
         let terms = (command == "search").then(|| self.terms()).transpose()?;
+        let brief = (command == "context")
+            .then(|| self.brief(&query))
+            .transpose()?;
         self.paths = Some(resolve(self.args.home.as_deref())?);
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
         if command == "init" {
-            return self.init(Engine::init(paths, clock, wait).map(|(_, init)| init));
+            return self.init(Engine::init(paths, clock, wait));
         }
         if command == "forget" && self.args.has("--dry-run") {
             let selector = selector.expect("forget selector");
             return self.preview(&Engine::preview_forget(paths, clock, wait, &selector)?);
         }
-        let mut engine = Engine::open(paths, clock, wait)?;
+        // Reads never write the journal (BRA-187); only ingest and forget open it to write.
+        let reader = || Reader::open(paths, clock.clone(), wait);
         match command.as_str() {
-            "ingest" => self.ingest(&mut engine),
+            "ingest" => self.ingest(&mut Engine::open(paths, clock, wait)?),
             "search" => {
                 let terms = terms.unwrap_or_default();
-                let hits = engine
+                let hits = reader()?
                     .search(&terms, &query)
                     .map_err(|e| self.since_usage(e))?;
                 self.hits(
@@ -231,8 +261,31 @@ impl Cli {
                     "Nothing matched. Try fewer terms or a longer --since",
                 )
             }
+            "context" => {
+                let (terms, brief) = brief.expect("context brief");
+                let brief = reader()?
+                    .context(&terms, &brief)
+                    .map_err(|e| self.since_usage(e))?;
+                let _ = std::io::stdout().lock().write_all(brief.as_bytes());
+                Ok(0)
+            }
+            "status" => {
+                let health = reader()?.status()?;
+                if self.json {
+                    say(&status::json(&health, &local_offset));
+                } else {
+                    let lime = color().then_some(match std::env::var("COLORTERM").as_deref() {
+                        Ok("truecolor" | "24bit") => "\x1b[38;2;184;204;122m",
+                        _ => "\x1b[38;5;150m",
+                    });
+                    for line in status::text(&health, &local_offset, lime) {
+                        say(&line);
+                    }
+                }
+                Ok(status::exit(&health))
+            }
             "recent" => {
-                let hits = engine.recent(&query).map_err(|e| self.since_usage(e))?;
+                let hits = reader()?.recent(&query).map_err(|e| self.since_usage(e))?;
                 let filtered = self.args.has("--since") || self.args.has("--feeder");
                 self.hits(
                     &hits,
@@ -243,16 +296,21 @@ impl Cli {
                 )
             }
             _ => {
-                let forgotten = engine.forget(&selector.expect("forget selector"))?;
-                match (self.json, forgotten) {
-                    (true, n) => emit(Ordered(&[
+                // The copy goes with a match, or with the open's expiry when nothing matched
+                // (the dry run's "Would also delete the pre-upgrade copy"); say so either way.
+                // The engine judges that under the writer lock, so it is this run's delete.
+                let mut engine = Engine::open(paths, clock, wait)?;
+                let forgot = engine.forget(&selector.expect("forget selector"))?;
+                let (items, gaps) = (forgot.items, forgot.gaps);
+                if self.json {
+                    emit(Ordered(&[
                         ("v", json!(1)),
                         ("ok", json!(true)),
-                        ("forgotten", json!(n)),
-                    ])),
-                    (false, 0) => say("Nothing matched, nothing forgotten."),
-                    (false, 1) => say(&format!("Forgot 1 item.\n{}", copy::LEFTOVERS)),
-                    (false, n) => say(&format!("Forgot {n} items.\n{}", copy::LEFTOVERS)),
+                        ("forgotten", json!(items)),
+                        ("forgotten_gaps", json!(gaps)),
+                    ]));
+                } else {
+                    say(&rows::forgot(items, gaps, forgot.copy_deleted));
                 }
                 Ok(0)
             }
@@ -273,6 +331,10 @@ impl Cli {
                         && e.code == "journal_pre_upgrade_copy_not_removed"),
                 u8::try_from(e.exit_code()).unwrap_or(2),
             ),
+        };
+        let feeder = match &fail {
+            Fail::Engine(e) => e.feeder.clone(),
+            Fail::Usage(_) => None,
         };
         let init = self.args.command == "init";
         let mut lines = match fail {
@@ -309,12 +371,7 @@ impl Cli {
             eprintln!("{line}");
         }
         if self.json {
-            emit(Ordered(&[
-                ("v", json!(1)),
-                ("ok", json!(false)),
-                ("code", json!(code)),
-                ("retryable", json!(retryable)),
-            ]));
+            say(&error_json(code, retryable, feeder.as_deref()));
         }
         exit
     }
@@ -322,13 +379,16 @@ impl Cli {
     fn init(&self, result: Result<Init, Error>) -> Result<u8, Fail> {
         let paths = self.paths.as_ref().expect("init paths");
         match (result?, self.json) {
-            (Init::AlreadyInitialized, true) => emit(Ordered(&[
+            (Init::AlreadyInitialized { recovered }, true) => emit(Ordered(&[
                 ("v", json!(1)),
                 ("ok", json!(true)),
                 ("status", json!("already_initialized")),
+                ("recovered", json!(recovered)),
             ])),
-            (Init::AlreadyInitialized, false) => {
-                say("Already set up on this device, nothing changed")
+            // CLI copy v1.9.
+            (Init::AlreadyInitialized { recovered: true }, false) => say("Journal recovered."),
+            (Init::AlreadyInitialized { recovered: false }, false) => {
+                say("Already set up on this machine, nothing changed.")
             }
             (Init::Created, true) => emit(Ordered(&[
                 ("v", json!(1)),
@@ -338,9 +398,9 @@ impl Cli {
                 ("capture_enabled", json!(false)),
             ])),
             (Init::Created, false) => say(&format!(
-                "Key created\n  {}\nJournal created\n  {}\n\nfatfish\nStored on this device, encrypted\n\
-                 Capture is off until you connect a source\n\nConnect git to start\n  \
-                 cd <repo> && feed-git.sh\nAdd a note\n  fatfish ingest --feeder note --text \"...\"",
+                "Key created\n  {}\nJournal created\n  {}\n\nfatfish\nStored on this machine, encrypted\n\
+                 Capture is off until you connect a source\n\nAdd a note\n  \
+                 fatfish ingest --feeder note --text \"...\"",
                 shown(&paths.key, false),
                 shown(&paths.journal, true),
             )),
@@ -375,6 +435,7 @@ impl Cli {
             read.map_err(|_| Error {
                 code: "internal",
                 newer_format: None,
+                feeder: None,
             })?;
             engine.ingest(&input)?
         };
@@ -437,6 +498,7 @@ impl Cli {
                 ("ok", json!(true)),
                 ("dry_run", json!(true)),
                 ("would_forget", json!(preview.count)),
+                ("would_forget_gaps", json!(preview.gaps)),
                 ("first_at", json!(preview.first_at)),
                 ("last_at", json!(preview.last_at)),
                 ("pre_upgrade_copy", json!(preview.pre_upgrade_copy)),
@@ -546,6 +608,38 @@ impl Cli {
         Ok(terms)
     }
 
+    /// context's terms (none needs --since) and options. The budget is
+    /// checked before the journal opens, as the engine checks it.
+    fn brief(&self, query: &Query) -> Result<(String, Brief), Fail> {
+        let terms = match self.args.words.join(" ").split_whitespace().count() {
+            0 if !self.args.has("--since") => {
+                return Err(Fail::Usage(
+                    "context needs terms or --since. See fatfish context --help".into(),
+                ));
+            }
+            0 => String::new(),
+            _ => self.terms()?,
+        };
+        let budget = match self.args.one("--budget") {
+            None => Brief::default().budget,
+            Some(n) => n
+                .parse()
+                .ok()
+                .filter(|n| (100..=4000).contains(n))
+                .ok_or(Fail::Engine(Error {
+                    code: "budget_invalid",
+                    newer_format: None,
+                    feeder: None,
+                }))?,
+        };
+        let brief = Brief {
+            budget,
+            since: query.since.clone(),
+            feeders: query.feeders.clone(),
+        };
+        Ok((terms, brief))
+    }
+
     /// The engine's only `usage` left after the checks above is `--since`.
     fn since_usage(&self, error: Error) -> Fail {
         match error.code {
@@ -573,6 +667,7 @@ fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
             .ok_or(Fail::Engine(Error {
                 code: "internal",
                 newer_format: None,
+                feeder: None,
             }))
     };
     Ok(Paths {
@@ -587,8 +682,13 @@ fn journal_dir(path: &Path) -> String {
 
 /// A path for a person: `~` for the home directory, a journal with its `/`.
 fn shown(path: &Path, dir: bool) -> String {
+    // The journal reports canonical paths (macOS /var -> /private/var); HOME may be a link.
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let short = home.and_then(|h| path.strip_prefix(h).ok().map(|p| Path::new("~").join(p)));
+    let canonical = home.as_ref().and_then(|h| std::fs::canonicalize(h).ok());
+    let short = [home, canonical]
+        .into_iter()
+        .flatten()
+        .find_map(|h| path.strip_prefix(h).ok().map(|p| Path::new("~").join(p)));
     let path = short.as_deref().unwrap_or(path);
     if dir {
         journal_dir(path)
@@ -624,6 +724,13 @@ fn local_offset(unix: i64) -> UtcOffset {
         .unwrap_or(UtcOffset::UTC)
 }
 
+/// Color is off when NO_COLOR is set and not empty, or TERM is dumb
+/// (BRA-183 v1.4); status calls this only on a terminal.
+fn color() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    !set("NO_COLOR") && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
+}
+
 /// JSON objects keep the field order the copy gives (serde_json's own maps
 /// sort their keys): a list of fields, or `v` and `ok` ahead of a struct.
 struct Ordered<'a>(&'a [(&'a str, serde_json::Value)]);
@@ -653,6 +760,19 @@ struct Okay<T> {
     body: T,
 }
 
+/// The v1 error line. `feeder`, last as in copy v1.8's example, names the feeder of
+/// `journal_gap_feeder_unknown`; the TTY line leaves it out.
+fn error_json(code: &str, retryable: bool, feeder: Option<&str>) -> String {
+    let mut fields = vec![
+        ("v", json!(1)),
+        ("ok", json!(false)),
+        ("code", json!(code)),
+        ("retryable", json!(retryable)),
+    ];
+    fields.extend(feeder.map(|feeder| ("feeder", json!(feeder))));
+    serde_json::to_string(&Ordered(&fields)).unwrap_or_default()
+}
+
 fn emit(value: impl Serialize) {
     if let Ok(line) = serde_json::to_string(&value) {
         say(&line);
@@ -662,4 +782,22 @@ fn emit(value: impl Serialize) {
 /// stdout; a closed pipe is not an error worth a panic.
 fn say(text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{text}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_feeder_is_named_in_json_only() {
+        assert_eq!(
+            error_json("journal_gap_feeder_unknown", false, Some("cron")),
+            r#"{"v":1,"ok":false,"code":"journal_gap_feeder_unknown","retryable":false,"feeder":"cron"}"#
+        );
+        assert_eq!(
+            error_json("journal_missing", false, None),
+            r#"{"v":1,"ok":false,"code":"journal_missing","retryable":false}"#
+        );
+        assert!(!copy::error("journal_gap_feeder_unknown").contains("cron"));
+    }
 }

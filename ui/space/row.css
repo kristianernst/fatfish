@@ -91,7 +91,7 @@
 .row.is-disabled .row-title,
 .row.is-disabled .row-secondary,
 .row.is-disabled .row-meta {
-    color: var(--color-text-tertiary);
+    color: var(--color-text-secondary);
 }
 
 .row-chevron {

@@ -1,0 +1,112 @@
+# cargo-deny policy for fatfish (BRA-209 audit, BRA-210).
+# Run: sh scripts/supply-chain.sh (needs network and cargo-deny; not part of check.sh).
+# The same script runs scripts/no-network.sh (source guard, offline; BRA-220).
+# Reference: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = false
+
+[advisories]
+# Fail on any RustSec vulnerability, unmaintained or unsound notice, and on yanked crates.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Any ignore needs an id, a reason and a ticket.
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+# Permissive only. These are the licenses the BRA-209 audit found in Cargo.lock;
+# adding one is a reviewed change. OR-expressions pass if any branch is allowed
+# (r-efi: MIT OR Apache-2.0 OR LGPL-2.1-or-later).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[licenses.private]
+# fatfish-spikes is publish = false (repo LICENSE is MIT).
+ignore = true
+
+[bans]
+# Duplicates warn; they do not fail the gate. BRA-209: miniz_oxide 0.8/0.9
+# (png/flate2) and syn 2/3 (strum vs serde_derive) — wait for upstream.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# No-network guard (BRA-220). fatfish's promise: your journal stays on this
+# machine, encrypted with your key; fatfish itself never sends anything over
+# the network. None of these crates is in the graph today; a dependency that
+# pulls one in fails the gate. The graph checked
+# is normal + dev + build edges on every target ([graph] sets no exclude-dev and
+# no targets filter), so dev-dependencies are covered too; no wrappers or
+# excludes are needed. To lift a ban, open a ticket and get a ruling.
+#
+# openssl-sys and openssl-src are NOT banned: openssl-sys (vendored, non-macOS)
+# is SQLCipher's crypto provider (AES/HMAC/PBKDF2/RAND only) and openssl-src is
+# its build-dependency. No TLS or socket use. Pin plan: BRA-211.
+deny = [
+    # HTTP clients and servers
+    { crate = "reqwest", reason = "reqwest is an HTTP client. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "reqwest-middleware", reason = "reqwest-middleware is an HTTP client (reqwest). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "hyper", reason = "hyper is an HTTP client/server. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "hyper-util", reason = "hyper-util is an HTTP client/server (hyper). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "hyper-tls", reason = "hyper-tls is an HTTPS connector (hyper). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "hyper-rustls", reason = "hyper-rustls is an HTTPS connector (hyper). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "ureq", reason = "ureq is an HTTP client. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "curl", reason = "curl is an HTTP client (libcurl). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "curl-sys", reason = "curl-sys is the libcurl binding (network transfers). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "isahc", reason = "isahc is an HTTP client (libcurl). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "surf", reason = "surf is an HTTP client. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "attohttpc", reason = "attohttpc is an HTTP client. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "awc", reason = "awc is an HTTP client (actix). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    # HTTP/2 and HTTP/3
+    { crate = "h2", reason = "h2 is an HTTP/2 implementation. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "h3", reason = "h3 is an HTTP/3 implementation. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    # TLS
+    { crate = "rustls", reason = "rustls is a TLS stack (only needed to talk to a remote peer). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "native-tls", reason = "native-tls is a TLS stack (only needed to talk to a remote peer). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "tokio-rustls", reason = "tokio-rustls is TLS over tokio sockets. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "tokio-native-tls", reason = "tokio-native-tls is TLS over tokio sockets. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "webpki-roots", reason = "webpki-roots ships TLS root certificates for remote servers. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "rustls-native-certs", reason = "rustls-native-certs ships TLS root certificates for remote servers. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    # Async runtime / socket layers
+    { crate = "tokio", reason = "tokio is an async runtime with TCP/UDP sockets and DNS lookup. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "mio", reason = "mio is non-blocking socket I/O. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "socket2", reason = "socket2 is a raw socket API. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    # DNS resolvers (named; no generic DNS entry)
+    { crate = "trust-dns-resolver", reason = "trust-dns-resolver is a DNS resolver. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "trust-dns-client", reason = "trust-dns-client is a DNS client. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "hickory-resolver", reason = "hickory-resolver is a DNS resolver. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "hickory-proto", reason = "hickory-proto is the hickory DNS protocol layer (network queries). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    # Other network clients / servers (HTTP, WebSocket, SSH, git remotes)
+    { crate = "minreq", reason = "minreq is an HTTP client. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "tiny_http", reason = "tiny_http is an HTTP server. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "tungstenite", reason = "tungstenite is a WebSocket client/server. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "ssh2", reason = "ssh2 is an SSH client (libssh2). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "libssh2-sys", reason = "libssh2-sys is the libssh2 binding (SSH transfers). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+    { crate = "git2", reason = "git2 is libgit2 (fetch/push to remotes). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },
+]
+
+# jsonschema stays default-features = false. These features pull in reqwest /
+# rustls / tokio to fetch remote $ref schemas (BRA-220 privacy promise). The
+# tls-* list is every tls-* feature in jsonschema 0.58.5; add new ones on bump.
+[[bans.features]]
+crate = "jsonschema"
+deny = ["resolve-http", "resolve-async", "tls-aws-lc-rs", "tls-ring"]
+reason = "resolve-http / resolve-async / tls-* fetch remote schemas over HTTP(S). BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network."
+
+[sources]
+# crates.io only. No other registries, no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

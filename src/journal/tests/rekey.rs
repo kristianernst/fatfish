@@ -890,7 +890,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
         ("journal_schema_version_blocked", Some(2))
     );
     let stored = stored_format_with(&f.cipher, &f.directory, f.key.as_ref()).unwrap();
-    // Read through the snapshot view (BRA-206): no -wal or -shm appears and no byte changes.
+    // Read-only through the snapshot: no -wal or -shm is created, nothing changes.
     assert_eq!(snapshot(&f.directory), before);
     assert_eq!(
         newer_format_line(&stored).as_deref(),
@@ -908,6 +908,48 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
 /// Guards against KDF stretching coming back. Wall-clock alone is flaky on a
 /// loaded debug host, so this pins the form (new stores refuse the passphrase
 /// form) and compares raw opens against one PBKDF2 open on the same host.
+/// `recover` (`fatfish init`) checks the format read-only first: a newer store with WAL
+/// frames is refused and `journal.db`, `-wal` and `-shm` stay byte-identical. With its index
+/// the format is read through the WAL (here it lives only there); without one, from the main
+/// file (here format 4 is checkpointed, and later frames follow).
+#[test]
+fn recover_refuses_a_newer_format_before_any_wal_write() {
+    for index in [true, false] {
+        let live = Fixture::new();
+        let j = live.create();
+        let newer = "UPDATE schema_meta SET value='4' WHERE key='schema_version'";
+        j.db.execute(newer, &[]).unwrap();
+        if !index {
+            assert!(checkpoint(&j.db).unwrap());
+            j.db.execute("CREATE TABLE filler(b BLOB NOT NULL)", &[])
+                .unwrap();
+        }
+        // The live files, copied while the writer holds them, as a killed writer leaves them.
+        let mut f = Fixture::new();
+        f.key = live.key.clone();
+        fs::create_dir(&f.directory).unwrap();
+        File::create(f.directory.join("writer.lock")).unwrap();
+        let names: &[&str] = if index {
+            &["journal.db", "journal.db-wal", "journal.db-shm"]
+        } else {
+            &["journal.db", "journal.db-wal"]
+        };
+        for name in names {
+            fs::copy(live.directory.join(name), f.directory.join(name)).unwrap();
+        }
+        drop(j);
+        let wal = fs::metadata(f.directory.join("journal.db-wal")).unwrap();
+        assert!(wal.len() > 0, "index={index}");
+        let before = snapshot(&f.directory);
+        assert_eq!(
+            recover(&f.directory, f.key.as_ref()).err().as_deref(),
+            Some("journal_schema_version_blocked"),
+            "index={index}"
+        );
+        assert_eq!(snapshot(&f.directory), before, "index={index}");
+    }
+}
+
 #[test]
 fn raw_key_opens_skip_kdf_stretching() {
     let f = Fixture::new();
@@ -1433,6 +1475,122 @@ fn a_dry_run_reads_without_writing() {
     let dir = snapshot(&f.directory);
     assert_eq!(preview(&f), 0);
     assert_eq!(snapshot(&f.directory), dir);
+}
+
+#[test]
+fn a_dry_run_matches_as_the_forget_does() {
+    // (case, item expiry days, gap end days, the store, day of the dry run and the forget, what
+    // the forget deletes, whether the copy goes). The dry run and the forget --all run on the
+    // same store and must agree on both. "current" is upgraded, with its fresh copy; "marker"
+    // also has a leftover upgrade marker; "legacy" still needs the upgrade, beside an old copy.
+    type Case = (
+        &'static str,
+        &'static [i64],
+        &'static [i64],
+        &'static str,
+        u64,
+        (u64, u64),
+        bool,
+    );
+    let cases: [Case; 10] = [
+        ("gaps only", &[], &[0], "current", 0, (0, 1), true),
+        ("item only", &[30], &[], "current", 0, (1, 0), true),
+        ("a due item only", &[2], &[], "current", 3, (0, 0), true),
+        ("a due gap only", &[], &[-6], "current", 1, (0, 0), true),
+        ("mixed", &[30, 2], &[0, -6], "current", 3, (1, 1), true),
+        ("an expired copy", &[], &[], "current", 8, (0, 0), true),
+        ("nothing", &[], &[], "current", 0, (0, 0), false),
+        (
+            "an expired copy and a marker",
+            &[],
+            &[],
+            "marker",
+            8,
+            (0, 0),
+            false,
+        ),
+        (
+            "an expired copy before an upgrade",
+            &[],
+            &[],
+            "legacy",
+            8,
+            (0, 0),
+            false,
+        ),
+        (
+            "an item before an upgrade",
+            &[30],
+            &[],
+            "legacy",
+            0,
+            (1, 0),
+            true,
+        ),
+    ];
+    for (case, items, gaps, store, day, forgot, goes) in cases {
+        let f = Fixture::new();
+        legacy_rows(&f, items);
+        let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+            panic!("not the passphrase form")
+        };
+        for (i, end) in gaps.iter().enumerate() {
+            let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*end));
+            db.execute(
+                "INSERT INTO coverage_gaps VALUES(?1,'d1',?2,?2,'paused','all',NULL)",
+                &[Param::Text(&format!("gap{i}")), Param::Text(&at)],
+            )
+            .unwrap();
+        }
+        drop(db);
+        match store {
+            "legacy" => fs::write(copy(&f), b"older copy").unwrap(),
+            _ => drop(open_on(&f, 0).unwrap()),
+        }
+        if store == "marker" {
+            fs::write(f.directory.join("journal.upgrade-pending"), b"").unwrap();
+        }
+        assert!(copy(&f).exists(), "{case}");
+        let s = Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(day).unwrap())
+            .unwrap();
+        let (n, g, _, _) = s.preview_forget(&Forget::All).unwrap();
+        let drops = s.forget_drops_copy(n, g).unwrap();
+        drop(s);
+        let mut j = open_on(&f, day).unwrap();
+        let g_real = j.preview_forget_gaps(&Forget::All).unwrap();
+        let n_real = j.forget(&Forget::All, || Ok(())).unwrap();
+        assert_eq!(((n, g), drops), (forgot, goes), "{case}: dry run");
+        assert_eq!(
+            ((n_real, g_real), !copy(&f).exists()),
+            (forgot, goes),
+            "{case}"
+        );
+    }
+    // No dry run sees a submission in flight: one lives only inside a writer, and the dry run
+    // takes the writer lock (the CLI's engine has none between lines anyway). The forget's own
+    // rule matches it, so the copy goes.
+    let f = Fixture::new();
+    legacy_rows(&f, &[]);
+    drop(open_on(&f, 0).unwrap());
+    let mut j = f.reopen();
+    j.persist_resume().unwrap();
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
+    let dry = Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap());
+    assert_eq!(dry.err().as_deref(), Some("journal_writer_already_open"));
+    assert!(copy(&f).exists());
+    assert_eq!(j.forget(&Forget::All, || Ok(())), Ok(0));
+    assert!(!copy(&f).exists());
+    // No copy: even when the forget matches, the dry run must not claim one would go.
+    let f = Fixture::new();
+    legacy_rows(&f, &[30]);
+    drop(open_on(&f, 0).unwrap());
+    fs::remove_file(copy(&f)).unwrap();
+    let s = Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap()).unwrap();
+    let (n, g, _, _) = s.preview_forget(&Forget::All).unwrap();
+    assert_eq!((n, g), (1, 0));
+    assert!(!s.forget_drops_copy(n, g).unwrap());
 }
 
 #[test]

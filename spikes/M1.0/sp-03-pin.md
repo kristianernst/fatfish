@@ -1,6 +1,6 @@
 # SP-03 pin and Linux encryption evidence — BRA-42
 
-> **Historical (pre-BRA-169):** this page describes the dlopen artifact pin: `scripts/build-sqlcipher.sh`, `sqlcipher-inspect <library>` and the per-platform artifact hashes. BRA-169 removed all three. SQLCipher is now statically linked from the vendored amalgamation (`linked` in `native/sqlcipher-build.json`; check it with `cargo run --locked -- sqlcipher-linked`). The present tense below describes the BRA-42 state, and the evidence is unchanged.
+> **Historical (pre-BRA-169):** this page describes the dlopen artifact pin: `scripts/build-sqlcipher.sh`, `sqlcipher-inspect <library>` and the per-platform artifact hashes. BRA-169 removed all three. SQLCipher is now statically linked from the vendored amalgamation (`linked` in `native/sqlcipher-build.json`). Current checks: `sh scripts/vendor-sqlcipher.sh --check`, [`vendor/sqlcipher-4.19.0/PROVENANCE.md`](../../vendor/sqlcipher-4.19.0/PROVENANCE.md), [`build.rs`](../../build.rs), and `cargo run --locked -- sqlcipher-linked`. Restore the old recipe with `git show c252deb4:scripts/build-sqlcipher.sh`. The present tense below describes the BRA-42 state, and the evidence is unchanged.
 
 **macOS follow-up:** [BRA-48 signed-harness evidence](../../acceptance/sp03-macos-signed-harness.md)
 records the macOS artifact, provisioned Keychain round trip and journal failures.
@@ -18,8 +18,9 @@ needed.
 ## What is pinned
 
 [`native/sqlcipher-build.json`](../../native/sqlcipher-build.json) is the acceptance pin;
-`scripts/build-sqlcipher.sh` was the build recipe (removed in BRA-169; SQLCipher is now statically linked). The
-split keeps one source of truth for each: the script decides how to build, the pin decides
+`scripts/build-sqlcipher.sh` was the build recipe (removed in BRA-169; SQLCipher is now
+statically linked — see `scripts/vendor-sqlcipher.sh --check` and `build.rs`). The
+split kept one source of truth for each: the script decided how to build, the pin decided
 what the result must be.
 
 | Pinned value | Value |
