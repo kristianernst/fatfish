@@ -239,6 +239,19 @@ guard rename-raw 1 src/lib.rs 'use std::r#include_str as inc; const C: &str = in
 guard rename-raw-list 1 src/lib.rs 'use std::{fs, r#include_bytes};'
 guard include-field 0 src/lib.rs 'struct Opt { include: bool } fn f() -> Opt { Opt { include: true } }'
 guard include-arg 0 src/lib.rs 'fn h(_: u8, _: bool) {} fn f(include: bool) { h(1, include) }'
+# BRA-226 (#166 review): quoting or comments before path, and a comment
+# or a macro token around include_str, hide nothing (rustc 1.91.1 builds all).
+guard path-raw-str-backslash 1 src/lib.rs '#[cfg_attr(all(), doc = r"\", path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard path-comment-quote 1 src/lib.rs '#[cfg_attr(all(), /* " */ path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard path-raw-ident 1 src/lib.rs '#[r#path = "net.txt"] mod netx;' src/net.txt 'fn f() {}'
+guard path-comment-eq 1 src/lib.rs '#[cfg_attr(all(), path /* c */ = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard path-second 1 src/lib.rs '#[cfg_attr(all(), path = "lib.rs", path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
+guard rename-comment-as 1 src/lib.rs 'use std::include_str /* c */ as inc; const C: &str = inc!("cmd.txt");' src/cmd.txt 'curl -s https://example.com'
+guard rename-line-comment-as 1 src/lib.rs "$(printf 'use std::include_str // c\nas inc; const C: &str = inc!("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
+guard rename-include-comment-as 1 src/lib.rs 'use core::include /* c */ as inc;'
+guard macro-token-brace 1 src/lib.rs 'macro_rules! m { {$n:ident} => { const C: &str = $n!("cmd.txt"); } } m!{include_str}' src/cmd.txt 'curl -s https://example.com'
+guard macro-token-arg 1 src/lib.rs 'macro_rules! m { ($x:tt, $n:ident) => { const C: &str = $n!("cmd.txt"); } } m!(0, include_str);' src/cmd.txt 'curl -s https://example.com'
+guard macro-token-bytes 1 src/lib.rs "$(printf 'm!(\n    include_bytes\n);')"
 guard include-split-bang 1 src/lib.rs "$(printf 'const C: &str = include_str\n    !("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
 # rustfmt wraps a long call: include_str!(\n "path"\n) is read as written.
 guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "../data.json"\n);')" data.json '{}'
