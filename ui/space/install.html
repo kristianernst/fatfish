@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Install</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="row.css">
+    <link rel="stylesheet" href="section-label.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .install-plate {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: 1280px;
+            margin: var(--space-5);
+        }
+
+        .install-plate p {
+            margin: 0;
+        }
+
+        .install-frame {
+            container-type: inline-size;
+            width: 1280px;
+        }
+
+        .install-frame.is-narrow {
+            width: 400px;
+        }
+
+        .install-page {
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-8);
+            padding: var(--space-5) var(--space-8) var(--space-8);
+            overflow: hidden;
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-canvas);
+        }
+
+        .install-wordmark {
+            font-weight: 500;
+            font-size: 20px;
+            line-height: 28px;
+        }
+
+        .install-hero-row {
+            display: flex;
+            align-items: flex-start;
+            gap: var(--space-8);
+        }
+
+        .install-hero {
+            display: flex;
+            flex: 1 0 0;
+            flex-direction: column;
+            gap: var(--space-5);
+            min-width: 0;
+        }
+
+        .install-pitch {
+            margin: 0;
+            font-weight: 500;
+            font-size: 48px;
+            line-height: 56px;
+            letter-spacing: -0.6px;
+        }
+
+        .install-support {
+            color: var(--color-text-secondary);
+            font-size: 18px;
+            line-height: 28px;
+        }
+
+        .install-command,
+        .install-download {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-2);
+            color: var(--color-text-secondary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .install-download {
+            gap: var(--space-1);
+        }
+
+        .install-command-label {
+            font-size: var(--type-info-size);
+            line-height: var(--type-info-leading);
+        }
+
+        .install-code {
+            display: flex;
+            align-items: center;
+            gap: var(--space-3);
+            padding: var(--space-2) var(--space-2) var(--space-2) var(--space-5);
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-pill);
+            background: var(--color-bg-elevated);
+        }
+
+        .install-code code {
+            flex: 1 0 0;
+            min-width: 0;
+            color: var(--color-text-primary);
+            font: 16px / 24px "Geist Mono", ui-monospace, monospace;
+        }
+
+        .install-copy {
+            display: flex;
+            flex: none;
+            align-items: center;
+            justify-content: center;
+            gap: var(--space-2);
+            height: 40px;
+            padding: 0 var(--space-4);
+            border: 0;
+            border-radius: var(--radius-widget);
+            background: var(--color-accent-control);
+            color: var(--color-text-inverse);
+            font: 500 var(--type-info-size) / var(--type-info-leading) Inter, sans-serif;
+            cursor: pointer;
+        }
+
+        .install-quiet {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: var(--space-1) var(--space-2);
+        }
+
+        .install-quiet a {
+            color: inherit;
+        }
+
+        .install-copy:focus-visible,
+        .install-quiet a:focus-visible {
+            outline: 2px solid var(--color-accent-control);
+            outline-offset: var(--space-1);
+        }
+
+        .install-code code::selection {
+            background: var(--color-border-strong);
+            color: var(--color-text-primary);
+        }
+
+        /* Always rendered and one line tall, so the live region is never removed and a message doesn't move the layout. */
+        .install-copy-status {
+            min-height: var(--type-info-quiet-leading);
+        }
+
+        .install-sha {
+            font: 12px / 19px "Geist Mono", ui-monospace, monospace;
+        }
+
+        .install-aside {
+            display: flex;
+            flex: none;
+            flex-direction: column;
+            gap: var(--space-5);
+            width: 456px;
+        }
+
+        .install-facts {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-1);
+        }
+
+        .install-fact {
+            display: flex;
+            align-items: center;
+            gap: var(--space-3);
+            padding: var(--space-3) var(--space-4) var(--space-3) var(--space-3);
+            font-size: var(--type-info-size);
+            line-height: var(--type-info-leading);
+        }
+
+        @container (max-width: 600px) {
+            .install-page {
+                gap: var(--space-5);
+                padding: var(--space-5);
+            }
+
+            .install-hero-row {
+                display: contents;
+            }
+
+            .install-pitch {
+                font-size: 40px;
+                line-height: 48px;
+                letter-spacing: -0.4px;
+            }
+
+            .install-code {
+                flex-direction: column;
+                align-items: stretch;
+                gap: var(--space-4);
+                padding: var(--space-4);
+                border-radius: var(--radius-widget);
+            }
+
+            .install-code code {
+                font-size: 14px;
+                line-height: 22px;
+            }
+
+            .install-copy {
+                height: 48px;
+            }
+
+            .install-aside {
+                width: auto;
+            }
+
+            .install-aside .install-term {
+                display: none;
+            }
+
+            .install-fact .row-title,
+            .install-fact .row-secondary {
+                white-space: normal;
+            }
+        }
+
+        .install-terms {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            gap: var(--space-4);
+        }
+
+        .install-term {
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-4);
+            width: 456px;
+            margin: 0;
+            padding: var(--space-5);
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-surface);
+            color: var(--color-text-secondary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        /* Standalone cards fit the contract's 64 columns of 13px Geist Mono. */
+        .install-terms > .install-term {
+            width: 550px;
+        }
+
+        .install-term pre {
+            margin: 0;
+            font: 13px / 20px "Geist Mono", ui-monospace, monospace;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+
+        .install-term pre > span {
+            display: flex;
+            justify-content: space-between;
+            gap: var(--space-4);
+            min-height: 20px;
+        }
+
+        .install-term .is-command {
+            color: var(--color-text-primary);
+        }
+
+        .install-term .is-live {
+            color: var(--color-status-live);
+        }
+    </style>
+</head>
+<body>
+    <main class="install-plate" id="install-plate"></main>
+    <script>
+        // Copy: BRA-184 install doc v1.4 (BRA-207), CLI copy v1.6 and the BRA-183 status contract v1.5. Synthetic only.
+        const COMMAND = "curl -fsSL https://fatfish.example/install | sh";
+        const SHA256 = "0000000000000000000000000000000000000000000000000000000000000000";
+        const FACTS = [
+            { icon: "lock", title: "Stored on this machine, encrypted", detail: "Encrypted journal, key file on this machine" },
+            { icon: "power", title: "Capture is off until you connect a source", detail: "Connect git or add a note when you're ready" },
+            { icon: "terminal", title: "Works with your agents through the CLI", detail: 'fatfish context "<task>" --budget 800' },
+        ];
+        const NOT_SET_UP = ["Not set up", "Shell", "  Parked", "Agent transcripts", "  Parked",
+            "Editor extension", "  Not installed", "Browser extension", "  Not installed"];
+        // Install doc v1.3 part 2. A [left, right] pair is a status row with its state at the right edge.
+        const TERMINALS = [
+            { id: "init", caption: "First run", lines: ["$ fatfish init", "Key created", "  ~/.config/fatfish/agents.key",
+                "Journal created", "  ~/.local/share/fatfish/agents/", "", "fatfish", "Stored on this machine, encrypted",
+                "Capture is off until you connect a source", "", "Connect git to start", "  cd <repo> && feed-git.sh",
+                "Add a note", '  fatfish ingest --feeder note --text "..."'] },
+            { id: "init-again", caption: "Running it again", lines: ["$ fatfish init", "Already set up on this machine, nothing changed.",
+                "$ echo $?", "0", "$ fatfish init | cat", '{"v":1,"ok":true,"status":"already_initialized"}'] },
+            { id: "key-permissions", caption: "Key file readable by others", lines: ["$ chmod 644 ~/.config/fatfish/agents.key",
+                "$ fatfish init", "Key file is readable by others, nothing changed",
+                "Fix it with: chmod 600 ~/.config/fatfish/agents.key", "$ echo $?", "2"] },
+            { id: "key-missing", caption: "Journal, but no key", lines: ["$ fatfish init", "Journal found but no key, nothing changed",
+                "To start fresh: fatfish init --home DIR", "$ echo $?", "2"] },
+            { id: "journal-missing", caption: "Key, but no journal", lines: ["$ fatfish init", "Key found but no journal, nothing changed",
+                "Expected the journal at ~/.local/share/fatfish/agents/", "$ echo $?", "2"] },
+            { id: "status-first-run", caption: "Before connecting anything", lines: ["$ fatfish status", "fatfish",
+                "Stored on this machine, encrypted", "Capture is off until you connect a source", "", "Sources", "Git",
+                "  Not connected", "Notes", "  Not connected", "", ...NOT_SET_UP, "$ echo $?", "0"] },
+            { id: "connect-git", caption: "Connect git", lines: ["$ cd ~/code/fatfish && feed-git.sh",
+                "42 commits from fatfish: 42 new, 0 already stored", "$ cd ~/code/site && feed-git.sh",
+                "17 commits from site: 17 new, 0 already stored", "$ cd ~/code/infra && feed-git.sh",
+                "6 commits from infra: 6 new, 0 already stored", "$ cd ~/code/fatfish && feed-git.sh",
+                "42 commits from fatfish: 0 new, 42 already stored"] },
+            { id: "add-note", caption: "Add a note", lines: ["$ fatfish ingest --feeder note \\",
+                '    --text "Release checklist: tag, notes, smoke test"', "Stored 1, 0 duplicates, 0 rejected."] },
+            { id: "status-after", caption: "Then fatfish status", lines: ["$ fatfish status", "fatfish",
+                "Stored on this machine, encrypted", "", ["Journal", "Healthy"], "  Continuous since 15:02, no gaps", "",
+                "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP] },
+        ];
+        const LIVE = ["Live", "Healthy"];
+
+        // Every piece of text goes in through textContent; innerHTML only ever sees the static DOWNLOAD markup.
+        const node = (tag, className = "", textContent = "") => Object.assign(document.createElement(tag), { className, textContent });
+        const wrap = (e, ...kids) => (e.append(...kids), e);
+
+        function terminal(t, lines = t.lines, id = `install-${t.id}`, label = t.caption) {
+            return wrap(Object.assign(node("section", "install-term"), { id, ariaLabel: label }), node("p", "", t.caption), wrap(node("pre"), ...lines.map((l, i) => Array.isArray(l)
+                ? wrap(node("span"), node("span", "", l[0]), node("span", LIVE.includes(l[1]) ? "is-live" : "", l[1]))
+                : node("span", l.startsWith("$ ") || String(lines[i - 1]).endsWith("\\") ? "is-command" : "", l))));
+        }
+
+        const fact = f => wrap(node("div", "install-fact"), wrap(node("span", "row-mark"), Object.assign(node("img"), { src: `icons/${f.icon}.svg`, width: 20, height: 20, alt: "" })),
+            wrap(node("span", "row-text"), node("span", "row-title", f.title), node("span", "row-secondary", f.detail)));
+
+        // One template; the frame width decides the layout through the container query.
+        const DOWNLOAD = `
+            <section class="install-frame">
+                <div class="install-page">
+                    <p class="install-wordmark">fatfish</p>
+                    <div class="install-hero-row">
+                        <div class="install-hero">
+                            <h1 class="install-pitch">Your work, kept on this machine, served back as context</h1>
+                            <p class="install-support">An encrypted journal of your work that stays on this machine, for you and your agents.</p>
+                            <div class="install-command">
+                                <p class="install-command-label">Install from a terminal</p>
+                                <div class="install-code">
+                                    <code></code>
+                                    <button type="button" class="install-copy" data-copy><img src="icons/copy-inverse.svg" width="20" height="20" alt="">Copy</button>
+                                </div>
+                                <p class="install-copy-status" role="status" aria-live="polite"></p>
+                                <p class="install-quiet"><a href="https://fatfish.example/install">Read the script first</a><span aria-hidden="true">·</span><span class="install-sha"></span></p>
+                                <p>Then run fatfish init</p>
+                            </div>
+                            <div class="install-download">
+                                <p class="install-quiet">Or download:<a href="https://fatfish.example/download/mac.tar.gz">Mac (.tar.gz)</a><span aria-hidden="true">·</span><a href="https://fatfish.example/download/linux.tar.gz">Linux (.tar.gz)</a></p>
+                                <p>Mac and Linux. Windows isn't supported yet.</p>
+                            </div>
+                        </div>
+                        <div class="install-aside">
+                            <div class="install-facts"></div>
+                        </div>
+                    </div>
+                </div>
+            </section>`;
+
+        const group = text => wrap(node("div", "section-label"), node("p", "section-label-label", text));
+
+        function frame(variant, label) {
+            const f = Object.assign(node("template"), { innerHTML: DOWNLOAD }).content.firstElementChild;
+            Object.assign(f, { id: `install-download-${variant}`, ariaLabel: label }).classList.add(`is-${variant}`);
+            f.querySelector("[data-copy]").ariaLabel = `Copy install command, ${variant} layout`;
+            COMMAND.split("/").forEach((part, i) => f.querySelector("code").append(...(i ? ["/", node("wbr")] : []), part));
+            f.querySelector(".install-sha").textContent = `sha256 ${SHA256.slice(0, 12)}`;
+            f.querySelector(".install-aside").prepend(terminal(TERMINALS[0], TERMINALS[0].lines.slice(0, 9),
+                `install-card-${variant}`, `First run card, ${variant} layout`));
+            f.querySelector(".install-facts").append(...FACTS.map(fact));
+            return f;
+        }
+
+        const plate = document.getElementById("install-plate");
+        plate.append(group("Download page"), frame("desktop", "Download page, desktop"), frame("narrow", "Download page, narrow"),
+            group("First run in the terminal"), wrap(node("div", "install-terms"), ...TERMINALS.map(t => terminal(t))));
+
+        // Copy, or select the command for copying by hand; the status line announces either politely.
+        // Clear the line on every click and write the message on the next tick, so a repeat is announced again.
+        // A newer click cancels any pending write, so a fast double click can't land a stale message after the clear.
+        // A failure from an older click neither writes its message nor selects the command; only the latest click does.
+        plate.querySelectorAll("[data-copy]").forEach(b => {
+            let clicks = 0, timer = 0;
+            b.addEventListener("click", () => {
+                const box = b.closest(".install-command"), status = box.querySelector(".install-copy-status"), click = ++clicks;
+                const say = text => { if (click !== clicks) return; clearTimeout(timer); timer = setTimeout(() => { status.textContent = text; }, 0); };
+                const failed = () => { if (click !== clicks) return; getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
+                clearTimeout(timer);
+                status.textContent = "";
+                navigator.clipboard?.writeText ? navigator.clipboard.writeText(COMMAND).then(() => say("Copied"), failed) : failed();
+            });
+        });
+    </script>
+</body>
+</html>

@@ -6,8 +6,8 @@ rust-version = "1.91"
 publish = false
 build = "build.rs"
 
-[lib]
-crate-type = ["rlib", "staticlib"]
+# rlib only: scripts/build-probe.sh builds the Swift probe's staticlib with
+# `cargo rustc --crate-type staticlib`, so dev/test builds skip it (BRA-213).
 
 [dependencies]
 hmac = { version = "=0.13.0", features = ["zeroize"] }
@@ -29,8 +29,26 @@ openssl-sys = { version = "=0.9.117", features = ["vendored"] }
 cc = "=1.6.0"
 sha2 = "=0.11.0"
 
+# Line tables keep file:line in panics and backtraces without full debuginfo's
+# link time and target size (BRA-213). `test` inherits `dev`.
+[profile.dev]
+debug = "line-tables-only"
+
+# Explicit, so cargo doesn't defer it. Deferred, a build-dep that is also a
+# normal dep (typenum, cfg-if, ...) takes dev's level under `cargo build` but
+# drops to 0 under `cargo check`/`clippy`. That re-hashes build.rs and compiles
+# SQLCipher again in a new OUT_DIR (BRA-213).
+[profile.dev.build-override]
+debug = "line-tables-only"
+
 [profile.release]
 panic = "abort"
+# Drop the symbol table (-2 MB). build-probe.sh keeps strip=none for macOS (rust-lang/rust#157750).
+strip = true
+
+# Keep host proc-macros and build scripts unstripped (rust-lang/rust#157750).
+[profile.release.build-override]
+strip = false
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

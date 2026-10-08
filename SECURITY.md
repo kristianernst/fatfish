@@ -1,6 +1,6 @@
 # Security
 
-fatfish is a private single-person work capturer. Treat capture data as sensitive.
+fatfish is a local single-person work capturer. Treat capture data as sensitive.
 
 ## Reporting
 Who can report now: people who already have access to this private repository.

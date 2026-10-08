@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Sources and forget</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="panel.css">
+    <link rel="stylesheet" href="row.css">
+    <link rel="stylesheet" href="section-label.css">
+    <link rel="stylesheet" href="icon-button.css">
+    <link rel="stylesheet" href="app-frame.css">
+    <style>
+        .sources-sheet {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-5);
+            width: 560px;
+            max-height: calc(100% - var(--space-7));
+            padding: var(--space-6);
+            overflow: auto;
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-elevated);
+            transform: translate(-50%, -50%);
+        }
+
+        .sources-sheet.is-toast {
+            top: 608px;
+            left: 880px;
+            width: 528px;
+            max-height: none;
+            overflow: visible;
+            gap: var(--space-5);
+            transform: none;
+        }
+
+        .sources-sheet-head {
+            display: flex;
+            align-items: flex-start;
+            gap: var(--space-3);
+        }
+
+        .sources-sheet-mark {
+            box-sizing: border-box;
+            display: flex;
+            flex: none;
+            align-items: center;
+            justify-content: center;
+            width: 40px;
+            height: 40px;
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-full);
+            background: var(--color-bg-panel);
+        }
+
+        .sources-sheet-text {
+            display: flex;
+            flex: 1 0 0;
+            flex-direction: column;
+            gap: var(--space-1);
+            min-width: 0;
+        }
+
+        .sources-sheet-title {
+            margin: 0;
+            color: var(--color-text-primary);
+            font: 400 var(--type-body-size) / var(--type-body-leading) Inter, sans-serif;
+        }
+
+        .sources-sheet-caption,
+        .sources-sheet-body,
+        .sources-sheet-quiet,
+        .sources-sheet-foot {
+            margin: 0;
+            color: var(--color-text-secondary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .sources-sheet-body {
+            color: var(--color-text-primary);
+            font-size: var(--type-info-size);
+            line-height: var(--type-info-leading);
+        }
+
+        .sources-sheet-list {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-1);
+            padding: var(--space-2);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-canvas);
+        }
+
+        .sources-options {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-5);
+        }
+
+        .sources-option {
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-3);
+            padding: var(--space-4);
+            border: 1px solid var(--color-border-subtle);
+            border-radius: var(--radius-widget);
+            background: var(--color-bg-panel);
+        }
+
+        .sources-option:has(.sources-option-row:focus-visible) {
+            box-shadow: inset 0 0 0 2px var(--color-accent-control);
+        }
+
+        .sources-option-row {
+            display: flex;
+            align-items: flex-start;
+            gap: var(--space-3);
+            margin: 0;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font: inherit;
+            text-align: start;
+            cursor: pointer;
+            outline: none;
+        }
+
+        .sources-radio {
+            box-sizing: border-box;
+            flex: none;
+            width: 20px;
+            height: 20px;
+            margin-top: 1px;
+            border: 1px solid var(--color-icon-default);
+            border-radius: var(--radius-full);
+        }
+
+        .sources-chips {
+            display: flex;
+            gap: var(--space-2);
+            padding-left: var(--space-6);
+        }
+
+        .sources-chip {
+            box-sizing: border-box;
+            margin: 0;
+            padding: var(--space-1) var(--space-3);
+            border: 1px solid var(--color-border-default);
+            border-radius: var(--radius-pill);
+            background: transparent;
+            color: var(--color-text-primary);
+            font: 400 var(--type-info-quiet-size) / var(--type-info-quiet-leading) Inter, sans-serif;
+            cursor: pointer;
+        }
+
+        .sources-chip:focus {
+            outline: none;
+        }
+
+        .sources-chip:focus-visible {
+            box-shadow: 0 0 0 2px var(--color-accent-control);
+        }
+
+        .sources-actions {
+            display: flex;
+            gap: var(--space-3);
+        }
+
+        .sources-button {
+            box-sizing: border-box;
+            flex: 1 0 0;
+            margin: 0;
+            padding: var(--space-3) var(--space-4);
+            border: 1px solid var(--color-border-default);
+            border-radius: var(--radius-pill);
+            background: var(--color-bg-panel);
+            color: var(--color-text-primary);
+            font: 400 var(--type-info-size) / var(--type-info-leading) Inter, sans-serif;
+            cursor: pointer;
+        }
+
+        .sources-button.is-focus,
+        .sources-button:focus-visible {
+            border-color: var(--color-accent-control);
+            box-shadow: 0 0 0 2px var(--color-accent-control);
+            outline: none;
+        }
+
+        .sources-button:disabled {
+            background: var(--color-bg-surface);
+            color: var(--color-text-secondary);
+            cursor: default;
+        }
+
+    </style>
+</head>
+<body>
+    <main class="app-plate" id="sources-plate"></main>
+    <script src="app-frame.js"></script>
+    <script>
+        // BRA-199 sources + forget as a ui/space composition. Copy from CLI copy v1.6 /
+        // status contract v1.5 / BRA-199 design v1.1. Synthetic only. "Now" is Oct 8 15:00.
+        const LEFTOVER = [
+            "Leftover disk blocks stay encrypted and are unreadable without your key.",
+            "Backups made before this still contain them, encrypted.",
+        ];
+        // The same text as the bin prints it on a TTY: one string wrapped at 64 columns.
+        const LEFTOVER_TTY = [
+            "Leftover disk blocks stay encrypted and are unreadable",
+            "without your key. Backups made before this still contain",
+            "them, encrypted.",
+        ];
+
+        function notesDetail(kind) {
+            if (kind === "done") {
+                return detailPanel(
+                    header("Notes", ["This machine"], false),
+                    row({ icon: "notes", title: "Still set up", detail: "Idle, 0 items. Forget never disconnects", meta: "Idle" }),
+                    row({ icon: "calendar", title: "0 items", detail: "New notes are captured as usual" }),
+                    label("Forget"),
+                    row({ icon: "trash", title: "Forget note items", detail: "Nothing to forget", disabled: true }),
+                );
+            }
+            return detailPanel(
+                header("Notes", ["This machine"], false),
+                row({ icon: "notes", title: "Last event", detail: "Oct 7 18:20", meta: "Live", live: true }),
+                row({ icon: "calendar", title: "39 items", detail: "Sep 12 to Oct 7" }),
+                label("Forget"),
+                row({ icon: "trash", title: "Forget note items", detail: "Permanent. You see what goes first", chevron: true }),
+            );
+        }
+
+        function button(text, { focus = false, disabled = false } = {}) {
+            return Object.assign(node("button", `sources-button${focus ? " is-focus" : ""}`, text), { type: "button", disabled });
+        }
+
+        function sheetHead(icon, title, caption) {
+            const mark = wrap(node("div", "sources-sheet-mark"), img(icon));
+            const text = wrap(node("div", "sources-sheet-text"), node("p", "sources-sheet-title", title));
+            if (caption) text.append(node("p", "sources-sheet-caption", caption));
+            const close = Object.assign(node("button", "icon-button is-quiet"), { type: "button", ariaLabel: "Close" });
+            close.append(img("close", "icon-button-glyph"));
+            return wrap(node("div", "sources-sheet-head"), mark, text, close);
+        }
+
+        function chooseSheet() {
+            // Chips are buttons, so the radio is its own button rather than wrapping the whole option.
+            const opt = (title, detail, chips = null) => {
+                const radio = Object.assign(node("button", "sources-option-row"), { type: "button", role: "radio", ariaChecked: "false" });
+                radio.append(node("span", "sources-radio"),
+                    wrap(node("span", "row-text"), node("span", "row-title", title), node("span", "row-secondary", detail)));
+                const o = wrap(node("div", "sources-option"), radio);
+                if (chips) o.append(wrap(node("div", "sources-chips"), ...chips.map(name => Object.assign(node("button", "sources-chip", name), { type: "button" }))));
+                return o;
+            };
+            return wrap(Object.assign(node("div", "sources-sheet"), { role: "dialog", ariaLabel: "Forget items" }),
+                sheetHead("trash", "Forget items", "Pick one. Nothing is selected for you."),
+                wrap(Object.assign(node("div", "sources-options"), { role: "radiogroup", ariaLabel: "What to forget" }),
+                    opt("One item", "Choose it in Recent sessions or search"),
+                    opt("Everything from one feeder", "Git or Notes, one feeder at a time", ["Git", "Notes"]),
+                    opt("Everything", "Every item in the journal, from all feeders")),
+                wrap(node("div", "sources-actions"), button("Cancel"), button("Continue", { disabled: true })),
+            );
+        }
+
+        function previewSheet(withCopy) {
+            const list = node("div", "sources-sheet-list");
+            list.append(
+                row({ icon: "notes", title: "39 items", detail: "From Notes on this machine" }),
+                row({ icon: "calendar", title: "Sep 12 to Oct 7", detail: "First and last capture" }),
+            );
+            if (withCopy) {
+                list.append(row({ icon: "archive", title: "The pre-upgrade copy", detail: "The one-time rollback copy from the last journal upgrade" }));
+            }
+            const permanence = withCopy
+                ? "Forgetting is permanent. There is no undo. When something is forgotten, the pre-upgrade copy is deleted too, so fatfish can't bring these items back."
+                : "Forgetting is permanent. There is no undo.";
+            const quiet = wrap(node("div"), ...LEFTOVER.map(t => node("p", "sources-sheet-quiet", t)));
+            return wrap(Object.assign(node("div", "sources-sheet"), { role: "dialog", ariaLabel: "Forget preview", ariaLive: "polite" }),
+                sheetHead("trash", "Forget 39 items from Notes?", "Here is everything that goes."),
+                list,
+                node("p", "sources-sheet-body", permanence),
+                quiet,
+                wrap(node("div", "sources-actions"), button("Cancel", { focus: true }), button("Forget 39 items")),
+                node("p", "sources-sheet-foot", "Counted by fatfish forget --feeder note --dry-run"),
+            );
+        }
+
+        function doneToast() {
+            return wrap(Object.assign(node("div", "sources-sheet is-toast"), { role: "status", ariaLive: "polite" }),
+                sheetHead("check", "Forgot 39 items."),
+                node("p", "sources-sheet-body", "The pre-upgrade copy is gone too."),
+                button("Done"),
+            );
+        }
+
+        function resultSheet(kind) {
+            if (kind === "nothing") {
+                return wrap(Object.assign(node("div", "sources-sheet"), { role: "dialog", ariaLabel: "Nothing matched", ariaLive: "polite" }),
+                    sheetHead("info", "Nothing matched, nothing forgotten."),
+                    node("p", "sources-sheet-body", "That item is no longer in the journal. It may have been forgotten already, from another window or the CLI."),
+                    node("p", "sources-sheet-body", "Nothing was deleted. The pre-upgrade copy is kept too."),
+                    button("Close"),
+                );
+            }
+            return wrap(Object.assign(node("div", "sources-sheet"), { role: "dialog", ariaLabel: "Copy not removed", ariaLive: "polite" }),
+                sheetHead("info", "Couldn't delete the pre-upgrade copy; nothing forgotten."),
+                node("p", "sources-sheet-body", "Nothing was forgotten. fatfish deletes that copy before it deletes any items, so your items are all still here."),
+                node("p", "sources-sheet-body", "If this keeps happening, check that the copy in the journal folder is a file you own."),
+                wrap(node("div", "sources-actions"), button("Close"), button("Retry")),
+            );
+        }
+
+        function cli(lines) {
+            const pre = node("pre", "app-cli");
+            lines.forEach((line, i) => {
+                const span = node("span", line.startsWith("$ ") ? "is-command" : "", line);
+                if (i) pre.append(document.createTextNode("\n"));
+                pre.append(span);
+            });
+            return pre;
+        }
+
+        const CELLS = [
+            {
+                id: "sources-live",
+                note: "Sources, live (Git 3 repos, Notes; both Live)",
+                frame: () => app("sources-live-app", [overviewHealthy(), sourcesPanel("live"), gitDetail("live")]),
+                cli: [
+                    "$ fatfish status",
+                    "fatfish",
+                    STORED,
+                    "",
+                    "Journal                                                  Healthy",
+                    "  Continuous since Oct 1, no gaps",
+                    "",
+                    "Sources",
+                    "Git                                                         Live",
+                    "  3 repos",
+                    "Notes                                                       Live",
+                    "  This machine",
+                    "",
+                    "Not set up",
+                    "Shell",
+                    "  Parked",
+                    "Agent transcripts",
+                    "  Parked",
+                    "Editor extension",
+                    "  Not installed",
+                    "Browser extension",
+                    "  Not installed",
+                    "$ echo $?",
+                    "0",
+                ],
+            },
+            {
+                id: "sources-gap",
+                note: "Sources, gap (exit 4). Git failed at 09:40; Notes live, as status-gap.json says",
+                frame: gap => app("sources-gap-app", [overviewGap(), sourcesPanel("gap", gap), gitDetail("gap")]),
+                cli: [
+                    "$ fatfish status",
+                    "fatfish",
+                    STORED,
+                    "",
+                    "Journal                                                      Gap",
+                    "  Gap since 09:40, git feeder failed",
+                    "",
+                    "Sources",
+                    "Git",
+                    "  Failed at 09:40",
+                    "Notes                                                       Live",
+                    "  This machine",
+                    "",
+                    "Not set up",
+                    "Shell",
+                    "  Parked",
+                    "Agent transcripts",
+                    "  Parked",
+                    "Editor extension",
+                    "  Not installed",
+                    "Browser extension",
+                    "  Not installed",
+                    "$ echo $?",
+                    "4",
+                ],
+            },
+            {
+                id: "sources-empty",
+                note: "Sources, empty: set up, nothing connected (exit 0)",
+                frame: () => app("sources-empty-app", [overviewEmpty(), sourcesPanel("empty"), gitDetail("empty")]),
+                cli: [
+                    "$ fatfish status",
+                    "fatfish",
+                    STORED,
+                    "Capture is off until you connect a source",
+                    "",
+                    "Sources",
+                    "Git",
+                    "  Not connected",
+                    "Notes",
+                    "  Not connected",
+                    "",
+                    "Not set up",
+                    "Shell",
+                    "  Parked",
+                    "Agent transcripts",
+                    "  Parked",
+                    "Editor extension",
+                    "  Not installed",
+                    "Browser extension",
+                    "  Not installed",
+                    "$ echo $?",
+                    "0",
+                ],
+            },
+            {
+                id: "forget-choose",
+                note: "Forget 1, choose. Nothing preselected",
+                frame: () => app("forget-choose-app", [overviewHealthy(), sourcesPanel("live"), notesDetail("live")], chooseSheet()),
+                cli: [
+                    "$ fatfish forget",
+                    "forget needs --id, --feeder or --all. Nothing was forgotten",
+                    "$ echo $?",
+                    "64",
+                    "$ fatfish forget --feeder git --feeder note",
+                    "forget takes one --feeder. Run it once per feeder",
+                    "$ fatfish forget --all",
+                    "forget --all needs --yes. Nothing was forgotten",
+                    "$ fatfish forget --help",
+                    "Usage: fatfish forget --id ID [--dry-run] [--json]",
+                    "       fatfish forget --feeder F [--dry-run] [--json]",
+                    "       fatfish forget --all --yes [--json]",
+                    "       fatfish forget --all --dry-run [--json]",
+                ],
+            },
+            {
+                id: "forget-preview",
+                note: "Forget 2, preview with a pre-upgrade copy",
+                frame: () => app("forget-preview-app", [overviewHealthy(), sourcesPanel("live"), notesDetail("live")], previewSheet(true)),
+                cli: [
+                    "$ fatfish forget --feeder note --dry-run",
+                    "Would forget 39 items, captured Sep 12 to Oct 7",
+                    "Would also delete the pre-upgrade copy",
+                    "Dry run, nothing was forgotten",
+                    "$ fatfish forget --feeder note --dry-run --json",
+                    '{"v":1,"ok":true,"dry_run":true,"would_forget":39,"first_at":"2026-09-12T16:21:00Z","last_at":"2026-10-07T16:20:00Z","pre_upgrade_copy":true}',
+                    "$ fatfish forget --feeder note",
+                    "Forgot 39 items.",
+                    ...LEFTOVER_TTY,
+                ],
+            },
+            {
+                id: "forget-preview-no-copy",
+                note: "Forget 2b, preview with no pre-upgrade copy",
+                frame: () => app("forget-preview-no-copy-app", [overviewHealthy(), sourcesPanel("live"), notesDetail("live")], previewSheet(false)),
+                cli: [
+                    "$ fatfish forget --feeder note --dry-run",
+                    "Would forget 39 items, captured Sep 12 to Oct 7",
+                    "Dry run, nothing was forgotten",
+                    "$ fatfish forget --feeder note --dry-run --json",
+                    '{"v":1,"ok":true,"dry_run":true,"would_forget":39,"first_at":"2026-09-12T16:21:00Z","last_at":"2026-10-07T16:20:00Z","pre_upgrade_copy":false}',
+                    "$ fatfish forget --feeder note",
+                    "Forgot 39 items.",
+                    ...LEFTOVER_TTY,
+                ],
+            },
+            {
+                id: "forget-done",
+                note: "Forget 3, done. Notes Idle with 0 items; forget never disconnects",
+                frame: () => app("forget-done-app", [overviewHealthy(RECENT_DONE), sourcesPanel("done"), notesDetail("done")], doneToast()),
+                cli: [
+                    "$ fatfish forget --feeder note",
+                    "Forgot 39 items.",
+                    ...LEFTOVER_TTY,
+                    "$ fatfish forget --feeder note --json",
+                    '{"v":1,"ok":true,"forgotten":39}',
+                ],
+            },
+            {
+                id: "forget-nothing-matched",
+                note: "Forget 4, nothing matched; copy kept",
+                frame: () => app("forget-nothing-matched-app", [overviewHealthy(), sourcesPanel("live"), notesDetail("live")], resultSheet("nothing")),
+                cli: [
+                    "$ fatfish forget --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15",
+                    "Nothing matched, nothing forgotten.",
+                    "$ fatfish forget --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15 --json",
+                    '{"v":1,"ok":true,"forgotten":0}',
+                    "$ fatfish forget --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15 --dry-run",
+                    "Would forget 0 items",
+                    "Dry run, nothing was forgotten",
+                ],
+            },
+            {
+                id: "forget-copy-not-removed",
+                note: "Forget 5, pre-upgrade copy not removed; fail closed, nothing forgotten (exit 2)",
+                frame: () => app("forget-copy-not-removed-app", [overviewHealthy(), sourcesPanel("live"), notesDetail("live")], resultSheet("copy")),
+                cli: [
+                    "$ fatfish forget --feeder note",
+                    "Couldn't delete the pre-upgrade copy; nothing forgotten. Retry",
+                    "$ echo $?",
+                    "2",
+                    "$ fatfish forget --feeder note --json",
+                    '{"v":1,"ok":false,"code":"journal_pre_upgrade_copy_not_removed","retryable":true}',
+                ],
+            },
+        ];
+
+        const plate = document.getElementById("sources-plate");
+        plate.append(node("p", "app-note",
+            "Sources and forget. Status copy follows the status contract; exit 2 is not_initialized, not an empty journal. Forget copy follows the CLI copy. Synthetic data."));
+        // The gap Sources panel shows what the status-gap fixture says.
+        fetch("fixtures/status-gap.json").then(r => r.json()).then(gap => {
+            CELLS.forEach(c => {
+                const cell = Object.assign(node("div", "app-cell"), { id: c.id });
+                cell.append(c.frame(gap), node("p", "app-note", c.note));
+                if (c.cli) cell.append(cli(c.cli));
+                plate.append(cell);
+            });
+        }).catch(e => plate.append(node("p", "app-note", `Couldn't read fixtures/status-gap.json: ${e.message}`)));
+    </script>
+</body>
+</html>
