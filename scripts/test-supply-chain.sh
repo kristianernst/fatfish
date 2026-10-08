@@ -195,6 +195,19 @@ guard libc-socketpair 0 src/lib.rs 'fn f() { unsafe { libc::socketpair(libc::AF_
 guard bind-any 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("0.0.0.0", 0)); }')"
 guard bind-var 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f(a: &str) { TcpListener::bind((a, 0)); }')"
 guard bind-loopback-str 0 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0"); }')"
+# A bind not called directly as bind( (BRA-223): the loopback lock misses it.
+guard bind-fn-pointer 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f(p: u16) { let b = TcpListener::bind; b(("0.0.0.0", p)); }')"
+guard bind-turbofish 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind::<(&str, u16)>(("0.0.0.0", 0)); }')"
+guard bind-space 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind (("0.0.0.0", 0)); }')"
+# include!/include_str!/include_bytes! (BRA-223): files the Rust scan misses.
+guard include-txt 1 src/lib.rs 'include!("evil.txt");'
+guard include-concat 1 src/lib.rs 'include!(concat!(env!("OUT_DIR"), "/net.rs"));'
+guard include-rs 0 src/lib.rs 'include!("other.rs");'
+guard include-str-curl 1 src/lib.rs 'const C: &str = include_str!("cmd.txt");' src/cmd.txt 'set -e; curl -s https://example.com'
+guard include-bytes-ssh 1 src/lib.rs 'const C: &[u8] = include_bytes!("../payload.bin");' payload.bin 'ssh host'
+guard include-str-missing 1 src/lib.rs 'const C: &str = include_str!("gone.txt");'
+guard include-str-var 1 src/lib.rs 'const C: &str = include_str!(concat!(env!("OUT_DIR"), "/c.txt"));'
+guard include-str-data 0 src/lib.rs 'const C: &str = include_str!("../data.json");' data.json '{"ncat": "sshd"}'
 # The guard runs before cargo-deny: a hit stops supply-chain.sh there.
 mkdir -p "$tmp/repo/scripts" "$tmp/repo/src"
 cp "$script" "$tmp/repo/scripts/supply-chain.sh"
