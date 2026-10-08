@@ -71,7 +71,7 @@ impl Run {
 /// On a terminal, stdout is a pseudo-terminal; stderr is always a pipe.
 fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
     command.stdin(Stdio::piped()).stderr(Stdio::piped());
-    let mut master = None;
+    let mut terminal = None;
     if tty {
         let (mut m, mut s) = (0, 0);
         let null = std::ptr::null_mut();
@@ -80,9 +80,22 @@ fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
         let opened = unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) };
         assert_eq!(opened, 0);
         // SAFETY: both descriptors were just opened and are owned only here.
-        let (m, s) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
-        command.stdout(s);
-        master = Some(m);
+        let (mut m, s) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
+        command.stdout(s.try_clone().unwrap());
+        // macOS drops unread terminal output when the last slave closes, so the
+        // master is read while the child runs and the slave stays open here
+        // until a NUL written after the child's exit marks the end.
+        let reader = std::thread::spawn(move || {
+            let (mut out, mut chunk) = (Vec::new(), [0u8; 4096]);
+            while out.last() != Some(&0) {
+                let n = m.read(&mut chunk).unwrap();
+                assert_ne!(n, 0, "the terminal closed before the end mark");
+                out.extend_from_slice(&chunk[..n]);
+            }
+            out.pop();
+            out
+        });
+        terminal = Some((s, reader));
     } else {
         command.stdout(Stdio::piped());
     }
@@ -103,13 +116,10 @@ fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
         .unwrap();
     let code = child.wait().unwrap().code().unwrap();
     let mut out = Vec::new();
-    match (master, child.stdout.take()) {
-        // The terminal buffers this little output; EIO once it is drained.
-        (Some(mut m), _) => {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n @ 1..) = m.read(&mut chunk) {
-                out.extend_from_slice(&chunk[..n]);
-            }
+    match (terminal, child.stdout.take()) {
+        (Some((mut s, reader)), _) => {
+            s.write_all(b"\0").unwrap();
+            out = reader.join().unwrap();
         }
         (None, Some(mut pipe)) => drop(pipe.read_to_end(&mut out).unwrap()),
         (None, None) => unreachable!(),
@@ -119,6 +129,17 @@ fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
         out: String::from_utf8(out).unwrap().replace('\r', ""),
         err,
     }
+}
+
+/// Output written just before exit reaches the test whole: on macOS, reading
+/// the terminal only after the exit lost it all (an empty exit 0).
+#[test]
+fn a_terminal_keeps_what_the_child_wrote_before_exiting() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "printf %01000d 7"]);
+    let run = run(command, "", true);
+    assert_eq!((run.code, run.out.len()), (0, 1000));
+    assert!(run.out.ends_with("07"), "{run:?}");
 }
 
 fn fixture(name: &str) -> String {
@@ -222,7 +243,10 @@ fn init_ingest_search_forget_search_empty() {
         "Nothing matched these filters. Loosen --since or --feeder\n"
     );
     let all = home.run(&["forget", "--all", "--yes", "--json"], "", true);
-    assert_eq!(all.out, "{\"v\":1,\"ok\":true,\"forgotten\":1}\n");
+    assert_eq!(
+        all.out,
+        "{\"v\":1,\"ok\":true,\"forgotten\":1,\"forgotten_gaps\":0}\n"
+    );
     assert_eq!(
         home.run(&["forget", "--feeder", "note"], "", true).out,
         "Nothing matched, nothing forgotten.\n"
@@ -510,7 +534,7 @@ fn forget_dry_run_deletes_nothing() {
     assert_eq!(
         all.out,
         format!(
-            "{{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":2,\"first_at\":{:?},\"last_at\":{:?},\"pre_upgrade_copy\":true}}\n",
+            "{{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":2,\"would_forget_gaps\":0,\"first_at\":{:?},\"last_at\":{:?},\"pre_upgrade_copy\":true}}\n",
             ats[1], ats[0]
         )
     );
@@ -537,10 +561,13 @@ fn forget_dry_run_deletes_nothing() {
         none.out,
         "Would forget 0 items\nDry run, nothing was forgotten\n"
     );
+    // The copy exists, but a forget that matches nothing keeps it.
     let id = home.run(&["forget", "--id", "nope", "--dry-run", "--json"], "", true);
     assert!(
-        id.out
-            .contains("\"would_forget\":0,\"first_at\":null,\"last_at\":null")
+        id.out.contains(
+            "\"would_forget\":0,\"would_forget_gaps\":0,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":false"
+        ),
+        "{id:?}"
     );
     // The dry runs wrote nothing: not the store, its WAL state or the copy.
     assert_eq!(journal(&home), before);
@@ -549,6 +576,88 @@ fn forget_dry_run_deletes_nothing() {
     assert_eq!(
         home.run(&["forget", "--feeder", "note"], "", true).out,
         format!("Forgot 2 items.\n{LEFTOVERS}")
+    );
+}
+
+/// `--all` over coverage gaps alone: the dry run counts them, names the copy only when one
+/// exists, and the real forget reports the gaps it deleted (George's #147 parity).
+#[test]
+fn forget_dry_run_counts_coverage_gaps() {
+    use fatfish_spikes::engine::{Engine, Paths, Selector, Status};
+    use fatfish_spikes::policy::clock::MonotonicClock;
+    use fatfish_spikes::policy::identity::SourceIdentity;
+    use fatfish_spikes::policy::ids::{Feeder, SourceId};
+    use fatfish_spikes::runtime::CaptureOutcome;
+    use fatfish_spikes::runtime::adapter::Candidate;
+    use fatfish_spikes::runtime::sink::Item;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    let home = Home::new("gaps-dry");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let paths = Paths::under(&home.0.join("h")).unwrap();
+    let clock = Rc::new(MonotonicClock::default());
+    let mut engine = Engine::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+    let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
+    let identity = SourceIdentity::Agent {
+        feeder: Feeder::Git,
+    };
+    let source = SourceId::parse("fa7f1500-0000-4000-8000-000000000001").unwrap();
+    let outcome = engine
+        .runtime
+        .capture_authorized_as(&source, &identity, Some(id), || {
+            let item = Item::new(Some("abc"), None).unwrap();
+            Ok(Candidate::agent_text(identity.clone(), "inflight", item))
+        });
+    assert!(matches!(outcome, CaptureOutcome::Accepted(_)));
+    // Cancelling the in-flight capture leaves a coverage gap; the next store writes it.
+    assert_eq!(
+        engine.forget(&Selector::Feeder(Feeder::Git)).unwrap(),
+        (0, 0)
+    );
+    let line =
+        fatfish_spikes::engine::Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
+    assert_eq!(
+        engine.forget(&Selector::Feeder(Feeder::Note)).unwrap(),
+        (1, 0)
+    );
+    drop(engine);
+
+    let dry = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(dry.code, 0);
+    assert_eq!(
+        dry.out,
+        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":false}\n"
+    );
+    let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
+    assert_eq!(
+        tty.out,
+        "Would forget 0 items\nWould also forget 1 coverage gap\nDry run, nothing was forgotten\n"
+    );
+    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
+    fs::write(&copy, b"copy").unwrap();
+    let with_copy = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(
+        with_copy.out,
+        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":true}\n"
+    );
+    let tty_copy = home.run(&["forget", "--all", "--dry-run"], "", true);
+    assert_eq!(
+        tty_copy.out,
+        "Would forget 0 items\nWould also forget 1 coverage gap\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
+    );
+    // Dry runs wrote nothing: the copy and the gap stay.
+    assert_eq!(fs::read(&copy).unwrap(), b"copy");
+    let real = home.run(&["forget", "--all", "--yes"], "", false);
+    assert_eq!(
+        real.out,
+        "{\"v\":1,\"ok\":true,\"forgotten\":0,\"forgotten_gaps\":1}\n"
+    );
+    assert!(!copy.exists());
+    assert_eq!(
+        home.run(&["forget", "--all", "--yes"], "", true).out,
+        "Nothing matched, nothing forgotten.\n"
     );
 }
 

@@ -78,24 +78,24 @@ fn init_ingest_search_forget_round_trip() {
         (recent.len(), recent[0].feeder, &recent[0].reference),
         (2, Feeder::Note, &None)
     );
-    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok(1));
+    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok((1, 0)));
     assert!(
         engine
             .search("footer canary", &Query::default())
             .unwrap()
             .is_empty()
     );
-    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok(0));
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), Ok(1));
+    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok((0, 0)));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), Ok((1, 0)));
     assert!(matches!(engine.ingest(input).unwrap()[0], Status::Ok(_)));
-    assert_eq!(engine.forget(&Selector::All), Ok(2));
+    assert_eq!(engine.forget(&Selector::All), Ok((2, 0)));
 }
 
 #[test]
 fn init_creates_once_then_only_opens() {
     let home = Home::new();
     let mut engine = home.init();
-    assert_eq!(engine.forget(&Selector::All), Ok(0));
+    assert_eq!(engine.forget(&Selector::All), Ok((0, 0)));
     drop(engine);
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(
@@ -133,6 +133,48 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
         hits.iter().map(|h| h.snippet.as_str()).collect::<Vec<_>>(),
         ["firstcopy"]
     );
+}
+
+#[test]
+fn forget_all_counts_the_coverage_gaps_it_deletes() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
+    let identity = SourceIdentity::Agent {
+        feeder: Feeder::Git,
+    };
+    let capture = || {
+        let item = Item::new(Some("abc"), None).unwrap();
+        Ok(Candidate::agent_text(identity.clone(), "inflight", item))
+    };
+    let outcome = engine.runtime.capture_authorized_as(
+        &source(Feeder::Git),
+        &identity,
+        Some(id.clone()),
+        capture,
+    );
+    assert!(matches!(outcome, CaptureOutcome::Accepted(_)));
+    // Forgetting the feeder cancels the capture in flight, which leaves a coverage gap; the
+    // next line stored writes it.
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), Ok((0, 0)));
+    let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), Ok((1, 0)));
+    drop(engine);
+    // Only the gap is left: the dry run counts it and, once a copy exists, names the copy.
+    let dry = || {
+        let p = Engine::preview_forget(&home.paths, home.clock(), Duration::ZERO, &Selector::All)
+            .unwrap();
+        (p.count, p.gaps, p.pre_upgrade_copy)
+    };
+    assert_eq!(dry(), (0, 1, false));
+    let copy = home.paths.journal.join("journal.pre-upgrade.db");
+    fs::write(&copy, b"copy").unwrap();
+    assert_eq!(dry(), (0, 1, true));
+    let mut engine = home.open().unwrap();
+    assert_eq!(engine.forget(&Selector::All), Ok((0, 1)));
+    assert!(!copy.exists());
+    assert_eq!(engine.forget(&Selector::All), Ok((0, 0)));
 }
 
 #[test]

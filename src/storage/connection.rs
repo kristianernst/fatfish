@@ -459,7 +459,8 @@ impl Connection {
             "PRAGMA temp_store=MEMORY",
             "PRAGMA secure_delete=ON",
             "PRAGMA foreign_keys=ON",
-            "PRAGMA cache_size=-2048",
+            // 32 MiB: hot index pages stay decrypted across reads, not re-HMACed per query.
+            "PRAGMA cache_size=-32768",
             "PRAGMA mmap_size=0",
             "PRAGMA synchronous=FULL",
             "PRAGMA busy_timeout=0",
@@ -539,6 +540,15 @@ impl VerifiedCipher {
         key: &[u8],
         readonly: bool,
     ) -> Result<Connection, String> {
+        // SQLITE_OPEN_NOFOLLOW refuses a symlink in any path component (macOS
+        // /var -> /private/var holds every TMPDIR), so open through the canonical
+        // directory. The file name stays, so the store itself still can't be a link.
+        let path = &match (path.is_absolute(), path.parent(), path.file_name()) {
+            (true, Some(dir), Some(name)) => {
+                fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+            }
+            _ => path.to_path_buf(),
+        };
         match self.open_as(path, key, readonly, true) {
             Err(reason) if reason == "sqlite_query_26" => self.open_as(path, key, readonly, false),
             opened => opened,

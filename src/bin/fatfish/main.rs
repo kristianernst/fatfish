@@ -243,16 +243,16 @@ impl Cli {
                 )
             }
             _ => {
-                let forgotten = engine.forget(&selector.expect("forget selector"))?;
-                match (self.json, forgotten) {
-                    (true, n) => emit(Ordered(&[
+                let (items, gaps) = engine.forget(&selector.expect("forget selector"))?;
+                if self.json {
+                    emit(Ordered(&[
                         ("v", json!(1)),
                         ("ok", json!(true)),
-                        ("forgotten", json!(n)),
-                    ])),
-                    (false, 0) => say("Nothing matched, nothing forgotten."),
-                    (false, 1) => say(&format!("Forgot 1 item.\n{}", copy::LEFTOVERS)),
-                    (false, n) => say(&format!("Forgot {n} items.\n{}", copy::LEFTOVERS)),
+                        ("forgotten", json!(items)),
+                        ("forgotten_gaps", json!(gaps)),
+                    ]));
+                } else {
+                    say(&rows::forgot(items, gaps));
                 }
                 Ok(0)
             }
@@ -437,6 +437,7 @@ impl Cli {
                 ("ok", json!(true)),
                 ("dry_run", json!(true)),
                 ("would_forget", json!(preview.count)),
+                ("would_forget_gaps", json!(preview.gaps)),
                 ("first_at", json!(preview.first_at)),
                 ("last_at", json!(preview.last_at)),
                 ("pre_upgrade_copy", json!(preview.pre_upgrade_copy)),

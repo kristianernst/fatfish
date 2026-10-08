@@ -188,7 +188,7 @@ fn full_wal_and_memory_temporary_work_hold_at_runtime() {
         ("secure_delete", 1),
         ("foreign_keys", 1),
         ("synchronous", 2),
-        ("cache_size", -2048),
+        ("cache_size", -32768),
         ("mmap_size", 0),
         ("max_page_count", 2097152),
         ("auto_vacuum", 2),
@@ -348,6 +348,29 @@ fn linked_has_no_load_extension_and_no_attach() {
         db.execute("ATTACH DATABASE ':memory:' AS other", &[])
             .is_err()
     );
+}
+
+#[test]
+fn a_symlinked_parent_opens_but_a_symlinked_store_is_refused() {
+    let cipher = VerifiedCipher::test_fixture().unwrap();
+    let fixture = Fixture::new();
+    let key = StorageProbe::random_key().unwrap();
+    drop(cipher.open(&fixture.path(), key.as_slice(), false).unwrap());
+    // SQLITE_OPEN_NOFOLLOW refuses a symlink in any component (sqlite_open_14),
+    // so `open` goes through the canonical directory (macOS /var -> /private/var).
+    let parent = fixture.0.join("parent");
+    std::os::unix::fs::symlink(&fixture.0, &parent).unwrap();
+    let through = parent.join("encrypted.db");
+    let raw = cipher.api.connection(&through, true).err();
+    assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
+    assert!(cipher.open(&through, key.as_slice(), false).is_ok());
+    // The store itself as a symlink: refused before SQLite, and by NOFOLLOW below it.
+    let store = fixture.0.join("store.db");
+    std::os::unix::fs::symlink(fixture.path(), &store).unwrap();
+    let opened = cipher.open(&store, key.as_slice(), true).err();
+    assert_eq!(opened.as_deref(), Some("reserved_database_required"));
+    let raw = cipher.api.connection(&store, true).err();
+    assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
 }
 
 // Linux only: on macOS, Security.framework loads Apple's libsqlite3 into every

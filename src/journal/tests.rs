@@ -185,6 +185,66 @@ fn persist_policy_survives_reopen_and_refuses_unactivatable_documents() {
     assert!(journal.is_paused());
 }
 
+/// `real/` and `link -> real` in a fresh canonical temp dir: macOS keeps every
+/// TMPDIR under `/var -> /private/var`.
+fn symlinked_parent() -> (crate::storage::host::TempDir, PathBuf, PathBuf) {
+    let base = fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("fatfish-symlinked-{}", random_id().unwrap()));
+    let (real, link) = (base.join("real"), base.join("link"));
+    fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    (crate::storage::host::TempDir(base), real, link)
+}
+
+#[test]
+fn a_journal_under_a_symlinked_parent_creates_opens_and_reopens() {
+    let (_base, real, link) = symlinked_parent();
+    let fixture = Fixture {
+        directory: link.join("journal"),
+        cipher: VerifiedCipher::test_fixture().unwrap(),
+        key: crate::storage::host::random_key().unwrap(),
+    };
+    let mut journal = fixture.create();
+    // The lock, markers, copy and -wal all derive from this one canonical directory.
+    assert_eq!(journal.directory(), real.join("journal"));
+    let submission = submitted(&journal, CANARY, "personal", DATE, false);
+    register(&mut journal, &submission);
+    commit(&mut journal, submission);
+    drop(journal);
+    let journal = fixture.reopen();
+    assert_eq!(journal.directory(), real.join("journal"));
+    assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    drop(journal);
+    let key = fixture.key.as_ref();
+    assert_eq!(stored_format(&fixture.directory, key).as_deref(), Ok("3"));
+    let path = fixture.directory.join("journal.db");
+    assert!(fixture.cipher.open(&path, key, true).is_ok());
+}
+
+#[test]
+fn a_symlinked_journal_file_is_still_refused() {
+    let (_base, real, link) = symlinked_parent();
+    let key = crate::storage::host::random_key().unwrap();
+    let cipher = VerifiedCipher::test_fixture().unwrap();
+    drop(Journal::open_with(&cipher, &real.join("journal"), key.as_ref(), true).unwrap());
+    let directory = link.join("other");
+    drop(Journal::open_with(&cipher, &directory, key.as_ref(), true).unwrap());
+    let path = directory.join("journal.db");
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(real.join("journal/journal.db"), &path).unwrap();
+    let refused = Journal::open_with(&cipher, &directory, key.as_ref(), false).err();
+    assert_eq!(refused.as_deref(), Some("journal_missing_no_reset"));
+    assert_eq!(
+        stored_format(&directory, key.as_ref()).err().as_deref(),
+        Some("journal_missing_no_reset")
+    );
+    assert_eq!(
+        cipher.open(&path, key.as_ref(), true).err().as_deref(),
+        Some("reserved_database_required")
+    );
+}
+
 struct Fixture {
     directory: PathBuf,
     cipher: VerifiedCipher,
