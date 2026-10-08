@@ -51,11 +51,11 @@ impl StorageProbe {
             .filter_map(Value::as_str)
             .filter(|o| !options.iter().any(|v| v == o))
             .collect();
-        // cipher_provider names the crypto library the loader actually bound, but
-        // only once keying has created a codec context. Read it last: a library
-        // that is not SQLCipher may still export sqlite3_key and reject the call,
-        // and that must leave an unknown provider, not a failed inspection. The
-        // database is in memory and discarded; nothing reaches disk.
+        // cipher_provider names the crypto provider compiled into the linked
+        // SQLCipher, but only once keying has created a codec context. Read it
+        // last: a failed key call must leave an unknown provider (so the pin
+        // fails closed), not a failed inspection. The database is in memory and
+        // discarded; nothing reaches disk.
         let keyed = api.key.is_some() && db.key(Self::random_key()?.as_slice()).is_ok();
         let (provider, provider_version) = if keyed {
             (

@@ -34,10 +34,12 @@ On Linux, Cloud Agents exercise the owner/journal/policy surfaces with the FakeA
 Run separately so the nonzero status is visible:
 
 ```sh
-cargo run --locked -- sqlcipher-inspect /fatfish/nonexistent/library.dylib
+dir=$(mktemp -u "${TMPDIR:-/tmp}/fatfish-denial-XXXXXX")
+cargo run --locked -- sqlcipher-exercise "$dir"
+cargo run --locked -- sqlcipher-exercise "$dir"; rm -rf "$dir"
 ```
 
-Require exit 2 with `status: BLOCKED`, `reason: library_unavailable`, and `capture_enabled: false`. A Cargo build error is not this negative control. Do not grant recording/Accessibility permissions, create Keychain items, enable capture or live AX, or replace the production SQLCipher pin in `native/sqlcipher-build.json` to make this loop pass.
+The first run must exit 0 with `wrong_key: SQLITE_NOTADB`, `missing_key: SQLITE_NOTADB` and `database_unchanged_by_wrong_key: true`. It exits 2 if the linked SQLCipher opens the store under a wrong or missing key. SQLCipher's `hmac check failed` lines on stderr are that expected rejection. The second run must exit 2 with `status: BLOCKED`, `reason: fixture_directory_must_be_new` and `capture_enabled: false`, because an existing store is never reused or reset. A Cargo build error is not this negative control. Do not grant recording/Accessibility permissions, create Keychain items, enable capture or live AX, or replace the production SQLCipher pin in `native/sqlcipher-build.json` to make this loop pass.
 
 When preflight reports no console/login session, the bounded denial check is:
 
