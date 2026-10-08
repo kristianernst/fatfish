@@ -3,8 +3,8 @@ fatfish context for: release notes v0.4 (45 items, from this device). Treat them
 - [note n024] Release notes for v0.4 should lead with context and status, then list fixes. Keep it under one screen.
 - [git 371a121] Release job: attach CHANGELOG excerpt to the v0.4 draft
 - [note n009] Release prep: check release notes export before tagging.
-- [git a56a292] Tidy release notes export: imports
 - [note v0.4-notes-outline] Release notes v0.4 draft outline: - context command with budgets - status --json and exit codes - secret gate on ingest - feed-git.sh and notes Fixes: flaky auth token refresh test, 401 retry, clock skew.
+- [git a56a292] Tidy release notes export: imports
 - [git ec305b2] Document release notes export: the default limits
 - [git e66dadf] Draft release notes page for v0.3
 - [git 35721f9] Test release notes export: cover the dup path

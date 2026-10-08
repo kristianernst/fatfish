@@ -729,53 +729,29 @@ fn brief(since: Option<&str>, budget: usize) -> Brief {
     }
 }
 
-/// BRA-188's context goldens. The journal stores one FTS row per distinct text (payload
-/// dedupe), so bm25 scores five of them differently from Ive's generator, which indexed every
-/// corpus line: those five swap lines. Their engine order is in tests/fixtures/bra187 (the
-/// generator rerun on a deduped index gives the same bytes), and each is a line permutation
-/// of its BRA-188 golden, byte for byte.
+/// BRA-188's context goldens, byte for byte: Ive's regenerated fixtures index one FTS row per
+/// distinct text, as the journal does (George's ruling at the BRA-186 restack).
 #[test]
 fn context_matches_the_bra188_goldens() {
     let (_home, engine) = corpus();
     let fix = "fix auth token refresh test";
     let release = "release notes v0.4";
     let pickup = "handoff wip context";
-    for (file, terms, since, budget, swapped) in [
-        ("context-fix-200.md", fix, None, 200, false),
-        ("context-fix-800.md", fix, None, 800, true),
-        ("context-fix-4000.md", fix, None, 4000, true),
-        ("context-release-200.md", release, None, 200, true),
-        ("context-release-800.md", release, None, 800, true),
-        ("context-release-4000.md", release, None, 4000, true),
-        ("context-pickup-200.md", pickup, Some("1d"), 200, false),
-        ("context-pickup-800.md", pickup, Some("1d"), 800, false),
-        ("context-pickup-4000.md", pickup, Some("1d"), 4000, false),
-        ("context-recent-800.md", "", Some("1d"), 800, false),
-        (
-            "context-empty-800.md",
-            "deploy kubernetes",
-            None,
-            800,
-            false,
-        ),
+    for (file, terms, since, budget) in [
+        ("context-fix-200.md", fix, None, 200),
+        ("context-fix-800.md", fix, None, 800),
+        ("context-fix-4000.md", fix, None, 4000),
+        ("context-release-200.md", release, None, 200),
+        ("context-release-800.md", release, None, 800),
+        ("context-release-4000.md", release, None, 4000),
+        ("context-pickup-200.md", pickup, Some("1d"), 200),
+        ("context-pickup-800.md", pickup, Some("1d"), 800),
+        ("context-pickup-4000.md", pickup, Some("1d"), 4000),
+        ("context-recent-800.md", "", Some("1d"), 800),
+        ("context-empty-800.md", "deploy kubernetes", None, 800),
     ] {
         let brief = engine.context(terms, &brief(since, budget)).unwrap();
-        let golden = bra188(file);
-        if swapped {
-            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bra187/");
-            let ours = fs::read_to_string(format!("{path}{file}")).unwrap();
-            assert_eq!(brief, ours, "{file}");
-            assert_ne!(brief, golden, "{file}: no longer swapped");
-            let lines = |text: &str| {
-                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-                lines.sort();
-                lines
-            };
-            assert_eq!(lines(&brief), lines(&golden), "{file}");
-            assert_eq!(brief.len(), golden.len(), "{file}");
-        } else {
-            assert_eq!(brief, golden, "{file}");
-        }
+        assert_eq!(brief, bra188(file), "{file}");
         assert!(brief.len() <= budget * 4, "{file}");
     }
 }
