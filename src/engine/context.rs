@@ -322,6 +322,32 @@ mod tests {
                 );
             }
         }
+        // 100 bullets that need exactly budget x 4 + 1 bytes: the last can't go in whole.
+        let budget = 4000;
+        let header = header(&what(&[], Some("1d")), 100).len() + 1;
+        let prefix = "- [note 0000000] ".len() + 1;
+        let text = budget * 4 + 1 - header - 100 * prefix;
+        let texts: Vec<String> = (0..100)
+            .map(|i| {
+                format!(
+                    "{i:03}{}",
+                    "x".repeat(text / 100 - 3 + usize::from(i < text % 100))
+                )
+            })
+            .collect();
+        let items: Vec<Item<'_>> = texts
+            .iter()
+            .map(|text| Item {
+                feeder: Feeder::Note,
+                reference: None,
+                id: "0000000-id",
+                text,
+            })
+            .collect();
+        let whole: usize = texts.iter().map(|t| prefix + t.len()).sum();
+        assert_eq!(header + whole, budget * 4 + 1);
+        let out = pack(&[], Some("1d"), &items, false, false, budget);
+        assert!(out.len() <= budget * 4, "{} bytes", out.len());
     }
 
     #[test]
