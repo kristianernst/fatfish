@@ -2,6 +2,11 @@
 
 use fatfish_spikes::engine::{Issue, Reject};
 
+/// Under a forget that deleted something (George, BRA-199), wrapped at 64 columns.
+pub const LEFTOVERS: &str = "Leftover disk blocks stay encrypted and are unreadable
+without your key. Backups made before this still contain
+them, encrypted.";
+
 /// The TTY line for a v1 code. `journal_missing` and a newer journal have
 /// their own lines in main.
 pub fn error(code: &str) -> &'static str {

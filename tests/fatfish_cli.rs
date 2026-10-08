@@ -9,6 +9,10 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+const LEFTOVERS: &str = "Leftover disk blocks stay encrypted and are unreadable\n\
+    without your key. Backups made before this still contain\n\
+    them, encrypted.\n";
+
 struct Home(PathBuf);
 
 impl Home {
@@ -195,7 +199,10 @@ fn init_ingest_search_forget_search_empty() {
         "{found:?}"
     );
     let forget = home.run(&["forget", "--id", &id], "", true);
-    assert_eq!((forget.code, forget.out.as_str()), (0, "Forgot 1 item.\n"));
+    assert_eq!(
+        (forget.code, forget.out.as_str()),
+        (0, format!("Forgot 1 item.\n{LEFTOVERS}").as_str())
+    );
     let gone = home.run(&["search", "footer", "--feeder", "git"], "", false);
     assert_eq!(
         (gone.code, gone.out.as_str(), gone.err.as_str()),
@@ -394,6 +401,16 @@ fn usage_lines_exit_64() {
             .contains("\n  version   Show which release is running\n")
     );
     assert!(!top.out.contains("\n  context") && !top.out.contains("\n  status"));
+    let forget = run(
+        {
+            let mut c = home.command();
+            c.args(["forget", "--help"]);
+            c
+        },
+        "",
+        true,
+    );
+    assert!(forget.out.contains(&format!("\n\n{LEFTOVERS}\nOptions\n")));
 }
 
 #[test]
@@ -507,6 +524,10 @@ fn forget_dry_run_deletes_nothing() {
     );
     assert_eq!(home.run(&["recent"], "", false).lines().len(), 2);
     assert_eq!(fs::read(&copy).unwrap(), b"copy bytes");
+    assert_eq!(
+        home.run(&["forget", "--feeder", "note"], "", true).out,
+        format!("Forgot 2 items.\n{LEFTOVERS}")
+    );
 }
 
 /// A forget that can't delete the pre-upgrade copy forgets nothing, and is retryable.
@@ -539,7 +560,10 @@ fn forget_says_retry_when_the_copy_stays() {
     );
     assert_eq!(home.run(&["recent"], "", false).lines().len(), 1);
     fs::remove_dir(&copy).unwrap();
-    assert_eq!(home.run(&forget, "", true).out, "Forgot 1 item.\n");
+    assert_eq!(
+        home.run(&forget, "", true).out,
+        format!("Forgot 1 item.\n{LEFTOVERS}")
+    );
 }
 
 /// `--home`, then `FATFISH_HOME`, then the XDG config and data homes.

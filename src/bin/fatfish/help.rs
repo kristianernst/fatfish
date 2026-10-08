@@ -147,6 +147,10 @@ anything also deletes journal.pre-upgrade.db, the
 rollback copy; if it can't, nothing is forgotten and
 forget exits 2.
 
+Leftover disk blocks stay encrypted and are unreadable
+without your key. Backups made before this still contain
+them, encrypted.
+
 Options
   --id ID      One item, by its id in search or recent JSON
   --feeder F   Every item from one feeder: git or note
