@@ -289,7 +289,7 @@
 <body>
     <main class="install-plate" id="install-plate"></main>
     <script>
-        // Copy: BRA-184 install doc v1.3, CLI copy v1.4 and the BRA-183 status contract v1.4. Synthetic only.
+        // Copy: BRA-184 install doc v1.4 (BRA-207), CLI copy v1.4 and the BRA-183 status contract v1.4. Synthetic only.
         const COMMAND = "curl -fsSL https://fatfish.example/install | sh";
         const SHA256 = "0000000000000000000000000000000000000000000000000000000000000000";
         const FACTS = [
@@ -351,7 +351,7 @@
                     <div class="install-hero-row">
                         <div class="install-hero">
                             <h1 class="install-pitch">Your work, kept on this device, served back as context</h1>
-                            <p class="install-support">A private, encrypted journal of your work, for you and your agents.</p>
+                            <p class="install-support">An encrypted journal of your work that stays on this machine, for you and your agents.</p>
                             <div class="install-command">
                                 <p class="install-command-label">Install from a terminal</p>
                                 <div class="install-code">
@@ -395,12 +395,13 @@
         // Copy, or select the command for copying by hand; the status line announces either politely.
         // Clear the line on every click and write the message on the next tick, so a repeat is announced again.
         // A newer click cancels any pending write, so a fast double click can't land a stale message after the clear.
+        // A failure from an older click neither writes its message nor selects the command; only the latest click does.
         plate.querySelectorAll("[data-copy]").forEach(b => {
             let clicks = 0, timer = 0;
             b.addEventListener("click", () => {
                 const box = b.closest(".install-command"), status = box.querySelector(".install-copy-status"), click = ++clicks;
                 const say = text => { if (click !== clicks) return; clearTimeout(timer); timer = setTimeout(() => { status.textContent = text; }, 0); };
-                const failed = () => { getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
+                const failed = () => { if (click !== clicks) return; getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
                 clearTimeout(timer);
                 status.textContent = "";
                 navigator.clipboard?.writeText ? navigator.clipboard.writeText(COMMAND).then(() => say("Copied"), failed) : failed();
