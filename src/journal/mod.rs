@@ -143,7 +143,7 @@ impl Journal {
                 "SELECT value FROM schema_meta WHERE key='schema_version'",
                 &[],
             )?;
-            if version != Cell::Text("2".into()) && version != Cell::Text("3".into()) {
+            if !supported_format(&version) {
                 return Err("journal_schema_version_blocked".into());
             }
             db.query(
@@ -499,11 +499,25 @@ fn transaction<T>(db: &Connection, body: impl FnOnce() -> Result<T, String>) -> 
     }
 }
 
+type Step = fn(&Connection) -> Result<(), String>;
+/// Ordered schema steps: (stored format, step to the next format). Together with
+/// CURRENT_FORMAT this is the only list of formats a build opens.
+const SCHEMA_STEPS: &[(&str, Step)] = &[("2", migrate_3)];
+const CURRENT_FORMAT: &str = "3";
+
+fn supported_format(version: &Cell) -> bool {
+    let at = |format: &str| *version == Cell::Text(format.into());
+    at(CURRENT_FORMAT) || SCHEMA_STEPS.iter().any(|(from, _)| at(from))
+}
+
 /// The one store-upgrade entry point, run only after the store proves to be a
-/// journal. Steps run in order; a key-format step belongs before the schema step.
+/// journal. A key-format step belongs before the schema steps.
 fn upgrade_store(db: &Connection, version: &Cell) -> Result<(), String> {
-    if *version == Cell::Text("2".into()) {
-        migrate_3(db)?;
+    let from = SCHEMA_STEPS
+        .iter()
+        .position(|(from, _)| *version == Cell::Text((*from).into()));
+    for (_, step) in &SCHEMA_STEPS[from.unwrap_or(SCHEMA_STEPS.len())..] {
+        step(db)?;
     }
     Ok(())
 }

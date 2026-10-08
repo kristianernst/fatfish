@@ -503,6 +503,14 @@ fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
     source.remove("agent");
     source.remove("application");
     assert!(validate_submitted(&native).is_err());
+    submission.projection_version = AX_TEXT_PROJECTION;
+    let ax = from_runtime(&submission);
+    assert_eq!(ax, Err("runtime_projection_unsupported"));
+    let mut image: Value =
+        serde_json::from_str(include_str!("../../examples/m12/observation-image.json")).unwrap();
+    assert_eq!(validate_envelope(&image), Ok(()));
+    image["source"] = value["source"].clone();
+    assert!(validate_envelope(&image).is_err());
 }
 
 #[test]

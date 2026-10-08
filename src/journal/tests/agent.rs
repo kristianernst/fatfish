@@ -23,26 +23,62 @@ fn scalar(journal: &Journal, sql: &str) -> Cell {
     journal.db.scalar(sql, &[]).unwrap()
 }
 
-/// An empty journal rebuilt as format 2: contract v1 plus maintenance at '2', as on main before v2.
-fn format_2(f: &Fixture) -> Journal {
-    let j = f.create();
-    let v1 = SCHEMA
-        .replace("('schema_version', '2')", "('schema_version', '1')")
-        .replace(",'agent'", "")
-        .replace(",\n  -- Allowlisted agent feeder id; NULL for native and pre-v2 gaps.\n  feeder TEXT CHECK(feeder IN ('git','note'))", "");
-    assert!(!v1.contains("agent") && !v1.contains("feeder"));
-    transaction(&j.db, || {
-        for table in "text_search observation_expiry journal_maintenance observation_payloads observations payloads coverage_gaps control_state sources workspaces schema_meta".split(' ') {
-            j.db.execute(&format!("DROP TABLE {table}"), &[])?;
-        }
-        execute_script(&j.db, &v1)?;
-        execute_script(&j.db, &EXTENSION.replace("value='3'", "value='2'"))?;
-        let owner = Param::Text(&j.owner_principal_id);
-        j.db.execute("INSERT INTO schema_meta VALUES('owner_principal_id', ?1)", &[owner])
-    })
-    .unwrap();
-    assert_eq!(scalar(&j, VERSION), Cell::Text("2".into()));
-    j
+const TABLES: &str = "SELECT m.name, group_concat('\"' || p.name || '\"') FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type='table' GROUP BY m.name";
+const LATER: &str = "2999-01-01T00:00:00.000000000Z";
+
+fn raw(f: &Fixture) -> Connection {
+    let path = f.directory.join("journal.db");
+    f.cipher.open(&path, f.key.as_ref(), false).unwrap()
+}
+
+/// A copy of the journal main wrote at c252deb4 (contract v1, format 2, synthetic
+/// key 0x42..): one committed CANARY observation. Expiry is pinned so it never ages out.
+fn format_2() -> (Fixture, Connection) {
+    let mut f = Fixture::new();
+    f.key = Zeroizing::new([0x42; 32]);
+    fs::create_dir(&f.directory).unwrap();
+    let frozen = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/journal-format2-passphrase.db"
+    );
+    fs::copy(frozen, f.directory.join("journal.db")).unwrap();
+    File::create(f.directory.join("writer.lock")).unwrap();
+    let db = raw(&f);
+    for sql in [
+        "UPDATE observation_expiry SET expires_at_utc=?1",
+        "UPDATE observation_payloads SET expires_at_utc=?1",
+        "UPDATE coverage_gaps SET wall_start_utc=?1, wall_end_utc=?1",
+    ] {
+        db.execute(sql, &[Param::Text(LATER)]).unwrap();
+    }
+    assert_eq!(db.scalar(VERSION, &[]).unwrap(), Cell::Text("2".into()));
+    (f, db)
+}
+
+/// Every row of every table over its format-2 columns, with rowids where they exist.
+fn snapshot(db: &Connection, tables: &[Vec<Cell>]) -> Vec<Vec<Vec<Cell>>> {
+    let rows = |table: &[Cell]| {
+        let [Cell::Text(name), Cell::Text(columns)] = table else {
+            panic!("table shape")
+        };
+        let select = |rowid| {
+            db.query(
+                &format!("SELECT {rowid}{columns} FROM \"{name}\" ORDER BY 1"),
+                &[],
+            )
+        };
+        let mut rows = select("rowid, ").or_else(|_| select("")).unwrap();
+        rows.retain(|row| !row.contains(&Cell::Text("schema_version".into())));
+        rows
+    };
+    tables.iter().map(|table| rows(table)).collect()
+}
+
+fn files(directory: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    let entries = fs::read_dir(directory).unwrap().map(Result::unwrap);
+    entries
+        .map(|e| (e.file_name(), fs::read(e.path()).unwrap()))
+        .collect()
 }
 
 #[test]
@@ -78,25 +114,44 @@ fn agent_text_commits_without_os_permission_and_reads_back_as_agent() {
 }
 
 #[test]
-fn format_2_journal_migrates_once_and_stays_readable() {
-    let f = Fixture::new();
-    let mut j = format_2(&f);
-    let s = submitted(&j, CANARY, "personal", DATE, false);
-    register(&mut j, &s);
-    let (observation, _) = commit(&mut j, s);
-    let legacy =
-        format!("INSERT INTO coverage_gaps VALUES('legacy','d1','{DATE}','{DATE}','paused','all')");
-    j.db.execute(&legacy, &[]).unwrap();
-    let latest = j.latest_source(&workspace()).unwrap();
-    drop(j);
+fn format_2_journal_migrates_every_row_and_rowid_once() {
+    let (f, db) = format_2();
+    let source = |id: &str, kind: &str| {
+        format!(
+            "INSERT INTO sources VALUES('00000000-0000-4000-8000-0000000000{id}','personal','{kind}','{{}}')"
+        )
+    };
+    let gap = format!(
+        "INSERT INTO coverage_gaps VALUES('legacy','d1','{LATER}','{LATER}','paused','all')"
+    );
+    let deleted = "DELETE FROM sources WHERE source_id LIKE '%0011'".to_string();
+    for sql in [
+        source("99", "native"),
+        source("11", "browser"),
+        source("55", "editor"),
+        deleted,
+        gap,
+    ] {
+        db.execute(&sql, &[]).unwrap();
+    }
+    let tables = db.query(TABLES, &[]).unwrap();
+    let before = snapshot(&db, &tables);
+    assert_eq!(before.iter().filter(|rows| rows.is_empty()).count(), 0);
+    drop(db);
 
     let mut j = f.reopen();
     assert_eq!(scalar(&j, VERSION), Cell::Text("3".into()));
-    let rows = j.timeline(&workspace(), 10).unwrap();
-    assert_eq!(rows[0].envelope["observation_id"], observation);
+    assert_eq!(snapshot(&j.db, &tables), before);
+    let latest = j.latest_source(&workspace()).unwrap().unwrap();
+    assert_eq!(latest.as_str(), "00000000-0000-4000-8000-000000000055");
     assert_eq!(j.search(&workspace(), CANARY, 10).unwrap().len(), 1);
-    assert_eq!(j.latest_source(&workspace()).unwrap(), latest);
-    assert_eq!(scalar(&j, "SELECT feeder FROM coverage_gaps"), Cell::Null);
+    assert_eq!(
+        scalar(
+            &j,
+            "SELECT count(*) FROM coverage_gaps WHERE feeder IS NOT NULL"
+        ),
+        Cell::Integer(0)
+    );
     let fresh = Fixture::new();
     let fresh = fresh.create();
     for table in ["sources", "coverage_gaps"] {
@@ -109,42 +164,49 @@ fn format_2_journal_migrates_once_and_stays_readable() {
     let orphan = "INSERT INTO sources VALUES('orphan','nowhere','agent','{}')";
     assert!(j.db.execute(orphan, &[]).is_err());
     let gap = |feeder: &str| {
-        j.db.execute(&format!("INSERT INTO coverage_gaps VALUES('{feeder}','d1','{DATE}','{DATE}','adapter_unavailable','all','{feeder}')"), &[])
+        j.db.execute(&format!("INSERT INTO coverage_gaps VALUES('{feeder}','d1','{LATER}','{LATER}','adapter_unavailable','all','{feeder}')"), &[])
     };
     gap("git").unwrap();
     assert!(gap("shell").is_err());
     j.register_source(&agents(), &agent_source(), &approved("note"))
         .unwrap();
     let dump = "SELECT group_concat(sql, ';') FROM sqlite_master";
-    let schema = scalar(&j, dump);
+    let (schema, rows) = (scalar(&j, dump), snapshot(&j.db, &tables));
     drop(j);
 
     let j = f.reopen();
     assert_eq!(scalar(&j, VERSION), Cell::Text("3".into()));
-    assert_eq!(scalar(&j, dump), schema);
-    assert_eq!((count(&j, "observations"), count(&j, "sources")), (1, 2));
-    assert_eq!(count(&j, "coverage_gaps"), 2);
+    assert_eq!((scalar(&j, dump), snapshot(&j.db, &tables)), (schema, rows));
 }
 
 #[test]
 fn failed_migration_rolls_back_and_unknown_versions_fail_closed() {
-    let f = Fixture::new();
-    let j = format_2(&f);
-    j.db.execute("CREATE TABLE sources_v3(id INTEGER) STRICT", &[])
-        .unwrap();
-    drop(j);
-    assert!(Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false).is_err());
-    let db = f.directory.join("journal.db");
-    let db = f.cipher.open(&db, f.key.as_ref(), false).unwrap();
+    let (f, db) = format_2();
+    db.execute("PRAGMA foreign_keys=OFF", &[]).unwrap();
+    db.execute(
+        "INSERT INTO sources VALUES('orphan','nowhere','native','{}')",
+        &[],
+    )
+    .unwrap();
+    db.execute("PRAGMA foreign_keys=ON", &[]).unwrap();
+    let tables = db.query(TABLES, &[]).unwrap();
+    let before = snapshot(&db, &tables);
+    // The rebuild copies the orphan; only foreign_key_check refuses it.
+    assert_eq!(migrate_3(&db), Err("journal_migration_failed".into()));
+    assert_eq!(
+        db.scalar("PRAGMA foreign_keys", &[]).unwrap(),
+        Cell::Integer(1)
+    );
     assert_eq!(db.scalar(VERSION, &[]).unwrap(), Cell::Text("2".into()));
-    db.execute("DROP TABLE sources_v3", &[]).unwrap();
+    assert_eq!(snapshot(&db, &tables), before);
     drop(db);
-    assert_eq!(scalar(&f.reopen(), VERSION), Cell::Text("3".into()));
+    let opened = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    assert!(matches!(opened, Err(e) if e == "journal_migration_failed"));
+    assert_eq!(snapshot(&raw(&f), &tables), before);
 
-    let f = Fixture::new();
-    let j = format_2(&f);
-    j.db.execute("DROP TABLE journal_maintenance", &[]).unwrap();
-    drop(j);
+    let (f, db) = format_2();
+    db.execute("DROP TABLE journal_maintenance", &[]).unwrap();
+    drop(db);
     let mut stores = vec![(f, "contract-only")];
     for version in ["1", "4", "02", ""] {
         let f = Fixture::new();
@@ -153,9 +215,9 @@ fn failed_migration_rolls_back_and_unknown_versions_fail_closed() {
         stores.push((f, version));
     }
     for (f, version) in &stores {
-        let before = fs::read(f.directory.join("journal.db")).unwrap();
+        let before = files(&f.directory);
         let opened = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
         assert!(opened.is_err(), "{version}");
-        assert!(before == fs::read(f.directory.join("journal.db")).unwrap());
+        assert!(before == files(&f.directory), "{version}");
     }
 }

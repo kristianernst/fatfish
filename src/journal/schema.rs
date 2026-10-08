@@ -128,6 +128,9 @@ fn validate(
             image_geometry(representation, kind)?;
         }
     }
+    if kind == "agent" && present.contains("image") {
+        return Err("agent_text_only");
+    }
     for modality in ["text", "image"] {
         if (value["modality_status"][modality] == "available") != present.contains(modality) {
             return Err("modality_status_mismatch");
@@ -422,6 +425,9 @@ pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static st
         || submission.encoding != TEXT_ENCODING
         || (submission.projection_version != TEXT_PROJECTION
             && submission.projection_version != AX_TEXT_PROJECTION)
+        // AX text is live native capture; an agent feeder never carries that provenance.
+        || (submission.projection_version == AX_TEXT_PROJECTION
+            && matches!(submission.identity, SourceIdentity::Agent { .. }))
     {
         return Err("runtime_projection_unsupported");
     }

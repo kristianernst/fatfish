@@ -877,6 +877,30 @@
       ]
     }
   },
+  "if": {
+    "properties": {
+      "source": {
+        "properties": {
+          "kind": {
+            "const": "agent"
+          }
+        }
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "representations": {
+        "items": {
+          "properties": {
+            "kind": {
+              "const": "text"
+            }
+          }
+        }
+      }
+    }
+  },
   "required": [
     "schema_version",
     "observation_id",
