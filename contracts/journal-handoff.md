@@ -230,9 +230,13 @@ left after the copy would fall below the writer's 2 GiB reserve, the upgrade is 
 old key form and format.
 
 - **Expiry.** The copy is kept for 7 days from the completed upgrade, judged by the file's
-  mtime, and is never expired while an upgrade is still pending. `forget` still deletes it
-  immediately. Items in the copy can therefore outlive their own expiry by up to 7 days
-  after the upgrade completes, and for as long as an upgrade stays stuck.
+  mtime, and that rule never expires it while an upgrade is still pending. But whenever
+  `expire` deletes any records it deletes the copy first, by the same durable removal and
+  failing closed as in forget, so expired items never outlive their expiry in the copy; a
+  leftover `journal.upgrade-pending` at the current format does not keep it. `expire` runs
+  only on an open journal, whose store is already at the current format, so no upgrade is
+  genuinely mid-flight there. An upgrade that finds rows already past their expiry therefore
+  loses its copy on the open that completes it, when that open's expire deletes them.
 - **Forget.** A `forget` that matches anything (a stored row or a pending submission)
   deletes the copy before it deletes rows, and fails with
   `journal_pre_upgrade_copy_not_removed`, deleting nothing, if the copy cannot be removed.

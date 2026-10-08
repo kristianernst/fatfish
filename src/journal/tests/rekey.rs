@@ -107,6 +107,7 @@ fn legacy_journal(f: &Fixture, rows: i64) -> (Cell, std::time::Duration) {
     let s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
     commit(&mut j, s);
+    never_expire(&j.db);
     j.db.execute("CREATE TABLE filler(b BLOB NOT NULL)", &[])
         .unwrap();
     j.db.execute(
@@ -157,6 +158,18 @@ fn scalar(db: &Connection, sql: &str) -> Cell {
 const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'";
 
 /// The frozen store main wrote, under its synthetic key.
+/// Expire drops the copy whenever it deletes records, so fixtures that test the copy itself
+/// keep their rows past any test clock.
+fn never_expire(db: &Connection) {
+    for table in ["observation_expiry", "observation_payloads"] {
+        db.execute(
+            &format!("UPDATE {table} SET expires_at_utc='2099-01-01T00:00:00.000000000Z'"),
+            &[],
+        )
+        .unwrap();
+    }
+}
+
 fn main_fixture() -> Fixture {
     let mut f = Fixture::new();
     f.key = Zeroizing::new(FIXTURE_KEY);
@@ -170,6 +183,11 @@ fn main_fixture() -> Fixture {
     )
     .unwrap();
     File::create(f.directory.join("writer.lock")).unwrap();
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    never_expire(&db);
+    drop(db);
     f
 }
 
@@ -903,4 +921,59 @@ fn raw_key_opens_skip_kdf_stretching() {
         fastest * 5 < stretched,
         "raw {fastest:?} vs passphrase {stretched:?}"
     );
+}
+
+#[test]
+fn expiry_that_deletes_records_drops_the_copy() {
+    // A stuck upgrade marker at the current format does not keep the copy here. A genuine
+    // mid-upgrade (store below the current format) never reaches expire: open upgrades first.
+    for stuck in [false, true] {
+        let f = Fixture::new();
+        legacy_journal(&f, 0);
+        let mut j = f.reopen();
+        let original = fs::read(copy(&f)).unwrap();
+        for table in ["observation_expiry", "observation_payloads"] {
+            j.db.execute(
+                &format!("UPDATE {table} SET expires_at_utc='2026-11-02T00:00:00.000000000Z'"),
+                &[],
+            )
+            .unwrap();
+        }
+        // The copy is a day old when the records expire, well inside its 7 days.
+        let written = OffsetDateTime::parse("2026-11-01T00:00:00Z", &Rfc3339).unwrap();
+        File::options()
+            .write(true)
+            .open(copy(&f))
+            .unwrap()
+            .set_modified(written.into())
+            .unwrap();
+        if stuck {
+            File::create(f.directory.join("journal.upgrade-pending")).unwrap();
+        }
+        // Nothing due: the copy keeps its own expiry.
+        j.expire("2026-11-01T23:59:59Z").unwrap();
+        assert_eq!(fs::read(copy(&f)).unwrap(), original, "stuck={stuck}");
+        j.expire("2026-11-02T00:00:00Z").unwrap();
+        assert!(!copy(&f).exists(), "stuck={stuck}");
+        assert_eq!(count(&j, "observations"), 0);
+    }
+    // The copy goes first: if it cannot be removed, expire deletes nothing and fails.
+    let f = Fixture::new();
+    legacy_journal(&f, 0);
+    let mut j = f.reopen();
+    j.db.execute(
+        "UPDATE observation_expiry SET expires_at_utc='2026-11-02T00:00:00.000000000Z'",
+        &[],
+    )
+    .unwrap();
+    fs::remove_file(copy(&f)).unwrap();
+    fs::create_dir(copy(&f)).unwrap();
+    assert_eq!(
+        j.expire("2026-11-02T00:00:00Z"),
+        Err("journal_pre_upgrade_copy_not_removed".into())
+    );
+    assert_eq!(count(&j, "observations"), 1);
+    fs::remove_dir(copy(&f)).unwrap();
+    j.expire("2026-11-02T00:00:00Z").unwrap();
+    assert_eq!(count(&j, "observations"), 0);
 }

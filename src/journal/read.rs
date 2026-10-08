@@ -230,8 +230,12 @@ impl Journal {
     fn expire_inner(&mut self, now: &str) -> Result<(), String> {
         let now = canonical(now)?;
         let gaps_before = expiry(&now, -7)?;
-        let due=self.db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?2)",&[Param::Text(&now),Param::Text(&gaps_before)])?;
-        if due == Cell::Integer(0) {
+        let records=self.db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",&[Param::Text(&now)])? != Cell::Integer(0);
+        let gaps = self.db.scalar(
+            "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
+            &[Param::Text(&gaps_before)],
+        )? != Cell::Integer(0);
+        if !records && !gaps {
             if self.db.scalar(
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
                 &[],
@@ -240,6 +244,13 @@ impl Journal {
                 self.checkpoint()?;
             }
             return Ok(());
+        }
+        // Expired records must not live on in the pre-upgrade copy: it goes first, as in forget,
+        // so a copy that cannot be removed deletes nothing and the next expire retries both. The
+        // journal is open, so its store is at the current format and no upgrade is genuinely
+        // mid-flight; a leftover upgrade marker does not keep the copy here.
+        if records {
+            drop_pre_upgrade_copy(&self.directory, None)?;
         }
         transaction(&self.db, || {
             self.db.execute(
