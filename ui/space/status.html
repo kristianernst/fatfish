@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Status</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="panel.css">
+    <link rel="stylesheet" href="row.css">
+    <link rel="stylesheet" href="section-label.css">
+    <link rel="stylesheet" href="icon-button.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+            color: var(--color-text-primary);
+            font-family: Inter, sans-serif;
+        }
+
+        .status-plate {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            gap: var(--space-4);
+            width: 1248px;
+            margin: 24px;
+        }
+
+        .status-note {
+            width: 100%;
+            margin: 0;
+            color: var(--color-text-tertiary);
+            font-size: var(--type-info-quiet-size);
+            line-height: var(--type-info-quiet-leading);
+        }
+
+        .status-cell {
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-2);
+        }
+
+        .status-cell .status-note {
+            width: 400px;
+        }
+
+        .status-panel {
+            width: 400px;
+        }
+
+        .status-panel > * {
+            flex: none;
+        }
+
+        .status-header {
+            display: flex;
+            align-items: center;
+            gap: var(--space-2);
+            padding-bottom: var(--space-2);
+        }
+
+        .status-header .section-label {
+            flex: 1 0 0;
+            width: auto;
+            min-width: 0;
+        }
+
+        .row-meta.is-live {
+            color: var(--color-status-live);
+        }
+
+        .row.is-gap .row-mark {
+            border-color: var(--color-border-strong);
+        }
+
+        .row.is-gap .row-secondary,
+        .row.is-gap .row-meta {
+            color: var(--color-text-primary);
+        }
+    </style>
+</head>
+<body>
+    <main class="status-plate" id="status-plate">
+        <p class="status-note">fatfish status, rendered from the BRA-188 status fixtures in fixtures/. Serve this folder over HTTP to view it, for example python3 -m http.server.</p>
+    </main>
+    <script>
+        const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "not-initialized", "journal-missing", "broken-key"];
+        const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        const ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
+        const STORED = "Stored on this device, encrypted";
+        // BRA-183 v1.2 status contract, broken and not-set-up text.
+        const ERRORS = {
+            not_initialized: ["Not set up on this device. Run fatfish init to start"],
+            journal_missing: ["Key found but no journal", "Expected the journal at ~/.local/share/fatfish/agents/"],
+            key_permissions_too_open: ["Key file is readable by others"],
+        };
+        // BRA-188 has no recent fixture, so these are the BRA-183 v1.2 part 3 panel examples.
+        const RECENT = [
+            { icon: "git", title: "Release notes branch", detail: "42 events, git + note", meta: "4m", chevron: true },
+            { icon: "notes", title: "Release checklist", detail: "3 notes", meta: "1h", chevron: true },
+        ];
+        const NOTHING_YET = { icon: "more-muted", title: "Nothing captured yet", detail: "Connect git to start", muted: true };
+
+        // Fixture times carry the local offset, so read the wall clock straight from the string.
+        const when = (t, now) => t.slice(0, 10) === now.slice(0, 10) ? t.slice(11, 16) : `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
+
+        const label = text => `<div class="section-label"><p class="section-label-label">${text}</p></div>`;
+
+        const header = (title, captions, more) => `
+            <div class="status-header">
+                <div class="section-label">
+                    <p class="section-label-label">${title}</p>
+                    <p class="section-label-caption">${captions.join("<br>")}</p>
+                </div>
+                ${more ? `<button type="button" class="icon-button is-quiet" aria-label="More"><img class="icon-button-glyph" src="icons/more.svg" width="20" height="20" alt=""></button>` : ""}
+            </div>`;
+
+        const row = r => `
+            <button type="button" class="row${r.gap ? " is-gap" : ""}"${r.muted ? " disabled" : ""}>
+                <span class="row-mark"><img src="icons/${r.icon}.svg" alt=""></span>
+                <span class="row-text">
+                    <span class="row-title">${r.title}</span>
+                    <span class="row-secondary">${r.detail}</span>
+                </span>
+                ${r.meta ? `<span class="row-meta${r.live ? " is-live" : ""}">${r.meta}</span>` : ""}
+                ${r.chevron ? `<span class="row-chevron" aria-hidden="true"><img class="chevron-rest" src="icons/chevron-muted.svg" alt=""><img class="chevron-hover" src="icons/chevron.svg" alt=""></span>` : ""}
+            </button>`;
+
+        function sourceRow(s, now) {
+            const r = { icon: ICONS[s.id], title: s.label };
+            if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
+            if (s.state === "idle") return { ...r, detail: s.detail, meta: `Idle, last event ${when(s.last_event_at, now)}` };
+            if (s.state === "failed") return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
+            if (s.state === "not_connected") return { ...r, detail: "Not connected", chevron: true };
+            return { ...r, detail: s.state === "parked" ? "Parked" : "Not installed", muted: true };
+        }
+
+        function journalRow(st) {
+            const now = st.generated_at;
+            if (st.continuity === "healthy") {
+                return { icon: "folder", title: "Journal", detail: `Continuous since ${when(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true };
+            }
+            const failed = st.gap.reason === "adapter_unavailable" && st.gap.feeder ? `, ${st.gap.feeder} feeder failed` : "";
+            return { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}${failed}`, meta: "Gap", gap: true };
+        }
+
+        function panels(st) {
+            if (st.ok === false) return [header("fatfish", ERRORS[st.code], true)];
+            const rows = st.sources.map(s => sourceRow(s, st.generated_at));
+            const sources = rows.filter(r => !r.muted).map(row).join("");
+            const notSetUp = label("Not set up") + rows.filter(r => r.muted).map(row).join("");
+            if (st.continuity === null) {
+                return [header("fatfish", [STORED, "Capture is off until you connect a source"], true)
+                    + label("Recent sessions") + row(NOTHING_YET) + label("Sources") + sources + notSetUp];
+            }
+            const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, st.generated_at))).join("");
+            const overview = header("fatfish", [STORED], true) + row(journalRow(st)) + failed + label("Recent sessions") + RECENT.map(row).join("");
+            if (st.continuity === "gap") return [overview];
+            return [overview, header("Sources", ["Pluggable, and kept on this device"], false) + sources + notSetUp];
+        }
+
+        Promise.all(STATES.map(s => fetch(`fixtures/status-${s}.json`).then(r => r.json()))).then(all => {
+            document.getElementById("status-plate").insertAdjacentHTML("beforeend", all.map((st, i) => panels(st).map((p, j) => `
+                <div class="status-cell">
+                    <section class="panel status-panel" id="status-${STATES[i]}${j ? "-sources" : ""}" aria-label="${STATES[i]}">${p}</section>
+                    <p class="status-note">status-${STATES[i]}.json</p>
+                </div>`).join("")).join(""));
+        });
+    </script>
+</body>
+</html>
