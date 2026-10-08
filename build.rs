@@ -35,8 +35,16 @@ fn main() {
         panic!("BLOCKED: vendored SQLCipher sha256 {digest} does not match the pin");
     }
     println!("cargo:rustc-env=FATFISH_SQLCIPHER_AMALGAMATION_SHA256={AMALGAMATION_SHA256}");
+    // An unoptimised Cargo profile (dev/test, OPT_LEVEL=0) compiles SQLCipher at
+    // -O0 to keep cold builds short (BRA-179). Every other profile, including
+    // release (OPT_LEVEL=3), keeps exactly the previous -O2.
+    let level = if std::env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        0
+    } else {
+        2
+    };
     let mut build = cc::Build::new();
-    build.file(AMALGAMATION).opt_level(2).warnings(false);
+    build.file(AMALGAMATION).opt_level(level).warnings(false);
     for (name, value) in DEFINES {
         build.define(name, *value);
     }
