@@ -1,0 +1,21 @@
+fatfish
+Stored on this device, encrypted
+
+Journal                                                  Healthy
+  Continuous since Oct 1, no gaps
+
+Sources
+Git                                                         Live
+  3 repos
+Notes                                                       Live
+  This device
+
+Not set up
+Shell
+  Parked
+Agent transcripts
+  Parked
+Editor extension
+  Not installed
+Browser extension
+  Not installed

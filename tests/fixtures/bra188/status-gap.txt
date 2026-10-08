@@ -1,0 +1,21 @@
+fatfish
+Stored on this device, encrypted
+
+Journal                                                      Gap
+  Gap since 09:40, git feeder failed
+
+Sources
+Git
+  Failed at 09:40
+Notes                                                       Live
+  This device
+
+Not set up
+Shell
+  Parked
+Agent transcripts
+  Parked
+Editor extension
+  Not installed
+Browser extension
+  Not installed

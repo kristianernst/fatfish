@@ -234,8 +234,8 @@ re-stamp the copy a second time. The store is already at the current format by t
 re-stamp fails the open still succeeds and the marker stays, so the next open retries it. A
 marker that can never be unlinked would keep the copy re-stamped on every open, so it never
 expires on its own and a later upgrade keeps it unless that upgrade's expiry deletes rows
-(records or gaps): the journal reports it as `upgrade_marker_stuck` in `Journal::inspect`, and `fatfish status` (PR3b) must
-surface it. It counts toward the store quota while it exists. If the free space
+(records or gaps): the journal reports it as `upgrade_marker_stuck` in `Journal::inspect`, and `fatfish status` shows it
+(an `Upgrade marker stuck` row, and `"upgrade_marker_stuck":true` in its JSON). It counts toward the store quota while it exists. If the free space
 left after the copy would fall below the writer's 2 GiB reserve, the upgrade is refused with
 `journal_upgrade_needs_space` (exit 2) before anything is written; the store stays at its
 old key form and format.

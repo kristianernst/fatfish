@@ -4,6 +4,7 @@ use crate::runtime::sink::Item;
 use crate::storage::VerifiedCipher;
 use crate::storage::host::{TempDir, random_uuid};
 use std::os::unix::fs::{PermissionsExt, symlink};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// 2026-10-01T00:00:00Z in Unix nanoseconds.
 const OCT_1: u64 = 1_790_812_800_000_000_000;
@@ -17,12 +18,20 @@ struct Home {
 
 impl Home {
     fn new() -> Self {
+        Self::at(OCT_1)
+    }
+    /// The clock starts at `wall_ns`.
+    fn at(wall_ns: u64) -> Self {
         let dir = std::env::temp_dir().join(format!("fatfish-engine-{}", random_uuid().unwrap()));
         Self {
             paths: Paths::under(&dir).unwrap(),
             _dir: TempDir(dir),
-            clock: Rc::new(ManualClock::new(OCT_1)),
+            clock: Rc::new(ManualClock::new(wall_ns)),
         }
+    }
+    /// Moves the clock forward to an RFC 3339 time.
+    fn set(&self, at: &str) {
+        self.clock.advance(unix_ns(at) - self.clock.wall_ns());
     }
     fn clock(&self) -> Rc<dyn WallClock> {
         self.clock.clone()
@@ -676,4 +685,305 @@ fn a_refused_field_is_named() {
     );
     assert_eq!(note.err().unwrap().field, Some(("locator", Issue::TooLong)));
     assert_eq!(long(r#""ref":7"#), Reject::from("invalid_json"));
+}
+
+fn unix_ns(at: &str) -> u64 {
+    let at = OffsetDateTime::parse(at, &Rfc3339).unwrap();
+    u64::try_from(at.unix_timestamp_nanos()).unwrap()
+}
+
+fn bra188(name: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bra188/");
+    fs::read_to_string(format!("{path}{name}")).unwrap()
+}
+
+/// BRA-188's corpus, each line ingested at its captured_at; the clock ends at frozen_now,
+/// 2026-10-08T09:30:00+02:00.
+fn corpus() -> (Home, Engine) {
+    let captured = bra188("corpus.captured_at.txt");
+    let times: Vec<&str> = captured.lines().collect();
+    let home = Home::at(unix_ns(times[0]));
+    let mut engine = home.init();
+    for (line, at) in bra188("corpus.jsonl").lines().zip(&times) {
+        home.set(at);
+        let results = engine.ingest(line.as_bytes()).unwrap();
+        assert!(matches!(results[..], [Status::Ok(_)]), "{line}");
+    }
+    assert_eq!(times.len(), 249);
+    home.set("2026-10-08T07:30:00Z");
+    (home, engine)
+}
+
+fn brief(since: Option<&str>, budget: usize) -> Brief {
+    Brief {
+        budget,
+        since: since.map(str::to_owned),
+        ..Brief::default()
+    }
+}
+
+/// BRA-188's context goldens. The journal stores one FTS row per distinct text (payload
+/// dedupe), so bm25 scores five of them differently from Ive's generator, which indexed every
+/// corpus line: those five swap lines. Their engine order is in tests/fixtures/bra187 (the
+/// generator rerun on a deduped index gives the same bytes), and each is a line permutation
+/// of its BRA-188 golden, byte for byte.
+#[test]
+fn context_matches_the_bra188_goldens() {
+    let (_home, engine) = corpus();
+    let fix = "fix auth token refresh test";
+    let release = "release notes v0.4";
+    let pickup = "handoff wip context";
+    for (file, terms, since, budget, swapped) in [
+        ("context-fix-200.md", fix, None, 200, false),
+        ("context-fix-800.md", fix, None, 800, true),
+        ("context-fix-4000.md", fix, None, 4000, true),
+        ("context-release-200.md", release, None, 200, true),
+        ("context-release-800.md", release, None, 800, true),
+        ("context-release-4000.md", release, None, 4000, true),
+        ("context-pickup-200.md", pickup, Some("1d"), 200, false),
+        ("context-pickup-800.md", pickup, Some("1d"), 800, false),
+        ("context-pickup-4000.md", pickup, Some("1d"), 4000, false),
+        ("context-recent-800.md", "", Some("1d"), 800, false),
+        (
+            "context-empty-800.md",
+            "deploy kubernetes",
+            None,
+            800,
+            false,
+        ),
+    ] {
+        let brief = engine.context(terms, &brief(since, budget)).unwrap();
+        let golden = bra188(file);
+        if swapped {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bra187/");
+            let ours = fs::read_to_string(format!("{path}{file}")).unwrap();
+            assert_eq!(brief, ours, "{file}");
+            assert_ne!(brief, golden, "{file}: no longer swapped");
+            let lines = |text: &str| {
+                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                lines.sort();
+                lines
+            };
+            assert_eq!(lines(&brief), lines(&golden), "{file}");
+            assert_eq!(brief.len(), golden.len(), "{file}");
+        } else {
+            assert_eq!(brief, golden, "{file}");
+        }
+        assert!(brief.len() <= budget * 4, "{file}");
+    }
+}
+
+/// An engine whose clock starts at `at`, with nothing stored.
+fn home_at(at: &str) -> (Home, Engine) {
+    let home = Home::at(unix_ns(at));
+    let engine = home.init();
+    (home, engine)
+}
+
+fn ingest_at(home: &Home, engine: &mut Engine, at: &str, line: &str) {
+    home.set(at);
+    let results = engine.ingest(line.as_bytes()).unwrap();
+    assert!(matches!(results[..], [Status::Ok(_)]), "{line}");
+}
+
+fn git(text: &str, sha: &str, repo: &str) -> String {
+    format!(r#"{{"v":1,"feeder":"git","text":"{text}","ref":"{sha}","locator":"{repo}"}}"#)
+}
+
+fn note(text: &str) -> String {
+    format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#)
+}
+
+/// One source as the status tests compare it: feeder, state, locators, last event, failure.
+type Row<'a> = (Feeder, &'static str, u64, Option<&'a str>, Option<&'a str>);
+
+fn sources(health: &Health) -> Vec<Row<'_>> {
+    let state = |s: &State| match s {
+        State::Live => "live",
+        State::Idle => "idle",
+        State::Failed => "failed",
+        State::NotConnected => "not_connected",
+    };
+    health
+        .sources
+        .iter()
+        .map(|s| {
+            let (last, failed) = (s.last_event_at.as_deref(), s.failed_at.as_deref());
+            (s.feeder, state(&s.state), s.locators, last, failed)
+        })
+        .collect()
+}
+
+/// BRA-188 status-healthy: created Oct 1 09:12 local, no gaps, git last at 14:56 across 3
+/// repos, note last at 14:00; now 15:00 (all +02:00).
+#[test]
+fn status_healthy() {
+    let (home, mut engine) = home_at("2026-10-01T07:12:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-01T07:12:00Z",
+        &git("First", "a000001", "fatfish"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T11:00:00Z",
+        &git("Second", "a000002", "site"),
+    );
+    ingest_at(&home, &mut engine, "2026-10-08T12:00:00Z", &note("Handoff"));
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T12:56:00Z",
+        &git("Third", "a000003", "infra"),
+    );
+    home.set("2026-10-08T13:00:00Z");
+    let health = engine.status().unwrap();
+    assert_eq!(health.generated_at, "2026-10-08T13:00:00Z");
+    let Continuity::Healthy { since } = &health.continuity else {
+        panic!("not healthy")
+    };
+    assert_eq!(since, "2026-10-01T07:12:00Z");
+    assert_eq!(
+        sources(&health),
+        [
+            (Feeder::Git, "live", 3, Some("2026-10-08T12:56:00Z"), None),
+            (Feeder::Note, "live", 0, Some("2026-10-08T12:00:00Z"), None),
+        ]
+    );
+    assert!(!health.upgrade_marker_stuck);
+    // 24 hours after its last event a source is still live; a second later it is idle.
+    home.set("2026-10-09T12:00:00Z");
+    assert_eq!(sources(&engine.status().unwrap())[1].1, "live");
+    home.set("2026-10-09T12:00:01Z");
+    assert_eq!(sources(&engine.status().unwrap())[1].1, "idle");
+}
+
+/// BRA-188 status-gap and status-gap-no-feeder: git last at 09:38, note at 08:50, a gap
+/// record at 09:40; now 10:05 (+02:00).
+#[test]
+fn status_gap_with_and_without_a_feeder() {
+    for feeder in [Some("git"), None] {
+        let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
+        ingest_at(
+            &home,
+            &mut engine,
+            "2026-10-08T06:00:00Z",
+            &git("A", "b000001", "fatfish"),
+        );
+        ingest_at(
+            &home,
+            &mut engine,
+            "2026-10-08T06:10:00Z",
+            &git("B", "b000002", "site"),
+        );
+        ingest_at(&home, &mut engine, "2026-10-08T06:50:00Z", &note("Handoff"));
+        ingest_at(
+            &home,
+            &mut engine,
+            "2026-10-08T07:38:00Z",
+            &git("C", "b000003", "infra"),
+        );
+        let id = "00000000-0000-4000-8000-000000000042";
+        let at = "2026-10-08T07:40:00Z";
+        let journal = engine.runtime.sink();
+        journal.insert_gap(id, at, "adapter_unavailable", feeder);
+        home.set("2026-10-08T08:05:00Z");
+        let health = engine.status().unwrap();
+        let Continuity::Gap(gap) = &health.continuity else {
+            panic!("no gap")
+        };
+        let named = feeder.map(|_| Feeder::Git);
+        assert_eq!(
+            (
+                gap.gap_id.as_str(),
+                gap.since.as_str(),
+                gap.feeder,
+                gap.reason.as_str()
+            ),
+            (id, at, named, "adapter_unavailable")
+        );
+        let (git_state, failed) = match feeder {
+            Some(_) => ("failed", Some(at)),
+            None => ("live", None),
+        };
+        assert_eq!(
+            sources(&health),
+            [
+                (
+                    Feeder::Git,
+                    git_state,
+                    3,
+                    Some("2026-10-08T07:38:00Z"),
+                    failed
+                ),
+                (Feeder::Note, "live", 0, Some("2026-10-08T06:50:00Z"), None),
+            ]
+        );
+        // A commit from the gap's feeder after it (any feeder, when it names none) closes it:
+        // continuous since the gap.
+        ingest_at(
+            &home,
+            &mut engine,
+            "2026-10-08T08:10:00Z",
+            &git("D", "b000004", "site"),
+        );
+        let health = engine.status().unwrap();
+        let Continuity::Healthy { since } = &health.continuity else {
+            panic!("still a gap")
+        };
+        assert_eq!(since, at);
+        assert_eq!(sources(&health)[0].1, "live");
+    }
+}
+
+/// A gap opened by a note feeder stays open while only git commits; a pause is never a gap.
+#[test]
+fn status_gap_rules() {
+    let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
+    ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("Handoff"));
+    let journal = engine.runtime.sink();
+    journal.insert_gap("g1", "2026-10-08T06:30:00Z", "paused", None);
+    home.set("2026-10-08T07:00:00Z");
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Healthy { .. }
+    ));
+    let journal = engine.runtime.sink();
+    journal.insert_gap("g2", "2026-10-08T07:00:00Z", "timeout", Some("note"));
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T07:10:00Z",
+        &git("A", "c000001", "fatfish"),
+    );
+    let health = engine.status().unwrap();
+    let Continuity::Gap(gap) = &health.continuity else {
+        panic!("no gap")
+    };
+    assert_eq!(
+        (gap.gap_id.as_str(), gap.feeder),
+        ("g2", Some(Feeder::Note))
+    );
+    assert_eq!(sources(&health)[1].1, "failed");
+    assert_eq!(sources(&health)[0].1, "live");
+}
+
+/// BRA-188 status-empty: set up, nothing stored. A stuck upgrade marker is surfaced.
+#[test]
+fn status_first_run_and_a_stuck_marker() {
+    let (home, engine) = home_at("2026-10-08T13:00:00Z");
+    let health = engine.status().unwrap();
+    assert!(matches!(health.continuity, Continuity::FirstRun));
+    assert_eq!(
+        sources(&health),
+        [
+            (Feeder::Git, "not_connected", 0, None, None),
+            (Feeder::Note, "not_connected", 0, None, None),
+        ]
+    );
+    assert!(!health.upgrade_marker_stuck);
+    fs::File::create(home.paths.journal.join("journal.upgrade-pending")).unwrap();
+    assert!(engine.status().unwrap().upgrade_marker_stuck);
 }

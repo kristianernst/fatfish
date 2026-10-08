@@ -2,12 +2,15 @@
 //! policy. Personal capture is unreachable from here: the workspace is a
 //! constant, and a store holding any other workspace is refused.
 
+mod context;
 mod ingest;
+mod status;
 #[cfg(test)]
 mod tests;
 
 pub use crate::runtime::sink::Issue;
 pub use ingest::{Line, Reject};
+pub use status::{Continuity, Gap, Health, Source, State};
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -182,6 +185,26 @@ pub struct Preview {
     pub pre_upgrade_copy: bool,
 }
 
+/// `fatfish context` options. Out-of-range budgets are `budget_invalid`.
+pub struct Brief {
+    /// Tokens, about bytes/4: 100 to 4000.
+    pub budget: usize,
+    /// `2h`, `1d` or an RFC 3339 time; with no terms, required.
+    pub since: Option<String>,
+    /// Empty means every feeder.
+    pub feeders: Vec<Feeder>,
+}
+
+impl Default for Brief {
+    fn default() -> Self {
+        Self {
+            budget: 800,
+            since: None,
+            feeders: Vec::new(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct Version {
     pub version: &'static str,
@@ -351,6 +374,46 @@ impl Engine {
                 .recent(&agents(), &filter, query.limit)?,
             query,
         )
+    }
+
+    /// A markdown brief for a task (BRA-185 v1.2): items matching any term,
+    /// best bm25 first, or with no terms the newest since `brief.since`,
+    /// packed to `brief.budget` x 4 bytes.
+    pub fn context(&self, terms: &str, brief: &Brief) -> Result<String, Error> {
+        if !(100..=4000).contains(&brief.budget) {
+            return Err(Error::of("budget_invalid"));
+        }
+        let words: Vec<&str> = terms.split_whitespace().collect();
+        if words.is_empty() && brief.since.is_none() {
+            return Err(Error::of("usage"));
+        }
+        let filter = Filter {
+            since: brief.since.as_deref().map(|s| self.since(s)).transpose()?,
+            feeders: brief.feeders.clone(),
+        };
+        let journal = self.runtime.sink();
+        let terms = (!words.is_empty()).then_some(terms);
+        let (records, more) = journal.context(&agents(), terms, &filter)?;
+        let fields: Vec<_> = records.iter().filter_map(fields).collect();
+        let items: Vec<_> = fields
+            .iter()
+            .map(|(feeder, reference, id, text)| context::Item {
+                feeder: *feeder,
+                reference: reference.as_deref(),
+                id,
+                text,
+            })
+            .collect();
+        let empty =
+            items.is_empty() && journal.recent(&agents(), &Filter::default(), 1)?.is_empty();
+        Ok(context::pack(
+            &words,
+            brief.since.as_deref(),
+            &items,
+            more,
+            empty,
+            brief.budget,
+        ))
     }
 
     /// Returns how many items and coverage gaps were forgotten. A forget that
@@ -561,6 +624,15 @@ fn scope(selector: &Selector) -> Forget {
 fn second(at: &str) -> Option<String> {
     let at = OffsetDateTime::parse(at, &Rfc3339).ok()?;
     at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok()
+}
+
+/// A record's feeder, ref, id and text; none when its text has expired.
+fn fields(record: &Record) -> Option<(Feeder, Option<String>, &str, &str)> {
+    let envelope = &record.envelope;
+    let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone()).ok()?;
+    let reference = envelope["item"]["ref"].as_str().map(str::to_owned);
+    let id = envelope["observation_id"].as_str()?;
+    Some((feeder, reference, id, record.text.as_ref()?.as_str()))
 }
 
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {

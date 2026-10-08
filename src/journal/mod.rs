@@ -287,6 +287,19 @@ impl Journal {
         }
     }
 
+    /// A one-point coverage gap, with the feeder the writer does not fill in yet.
+    #[cfg(test)]
+    pub(crate) fn insert_gap(&self, gap_id: &str, at: &str, reason: &str, feeder: Option<&str>) {
+        let sql = match feeder {
+            Some(_) => "INSERT INTO coverage_gaps VALUES(?1,'test',?2,?2,?3,'all',?4)",
+            None => "INSERT INTO coverage_gaps VALUES(?1,'test',?2,?2,?3,'all',NULL)",
+        };
+        let at = canonical(at).unwrap();
+        let mut params = vec![Param::Text(gap_id), Param::Text(&at), Param::Text(reason)];
+        params.extend(feeder.map(Param::Text));
+        self.db.execute(sql, &params).unwrap();
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_storage_fault(&mut self, point: &'static str) {
         self.fault = Some(Fault {
