@@ -177,7 +177,17 @@ impl Journal {
         &self,
         submission: &JournalSubmission,
     ) -> Result<Option<String>, String> {
-        let rows = self.db.query("SELECT observation_id FROM observations WHERE workspace_id=?1 AND source_id=?2 AND adapter_submission_id=?3", &[Param::Text(submission.workspace.as_str()),Param::Text(submission.source.as_str()),Param::Text(submission.id.as_str())])?;
+        self.observation_for(&submission.workspace, &submission.source, &submission.id)
+    }
+
+    /// The stored observation for a source's submission id, if any.
+    pub fn observation_for(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+        id: &SubmissionId,
+    ) -> Result<Option<String>, String> {
+        let rows = self.db.query("SELECT observation_id FROM observations WHERE workspace_id=?1 AND source_id=?2 AND adapter_submission_id=?3", &[Param::Text(workspace.as_str()),Param::Text(source.as_str()),Param::Text(id.as_str())])?;
         rows.first()
             .map(|row| text(&row[0]).map(str::to_owned))
             .transpose()

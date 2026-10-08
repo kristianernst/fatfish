@@ -340,8 +340,13 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
         self.capture_authorized_as(source, identity, None, acquire)
     }
 
+    /// Whether `id` was captured and has not reached a terminal outcome yet.
+    pub fn in_flight(&self, id: &SubmissionId) -> bool {
+        self.submissions.contains_key(id)
+    }
+
     /// [`Self::capture_authorized`] under the caller's id, so a re-sent item
-    /// dedupes in the sink. The id must not still be in flight.
+    /// dedupes in the sink. The id must not still be in flight ([`Self::in_flight`]).
     pub fn capture_authorized_as<F>(
         &mut self,
         source: &SourceId,
