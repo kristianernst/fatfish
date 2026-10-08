@@ -155,7 +155,7 @@
         }
 
         function panels(st) {
-            if (st.ok === false) return [header("fatfish", ERRORS[st.code] || [st.code], true, true)];
+            if (st.ok === false) return [header("fatfish", Object.hasOwn(ERRORS, st.code) ? ERRORS[st.code] : [st.code], true, true)];
             const rows = st.sources.map(s => sourceRow(s, st.generated_at));
             const sources = rows.filter(r => !r.muted).map(row).join("");
             const notSetUp = label("Not set up") + rows.filter(r => r.muted).map(row).join("");
@@ -169,9 +169,13 @@
             return [overview, header("Sources", ["Pluggable, and kept on this device"], false) + sources + notSetUp];
         }
 
-        Promise.allSettled(STATES.map(s => fetch(`fixtures/status-${s}.json`).then(r => r.json()).then(panels))).then(all => {
-            const failed = s => [header("fatfish", [`Couldn't read status-${s}.json`], true, true)];
-            document.getElementById("status-plate").insertAdjacentHTML("beforeend", all.map((r, i) => (r.value || failed(STATES[i])).map((p, j) => `
+        // A fixture that won't load or parse says "read"; one that parses but throws in panels() says "render".
+        const failed = (s, verb) => [header("fatfish", [`Couldn't ${verb} status-${s}.json`], true, true)];
+        const load = s => fetch(`fixtures/status-${s}.json`).then(r => r.json()).then(st => {
+            try { return panels(st); } catch { return failed(s, "render"); }
+        });
+        Promise.allSettled(STATES.map(load)).then(all => {
+            document.getElementById("status-plate").insertAdjacentHTML("beforeend", all.map((r, i) => (r.value || failed(STATES[i], "read")).map((p, j) => `
                 <div class="status-cell">
                     <section class="panel status-panel" id="status-${STATES[i]}${j ? "-sources" : ""}" aria-label="${STATES[i]}${j ? " sources" : ""}">${p}</section>
                     <p class="status-note">status-${STATES[i]}.json</p>
