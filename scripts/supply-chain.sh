@@ -1,6 +1,8 @@
 #!/bin/sh
-# Supply-chain gate: cargo-deny (deny.toml: advisories, bans, licenses,
-# sources), then cargo-audit (RustSec) when installed. BRA-209 / BRA-210.
+# Supply-chain gate: the no-network source guard (scripts/no-network.sh,
+# BRA-220), then cargo-deny (deny.toml: advisories, bans incl. the network
+# crate bans, licenses, sources), then cargo-audit (RustSec) when installed.
+# BRA-209 / BRA-210.
 #
 # Not part of check.sh: it fetches the RustSec advisory DB (network) and
 # needs tools that check.sh does not. Gates run it on any PR touching
@@ -20,8 +22,9 @@
 # $FATFISH_CARGO_TOOLS is never used. The tools run by absolute path, so
 # cargo's own subcommand search cannot pick a different copy.
 # cargo-deny is required; cargo-audit is skipped with a WARNING if missing.
-# Exit: 0 clean (warnings allowed, e.g. duplicates); non-zero on any
-# advisory, license, source or ban error, or if cargo-deny is missing.
+# Exit: 0 clean (warnings allowed, e.g. duplicates); non-zero on a
+# no-network guard hit, any advisory, license, source or ban error, or if
+# cargo-deny is missing.
 set -eu
 
 # Resolve a relative FATFISH_CARGO_TOOLS from the caller's cwd, before the cd.
@@ -32,6 +35,9 @@ case "$tools_dir" in
   *) tools_dir="${PWD%/}/$tools_dir" ;;
 esac
 cd "$(dirname "$0")/.."
+
+# Offline and cheap, so it runs first; needs rg. Fails before any cargo-deny.
+sh scripts/no-network.sh
 
 # rustup's cargo must win over an older distro cargo (see CONTRIBUTING).
 PATH="$HOME/.cargo/bin:$PATH"
