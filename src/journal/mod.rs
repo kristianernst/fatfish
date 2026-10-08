@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -124,7 +124,7 @@ impl Journal {
         if !create {
             refuse_plaintext_journal(&path)?;
         }
-        let db = cipher.open(&path, key, false)?;
+        let mut db = cipher.open(&path, key, false)?;
         let owner_principal_id = if create {
             let owner = random_id()?;
             transaction(&db, || {
@@ -157,7 +157,7 @@ impl Journal {
                 Cell::Text(value) if (8..=128).contains(&value.len()) => value,
                 _ => return Err("journal_schema_version_blocked".into()),
             };
-            upgrade_store(&db, &version)?;
+            db = upgrade_store(cipher, &path, key, db, &version)?;
             owner
         };
         runtime::stored_pause(&db)?;
@@ -510,16 +510,90 @@ fn supported_format(version: &Cell) -> bool {
     at(CURRENT_FORMAT) || SCHEMA_STEPS.iter().any(|(from, _)| at(from))
 }
 
-/// The one store-upgrade entry point, run only after the store proves to be a
-/// journal. A key-format step belongs before the schema steps.
-fn upgrade_store(db: &Connection, version: &Cell) -> Result<(), String> {
+/// The one store-upgrade entry point, run under the writer lock only after the
+/// store proves to be a journal: key format first, then the schema steps.
+fn upgrade_store(
+    cipher: &VerifiedCipher,
+    path: &Path,
+    key: &[u8],
+    db: Connection,
+    version: &Cell,
+) -> Result<Connection, String> {
+    let db = upgrade_key(cipher, path, key, db)?;
     let from = SCHEMA_STEPS
         .iter()
         .position(|(from, _)| *version == Cell::Text((*from).into()));
     for (_, step) in &SCHEMA_STEPS[from.unwrap_or(SCHEMA_STEPS.len())..] {
-        step(db)?;
+        step(&db)?;
     }
-    Ok(())
+    Ok(db)
+}
+
+/// Passphrase form to raw-key form, behind a durable `.pre-rekey` copy.
+fn upgrade_key(
+    cipher: &VerifiedCipher,
+    path: &Path,
+    key: &[u8],
+    mut db: Connection,
+) -> Result<Connection, String> {
+    let backup = path.with_extension("db.pre-rekey");
+    if db.legacy_key() {
+        // Fold the WAL in and close first: the copy is then complete, and its
+        // descriptor cannot drop SQLite's POSIX locks on the live file.
+        if !checkpoint(&db)? {
+            return Err("rekey_failed".into());
+        }
+        drop(db);
+        copy_durably(path, &backup).map_err(|_| "rekey_failed")?;
+        #[cfg(test)]
+        tests::rekey::crash_point("copied");
+        let legacy = cipher.open(path, key, false)?;
+        #[cfg(test)]
+        tests::rekey::crash_point("rekey");
+        // One write transaction: a crash leaves either form, never a mix.
+        legacy.rekey(key, true)?;
+        drop(legacy);
+        #[cfg(test)]
+        tests::rekey::crash_point("rekeyed");
+        db = cipher.open(path, key, false)?;
+        if db.legacy_key() {
+            return Err("rekey_failed".into());
+        }
+    }
+    // Survives a crash after the rekey commit. cipher_integrity_check reads the
+    // main file, so it runs after the checkpoint; only then is the copy removed.
+    if fs::symlink_metadata(&backup).is_ok() {
+        if !checkpoint(&db)?
+            || db.query("PRAGMA quick_check", &[])? != [vec![Cell::Text("ok".into())]]
+            || !db.query("PRAGMA cipher_integrity_check", &[])?.is_empty()
+        {
+            return Err("rekey_failed".into());
+        }
+        #[cfg(test)]
+        tests::rekey::crash_point("verified");
+        fs::remove_file(&backup).map_err(|_| "rekey_failed")?;
+    }
+    Ok(db)
+}
+
+fn checkpoint(db: &Connection) -> Result<bool, String> {
+    let rows = db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
+    Ok(rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0)))
+}
+
+/// A 0600 copy that is durable before the rekey starts.
+fn copy_durably(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(to)?;
+    copy.set_permissions(fs::Permissions::from_mode(0o600))?;
+    std::io::copy(&mut File::open(from)?, &mut copy)?;
+    copy.sync_all()?;
+    File::open(to.parent().unwrap_or(to))?.sync_all()
 }
 
 /// Rebuilding `sources` needs foreign keys off; it is a no-op inside a transaction.

@@ -60,6 +60,7 @@ mod deletion;
 mod gaps;
 mod maintenance;
 mod quota;
+pub(super) mod rekey;
 mod resume;
 mod retry;
 

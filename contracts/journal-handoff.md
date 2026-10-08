@@ -202,7 +202,7 @@ each other:
 |---|---|---|---|
 | `policy_epoch`, `source_epoch`, `session_epoch` | policy authority | live capture authority generation | invalidates tickets and in-flight submissions; no data migration |
 | `schema_version` | journal writer | on-disk structure (stored format 3 = contract v2; format 2 upgrades on open) | requires a tested migration path; never changes authority |
-| key generation | key lifecycle (SP-03) | which key opens the store | wrong or missing key is a hard stop: no plaintext fallback, no reset |
+| key generation | key lifecycle (SP-03) | which key opens the store (raw-key form; a legacy passphrase-form store is rekeyed once on open, behind a `.pre-rekey` copy removed only after a verified reopen) | wrong or missing key is a hard stop: no plaintext fallback, no reset |
 
 A capture-policy epoch bump is never written as a schema version or a key rotation, and a
 schema or key change never grants capture authority.

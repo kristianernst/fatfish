@@ -81,6 +81,7 @@ mod linked {
         pub(super) fn sqlite3_bind_int64(stmt: *mut c_void, i: c_int, v: i64) -> c_int;
         pub(super) fn sqlite3_limit(db: *mut c_void, id: c_int, v: c_int) -> c_int;
         pub(super) fn sqlite3_key(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
+        pub(super) fn sqlite3_rekey(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
     }
 }
 
@@ -102,6 +103,7 @@ pub(super) struct SqlCipher {
     bind_integer: BindInteger,
     limit: Limit,
     pub(super) key: Option<Key>,
+    rekey: Option<Key>,
 }
 
 impl SqlCipher {
@@ -126,6 +128,7 @@ impl SqlCipher {
             bind_integer: sqlite3_bind_int64,
             limit: sqlite3_limit,
             key: Some(sqlite3_key),
+            rekey: Some(sqlite3_rekey),
         })
     }
 
@@ -153,6 +156,7 @@ impl SqlCipher {
         let connection = Connection {
             api: Rc::clone(self),
             handle,
+            legacy_key: false,
         };
         if status != 0 {
             return Err(format!("sqlite_open_{}", status & 255));
@@ -214,18 +218,53 @@ impl Zeroize for Cell {
 pub(crate) struct Connection {
     api: Rc<SqlCipher>,
     handle: *mut c_void,
+    legacy_key: bool,
+}
+
+/// SQLCipher uses `x'<64 hex>'` as the AES key directly. Bare bytes are a
+/// passphrase stretched by PBKDF2 (256k rounds) on every open.
+fn raw_key(key: &[u8]) -> Result<Zeroizing<[u8; 67]>, String> {
+    if key.len() != 32 {
+        return Err("key_must_be_32_bytes".into());
+    }
+    let mut blob = Zeroizing::new([b'\''; 67]);
+    blob[0] = b'x';
+    for (i, byte) in key.iter().enumerate() {
+        blob[2 + 2 * i] = b"0123456789abcdef"[usize::from(byte >> 4)];
+        blob[3 + 2 * i] = b"0123456789abcdef"[usize::from(byte & 15)];
+    }
+    Ok(blob)
 }
 
 impl Connection {
-    pub(super) fn key(&self, key: &[u8]) -> Result<(), String> {
-        if key.len() != 32 {
-            return Err("key_must_be_32_bytes".into());
-        }
+    /// `raw` selects the raw-key form; otherwise the legacy passphrase form.
+    pub(super) fn key(&self, key: &[u8], raw: bool) -> Result<(), String> {
+        let blob = raw_key(key)?;
+        let bytes = if raw { blob.as_slice() } else { key };
         let apply = self.api.key.ok_or("not_sqlcipher")?;
         // SAFETY: SQLCipher copies this live borrowed key during the call.
-        let status = unsafe { apply(self.handle, key.as_ptr().cast(), key.len() as c_int) };
+        let status = unsafe { apply(self.handle, bytes.as_ptr().cast(), bytes.len() as c_int) };
         if status != 0 {
             return Err(format!("key_status_{}", status & 255));
+        }
+        Ok(())
+    }
+
+    /// True when this store still opens only with the legacy passphrase form.
+    pub(crate) fn legacy_key(&self) -> bool {
+        self.legacy_key
+    }
+
+    /// Re-encrypts every page under the given form in one write transaction.
+    /// SQLCipher ignores its own commit result, so only a reopen proves it.
+    pub(crate) fn rekey(&self, key: &[u8], raw: bool) -> Result<(), String> {
+        let blob = raw_key(key)?;
+        let bytes = if raw { blob.as_slice() } else { key };
+        let apply = self.api.rekey.ok_or("not_sqlcipher")?;
+        // SAFETY: SQLCipher copies this live borrowed key during the call.
+        let status = unsafe { apply(self.handle, bytes.as_ptr().cast(), bytes.len() as c_int) };
+        if status != 0 {
+            return Err("rekey_failed".into());
         }
         Ok(())
     }
@@ -465,11 +504,26 @@ impl VerifiedCipher {
         Ok(Self { api })
     }
 
+    /// Raw-key form first. Only an HMAC/decrypt failure (SQLITE_NOTADB) may mean
+    /// a legacy passphrase-form store; busy, I/O and other errors never fall through.
     pub(crate) fn open(
         &self,
         path: &Path,
         key: &[u8],
         readonly: bool,
+    ) -> Result<Connection, String> {
+        match self.open_as(path, key, readonly, true) {
+            Err(reason) if reason == "sqlite_query_26" => self.open_as(path, key, readonly, false),
+            opened => opened,
+        }
+    }
+
+    pub(crate) fn open_as(
+        &self,
+        path: &Path,
+        key: &[u8],
+        readonly: bool,
+        raw: bool,
     ) -> Result<Connection, String> {
         if key.len() != 32 {
             return Err("key_must_be_32_bytes".into());
@@ -479,11 +533,12 @@ impl VerifiedCipher {
         {
             return Err("reserved_database_required".into());
         }
-        let connection = self.api.connection(path, readonly)?;
-        connection.key(key)?;
+        let mut connection = self.api.connection(path, readonly)?;
+        connection.key(key, raw)?;
         // Authenticate an existing store before any journal-setting writes.
         connection.scalar("SELECT count(*) FROM sqlite_schema", &[])?;
         connection.configure(readonly)?;
+        connection.legacy_key = !raw;
         Ok(connection)
     }
 

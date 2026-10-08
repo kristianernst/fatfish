@@ -56,7 +56,7 @@ impl StorageProbe {
         // last: a failed key call must leave an unknown provider (so the pin
         // fails closed), not a failed inspection. The database is in memory and
         // discarded; nothing reaches disk.
-        let keyed = api.key.is_some() && db.key(Self::random_key()?.as_slice()).is_ok();
+        let keyed = api.key.is_some() && db.key(Self::random_key()?.as_slice(), true).is_ok();
         let (provider, provider_version) = if keyed {
             (
                 db.scalar_text("PRAGMA cipher_provider").unwrap_or_default(),
@@ -162,7 +162,7 @@ impl StorageProbe {
             wrong[0] ^= 1;
         }
         let bad = api.connection(&path, true)?;
-        bad.key(wrong.as_slice())?;
+        bad.key(wrong.as_slice(), true)?;
         let wrong_result = bad.query("SELECT count(*) FROM sqlite_master", &[]);
         drop(bad);
         if wrong_result != Err("sqlite_query_26".into()) {
