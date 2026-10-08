@@ -34,6 +34,13 @@ sha2 = "=0.11.0"
 [profile.dev]
 debug = "line-tables-only"
 
+# Explicit, so cargo doesn't defer it. Deferred, a build-dep that is also a
+# normal dep (typenum, cfg-if, ...) takes dev's level under `cargo build` but
+# drops to 0 under `cargo check`/`clippy`. That re-hashes build.rs and compiles
+# SQLCipher again in a new OUT_DIR (BRA-213).
+[profile.dev.build-override]
+debug = "line-tables-only"
+
 [profile.release]
 panic = "abort"
 
