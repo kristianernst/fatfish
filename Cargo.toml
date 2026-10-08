@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.91"
 publish = false
 build = "build.rs"
+default-run = "fatfish-spikes"
 
 # rlib only: scripts/build-probe.sh builds the Swift probe's staticlib with
 # `cargo rustc --crate-type staticlib`, so dev/test builds skip it (BRA-213).

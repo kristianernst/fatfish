@@ -567,6 +567,7 @@ pub fn exit_code(code: &str) -> Option<i32> {
             | "journal_upgrade_needs_space"
             | "rekey_failed"
             | "journal_pre_upgrade_copy_not_removed"
+            | "journal_snapshot_unavailable"
     )
     .then_some(2)
 }
@@ -609,6 +610,55 @@ fn stored_format_with(
     }
 }
 
+/// A read-only view for `forget --dry-run` (BRA-199). It takes the writer lock and opens the
+/// store query_only, so it never upgrades, expires, checkpoints or repairs anything. It reads
+/// the store at its stored format and key form: the forget predicates use only `observations`
+/// and `observation_expiry` columns that every format this build opens has.
+pub struct Snapshot {
+    db: Connection,
+    directory: PathBuf,
+    clock: Box<dyn WallClock>,
+    _lock: WriterLock,
+}
+
+impl Snapshot {
+    pub fn open(directory: &Path, key: &[u8], clock: Box<dyn WallClock>) -> Result<Self, String> {
+        Self::open_with(&VerifiedCipher::linked()?, directory, key, clock)
+    }
+
+    pub(crate) fn open_with(
+        cipher: &VerifiedCipher,
+        directory: &Path,
+        key: &[u8],
+        clock: Box<dyn WallClock>,
+    ) -> Result<Self, String> {
+        if key.len() != 32 || !directory.is_absolute() {
+            return Err("journal_key_or_path_invalid".into());
+        }
+        if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+            return Err("journal_missing_no_reset".into());
+        }
+        let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
+        let path = directory.join("journal.db");
+        refuse_missing_or_empty_journal(&path)?;
+        let lock = WriterLock::take(&directory, false)?;
+        refuse_plaintext_journal(&path)?;
+        let db = cipher.open_snapshot(&path, key)?;
+        if !supported_format(&db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?) {
+            return Err("journal_schema_version_blocked".into());
+        }
+        Ok(Self {
+            db,
+            directory,
+            clock,
+            _lock: lock,
+        })
+    }
+}
+
 /// The one store-upgrade entry point, run under the writer lock only after the
 /// store proves to be a journal: key format first, then the schema steps.
 fn upgrade_store(
@@ -626,15 +676,29 @@ fn upgrade_store(
     let mut finishing = upgrading(path.parent().unwrap_or(path));
     if db.legacy_key() || from.is_some() {
         finishing = true;
+        // Expired rows never reach the copy: expire the old store first, in its own transaction
+        // (secure_delete scrubs the freed pages), and the checkpoint below truncates the WAL.
+        // If that fails nothing is copied or marked, and the rollback leaves the store as it was.
+        let at = canonical(now)?;
+        let (records, gaps) = read::expired(&db, &at).map_err(|_| "journal_migration_failed")?;
+        // An older copy predates this expiry. Until the rekey commits the store is still the
+        // original, so the copy goes first (durably, failing closed) and the fresh one below is
+        // as good a restore point. After it, the older copy may be the only one the previous
+        // build opens, so as at the current format only an expiry that deletes rows (records or
+        // gaps) drops it.
+        if db.legacy_key() || records || gaps {
+            drop_pre_upgrade_copy(path.parent().unwrap_or(path), None)?;
+        }
+        if records || gaps {
+            read::delete_expired(&db, &at).map_err(|_| "journal_migration_failed")?;
+        }
         // Fold the WAL in and close first: the copy is then complete, and its
         // descriptor cannot drop SQLite's POSIX locks on the live file.
         if !checkpoint(&db)? {
             return Err("journal_migration_failed".into());
         }
         drop(db);
-        // Below the current format the store may be mid-upgrade even with no
-        // marker (a store #130's build rekeyed), so its copy must stay too.
-        keep_pre_upgrade_copy(path, now, from.is_some())?;
+        keep_pre_upgrade_copy(path)?;
         // From here the store may differ from its copy, which must then stay.
         create_durably(&marker, None).map_err(|_| "journal_migration_failed")?;
         #[cfg(test)]
@@ -656,10 +720,12 @@ fn upgrade_store(
     // Unlinked and synced, or a power loss can bring the marker back and the next open would
     // restamp the copy again, keeping it up to another window. An unlink or sync that fails
     // leaves that to the next open.
-    if fs::remove_file(&marker).is_ok()
-        && File::open(path.parent().unwrap_or(path))
-            .and_then(|d| d.sync_all())
-            .is_ok()
+    #[cfg(test)]
+    let marker = tests::rekey::unlink_target(&marker);
+    let directory = path.parent().unwrap_or(path);
+    #[cfg(test)]
+    let directory = &tests::rekey::sync_target(directory);
+    if fs::remove_file(&marker).is_ok() && File::open(directory).and_then(|d| d.sync_all()).is_ok()
     {
         #[cfg(test)]
         tests::rekey::marker_synced();
@@ -728,18 +794,15 @@ fn checkpoint(db: &Connection) -> Result<bool, String> {
 }
 
 /// The restore point for every store upgrade: written under the writer lock
-/// and verified byte-identical (journal-handoff.md). It is replaced only once
-/// expired and while no upgrade is under way (no marker, current format), by
-/// renaming over it.
-fn keep_pre_upgrade_copy(path: &Path, now: &str, old_format: bool) -> Result<(), String> {
+/// and verified byte-identical (journal-handoff.md). A copy still here is one
+/// `upgrade_store` kept for a store already rekeyed, and it stays.
+fn keep_pre_upgrade_copy(path: &Path) -> Result<(), String> {
     let copy = path.with_extension("pre-upgrade.db");
     let directory = path.parent().unwrap_or(path);
     // A crash mid-copy leaves a `.partial`; the space check must not count it.
     let partial = path.with_extension("pre-upgrade.db.partial");
     remove_durably(directory, [partial.clone()])?;
-    if fs::symlink_metadata(&copy).is_ok()
-        && (old_format || upgrading(directory) || !copy_expired(&copy, now)?)
-    {
+    if fs::symlink_metadata(&copy).is_ok() {
         return Ok(());
     }
     let failed = |error: std::io::Error| match error.kind() {

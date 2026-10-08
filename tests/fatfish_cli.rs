@@ -1,0 +1,807 @@
+//! The `fatfish` binary end to end: Ive's BRA-188 v1.6 reject goldens, the
+//! acceptance smoke test, and copy v1.4 lines, on a pipe and on a terminal.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+const LEFTOVERS: &str = "Leftover disk blocks stay encrypted and are unreadable\n\
+    without your key. Backups made before this still contain\n\
+    them, encrypted.\n";
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("fatfish-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(fs::canonicalize(dir).unwrap())
+    }
+
+    /// `fatfish --home <home>/h ARGS`, with HOME at the temp dir.
+    fn run(&self, args: &[&str], stdin: &str, tty: bool) -> Run {
+        let home = self.0.join("h");
+        let mut command = self.command();
+        command.arg("--home").arg(&home).args(args);
+        run(command, stdin, tty)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fatfish"));
+        command.current_dir(&self.0).env("HOME", &self.0);
+        command.env_remove("FATFISH_HOME");
+        command
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME");
+        command
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug)]
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl Run {
+    fn lines(&self) -> Vec<&str> {
+        self.out.lines().collect()
+    }
+
+    fn json(&self) -> Vec<Value> {
+        self.out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+/// On a terminal, stdout is a pseudo-terminal; stderr is always a pipe.
+fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
+    command.stdin(Stdio::piped()).stderr(Stdio::piped());
+    let mut terminal = None;
+    if tty {
+        let (mut m, mut s) = (0, 0);
+        let null = std::ptr::null_mut();
+        // SAFETY: openpty writes two new descriptors into `m` and `s`; the
+        // name, termios and winsize pointers may be null.
+        let opened = unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) };
+        assert_eq!(opened, 0);
+        // SAFETY: both descriptors were just opened and are owned only here.
+        let (mut m, s) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
+        command.stdout(s.try_clone().unwrap());
+        // macOS drops unread terminal output when the last slave closes, so the
+        // master is read while the child runs and the slave stays open here
+        // until a NUL written after the child's exit marks the end.
+        let reader = std::thread::spawn(move || {
+            let (mut out, mut chunk) = (Vec::new(), [0u8; 4096]);
+            while out.last() != Some(&0) {
+                let n = m.read(&mut chunk).unwrap();
+                assert_ne!(n, 0, "the terminal closed before the end mark");
+                out.extend_from_slice(&chunk[..n]);
+            }
+            out.pop();
+            out
+        });
+        terminal = Some((s, reader));
+    } else {
+        command.stdout(Stdio::piped());
+    }
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    let code = child.wait().unwrap().code().unwrap();
+    let mut out = Vec::new();
+    match (terminal, child.stdout.take()) {
+        (Some((mut s, reader)), _) => {
+            s.write_all(b"\0").unwrap();
+            out = reader.join().unwrap();
+        }
+        (None, Some(mut pipe)) => drop(pipe.read_to_end(&mut out).unwrap()),
+        (None, None) => unreachable!(),
+    }
+    Run {
+        code,
+        out: String::from_utf8(out).unwrap().replace('\r', ""),
+        err,
+    }
+}
+
+/// Output written just before exit reaches the test whole: on macOS, reading
+/// the terminal only after the exit lost it all (an empty exit 0).
+#[test]
+fn a_terminal_keeps_what_the_child_wrote_before_exiting() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "printf %01000d 7"]);
+    let run = run(command, "", true);
+    assert_eq!((run.code, run.out.len()), (0, 1000));
+    assert!(run.out.ends_with("07"), "{run:?}");
+}
+
+fn fixture(name: &str) -> String {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/bra188")
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[test]
+fn ingest_reject_goldens() {
+    let home = Home::new("reject");
+    let expected: Value = serde_json::from_str(&fixture("ingest-reject.v1.expected.json")).unwrap();
+    let lines = fixture("ingest-reject.v1.jsonl");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let piped = home.run(&["ingest"], &lines, false);
+    assert_eq!(piped.code, expected["exit"]);
+    assert_eq!(
+        piped.lines(),
+        expected["piped_stdout"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap())
+            .collect::<Vec<_>>()
+    );
+    let tty = home.run(&["ingest"], &lines, true);
+    assert_eq!(tty.code, expected["exit"]);
+    assert_eq!(tty.out.trim_end(), expected["tty_stdout"]);
+    let stderr: Vec<_> = expected["tty_stderr"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert_eq!(tty.err.lines().collect::<Vec<_>>(), stderr);
+    assert_eq!(home.run(&["recent"], "", false).out, "", "nothing stored");
+}
+
+#[test]
+fn init_ingest_search_forget_search_empty() {
+    let home = Home::new("smoke");
+    let init = home.run(&["init"], "", false);
+    let key = home.0.join("h/agents.key");
+    let journal = format!("{}/", home.0.join("h/agents").display());
+    assert_eq!(
+        init.out,
+        format!(
+            "{{\"v\":1,\"ok\":true,\"key_path\":{:?},\"journal_path\":{journal:?},\"capture_enabled\":false}}\n",
+            key.display().to_string()
+        )
+    );
+    let again = home.run(&["init"], "", true);
+    assert_eq!(
+        (again.code, again.out.as_str()),
+        (0, "Already set up on this device, nothing changed\n")
+    );
+    let input = "{\"v\":1,\"feeder\":\"git\",\"text\":\"Fix footer links\",\"ref\":\"abc123\",\"locator\":\"fatfish\"}\n\
+        {\"v\":1,\"feeder\":\"note\",\"text\":\"Footer links checked\",\"item\":{\"ref\":\"abc123\"}}\n\
+        {\"v\":1,\"feeder\":\"git\",\"text\":\"Footer again\",\"item\":{\"ref\":\"abc123\"}}\n";
+    let ingest = home.run(&["ingest"], input, false);
+    let results = ingest.json();
+    assert_eq!(ingest.code, 0);
+    let id = results[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(results[1]["status"], "ok", "a note ref is its own");
+    assert_eq!(
+        ingest.lines()[2],
+        format!("{{\"v\":1,\"line\":3,\"status\":\"dup\",\"id\":\"{id}\"}}")
+    );
+    let found = home.run(&["search", "footer", "links", "--feeder", "git"], "", false);
+    let hit = format!(
+        "{{\"v\":1,\"id\":\"{id}\",\"feeder\":\"git\",\"ref\":\"abc123\",\"locator\":\"fatfish\",\"at\":"
+    );
+    assert!(
+        found.out.starts_with(&hit) && found.lines().len() == 1,
+        "{found:?}"
+    );
+    let forget = home.run(&["forget", "--id", &id], "", true);
+    assert_eq!(
+        (forget.code, forget.out.as_str()),
+        (0, format!("Forgot 1 item.\n{LEFTOVERS}").as_str())
+    );
+    let gone = home.run(&["search", "footer", "--feeder", "git"], "", false);
+    assert_eq!(
+        (gone.code, gone.out.as_str(), gone.err.as_str()),
+        (0, "", "")
+    );
+    assert_eq!(
+        home.run(&["search", "frobnicate"], "", true).out,
+        "Nothing matched. Try fewer terms or a longer --since\n"
+    );
+    let note = home.run(&["recent"], "", true);
+    assert!(
+        note.out.ends_with("  note  -  Footer links checked\n"),
+        "{note:?}"
+    );
+    assert_eq!(
+        home.run(&["recent", "--feeder", "git"], "", true).out,
+        "Nothing matched these filters. Loosen --since or --feeder\n"
+    );
+    let all = home.run(&["forget", "--all", "--yes", "--json"], "", true);
+    assert_eq!(
+        all.out,
+        "{\"v\":1,\"ok\":true,\"forgotten\":1,\"forgotten_gaps\":0}\n"
+    );
+    assert_eq!(
+        home.run(&["forget", "--feeder", "note"], "", true).out,
+        "Nothing matched, nothing forgotten.\n"
+    );
+    assert_eq!(
+        home.run(&["recent"], "", true).out,
+        "Nothing stored yet. See fatfish ingest --help\n"
+    );
+}
+
+#[test]
+fn notes_from_flags_name_the_field() {
+    let home = Home::new("flags");
+    let init = home.run(&["init"], "", true);
+    assert!(
+        init.out.starts_with(
+            "Key created\n  ~/h/agents.key\nJournal created\n  ~/h/agents/\n\nfatfish\n"
+        ),
+        "{init:?}"
+    );
+    let flags = [
+        "ingest",
+        "--feeder",
+        "note",
+        "--text",
+        "Swapped the sleep",
+        "--ref",
+        "clock-1",
+        "--locator",
+        "fatfish",
+    ];
+    let note = home.run(&flags, "", true);
+    assert_eq!(
+        (note.code, note.out.as_str()),
+        (0, "Stored 1, 0 duplicates, 0 rejected.\n")
+    );
+    let again = home.run(&flags, "", true);
+    assert_eq!(again.out, "Stored 0, 1 duplicate, 0 rejected.\n");
+    let long = "r".repeat(201);
+    let lines = format!(
+        "{{\"v\":1,\"feeder\":\"note\",\"text\":\"x\",\"item\":{{\"ref\":\"{long}\"}}}}\n{{\"v\":1,\"feeder\":\"note\",\"text\":\"x\",\"locator\":\"a/b\"}}\nnope\n{{\"v\":1,\"feeder\":\"note\",\"text\":\"x\",\"locator\":\"{}\"}}\n",
+        "l".repeat(513)
+    );
+    let rejected = home.run(&["ingest"], &lines, true);
+    assert_eq!(rejected.code, 1);
+    assert_eq!(
+        rejected.err,
+        "Line 1 not stored: item.ref is over 200 bytes. Shorten it\n\
+        Line 2 not stored: locator is a path. Send the folder name\n\
+        Line 3 not stored: not valid JSON. Fix the line and resend\n\
+        Line 4 not stored: locator is over 512 bytes. Shorten it\n"
+    );
+    let path = home.run(
+        &["ingest", "--feeder", "note", "--text", "x", "--ref", ""],
+        "",
+        true,
+    );
+    assert_eq!(
+        path.err,
+        "Line 1 not stored: ref is empty. Drop it or fill it in\n"
+    );
+}
+
+#[test]
+fn usage_lines_exit_64() {
+    let home = Home::new("usage");
+    let cases: &[(&[&str], &str)] = &[
+        (&["frob"], "Unknown command: frob. See fatfish --help"),
+        (
+            &["pause"],
+            "pause is not available in this version. See fatfish --help",
+        ),
+        (
+            &["context", "x"],
+            "context is not available in this version. See fatfish --help",
+        ),
+        (
+            &["status"],
+            "status is not available in this version. See fatfish --help",
+        ),
+        (
+            &["search", "auth", "--budget", "800"],
+            "Unknown option for search: --budget. See fatfish search --help",
+        ),
+        (
+            &["search", "auth", "--limit"],
+            "--limit needs a value, for example --limit 10",
+        ),
+        (
+            &["search", "auth", "--limit", "500"],
+            "--limit must be 1 to 50, for example --limit 10",
+        ),
+        (
+            &["recent", "--limit", "0"],
+            "--limit must be 1 to 50, for example --limit 10",
+        ),
+        (
+            &["recent", "--snippet-bytes", "5000"],
+            "--snippet-bytes must be 40 to 2000, for example 240",
+        ),
+        (
+            &["recent", "--wait", "90"],
+            "--wait must be 0 to 60, for example --wait 5",
+        ),
+        (
+            &["search", "a", "b", "c", "d", "e", "f", "g", "h", "i"],
+            "Too many terms: 9 given, 8 at most. Use fewer words",
+        ),
+        (
+            &["search", &"x".repeat(513)],
+            "Terms are over 512 bytes. Use fewer or shorter words",
+        ),
+        (
+            &["forget"],
+            "forget needs --id, --feeder or --all. Nothing was forgotten",
+        ),
+        (
+            &["forget", "--all"],
+            "forget --all needs --yes. Nothing was forgotten",
+        ),
+        (
+            &["forget", "--feeder", "git", "--feeder", "note"],
+            "forget takes one --feeder. Run it once per feeder",
+        ),
+    ];
+    for (args, line) in cases {
+        let tty = home.run(args, "", true);
+        assert_eq!(
+            (tty.code, tty.out.as_str(), tty.err.trim_end()),
+            (64, "", *line),
+            "{args:?}"
+        );
+        let piped = home.run(args, "", false);
+        assert_eq!(
+            piped.out,
+            "{\"v\":1,\"ok\":false,\"code\":\"usage\",\"retryable\":false}\n"
+        );
+    }
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let since = home.run(&["recent", "--since", "yesterday"], "", true);
+    assert_eq!(
+        (since.code, since.err.as_str()),
+        (
+            64,
+            "--since takes 2h, 1d or an RFC3339 time, for example 1d\n"
+        )
+    );
+    let bare = run(home.command(), "", false);
+    assert_eq!(bare.code, 64);
+    assert!(bare.err.starts_with("Usage: fatfish <command> [options]\n"));
+    let help = run(
+        {
+            let mut c = home.command();
+            c.args(["search", "-h"]);
+            c
+        },
+        "",
+        true,
+    );
+    assert_eq!((help.code, help.err.as_str()), (0, ""));
+    assert!(
+        help.out
+            .starts_with("Usage: fatfish search <terms...> [options]\n")
+    );
+    let top = run(
+        {
+            let mut c = home.command();
+            c.arg("--help");
+            c
+        },
+        "",
+        true,
+    );
+    assert!(
+        top.out
+            .contains("\n  version   Show which release is running\n")
+    );
+    assert!(!top.out.contains("\n  context") && !top.out.contains("\n  status"));
+    let forget = run(
+        {
+            let mut c = home.command();
+            c.args(["forget", "--help"]);
+            c
+        },
+        "",
+        true,
+    );
+    assert!(forget.out.contains(&format!("\n\n{LEFTOVERS}\nOptions\n")));
+}
+
+#[test]
+fn errors_and_version() {
+    let home = Home::new("errors");
+    let missing = home.run(&["recent"], "", false);
+    assert_eq!(
+        (missing.code, missing.err.as_str()),
+        (2, "Not set up on this device. Run fatfish init to start\n")
+    );
+    assert_eq!(
+        missing.out,
+        "{\"v\":1,\"ok\":false,\"code\":\"not_initialized\",\"retryable\":false}\n"
+    );
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let key = home.0.join("h/agents.key");
+    fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    let open = home.run(&["init"], "", true);
+    assert_eq!(
+        (open.code, open.err.as_str()),
+        (
+            2,
+            "Key file is readable by others, nothing changed\nFix it with: chmod 600 ~/h/agents.key\n"
+        )
+    );
+    fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    fs::rename(home.0.join("h/agents"), home.0.join("aside")).unwrap();
+    let gone = home.run(&["recent"], "", true);
+    assert_eq!(
+        (gone.code, gone.err.as_str()),
+        (
+            2,
+            "Key found but no journal\nExpected the journal at ~/h/agents/\n"
+        )
+    );
+    let version = home.run(&["version"], "", false);
+    let fields: Vec<String> = match &version.json()[0] {
+        Value::Object(map) => map.keys().cloned().collect(),
+        _ => panic!(),
+    };
+    assert_eq!(version.code, 0);
+    assert!(
+        version
+            .out
+            .starts_with("{\"v\":1,\"ok\":true,\"version\":\"0.1.0\",\"git_sha\":\""),
+        "{}",
+        version.out
+    );
+    assert_eq!(fields.len(), 9);
+    let sha = version.json()[0]["git_sha"].as_str().unwrap().to_owned();
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output();
+    match head {
+        Ok(head) if head.status.success() => {
+            assert_eq!(sha, String::from_utf8(head.stdout).unwrap().trim())
+        }
+        _ => assert_eq!(sha, "unknown"),
+    }
+    let tty = home.run(&["version"], "", true);
+    assert_eq!(
+        tty.out,
+        format!("fatfish 0.1.0 ({})\n", sha.get(..8).unwrap_or(&sha))
+    );
+}
+
+/// `forget --dry-run` says what would go and deletes nothing, the copy included.
+#[test]
+fn forget_dry_run_deletes_nothing() {
+    let home = Home::new("dry");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    for text in ["Swapped the sleep", "Checked the clock"] {
+        let note = ["ingest", "--feeder", "note", "--text", text];
+        assert_eq!(home.run(&note, "", false).code, 0);
+    }
+    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
+    fs::write(&copy, b"copy bytes").unwrap();
+    let ats: Vec<String> = home
+        .run(&["recent"], "", false)
+        .json()
+        .iter()
+        .map(|hit| hit["at"].as_str().unwrap().to_owned())
+        .collect();
+    let journal = |home: &Home| -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(home.0.join("h/agents"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = journal(&home);
+    let all = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(all.code, 0);
+    assert_eq!(
+        all.out,
+        format!(
+            "{{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":2,\"would_forget_gaps\":0,\"first_at\":{:?},\"last_at\":{:?},\"pre_upgrade_copy\":true}}\n",
+            ats[1], ats[0]
+        )
+    );
+    // Both items were captured today: one day, no range, no trailing period.
+    let tty = home.run(&["forget", "--feeder", "note", "--dry-run"], "", true);
+    let lines = tty.lines();
+    assert_eq!(tty.code, 0);
+    let day = lines[0]
+        .strip_prefix("Would forget 2 items, captured ")
+        .unwrap_or_else(|| panic!("{tty:?}"));
+    assert!(
+        day.len() <= 6 && !day.contains(" to ") && !day.ends_with('.'),
+        "{tty:?}"
+    );
+    assert_eq!(
+        lines[1..],
+        [
+            "Would also delete the pre-upgrade copy",
+            "Dry run, nothing was forgotten"
+        ]
+    );
+    let none = home.run(&["forget", "--feeder", "git", "--dry-run"], "", true);
+    assert_eq!(
+        none.out,
+        "Would forget 0 items\nDry run, nothing was forgotten\n"
+    );
+    // The copy exists, but a forget that matches nothing keeps it.
+    let id = home.run(&["forget", "--id", "nope", "--dry-run", "--json"], "", true);
+    assert!(
+        id.out.contains(
+            "\"would_forget\":0,\"would_forget_gaps\":0,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":false"
+        ),
+        "{id:?}"
+    );
+    // The dry runs wrote nothing: not the store, its WAL state or the copy.
+    assert_eq!(journal(&home), before);
+    assert_eq!(home.run(&["recent"], "", false).lines().len(), 2);
+    assert_eq!(fs::read(&copy).unwrap(), b"copy bytes");
+    assert_eq!(
+        home.run(&["forget", "--feeder", "note"], "", true).out,
+        format!("Forgot 2 items.\n{LEFTOVERS}")
+    );
+}
+
+/// `--all` over coverage gaps alone: the dry run counts them, names the copy only when one
+/// exists, and the real forget reports the gaps it deleted (George's #147 parity).
+#[test]
+fn forget_dry_run_counts_coverage_gaps() {
+    use fatfish_spikes::engine::{Engine, Paths, Selector, Status};
+    use fatfish_spikes::policy::clock::MonotonicClock;
+    use fatfish_spikes::policy::identity::SourceIdentity;
+    use fatfish_spikes::policy::ids::{Feeder, SourceId};
+    use fatfish_spikes::runtime::CaptureOutcome;
+    use fatfish_spikes::runtime::adapter::Candidate;
+    use fatfish_spikes::runtime::sink::Item;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    let home = Home::new("gaps-dry");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let paths = Paths::under(&home.0.join("h")).unwrap();
+    let clock = Rc::new(MonotonicClock::default());
+    let mut engine = Engine::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+    let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
+    let identity = SourceIdentity::Agent {
+        feeder: Feeder::Git,
+    };
+    let source = SourceId::parse("fa7f1500-0000-4000-8000-000000000001").unwrap();
+    let outcome = engine
+        .runtime
+        .capture_authorized_as(&source, &identity, Some(id), || {
+            let item = Item::new(Some("abc"), None).unwrap();
+            Ok(Candidate::agent_text(identity.clone(), "inflight", item))
+        });
+    assert!(matches!(outcome, CaptureOutcome::Accepted(_)));
+    // Cancelling the in-flight capture leaves a coverage gap; the next store writes it.
+    assert_eq!(
+        engine.forget(&Selector::Feeder(Feeder::Git)).unwrap(),
+        (0, 0)
+    );
+    let line =
+        fatfish_spikes::engine::Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
+    assert_eq!(
+        engine.forget(&Selector::Feeder(Feeder::Note)).unwrap(),
+        (1, 0)
+    );
+    drop(engine);
+
+    let dry = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(dry.code, 0);
+    assert_eq!(
+        dry.out,
+        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":false}\n"
+    );
+    let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
+    assert_eq!(
+        tty.out,
+        "Would forget 0 items\nWould also forget 1 coverage gap\nDry run, nothing was forgotten\n"
+    );
+    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
+    fs::write(&copy, b"copy").unwrap();
+    let with_copy = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(
+        with_copy.out,
+        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":true}\n"
+    );
+    let tty_copy = home.run(&["forget", "--all", "--dry-run"], "", true);
+    assert_eq!(
+        tty_copy.out,
+        "Would forget 0 items\nWould also forget 1 coverage gap\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
+    );
+    // Dry runs wrote nothing: the copy and the gap stay.
+    assert_eq!(fs::read(&copy).unwrap(), b"copy");
+    let real = home.run(&["forget", "--all", "--yes"], "", false);
+    assert_eq!(
+        real.out,
+        "{\"v\":1,\"ok\":true,\"forgotten\":0,\"forgotten_gaps\":1}\n"
+    );
+    assert!(!copy.exists());
+    assert_eq!(
+        home.run(&["forget", "--all", "--yes"], "", true).out,
+        "Nothing matched, nothing forgotten.\n"
+    );
+}
+
+/// WAL frames with no -shm can't be read without writing an index: the dry run refuses by
+/// name, exit 2, and writes nothing. Any writer's open recovers the WAL.
+#[test]
+fn forget_dry_run_refuses_a_wal_without_its_index() {
+    use fatfish_spikes::engine::{Engine, Paths};
+    use fatfish_spikes::policy::clock::MonotonicClock;
+    use std::os::unix::fs::DirBuilderExt;
+    let live = Home::new("wal-live");
+    assert_eq!(live.run(&["init"], "", false).code, 0);
+    let paths = Paths::under(&live.0.join("h")).unwrap();
+    let clock = std::rc::Rc::new(MonotonicClock::default());
+    let mut engine =
+        Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
+    let note = br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#;
+    engine.ingest(note).unwrap();
+    // The store and its WAL, not its index, copied while the writer holds them.
+    let home = Home::new("wal-copy");
+    let agents = home.0.join("h/agents");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&agents)
+        .unwrap();
+    fs::copy(&paths.key, home.0.join("h/agents.key")).unwrap();
+    for name in ["journal.db", "journal.db-wal", "writer.lock"] {
+        fs::copy(paths.journal.join(name), agents.join(name)).unwrap();
+    }
+    drop(engine);
+    assert!(fs::metadata(agents.join("journal.db-wal")).unwrap().len() > 0);
+    let files = || -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(&agents)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    let piped = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(
+        (piped.code, piped.out.as_str(), piped.err.as_str()),
+        (
+            2,
+            "{\"v\":1,\"ok\":false,\"code\":\"journal_snapshot_unavailable\",\"retryable\":false}\n",
+            "Dry run would change the journal. Run fatfish recent, then retry\n"
+        )
+    );
+    let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
+    assert_eq!(
+        (tty.code, tty.out.as_str(), tty.err.as_str()),
+        (
+            2,
+            "",
+            "Dry run would change the journal. Run fatfish recent, then retry\n"
+        )
+    );
+    assert_eq!(files(), before);
+    assert_eq!(home.run(&["recent"], "", false).lines().len(), 1);
+    let all = home.run(&["forget", "--all", "--dry-run"], "", false);
+    assert_eq!(all.json()[0]["would_forget"], 1);
+}
+
+/// A forget that can't delete the pre-upgrade copy forgets nothing, and is retryable.
+#[test]
+fn forget_says_retry_when_the_copy_stays() {
+    let home = Home::new("copy");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(home.run(&note, "", false).code, 0);
+    // A directory in the copy's place cannot be unlinked as a file.
+    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
+    fs::create_dir(&copy).unwrap();
+    let forget = ["forget", "--all", "--yes"];
+    let piped = home.run(&forget, "", false);
+    assert_eq!(
+        (piped.code, piped.out.as_str()),
+        (
+            2,
+            "{\"v\":1,\"ok\":false,\"code\":\"journal_pre_upgrade_copy_not_removed\",\"retryable\":true}\n"
+        )
+    );
+    let tty = home.run(&forget, "", true);
+    assert_eq!(
+        (tty.code, tty.out.as_str(), tty.err.as_str()),
+        (
+            2,
+            "",
+            "Couldn't delete the pre-upgrade copy; nothing forgotten. Retry\n"
+        )
+    );
+    assert_eq!(home.run(&["recent"], "", false).lines().len(), 1);
+    fs::remove_dir(&copy).unwrap();
+    assert_eq!(
+        home.run(&forget, "", true).out,
+        format!("Forgot 1 item.\n{LEFTOVERS}")
+    );
+}
+
+/// `--home`, then `FATFISH_HOME`, then the XDG config and data homes.
+#[test]
+fn paths_follow_home_then_fatfish_home_then_xdg() {
+    let home = Home::new("paths");
+    let init = |envs: &[(&str, PathBuf)], args: &[&str]| {
+        let mut command = home.command();
+        command
+            .envs(envs.iter().map(|(k, v)| (k, v)))
+            .arg("init")
+            .args(args);
+        let out = run(command, "", false).json();
+        (
+            out[0]["key_path"].as_str().unwrap().to_owned(),
+            out[0]["journal_path"].as_str().unwrap().to_owned(),
+        )
+    };
+    let at = |p: &str| home.0.join(p).display().to_string();
+    // Relative XDG homes are ignored, as the spec says.
+    let relative = [
+        ("XDG_CONFIG_HOME", "c".into()),
+        ("XDG_DATA_HOME", "d".into()),
+    ];
+    assert_eq!(
+        init(&relative, &[]),
+        (
+            at(".config/fatfish/agents.key"),
+            at(".local/share/fatfish/agents/")
+        )
+    );
+    let xdg = [
+        ("XDG_CONFIG_HOME", home.0.join("c")),
+        ("XDG_DATA_HOME", home.0.join("d")),
+    ];
+    assert_eq!(
+        init(&xdg, &[]),
+        (at("c/fatfish/agents.key"), at("d/fatfish/agents/"))
+    );
+    let env = [("FATFISH_HOME", home.0.join("f")), xdg[0].clone()];
+    assert_eq!(init(&env, &[]), (at("f/agents.key"), at("f/agents/")));
+    let flag = at("g");
+    assert_eq!(
+        init(&env, &["--home", &flag]),
+        (at("g/agents.key"), at("g/agents/"))
+    );
+}

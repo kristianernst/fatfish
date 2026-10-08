@@ -6,7 +6,8 @@ mod ingest;
 #[cfg(test)]
 mod tests;
 
-pub use ingest::Line;
+pub use crate::runtime::sink::Issue;
+pub use ingest::{Line, Reject};
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -20,7 +21,7 @@ use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
-use crate::journal::{self, Filter, Forget, Journal, Record};
+use crate::journal::{self, Filter, Forget, Journal, Record, Snapshot};
 use crate::policy::authority::PolicyAuthority;
 use crate::policy::clock::{MonotonicClock, WallClock};
 use crate::policy::identity::SourceIdentity;
@@ -45,7 +46,8 @@ const INGEST: &str = "secret_detected text_too_large unknown_field invalid_json 
 const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_invalid \
     wrong_key journal_schema_version_blocked journal_migration_failed rekey_failed \
     journal_pre_upgrade_copy_not_removed journal_upgrade_needs_space \
-    sqlcipher_build_not_verified workspace_mismatch internal journal_missing";
+    sqlcipher_build_not_verified workspace_mismatch internal journal_missing \
+    journal_snapshot_unavailable";
 /// Exit 3 and 64.
 const OTHER: &str = "journal_writer_already_open usage budget_invalid";
 
@@ -160,13 +162,24 @@ pub enum Status {
     Ok(String),
     /// The stored item's id, or `None` while the first copy is still in flight.
     Dup(Option<String>),
-    Rejected(&'static str),
+    Rejected(Reject),
 }
 
 pub enum Selector {
     Id(String),
     Feeder(Feeder),
     All,
+}
+
+/// `fatfish forget --dry-run`: how many items and coverage gaps match, the
+/// items' first and last capture times, and whether the forget would delete
+/// the pre-upgrade copy.
+pub struct Preview {
+    pub count: u64,
+    pub gaps: u64,
+    pub first_at: Option<String>,
+    pub last_at: Option<String>,
+    pub pre_upgrade_copy: bool,
 }
 
 #[derive(Serialize)]
@@ -181,7 +194,7 @@ pub struct Version {
 }
 
 pub struct Engine {
-    runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
+    pub runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
 }
 
 impl Engine {
@@ -340,22 +353,43 @@ impl Engine {
         )
     }
 
-    /// Returns how many items were forgotten. Any forget first deletes the
-    /// pre-upgrade copy; if it can't, nothing is forgotten.
-    pub fn forget(&mut self, selector: &Selector) -> Result<u64, Error> {
-        let scope = match selector {
-            Selector::Id(id) => Forget::Item {
-                workspace: agents(),
-                observation_id: id.clone(),
-            },
-            Selector::Feeder(feeder) => Forget::Source {
-                workspace: agents(),
-                source: source(*feeder),
-            },
-            Selector::All => Forget::All,
-        };
+    /// Returns how many items and coverage gaps were forgotten. A forget that
+    /// matches anything first deletes the pre-upgrade copy; if it can't,
+    /// nothing is forgotten.
+    pub fn forget(&mut self, selector: &Selector) -> Result<(u64, u64), Error> {
+        let (journal, scope) = (self.runtime.sink_mut(), scope(selector));
+        let gaps = journal.preview_forget_gaps(&scope)?;
         // Nothing is in flight between calls: each line commits before the next.
-        Ok(self.runtime.sink_mut().forget(&scope, || Ok(()))?)
+        Ok((journal.forget(&scope, || Ok(()))?, gaps))
+    }
+
+    /// What `forget` would delete, read without opening the engine: no upgrade, expiry,
+    /// checkpoint or maintenance, so the journal stays byte for byte as it was (BRA-199). A
+    /// store that still needs an upgrade is read at its stored format.
+    pub fn preview_forget(
+        paths: &Paths,
+        clock: Rc<dyn WallClock>,
+        wait: Duration,
+        selector: &Selector,
+    ) -> Result<Preview, Error> {
+        if wait > MAX_WAIT {
+            return Err(Error::of("usage"));
+        }
+        let key = read_key(paths)?;
+        let snapshot = waiting(paths, &key, wait, || {
+            Snapshot::open(&paths.journal, key.as_ref(), Box::new(clock.clone()))
+        })?;
+        if snapshot.workspaces()?.iter().any(|w| w != WORKSPACE) {
+            return Err(Error::of("workspace_mismatch"));
+        }
+        let (count, gaps, first, last) = snapshot.preview_forget(&scope(selector))?;
+        Ok(Preview {
+            count,
+            gaps,
+            first_at: first.as_deref().and_then(second),
+            last_at: last.as_deref().and_then(second),
+            pre_upgrade_copy: snapshot.forget_drops_copy(count, gaps)?,
+        })
     }
 
     /// Which build is running. Fails closed when the SQLCipher self-check does.
@@ -465,19 +499,30 @@ fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
     Ok(key)
 }
 
-/// Retries a busy journal with jittered backoff, 50 ms doubling to 800 ms,
-/// until `wait` runs out. A newer journal also reports its format, read
-/// under the writer lock.
 fn open_waiting(
     paths: &Paths,
     key: &[u8; 32],
     clock: &Rc<dyn WallClock>,
     wait: Duration,
 ) -> Result<Journal, Error> {
+    waiting(paths, key, wait, || {
+        Journal::open_at(&paths.journal, key, false, Box::new(clock.clone()))
+    })
+}
+
+/// Retries a busy journal with jittered backoff, 50 ms doubling to 800 ms,
+/// until `wait` runs out. A newer journal also reports its format, read
+/// under the writer lock.
+fn waiting<T>(
+    paths: &Paths,
+    key: &[u8; 32],
+    wait: Duration,
+    mut open: impl FnMut() -> Result<T, String>,
+) -> Result<T, Error> {
     let start = Instant::now();
     let mut delay = Duration::from_millis(50);
     loop {
-        match Journal::open_at(&paths.journal, key, false, Box::new(clock.clone())) {
+        match open() {
             Err(code)
                 if code == "journal_writer_already_open" && start.elapsed() + delay <= wait =>
             {
@@ -498,6 +543,26 @@ fn open_waiting(
     }
 }
 
+fn scope(selector: &Selector) -> Forget {
+    match selector {
+        Selector::Id(id) => Forget::Item {
+            workspace: agents(),
+            observation_id: id.clone(),
+        },
+        Selector::Feeder(feeder) => Forget::Source {
+            workspace: agents(),
+            source: source(*feeder),
+        },
+        Selector::All => Forget::All,
+    }
+}
+
+/// An RFC 3339 time to the whole second, as hits show it.
+fn second(at: &str) -> Option<String> {
+    let at = OffsetDateTime::parse(at, &Rfc3339).ok()?;
+    at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok()
+}
+
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
     records
         .iter()
@@ -508,9 +573,7 @@ fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
 fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
     let envelope = &record.envelope;
     let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
-    let at = text(&envelope["time"]["wall_start"])
-        .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok())
-        .and_then(|at| at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok());
+    let at = text(&envelope["time"]["wall_start"]).and_then(|at| second(&at));
     let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone());
     let body = record.text.as_ref().map_or("", |t| t.as_str());
     match (text(&envelope["observation_id"]), feeder, at) {

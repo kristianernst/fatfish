@@ -5,9 +5,23 @@ use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use crate::policy::ids::Feeder;
-use crate::runtime::sink::Item;
+use crate::runtime::sink::{Issue, Item};
 
 const MAX_TEXT_BYTES: usize = 32 * 1024;
+
+/// Why a line was refused: its v1 code and, for `field_invalid` and
+/// `field_too_long`, the field (`ref`, `item.locator`, `item`, ...) and why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reject {
+    pub code: &'static str,
+    pub field: Option<(&'static str, Issue)>,
+}
+
+impl From<&'static str> for Reject {
+    fn from(code: &'static str) -> Self {
+        Self { code, field: None }
+    }
+}
 
 pub struct Line {
     pub(super) feeder: Feeder,
@@ -17,14 +31,14 @@ pub struct Line {
 
 impl Line {
     /// One stdin line; the error is its rejection code.
-    pub fn parse(raw: &[u8]) -> Result<Self, &'static str> {
+    pub fn parse(raw: &[u8]) -> Result<Self, Reject> {
         let Ok(Value::Object(mut line)) = serde_json::from_slice(raw) else {
-            return Err("invalid_json");
+            return Err("invalid_json".into());
         };
         let item = match line.remove("item") {
             None => None,
             Some(Value::Object(item)) => Some(item),
-            Some(_) => return Err("invalid_json"),
+            Some(_) => return Err("invalid_json".into()),
         };
         let known = |map: &Map<String, Value>, keys: &[&str]| {
             map.keys().all(|k| keys.contains(&k.as_str()))
@@ -39,32 +53,43 @@ impl Line {
                 .as_ref()
                 .is_some_and(|item| !known(item, &["ref", "locator"]))
         {
-            return Err("unknown_field");
+            return Err("unknown_field".into());
         }
         if line.get("v") != Some(&Value::from(1)) {
-            return Err("unsupported_version");
+            return Err("unsupported_version".into());
         }
         let feeder = match line.get("feeder").and_then(Value::as_str) {
             Some("git") => Feeder::Git,
             Some("note") => Feeder::Note,
-            _ => return Err("unknown_feeder"),
+            _ => return Err("unknown_feeder".into()),
         };
         let text = match line.remove("text") {
             Some(Value::String(text)) => Zeroizing::new(text),
-            None => return Err("empty_text"),
-            Some(_) => return Err("invalid_json"),
+            None => return Err("empty_text".into()),
+            Some(_) => return Err("invalid_json".into()),
         };
         // An item holds at least one of ref and locator.
         if item.as_ref().is_some_and(Map::is_empty) {
-            return Err("field_invalid");
+            return Err(Reject {
+                code: "field_invalid",
+                field: Some(("item", Issue::Empty)),
+            });
         }
         let fields = item.as_ref().unwrap_or(&line);
         let field = |name| match fields.get(name) {
             None => Ok(None),
             Some(Value::String(value)) => Ok(Some(value.as_str())),
-            Some(_) => Err("invalid_json"),
+            Some(_) => Err(Reject::from("invalid_json")),
         };
-        Self::new(feeder, text, field("ref")?, field("locator")?)
+        Self::new(feeder, text, field("ref")?, field("locator")?).map_err(|mut reject| {
+            if item.is_some() {
+                reject.field = reject.field.map(|(name, issue)| match name {
+                    "ref" => ("item.ref", issue),
+                    _ => ("item.locator", issue),
+                });
+            }
+            reject
+        })
     }
 
     /// A line from flags (`--feeder note --text`), checked like a stdin line.
@@ -73,20 +98,28 @@ impl Line {
         text: Zeroizing<String>,
         reference: Option<&str>,
         locator: Option<&str>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Reject> {
         if text.is_empty() {
-            return Err("empty_text");
+            return Err("empty_text".into());
         }
         if text.len() > MAX_TEXT_BYTES {
-            return Err("text_too_large");
+            return Err("text_too_large".into());
         }
-        let item = Item::new(reference, locator)?;
+        let item = Item::new(reference, locator).map_err(|code| {
+            // The field Item::new refused, by the same rules.
+            let fields = [("ref", reference, false), ("locator", locator, true)];
+            let field = fields.into_iter().find_map(|(name, value, locator)| {
+                let issue = Issue::of(value?, locator)?;
+                (issue.code() == code).then_some((name, issue))
+            });
+            Reject { code, field }
+        })?;
         if [Some(text.as_str()), reference, locator]
             .into_iter()
             .flatten()
             .any(looks_secret)
         {
-            return Err("secret_detected");
+            return Err("secret_detected".into());
         }
         Ok(Self { feeder, text, item })
     }

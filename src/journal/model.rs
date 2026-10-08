@@ -126,6 +126,10 @@ pub struct Inspection {
     pub directory_bytes: u64,
     pub cleanup_pending: bool,
     pub paused: bool,
+    /// An upgrade marker outlived a successful open: its unlink (or the copy's re-stamp) keeps
+    /// failing, so every open re-stamps the pre-upgrade copy and it never expires on its own.
+    /// `fatfish status` must surface it.
+    pub upgrade_marker_stuck: bool,
 }
 
 /// In-memory inspector result. No Debug/Serialize: content never becomes a log.
