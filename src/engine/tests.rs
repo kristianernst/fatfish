@@ -1,11 +1,13 @@
 use super::*;
 use crate::policy::clock::ManualClock;
+use crate::runtime::sink::Item;
 use crate::storage::VerifiedCipher;
 use crate::storage::host::{TempDir, random_uuid};
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 /// 2026-10-01T00:00:00Z in Unix nanoseconds.
 const OCT_1: u64 = 1_790_812_800_000_000_000;
+const HOUR: u64 = 3_600_000_000_000;
 
 struct Home {
     _dir: TempDir,
@@ -42,6 +44,53 @@ fn code<T>(result: Result<T, Error>) -> &'static str {
     result.err().expect("refused").code
 }
 
+fn query(since: Option<&str>, feeders: &[Feeder]) -> Query {
+    Query {
+        since: since.map(str::to_owned),
+        feeders: feeders.to_vec(),
+        ..Query::default()
+    }
+}
+
+#[test]
+fn init_ingest_search_forget_round_trip() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let input = br#"{"v":1,"feeder":"git","text":"Fix footer links canary","ref":"75567e8","locator":"site"}
+{"v":1,"feeder":"git","text":"Fix footer links canary","item":{"ref":"75567e8","locator":"site"}}
+{"v":1,"feeder":"note","text":"Handoff: footer done"}
+"#;
+    let results = engine.ingest(input).unwrap();
+    let Status::Ok(id) = &results[0] else {
+        panic!("not stored")
+    };
+    assert_eq!(results[1], Status::Dup(Some(id.clone())));
+    assert!(matches!(results[2], Status::Ok(_)));
+    let hits = engine.search("footer canary", &Query::default()).unwrap();
+    assert_eq!(
+        serde_json::to_string(&hits).unwrap(),
+        format!(
+            r#"[{{"id":"{id}","feeder":"git","ref":"75567e8","locator":"site","at":"2026-10-01T00:00:00Z","snippet":"Fix footer links canary"}}]"#
+        )
+    );
+    let recent = engine.recent(&Query::default()).unwrap();
+    assert_eq!(
+        (recent.len(), recent[0].feeder, &recent[0].reference),
+        (2, Feeder::Note, &None)
+    );
+    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok(1));
+    assert!(
+        engine
+            .search("footer canary", &Query::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(engine.forget(&Selector::Id(id.clone())), Ok(0));
+    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), Ok(1));
+    assert!(matches!(engine.ingest(input).unwrap()[0], Status::Ok(_)));
+    assert_eq!(engine.forget(&Selector::All), Ok(2));
+}
+
 #[test]
 fn init_creates_once_then_only_opens() {
     let home = Home::new();
@@ -55,6 +104,35 @@ fn init_creates_once_then_only_opens() {
     );
     let (_, init) = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
     assert!(matches!(init, Init::AlreadyInitialized));
+}
+
+#[test]
+fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
+    let identity = SourceIdentity::Agent {
+        feeder: Feeder::Git,
+    };
+    let first = || {
+        let item = Item::new(Some("abc"), None).unwrap();
+        Ok(Candidate::agent_text(identity.clone(), "firstcopy", item))
+    };
+    let source = source(Feeder::Git);
+    let outcome = engine
+        .runtime
+        .capture_authorized_as(&source, &identity, Some(id.clone()), first);
+    assert!(matches!(outcome, CaptureOutcome::Accepted(ref a) if *a == id));
+    let line = Line::parse(br#"{"v":1,"feeder":"git","text":"second","ref":"abc"}"#).unwrap();
+    assert_eq!(engine.store(&line).unwrap(), Status::Dup(None));
+    let done = engine.runtime.complete_accepted(&id);
+    assert!(matches!(done, CaptureOutcome::Submitted(_)));
+    assert!(matches!(engine.store(&line).unwrap(), Status::Dup(Some(_))));
+    let hits = engine.recent(&Query::default()).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.snippet.as_str()).collect::<Vec<_>>(),
+        ["firstcopy"]
+    );
 }
 
 #[test]
@@ -161,6 +239,175 @@ fn a_newer_or_foreign_journal_is_refused() {
         .unwrap();
     drop(journal);
     assert_eq!(code(home.open()), "workspace_mismatch");
+}
+
+#[test]
+fn ingest_rejects_lines_by_code_and_stores_no_secret() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = |rest: &str| format!(r#"{{"v":1,"feeder":"note","text":"x"{rest}}}"#);
+    let long = |n| "a".repeat(n);
+    let text = |t: &str| note("").replace(r#""x""#, &format!("\"{t}\""));
+    let cases = [
+        (note(",").replace(",}", ","), "invalid_json"),
+        ("[1]".to_owned(), "invalid_json"),
+        (note(r#","ref":7"#), "invalid_json"),
+        (note(r#","agent":"ryan""#), "unknown_field"),
+        (
+            note(r#","ref":"a","item":{"locator":"b"}"#),
+            "unknown_field",
+        ),
+        (note(r#","item":{"ref":"a","path":"b"}"#), "unknown_field"),
+        (
+            note(r#","v":2"#).replacen(r#""v":1,"#, "", 1),
+            "unsupported_version",
+        ),
+        (note("").replace("note", "shell"), "unknown_feeder"),
+        (note("").replace(r#""x""#, r#""""#), "empty_text"),
+        (text(&long(32769)), "text_too_large"),
+        (
+            note(&format!(r#","item":{{"ref":"{}"}}"#, long(201))),
+            "field_too_long",
+        ),
+        (note(r#","locator":"example/fatfish""#), "field_invalid"),
+        (note(r#","item":{"ref":""}"#), "field_invalid"),
+        (note(r#","item":{}"#), "field_invalid"),
+        (note(r#","locator":"..""#), "field_invalid"),
+        (note(r#","ref":"a\u001bb""#), "field_invalid"),
+        (note(r#","ref":"secretcanaryq ghs_x""#), "secret_detected"),
+        (
+            note(r#","item":{"locator":"secretcanaryq-gho_x"}"#),
+            "secret_detected",
+        ),
+    ];
+    let secrets = [
+        "-----BEGIN RSA PRIVATE KEY-----".to_owned(),
+        "ghp_x".into(),
+        "github_pat_x".into(),
+        format!("sk-{}", long(20)),
+        "sk-ant-x".into(),
+        format!("AKIA{}", "A".repeat(16)),
+        "xoxa-1".into(),
+        "xoxb-1".into(),
+        "xoxp-1".into(),
+        "xoxr-1".into(),
+        "xoxs-1".into(),
+        format!("AIza{}", long(35)),
+    ];
+    let mut input = String::new();
+    for (line, _) in &cases {
+        input += &(line.clone() + "\n");
+    }
+    for secret in &secrets {
+        input += &text(&format!("secretcanaryq {secret}"));
+        input += "\n";
+    }
+    for plain in [
+        "sk-short",
+        "AKIAshort",
+        "-----BEGIN PUBLIC KEY-----",
+        "risk-taking",
+    ] {
+        input += &text(&format!("storedcanaryq {plain}"));
+        input += "\n";
+    }
+    let results = engine.ingest(input.as_bytes()).unwrap();
+    let expected = cases
+        .iter()
+        .map(|(_, c)| *c)
+        .chain(secrets.iter().map(|_| "secret_detected"));
+    for (result, code) in results.iter().zip(expected) {
+        assert_eq!(*result, Status::Rejected(code));
+    }
+    assert!(
+        results[cases.len() + secrets.len()..]
+            .iter()
+            .all(|r| matches!(r, Status::Ok(_)))
+    );
+    let journal = engine.runtime.sink();
+    assert_eq!(journal.page_hits("secretcanaryq"), 0);
+    assert!(journal.page_hits("storedcanaryq") > 0);
+    let lines = "[1]\n".repeat(500);
+    assert_eq!(engine.ingest(lines.as_bytes()).unwrap().len(), 500);
+    let lines = lines + "[1]";
+    assert_eq!(code(engine.ingest(lines.as_bytes())), "batch_too_large");
+    let big = text(&long(32000)) + "\n";
+    assert_eq!(
+        code(engine.ingest(big.repeat(263).as_bytes())),
+        "batch_too_large"
+    );
+    assert_eq!(engine.recent(&Query::default()).unwrap().len(), 4);
+}
+
+#[test]
+fn reads_filter_and_refuse_out_of_range_values() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let text = format!("alpha {}", "é".repeat(40));
+    let lines = format!(
+        "{}\n{}\n",
+        json!({"v": 1, "feeder": "git", "text": text}),
+        json!({"v": 1, "feeder": "note", "text": "alpha two"})
+    );
+    for line in lines.lines() {
+        assert!(matches!(
+            engine.ingest(line.as_bytes()).unwrap()[0],
+            Status::Ok(_)
+        ));
+        home.clock.advance(2 * HOUR);
+    }
+    let count = |q: Query| engine.recent(&q).unwrap().len();
+    assert_eq!(count(query(Some("3h"), &[])), 1);
+    assert_eq!(count(query(Some("1d"), &[])), 2);
+    assert_eq!(count(query(Some("2026-10-01T01:00:00Z"), &[])), 1);
+    assert_eq!(count(query(None, &[Feeder::Git])), 1);
+    let found = engine
+        .search("alpha", &query(None, &[Feeder::Note]))
+        .unwrap();
+    assert_eq!(
+        (found.len(), found[0].at.as_str()),
+        (1, "2026-10-01T02:00:00Z")
+    );
+    let short = Query {
+        snippet_bytes: 40,
+        limit: 1,
+        ..query(None, &[Feeder::Git])
+    };
+    let snippet = &engine.recent(&short).unwrap()[0].snippet;
+    assert!(snippet.len() <= 40 && snippet.ends_with("..."));
+    let bad = [
+        Query {
+            limit: 0,
+            ..Query::default()
+        },
+        Query {
+            limit: 51,
+            ..Query::default()
+        },
+        Query {
+            snippet_bytes: 39,
+            ..Query::default()
+        },
+        Query {
+            snippet_bytes: 2001,
+            ..Query::default()
+        },
+        query(Some("yesterday"), &[]),
+        query(Some("h"), &[]),
+        query(Some("999999999999d"), &[]),
+    ];
+    for q in bad {
+        assert_eq!(engine.recent(&q).err().map(|e| e.exit_code()), Some(64));
+    }
+    let edges = Query {
+        limit: 50,
+        snippet_bytes: 2000,
+        ..Query::default()
+    };
+    assert_eq!(engine.recent(&edges).unwrap().len(), 2);
+    for terms in ["a b c d e f g h i", "", &"a".repeat(513)] {
+        assert_eq!(code(engine.search(terms, &Query::default())), "usage");
+    }
 }
 
 #[test]
