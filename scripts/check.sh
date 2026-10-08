@@ -10,6 +10,9 @@ fi
 sh scripts/no-network.sh
 # install.sh / smoke.sh: parse + fake-toolchain cases, no build (BRA-235).
 sh scripts/test-install.sh
+# The guard's own self-test (offline, fake cargo tools, a few seconds), so it
+# cannot silently rot when the allowlisted file moves (BRA-224).
+sh scripts/test-supply-chain.sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 # owner-ui serve is feature-gated (BRA-224); keep clippy clean with it on too.
