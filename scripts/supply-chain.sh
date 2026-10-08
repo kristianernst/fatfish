@@ -3,44 +3,65 @@
 # sources), then cargo-audit (RustSec) when installed. BRA-209 / BRA-210.
 #
 # Not part of check.sh: it fetches the RustSec advisory DB (network) and
-# needs tools that check.sh does not.
+# needs tools that check.sh does not. Gates run it on any PR touching
+# Cargo.lock. scripts/test-supply-chain.sh tests the tool lookup offline.
 #
 # Install (versions used for the BRA-209 audit):
 #   cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2
 # or into a separate root, then point FATFISH_CARGO_TOOLS at its bin/:
 #   cargo install --locked --root /path/tools cargo-deny@0.20.2 cargo-audit@0.22.2
+#   FATFISH_CARGO_TOOLS=/path/tools/bin sh scripts/supply-chain.sh
 #
-# Tool lookup: $FATFISH_CARGO_TOOLS, /workspace/lars-cargo-tools/bin,
-# ~/.cargo/bin, then PATH. cargo-deny is required; cargo-audit is skipped
-# with a note if it is missing.
+# Tool lookup (cargo-deny, cargo-audit), first hit wins:
+#   $FATFISH_CARGO_TOOLS, then ~/.cargo/bin, then PATH.
+# There is no built-in tools dir; set FATFISH_CARGO_TOOLS for one.
+# `cargo` itself is rustup's (~/.cargo/bin first in PATH); a cargo in
+# $FATFISH_CARGO_TOOLS is never used. The tools run by absolute path, so
+# cargo's own subcommand search cannot pick a different copy.
+# cargo-deny is required; cargo-audit is skipped with a WARNING if missing.
 # Exit: 0 clean (warnings allowed, e.g. duplicates); non-zero on any
 # advisory, license, source or ban error, or if cargo-deny is missing.
 set -eu
 cd "$(dirname "$0")/.."
 
-for dir in "${FATFISH_CARGO_TOOLS:-}" /workspace/lars-cargo-tools/bin "$HOME/.cargo/bin"; do
-  if [ -n "$dir" ] && [ -d "$dir" ]; then
-    PATH="$dir:$PATH"
-  fi
-done
 # rustup's cargo must win over an older distro cargo (see CONTRIBUTING).
 PATH="$HOME/.cargo/bin:$PATH"
 export PATH
+CARGO="$(command -v cargo || true)"
+export CARGO
 
-if ! command -v cargo-deny >/dev/null 2>&1; then
+tools_dir="${FATFISH_CARGO_TOOLS:-}"
+if [ -n "$tools_dir" ] && [ ! -d "$tools_dir" ]; then
+  echo "WARNING: supply-chain: FATFISH_CARGO_TOOLS=$tools_dir is not a directory; ignored." >&2
+  tools_dir=
+fi
+
+# find_tool NAME: print the path of the first executable NAME in lookup order.
+find_tool() {
+  for dir in "$tools_dir" "$HOME/.cargo/bin"; do
+    if [ -n "$dir" ] && [ -f "$dir/$1" ] && [ -x "$dir/$1" ]; then
+      echo "$dir/$1"
+      return 0
+    fi
+  done
+  command -v "$1" 2>/dev/null
+}
+
+if ! deny="$(find_tool cargo-deny)"; then
   echo "supply-chain: cargo-deny not found." >&2
   echo "  cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2" >&2
   echo "  (or set FATFISH_CARGO_TOOLS to a directory containing cargo-deny)" >&2
   exit 2
 fi
 
-echo "supply-chain: $(cargo-deny --version)"
-cargo deny --locked check advisories bans licenses sources
+echo "supply-chain: $("$deny" --version) ($deny)"
+# Same argv cargo would pass for `cargo deny ...`.
+"$deny" deny --locked check advisories bans licenses sources
 
-if command -v cargo-audit >/dev/null 2>&1; then
-  echo "supply-chain: $(cargo-audit --version 2>/dev/null | sed 's/^cargo-audit-audit/cargo-audit/')"
-  cargo audit --deny warnings
+if audit="$(find_tool cargo-audit)"; then
+  echo "supply-chain: $("$audit" --version 2>/dev/null | sed 's/^cargo-audit-audit/cargo-audit/') ($audit)"
+  "$audit" audit --deny warnings
 else
-  echo "supply-chain: cargo-audit not found; skipped (cargo-deny already covered advisories)."
+  echo "WARNING: supply-chain: cargo-audit not found; skipped (cargo-deny already covered advisories)." >&2
 fi
 echo "supply-chain: ok"
