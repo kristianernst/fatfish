@@ -1005,3 +1005,69 @@ fn paths_follow_home_then_fatfish_home_then_xdg() {
         (at("g/agents.key"), at("g/agents/"))
     );
 }
+
+/// Every file in a journal directory with its bytes, by name.
+fn files(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| (p.clone(), fs::read(p).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// BRA-187: search, recent, context and status never write the journal. With nothing due,
+/// the store, its -wal and -shm (missing or not) and the copy stay byte for byte, whether the
+/// last writer closed cleanly or left its WAL and index behind.
+#[test]
+fn reads_change_nothing_when_nothing_is_due() {
+    use fatfish_spikes::engine::{Engine, Paths};
+    use fatfish_spikes::policy::clock::MonotonicClock;
+    use std::os::unix::fs::DirBuilderExt;
+    let closed = Home::new("reads-closed");
+    assert_eq!(closed.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(closed.run(&note, "", false).code, 0);
+    let paths = Paths::under(&closed.0.join("h")).unwrap();
+    let clock = std::rc::Rc::new(MonotonicClock::default());
+    let mut engine =
+        Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
+    let git = br#"{"v":1,"feeder":"git","text":"Fix the sleep","ref":"75567e8","locator":"site"}"#;
+    engine.ingest(git).unwrap();
+    // The store, its WAL and its index, copied while the writer holds them.
+    let open = Home::new("reads-open");
+    let agents = open.0.join("h/agents");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&agents)
+        .unwrap();
+    fs::copy(&paths.key, open.0.join("h/agents.key")).unwrap();
+    for name in [
+        "journal.db",
+        "journal.db-wal",
+        "journal.db-shm",
+        "writer.lock",
+    ] {
+        fs::copy(paths.journal.join(name), agents.join(name)).unwrap();
+    }
+    drop(engine);
+    assert!(fs::metadata(agents.join("journal.db-wal")).unwrap().len() > 0);
+    for home in [&closed, &open] {
+        let agents = home.0.join("h/agents");
+        fs::write(agents.join("journal.pre-upgrade.db"), b"copy bytes").unwrap();
+        let before = files(&agents);
+        for args in [
+            &["search", "sleep"][..],
+            &["recent"],
+            &["context", "sleep"],
+            &["status"],
+        ] {
+            let run = home.run(args, "", false);
+            assert_eq!(run.code, 0, "{args:?} {run:?}");
+            assert!(run.out.contains("sleep") || args == ["status"], "{run:?}");
+            assert_eq!(files(&agents), before, "{args:?} wrote the journal");
+        }
+    }
+}

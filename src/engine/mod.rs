@@ -355,67 +355,6 @@ impl Engine {
         stored.map(Status::Ok).ok_or_else(|| Error::of("internal"))
     }
 
-    /// Items matching every term, newest first.
-    pub fn search(&self, terms: &str, query: &Query) -> Result<Vec<Hit>, Error> {
-        let filter = self.filter(query)?;
-        let journal = self.runtime.sink();
-        hits(
-            journal.search_filtered(&agents(), terms, &filter, query.limit)?,
-            query,
-        )
-    }
-
-    /// The newest items first.
-    pub fn recent(&self, query: &Query) -> Result<Vec<Hit>, Error> {
-        let filter = self.filter(query)?;
-        hits(
-            self.runtime
-                .sink()
-                .recent(&agents(), &filter, query.limit)?,
-            query,
-        )
-    }
-
-    /// A markdown brief for a task (BRA-185 v1.2): items matching any term,
-    /// best bm25 first, or with no terms the newest since `brief.since`,
-    /// packed to `brief.budget` x 4 bytes.
-    pub fn context(&self, terms: &str, brief: &Brief) -> Result<String, Error> {
-        if !(100..=4000).contains(&brief.budget) {
-            return Err(Error::of("budget_invalid"));
-        }
-        let words: Vec<&str> = terms.split_whitespace().collect();
-        if words.is_empty() && brief.since.is_none() {
-            return Err(Error::of("usage"));
-        }
-        let filter = Filter {
-            since: brief.since.as_deref().map(|s| self.since(s)).transpose()?,
-            feeders: brief.feeders.clone(),
-        };
-        let journal = self.runtime.sink();
-        let terms = (!words.is_empty()).then_some(terms);
-        let (records, more) = journal.context(&agents(), terms, &filter)?;
-        let fields: Vec<_> = records.iter().filter_map(fields).collect();
-        let items: Vec<_> = fields
-            .iter()
-            .map(|(feeder, reference, id, text)| context::Item {
-                feeder: *feeder,
-                reference: reference.as_deref(),
-                id,
-                text,
-            })
-            .collect();
-        let empty =
-            items.is_empty() && journal.recent(&agents(), &Filter::default(), 1)?.is_empty();
-        Ok(context::pack(
-            &words,
-            brief.since.as_deref(),
-            &items,
-            more,
-            empty,
-            brief.budget,
-        ))
-    }
-
     /// Returns how many items and coverage gaps were forgotten. A forget that
     /// matches anything first deletes the pre-upgrade copy; if it can't,
     /// nothing is forgotten.
@@ -477,39 +416,156 @@ impl Engine {
             self_check: "ok",
         })
     }
+}
 
-    fn filter(&self, query: &Query) -> Result<Filter, Error> {
-        if !(1..=50).contains(&query.limit) || !(40..=2000).contains(&query.snippet_bytes) {
+/// The read commands (BRA-187), over the writer's journal (`Engine`) or a read-only one
+/// (`Reader`).
+pub trait Reads {
+    fn journal(&self) -> &Journal;
+
+    /// Items matching every term, newest first.
+    fn search(&self, terms: &str, query: &Query) -> Result<Vec<Hit>, Error> {
+        let filter = filter(self.journal(), query)?;
+        let journal = self.journal();
+        hits(
+            journal.search_filtered(&agents(), terms, &filter, query.limit)?,
+            query,
+        )
+    }
+
+    /// The newest items first.
+    fn recent(&self, query: &Query) -> Result<Vec<Hit>, Error> {
+        let filter = filter(self.journal(), query)?;
+        hits(
+            self.journal().recent(&agents(), &filter, query.limit)?,
+            query,
+        )
+    }
+
+    /// A markdown brief for a task (BRA-185 v1.2): items matching any term,
+    /// best bm25 first, or with no terms the newest since `brief.since`,
+    /// packed to `brief.budget` x 4 bytes.
+    fn context(&self, terms: &str, brief: &Brief) -> Result<String, Error> {
+        if !(100..=4000).contains(&brief.budget) {
+            return Err(Error::of("budget_invalid"));
+        }
+        let words: Vec<&str> = terms.split_whitespace().collect();
+        if words.is_empty() && brief.since.is_none() {
             return Err(Error::of("usage"));
         }
-        let since = query.since.as_deref().map(|s| self.since(s)).transpose()?;
-        Ok(Filter {
-            since,
-            feeders: query.feeders.clone(),
-        })
+        let filter = Filter {
+            since: brief
+                .since
+                .as_deref()
+                .map(|s| since(self.journal(), s))
+                .transpose()?,
+            feeders: brief.feeders.clone(),
+        };
+        let journal = self.journal();
+        let terms = (!words.is_empty()).then_some(terms);
+        let (records, more) = journal.context(&agents(), terms, &filter)?;
+        let fields: Vec<_> = records.iter().filter_map(fields).collect();
+        let items: Vec<_> = fields
+            .iter()
+            .map(|(feeder, reference, id, text)| context::Item {
+                feeder: *feeder,
+                reference: reference.as_deref(),
+                id,
+                text,
+            })
+            .collect();
+        let empty =
+            items.is_empty() && journal.recent(&agents(), &Filter::default(), 1)?.is_empty();
+        Ok(context::pack(
+            &words,
+            brief.since.as_deref(),
+            &items,
+            more,
+            empty,
+            brief.budget,
+        ))
     }
 
-    /// `2h`, `1d` or an RFC 3339 time, by the engine's clock.
-    fn since(&self, spec: &str) -> Result<String, Error> {
-        let count = |n: &str, unit: u64| n.parse::<u64>().ok()?.checked_mul(unit);
-        let ns = match spec.split_at_checked(spec.len().saturating_sub(1)) {
-            Some((n, "h")) => count(n, 3_600_000_000_000),
-            Some((n, "d")) => count(n, 86_400_000_000_000),
-            _ => None,
-        };
-        match ns {
-            Some(ns) => self
-                .runtime
-                .sink()
-                .wall_now_ns()
-                .checked_sub(ns)
-                .map(wall_utc),
-            None => OffsetDateTime::parse(spec, &Rfc3339)
-                .ok()
-                .map(|_| spec.to_owned()),
-        }
-        .ok_or_else(|| Error::of("usage"))
+    fn status(&self) -> Result<Health, Error> {
+        status::status(self.journal())
     }
+}
+
+impl Reads for Engine {
+    fn journal(&self) -> &Journal {
+        self.runtime.sink()
+    }
+}
+
+/// What `search`, `recent`, `context` and `status` read through: `Journal::open_read`, so
+/// the journal stays byte for byte as it was unless rows were due to expire.
+pub struct Reader(Journal);
+
+impl Reads for Reader {
+    fn journal(&self) -> &Journal {
+        &self.0
+    }
+}
+
+impl Reader {
+    /// As `Engine::open` waits and checks. A store that needs an upgrade or WAL recovery gets
+    /// the writer's journal open first (no sources, no resume), then is read.
+    pub fn open(paths: &Paths, clock: Rc<dyn WallClock>, wait: Duration) -> Result<Self, Error> {
+        if wait > MAX_WAIT {
+            return Err(Error::of("usage"));
+        }
+        let key = read_key(paths)?;
+        let open =
+            || match Journal::open_read(&paths.journal, key.as_ref(), Box::new(clock.clone())) {
+                Err(e) if e == "journal_needs_upgrade" || e == "journal_snapshot_unavailable" => {
+                    Ok(None)
+                }
+                opened => opened.map(Some),
+            };
+        let journal = match waiting(paths, &key, wait, open)? {
+            Some(journal) => journal,
+            None => {
+                drop(open_waiting(paths, &key, &clock, wait)?);
+                waiting(paths, &key, wait, open)?.ok_or_else(|| Error::of("internal"))?
+            }
+        };
+        if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
+            return Err(Error::of("workspace_mismatch"));
+        }
+        Ok(Self(journal))
+    }
+}
+
+fn filter(journal: &Journal, query: &Query) -> Result<Filter, Error> {
+    if !(1..=50).contains(&query.limit) || !(40..=2000).contains(&query.snippet_bytes) {
+        return Err(Error::of("usage"));
+    }
+    let since = query
+        .since
+        .as_deref()
+        .map(|s| since(journal, s))
+        .transpose()?;
+    Ok(Filter {
+        since,
+        feeders: query.feeders.clone(),
+    })
+}
+
+/// `2h`, `1d` or an RFC 3339 time, by the engine's clock.
+fn since(journal: &Journal, spec: &str) -> Result<String, Error> {
+    let count = |n: &str, unit: u64| n.parse::<u64>().ok()?.checked_mul(unit);
+    let ns = match spec.split_at_checked(spec.len().saturating_sub(1)) {
+        Some((n, "h")) => count(n, 3_600_000_000_000),
+        Some((n, "d")) => count(n, 86_400_000_000_000),
+        _ => None,
+    };
+    match ns {
+        Some(ns) => journal.wall_now_ns().checked_sub(ns).map(wall_utc),
+        None => OffsetDateTime::parse(spec, &Rfc3339)
+            .ok()
+            .map(|_| spec.to_owned()),
+    }
+    .ok_or_else(|| Error::of("usage"))
 }
 
 fn codes(list: &'static str) -> impl Iterator<Item = &'static str> {

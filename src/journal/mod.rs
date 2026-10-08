@@ -180,14 +180,78 @@ impl Journal {
             owner
         };
         runtime::stored_pause(&db)?;
-        let digest_key = derive_key(key, b"fatfish/journal/payload-digest/v1");
-        let submission_key = derive_key(key, b"fatfish/agents/submission/v1");
-        let mut journal = Self {
+        let mut journal = Self::assemble(db, directory, lock, key, owner_principal_id, clock);
+        if journal.expire(&now).is_err() {
+            // Authentication/version checks already succeeded. Keep recovery and
+            // deletion available even when storage cannot complete maintenance.
+            journal.paused = true;
+            journal.write_failed += 1;
+        }
+        Ok(journal)
+    }
+
+    /// For the read commands (BRA-187): the store as `forget --dry-run` reads it, under the
+    /// writer lock and through a read-only connection, so nothing is registered, resumed,
+    /// checkpointed or upgraded. Rows due to expire still go first (privacy before a
+    /// byte-identical store): expiry alone runs, with its copy-drop rule, and if it fails the
+    /// reads leave due rows out themselves. A store below the current format is refused with
+    /// `journal_needs_upgrade`.
+    pub fn open_read(
+        directory: &Path,
+        key: &[u8],
+        clock: Box<dyn WallClock>,
+    ) -> Result<Self, String> {
+        let cipher = VerifiedCipher::linked()?;
+        let Snapshot {
+            mut db,
+            directory,
+            clock,
+            _lock,
+        } = Snapshot::open_with(&cipher, directory, key, clock)?;
+        let version = "SELECT value FROM schema_meta WHERE key='schema_version'";
+        if db.scalar(version, &[])? != Cell::Text(CURRENT_FORMAT.into()) {
+            return Err("journal_needs_upgrade".into());
+        }
+        let now = canonical(&wall_utc(clock.wall_ns()))?;
+        let due = read::expired(&db, &now)?;
+        if due != (false, false) {
+            // The only writer connection a read opens; it closes before the reads start.
+            drop(db);
+            let path = directory.join("journal.db");
+            let _ = cipher
+                .open(&path, key, false)
+                .and_then(|writer| read::expire_due(&writer, &directory, &now));
+            db = cipher.open_snapshot(&path, key)?;
+        }
+        let owner = text(&db.scalar(
+            "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
+            &[],
+        )?)?
+        .to_owned();
+        Ok(Self::assemble(
+            db,
+            directory,
+            _lock,
+            key,
+            owner,
+            Some(clock),
+        ))
+    }
+
+    fn assemble(
+        db: Connection,
+        directory: PathBuf,
+        lock: WriterLock,
+        key: &[u8],
+        owner_principal_id: String,
+        clock: Option<Box<dyn WallClock>>,
+    ) -> Self {
+        Self {
             db,
             directory,
             _lock: lock,
-            digest_key,
-            submission_key,
+            digest_key: derive_key(key, b"fatfish/journal/payload-digest/v1"),
+            submission_key: derive_key(key, b"fatfish/agents/submission/v1"),
             owner_principal_id,
             pending: BTreeMap::new(),
             outcomes: VecDeque::new(),
@@ -201,14 +265,7 @@ impl Journal {
             clock,
             #[cfg(test)]
             fault: None,
-        };
-        if journal.expire(&now).is_err() {
-            // Authentication/version checks already succeeded. Keep recovery and
-            // deletion available even when storage cannot complete maintenance.
-            journal.paused = true;
-            journal.write_failed += 1;
         }
-        Ok(journal)
     }
 
     pub(crate) fn directory(&self) -> &Path {

@@ -1,8 +1,8 @@
 use super::*;
 use crate::policy::clock::ManualClock;
 use crate::runtime::sink::Item;
-use crate::storage::VerifiedCipher;
 use crate::storage::host::{TempDir, random_uuid};
+use crate::storage::{Cell, VerifiedCipher};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -1022,4 +1022,128 @@ fn status_first_run_and_a_stuck_marker() {
         );
         fs::remove_file(&marker).unwrap();
     }
+}
+
+/// A note from Sep 1 with a gap after it, a note from Sep 20, and a pre-upgrade copy; the
+/// writer is closed and the clock is at Oct 8, past the first note's 30 days and the gap's 7.
+fn store_with_rows_due() -> Home {
+    let (home, mut engine) = home_at("2026-09-01T06:00:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-09-01T06:00:00Z",
+        &note("Old handoff"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-09-20T06:00:00Z",
+        &note("New handoff"),
+    );
+    // After the last ingest, whose commit would expire it.
+    let journal = engine.runtime.sink();
+    journal.insert_gap("g-old", "2026-09-01T07:00:00Z", "timeout", Some("note"));
+    drop(engine);
+    fs::write(home.paths.journal.join("journal.pre-upgrade.db"), b"copy").unwrap();
+    home.set("2026-10-08T07:00:00Z");
+    home
+}
+
+/// Every row of every table but the full-text index's, read without writing.
+fn tables(home: &Home) -> Vec<(String, Vec<Vec<Cell>>)> {
+    let cipher = VerifiedCipher::linked().unwrap();
+    let path = home.paths.journal.join("journal.db");
+    let db = cipher.open_snapshot(&path, &home.key()).unwrap();
+    let names = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'text_search%' ORDER BY name";
+    let names = db.query(names, &[]).unwrap();
+    names
+        .iter()
+        .map(|row| {
+            let Cell::Text(name) = &row[0] else {
+                panic!("table name")
+            };
+            let rows = db.query(&format!("SELECT * FROM {name}"), &[]).unwrap();
+            (name.clone(), rows)
+        })
+        .collect()
+}
+
+fn reader(home: &Home) -> Reader {
+    Reader::open(&home.paths, home.clock(), Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn texts(hits: &[Hit]) -> Vec<&str> {
+    hits.iter().map(|hit| hit.snippet.as_str()).collect()
+}
+
+/// BRA-187: with rows due, a read runs expiry alone. The due rows and the copy are gone;
+/// every other row is as it was (only expiry's cleanup flag moves), sources and control
+/// state included.
+#[test]
+fn a_read_with_rows_due_only_expires_them() {
+    let home = store_with_rows_due();
+    let before = tables(&home);
+    let reader = reader(&home);
+    assert_eq!(
+        texts(&reader.recent(&Query::default()).unwrap()),
+        ["New handoff"]
+    );
+    drop(reader);
+    assert!(!home.paths.journal.join("journal.pre-upgrade.db").exists());
+    let after = tables(&home);
+    let names = |t: &[(String, Vec<Vec<Cell>>)]| -> Vec<String> {
+        t.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(names(&after), names(&before));
+    let mut changed = Vec::new();
+    for ((name, was), (_, now)) in before.iter().zip(&after) {
+        if name == "journal_maintenance" {
+            continue;
+        }
+        assert!(
+            now.iter().all(|row| was.contains(row)),
+            "{name} gained rows"
+        );
+        if now.len() != was.len() {
+            changed.push((name.as_str(), was.len() - now.len()));
+        }
+    }
+    assert_eq!(
+        changed,
+        [
+            ("coverage_gaps", 1),
+            ("observation_expiry", 1),
+            ("observation_payloads", 1),
+            ("observations", 1),
+            ("payloads", 1),
+        ]
+    );
+}
+
+/// When the expiry can't run (the journal directory is read-only: no copy unlinked, no
+/// writer opened, nothing deleted), the reads still leave out the rows that were due: none is
+/// searched, listed, briefed or counted.
+#[test]
+fn reads_never_show_due_rows_when_expiry_fails() {
+    let home = store_with_rows_due();
+    let before = tables(&home);
+    let mode = |mode| fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    let reader = reader(&home);
+    assert_eq!(
+        texts(&reader.recent(&Query::default()).unwrap()),
+        ["New handoff"]
+    );
+    assert!(reader.search("old", &Query::default()).unwrap().is_empty());
+    let brief = reader.context("old", &brief(None, 800)).unwrap();
+    assert!(!brief.contains("Old"), "{brief}");
+    assert!(reader.journal().gaps().unwrap().is_empty());
+    let Continuity::Healthy { since } = reader.status().unwrap().continuity else {
+        panic!("not healthy")
+    };
+    assert_eq!(since, "2026-09-20T06:00:00Z");
+    drop(reader);
+    mode(0o700).unwrap();
+    assert!(home.paths.journal.join("journal.pre-upgrade.db").exists());
+    assert!(tables(&home) == before, "the failed expiry deleted rows");
 }

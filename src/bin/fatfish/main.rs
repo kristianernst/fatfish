@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish_spikes::engine::{
-    Brief, Engine, Error, Hit, Init, Line, Paths, Preview, Query, Selector, Status,
+    Brief, Engine, Error, Hit, Init, Line, Paths, Preview, Query, Reader, Reads, Selector, Status,
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
@@ -231,12 +231,13 @@ impl Cli {
             let selector = selector.expect("forget selector");
             return self.preview(&Engine::preview_forget(paths, clock, wait, &selector)?);
         }
-        let mut engine = Engine::open(paths, clock, wait)?;
+        // Reads never write the journal (BRA-187); only ingest and forget open it to write.
+        let reader = || Reader::open(paths, clock.clone(), wait);
         match command.as_str() {
-            "ingest" => self.ingest(&mut engine),
+            "ingest" => self.ingest(&mut Engine::open(paths, clock, wait)?),
             "search" => {
                 let terms = terms.unwrap_or_default();
-                let hits = engine
+                let hits = reader()?
                     .search(&terms, &query)
                     .map_err(|e| self.since_usage(e))?;
                 self.hits(
@@ -246,14 +247,14 @@ impl Cli {
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");
-                let brief = engine
+                let brief = reader()?
                     .context(&terms, &brief)
                     .map_err(|e| self.since_usage(e))?;
                 let _ = std::io::stdout().lock().write_all(brief.as_bytes());
                 Ok(0)
             }
             "status" => {
-                let health = engine.status()?;
+                let health = reader()?.status()?;
                 if self.json {
                     say(&status::json(&health, &local_offset));
                 } else {
@@ -268,7 +269,7 @@ impl Cli {
                 Ok(status::exit(&health))
             }
             "recent" => {
-                let hits = engine.recent(&query).map_err(|e| self.since_usage(e))?;
+                let hits = reader()?.recent(&query).map_err(|e| self.since_usage(e))?;
                 let filtered = self.args.has("--since") || self.args.has("--feeder");
                 self.hits(
                     &hits,
@@ -279,6 +280,7 @@ impl Cli {
                 )
             }
             _ => {
+                let mut engine = Engine::open(paths, clock, wait)?;
                 let (items, gaps) = engine.forget(&selector.expect("forget selector"))?;
                 if self.json {
                     emit(Ordered(&[

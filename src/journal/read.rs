@@ -175,9 +175,10 @@ impl Journal {
         upgrade_marker(&self.directory)
     }
 
-    /// Every stored coverage gap, oldest first.
+    /// Every stored coverage gap not yet due to expire, oldest first.
     pub fn gaps(&self) -> Result<Vec<Gap>, String> {
-        let rows = self.db.query(GAPS_SQL, &[])?;
+        let kept_after = expiry(&canonical(&self.now())?, -7)?;
+        let rows = self.db.query(GAPS_SQL, &[Param::Text(&kept_after)])?;
         rows.iter()
             .map(|row| {
                 Ok(Gap {
@@ -327,15 +328,7 @@ impl Journal {
             }
             return Ok(());
         }
-        // Expired rows (records or gaps) must not live on in the pre-upgrade copy: it goes first,
-        // as in forget, so a copy that cannot be removed deletes nothing and the next expire
-        // retries both. The journal is open, so its store is at the current format and no
-        // upgrade is genuinely mid-flight; a leftover upgrade marker does not keep the copy here.
-        // An open that ran an upgrade step never gets here with rows due: upgrade_store expired
-        // them first and dropped any older copy that held them. Every other copy predates this
-        // expiry, so it goes, even on a later open that only removes a stuck marker.
-        drop_pre_upgrade_copy(&self.directory, None)?;
-        delete_expired(&self.db, &now)?;
+        expire_due(&self.db, &self.directory, &now)?;
         let _ = self.checkpoint();
         Ok(())
     }
@@ -472,6 +465,20 @@ pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String
     Ok((records, gaps))
 }
 
+/// What expiry does once rows are due: the copy first, then the DELETE. Shared by every
+/// open and by the read commands (BRA-187).
+pub(super) fn expire_due(db: &Connection, directory: &Path, now: &str) -> Result<(), String> {
+    // Expired rows (records or gaps) must not live on in the pre-upgrade copy: it goes first,
+    // as in forget, so a copy that cannot be removed deletes nothing and the next expire
+    // retries both. The journal is open, so its store is at the current format and no
+    // upgrade is genuinely mid-flight; a leftover upgrade marker does not keep the copy here.
+    // An open that ran an upgrade step never gets here with rows due: upgrade_store expired
+    // them first and dropped any older copy that held them. Every other copy predates this
+    // expiry, so it goes, even on a later open that only removes a stuck marker.
+    drop_pre_upgrade_copy(directory, None)?;
+    delete_expired(db, now)
+}
+
 /// The expiry DELETE, in its own transaction; secure_delete scrubs the freed pages.
 pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
     let gaps_before = expiry(now, -7)?;
@@ -539,7 +546,8 @@ const CONTEXT_ROWS: i64 = 100;
 // journal::tests::plans. ?1 source, ?2 workspace, ?3 now.
 pub(super) const ACTIVITY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT json_extract(o.envelope_json,'$.item.locator')) FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
 // Rate-limited points kept 7 days: a scan of a handful of rows. Plan pinned.
-pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps ORDER BY wall_start_utc,gap_id";
+// ?1 the oldest wall end expiry keeps.
+pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
 // This observation's refs drive and payloads are looked up by key, never scanned by workspace.
 // ?1 observation id, ?2 workspace, ?3 now.
 pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";

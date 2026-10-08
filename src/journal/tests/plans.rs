@@ -362,7 +362,7 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
 fn gaps_are_one_scan_of_the_gap_table() {
     let fixture = Fixture::new();
     let journal = fixture.create();
-    let plan = loops(&journal, GAPS_SQL, &[]);
+    let plan = loops(&journal, GAPS_SQL, &[Param::Text(DATE)]);
     assert_eq!(plan.len(), 1, "{plan:?}");
     assert!(plan[0].1.starts_with("SCAN coverage_gaps"), "{plan:?}");
 }
