@@ -1,0 +1,96 @@
+{
+  "v": 1,
+  "file": "ingest-reject.v1.jsonl",
+  "lines": 9,
+  "command": "fatfish ingest < ingest-reject.v1.jsonl",
+  "exit": 1,
+  "note": "BRA-188 v1.6 (George ruling 2026-10-08). Each line breaks exactly one engine rule (PR #133 at ad6be246) and is otherwise valid, so the only possible code is field_invalid. Nothing is stored. TTY lines come from CLI copy v1.4 (field_invalid variants) with the real line number. v1.6 adds lines 8 and 9: a ref and a locator that end in a newline (\"a\\n\"), a C0 control character that a regex $ matching before a final newline would miss.",
+  "piped_stdout": [
+    "{\"v\":1,\"line\":1,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
+    "{\"v\":1,\"line\":2,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
+    "{\"v\":1,\"line\":3,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
+    "{\"v\":1,\"line\":4,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
+    "{\"v\":1,\"line\":5,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
+    "{\"v\":1,\"line\":6,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
+    "{\"v\":1,\"line\":7,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
+    "{\"v\":1,\"line\":8,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
+    "{\"v\":1,\"line\":9,\"status\":\"rejected\",\"code\":\"field_invalid\"}"
+  ],
+  "tty_stdout": "Stored 0, 0 duplicates, 9 rejected.",
+  "tty_stderr": [
+    "Line 1 not stored: ref has control characters. Remove them",
+    "Line 2 not stored: locator is \".\" or \"..\". Send the folder name",
+    "Line 3 not stored: item is empty. Leave it out",
+    "Line 4 not stored: item.locator is \".\" or \"..\". Send the name",
+    "Line 5 not stored: locator has control characters. Remove them",
+    "Line 6 not stored: item.ref has control characters. Remove them",
+    "Line 7 not stored: item.locator has control characters. Cut them",
+    "Line 8 not stored: ref has control characters. Remove them",
+    "Line 9 not stored: locator has control characters. Remove them"
+  ],
+  "cases": [
+    {
+      "line": 1,
+      "code": "field_invalid",
+      "field": "ref",
+      "rule": "control character (C0, U+001B ESC)",
+      "tty": "Line 1 not stored: ref has control characters. Remove them"
+    },
+    {
+      "line": 2,
+      "code": "field_invalid",
+      "field": "locator",
+      "rule": "locator is ..",
+      "tty": "Line 2 not stored: locator is \".\" or \"..\". Send the folder name"
+    },
+    {
+      "line": 3,
+      "code": "field_invalid",
+      "field": "item",
+      "rule": "empty item",
+      "tty": "Line 3 not stored: item is empty. Leave it out"
+    },
+    {
+      "line": 4,
+      "code": "field_invalid",
+      "field": "item.locator",
+      "rule": "locator is .",
+      "tty": "Line 4 not stored: item.locator is \".\" or \"..\". Send the name"
+    },
+    {
+      "line": 5,
+      "code": "field_invalid",
+      "field": "locator",
+      "rule": "control character (C1, U+0085 NEL)",
+      "tty": "Line 5 not stored: locator has control characters. Remove them"
+    },
+    {
+      "line": 6,
+      "code": "field_invalid",
+      "field": "item.ref",
+      "rule": "control character (DEL, U+007F)",
+      "tty": "Line 6 not stored: item.ref has control characters. Remove them"
+    },
+    {
+      "line": 7,
+      "code": "field_invalid",
+      "field": "item.locator",
+      "rule": "control character (C0, U+0009 TAB)",
+      "tty": "Line 7 not stored: item.locator has control characters. Cut them"
+    },
+    {
+      "line": 8,
+      "code": "field_invalid",
+      "field": "ref",
+      "rule": "control character (C0, U+000A LF, trailing newline)",
+      "tty": "Line 8 not stored: ref has control characters. Remove them"
+    },
+    {
+      "line": 9,
+      "code": "field_invalid",
+      "field": "locator",
+      "rule": "control character (C0, U+000A LF, trailing newline)",
+      "tty": "Line 9 not stored: locator has control characters. Remove them"
+    }
+  ]
+}

@@ -55,19 +55,51 @@ pub struct Item {
     locator: Option<String>,
 }
 
+/// Why a ref or locator is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Issue {
+    TooLong,
+    Empty,
+    Control,
+    Dots,
+    Path,
+}
+
+impl Issue {
+    /// A ref (200 bytes) or, with `locator`, a locator (512 bytes, a basename).
+    pub fn of(value: &str, locator: bool) -> Option<Self> {
+        let path = value.contains(['/', '\\']);
+        match value {
+            _ if value.len() > if locator { 512 } else { 200 } => Some(Self::TooLong),
+            "" => Some(Self::Empty),
+            _ if value.contains(char::is_control) => Some(Self::Control),
+            "." | ".." if locator => Some(Self::Dots),
+            _ if locator && path => Some(Self::Path),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::TooLong => "field_too_long",
+            _ => "field_invalid",
+        }
+    }
+}
+
 impl Item {
     /// Over a cap is refused, never truncated. Neither may be empty or hold a
     /// control character (C0, DEL, C1); a locator is a basename only.
     pub fn new(reference: Option<&str>, locator: Option<&str>) -> Result<Self, &'static str> {
-        let over = |value: Option<&str>, cap| value.is_some_and(|v| v.len() > cap);
-        if over(reference, 200) || over(locator, 512) {
+        let issues = [
+            reference.and_then(|r| Issue::of(r, false)),
+            locator.and_then(|l| Issue::of(l, true)),
+        ];
+        if issues.contains(&Some(Issue::TooLong)) {
             return Err("field_too_long");
         }
-        let bad = |v: &str| v.is_empty() || v.contains(char::is_control);
-        if reference.is_some_and(bad)
-            || locator.is_some_and(|l| bad(l) || l.contains(['/', '\\']) || l == "." || l == "..")
-        {
-            return Err("field_invalid");
+        if let Some(issue) = issues.into_iter().flatten().next() {
+            return Err(issue.code());
         }
         Ok(Self {
             reference: reference.map(str::to_owned),

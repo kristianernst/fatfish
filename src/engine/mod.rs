@@ -2,11 +2,15 @@
 //! policy. Personal capture is unreachable from here: the workspace is a
 //! constant, and a store holding any other workspace is refused.
 
+mod context;
 mod ingest;
+mod status;
 #[cfg(test)]
 mod tests;
 
-pub use ingest::Line;
+pub use crate::runtime::sink::Issue;
+pub use ingest::{Line, Reject};
+pub use status::{Continuity, Gap, Health, Source, State};
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -20,7 +24,7 @@ use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
-use crate::journal::{self, Filter, Forget, Journal, Record};
+use crate::journal::{self, Filter, Forget, Journal, Record, Snapshot};
 use crate::policy::authority::PolicyAuthority;
 use crate::policy::clock::{MonotonicClock, WallClock};
 use crate::policy::identity::SourceIdentity;
@@ -45,7 +49,8 @@ const INGEST: &str = "secret_detected text_too_large unknown_field invalid_json 
 const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_invalid \
     wrong_key journal_schema_version_blocked journal_migration_failed rekey_failed \
     journal_pre_upgrade_copy_not_removed journal_upgrade_needs_space \
-    sqlcipher_build_not_verified workspace_mismatch internal journal_missing";
+    sqlcipher_build_not_verified workspace_mismatch internal journal_missing \
+    journal_snapshot_unavailable journal_gap_feeder_unknown";
 /// Exit 3 and 64.
 const OTHER: &str = "journal_writer_already_open usage budget_invalid";
 
@@ -56,6 +61,9 @@ pub struct Error {
     /// `Journal format N is newer than this build. Upgrade fatfish`, when that
     /// is why the journal was refused.
     pub newer_format: Option<String>,
+    /// The feeder a stored gap names that this build doesn't know
+    /// (`journal_gap_feeder_unknown`), for the JSON line only.
+    pub feeder: Option<String>,
 }
 
 impl Error {
@@ -73,6 +81,7 @@ impl Error {
         Self {
             code,
             newer_format: None,
+            feeder: None,
         }
     }
 
@@ -85,9 +94,12 @@ impl Error {
         }
     }
 
-    /// Only a busy journal is worth retrying.
+    /// A busy journal, or one that `fatfish init` recovers, is worth retrying.
     pub fn retryable(&self) -> bool {
-        self.code == "journal_writer_already_open"
+        matches!(
+            self.code,
+            "journal_writer_already_open" | "journal_snapshot_unavailable"
+        )
     }
 }
 
@@ -117,7 +129,10 @@ impl Paths {
 
 pub enum Init {
     Created,
-    AlreadyInitialized,
+    /// `recovered`: WAL frames a killed writer left were recovered.
+    AlreadyInitialized {
+        recovered: bool,
+    },
 }
 
 /// Search and recent filters. Out-of-range values are `usage`, never clamped.
@@ -160,13 +175,44 @@ pub enum Status {
     Ok(String),
     /// The stored item's id, or `None` while the first copy is still in flight.
     Dup(Option<String>),
-    Rejected(&'static str),
+    Rejected(Reject),
 }
 
 pub enum Selector {
     Id(String),
     Feeder(Feeder),
     All,
+}
+
+/// `fatfish forget --dry-run`: how many items and coverage gaps match, the
+/// items' first and last capture times, and whether the forget would delete
+/// the pre-upgrade copy.
+pub struct Preview {
+    pub count: u64,
+    pub gaps: u64,
+    pub first_at: Option<String>,
+    pub last_at: Option<String>,
+    pub pre_upgrade_copy: bool,
+}
+
+/// `fatfish context` options. Out-of-range budgets are `budget_invalid`.
+pub struct Brief {
+    /// Tokens, about bytes/4: 100 to 4000.
+    pub budget: usize,
+    /// `2h`, `1d` or an RFC 3339 time; with no terms, required.
+    pub since: Option<String>,
+    /// Empty means every feeder.
+    pub feeders: Vec<Feeder>,
+}
+
+impl Default for Brief {
+    fn default() -> Self {
+        Self {
+            budget: 800,
+            since: None,
+            feeders: Vec::new(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -180,22 +226,34 @@ pub struct Version {
     pub self_check: &'static str,
 }
 
+/// What a real `forget` deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forgot {
+    pub items: u64,
+    pub gaps: u64,
+    /// A pre-upgrade copy was there when this engine took the writer lock (or at its last
+    /// forget) and is gone now: its open's expiry or this forget deleted it, never another
+    /// writer, which can't run while this engine holds the lock.
+    pub copy_deleted: bool,
+}
+
 pub struct Engine {
-    runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
+    // Test-only, not stable API: may change or go without notice.
+    /// Not API: public only so `tests/fatfish_cli.rs`, a separate crate that
+    /// `pub(crate)` or `#[cfg(test)]` can't reach, can plant a coverage gap.
+    #[doc(hidden)]
+    pub runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
 }
 
 impl Engine {
     /// Creates the key and the journal when neither exists. Otherwise it only
-    /// opens: a working setup is `AlreadyInitialized`, a partial or unsafe one
-    /// is refused. Nothing is ever deleted, replaced or repaired.
-    pub fn init(
-        paths: &Paths,
-        clock: Rc<dyn WallClock>,
-        wait: Duration,
-    ) -> Result<(Self, Init), Error> {
+    /// finishes interrupted writes (WAL recovery) and checks: a working setup is
+    /// `AlreadyInitialized`, a partial or unsafe one is refused. Nothing is ever
+    /// deleted or replaced.
+    pub fn init(paths: &Paths, clock: Rc<dyn WallClock>, wait: Duration) -> Result<Init, Error> {
         let exists = |path: &Path| fs::symlink_metadata(path).is_ok();
         if exists(&paths.key) || exists(&paths.journal) {
-            return Ok((Self::open(paths, clock, wait)?, Init::AlreadyInitialized));
+            return already_initialized(paths, clock, wait);
         }
         let key = random_key()?;
         for dir in [paths.key.parent(), paths.journal.parent()]
@@ -224,7 +282,8 @@ impl Engine {
             true,
             Box::new(clock.clone()),
         )?);
-        Ok((Self::open(paths, clock, wait)?, Init::Created))
+        drop(Self::open(paths, clock, wait)?);
+        Ok(Init::Created)
     }
 
     /// Key checks, then the journal (waiting up to `wait`, at most 60 s, for
@@ -319,43 +378,47 @@ impl Engine {
         stored.map(Status::Ok).ok_or_else(|| Error::of("internal"))
     }
 
-    /// Items matching every term, newest first.
-    pub fn search(&self, terms: &str, query: &Query) -> Result<Vec<Hit>, Error> {
-        let filter = self.filter(query)?;
-        let journal = self.runtime.sink();
-        hits(
-            journal.search_filtered(&agents(), terms, &filter, query.limit)?,
-            query,
-        )
-    }
-
-    /// The newest items first.
-    pub fn recent(&self, query: &Query) -> Result<Vec<Hit>, Error> {
-        let filter = self.filter(query)?;
-        hits(
-            self.runtime
-                .sink()
-                .recent(&agents(), &filter, query.limit)?,
-            query,
-        )
-    }
-
-    /// Returns how many items were forgotten. Any forget first deletes the
-    /// pre-upgrade copy; if it can't, nothing is forgotten.
-    pub fn forget(&mut self, selector: &Selector) -> Result<u64, Error> {
-        let scope = match selector {
-            Selector::Id(id) => Forget::Item {
-                workspace: agents(),
-                observation_id: id.clone(),
-            },
-            Selector::Feeder(feeder) => Forget::Source {
-                workspace: agents(),
-                source: source(*feeder),
-            },
-            Selector::All => Forget::All,
-        };
+    /// Returns how many items and coverage gaps were forgotten, and whether this engine deleted
+    /// the pre-upgrade copy. A forget that matches anything first deletes the copy; if it
+    /// can't, nothing is forgotten.
+    pub fn forget(&mut self, selector: &Selector) -> Result<Forgot, Error> {
         // Nothing is in flight between calls: each line commits before the next.
-        Ok(self.runtime.sink_mut().forget(&scope, || Ok(()))?)
+        let journal = self.runtime.sink_mut();
+        let (items, gaps) = journal.forget_counted(&scope(selector), || Ok(()))?;
+        Ok(Forgot {
+            items,
+            gaps,
+            copy_deleted: journal.pre_upgrade_copy_dropped(),
+        })
+    }
+
+    /// What `forget` would delete, read without opening the engine: no upgrade, expiry,
+    /// checkpoint or maintenance, so the journal stays byte for byte as it was (BRA-199). A
+    /// store that still needs an upgrade is read at its stored format.
+    pub fn preview_forget(
+        paths: &Paths,
+        clock: Rc<dyn WallClock>,
+        wait: Duration,
+        selector: &Selector,
+    ) -> Result<Preview, Error> {
+        if wait > MAX_WAIT {
+            return Err(Error::of("usage"));
+        }
+        let key = read_key(paths)?;
+        let snapshot = waiting(paths, &key, wait, || {
+            Snapshot::open(&paths.journal, key.as_ref(), Box::new(clock.clone()))
+        })?;
+        if snapshot.workspaces()?.iter().any(|w| w != WORKSPACE) {
+            return Err(Error::of("workspace_mismatch"));
+        }
+        let (count, gaps, first, last) = snapshot.preview_forget(&scope(selector))?;
+        Ok(Preview {
+            count,
+            gaps,
+            first_at: first.as_deref().and_then(second),
+            last_at: last.as_deref().and_then(second),
+            pre_upgrade_copy: snapshot.forget_drops_copy(count, gaps)?,
+        })
     }
 
     /// Which build is running. Fails closed when the SQLCipher self-check does.
@@ -380,39 +443,145 @@ impl Engine {
             self_check: "ok",
         })
     }
+}
 
-    fn filter(&self, query: &Query) -> Result<Filter, Error> {
-        if !(1..=50).contains(&query.limit) || !(40..=2000).contains(&query.snippet_bytes) {
+/// The read commands (BRA-187), over the writer's journal (`Engine`) or a read-only one
+/// (`Reader`).
+pub trait Reads {
+    fn journal(&self) -> &Journal;
+
+    /// Items matching every term, newest first.
+    fn search(&self, terms: &str, query: &Query) -> Result<Vec<Hit>, Error> {
+        let filter = filter(self.journal(), query)?;
+        let journal = self.journal();
+        hits(
+            journal.search_filtered(&agents(), terms, &filter, query.limit)?,
+            query,
+        )
+    }
+
+    /// The newest items first.
+    fn recent(&self, query: &Query) -> Result<Vec<Hit>, Error> {
+        let filter = filter(self.journal(), query)?;
+        hits(
+            self.journal().recent(&agents(), &filter, query.limit)?,
+            query,
+        )
+    }
+
+    /// A markdown brief for a task (BRA-185 v1.2): items matching any term,
+    /// best bm25 first (ties newest first, then by id), or with no terms the
+    /// newest since `brief.since`, packed to `brief.budget` x 4 bytes.
+    fn context(&self, terms: &str, brief: &Brief) -> Result<String, Error> {
+        if !(100..=4000).contains(&brief.budget) {
+            return Err(Error::of("budget_invalid"));
+        }
+        let words: Vec<&str> = terms.split_whitespace().collect();
+        if words.is_empty() && brief.since.is_none() {
             return Err(Error::of("usage"));
         }
-        let since = query.since.as_deref().map(|s| self.since(s)).transpose()?;
-        Ok(Filter {
-            since,
-            feeders: query.feeders.clone(),
-        })
+        let filter = Filter {
+            since: brief
+                .since
+                .as_deref()
+                .map(|s| since(self.journal(), s))
+                .transpose()?,
+            feeders: brief.feeders.clone(),
+        };
+        let journal = self.journal();
+        let terms = (!words.is_empty()).then_some(terms);
+        let (records, more) = journal.context(&agents(), terms, &filter)?;
+        let fields: Vec<_> = records.iter().filter_map(fields).collect();
+        let items: Vec<_> = fields
+            .iter()
+            .map(|(feeder, reference, id, text)| context::Item {
+                feeder: *feeder,
+                reference: reference.as_deref(),
+                id,
+                text,
+            })
+            .collect();
+        let empty =
+            items.is_empty() && journal.recent(&agents(), &Filter::default(), 1)?.is_empty();
+        Ok(context::pack(
+            &words,
+            brief.since.as_deref(),
+            &items,
+            more,
+            empty,
+            brief.budget,
+        ))
     }
 
-    /// `2h`, `1d` or an RFC 3339 time, by the engine's clock.
-    fn since(&self, spec: &str) -> Result<String, Error> {
-        let count = |n: &str, unit: u64| n.parse::<u64>().ok()?.checked_mul(unit);
-        let ns = match spec.split_at_checked(spec.len().saturating_sub(1)) {
-            Some((n, "h")) => count(n, 3_600_000_000_000),
-            Some((n, "d")) => count(n, 86_400_000_000_000),
-            _ => None,
-        };
-        match ns {
-            Some(ns) => self
-                .runtime
-                .sink()
-                .wall_now_ns()
-                .checked_sub(ns)
-                .map(wall_utc),
-            None => OffsetDateTime::parse(spec, &Rfc3339)
-                .ok()
-                .map(|_| spec.to_owned()),
-        }
-        .ok_or_else(|| Error::of("usage"))
+    fn status(&self) -> Result<Health, Error> {
+        status::status(self.journal())
     }
+}
+
+impl Reads for Engine {
+    fn journal(&self) -> &Journal {
+        self.runtime.sink()
+    }
+}
+
+/// What `search`, `recent`, `context` and `status` read through: `Journal::open_read`, so
+/// the journal stays byte for byte as it was unless rows were due to expire.
+pub struct Reader(Journal);
+
+impl Reads for Reader {
+    fn journal(&self) -> &Journal {
+        &self.0
+    }
+}
+
+impl Reader {
+    /// As `Engine::open` waits and checks, but never writes the journal unless rows are due
+    /// (`Journal::open_read`).
+    pub fn open(paths: &Paths, clock: Rc<dyn WallClock>, wait: Duration) -> Result<Self, Error> {
+        if wait > MAX_WAIT {
+            return Err(Error::of("usage"));
+        }
+        let key = read_key(paths)?;
+        let journal = waiting(paths, &key, wait, || {
+            Journal::open_read(&paths.journal, key.as_ref(), Box::new(clock.clone()))
+        })?;
+        if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
+            return Err(Error::of("workspace_mismatch"));
+        }
+        Ok(Self(journal))
+    }
+}
+
+fn filter(journal: &Journal, query: &Query) -> Result<Filter, Error> {
+    if !(1..=50).contains(&query.limit) || !(40..=2000).contains(&query.snippet_bytes) {
+        return Err(Error::of("usage"));
+    }
+    let since = query
+        .since
+        .as_deref()
+        .map(|s| since(journal, s))
+        .transpose()?;
+    Ok(Filter {
+        since,
+        feeders: query.feeders.clone(),
+    })
+}
+
+/// `2h`, `1d` or an RFC 3339 time, by the engine's clock.
+fn since(journal: &Journal, spec: &str) -> Result<String, Error> {
+    let count = |n: &str, unit: u64| n.parse::<u64>().ok()?.checked_mul(unit);
+    let ns = match spec.split_at_checked(spec.len().saturating_sub(1)) {
+        Some((n, "h")) => count(n, 3_600_000_000_000),
+        Some((n, "d")) => count(n, 86_400_000_000_000),
+        _ => None,
+    };
+    match ns {
+        Some(ns) => journal.wall_now_ns().checked_sub(ns).map(wall_utc),
+        None => OffsetDateTime::parse(spec, &Rfc3339)
+            .ok()
+            .map(|_| spec.to_owned()),
+    }
+    .ok_or_else(|| Error::of("usage"))
 }
 
 fn codes(list: &'static str) -> impl Iterator<Item = &'static str> {
@@ -465,19 +634,54 @@ fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
     Ok(key)
 }
 
-/// Retries a busy journal with jittered backoff, 50 ms doubling to 800 ms,
-/// until `wait` runs out. A newer journal also reports its format, read
-/// under the writer lock.
+/// `init` on a setup that exists (BRA-187): WAL recovery under the writer lock and nothing
+/// else (no upgrade, expiry, source registration or unpause), then the read-only checks an
+/// open makes (key, format, workspace).
+fn already_initialized(
+    paths: &Paths,
+    clock: Rc<dyn WallClock>,
+    wait: Duration,
+) -> Result<Init, Error> {
+    if wait > MAX_WAIT {
+        return Err(Error::of("usage"));
+    }
+    let key = read_key(paths)?;
+    let recovered = waiting(paths, &key, wait, || {
+        journal::recover(&paths.journal, key.as_ref())
+    })?;
+    let snapshot = waiting(paths, &key, wait, || {
+        Snapshot::open(&paths.journal, key.as_ref(), Box::new(clock.clone()))
+    })?;
+    if snapshot.workspaces()?.iter().any(|w| w != WORKSPACE) {
+        return Err(Error::of("workspace_mismatch"));
+    }
+    Ok(Init::AlreadyInitialized { recovered })
+}
+
 fn open_waiting(
     paths: &Paths,
     key: &[u8; 32],
     clock: &Rc<dyn WallClock>,
     wait: Duration,
 ) -> Result<Journal, Error> {
+    waiting(paths, key, wait, || {
+        Journal::open_at(&paths.journal, key, false, Box::new(clock.clone()))
+    })
+}
+
+/// Retries a busy journal with jittered backoff, 50 ms doubling to 800 ms,
+/// until `wait` runs out. A newer journal also reports its format, read
+/// under the writer lock.
+fn waiting<T>(
+    paths: &Paths,
+    key: &[u8; 32],
+    wait: Duration,
+    mut open: impl FnMut() -> Result<T, String>,
+) -> Result<T, Error> {
     let start = Instant::now();
     let mut delay = Duration::from_millis(50);
     loop {
-        match Journal::open_at(&paths.journal, key, false, Box::new(clock.clone())) {
+        match open() {
             Err(code)
                 if code == "journal_writer_already_open" && start.elapsed() + delay <= wait =>
             {
@@ -498,6 +702,35 @@ fn open_waiting(
     }
 }
 
+fn scope(selector: &Selector) -> Forget {
+    match selector {
+        Selector::Id(id) => Forget::Item {
+            workspace: agents(),
+            observation_id: id.clone(),
+        },
+        Selector::Feeder(feeder) => Forget::Source {
+            workspace: agents(),
+            source: source(*feeder),
+        },
+        Selector::All => Forget::All,
+    }
+}
+
+/// An RFC 3339 time to the whole second, as hits show it.
+fn second(at: &str) -> Option<String> {
+    let at = OffsetDateTime::parse(at, &Rfc3339).ok()?;
+    at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok()
+}
+
+/// A record's feeder, ref, id and text; none when its text has expired.
+fn fields(record: &Record) -> Option<(Feeder, Option<String>, &str, &str)> {
+    let envelope = &record.envelope;
+    let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone()).ok()?;
+    let reference = envelope["item"]["ref"].as_str().map(str::to_owned);
+    let id = envelope["observation_id"].as_str()?;
+    Some((feeder, reference, id, record.text.as_ref()?.as_str()))
+}
+
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
     records
         .iter()
@@ -508,9 +741,7 @@ fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
 fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
     let envelope = &record.envelope;
     let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
-    let at = text(&envelope["time"]["wall_start"])
-        .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok())
-        .and_then(|at| at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok());
+    let at = text(&envelope["time"]["wall_start"]).and_then(|at| second(&at));
     let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone());
     let body = record.text.as_ref().map_or("", |t| t.as_str());
     match (text(&envelope["observation_id"]), feeder, at) {

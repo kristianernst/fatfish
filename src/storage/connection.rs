@@ -139,6 +139,37 @@ impl SqlCipher {
         path: &Path,
         readonly: bool,
     ) -> Result<Connection, String> {
+        const SQLITE_OPEN_READWRITE: c_int = 2;
+        // No URI or CREATE. Disk files are reserved first.
+        let flags = if readonly {
+            SQLITE_OPEN_READONLY
+        } else {
+            SQLITE_OPEN_READWRITE
+        };
+        self.connect(path.as_os_str().as_encoded_bytes().to_vec(), flags)
+    }
+
+    /// Read-only, through a `file:` URI carrying `query`: the only URI this crate opens, for
+    /// `VerifiedCipher::open_snapshot`.
+    fn snapshot_connection(
+        self: &Rc<Self>,
+        path: &Path,
+        query: &str,
+    ) -> Result<Connection, String> {
+        const SQLITE_OPEN_URI: c_int = 0x40;
+        let mut uri = b"file:".to_vec();
+        for &byte in path.as_os_str().as_encoded_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/._-~".contains(&byte) {
+                uri.push(byte);
+            } else {
+                uri.extend(format!("%{byte:02X}").bytes());
+            }
+        }
+        uri.extend(format!("?{query}").bytes());
+        self.connect(uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
+    }
+
+    fn connect(self: &Rc<Self>, name: Vec<u8>, flags: c_int) -> Result<Connection, String> {
         // SQLite marks itself initialized before SQLCipher's SQLITE_EXTRA_INIT hook has
         // run, so a racing first open could key too early (`key_status_1`). The first
         // caller runs the whole init; the rest wait for it (BRA-201).
@@ -148,17 +179,10 @@ impl SqlCipher {
         if init != 0 {
             return Err(format!("sqlite_initialize_{}", init & 255));
         }
-        let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "invalid_path")?;
+        let path = CString::new(name).map_err(|_| "invalid_path")?;
         let mut handle = std::ptr::null_mut();
-        const SQLITE_OPEN_READONLY: c_int = 1;
-        const SQLITE_OPEN_READWRITE: c_int = 2;
         const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
-        // No URI or CREATE. Disk files are reserved first.
-        let flags = (if readonly {
-            SQLITE_OPEN_READONLY
-        } else {
-            SQLITE_OPEN_READWRITE
-        }) | SQLITE_OPEN_NOFOLLOW;
+        let flags = flags | SQLITE_OPEN_NOFOLLOW;
         // SAFETY: valid strings/out pointer; Rc confines use to the owning thread.
         let status = unsafe { (self.open)(path.as_ptr(), &mut handle, flags, std::ptr::null()) };
         if handle.is_null() {
@@ -440,7 +464,8 @@ impl Connection {
         }
     }
 
-    fn configure(&self, readonly: bool) -> Result<(), String> {
+    /// An `immutable` file is read like a temp file, outside any journal mode.
+    fn configure(&self, readonly: bool, immutable: bool) -> Result<(), String> {
         for sql in [
             "PRAGMA temp_store=MEMORY",
             "PRAGMA secure_delete=ON",
@@ -468,7 +493,7 @@ impl Connection {
             || self.scalar_text("PRAGMA secure_delete")? != "1"
             || self.scalar_text("PRAGMA foreign_keys")? != "1"
             || self.scalar_text("PRAGMA synchronous")? != "2"
-            || self.scalar_text("PRAGMA journal_mode")? != "wal"
+            || (!immutable && self.scalar_text("PRAGMA journal_mode")? != "wal")
             || (!readonly && self.scalar_text("PRAGMA auto_vacuum")? != "2")
         {
             return Err("unsafe_runtime_settings".into());
@@ -496,6 +521,8 @@ impl Drop for Statement<'_> {
         unsafe { (self.api.finalize)(self.handle) };
     }
 }
+
+const SQLITE_OPEN_READONLY: c_int = 1;
 
 pub(crate) struct VerifiedCipher {
     pub(super) api: Rc<SqlCipher>,
@@ -534,17 +561,42 @@ impl VerifiedCipher {
         key: &[u8],
         readonly: bool,
     ) -> Result<Connection, String> {
-        // SQLITE_OPEN_NOFOLLOW refuses a symlink in any path component (macOS
-        // /var -> /private/var holds every TMPDIR), so open through the canonical
-        // directory. The file name stays, so the store itself still can't be a link.
-        let path = &match (path.is_absolute(), path.parent(), path.file_name()) {
-            (true, Some(dir), Some(name)) => {
-                fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
-            }
-            _ => path.to_path_buf(),
-        };
         match self.open_as(path, key, readonly, true) {
             Err(reason) if reason == "sqlite_query_26" => self.open_as(path, key, readonly, false),
+            opened => opened,
+        }
+    }
+
+    /// Reads a store without writing anything beside it (`forget --dry-run`). With no WAL
+    /// frames the file is complete and opens `immutable=1`; with frames, `readonly_shm=1` reads
+    /// the WAL into heap memory. Either way SQLite creates and changes no `-wal` or `-shm`, and
+    /// the caller holds the writer lock, so neither file changes meanwhile.
+    pub(crate) fn open_snapshot(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let query = match fs::metadata(wal) {
+            Ok(wal) if wal.len() > 0 => "readonly_shm=1",
+            _ => "immutable=1",
+        };
+        let open = |raw| self.keyed(path, key, true, raw, Some(query));
+        let opened = match open(true) {
+            Err(reason) if reason == "sqlite_query_26" => open(false),
+            opened => opened,
+        };
+        // A WAL with frames but no -shm: readonly_shm refuses (SQLITE_CANTOPEN) rather than
+        // build the index, and so writes nothing. Only a writer's open can recover it.
+        opened.map_err(|reason| match (query, reason.as_str()) {
+            ("readonly_shm=1", "sqlite_query_14") => "journal_snapshot_unavailable".into(),
+            _ => reason,
+        })
+    }
+
+    /// The main file alone, `immutable=1`: WAL frames are not read and nothing beside it is
+    /// written. For a format check when frames have no `-shm` (`open_snapshot` refuses).
+    pub(crate) fn open_main_file(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
+        let open = |raw| self.keyed(path, key, true, raw, Some("immutable=1"));
+        match open(true) {
+            Err(reason) if reason == "sqlite_query_26" => open(false),
             opened => opened,
         }
     }
@@ -556,19 +608,43 @@ impl VerifiedCipher {
         readonly: bool,
         raw: bool,
     ) -> Result<Connection, String> {
+        self.keyed(path, key, readonly, raw, None)
+    }
+
+    fn keyed(
+        &self,
+        path: &Path,
+        key: &[u8],
+        readonly: bool,
+        raw: bool,
+        snapshot: Option<&str>,
+    ) -> Result<Connection, String> {
         if key.len() != 32 {
             return Err("key_must_be_32_bytes".into());
         }
+        // SQLITE_OPEN_NOFOLLOW refuses a symlink in any path component (macOS
+        // /var -> /private/var holds every TMPDIR), so every open, snapshots included, goes
+        // through the canonical directory. The file name stays, so the store itself still
+        // can't be a link.
+        let path = &match (path.is_absolute(), path.parent(), path.file_name()) {
+            (true, Some(dir), Some(name)) => {
+                fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+            }
+            _ => path.to_path_buf(),
+        };
         if !path.is_absolute()
             || !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         {
             return Err("reserved_database_required".into());
         }
-        let mut connection = self.api.connection(path, readonly)?;
+        let mut connection = match snapshot {
+            Some(query) => self.api.snapshot_connection(path, query)?,
+            None => self.api.connection(path, readonly)?,
+        };
         connection.key(key, raw)?;
         // Authenticate an existing store before any journal-setting writes.
         connection.scalar("SELECT count(*) FROM sqlite_schema", &[])?;
-        connection.configure(readonly)?;
+        connection.configure(readonly, snapshot == Some("immutable=1"))?;
         connection.legacy_key = !raw;
         Ok(connection)
     }

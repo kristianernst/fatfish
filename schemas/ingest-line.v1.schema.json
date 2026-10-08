@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:fatfish:agents:ingest-line:1",
+  "title": "fatfish ingest line v1 (derived from BRA-166 plan s1.3; no repo schema exists yet)",
+  "$comment": "CLI copy v1.3 (George, 2026-10-08): ref and locator go at the top level or inside the optional item envelope, never both. agent is not a field (ruling 9). CLI copy v1.4: a locator is a basename (no / or \\), 1 to 512 bytes; maxLength counts characters, x-byte-limits holds the byte bound. George ruling 2026-10-08: an empty item is rejected (field_invalid); leave item out to send none. BRA-188 v1.5 (George ruling 2026-10-08): the same rules as the engine (PR #133 at ad6be246, m12 item patterns verbatim): ref and locator refuse control characters (C0, DEL, C1), and a locator is never . or ..; all are field_invalid. Patterns use ECMA-262 semantics: $ is end of string only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "feeder",
+    "text"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "feeder": {
+      "enum": [
+        "git",
+        "note"
+      ]
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+    },
+    "locator": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "not": {
+        "enum": [
+          ".",
+          ".."
+        ]
+      }
+    },
+    "item": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          }
+        }
+      }
+    }
+  },
+  "dependentSchemas": {
+    "item": {
+      "properties": {
+        "ref": false,
+        "locator": false
+      }
+    }
+  },
+  "x-byte-limits": {
+    "text": [
+      1,
+      32768
+    ],
+    "ref": [
+      1,
+      200
+    ],
+    "locator": [
+      1,
+      512
+    ],
+    "item.ref": [
+      1,
+      200
+    ],
+    "item.locator": [
+      1,
+      512
+    ]
+  }
+}

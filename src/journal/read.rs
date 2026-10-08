@@ -21,6 +21,7 @@ impl Journal {
                 &[],
             )? != Cell::Integer(0),
             paused: self.paused,
+            upgrade_marker_stuck: upgrading(&self.directory),
         };
         let rows=self.db.query("SELECT modality,count(*),sum(encoded_bytes) FROM payloads p WHERE workspace_id=?1 AND EXISTS(SELECT 1 FROM observation_payloads r JOIN observation_expiry e USING(observation_id) WHERE r.payload_id=p.payload_id AND r.expires_at_utc>?2 AND e.expires_at_utc>?2) GROUP BY modality",&params)?;
         for row in rows {
@@ -60,7 +61,16 @@ impl Journal {
         limit: usize,
     ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
-        let rows=Zeroizing::new(self.db.query(&format!("SELECT envelope_json FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND {FILTER} ORDER BY o.device_sequence DESC LIMIT ?2"), &[Param::Text(workspace.as_str()),Param::Integer(read_limit(limit)?),Param::Text(&canonical(&self.now())?),Param::Text(&since),Param::Text(&feeders)])?);
+        let rows = Zeroizing::new(self.db.query(
+            RECENT_SQL,
+            &[
+                Param::Text(workspace.as_str()),
+                Param::Integer(read_limit(limit)?),
+                Param::Text(&canonical(&self.now())?),
+                Param::Text(&since),
+                Param::Text(&feeders),
+            ],
+        )?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
             .collect()
@@ -82,7 +92,7 @@ impl Journal {
         filter: &Filter,
         limit: usize,
     ) -> Result<Vec<Record>, String> {
-        let query = keyword_query(query)?;
+        let query = keyword_query(query, " AND ")?;
         let (since, feeders) = filter_params(filter)?;
         let rows = Zeroizing::new(self.db.query(
             SEARCH_SQL,
@@ -97,6 +107,94 @@ impl Journal {
         )?);
         rows.iter()
             .map(|row| self.read_record(workspace, text(&row[0])?))
+            .collect()
+    }
+
+    /// `fatfish context` candidates: up to 100 records matching any term, best bm25 first,
+    /// then newest, then id; with no terms, the newest. `true` when there are more.
+    pub fn context(
+        &self,
+        workspace: &WorkspaceId,
+        terms: Option<&str>,
+        filter: &Filter,
+    ) -> Result<(Vec<Record>, bool), String> {
+        let (since, feeders) = filter_params(filter)?;
+        let now = canonical(&self.now())?;
+        let rows = Zeroizing::new(match terms {
+            Some(terms) => self.db.query(
+                CONTEXT_SQL,
+                &[
+                    Param::Text(&keyword_query(terms, " OR ")?),
+                    Param::Text(workspace.as_str()),
+                    Param::Text(&now),
+                    Param::Text(&since),
+                    Param::Text(&feeders),
+                ],
+            )?,
+            None => self.db.query(
+                RECENT_SQL,
+                &[
+                    Param::Text(workspace.as_str()),
+                    Param::Integer(CONTEXT_ROWS + 1),
+                    Param::Text(&now),
+                    Param::Text(&since),
+                    Param::Text(&feeders),
+                ],
+            )?,
+        });
+        let more = rows.len() as i64 > CONTEXT_ROWS;
+        let records = rows.iter().take(CONTEXT_ROWS as usize);
+        let records = records.map(|row| self.read_record(workspace, text(&row[0])?));
+        Ok((records.collect::<Result<_, _>>()?, more))
+    }
+
+    /// A source's newest retained item (wall start, canonical) and how many distinct
+    /// locators its retained items carry.
+    pub fn activity(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+    ) -> Result<(Option<String>, u64), String> {
+        let now = canonical(&self.now())?;
+        let params = [
+            Param::Text(source.as_str()),
+            Param::Text(workspace.as_str()),
+            Param::Text(&now),
+        ];
+        let rows = self.db.query(ACTIVITY_SQL, &params)?;
+        let row = rows.first().ok_or("journal_read_failed")?;
+        let last = match &row[0] {
+            Cell::Text(at) => Some(at.clone()),
+            _ => None,
+        };
+        Ok((last, integer(row[1].clone())? as u64))
+    }
+
+    /// The marker behind `upgrade_marker_stuck` in `inspect`, if one is left.
+    pub fn upgrade_marker(&self) -> Option<PathBuf> {
+        upgrade_marker(&self.directory)
+    }
+
+    /// Every stored coverage gap not yet due to expire, oldest first.
+    pub fn gaps(&self) -> Result<Vec<Gap>, String> {
+        let kept_after = expiry(&canonical(&self.now())?, -7)?;
+        let version = "SELECT value FROM schema_meta WHERE key='schema_version'";
+        // Read at its stored format (BRA-187): format 2's gaps name no feeder.
+        let sql = match self.db.scalar(version, &[])? == Cell::Text(CURRENT_FORMAT.into()) {
+            true => GAPS_SQL,
+            false => GAPS_FORMAT_2_SQL,
+        };
+        let rows = self.db.query(sql, &[Param::Text(&kept_after)])?;
+        rows.iter()
+            .map(|row| {
+                Ok(Gap {
+                    gap_id: text(&row[0])?.to_owned(),
+                    wall_start_utc: text(&row[1])?.to_owned(),
+                    wall_end_utc: text(&row[2])?.to_owned(),
+                    reason: text(&row[3])?.to_owned(),
+                    feeder: text(&row[4]).ok().map(str::to_owned),
+                })
+            })
             .collect()
     }
 
@@ -163,6 +261,11 @@ impl Journal {
         )?)? as u64)
     }
 
+    /// How many coverage gaps `forget` would delete: every one for `--all`, none otherwise.
+    pub fn preview_forget_gaps(&self, scope: &Forget) -> Result<u64, String> {
+        forget_gaps(&self.db, scope, None)
+    }
+
     /// The control owner revokes live leases before this removes any history.
     /// Cancelled work is reported once through `take_outcomes` or completion,
     /// including when deletion fails after authority was revoked.
@@ -171,7 +274,19 @@ impl Journal {
         scope: &Forget,
         invalidate: impl FnOnce() -> Result<(), GapReason>,
     ) -> Result<u64, String> {
+        self.forget_counted(scope, invalidate)
+            .map(|(items, _)| items)
+    }
+
+    /// `forget`, also returning how many coverage gaps it deleted (counted once, under the
+    /// writer lock, before the delete).
+    pub fn forget_counted(
+        &mut self,
+        scope: &Forget,
+        invalidate: impl FnOnce() -> Result<(), GapReason>,
+    ) -> Result<(u64, u64), String> {
         let count = self.preview_forget(scope)?;
+        let gaps = self.preview_forget_gaps(scope)?;
         let (predicate, values) = forget_predicate(scope)?;
         let mut selected = Vec::new();
         for submission in self.pending.values() {
@@ -185,8 +300,11 @@ impl Journal {
         });
         self.outcomes.extend(cancelled);
         self.check_fault("delete")?;
-        // The pre-upgrade copy holds what is about to go; none outlives a forget.
-        drop_pre_upgrade_copy(&self.directory, None)?;
+        // The pre-upgrade copy holds what is about to go; none outlives a forget. A forget that
+        // matches nothing has nothing to purge from it, so the copy keeps its own expiry.
+        let matched = forget_matches(count, gaps, !selected.is_empty());
+        let now = canonical(&self.now())?;
+        drop_pre_upgrade_copy(&self.directory, (!matched).then_some(now.as_str()))?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         transaction(&self.db, || {
             self.db.execute(
@@ -196,14 +314,25 @@ impl Journal {
             if matches!(scope, Forget::All) {
                 self.db.execute("DELETE FROM coverage_gaps", &[])?;
             }
-            self.collect_orphans()
+            collect_orphans(&self.db)
         })?;
         if matches!(scope, Forget::All) {
             self.pending_gaps.clear();
         }
         // Logical deletion has committed even if an external reader pins the WAL.
         let _ = self.checkpoint();
-        Ok(count)
+        Ok((count, gaps))
+    }
+
+    /// Whether this handle deleted the pre-upgrade copy since it took the writer lock (its open's
+    /// expiry, or a forget), or since the last call: the copy was there then and is gone now.
+    /// Only a writer holding the lock deletes it, so this is never another writer's delete
+    /// (BRA-187, George's #149 gate: "Also deleted the pre-upgrade copy." is always true).
+    pub fn pre_upgrade_copy_dropped(&mut self) -> bool {
+        let present = fs::symlink_metadata(self.directory.join("journal.pre-upgrade.db")).is_ok();
+        let dropped = self.copy_seen && !present;
+        self.copy_seen = present;
+        dropped
     }
 
     pub fn expire(&mut self, now: &str) -> Result<(), String> {
@@ -216,9 +345,8 @@ impl Journal {
 
     fn expire_inner(&mut self, now: &str) -> Result<(), String> {
         let now = canonical(now)?;
-        let gaps_before = expiry(&now, -7)?;
-        let due=self.db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?2)",&[Param::Text(&now),Param::Text(&gaps_before)])?;
-        if due == Cell::Integer(0) {
+        let (records, gaps) = expired(&self.db, &now)?;
+        if !records && !gaps {
             if self.db.scalar(
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
                 &[],
@@ -228,29 +356,9 @@ impl Journal {
             }
             return Ok(());
         }
-        transaction(&self.db, || {
-            self.db.execute(
-                "DELETE FROM observation_payloads WHERE expires_at_utc<=?1",
-                &[Param::Text(&now)],
-            )?;
-            self.db.execute("DELETE FROM observations WHERE observation_id IN (SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1)", &[Param::Text(&now)])?;
-            self.db.execute(
-                "DELETE FROM coverage_gaps WHERE wall_end_utc<=?1",
-                &[Param::Text(&gaps_before)],
-            )?;
-            self.collect_orphans()
-        })?;
+        expire_due(&self.db, &self.directory, &now)?;
         let _ = self.checkpoint();
         Ok(())
-    }
-
-    fn collect_orphans(&self) -> Result<(), String> {
-        self.db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
-        self.db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
-        self.db.execute(
-            "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
-            &[],
-        )
     }
 
     pub fn checkpoint(&mut self) -> Result<bool, String> {
@@ -279,6 +387,154 @@ impl Journal {
     }
 }
 
+impl Snapshot {
+    pub fn workspaces(&self) -> Result<Vec<String>, String> {
+        let rows = self.db.query("SELECT workspace_id FROM workspaces", &[])?;
+        rows.iter()
+            .map(|row| text(&row[0]).map(str::to_owned))
+            .collect()
+    }
+
+    /// How many items and coverage gaps `forget` would delete, with the items' first and last
+    /// capture times (wall start, canonical). Rows already due to expire are left out: the real
+    /// forget's open deletes them first.
+    pub fn preview_forget(
+        &self,
+        scope: &Forget,
+    ) -> Result<(u64, u64, Option<String>, Option<String>), String> {
+        let now = self.now()?;
+        let (predicate, values) = forget_predicate(scope)?;
+        let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
+        params.push(Param::Text(&now));
+        let sql = format!(
+            "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
+            params.len()
+        );
+        let rows = self.db.query(&sql, &params)?;
+        let at = |cell: &Cell| match cell {
+            Cell::Text(at) => Some(at.clone()),
+            _ => None,
+        };
+        let row = rows.first().ok_or("journal_read_failed")?;
+        let gaps = forget_gaps(&self.db, scope, Some(&now))?;
+        Ok((
+            integer(row[0].clone())? as u64,
+            gaps,
+            at(&row[1]),
+            at(&row[2]),
+        ))
+    }
+
+    /// Whether the forget of `items` and `gaps` (as previewed) leaves no pre-upgrade copy where
+    /// one exists now. A forget that matches anything drops it. The snapshot holds the writer
+    /// lock, so no submission is in flight to match. An open that upgrades the store always
+    /// leaves a copy, fresh or kept and restamped. Otherwise the open expires as
+    /// `Journal::expire` does: rows (records or gaps) due take the copy with them, and so does
+    /// the copy's own expiry unless an upgrade marker restamps it.
+    pub fn forget_drops_copy(&self, items: u64, gaps: u64) -> Result<bool, String> {
+        let copy = self.directory.join("journal.pre-upgrade.db");
+        if fs::symlink_metadata(&copy).is_err() {
+            return Ok(false);
+        }
+        let matched = forget_matches(items, gaps, false);
+        let version = self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?;
+        if self.db.legacy_key() || version != Cell::Text(CURRENT_FORMAT.into()) {
+            return Ok(matched);
+        }
+        let now = self.now()?;
+        let (records, due_gaps) = expired(&self.db, &now)?;
+        Ok(matched
+            || records
+            || due_gaps
+            || !upgrading(&self.directory) && copy_expired(&copy, &now)?)
+    }
+
+    fn now(&self) -> Result<String, String> {
+        canonical(&wall_utc(self.clock.wall_ns()))
+    }
+}
+
+/// Whether a forget matches anything, and so deletes the pre-upgrade copy first: a stored item,
+/// a stored coverage gap, or an in-flight submission. The forget and its dry run both decide
+/// with this.
+fn forget_matches(items: u64, gaps: u64, pending: bool) -> bool {
+    items > 0 || gaps > 0 || pending
+}
+
+/// How many coverage gaps a forget of `scope` deletes: every one for `--all`, none otherwise.
+/// With `due`, the gaps expiry at `due` deletes first are left out.
+fn forget_gaps(db: &Connection, scope: &Forget, due: Option<&str>) -> Result<u64, String> {
+    if !matches!(scope, Forget::All) {
+        return Ok(0);
+    }
+    let before = due.map(|now| expiry(now, -7)).transpose()?;
+    let gaps = match &before {
+        Some(before) => db.scalar(
+            "SELECT count(*) FROM coverage_gaps WHERE wall_end_utc>?1",
+            &[Param::Text(before)],
+        )?,
+        None => db.scalar("SELECT count(*) FROM coverage_gaps", &[])?,
+    };
+    Ok(integer(gaps)? as u64)
+}
+
+/// What expiry deletes at `now` (canonical): (records, coverage gaps). Every format this build
+/// opens has these tables and columns (format 2 differs only in `sources` and
+/// `coverage_gaps.feeder`), so it also runs on the old store before an upgrade copies it.
+pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String> {
+    let records=db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",&[Param::Text(now)])? != Cell::Integer(0);
+    let gaps = db.scalar(
+        "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
+        &[Param::Text(&expiry(now, -7)?)],
+    )? != Cell::Integer(0);
+    Ok((records, gaps))
+}
+
+/// What expiry does once rows are due: the copy first, then the DELETE. Shared by every
+/// open and by the read commands (BRA-187).
+pub(super) fn expire_due(db: &Connection, directory: &Path, now: &str) -> Result<(), String> {
+    // Expired rows (records or gaps) must not live on in the pre-upgrade copy: it goes first,
+    // as in forget, so a copy that cannot be removed deletes nothing and the next expire
+    // retries both. The journal is open, so its store is at the current format and no
+    // upgrade is genuinely mid-flight; a leftover upgrade marker does not keep the copy here.
+    // An open that ran an upgrade step never gets here with rows due: upgrade_store expired
+    // them first and dropped any older copy that held them. Every other copy predates this
+    // expiry, so it goes, even on a later open that only removes a stuck marker.
+    drop_pre_upgrade_copy(directory, None)?;
+    delete_expired(db, now)
+}
+
+/// The expiry DELETE, in its own transaction; secure_delete scrubs the freed pages.
+pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
+    let gaps_before = expiry(now, -7)?;
+    transaction(db, || {
+        db.execute(
+            "DELETE FROM observation_payloads WHERE expires_at_utc<=?1",
+            &[Param::Text(now)],
+        )?;
+        #[cfg(test)]
+        tests::rekey::expire_fault()?;
+        db.execute("DELETE FROM observations WHERE observation_id IN (SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1)", &[Param::Text(now)])?;
+        db.execute(
+            "DELETE FROM coverage_gaps WHERE wall_end_utc<=?1",
+            &[Param::Text(&gaps_before)],
+        )?;
+        collect_orphans(db)
+    })
+}
+
+fn collect_orphans(db: &Connection) -> Result<(), String> {
+    db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
+    db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
+    db.execute(
+        "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
+        &[],
+    )
+}
+
 /// `?4` is the canonical `since` ('' for none), `?5` a JSON array of feeders ('[]' for all).
 macro_rules! filter {
     () => {
@@ -286,7 +542,14 @@ macro_rules! filter {
     };
 }
 
-const FILTER: &str = filter!();
+// The workspace's observations drive and expiry is a keyed lookup; CROSS JOIN keeps that order
+// should statistics favour scanning every workspace's expiry first. Plan pinned by
+// journal::tests::plans. ?1 workspace, ?2 limit, ?3 now, ?4 since, ?5 feeders.
+pub(super) const RECENT_SQL: &str = concat!(
+    "SELECT envelope_json FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
+    filter!(),
+    " ORDER BY o.device_sequence DESC LIMIT ?2"
+);
 
 // CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive, every other
 // table is a keyed lookup, and the feeder filter's json_each is the only other scan. The
@@ -297,6 +560,23 @@ pub(super) const SEARCH_SQL: &str = concat!(
     filter!(),
     " ORDER BY o.device_sequence DESC LIMIT ?6"
 );
+// The search join, with the terms ORed: FTS matches drive (BRA-193: the planner's own order
+// was quadratic), ranked by bm25, then newest, then id. Plan pinned by journal::tests::plans.
+// ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders.
+pub(super) const CONTEXT_SQL: &str = concat!(
+    "SELECT o.envelope_json FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
+    filter!(),
+    " ORDER BY bm25(text_search),o.device_sequence DESC,o.observation_id LIMIT 101"
+);
+/// What `context` uses of the 101 rows it reads; the 101st only says there are more.
+const CONTEXT_ROWS: i64 = 100;
+// The source's rows by a source index; expiry is a keyed lookup. Plan pinned by
+// journal::tests::plans. ?1 source, ?2 workspace, ?3 now.
+pub(super) const ACTIVITY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT json_extract(o.envelope_json,'$.item.locator')) FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
+// Rate-limited points kept 7 days: a scan of a handful of rows. Plan pinned.
+// ?1 the oldest wall end expiry keeps.
+pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
+const GAPS_FORMAT_2_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,NULL FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
 // This observation's refs drive and payloads are looked up by key, never scanned by workspace.
 // ?1 observation id, ?2 workspace, ?3 now.
 pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
@@ -331,7 +611,8 @@ fn read_limit(limit: usize) -> Result<i64, String> {
     }
 }
 
-fn keyword_query(query: &str) -> Result<Zeroizing<String>, String> {
+/// `join` is `" AND "` for search and `" OR "` for context.
+fn keyword_query(query: &str, join: &str) -> Result<Zeroizing<String>, String> {
     let terms: Vec<_> = query.split_whitespace().collect();
     if query.len() > 512
         || terms.is_empty()
@@ -344,7 +625,7 @@ fn keyword_query(query: &str) -> Result<Zeroizing<String>, String> {
     let mut expression = Zeroizing::new(String::new());
     for term in terms {
         if !expression.is_empty() {
-            expression.push_str(" AND ");
+            expression.push_str(join);
         }
         expression.push('"');
         for ch in term.chars() {
