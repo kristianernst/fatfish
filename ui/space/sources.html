@@ -362,8 +362,8 @@
             },
             {
                 id: "sources-gap",
-                note: "Sources, gap (exit 4). Git failed at 09:40; Notes idle",
-                frame: () => app("sources-gap-app", [overviewGap(), sourcesPanel("gap"), gitDetail("gap")]),
+                note: "Sources, gap (exit 4). Git failed at 09:40; Notes live, as status-gap.json says",
+                frame: gap => app("sources-gap-app", [overviewGap(), sourcesPanel("gap", gap), gitDetail("gap")]),
                 cli: [
                     "$ fatfish status",
                     "fatfish",
@@ -375,7 +375,7 @@
                     "Sources",
                     "Git",
                     "  Failed at 09:40",
-                    "Notes                               Idle, last event Oct 7 14:02",
+                    "Notes                                                       Live",
                     "  This machine",
                     "",
                     "Not set up",
@@ -515,12 +515,15 @@
         const plate = document.getElementById("sources-plate");
         plate.append(node("p", "app-note",
             "Sources and forget. Status copy follows the status contract; exit 2 is not_initialized, not an empty journal. Forget copy follows the CLI copy. Synthetic data."));
-        CELLS.forEach(c => {
-            const cell = Object.assign(node("div", "app-cell"), { id: c.id });
-            cell.append(c.frame(), node("p", "app-note", c.note));
-            if (c.cli) cell.append(cli(c.cli));
-            plate.append(cell);
-        });
+        // The gap Sources panel shows what the status-gap fixture says.
+        fetch("fixtures/status-gap.json").then(r => r.json()).then(gap => {
+            CELLS.forEach(c => {
+                const cell = Object.assign(node("div", "app-cell"), { id: c.id });
+                cell.append(c.frame(gap), node("p", "app-note", c.note));
+                if (c.cli) cell.append(cli(c.cli));
+                plate.append(cell);
+            });
+        }).catch(e => plate.append(node("p", "app-note", `Couldn't read fixtures/status-gap.json: ${e.message}`)));
     </script>
 </body>
 </html>
