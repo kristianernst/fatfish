@@ -15,8 +15,10 @@
 #     repo and names an existing file. include! and #[path] load code: a
 #     "*.rs" file only, scanned too if under target/ or vendor/.
 #     include_str!/include_bytes! files must not contain the word curl,
-#     wget, nc, ssh or scp. A use or re-export of one of these macro names
-#     (use std::include_str as inc;) fails: inc!(..) would not be seen.
+#     wget, nc, ssh or scp. include_str or include_bytes anywhere not
+#     followed by "!" fails (use std::include_str as inc;, a re-export, a
+#     token passed to another macro: m!(0, include_str)): inc!(..) or $n!(..)
+#     would not be seen. So does a use or re-export of include.
 # One exception: src/owner_ui/html.rs may use std::net::TcpListener (the
 # owner UI spike server), every bind there must be called directly as
 # bind( (no fn pointer, turbofish or space), and every bind( must be exactly
@@ -30,6 +32,12 @@
 # Accepted (#164 review): in an include_str!/include_bytes! file a tool name
 # split up ("cu" "rl" joined later) or not stored as plain ASCII/UTF-8
 # (UTF-16, escaped, compressed) passes. The scan is for words, not intent.
+# Accepted (#165 review, BRA-226): rg does not follow symlinks, so a .rs
+# file or directory linked in from outside the tree (mod netlink; with
+# src/netlink.rs -> elsewhere) is not scanned. A bare include (no _str or
+# _bytes) is checked in a use only, so a field or argument named include
+# (Opt { include: true }, h(1, include)) passes, and so does include passed
+# as a token to another macro (m!(0, include)): the two read the same.
 #
 # Offline; needs sh, rg, mktemp and rm. Run first by scripts/check.sh and by
 # scripts/supply-chain.sh.
@@ -79,17 +87,33 @@ walk tool -e "$tool" .
 #   - include!/include_str!/include_bytes! calls (KIND: the macro name; ARG:
 #     ( "path" ) with any blanks or line breaks around the literal dropped,
 #     as rustfmt wraps it; any other form, the rest of the line holding "!");
-#   - #[path = ..] and #[cfg_attr(.., path = ..)] (KIND: path; ARG: the rest
-#     of the line holding "path =");
-#   - one of those macro names after ::, {, a comma or use, not followed by
-#     "!": use std::include_str as inc; or a re-export (KIND: ::, {, , or use).
-#     inc!(..) is not spelled include*!, so the name never gets past use.
+#   - path (raw or not) then "=" right after "#[" or "#![" (#[path = ..])
+#     or after any comma (#[cfg_attr(.., path = ..)]), with blanks or
+#     comments in between (KIND: path; ARG: the "path" literal if one
+#     follows on that line, then the rest up to a ",", "]" or line end).
+#     No string or comment is parsed: #[cfg_attr(all(), doc = "]", path =
+#     "net.txt")], doc = r"\", or /* " */ before path cannot hide it
+#     (BRA-226). A format argument named path (format!("{path}", path = p))
+#     fails too: rename it;
+#   - in a use (up to its ";"), include, raw (r#) or not, right after use,
+#     ::, { or a comma and followed by as, a comma, ";" or "}", with blanks
+#     or comments in between: use core::include as inc; or a re-export
+#     (KIND: use). inc!(..) is not spelled include!, so the name never gets
+#     past use. A field or argument named include is fine.
+# include_str and include_bytes not followed by "!" (blanks aside) have a
+# walk of their own (bare): any such hit fails.
 inc1='\b(?P<im>include(?:_str|_bytes)?)\s*!(?:\s*(?P<id>[(\[{])\s*(?P<il>"[^"\\\n]*")\s*(?P<ie>[)\]}])|(?P<ix>[^\n]*))'
-inc2='#\s*!?\s*\[[^\]]*\b(?P<pk>path)\s*=(?P<pa>[^\]\n]*)'
-inc3='(?P<rk>::|[{,]|\buse)\s*\b(?P<rn>include(?:_str|_bytes)?)\b\s*[^!\s]'
+# c: blanks and comments (/* */ not nested, // to the line end).
+c='(?:\s|/\*(?s:.*?)\*/|//[^\n]*)*'
+inc2='(?:#\s*!?\s*\[|,)'"$c"'(?:r#)?(?P<pk>path)'"$c"'=(?P<pa>[^\S\n]*(?:"[^"\n]*")?[^\]\n,]*)'
+inc3='\b(?P<rk>use)\b(?:[^;]*?(?:::|[{,]))?'"$c"'(?:r#)?(?P<rn>include)\b'"$c"'(?:as\b|[,;}])'
 walk include --only-matching --multiline \
   --replace '${im}${pk}${rk} ${id}${il}${ie}${ix}${pa}${rn}' \
   -e "$inc1" -e "$inc2" -e "$inc3" .
+# include_str/include_bytes as a bare name: renamed by a use (comments
+# around as included), re-exported, or passed as a token to a macro that
+# calls it. Only NAME! is a call (BRA-226).
+walk bare --multiline -e '\binclude_(?:str|bytes)\b\s*(?:[^!\s]|\z)' .
 
 # walked NAME WHAT: rg exit status of walk NAME (after wait); 2 if unknown.
 walked() {
@@ -170,6 +194,7 @@ fi
 wait
 scan socket "socket API outside $allow"
 scan tool "network tool in a string literal"
+scan bare "include_str/include_bytes not called as NAME!(..) (renamed, re-exported or passed on)"
 walked include include
 # Each include!/#[path] must be a "path" literal relative to the file using
 # it (no \), stay inside the repo once "." and ".." are folded, and name an
@@ -221,7 +246,7 @@ while IFS= read -r hit; do
     include | include_str | include_bytes) text="$kind!$arg" ;;
     path) text="#[path =$arg" ;;
     *)
-      text="$kind$arg"
+      text="$kind $arg"
       why="include macro renamed or not called"
       ;;
   esac
