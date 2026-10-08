@@ -91,8 +91,8 @@ Its key is 32 bytes of OS randomness held in process memory only. That exercises
 Only after the pin gate passes, with the Keychain-backed key on macOS:
 
 ```sh
-"$probe" storage-create /absolute/path/libsqlcipher.dylib /absolute/new/fixture-directory
-"$probe" storage-reopen /absolute/path/libsqlcipher.dylib /absolute/existing/fixture-directory
+"$probe" storage-create "" /absolute/new/fixture-directory
+"$probe" storage-reopen "" /absolute/existing/fixture-directory
 ```
 
 The parent of the new directory must exist. Creation uses exclusive directory/file creation and restrictive modes; reopen never creates a missing file. This is one synthetic database with a fixed canary and FTS row, not the journal migration. The probe tests memory temp storage, secure-delete, FTS5, WAL, correct-key read, wrong-key and missing-key `SQLITE_NOTADB`, unchanged database hash on wrong-key failure, and correct-key reopen. It scans only its own DB/WAL/SHM/journal, for the synthetic marker and for SQLite's plaintext file header. It does not scan unrelated filesystem content. Full temp-file monitoring, signing changes, crash/reboot and physical lock remain unrun gates. Any failure leaves the existing fixture intact; it never resets or falls back to plaintext. Exit 2 means blocked; exit 0 for a fixture result never marks a release gate passed.

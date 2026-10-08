@@ -493,6 +493,16 @@ final class Probe {
         guard let command = args.first else {
             Output.blocked("explicit_probe_command_required"); exit(2)
         }
+        // BRA-170: SQLCipher is linked into the Rust core. A library path would be
+        // ignored, so refuse it (exit 64) instead; these verbs take "" in its slot.
+        let libraryIndex: [String: Int] = [
+            "sqlcipher-inspect": 1, "journal-create": 1, "journal-reopen": 1, "journal-hold": 1,
+            "storage-create": 1, "storage-reopen": 1,
+            "owner-controls": 2, "owner-ax-new-window": 2, "owner-ax-rehearsal": 2,
+        ]
+        if let index = libraryIndex[command], args.count > index, !args[index].isEmpty {
+            Output.blocked("library_argument_unsupported"); exit(64)
+        }
         if command == "preflight", args.count == 1 { SessionSignals.preflight(); return }
         if command == "keychain-create", args.count == 1 {
             let status = KeychainProbe.create()
