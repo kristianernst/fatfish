@@ -1,11 +1,10 @@
 //! M1.2 contract seams: representation identity, capture class, digest scheme,
 //! per-representation clocks, and local custodian id.
 
+use fatfish_spikes as _; // links the vendored SQLCipher (build.rs) these symbols come from
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
 const JOURNAL_SQL: &str = include_str!("../contracts/m12/001_journal.sql");
 const OBSERVATION_SCHEMA: &str = include_str!("../contracts/m12/observation.schema.json");
@@ -42,58 +41,98 @@ const FROZEN_HANDOFF: &[(&str, &str)] = &[
 const ZERO32: &str = "X'0000000000000000000000000000000000000000000000000000000000000000'";
 const ONE32: &str = "X'0000000000000000000000000000000000000000000000000000000000000001'";
 
-/// Shell built beside the pinned SQLCipher fixture, so FTS5 never depends on the host `sqlite3`.
-fn sqlite3() -> PathBuf {
-    let path = std::env::var_os("FATFISH_SQLCIPHER_TEST_MANIFEST")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test/manifest.json")
-        });
-    let manifest: Value = serde_json::from_slice(
-        &std::fs::read(path).expect("run sh scripts/build-sqlcipher-test.sh first"),
-    )
-    .unwrap();
-    Path::new(manifest["artifact"]["path"].as_str().unwrap()).with_file_name("sqlite3")
+type Row = unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
+
+unsafe extern "C" {
+    fn sqlite3_open_v2(
+        f: *const c_char,
+        db: *mut *mut c_void,
+        flags: c_int,
+        vfs: *const c_char,
+    ) -> c_int;
+    fn sqlite3_exec(
+        db: *mut c_void,
+        sql: *const c_char,
+        row: Option<Row>,
+        arg: *mut c_void,
+        err: *mut *mut c_char,
+    ) -> c_int;
+    fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
+    fn sqlite3_close(db: *mut c_void) -> c_int;
 }
 
-fn sqlite(sql: &str) -> Output {
-    let mut child = Command::new(sqlite3())
-        .args(["-batch", "-bail", ":memory:"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("sqlite3");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(sql.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+/// Keeps the last row, as the `sqlite3` shell's list mode prints it (`|`, NULL as empty).
+unsafe extern "C" fn last_row(
+    out: *mut c_void,
+    n: c_int,
+    values: *mut *mut c_char,
+    _: *mut *mut c_char,
+) -> c_int {
+    // SAFETY: `out` is the `String` that `sqlite()` passes to sqlite3_exec, and
+    // `values` holds `n` nullable NUL-terminated strings for this call.
+    unsafe {
+        let out = &mut *out.cast::<String>();
+        out.clear();
+        for i in 0..n as usize {
+            if i > 0 {
+                out.push('|');
+            }
+            let value = *values.add(i);
+            if !value.is_null() {
+                out.push_str(&CStr::from_ptr(value).to_string_lossy());
+            }
+        }
+    }
+    0
 }
 
-fn apply(body: &str) -> Output {
+/// Runs `sql` on a fresh in-memory database of the linked SQLCipher (FTS5 built
+/// in) and stops at the first error, like `sqlite3 -batch -bail :memory:`.
+fn sqlite(sql: &str) -> Result<String, String> {
+    const SQLITE_OPEN_READWRITE_CREATE: c_int = 0x2 | 0x4;
+    let sql = CString::new(sql).unwrap();
+    let mut db = std::ptr::null_mut();
+    let mut last = String::new();
+    // SAFETY: the strings outlive each call, `last` outlives sqlite3_exec, and
+    // `db` is closed once, after its last use.
+    unsafe {
+        let open = sqlite3_open_v2(
+            c":memory:".as_ptr(),
+            &mut db,
+            SQLITE_OPEN_READWRITE_CREATE,
+            std::ptr::null(),
+        );
+        assert_eq!(open, 0, "open :memory:");
+        let status = sqlite3_exec(
+            db,
+            sql.as_ptr(),
+            Some(last_row),
+            (&raw mut last).cast(),
+            std::ptr::null_mut(),
+        );
+        let result = match status {
+            0 => Ok(last),
+            _ => Err(CStr::from_ptr(sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned()),
+        };
+        sqlite3_close(db);
+        result
+    }
+}
+
+fn apply(body: &str) -> Result<String, String> {
     sqlite(&format!("{JOURNAL_SQL};\n{body}"))
 }
 
+#[track_caller]
 fn ok(body: &str) -> String {
-    let out = apply(body);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .last()
-        .unwrap_or("")
-        .trim()
-        .to_owned()
+    apply(body).unwrap().trim().to_owned()
 }
 
+#[track_caller]
 fn fails(body: &str) {
-    assert!(!apply(body).status.success());
+    assert!(apply(body).is_err());
 }
 
 fn envelope(class: &str, workspace: &str) -> String {
