@@ -1,0 +1,49 @@
+# cargo-deny policy for fatfish (BRA-209 audit, BRA-210).
+# Run: sh scripts/supply-chain.sh (needs network and cargo-deny; not part of check.sh).
+# Reference: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = false
+
+[advisories]
+# Fail on any RustSec vulnerability, unmaintained or unsound notice, and on yanked crates.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Any ignore needs an id, a reason and a ticket.
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+# Permissive only. These are the licenses the BRA-209 audit found in Cargo.lock;
+# adding one is a reviewed change. OR-expressions pass if any branch is allowed
+# (r-efi: MIT OR Apache-2.0 OR LGPL-2.1-or-later).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[licenses.private]
+# fatfish-spikes is publish = false (repo LICENSE is MIT).
+ignore = true
+
+[bans]
+# Duplicates warn; they do not fail the gate. BRA-209: miniz_oxide 0.8/0.9
+# (png/flate2) and syn 2/3 (strum vs serde_derive) — wait for upstream.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+# crates.io only. No other registries, no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
