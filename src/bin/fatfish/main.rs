@@ -442,22 +442,8 @@ impl Cli {
             ]));
             return Ok(0);
         }
-        let day = |at: &Option<String>| rows::day(at.as_deref().unwrap_or(""), &local_offset);
-        let (first, last) = (day(&preview.first_at), day(&preview.last_at));
-        let span = if first == last {
-            first
-        } else {
-            format!("{first} to {last}")
-        };
-        match preview.count {
-            0 => say("Nothing matches, nothing would be forgotten."),
-            1 => say(&format!("Would forget 1 item, captured {span}.")),
-            n => say(&format!("Would forget {n} items, captured {span}.")),
-        }
-        match (preview.pre_upgrade_copy, preview.count) {
-            (false, _) => {}
-            (true, 0) => say("The pre-upgrade copy stays."),
-            (true, _) => say("The pre-upgrade copy would be deleted too."),
+        for line in rows::preview(preview, &local_offset) {
+            say(&line);
         }
         Ok(0)
     }

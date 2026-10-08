@@ -1,7 +1,7 @@
 //! search and recent on a terminal (copy v1.4 part 2):
 //! `<time>  <feeder>  <locator>  <snippet>`, at most 64 columns.
 
-use fatfish_spikes::engine::Hit;
+use fatfish_spikes::engine::{Hit, Preview};
 use fatfish_spikes::policy::ids::Feeder;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -71,6 +71,29 @@ pub fn day(at: &str, offset: &dyn Fn(i64) -> UtcOffset) -> String {
             format!("{:.3} {}", at.month().to_string(), at.day())
         },
     )
+}
+
+/// `forget --dry-run` on a terminal: Ive's BRA-199 v1.1 lines, no trailing
+/// periods. The copy is named only when it would go: a forget that matches
+/// nothing keeps it.
+pub fn preview(preview: &Preview, offset: &dyn Fn(i64) -> UtcOffset) -> Vec<String> {
+    let day = |at: &Option<String>| day(at.as_deref().unwrap_or(""), offset);
+    let (first, last) = (day(&preview.first_at), day(&preview.last_at));
+    let span = if first == last {
+        first
+    } else {
+        format!("{first} to {last}")
+    };
+    let mut lines = vec![match preview.count {
+        0 => "Would forget 0 items".to_owned(),
+        1 => format!("Would forget 1 item, captured {span}"),
+        n => format!("Would forget {n} items, captured {span}"),
+    }];
+    if preview.pre_upgrade_copy && preview.count > 0 {
+        lines.push("Would also delete the pre-upgrade copy".to_owned());
+    }
+    lines.push("Dry run, nothing was forgotten".to_owned());
+    lines
 }
 
 /// Every control character becomes a space, runs collapse, ends are trimmed.
@@ -147,6 +170,63 @@ mod tests {
         // Just after midnight local time is today, though still yesterday in UTC.
         let late = hit("2026-10-07T22:30:00Z", Feeder::Git, None, "x");
         assert_eq!(rows(&[late], now, &cest), ["00:30  git  -  x"]);
+    }
+
+    #[test]
+    fn dry_run_lines() {
+        let cest = |_| UtcOffset::from_hms(2, 0, 0).unwrap();
+        let at = |s: &str| Some(s.to_owned());
+        let p = |count, first_at, last_at, pre_upgrade_copy| Preview {
+            count,
+            first_at,
+            last_at,
+            pre_upgrade_copy,
+        };
+        let range = p(
+            39,
+            at("2026-09-12T08:00:00Z"),
+            at("2026-10-07T22:30:00Z"),
+            true,
+        );
+        assert_eq!(
+            preview(&range, &|_| UtcOffset::UTC),
+            [
+                "Would forget 39 items, captured Sep 12 to Oct 7",
+                "Would also delete the pre-upgrade copy",
+                "Dry run, nothing was forgotten",
+            ]
+        );
+        // Local days: 22:30 UTC on Oct 7 is Oct 8 in CEST.
+        let range = preview(&range, &cest);
+        assert_eq!(range[0], "Would forget 39 items, captured Sep 12 to Oct 8");
+        let one = p(
+            1,
+            at("2026-10-07T09:12:00Z"),
+            at("2026-10-07T09:12:00Z"),
+            false,
+        );
+        assert_eq!(
+            preview(&one, &cest),
+            [
+                "Would forget 1 item, captured Oct 7",
+                "Dry run, nothing was forgotten"
+            ]
+        );
+        let same_day = p(
+            2,
+            at("2026-10-07T06:00:00Z"),
+            at("2026-10-07T21:00:00Z"),
+            false,
+        );
+        assert_eq!(
+            preview(&same_day, &cest)[0],
+            "Would forget 2 items, captured Oct 7"
+        );
+        let none = p(0, None, None, true);
+        assert_eq!(
+            preview(&none, &cest),
+            ["Would forget 0 items", "Dry run, nothing was forgotten"]
+        );
     }
 
     #[test]

@@ -504,18 +504,28 @@ fn forget_dry_run_deletes_nothing() {
             ats[1], ats[0]
         )
     );
+    // Both items were captured today: one day, no range, no trailing period.
     let tty = home.run(&["forget", "--feeder", "note", "--dry-run"], "", true);
     let lines = tty.lines();
     assert_eq!(tty.code, 0);
+    let day = lines[0]
+        .strip_prefix("Would forget 2 items, captured ")
+        .unwrap_or_else(|| panic!("{tty:?}"));
     assert!(
-        lines[0].starts_with("Would forget 2 items, captured ") && lines[0].ends_with('.'),
+        day.len() <= 6 && !day.contains(" to ") && !day.ends_with('.'),
         "{tty:?}"
     );
-    assert_eq!(lines[1..], ["The pre-upgrade copy would be deleted too."]);
+    assert_eq!(
+        lines[1..],
+        [
+            "Would also delete the pre-upgrade copy",
+            "Dry run, nothing was forgotten"
+        ]
+    );
     let none = home.run(&["forget", "--feeder", "git", "--dry-run"], "", true);
     assert_eq!(
         none.out,
-        "Nothing matches, nothing would be forgotten.\nThe pre-upgrade copy stays.\n"
+        "Would forget 0 items\nDry run, nothing was forgotten\n"
     );
     let id = home.run(&["forget", "--id", "nope", "--dry-run", "--json"], "", true);
     assert!(
