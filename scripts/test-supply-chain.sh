@@ -132,8 +132,9 @@ if grep -q "cargo-audit not found" "$tmp/out"; then
 fi
 
 # 6. no-network guard (BRA-220) on throwaway trees. guard CASE WANT FILE
-#    TEXT: put TEXT in FILE of a fresh tree (src/owner_ui/html.rs always
-#    holds the allowed listener) and expect exit WANT.
+#    TEXT [FILE2 TEXT2]: put TEXT in FILE of a fresh tree (src/owner_ui/html.rs
+#    always holds the allowed listener), then overwrite FILE2 with TEXT2 if
+#    given, and expect exit WANT.
 guard_script="$(dirname "$script")/no-network.sh"
 guard() {
   rm -rf "$tmp/tree"
@@ -142,6 +143,10 @@ guard() {
     >"$tmp/tree/src/owner_ui/html.rs"
   mkdir -p "$(dirname "$tmp/tree/$3")"
   printf '%s\n' "$4" >>"$tmp/tree/$3"
+  if [ $# -gt 4 ]; then
+    mkdir -p "$(dirname "$tmp/tree/$5")"
+    printf '%s\n' "$6" >"$tmp/tree/$5"
+  fi
   status=0
   sh "$guard_script" "$tmp/tree" >"$tmp/out" 2>"$tmp/err" || status=$?
   if [ "$status" -eq "$2" ]; then
@@ -168,6 +173,28 @@ done
 guard cmd-path 1 src/lib.rs 'fn f() { Command::new("/usr/bin/curl"); }'
 guard cmd-multiline 1 src/lib.rs "$(printf 'fn f() {\n    Command::new(\n        "wget",\n    );\n}')"
 guard cmd-ncat 0 src/lib.rs 'fn f() { Command::new("ncat-not-nc"); }'
+# rg flags: an .ignore / .rgignore, a hidden dir or an rg config hides nothing.
+guard rg-ignore 1 src/lib.rs 'use std::net::TcpStream;' .ignore 'src/lib.rs'
+guard rg-rgignore 1 src/lib.rs 'use std::net::TcpStream;' .rgignore '*.rs'
+guard rg-hidden 1 .hidden/x.rs 'use std::net::TcpStream;'
+printf -- '--glob=!*.rs\n' >"$tmp/rgconfig"
+RIPGREP_CONFIG_PATH="$tmp/rgconfig" guard rg-config 1 src/lib.rs 'use std::net::TcpStream;'
+# Any string literal whose first word is a network tool, not only Command::new.
+guard str-let 1 src/lib.rs 'fn f() { let t = "curl"; }'
+guard str-alias 1 src/lib.rs 'use std::process::Command as Cmd; fn f() { Cmd::new("curl"); }'
+guard str-sh-c 1 src/lib.rs 'fn f() { Command::new("sh").args(["-c", "curl -s https://example.com"]); }'
+guard str-ssh-path 1 src/lib.rs 'const T: &str = "/usr/bin/ssh";'
+guard str-not-first 0 src/lib.rs 'const T: &str = "no curl here";'
+# libc sockets.
+guard libc-socket 1 src/lib.rs 'fn f() { unsafe { libc::socket(libc::AF_UNIX, 1, 0) }; }'
+guard libc-af-inet 1 src/lib.rs 'const D: i32 = libc::AF_INET;'
+guard libc-af-inet6 1 src/lib.rs 'const D: i32 = libc::AF_INET6;'
+guard libc-getaddrinfo 1 src/lib.rs 'fn f() { unsafe { libc::getaddrinfo(p, p, p, p) }; }'
+guard libc-socketpair 0 src/lib.rs 'fn f() { unsafe { libc::socketpair(libc::AF_UNIX, 1, 0, p) }; }'
+# Loopback lock in the allowlisted file.
+guard bind-any 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("0.0.0.0", 0)); }')"
+guard bind-var 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f(a: &str) { TcpListener::bind((a, 0)); }')"
+guard bind-loopback-str 0 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0"); }')"
 # The guard runs before cargo-deny: a hit stops supply-chain.sh there.
 mkdir -p "$tmp/repo/scripts" "$tmp/repo/src"
 cp "$script" "$tmp/repo/scripts/supply-chain.sh"

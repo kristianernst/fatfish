@@ -2,6 +2,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 # No-network source guard (BRA-220): offline and cheap, so it runs first.
+# Fail closed without rg; never skip the guard.
+if ! command -v rg >/dev/null 2>&1; then
+  echo "no-network: ripgrep (rg) is required: brew install ripgrep / apt install ripgrep" >&2
+  exit 2
+fi
 sh scripts/no-network.sh
 sh scripts/build-sqlcipher-test.sh
 export FATFISH_SQLCIPHER_TEST_MANIFEST="$(pwd)/target/sqlcipher-test/manifest.json"
