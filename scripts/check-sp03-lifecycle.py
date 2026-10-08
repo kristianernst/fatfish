@@ -14,6 +14,9 @@ APP = ROOT / "target/native/FatFishProbe.app"
 PROBE = APP / "Contents/MacOS/FatFishProbe"
 ISOLATION_APP = ROOT / "target/native/FatFishIsolation.app"
 ISOLATION = ISOLATION_APP / "Contents/MacOS/FatFishProbe"
+# SQLCipher is linked into the probe (BRA-169). Probe verbs keep a library slot
+# that must be empty; a non-empty path is refused with exit 64 (BRA-170).
+LINKED = ""
 
 
 def usage():
@@ -22,10 +25,10 @@ def usage():
         "  python3 -B scripts/check-sp03-lifecycle.py validate\n"
         "  python3 -B scripts/check-sp03-lifecycle.py record-profile PROFILE\n"
         "  python3 -B scripts/check-sp03-lifecycle.py snapshot DIRECTORY\n"
-        "  python3 -B scripts/check-sp03-lifecycle.py isolation IDENTITY LIBRARY DIRECTORY\n"
-        "  python3 -B scripts/check-sp03-lifecycle.py after LIBRARY DIRECTORY\n"
-        "  python3 -B scripts/check-sp03-lifecycle.py resign LIBRARY DIRECTORY\n"
-        "  python3 -B scripts/check-sp03-lifecycle.py hold LIBRARY DIRECTORY SECONDS\n"
+        "  python3 -B scripts/check-sp03-lifecycle.py isolation IDENTITY DIRECTORY\n"
+        "  python3 -B scripts/check-sp03-lifecycle.py after DIRECTORY\n"
+        "  python3 -B scripts/check-sp03-lifecycle.py resign DIRECTORY\n"
+        "  python3 -B scripts/check-sp03-lifecycle.py hold DIRECTORY SECONDS\n"
         "Physical PASS is operator-only. See docs/test-plans/sp03-physical-lifecycle.md"
     )
 
@@ -70,7 +73,7 @@ def profile_expiry(profile):
     return stamp
 
 
-def isolation(identity, library, directory):
+def isolation(identity, directory):
     if not ISOLATION.exists():
         print(json.dumps({"status": "NOT_RUN", "reason": "isolation_app_not_provisioned",
                           "identity": identity, "missing_entitlement_only": True,
@@ -93,7 +96,7 @@ def isolation(identity, library, directory):
         sys.exit(2)
     code, reports = run_probe(ISOLATION, ["keychain-cross"])
     fatfish = run_probe(PROBE, ["keychain-read"])
-    reopen = run_probe(PROBE, ["journal-reopen", library, directory])
+    reopen = run_probe(PROBE, ["journal-reopen", LINKED, directory])
     after_hashes = snapshot(directory)
     summary = next((item for item in reports if item.get("kind") == "keychain_cross_summary"),
                    reports[-1] if reports else {})
@@ -124,7 +127,7 @@ def isolation(identity, library, directory):
     sys.exit(0 if row["status"] != "FAIL" else 2)
 
 
-def after(library, directory, try_duplicate=False):
+def after(directory, try_duplicate=False):
     before = snapshot(directory)
     read = run_probe(PROBE, ["keychain-read"])
     duplicate = None
@@ -143,7 +146,7 @@ def after(library, directory, try_duplicate=False):
             }))
             sys.exit(2)
         duplicate = run_probe(PROBE, ["keychain-create"])
-    code, reports = run_probe(PROBE, ["journal-reopen", library, directory])
+    code, reports = run_probe(PROBE, ["journal-reopen", LINKED, directory])
     after_hashes = snapshot(directory)
     print(json.dumps({
         "kind": "lifecycle_resign" if try_duplicate else "lifecycle_after",
@@ -164,8 +167,8 @@ def after(library, directory, try_duplicate=False):
     sys.exit(0 if ok else 2)
 
 
-def hold(library, directory, seconds):
-    code, reports = run_probe(PROBE, ["journal-hold", library, directory, seconds])
+def hold(directory, seconds):
+    code, reports = run_probe(PROBE, ["journal-hold", LINKED, directory, seconds])
     keychain = next((item.get("os_status") for item in reversed(reports)
                      if item.get("kind") == "keychain_read"), None)
     handle = next((item.get("open_handle") for item in reversed(reports)
@@ -188,16 +191,16 @@ def main(argv):
     if command == "snapshot" and len(argv) == 2:
         snapshot(argv[1])
         return
-    if command == "isolation" and len(argv) == 4:
+    if command == "isolation" and len(argv) == 3:
         isolation(*argv[1:])
         return
-    if command == "after" and len(argv) == 3:
+    if command == "after" and len(argv) == 2:
         after(*argv[1:])
         return
-    if command == "resign" and len(argv) == 3:
+    if command == "resign" and len(argv) == 2:
         after(*argv[1:], try_duplicate=True)
         return
-    if command == "hold" and len(argv) == 4:
+    if command == "hold" and len(argv) == 3:
         hold(*argv[1:])
         return
     usage()

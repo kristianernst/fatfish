@@ -101,8 +101,8 @@ sh scripts/check.sh
 shasum -a 256 -c SHA256SUMS.txt
 sh scripts/build-probe.sh 266FD1FCDF092478FD87E76F8B7E49018858E634 \
   target/sp03-provisioning/build/Build/Products/Debug/Probe.app/Contents/embedded.provisionprofile
+# BRA-170: the library path is gone; the probe uses the linked SQLCipher.
 python3 -B scripts/check-sp03.py 266FD1FCDF092478FD87E76F8B7E49018858E634 \
-  /absolute/worktree/target/sqlcipher/sqlcipher-4.19.0/libsqlite3.dylib \
   /absolute/worktree/target/new-sp03-fixture
 ```
 

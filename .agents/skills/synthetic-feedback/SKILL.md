@@ -86,9 +86,9 @@ setup below:
 
 ```sh
 PROBE=target/native/FatFishProbe.app/Contents/MacOS/FatFishProbe
-"$PROBE" owner-controls create "$LIBRARY" "$NEW_DIRECTORY"
+"$PROBE" owner-controls create "" "$NEW_DIRECTORY"
 # Close the panel before reopening the same absolute directory.
-"$PROBE" owner-controls reopen "$LIBRARY" "$NEW_DIRECTORY"
+"$PROBE" owner-controls reopen "" "$NEW_DIRECTORY"
 ```
 
 `create` requires a new directory; `reopen` requires an existing intact journal
@@ -116,7 +116,7 @@ opening its journal. Every observed transition, including apparent wake, calls
 the Rust owner barrier, clears retained views, and drops the journal. A failed
 barrier still releases the handle but reports `barrier_confirmed: false`; it
 must not be recorded as a confirmed stop. The panel stays Blocked. Close it,
-then explicitly run `owner-controls reopen` with the same library and directory.
+then explicitly run `owner-controls reopen` with an empty library slot and the same directory.
 Reopen reads the existing Keychain item again and starts Paused. No signal
 automatically reopens, resumes, creates a key, or replaces a failed store.
 

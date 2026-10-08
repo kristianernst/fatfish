@@ -100,8 +100,8 @@ Its key is 32 bytes of OS randomness held in process memory only. That exercises
 Only after the pin gate passes, with the Keychain-backed key on macOS:
 
 ```sh
-"$probe" storage-create /absolute/path/libsqlcipher.dylib /absolute/new/fixture-directory
-"$probe" storage-reopen /absolute/path/libsqlcipher.dylib /absolute/existing/fixture-directory
+"$probe" storage-create "" /absolute/new/fixture-directory
+"$probe" storage-reopen "" /absolute/existing/fixture-directory
 ```
 
 > **Linked build:** the first argument is the old dlopen library path. Under the

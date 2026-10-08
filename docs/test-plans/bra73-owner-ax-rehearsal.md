@@ -15,10 +15,10 @@ or replaces a key/store to recover a failure. No command requests AX permission.
 # Use Activity Monitor or pgrep -x TextEdit to obtain the actual process PID.
 "$PROBE" owner-ax-discover "$TEXTEDIT_PID"
 "$PROBE" owner-ax-check "$TEXTEDIT_PID" "$PROCESS_START_NS" "$AX_IDENTIFIER"
-"$PROBE" owner-ax-rehearsal create "$LIBRARY" "$NEW_DIRECTORY" \
+"$PROBE" owner-ax-rehearsal create "" "$NEW_DIRECTORY" \
   "$TEXTEDIT_PID" "$PROCESS_START_NS" "$AX_IDENTIFIER" 600
 # Close first. This explicit reopen starts Paused and creates a fresh time bound.
-"$PROBE" owner-ax-rehearsal reopen "$LIBRARY" "$EXISTING_DIRECTORY" \
+"$PROBE" owner-ax-rehearsal reopen "" "$EXISTING_DIRECTORY" \
   "$TEXTEDIT_PID" "$PROCESS_START_NS" "$AX_IDENTIFIER" 600
 ```
 
@@ -46,11 +46,11 @@ values, plus separate dialog elements. The identifier commands above still
 deny ambiguous bindings. Use this separate explicit launch mode on such builds:
 
 ```sh
-"$PROBE" owner-ax-new-window create "$LIBRARY" "$NEW_DIRECTORY" \
+"$PROBE" owner-ax-new-window create "" "$NEW_DIRECTORY" \
   "$TEXTEDIT_PID" "$PROCESS_START_NS" 600
 # After WAITING_FOR_NEW_WINDOW, open exactly one dedicated synthetic document.
 # Close the owner before starting a fresh selection for the same journal:
-"$PROBE" owner-ax-new-window reopen "$LIBRARY" "$EXISTING_DIRECTORY" \
+"$PROBE" owner-ax-new-window reopen "" "$EXISTING_DIRECTORY" \
   "$TEXTEDIT_PID" "$PROCESS_START_NS" 600
 ```
 
