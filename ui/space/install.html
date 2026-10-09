@@ -115,7 +115,7 @@
             flex: 1 0 0;
             min-width: 0;
             color: var(--color-text-primary);
-            font: 16px / 24px "Geist Mono", ui-monospace, monospace;
+            font: var(--type-info-size) / var(--type-info-leading) "Geist Mono", ui-monospace, monospace;
         }
 
         .install-copy {
@@ -213,8 +213,16 @@
             }
 
             .install-code code {
+                flex: none;
+                width: 100%;
                 font-size: var(--type-info-size);
                 line-height: var(--type-info-leading);
+                white-space: pre;
+                overflow-x: auto;
+            }
+
+            .install-code code wbr {
+                display: none;
             }
 
             .install-copy {

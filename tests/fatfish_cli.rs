@@ -1573,13 +1573,13 @@ fn a_due_copy_goes_and_both_forgets_say_so() {
     );
     assert!(!piped.copy().exists());
     assert_eq!(tty.run(&["recent"], "", false).json().len(), 1);
-    // forget --help says so too (CLI copy v1.13).
+    // forget --help says so too (CLI copy v1.14 (BRA-248)).
     let help = tty.run(&["forget", "--help"], "", true).out;
     assert!(help.contains("A\nforget that matches anything, or runs when the rollback\ncopy has expired, also deletes journal.pre-upgrade.db,"), "{help}");
     assert!(help.contains("  --dry-run    Show how many items and coverage gaps\n               would go, their first and last capture\n               dates, and whether the pre-upgrade copy\n               would be deleted; delete nothing\n"), "{help}");
 }
 
-/// CLI copy v1.13 (BRA-248): every help screen, including the top help an
+/// CLI copy v1.14 (BRA-248): every help screen, including the top help an
 /// error prints, stays within 55 characters and has no trailing whitespace.
 /// The command list is the Commands block of `fatfish --help`, the same list
 /// `help::command` serves.
