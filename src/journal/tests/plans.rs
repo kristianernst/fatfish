@@ -1,6 +1,4 @@
-use super::read::{
-    ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, RECENT_SINCE_SQL, RECENT_SQL, SEARCH_SQL,
-};
+use super::read::{ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, SEARCH_SQL};
 use super::*;
 
 /// Loop rows of EXPLAIN QUERY PLAN as (alias, detail), outermost first. A subquery's loops
@@ -264,17 +262,13 @@ fn search_join_order_holds_whatever_the_statistics() {
 /// The workspace's observations drive; expiry is a keyed lookup and the feeder filter's
 /// json_each is the only other loop. Unset `since` walks commit order. A set `since` ranges
 /// the wall index and sorts that window.
-fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
-    let sql = if since.is_empty() {
-        RECENT_SQL
-    } else {
-        RECENT_SINCE_SQL
-    };
+fn assert_recent_plan(journal: &Journal, since: Option<&str>, feeders: &str) {
+    let sql = journal.recent_sql(since).unwrap();
     let params = [
         Param::Text("personal"),
         Param::Integer(20),
         Param::Text(DATE),
-        Param::Text(since),
+        Param::Text(since.unwrap_or("")),
         Param::Text(feeders),
     ];
     let plan = joins(journal, sql, &params);
@@ -295,7 +289,7 @@ fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
         "{all:?}"
     );
     let details = details(journal, sql, &params);
-    if since.is_empty() {
+    if since.is_none() {
         assert!(
             details
                 .iter()
@@ -347,8 +341,8 @@ fn recent_is_driven_by_the_workspace_whatever_the_statistics() {
             skew(&journal, stats);
         }
         // Filter unset, then since and one feeder.
-        assert_recent_plan(&journal, "", "[]");
-        assert_recent_plan(&journal, DATE, "[\"git\"]");
+        assert_recent_plan(&journal, None, "[]");
+        assert_recent_plan(&journal, Some(DATE), "[\"git\"]");
     }
 }
 
