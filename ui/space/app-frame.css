@@ -206,6 +206,23 @@ body {
     background: var(--color-bg-surface);
 }
 
+/* On the first-run and status-context cells the terminal card is a fixed grid, not a flex wrap
+   that depends on font metrics: two 671px columns, each 86 Geist Mono columns at 13px (7.8px
+   advance). A block with a line over 86 characters is marked is-wide (termBlock in
+   app-frame.js) and spans both. A line longer than its block wraps at the edge, anywhere. */
+.first-cell .first-term {
+    display: grid;
+    grid-template-columns: repeat(2, 671px);
+}
+
+.first-cell .first-block.is-wide {
+    grid-column: 1 / -1;
+}
+
+.first-cell .first-block .app-cli {
+    overflow-wrap: anywhere;
+}
+
 .first-block {
     display: flex;
     flex-direction: column;

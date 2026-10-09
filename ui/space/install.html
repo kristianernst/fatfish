@@ -297,22 +297,22 @@
 </head>
 <body>
     <main class="install-plate" id="install-plate"></main>
+    <script src="app-frame.js"></script>
     <script>
         // Copy: BRA-184 install doc v1.4 (BRA-207), CLI copy v1.6 and the BRA-183 status contract v1.5. Synthetic only.
         const COMMAND = "curl -fsSL https://fatfish.example/install | sh";
         const SHA256 = "0000000000000000000000000000000000000000000000000000000000000000";
-        const FACTS = [
-            { icon: "lock", title: "Stored on this machine, encrypted", detail: "Encrypted journal, key file on this machine" },
-            { icon: "power", title: "Capture is off until you connect a source", detail: "Connect git or add a note when you're ready" },
+        // The CLI lines come from the status goldens (fixtures() in app-frame.js), so these wait for them.
+        const facts = () => [
+            { icon: "lock", title: STORED, detail: "Encrypted journal, key file on this machine" },
+            { icon: "power", title: CAPTURE_OFF, detail: "Connect git or add a note when you're ready" },
             { icon: "terminal", title: "Works with your agents through the CLI", detail: 'fatfish context "<task>" --budget 800' },
         ];
-        const NOT_SET_UP = ["Not set up", "Shell", "  Parked", "Agent transcripts", "  Parked",
-            "Editor extension", "  Not installed", "Browser extension", "  Not installed"];
         // Install doc v1.3 part 2. A [left, right] pair is a status row with its state at the right edge.
-        const TERMINALS = [
+        const terminals = f => [
             { id: "init", caption: "First run", lines: ["$ fatfish init", "Key created", "  ~/.config/fatfish/agents.key",
-                "Journal created", "  ~/.local/share/fatfish/agents/", "", "fatfish", "Stored on this machine, encrypted",
-                "Capture is off until you connect a source", "", "Connect git to start", "  cd <repo> && feed-git.sh",
+                "Journal created", "  ~/.local/share/fatfish/agents/", "", "fatfish", STORED,
+                CAPTURE_OFF, "", "Connect git to start", "  cd <repo> && feed-git.sh",
                 "Add a note", '  fatfish ingest --feeder note --text "..."'] },
             { id: "init-again", caption: "Running it again", lines: ["$ fatfish init", "Already set up on this machine, nothing changed.",
                 "$ echo $?", "0", "$ fatfish init | cat", '{"v":1,"ok":true,"status":"already_initialized"}'] },
@@ -322,10 +322,8 @@
             { id: "key-missing", caption: "Journal, but no key", lines: ["$ fatfish init", "Journal found but no key, nothing changed",
                 "To start fresh: fatfish init --home DIR", "$ echo $?", "2"] },
             { id: "journal-missing", caption: "Key, but no journal", lines: ["$ fatfish init", "Key found but no journal, nothing changed",
-                "Expected the journal at ~/.local/share/fatfish/agents/", "$ echo $?", "2"] },
-            { id: "status-first-run", caption: "Before connecting anything", lines: ["$ fatfish status", "fatfish",
-                "Stored on this machine, encrypted", "Capture is off until you connect a source", "", "Sources", "Git",
-                "  Not connected", "Notes", "  Not connected", "", ...NOT_SET_UP, "$ echo $?", "0"] },
+                textLines(f.missing.replace("@JOURNAL@", "~/.local/share/fatfish/agents/"))[1], "$ echo $?", "2"] },
+            { id: "status-first-run", caption: "Before connecting anything", lines: ["$ fatfish status", ...STATUS_EMPTY, "$ echo $?", "0"] },
             { id: "connect-git", caption: "Connect git", lines: ["$ cd ~/code/fatfish && feed-git.sh",
                 "42 commits from fatfish: 42 new, 0 already stored", "$ cd ~/code/site && feed-git.sh",
                 "17 commits from site: 17 new, 0 already stored", "$ cd ~/code/infra && feed-git.sh",
@@ -333,15 +331,12 @@
                 "42 commits from fatfish: 0 new, 42 already stored"] },
             { id: "add-note", caption: "Add a note", lines: ["$ fatfish ingest --feeder note \\",
                 '    --text "Release checklist: tag, notes, smoke test"', "Stored 1, 0 duplicates, 0 rejected."] },
-            { id: "status-after", caption: "Then fatfish status", lines: ["$ fatfish status", "fatfish",
-                "Stored on this machine, encrypted", "", ["Journal", "Healthy"], "  Continuous since 15:02, no gaps", "",
-                "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP] },
+            { id: "status-after", caption: "Then fatfish status", lines: ["$ fatfish status",
+                ...goldenLines(f.healthy.replace("since Oct 1,", "since 15:02,"))] },
         ];
         const LIVE = ["Live", "Healthy"];
 
-        // Every piece of text goes in through textContent; innerHTML only ever sees the static DOWNLOAD markup.
-        const node = (tag, className = "", textContent = "") => Object.assign(document.createElement(tag), { className, textContent });
-        const wrap = (e, ...kids) => (e.append(...kids), e);
+        // Every piece of text goes in through textContent (node in app-frame.js); innerHTML only ever sees the static DOWNLOAD markup.
 
         function terminal(t, lines = t.lines, id = `install-${t.id}`, label = t.caption) {
             return wrap(Object.assign(node("section", "install-term"), { id, ariaLabel: label }), node("p", "", t.caption), wrap(node("pre"), ...lines.map((l, i) => Array.isArray(l)
@@ -385,38 +380,41 @@
 
         const group = text => wrap(node("div", "section-label"), node("p", "section-label-label", text));
 
-        function frame(variant, label) {
+        function frame(variant, label, first) {
             const f = Object.assign(node("template"), { innerHTML: DOWNLOAD }).content.firstElementChild;
             Object.assign(f, { id: `install-download-${variant}`, ariaLabel: label }).classList.add(`is-${variant}`);
             f.querySelector("[data-copy]").ariaLabel = `Copy install command, ${variant} layout`;
             f.querySelector("code").setAttribute("aria-label", `Install from a terminal, ${variant} layout`);
             COMMAND.split("/").forEach((part, i) => f.querySelector("code").append(...(i ? ["/", node("wbr")] : []), part));
             f.querySelector(".install-sha").textContent = `sha256 ${SHA256.slice(0, 12)}`;
-            f.querySelector(".install-aside").prepend(terminal(TERMINALS[0], TERMINALS[0].lines.slice(0, 9),
+            f.querySelector(".install-aside").prepend(terminal(first, first.lines.slice(0, 9),
                 `install-card-${variant}`, `First run card, ${variant} layout`));
-            f.querySelector(".install-facts").append(...FACTS.map(fact));
+            f.querySelector(".install-facts").append(...facts().map(fact));
             return f;
         }
 
         const plate = document.getElementById("install-plate");
-        plate.append(group("Download page"), frame("desktop", "Download page, desktop"), frame("narrow", "Download page, narrow"),
-            group("First run in the terminal"), wrap(node("div", "install-terms"), ...TERMINALS.map(t => terminal(t))));
+        fixtures({ healthy: "status-healthy.txt", missing: "status-journal-missing.txt" }).then(f => {
+            const terms = terminals(f);
+            plate.append(group("Download page"), frame("desktop", "Download page, desktop", terms[0]), frame("narrow", "Download page, narrow", terms[0]),
+                group("First run in the terminal"), wrap(node("div", "install-terms"), ...terms.map(t => terminal(t))));
 
-        // Copy, or select the command for copying by hand; the status line announces either politely.
-        // Clear the line on every click and write the message on the next tick, so a repeat is announced again.
-        // A newer click cancels any pending write, so a fast double click can't land a stale message after the clear.
-        // A failure from an older click neither writes its message nor selects the command; only the latest click does.
-        plate.querySelectorAll("[data-copy]").forEach(b => {
-            let clicks = 0, timer = 0;
-            b.addEventListener("click", () => {
-                const box = b.closest(".install-command"), status = box.querySelector(".install-copy-status"), click = ++clicks;
-                const say = text => { if (click !== clicks) return; clearTimeout(timer); timer = setTimeout(() => { status.textContent = text; }, 0); };
-                const failed = () => { if (click !== clicks) return; getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
-                clearTimeout(timer);
-                status.textContent = "";
-                navigator.clipboard?.writeText ? navigator.clipboard.writeText(COMMAND).then(() => say("Copied"), failed) : failed();
+            // Copy, or select the command for copying by hand; the status line announces either politely.
+            // Clear the line on every click and write the message on the next tick, so a repeat is announced again.
+            // A newer click cancels any pending write, so a fast double click can't land a stale message after the clear.
+            // A failure from an older click neither writes its message nor selects the command; only the latest click does.
+            plate.querySelectorAll("[data-copy]").forEach(b => {
+                let clicks = 0, timer = 0;
+                b.addEventListener("click", () => {
+                    const box = b.closest(".install-command"), status = box.querySelector(".install-copy-status"), click = ++clicks;
+                    const say = text => { if (click !== clicks) return; clearTimeout(timer); timer = setTimeout(() => { status.textContent = text; }, 0); };
+                    const failed = () => { if (click !== clicks) return; getSelection().selectAllChildren(box.querySelector("code")); say("Couldn't copy. The command is selected"); };
+                    clearTimeout(timer);
+                    status.textContent = "";
+                    navigator.clipboard?.writeText ? navigator.clipboard.writeText(COMMAND).then(() => say("Copied"), failed) : failed();
+                });
             });
-        });
+        }).catch(e => plate.append(node("p", "", `Couldn't read the fixtures: ${e.message}`)));
     </script>
 </body>
 </html>

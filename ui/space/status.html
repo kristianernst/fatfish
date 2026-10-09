@@ -92,12 +92,10 @@
         const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "not-initialized", "journal-missing", "journal-symlink", "broken-key"];
         const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         const ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
-        const STORED = "Stored on this machine, encrypted";
-        // BRA-183 v1.2 status contract, broken and not-set-up text.
+        // BRA-183 v1.2 status contract, broken and not-set-up text. The lines with a status golden are
+        // read from fixtures/ before any panel renders, as are STORED and CAPTURE_OFF.
+        let STORED, CAPTURE_OFF;
         const ERRORS = {
-            not_initialized: ["Not set up on this machine. Run fatfish init to start"],
-            journal_missing: ["Key found but no journal", "Expected the journal at ~/.local/share/fatfish/agents/"],
-            key_permissions_too_open: ["Key file is readable by others"],
             key_missing: ["Journal found but no key"],
         };
         // BRA-188 has no recent fixture, so these are the BRA-183 v1.2 part 3 panel examples.
@@ -162,7 +160,7 @@
             const sources = rows.filter(r => !r.muted).map(row).join("");
             const notSetUp = label("Not set up") + rows.filter(r => r.muted).map(row).join("");
             if (st.continuity === null) {
-                return [header("fatfish", [STORED, "Capture is off until you connect a source"], true)
+                return [header("fatfish", [STORED, CAPTURE_OFF], true)
                     + label("Recent sessions") + row(NOTHING_YET) + label("Sources") + sources + notSetUp];
             }
             const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, st.generated_at))).join("");
@@ -183,7 +181,14 @@
             : fetch(`fixtures/status-${s}.json`).then(r => r.json()).then(st => {
                 try { return panels(st); } catch { return failed(s, "render"); }
             });
-        Promise.allSettled(STATES.map(load)).then(all => {
+        const lines = t => t.replace(/\n$/, "").split("\n");
+        const copy = Promise.all(["status-empty.txt", "status-not-initialized.txt", "status-journal-missing.txt", "status-broken-key.txt"].map(text))
+            .then(([empty, notInit, missing, brokenKey]) => {
+                [, STORED, CAPTURE_OFF] = lines(empty);
+                Object.assign(ERRORS, { not_initialized: lines(notInit), key_permissions_too_open: lines(brokenKey),
+                    journal_missing: lines(missing.replace("@JOURNAL@", "~/.local/share/fatfish/agents/")) });
+            });
+        copy.then(() => Promise.allSettled(STATES.map(load))).then(all => {
             document.getElementById("status-plate").insertAdjacentHTML("beforeend", all.map((r, i) => (r.value || failed(STATES[i], "read")).map((p, j) => `
                 <div class="status-cell">
                     <section class="panel status-panel" id="status-${STATES[i]}${j ? "-sources" : ""}" aria-label="${STATES[i]}${j ? " sources" : ""}">${p}</section>

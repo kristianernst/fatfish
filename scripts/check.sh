@@ -23,6 +23,12 @@ cargo test --locked
 cargo run --locked -- fixtures
 python3 -B scripts/sp03_evidence.py
 python3 -B scripts/linux_fake_lane_reports.py --self-test
+# The BRA-188 goldens are pinned by hash (BRA-272). macOS without sha256sum has shasum.
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd tests/fixtures/bra188 && sha256sum -c --quiet SHA256SUMS)
+else
+  (cd tests/fixtures/bra188 && shasum -a 256 -c --quiet SHA256SUMS)
+fi
 # ui/space fixture copies and inlined context goldens must match tests/fixtures (BRA-268).
 python3 -B scripts/space-golden-guard.py
 if [ "$(uname -s)" = Darwin ]; then

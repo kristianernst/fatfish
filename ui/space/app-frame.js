@@ -1,8 +1,27 @@
 /* Shared fatfish app-frame helpers for the ui/space plates. Synthetic only. */
-const STORED = "Stored on this machine, encrypted";
+// The CLI's own lines come from the goldens in fixtures/. fixtures() reads status-empty.txt for the
+// lines every plate shares (STORED, CAPTURE_OFF, the Not set up block), then a page's own files by key.
+let STORED, CAPTURE_OFF, STATUS_EMPTY, NOT_SET_UP;
+const textLines = s => s.replace(/\n$/, "").split("\n");
+// A golden's lines, with each 64-column status row as [label, state] so the state can be lit.
+const goldenLines = s => textLines(s).map(l => (m => m && l.length === 64 ? [m[1], m[2]] : l)(l.match(/^(.*\S) {2,}(\S+)$/)));
+const fixture = name => fetch(`fixtures/${name}`).then(r => {
+    if (!r.ok) throw new Error(`fixtures/${name}: ${r.status}`);
+    return r.text();
+});
+const fixtures = names => Promise.all([fixture("status-empty.txt"), ...Object.values(names).map(fixture)]).then(([empty, ...texts]) => {
+    STATUS_EMPTY = textLines(empty);
+    [, STORED, CAPTURE_OFF] = STATUS_EMPTY;
+    NOT_SET_UP = STATUS_EMPTY.slice(STATUS_EMPTY.indexOf("", 4) + 1);
+    return Object.fromEntries(Object.keys(names).map((k, i) => [k, texts[i]]));
+});
 const node = (tag, className = "", text = "") => Object.assign(document.createElement(tag), { className, textContent: text });
 const wrap = (el, ...kids) => (el.append(...kids), el);
 const img = (src, cls = "") => Object.assign(node("img", cls), { src: `icons/${src}.svg`, width: 20, height: 20, alt: "" });
+
+// A terminal block on a first-run or status-context cell. A status row ([left, right]) is 64
+// columns; a block with a line over 86 columns spans the card's two columns (app-frame.css).
+const termBlock = lines => node("div", lines.some(l => (Array.isArray(l) ? 64 : l.length) > 86) ? "first-block is-wide" : "first-block");
 
 function label(text, caption) {
     const el = node("div", "section-label");
@@ -117,7 +136,7 @@ function overviewGap() {
 
 function overviewEmpty() {
     return panel(
-        header("fatfish", [STORED, "Capture is off until you connect a source"], true),
+        header("fatfish", [STORED, CAPTURE_OFF], true),
         label("Recent sessions"),
         row({ icon: "more-muted", title: "Nothing captured yet", detail: "Connect git to start", disabled: true }),
     );

@@ -1,0 +1,3 @@
+Leftover disk blocks stay encrypted and are unreadable
+without your key. Backups made before this still contain
+them, encrypted.

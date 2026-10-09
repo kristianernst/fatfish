@@ -276,19 +276,10 @@ impl Cli {
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");
-                let reader = reader()?;
-                let health = reader.status()?;
-                let mut brief = reader
-                    .context(&terms, &brief)
+                let (brief, exit) = context(&reader()?, &terms, &brief, &local_offset)
                     .map_err(|e| self.since_usage(e))?;
-                if let Continuity::Gap(_) = &health.continuity {
-                    brief = status::after_header(
-                        &brief,
-                        &status::gap_context_line(&health, &local_offset),
-                    );
-                }
                 write_all_flushed(std::io::stdout().lock(), brief.as_bytes())?;
-                Ok(status::exit(&health))
+                Ok(exit)
             }
             "status" => {
                 let health = reader()?.status()?;
@@ -687,6 +678,22 @@ impl Cli {
     }
 }
 
+/// `fatfish context`'s stdout and exit: the brief, with the gap sentence on line 2 while a
+/// gap is open (exit 4).
+fn context(
+    reader: &Reader,
+    terms: &str,
+    brief: &Brief,
+    offset: &dyn Fn(i64) -> UtcOffset,
+) -> Result<(String, u8), Error> {
+    let health = reader.status()?;
+    let mut out = reader.context(terms, brief)?;
+    if let Continuity::Gap(_) = &health.continuity {
+        out = status::after_header(&out, &status::gap_context_line(&health, offset));
+    }
+    Ok((out, status::exit(&health)))
+}
+
 /// `--home DIR`, else `FATFISH_HOME`, else the XDG config and data homes.
 fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
     let env = |name| {
@@ -877,6 +884,56 @@ mod tests {
             b"fatfish context for: deploy. Nothing captured yet.\n",
         );
         assert_eq!(error.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    /// context-with-gap.md from the engine on its fake clock at 09:40 (+02:00, as the status
+    /// goldens), through `context()`, the function the context arm calls. It does not run the
+    /// binary. Byte for byte against tests/fixtures and the ui/space copy, exit 4. The journal
+    /// lives in a temp dir; HOME is never read.
+    #[test]
+    fn context_with_gap_matches_both_goldens() {
+        use fatfish_spikes::policy::clock::ManualClock;
+        let at = |rfc: &str| {
+            let t = OffsetDateTime::parse(rfc, &time::format_description::well_known::Rfc3339);
+            u64::try_from(t.unwrap().unix_timestamp_nanos()).unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("fatfish-cli-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir).unwrap();
+        let clock = Rc::new(ManualClock::new(at("2026-10-08T07:00:00Z")));
+        assert!(matches!(
+            Engine::init(&paths, clock.clone(), Duration::ZERO),
+            Ok(Init::Created)
+        ));
+        let mut engine = Engine::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+        let note = br#"{"v":1,"feeder":"note","text":"Release checklist: tag, notes, smoke test","ref":"release-checklist"}"#;
+        assert!(matches!(engine.ingest(note).unwrap()[..], [Status::Ok(_)]));
+        clock.advance(at("2026-10-08T07:40:00Z") - at("2026-10-08T07:00:00Z"));
+        let gap = engine.ingest(br#"{"v":1,"feeder":"git","gap":true}"#);
+        assert!(matches!(gap.unwrap()[..], [Status::Gap]));
+        drop(engine);
+
+        let raw = ["context", "release", "checklist", "--budget", "800"].map(String::from);
+        let cli = Cli {
+            args: Args::parse(&raw).ok().unwrap(),
+            json: false,
+            paths: None,
+        };
+        let (terms, brief) = cli.brief(&cli.query().ok().unwrap()).ok().unwrap();
+        let reader = Reader::open(&paths, clock, Duration::ZERO).unwrap();
+        let cest = |_| UtcOffset::from_hms(2, 0, 0).unwrap();
+        let (out, exit) = context(&reader, &terms, &brief, &cest).unwrap();
+        drop(reader);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            out,
+            include_str!("../../../tests/fixtures/bra188/context-with-gap.md")
+        );
+        assert_eq!(
+            out,
+            include_str!("../../../ui/space/fixtures/context-with-gap.md")
+        );
+        assert_eq!(exit, 4);
     }
 
     /// A bare `write_all`, or `let _ = write_all_flushed(...)` with no `?`,

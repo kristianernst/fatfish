@@ -211,12 +211,6 @@
             "Leftover disk blocks stay encrypted and are unreadable without your key.",
             "Backups made before this still contain them, encrypted.",
         ];
-        // The same text as the bin prints it on a TTY: one string wrapped at 64 columns.
-        const LEFTOVER_TTY = [
-            "Leftover disk blocks stay encrypted and are unreadable",
-            "without your key. Backups made before this still contain",
-            "them, encrypted.",
-        ];
 
         function notesDetail(kind) {
             if (kind === "done") {
@@ -328,34 +322,16 @@
             return pre;
         }
 
-        const CELLS = [
+        // The CLI lines come from the goldens: status text, forget --help, and the leftover lines as
+        // the bin prints them on a TTY (wrapped at 64 columns).
+        const cells = f => [
             {
                 id: "sources-live",
                 note: "Sources, live (Git 3 repos, Notes; both Live)",
                 frame: () => app("sources-live-app", [overviewHealthy(), sourcesPanel("live"), gitDetail("live")]),
                 cli: [
                     "$ fatfish status",
-                    "fatfish",
-                    STORED,
-                    "",
-                    "Journal                                                  Healthy",
-                    "  Continuous since Oct 1, no gaps",
-                    "",
-                    "Sources",
-                    "Git                                                         Live",
-                    "  3 repos",
-                    "Notes                                                       Live",
-                    "  This machine",
-                    "",
-                    "Not set up",
-                    "Shell",
-                    "  Parked",
-                    "Agent transcripts",
-                    "  Parked",
-                    "Editor extension",
-                    "  Not installed",
-                    "Browser extension",
-                    "  Not installed",
+                    ...textLines(f.healthy),
                     "$ echo $?",
                     "0",
                 ],
@@ -366,27 +342,7 @@
                 frame: gap => app("sources-gap-app", [overviewGap(), sourcesPanel("gap", gap), gitDetail("gap")]),
                 cli: [
                     "$ fatfish status",
-                    "fatfish",
-                    STORED,
-                    "",
-                    "Journal                                                      Gap",
-                    "  Gap since 09:40, git feeder failed",
-                    "",
-                    "Sources",
-                    "Git",
-                    "  Failed at 09:40",
-                    "Notes                                                       Live",
-                    "  This machine",
-                    "",
-                    "Not set up",
-                    "Shell",
-                    "  Parked",
-                    "Agent transcripts",
-                    "  Parked",
-                    "Editor extension",
-                    "  Not installed",
-                    "Browser extension",
-                    "  Not installed",
+                    ...textLines(f.gapTxt),
                     "$ echo $?",
                     "4",
                 ],
@@ -397,25 +353,7 @@
                 frame: () => app("sources-empty-app", [overviewEmpty(), sourcesPanel("empty"), gitDetail("empty")]),
                 cli: [
                     "$ fatfish status",
-                    "fatfish",
-                    STORED,
-                    "Capture is off until you connect a source",
-                    "",
-                    "Sources",
-                    "Git",
-                    "  Not connected",
-                    "Notes",
-                    "  Not connected",
-                    "",
-                    "Not set up",
-                    "Shell",
-                    "  Parked",
-                    "Agent transcripts",
-                    "  Parked",
-                    "Editor extension",
-                    "  Not installed",
-                    "Browser extension",
-                    "  Not installed",
+                    ...STATUS_EMPTY,
                     "$ echo $?",
                     "0",
                 ],
@@ -434,10 +372,7 @@
                     "$ fatfish forget --all",
                     "forget --all needs --yes. Nothing was forgotten",
                     "$ fatfish forget --help",
-                    "Usage: fatfish forget --id ID [--dry-run] [--json]",
-                    "       fatfish forget --feeder F [--dry-run] [--json]",
-                    "       fatfish forget --all --yes [--json]",
-                    "       fatfish forget --all --dry-run [--json]",
+                    ...textLines(f.forgetHelp).slice(0, 4),
                 ],
             },
             {
@@ -453,7 +388,7 @@
                     '{"v":1,"ok":true,"dry_run":true,"would_forget":39,"first_at":"2026-09-12T16:21:00Z","last_at":"2026-10-07T16:20:00Z","pre_upgrade_copy":true}',
                     "$ fatfish forget --feeder note",
                     "Forgot 39 items.",
-                    ...LEFTOVER_TTY,
+                    ...textLines(f.leftovers),
                 ],
             },
             {
@@ -468,7 +403,7 @@
                     '{"v":1,"ok":true,"dry_run":true,"would_forget":39,"first_at":"2026-09-12T16:21:00Z","last_at":"2026-10-07T16:20:00Z","pre_upgrade_copy":false}',
                     "$ fatfish forget --feeder note",
                     "Forgot 39 items.",
-                    ...LEFTOVER_TTY,
+                    ...textLines(f.leftovers),
                 ],
             },
             {
@@ -478,7 +413,7 @@
                 cli: [
                     "$ fatfish forget --feeder note",
                     "Forgot 39 items.",
-                    ...LEFTOVER_TTY,
+                    ...textLines(f.leftovers),
                     "$ fatfish forget --feeder note --json",
                     '{"v":1,"ok":true,"forgotten":39}',
                 ],
@@ -516,14 +451,16 @@
         plate.append(node("p", "app-note",
             "Sources and forget. Status copy follows the status contract; exit 2 is not_initialized, not an empty journal. Forget copy follows the CLI copy. Synthetic data."));
         // The gap Sources panel shows what the status-gap fixture says.
-        fetch("fixtures/status-gap.json").then(r => r.json()).then(gap => {
-            CELLS.forEach(c => {
+        fixtures({ gap: "status-gap.json", healthy: "status-healthy.txt", gapTxt: "status-gap.txt",
+            forgetHelp: "help-forget.txt", leftovers: "forget-leftovers.txt" }).then(f => {
+            const gap = JSON.parse(f.gap);
+            cells(f).forEach(c => {
                 const cell = Object.assign(node("div", "app-cell"), { id: c.id });
                 cell.append(c.frame(gap), node("p", "app-note", c.note));
                 if (c.cli) cell.append(cli(c.cli));
                 plate.append(cell);
             });
-        }).catch(e => plate.append(node("p", "app-note", `Couldn't read fixtures/status-gap.json: ${e.message}`)));
+        }).catch(e => plate.append(node("p", "app-note", `Couldn't read the fixtures: ${e.message}`)));
     </script>
 </body>
 </html>

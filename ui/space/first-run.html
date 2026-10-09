@@ -49,14 +49,11 @@
         // and context output v1.2. Synthetic only: user dev on host box, repos fatfish, site and infra.
         const HOME = "dev@box:~$ ";
         const REPO = "dev@box:~/code/fatfish$ ";
-        const CAPTURE_OFF = "Capture is off until you connect a source";
         const AFTER_GO = "After dogfood go";
         const CONTEXT_CALL = 'fatfish context "fix auth token refresh test" --budget 800';
         // context-fix-800.md is the shipped golden. Loaded below, not copied into this file.
         const bytes = s => new TextEncoder().encode(s).length;
         const linesOf = s => s.replace(/\n$/, "").split("\n");
-        const NOT_SET_UP = ["Not set up", "Shell", "  Parked", "Agent transcripts", "  Parked",
-            "Editor extension", "  Not installed", "Browser extension", "  Not installed"];
         const LIVE = ["Live", "Healthy"];
         const INIT_LINES = ["Key created", "  ~/.config/fatfish/agents.key", "Journal created", "  ~/.local/share/fatfish/agents/"];
 
@@ -78,7 +75,7 @@
 
         function terminal(blocks) {
             return wrap(node("section", "first-term"), ...blocks.map(b =>
-                wrap(node("div", "first-block"), node("p", "", b.label), termLines(b.lines))));
+                wrap(termBlock(b.lines), node("p", "", b.label), termLines(b.lines))));
         }
 
         // Fills el with text, setting each `quoted` command in mono.
@@ -185,11 +182,9 @@
             );
         }
 
-        const STATUS_EMPTY = ["fatfish", STORED, CAPTURE_OFF, "", "Sources", "Git", "  Not connected", "Notes", "  Not connected", "", ...NOT_SET_UP];
-        const STATUS_LIVE = ["fatfish", STORED, "", ["Journal", "Healthy"], "  Continuous since Oct 8, no gaps", "",
-            "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP];
-
         function cells(f) {
+            // Status after connecting is the status-healthy golden, continuous since the first-run day.
+            const statusLive = goldenLines(f.healthy.replace("since Oct 1,", "since Oct 8,"));
             const context = linesOf(f.fix800);
             const gap = linesOf(f.gapBrief);
             const symlink = linesOf(f.symlink);
@@ -228,7 +223,7 @@
                     { label: "Empty, nothing captured yet (exit 0)", lines: [`${HOME}fatfish recent`, "Nothing stored yet. See fatfish ingest --help",
                         `${HOME}${CONTEXT_CALL}`, "fatfish context for: fix auth token refresh test. Nothing captured yet."] },
                     { label: "Before init, with no key (exit 2, not_initialized)", lines: [`${HOME}fatfish status`,
-                        "Not set up on this machine. Run fatfish init to start", `${HOME}echo $?`, "2"] },
+                        ...linesOf(f.notInit), `${HOME}echo $?`, "2"] },
                     { label: "Journal file is a symlink (exit 2; status-journal-symlink.txt)", lines: [`${HOME}fatfish status`, ...symlink, `${HOME}echo $?`, "2"] },
                     { label: "Context while a gap is open (exit 4; context-with-gap.md)", lines: [`${HOME}fatfish context release checklist --budget 800`, ...gap, `${HOME}echo $?`, "4"] },
                 ],
@@ -245,7 +240,7 @@
                         `${HOME}cd ~/code/fatfish && feed-git.sh`, "134 commits from fatfish: 134 new, 0 already stored",
                         `${HOME}cd ~/code/site && feed-git.sh`, "43 commits from site: 43 new, 0 already stored",
                         `${HOME}cd ~/code/infra && feed-git.sh`, "33 commits from infra: 33 new, 0 already stored"] },
-                    { label: "Then fatfish status (exit 0)", lines: [`${HOME}fatfish status`, ...STATUS_LIVE, `${HOME}echo $?`, "0"] },
+                    { label: "Then fatfish status (exit 0)", lines: [`${HOME}fatfish status`, ...statusLive, `${HOME}echo $?`, "0"] },
                 ],
                 caption: "4 Connect, then status live. A note is shown as an example. Git connect (feed-git.sh) is marked after dogfood go and is not a default. Status then reads Healthy, with Git and Notes live",
             },
@@ -274,13 +269,8 @@
         }
 
         const plate = document.getElementById("first-run-plate");
-        const text = name => fetch(`fixtures/${name}`).then(r => {
-            if (!r.ok) throw new Error(`fixtures/${name}: ${r.status}`);
-            return r.text();
-        });
-        const NAMES = { fix800: "context-fix-800.md", gapBrief: "context-with-gap.md", symlink: "status-journal-symlink.txt" };
-        Promise.all(Object.entries(NAMES).map(([k, n]) => text(n).then(t => [k, t]))).then(entries => {
-            const f = Object.fromEntries(entries);
+        fixtures({ fix800: "context-fix-800.md", gapBrief: "context-with-gap.md", symlink: "status-journal-symlink.txt",
+            healthy: "status-healthy.txt", notInit: "status-not-initialized.txt" }).then(f => {
             plate.append(node("p", "app-note",
                 "First run on Linux (BRA-204). Status after init exits 0; before init it exits 2, not_initialized. Git connect waits for dogfood go. Synthetic data."));
             cells(f).forEach(c => {

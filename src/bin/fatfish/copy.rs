@@ -114,4 +114,13 @@ mod tests {
             "A newer fatfish wrote part of this journal. Upgrade fatfish to read it."
         );
     }
+
+    /// The ui/space forget plates load this golden.
+    #[test]
+    fn leftovers_match_the_golden() {
+        assert_eq!(
+            format!("{LEFTOVERS}\n"),
+            include_str!("../../../tests/fixtures/cli/forget-leftovers.txt")
+        );
+    }
 }
