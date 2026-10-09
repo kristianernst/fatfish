@@ -65,8 +65,9 @@ this machine, served back to you as context.
   `Nothing captured yet.` (exit 0). Carry on.
 
 ### Reading exit codes
-Run `fatfish status` once at the start of each session. Only
-`status` reports a gap; `context` exits 2 in the same states.
+`fatfish status` and `fatfish context` both exit 4 when a
+coverage gap is open. On context, line 1 is the brief
+header and line 2 names the gap.
 - 0: healthy, or set up but empty. Proceed.
 - 2: not set up, journal missing or broken. Carry on without
   fatfish. Never run `init` and never ask the user to install
