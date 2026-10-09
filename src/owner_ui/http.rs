@@ -384,6 +384,30 @@ fn hex(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    /// NAV ignores `q`. QUERY reads it on GET and POST. POST_QUERY reads it only on POST.
+    /// `/home` stays NAV and `/journal` stays QUERY, so those flags cannot drift.
+    #[test]
+    fn route_kinds_pin_how_q_is_read() {
+        for (route, kind) in ROUTES {
+            let pinned = match *route {
+                "/home" => NAV,
+                "/journal" => QUERY,
+                _ => *kind,
+            };
+            let get = routed_arg("GET", route, "q=x");
+            let post = routed_arg("POST", route, "q=x");
+            let (want_get, want_post) = match pinned {
+                NAV => ("", ""),
+                QUERY => ("x", "x"),
+                POST_QUERY => ("", "x"),
+                other => panic!("{route} kind {other}"),
+            };
+            assert_eq!(get, want_get, "{route} GET");
+            assert_eq!(post, want_post, "{route} POST");
+            assert_eq!(*kind, pinned, "{route}");
+        }
+    }
+
     #[test]
     fn percent_decode_plus_and_hex() {
         assert_eq!(percent_decode("C%2B%2B"), "C++");
