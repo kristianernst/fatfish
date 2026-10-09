@@ -1,27 +1,25 @@
 # CI notes (fatfish)
 
-## Workflows
+`sh scripts/check.sh` is the local merge gate. `.github/workflows/ci.yml` is a partial mirror of that script and is not currently running: hosted GitHub Actions is billing-dead (BRA-55). Its job names are not a merge gate.
 
-- `ci.yml` — one workflow, Rust checks once:
-  - `rustfmt` / `clippy` on `ubuntu-24.04` (portable; pin from `rust-toolchain.toml`)
-  - Ubuntu Python tails, same commands as `scripts/check.sh` (not `scripts/linux-fake-lane.sh`):
-    - `sp03 evidence`: `python3 -B scripts/sp03_evidence.py`
-    - `fake lane report self-test`: `python3 -B scripts/linux_fake_lane_reports.py --self-test`
-  - `test` on `macos-14` (Cargo tests, including CommonCrypto)
-  - `probes` on `macos-14` (fixtures, ad-hoc native probe, frozen checksums — not a second fmt/clippy/test)
-- `scripts/check.sh` remains the local full loop (fmt, clippy, test, fixtures, Darwin native). CI does not invoke it.
+What `ci.yml` lists:
 
-Concurrency: cancel-in-progress per ref. Hosted Actions billing is BRA-55 and is not a workflow-correctness gate.
+- `rustfmt` / `clippy` on `ubuntu-24.04`: `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`
+- `sp03 evidence`: `python3 -B scripts/sp03_evidence.py`
+- `fake lane report self-test`: `python3 -B scripts/linux_fake_lane_reports.py --self-test`
+- `test` on `macos-14`: `cargo test --locked`
+- `probes` on `macos-14`: `cargo run --locked -- fixtures`, `sh scripts/build-probe.sh`, `shasum -a 256 -c SHA256SUMS.txt`
 
-## Branch protection (owner)
+`check.sh` also runs these, which `ci.yml` does not:
 
-In GitHub → Settings → Branches → rule for `main`, require these status checks before merge:
+- `scripts/no-network.sh`
+- `scripts/test-install.sh`
+- `scripts/test-supply-chain.sh` (offline tool lookup; not `scripts/supply-chain.sh`)
+- `cargo clippy --locked --all-targets --features owner-ui -- -D warnings`
+- `scripts/test-unshare-smoke.sh`
 
-- `rustfmt`
-- `clippy`
-- `sp03 evidence`
-- `fake lane report self-test`
-- `test`
-- `probes`
+On Darwin, `check.sh` runs `scripts/build-probe.sh` as well (the `ci.yml` probes job lists that script). `shasum -a 256 -c SHA256SUMS.txt` is only in that probes job, not in `check.sh`.
+
+`scripts/supply-chain.sh` (`cargo deny`, and `cargo audit` when installed) is not in `check.sh`, and no workflow runs it.
 
 Do not enable force-push to `main`. George merges small / ordinary PRs; Kristian merges large / critical-path. While the Astra/Codex tip-review gate is paused (2026-10-02), hand off Ready with proofs and `sh scripts/check.sh` exit 0 and merge without Astra CLEAR.
