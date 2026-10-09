@@ -287,7 +287,7 @@ impl Cli {
                         &status::gap_context_line(&health, &local_offset),
                     );
                 }
-                std::io::stdout().lock().write_all(brief.as_bytes())?;
+                write_all_flushed(std::io::stdout().lock(), brief.as_bytes())?;
                 Ok(status::exit(&health))
             }
             "status" => {
@@ -398,7 +398,10 @@ impl Cli {
         if self.json
             && let Err(error) = say(&error_json(code, retryable, feeder.as_deref()))
         {
-            return stdout_failed(error);
+            // The usage or engine exit is already decided. Stdout's 2 applies
+            // only when this run would have exited 0.
+            let from_stdout = stdout_failed(error);
+            return if exit == 0 { from_stdout } else { exit };
         }
         exit
     }
@@ -818,6 +821,13 @@ fn say(text: &str) -> std::io::Result<()> {
     writeln!(std::io::stdout().lock(), "{text}")
 }
 
+/// `write_all` can fill the stdout line buffer and return Ok. Flush so that
+/// error reaches the caller; process exit drops the buffer and ignores it.
+fn write_all_flushed(mut out: impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    out.write_all(bytes)?;
+    out.flush()
+}
+
 /// `internal`'s exit. The CLI contract has no broken-pipe code. A broken pipe
 /// stays quiet; any other write error uses that line. The stderr write is
 /// ignored so a failed stderr does not panic the process off exit 2.
@@ -830,6 +840,8 @@ fn stdout_failed(error: std::io::Error) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -843,5 +855,27 @@ mod tests {
             r#"{"v":1,"ok":false,"code":"journal_missing","retryable":false}"#
         );
         assert!(!copy::error("journal_gap_feeder_unknown").contains("cron"));
+    }
+
+    /// Accepts the bytes, then fails the flush: a buffered stdout error.
+    struct FlushFails;
+
+    impl Write for FlushFails {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[test]
+    fn a_buffered_stdout_failure_surfaces_on_flush() {
+        let error = write_all_flushed(
+            FlushFails,
+            b"fatfish context for: deploy. Nothing captured yet.\n",
+        );
+        assert_eq!(error.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

@@ -4,6 +4,10 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-10-09: CLI stdout write errors
+
+- A closed stdout pipe now makes fatfish exit 2 instead of 0.
+
 ## 2026-10-08: static SQLCipher, SPACE UI, hygiene sweep
 
 - Platform-neutral engine started (BRA-166): PR1a statically links the pinned SQLCipher 4.19.0 behind `Connection` with a fail-closed self-check (#121). PR1b drops the dlopen loader, the per-platform artifact pins and `build-sqlcipher.sh` (BRA-169). PR1c makes the C ABI and probe refuse a non-empty `library` path (exit 64) and drops it from the signed harnesses (BRA-170). The self-check now names a failed key or provider read with a `selfcheck_*` code, and a failed provider-version read blocks the build where it used to stay ELIGIBLE (BRA-194, #139). SQLite/SQLCipher now initialize once before the first open, so threads opening together in a fresh process no longer fail the self-check with `selfcheck_key_status_1`; a failed init fails closed as `sqlite_initialize_N` (BRA-201). The engine and CLI are still to come.

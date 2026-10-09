@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -80,6 +80,8 @@ fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
         // name, termios and winsize pointers may be null.
         let opened = unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) };
         assert_eq!(opened, 0);
+        cloexec(m);
+        cloexec(s);
         // SAFETY: both descriptors were just opened and are owned only here.
         let (mut m, s) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
         command.stdout(s.try_clone().unwrap());
@@ -1888,6 +1890,25 @@ fn stdout_write_errors_reach_the_exit_code() {
     assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), ""));
 }
 
+/// A usage error already has an exit. A failed error-JSON write must not
+/// replace 64 with 2. A closed pipe stays quiet; any other stdout error
+/// still prints `internal` on stderr.
+#[test]
+fn usage_error_keeps_64_when_stdout_write_fails() {
+    let home = Home::new("usage-stdout");
+    let line = "context needs terms or --since. See fatfish context --help\n";
+    let (code, err) = write_result(&home, &["context"], closed_pipe());
+    assert_eq!((code, err.as_str()), (Some(64), line));
+
+    let limited = file_size_limit(&home, &["context"], false);
+    let err = String::from_utf8(limited.stderr).unwrap();
+    let both = format!("{line}{INTERNAL_LINE}");
+    assert_eq!(
+        (limited.status.code(), err.as_str()),
+        (Some(64), both.as_str())
+    );
+}
+
 /// Stdout and stderr both unwritable still exit 2, not a signal or a panic.
 #[test]
 fn stdout_and_stderr_write_errors_still_exit_2() {
@@ -2005,6 +2026,8 @@ fn stopped_tty() -> (File, File) {
     // the name, termios and winsize pointers may be null.
     let opened = unsafe { libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()) };
     assert_eq!(opened, 0);
+    cloexec(master);
+    cloexec(slave);
     // SAFETY: `slave` is the descriptor just opened. Suspending output makes
     // a nonblocking write fail instead of blocking.
     let stopped = unsafe { libc::tcflow(slave, libc::TCOOFF) };
@@ -2019,15 +2042,21 @@ fn stopped_tty() -> (File, File) {
     unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
 }
 
+/// `openpty` leaves the new descriptors inheritable. A parallel test's child
+/// can hold one open across the spawn window and stop a write from failing.
+fn cloexec(fd: i32) {
+    // SAFETY: `fd` is a descriptor this test just opened and still owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0);
+    // SAFETY: `fd` is still open; F_SETFD changes only its descriptor flags.
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    assert_eq!(set, 0);
+}
+
 /// The read end is closed before the child is spawned, so the first write is EPIPE.
+/// `std::io::pipe` sets CLOEXEC on both ends.
 fn closed_pipe() -> File {
-    let mut fds = [0; 2];
-    // SAFETY: pipe writes two new descriptors into `fds`.
-    let opened = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    assert_eq!(opened, 0);
-    // SAFETY: `fds[0]` is the read end just opened. Close it before any write.
-    let closed = unsafe { libc::close(fds[0]) };
-    assert_eq!(closed, 0);
-    // SAFETY: `fds[1]` is the write end, owned only here.
-    unsafe { File::from_raw_fd(fds[1]) }
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    File::from(OwnedFd::from(write))
 }
