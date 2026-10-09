@@ -1081,23 +1081,40 @@ fn legacy_rows(f: &Fixture, days: &[i64]) {
     db.rekey(f.key.as_ref(), false).unwrap();
 }
 
+/// Path for a temp duplicate of the pre-upgrade copy. Kept *inside* the fixture
+/// directory so Fixture::drop removes any leftover -wal/-shm if a helper panics.
+fn copy_check_path(f: &Fixture) -> PathBuf {
+    f.directory.join("copy-check.db")
+}
+
+/// Close is not enough: a WAL-mode open can leave -wal/-shm beside the .db. Remove all three.
+fn remove_copy_check(duplicate: &Path) {
+    let _ = fs::remove_file(duplicate);
+    for suffix in ["-wal", "-shm"] {
+        let mut side = duplicate.as_os_str().to_owned();
+        side.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(side));
+    }
+}
+
 /// Coverage gaps in the pre-upgrade copy, read from a duplicate like `copy_rows`.
 fn copy_gaps(f: &Fixture) -> Cell {
-    let duplicate = f.directory.with_extension("copy-check.db");
+    let duplicate = copy_check_path(f);
     fs::copy(copy(f), &duplicate).unwrap();
-    let db = f.cipher.open(&duplicate, f.key.as_ref(), true).unwrap();
+    // Snapshot open (BRA-206): immutable/readonly_shm creates no -wal/-shm beside the file.
+    let db = f.cipher.open_snapshot(&duplicate, f.key.as_ref()).unwrap();
     let gaps = scalar(&db, "SELECT count(*) FROM coverage_gaps");
     drop(db);
-    fs::remove_file(duplicate).unwrap();
+    remove_copy_check(&duplicate);
     gaps
 }
 
 /// Rows in the pre-upgrade copy, read from a duplicate so the copy itself is never opened:
 /// (observations, observation_payloads, payloads, text_search).
 fn copy_rows(f: &Fixture) -> [Cell; 4] {
-    let duplicate = f.directory.with_extension("copy-check.db");
+    let duplicate = copy_check_path(f);
     fs::copy(copy(f), &duplicate).unwrap();
-    let db = f.cipher.open(&duplicate, f.key.as_ref(), true).unwrap();
+    let db = f.cipher.open_snapshot(&duplicate, f.key.as_ref()).unwrap();
     let rows = [
         "observations",
         "observation_payloads",
@@ -1106,7 +1123,7 @@ fn copy_rows(f: &Fixture) -> [Cell; 4] {
     ]
     .map(|table| scalar(&db, &format!("SELECT count(*) FROM {table}")));
     drop(db);
-    fs::remove_file(duplicate).unwrap();
+    remove_copy_check(&duplicate);
     rows
 }
 
@@ -1638,5 +1655,31 @@ fn a_dry_run_reads_a_journal_under_an_odd_path() {
         assert_eq!(snapshot(&f.directory), dir, "hot={hot}");
         // Nothing beside the journal directory either.
         assert_eq!(names(), beside, "hot={hot}");
+    }
+}
+
+#[test]
+fn copy_check_helpers_leave_no_sidecars() {
+    // BRA-222: copy_rows / copy_gaps used to open a sibling `*.copy-check.db` in WAL mode and
+    // only unlink the .db, leaving empty -wal and 32 KiB -shm under TMPDIR forever.
+    let f = main_fixture();
+    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+        panic!("not the passphrase form")
+    };
+    past_expiry(&db);
+    drop(db);
+    crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
+    assert!(copy(&f).exists());
+    assert_eq!(copy_rows(&f), NONE);
+    assert_eq!(copy_gaps(&f), Cell::Integer(0));
+    for name in ["copy-check.db", "copy-check.db-wal", "copy-check.db-shm"] {
+        assert!(!f.directory.join(name).exists(), "in-dir leftover {name}");
+    }
+    let sibling = f.directory.with_extension("copy-check.db");
+    assert!(!sibling.exists(), "sibling .db");
+    for suffix in ["-wal", "-shm"] {
+        let mut side = sibling.as_os_str().to_owned();
+        side.push(suffix);
+        assert!(!PathBuf::from(&side).exists(), "sibling {suffix}");
     }
 }
