@@ -89,7 +89,7 @@
     </main>
     <script src="gap-suffix.js"></script>
     <script>
-        const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "not-initialized", "journal-missing", "broken-key"];
+        const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "not-initialized", "journal-missing", "journal-symlink", "broken-key"];
         const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         const ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
         const STORED = "Stored on this machine, encrypted";
@@ -172,15 +172,22 @@
         }
 
         // A fixture that won't load or parse says "read"; one that parses but throws in panels() says "render".
-        const failed = (s, verb) => [header("fatfish", [`Couldn't ${verb} status-${s}.json`], true, true)];
-        const load = s => fetch(`fixtures/status-${s}.json`).then(r => r.json()).then(st => {
-            try { return panels(st); } catch { return failed(s, "render"); }
+        const fixtureName = s => s === "journal-symlink" ? "status-journal-symlink.txt" : `status-${s}.json`;
+        const failed = (s, verb) => [header("fatfish", [`Couldn't ${verb} ${fixtureName(s)}`], true, true)];
+        const text = name => fetch(`fixtures/${name}`).then(r => {
+            if (!r.ok) throw new Error(name);
+            return r.text();
         });
+        const load = s => s === "journal-symlink"
+            ? text("status-journal-symlink.txt").then(t => [header("fatfish", t.replace(/\n$/, "").split("\n"), true, true)])
+            : fetch(`fixtures/status-${s}.json`).then(r => r.json()).then(st => {
+                try { return panels(st); } catch { return failed(s, "render"); }
+            });
         Promise.allSettled(STATES.map(load)).then(all => {
             document.getElementById("status-plate").insertAdjacentHTML("beforeend", all.map((r, i) => (r.value || failed(STATES[i], "read")).map((p, j) => `
                 <div class="status-cell">
                     <section class="panel status-panel" id="status-${STATES[i]}${j ? "-sources" : ""}" aria-label="${STATES[i]}${j ? " sources" : ""}">${p}</section>
-                    <p class="status-note">status-${STATES[i]}.json</p>
+                    <p class="status-note">${fixtureName(STATES[i])}</p>
                 </div>`).join("")).join(""));
         });
     </script>
