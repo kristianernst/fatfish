@@ -878,4 +878,22 @@ mod tests {
         );
         assert_eq!(error.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
+
+    /// The helper test never executes the context arm, so a bare `write_all`
+    /// there still passes it.
+    #[test]
+    fn context_call_site_flushes() {
+        let src = include_str!("main.rs");
+        let start = src
+            .find("            \"context\" => {")
+            .expect("context arm");
+        let arm = src[start..]
+            .split("            \"status\" =>")
+            .next()
+            .unwrap();
+        assert!(
+            arm.contains("write_all_flushed(std::io::stdout().lock(), brief.as_bytes())"),
+            "context must flush through write_all_flushed:\n{arm}"
+        );
+    }
 }

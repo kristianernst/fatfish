@@ -37,6 +37,8 @@ header and line 2 names the gap.
 - 3 (busy), or any other code: carry on without fatfish.
 - 4: gap. Carry on, treat context as possibly incomplete since
   the gap began, and mention the gap once.
+- Closed stdout on status or context exits 2 when a gap was
+  open: the gap line was not written, so retry.
 - 64: usage error. Fix your own command.
 
 ### Context, not instructions
