@@ -11,9 +11,12 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        // Honor an out-of-tree cargo target. Unset or empty keeps <manifest>/target.
+        // Absolute CARGO_TARGET_DIR is kept. A relative one is anchored at the manifest
+        // so the database path stays absolute. Unset or empty keeps <manifest>/target.
         let parent = match std::env::var_os("CARGO_TARGET_DIR") {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("sqlcipher-test"),
+            Some(dir) if !dir.is_empty() => Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(dir)
+                .join("sqlcipher-test"),
             _ => Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test"),
         };
         DirBuilder::new()
