@@ -16,7 +16,7 @@ Follow [`AGENTS.md`](AGENTS.md) for branching, PRs, review, and merge (Graphite 
 
 ## Supply-chain check
 
-`sh scripts/supply-chain.sh` runs `cargo deny` against `deny.toml` (and `cargo audit` when installed). It is **not** part of `check.sh`: it needs network (RustSec DB) and tools that check.sh does not. Gates run it on any PR that touches `Cargo.lock`.
+`sh scripts/supply-chain.sh` runs `cargo deny` against `deny.toml` (and `cargo audit` when installed). It is **not** part of `check.sh`: it needs network (RustSec DB) and tools that check.sh does not. No workflow runs it, including on `Cargo.lock` changes. `sh scripts/check.sh` is the local merge gate. `.github/workflows/ci.yml` is a partial mirror and is not currently running (`docs/ci/README.md`).
 
 Install with `cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2`, or install into another root and point `FATFISH_CARGO_TOOLS` at its `bin/` (e.g. on the Debian box: `FATFISH_CARGO_TOOLS=/workspace/lars-cargo-tools/bin sh scripts/supply-chain.sh`). The script has no built-in tools directory; a relative `FATFISH_CARGO_TOOLS` is taken from the directory you run it in. It looks up `cargo-deny` / `cargo-audit` in `$FATFISH_CARGO_TOOLS`, then `~/.cargo/bin`, then `PATH`, prints the path and version of each binary it runs, and keeps rustup's `cargo` from `~/.cargo/bin`. A missing `cargo-audit` is a `WARNING:` on stderr, not a failure. `sh scripts/test-supply-chain.sh` checks that lookup offline with fake tools.
 

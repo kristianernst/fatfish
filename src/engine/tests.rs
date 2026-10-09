@@ -716,6 +716,21 @@ fn version_reports_the_build_and_journal_format() {
     );
 }
 
+fn push_rust_sources(dir: &Path, files: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|_| panic!("missing {}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            push_rust_sources(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+}
+
 #[test]
 fn the_engine_imports_nothing_personal_or_native() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -724,17 +739,13 @@ fn the_engine_imports_nothing_personal_or_native() {
         root.join("src/engine/ingest.rs"),
     ];
     let cli = root.join("src/bin/fatfish");
-    let mut cli_files: Vec<_> = fs::read_dir(&cli)
-        .unwrap_or_else(|_| panic!("missing {}", cli.display()))
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .collect();
+    let mut cli_files = Vec::new();
+    push_rust_sources(&cli, &mut cli_files);
     assert!(
         !cli_files.is_empty(),
         "no Rust sources under {}",
         cli.display()
     );
-    cli_files.sort();
     files.append(&mut cli_files);
     for path in &files {
         assert!(path.is_file(), "missing {}", path.display());
