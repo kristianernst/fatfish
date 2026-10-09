@@ -164,6 +164,16 @@ fn rfc3339(secs: u64) -> String {
     at.format(&Rfc3339).unwrap()
 }
 
+/// `n` commits in a line, each at `at`, message from `message`.
+fn chain(n: u32, at: u64, message: impl Fn(u32) -> String) -> String {
+    let mut out = String::new();
+    for i in 1..=n {
+        let parent: &[u32] = if i == 1 { &[] } else { &[i - 1] };
+        out.push_str(&commit("synth", i, at, &message(i), parent));
+    }
+    out
+}
+
 /// One fast-import commit on `branch`, committed at `at` (Unix seconds, in a +0200 zone so
 /// feed-git has to give it in UTC), after `from` (and merging the rest).
 fn commit(branch: &str, mark: u32, at: u64, message: &str, from: &[u32]) -> String {
@@ -177,6 +187,14 @@ fn commit(branch: &str, mark: u32, at: u64, message: &str, from: &[u32]) -> Stri
         out += &format!("{kind} :{parent}\n");
     }
     out
+}
+
+fn json_lines(out: &Output) -> Vec<Value> {
+    String::from_utf8(out.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 fn statuses(out: &Output) -> Vec<String> {
@@ -233,7 +251,8 @@ fn feed_git_stores_recent_commits_once_and_serves_them() {
     let want: Vec<_> = [
         (2, "Fix flaky clock test: use a manual clock".to_owned()),
         (3, "Rename the snippet helper".into()),
-        (1, body.replace('\t', " ")),
+        // The tab stays a tab in the stored text (BRA-243).
+        (1, body.to_owned()),
     ]
     .into_iter()
     .map(|(i, text)| {
@@ -555,6 +574,121 @@ fn feed_git_keeps_going_after_a_refused_commit() {
             .count(),
         500
     );
+}
+
+/// A tab in the message is stored as a tab. `recent` returns that text.
+/// `context` collapses whitespace when it prints, so this reads the journal
+/// through `recent`.
+#[test]
+fn feed_git_keeps_a_tab_in_the_stored_message() {
+    let dir = Dir::new("tabs");
+    let body = "before\tafter\tand more";
+    dir.import(&commit("synth", 1, now() - DAY, body, &[]));
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert!(fed.status.success(), "{fed:?}");
+    let recent = dir.fatfish(&["recent", "--feeder", "git", "--snippet-bytes", "200"]);
+    let hit: Value = serde_json::from_slice(&recent.stdout).unwrap();
+    assert_eq!(hit["snippet"], body);
+    assert!(hit["snippet"].as_str().unwrap().contains('\t'));
+}
+
+/// 300 commits of 32000 bytes: the messages alone are 9.6 MiB, over ingest's
+/// 8 MiB cap, so the 500-line batch is refused. Chunks of 100 are 3.2 MiB of
+/// message bytes and are stored. Three `"line":1` results means three calls
+/// of 100, not one refused call and not a smaller chunk size.
+#[test]
+fn feed_git_stores_an_oversize_batch_by_resending_chunks_of_100() {
+    let dir = Dir::new("bigbatch");
+    let n = 300u32;
+    let message = |i: u32| format!("{i:04}{}", "a".repeat(31_996));
+    let one = message(1).len();
+    assert!(100 * one < 8 * 1024 * 1024, "{one}");
+    assert!(n as usize * one > 8 * 1024 * 1024, "{one}");
+    dir.import(&chain(n, now() - DAY, message));
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert!(fed.status.success(), "{fed:?}");
+    assert!(fed.stderr.is_empty(), "{fed:?}");
+    let lines = json_lines(&fed);
+    assert_eq!(lines.len(), n as usize);
+    assert!(lines.iter().all(|line| line["status"] == "ok"));
+    assert_eq!(lines.iter().filter(|line| line["line"] == 1).count(), 3);
+    let dry: Value = serde_json::from_slice(
+        &dir.fatfish(&["forget", "--feeder", "git", "--dry-run", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(dry["would_forget"].as_u64(), Some(u64::from(n)));
+    let recent = dir.fatfish(&[
+        "recent",
+        "--feeder",
+        "git",
+        "--limit",
+        "1",
+        "--snippet-bytes",
+        "40",
+    ]);
+    let hit: Value = serde_json::from_slice(&recent.stdout).unwrap();
+    assert!(hit["snippet"].as_str().unwrap().starts_with("0300"));
+}
+
+/// The oldest 100 commits are 90_000 'h' bytes each, so a chunk of 100 is
+/// still over 8 MiB. feed-git names that chunk on stderr, stores the other
+/// 100, and exits 1. It does not split the chunk further.
+#[test]
+fn feed_git_reports_a_chunk_still_over_8_mib_and_stores_the_rest() {
+    let dir = Dir::new("bigchunk");
+    let huge = "h".repeat(90_000);
+    assert!(100 * huge.len() > 8 * 1024 * 1024);
+    let at = now() - DAY;
+    dir.import(&chain(200, at, |i| {
+        if i <= 100 {
+            format!("HUGEBLOCK {i} {huge}")
+        } else {
+            format!("SMALLBLOCK {i}")
+        }
+    }));
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert_eq!(fed.status.code(), Some(1), "{fed:?}");
+    assert_eq!(
+        String::from_utf8(fed.stderr.clone()).unwrap(),
+        "feed-git: 100 commits not stored: chunk still over 8 MiB\n"
+    );
+    let lines = json_lines(&fed);
+    assert_eq!(lines.len(), 100);
+    assert!(lines.iter().all(|line| line["status"] == "ok"));
+    assert_eq!(lines.iter().filter(|line| line["line"] == 1).count(), 1);
+    assert!(
+        !String::from_utf8(fed.stdout.clone())
+            .unwrap()
+            .contains("text_too_large")
+    );
+    let dry: Value = serde_json::from_slice(
+        &dir.fatfish(&["forget", "--feeder", "git", "--dry-run", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(dry["would_forget"].as_u64(), Some(100));
+    assert!(dir.fatfish(&["search", "HUGEBLOCK"]).stdout.is_empty());
+    let kept = dir.fatfish(&["search", "SMALLBLOCK"]);
+    assert!(!kept.stdout.is_empty(), "{kept:?}");
+    let recent = dir.fatfish(&[
+        "recent",
+        "--feeder",
+        "git",
+        "--limit",
+        "50",
+        "--snippet-bytes",
+        "40",
+    ]);
+    let snippets: Vec<_> = json_lines(&recent)
+        .into_iter()
+        .map(|hit| hit["snippet"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(snippets.len(), 50);
+    assert!(snippets.iter().all(|s| s.starts_with("SMALLBLOCK")));
 }
 
 #[test]
