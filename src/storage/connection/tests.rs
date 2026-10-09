@@ -11,8 +11,10 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        // Absolute CARGO_TARGET_DIR is kept. A relative one is resolved against the
-        // cwd, matching cargo. Unset or empty keeps <manifest>/target.
+        // Absolute CARGO_TARGET_DIR is kept. Cargo chdirs to the package root
+        // before the test, so a relative value resolves against cwd, which
+        // equals the manifest dir under cargo test. Unset or empty keeps
+        // <manifest>/target.
         let parent = match std::env::var_os("CARGO_TARGET_DIR") {
             Some(dir) if !dir.is_empty() => {
                 let path = PathBuf::from(&dir);
@@ -165,7 +167,15 @@ fn wrong_and_missing_keys_never_change_or_create_a_store() {
     assert!(
         matches!(cipher.open(&path, &[], false), Err(reason) if reason == "key_must_be_32_bytes")
     );
-    let unkeyed = cipher.api.connection(&path, true).unwrap();
+    // api.connection does not canonicalize (a symlinked parent is sqlite_open_14).
+    // Same as a keyed open: canonical parent, then the file name.
+    let unkeyed_path = match (path.is_absolute(), path.parent(), path.file_name()) {
+        (true, Some(dir), Some(name)) => {
+            fs::canonicalize(dir).map_or_else(|_| path.clone(), |dir| dir.join(name))
+        }
+        _ => path.clone(),
+    };
+    let unkeyed = cipher.api.connection(&unkeyed_path, true).unwrap();
     assert_eq!(
         unkeyed.query("SELECT count(*) FROM sqlite_schema", &[]),
         Err("sqlite_query_26".into())
