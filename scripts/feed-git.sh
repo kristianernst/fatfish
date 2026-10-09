@@ -32,16 +32,23 @@ since=30.days.ago
 top=$(git rev-parse --show-toplevel)
 repo=$(basename "$top" | tr -d '\001-\037\177' | sed 's/[\\"]/\\&/g')
 total=$(git rev-list --count --no-merges --since="$since" HEAD)
+# Before any mktemp. Empty names are skipped, so rm is a no-op until one exists.
+buf=
+gaperr=
+batch=
+chunk=
+out=
+err=
+trap 'rm -f ${buf:+"$buf"} ${gaperr:+"$gaperr"} ${batch:+"$batch"} ${chunk:+"$chunk"} ${out:+"$out"} ${err:+"$err"}' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 buf=$(mktemp "${TMPDIR:-/tmp}/feed-git.XXXXXX")
 gaperr=$(mktemp "${TMPDIR:-/tmp}/feed-git.XXXXXX")
 batch=$(mktemp "${TMPDIR:-/tmp}/feed-git.XXXXXX")
 chunk=$(mktemp "${TMPDIR:-/tmp}/feed-git.XXXXXX")
 out=$(mktemp "${TMPDIR:-/tmp}/feed-git.XXXXXX")
 err=$(mktemp "${TMPDIR:-/tmp}/feed-git.XXXXXX")
-trap 'rm -f "$buf" "$gaperr" "$batch" "$chunk" "$out" "$err"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 rs=$(printf '\036')
 tab=$(printf '\t')
 left=$total

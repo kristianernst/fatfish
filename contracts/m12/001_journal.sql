@@ -106,7 +106,7 @@ CREATE TABLE coverage_gaps (
     'permission_missing','adapter_unavailable','timeout','queue_full',
     'storage_blocked','size_limit','sampling_gap')),
   modality TEXT NOT NULL CHECK(modality IN ('text','image','all')),
-  -- Reserved allowlisted agent feeder id; always NULL until PR3 (BRA-187) fills it.
+  -- `git` or `note` on a feeder-failure gap; NULL on other gaps (BRA-187).
   feeder TEXT CHECK(feeder IN ('git','note'))
   -- No source title, URL, input text, or path in a suppressed gap.
 ) STRICT;

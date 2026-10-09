@@ -126,7 +126,7 @@ provisioning worked. No framework patch, entitlement bypass or key fallback was 
 |---|---|
 | Physical lock, user switching, sleep, logout and reboot | **Kristian** operates/timestamps the physical transitions using [the BRA-60 runbook](../docs/test-plans/sp03-physical-lifecycle.md). `journal-hold` covers already-open handles; logout/reboot are reopen-only. Matrix rows stay **NOT_RUN** until executed. |
 | Isolation from another provisioned app | **Kristian** provisions `org.fatfish.m1.isolation` and runs `check-sp03-lifecycle.py isolation`. Missing-entitlement is not this test. |
-| Profile renewal / distribution identity | **Kristian via Al before 2026-09-22**. Record `expires_utc_after_renewal`. Prove pre-existing key/journal after re-sign (`-25299` on create, no silent replace). This repo does not implement Apple Developer portal steps. |
+| Profile renewal / distribution identity | **NOT_RENEWED**. Renewal is still Kristian via Al. The recorded profile expiry is in the table above. Record `expires_utc_after_renewal`. Prove pre-existing key/journal after re-sign (`-25299` on create, no silent replace). This repo does not implement Apple Developer portal steps. |
 | Full temp/swap and physical durability evidence | Separate acceptance work; the scoped canary scan and existing fault tests do not establish absence of OS spill or real power-loss behavior. |
 
 Apple references: [Data Protection Keychain and profile authorization](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains),
