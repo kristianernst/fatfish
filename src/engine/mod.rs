@@ -315,7 +315,9 @@ impl Engine {
     }
 
     /// One result per stdin line, in order. Over 500 lines or 8 MiB, nothing
-    /// is stored (`batch_too_large`).
+    /// is stored (`batch_too_large`). The lines commit in one transaction and no
+    /// result is returned before it does. A line that fails to store rolls back
+    /// alone: the others still commit, then the call returns its error.
     pub fn ingest(&mut self, input: &[u8]) -> Result<Vec<Status>, Error> {
         let mut lines: Vec<&[u8]> = input.split(|b| *b == b'\n').collect();
         if lines.last().is_some_and(|line| line.is_empty()) {
@@ -324,13 +326,35 @@ impl Engine {
         if input.len() > MAX_INPUT_BYTES || lines.len() > MAX_LINES {
             return Err(Error::of("batch_too_large"));
         }
-        lines
-            .into_iter()
-            .map(|raw| match Line::parse(raw) {
-                Ok(line) => self.store(&line),
-                Err(code) => Ok(Status::Rejected(code)),
-            })
-            .collect()
+        let (mut statuses, mut failed, mut batch) = (Vec::new(), None, false);
+        for raw in lines {
+            match Line::parse(raw) {
+                Ok(line) => {
+                    // Opened by the first line to store, so a call of only refused lines
+                    // never touches the journal.
+                    if !batch {
+                        self.runtime.sink_mut().begin_batch(input.len() as u64)?;
+                        batch = true;
+                    }
+                    match self.store(&line) {
+                        Ok(status) => statuses.push(status),
+                        Err(error) => {
+                            failed.get_or_insert(error);
+                            // SQLite rolled the whole batch back by itself: write nothing
+                            // more, and the COMMIT below fails.
+                            if !self.runtime.sink().batch_open() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(code) => statuses.push(Status::Rejected(code)),
+            }
+        }
+        if batch {
+            self.runtime.sink_mut().commit_batch()?;
+        }
+        failed.map_or(Ok(statuses), Err)
     }
 
     /// Stores one line under its ref's keyed id, so a stored ref is a `dup`.

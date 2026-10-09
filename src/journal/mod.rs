@@ -72,8 +72,13 @@ pub struct Journal {
     /// Whether a pre-upgrade copy was there when this handle took the writer lock, then at its
     /// last `pre_upgrade_copy_dropped`.
     copy_seen: bool,
+    /// Inside `begin_batch`..`commit_batch`: items commit as savepoints.
+    batch: bool,
     #[cfg(test)]
     fault: Option<Fault>,
+    /// Test hook: a bare ROLLBACK at the nth hit of this fault point.
+    #[cfg(test)]
+    rollback: Option<(&'static str, u32)>,
 }
 
 impl Journal {
@@ -268,8 +273,11 @@ impl Journal {
             write_failed: 0,
             clock,
             copy_seen: false,
+            batch: false,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            rollback: None,
         }
     }
 
@@ -368,6 +376,11 @@ impl Journal {
             point,
             crash: false,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_sqlite_rollback(&mut self, point: &'static str, hit: u32) {
+        self.rollback = Some((point, hit));
     }
 
     pub fn approved_policy(&self) -> Result<String, String> {

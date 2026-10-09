@@ -164,6 +164,107 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
     );
 }
 
+/// BRA-221: a line that fails to store mid-batch rolls back alone; the lines around it commit.
+#[test]
+fn a_line_that_fails_to_store_rolls_back_alone() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
+    assert!(matches!(
+        engine.ingest(note("batchalpha").as_bytes()).unwrap()[..],
+        [Status::Ok(_)]
+    ));
+    // Fires at the first new text payload's FTS write: line 1 reuses its stored payload, so
+    // it stores, and line 2 fails with its payload and FTS rows already written.
+    engine.runtime.sink_mut().inject_storage_fault("index");
+    let batch = [note("batchalpha"), note("batchbeta"), note("batchgamma")].join("\n");
+    let error = engine.ingest(batch.as_bytes()).unwrap_err();
+    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    let snippets = |engine: &Engine| -> Vec<String> {
+        let hits = engine.recent(&Query::default()).unwrap();
+        hits.into_iter().map(|hit| hit.snippet).collect()
+    };
+    assert_eq!(
+        snippets(&engine),
+        ["batchgamma", "batchalpha", "batchalpha"]
+    );
+    assert_eq!(engine.runtime.sink().page_hits("batchbeta"), 0);
+    drop(engine);
+    let engine = home.open().unwrap();
+    assert_eq!(
+        snippets(&engine),
+        ["batchgamma", "batchalpha", "batchalpha"]
+    );
+    assert_eq!(engine.runtime.sink().page_hits("batchbeta"), 0);
+    assert!(
+        engine.runtime.sink().page_hits("batchgamma") > 0,
+        "the scan sees text"
+    );
+}
+
+/// BRA-221: nothing is acked before the batch commits, and a failed COMMIT stores none of it.
+#[test]
+fn no_line_is_acked_before_its_batch_commits() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let batch = br#"{"v":1,"feeder":"git","text":"batchone","ref":"a1"}
+{"v":1,"feeder":"note","text":"batchtwo"}
+"#;
+    engine
+        .runtime
+        .sink_mut()
+        .inject_storage_fault("batch_commit");
+    assert_eq!(code(engine.ingest(batch)), "internal");
+    assert!(engine.recent(&Query::default()).unwrap().is_empty());
+    assert!(matches!(
+        engine.ingest(batch).unwrap()[..],
+        [Status::Ok(_), Status::Ok(_)]
+    ));
+}
+
+/// BRA-221: when SQLite rolls the batch back by itself after line 2's rows, the call stops at
+/// once, acks nothing and stores nothing; no later line commits on its own.
+#[test]
+fn a_batch_sqlite_rolled_back_stops_and_stores_nothing() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let batch = br#"{"v":1,"feeder":"git","text":"rolledone","ref":"r1"}
+{"v":1,"feeder":"git","text":"rolledtwo","ref":"r2"}
+{"v":1,"feeder":"git","text":"rolledthree","ref":"r3"}
+"#;
+    engine
+        .runtime
+        .sink_mut()
+        .inject_sqlite_rollback("before_commit", 2);
+    let error = engine.ingest(batch).unwrap_err();
+    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    assert_eq!(
+        engine.runtime.sink().write_failed_count(),
+        1,
+        "line 3 never ran"
+    );
+    let nothing = |engine: &Engine| {
+        assert!(engine.recent(&Query::default()).unwrap().is_empty());
+        for marker in ["rolledone", "rolledtwo", "rolledthree"] {
+            assert_eq!(engine.runtime.sink().page_hits(marker), 0, "{marker}");
+        }
+    };
+    nothing(&engine);
+    drop(engine);
+    let mut engine = home.open().unwrap();
+    nothing(&engine);
+    assert!(matches!(
+        engine.ingest(batch).unwrap()[..],
+        [Status::Ok(_), Status::Ok(_), Status::Ok(_)]
+    ));
+    let records = engine.runtime.sink().timeline(&agents(), 10).unwrap();
+    let sequences: Vec<_> = records
+        .iter()
+        .map(|r| r.envelope["device_sequence"].as_str().unwrap())
+        .collect();
+    assert_eq!(sequences, ["3", "2", "1"], "no sequence gap");
+}
+
 #[test]
 fn forget_all_counts_the_coverage_gaps_it_deletes() {
     let home = Home::new();

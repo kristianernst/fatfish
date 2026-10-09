@@ -84,6 +84,7 @@ mod linked {
         pub(super) fn sqlite3_limit(db: *mut c_void, id: c_int, v: c_int) -> c_int;
         pub(super) fn sqlite3_key(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
         pub(super) fn sqlite3_rekey(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
+        pub(super) fn sqlite3_get_autocommit(db: *mut c_void) -> c_int;
     }
 }
 
@@ -104,6 +105,7 @@ pub(super) struct SqlCipher {
     bind_blob: BindBlob,
     bind_integer: BindInteger,
     limit: Limit,
+    autocommit: Count,
     pub(super) key: Option<Key>,
     rekey: Option<Key>,
 }
@@ -129,6 +131,7 @@ impl SqlCipher {
             bind_blob: sqlite3_bind_blob,
             bind_integer: sqlite3_bind_int64,
             limit: sqlite3_limit,
+            autocommit: sqlite3_get_autocommit,
             key: Some(sqlite3_key),
             rekey: Some(sqlite3_rekey),
         })
@@ -362,6 +365,12 @@ impl Connection {
             }
         }
         Ok(statement)
+    }
+
+    /// No transaction is open: none began, it ended, or SQLite rolled it back by itself.
+    pub(crate) fn is_autocommit(&self) -> bool {
+        // SAFETY: live connection handle; sqlite3_get_autocommit only reads its state.
+        unsafe { (self.api.autocommit)(self.handle) != 0 }
     }
 
     pub(crate) fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<(), String> {
