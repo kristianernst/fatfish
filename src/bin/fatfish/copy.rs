@@ -1,4 +1,4 @@
-//! Messages, copy v1.4 part 3: one line each, with its own next step.
+//! Messages: one line each, with its own next step.
 
 use fatfish_spikes::engine::{Issue, Reject};
 
