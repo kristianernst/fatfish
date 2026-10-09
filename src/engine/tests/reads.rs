@@ -384,6 +384,64 @@ fn a_gap_line_commits_inside_a_batch_with_items() {
     assert_eq!(gap.feeder, Some(Feeder::Git));
 }
 
+/// BRA-258: a `coverage_gaps` insert that `RAISE(ABORT)`s mid-batch rolls back
+/// only that gap. BRA-221's per-line storage error commits the notes around it,
+/// then returns the gap line's error (`internal`). The batch stays open through
+/// the failure, so the later note is stored and a following ingest still runs.
+#[test]
+fn a_gap_insert_that_aborts_mid_batch_rolls_back_only_the_gap() {
+    let (home, engine) = home_at("2026-10-08T08:00:00Z");
+    drop(engine);
+    let cipher = VerifiedCipher::linked().unwrap();
+    let db = cipher
+        .open(&home.paths.journal.join("journal.db"), &home.key(), false)
+        .unwrap();
+    db.execute(
+        "CREATE TRIGGER gap_fault BEFORE INSERT ON coverage_gaps BEGIN SELECT RAISE(ABORT,'synthetic_gap_failure'); END",
+        &[],
+    )
+    .unwrap();
+    drop(db);
+    let mut engine = home.open().unwrap();
+    let batch = concat!(
+        r#"{"v":1,"feeder":"note","text":"before the gap"}"#,
+        "\n",
+        r#"{"v":1,"feeder":"git","gap":true}"#,
+        "\n",
+        r#"{"v":1,"feeder":"note","text":"after the gap"}"#,
+    );
+    let error = engine.ingest(batch.as_bytes()).unwrap_err();
+    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    let snippets = |engine: &Engine| -> Vec<String> {
+        engine
+            .recent(&Query::default())
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.snippet)
+            .collect()
+    };
+    assert_eq!(snippets(&engine), ["after the gap", "before the gap"]);
+    assert!(engine.runtime.sink().gaps().unwrap().is_empty());
+    assert!(!engine.runtime.sink().batch_open());
+    assert!(matches!(
+        engine
+            .ingest(br#"{"v":1,"feeder":"note","text":"still healthy"}"#)
+            .unwrap()[..],
+        [Status::Ok(_)]
+    ));
+    drop(engine);
+    let engine = home.open().unwrap();
+    assert_eq!(
+        snippets(&engine),
+        ["still healthy", "after the gap", "before the gap"]
+    );
+    assert!(engine.runtime.sink().gaps().unwrap().is_empty());
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Healthy { .. }
+    ));
+}
+
 /// An empty journal says so; the engine itself refuses budgets outside 100 to 4000.
 #[test]
 fn context_on_an_empty_journal_and_out_of_range_budgets() {
