@@ -168,14 +168,11 @@ fn wrong_and_missing_keys_never_change_or_create_a_store() {
         matches!(cipher.open(&path, &[], false), Err(reason) if reason == "key_must_be_32_bytes")
     );
     // api.connection does not canonicalize (a symlinked parent is sqlite_open_14).
-    // Same as a keyed open: canonical parent, then the file name.
-    let unkeyed_path = match (path.is_absolute(), path.parent(), path.file_name()) {
-        (true, Some(dir), Some(name)) => {
-            fs::canonicalize(dir).map_or_else(|_| path.clone(), |dir| dir.join(name))
-        }
-        _ => path.clone(),
-    };
-    let unkeyed = cipher.api.connection(&unkeyed_path, true).unwrap();
+    // Same parent rewrite as keyed().
+    let unkeyed = cipher
+        .api
+        .connection(&super::canonical_store_path(&path), true)
+        .unwrap();
     assert_eq!(
         unkeyed.query("SELECT count(*) FROM sqlite_schema", &[]),
         Err("sqlite_query_26".into())

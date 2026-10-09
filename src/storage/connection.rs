@@ -533,6 +533,16 @@ impl Drop for Statement<'_> {
 
 const SQLITE_OPEN_READONLY: c_int = 1;
 
+/// Canonical parent directory, original file name.
+fn canonical_store_path(path: &Path) -> std::path::PathBuf {
+    match (path.is_absolute(), path.parent(), path.file_name()) {
+        (true, Some(dir), Some(name)) => {
+            fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
 pub(crate) struct VerifiedCipher {
     pub(super) api: Rc<SqlCipher>,
 }
@@ -635,12 +645,7 @@ impl VerifiedCipher {
         // /var -> /private/var holds every TMPDIR), so every open, snapshots included, goes
         // through the canonical directory. The file name stays, so the store itself still
         // can't be a link.
-        let path = &match (path.is_absolute(), path.parent(), path.file_name()) {
-            (true, Some(dir), Some(name)) => {
-                fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
-            }
-            _ => path.to_path_buf(),
-        };
+        let path = &canonical_store_path(path);
         if !path.is_absolute()
             || !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         {
