@@ -14,7 +14,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish_spikes::engine::{
-    Brief, Engine, Error, Hit, Init, Line, Paths, Preview, Query, Reader, Reads, Selector, Status,
+    Brief, Continuity, Engine, Error, Hit, Init, Line, Paths, Preview, Query, Reader, Reads,
+    Selector, Status,
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
@@ -247,11 +248,19 @@ impl Cli {
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");
-                let brief = reader()?
+                let reader = reader()?;
+                let health = reader.status()?;
+                let mut brief = reader
                     .context(&terms, &brief)
                     .map_err(|e| self.since_usage(e))?;
+                if let Continuity::Gap(_) = &health.continuity {
+                    brief = status::after_header(
+                        &brief,
+                        &status::gap_context_line(&health, &local_offset),
+                    );
+                }
                 let _ = std::io::stdout().lock().write_all(brief.as_bytes());
-                Ok(0)
+                Ok(status::exit(&health))
             }
             "status" => {
                 let health = reader()?.status()?;
@@ -423,18 +432,20 @@ impl Cli {
             })?;
             engine.ingest(&input)?
         };
-        let (mut stored, mut dups, mut rejected) = (0, 0, 0);
+        let (mut stored, mut dups, mut rejected, mut gaps) = (0, 0, 0, 0);
         for (n, status) in statuses.iter().enumerate() {
             let line = n + 1;
             let (status, id, code) = match status {
                 Status::Ok(id) => ("ok", Some(id.as_str()), None),
                 // A dup whose first copy is still in flight has no id yet.
                 Status::Dup(id) => ("dup", id.as_deref(), None),
+                Status::Gap => ("gap", None, None),
                 Status::Rejected(reject) => ("rejected", None, Some(reject)),
             };
             match status {
                 "ok" => stored += 1,
                 "dup" => dups += 1,
+                "gap" => gaps += 1,
                 _ => rejected += 1,
             }
             if self.json {
@@ -452,9 +463,13 @@ impl Cli {
         }
         if !self.json {
             let plural = if dups == 1 { "duplicate" } else { "duplicates" };
-            say(&format!(
-                "Stored {stored}, {dups} {plural}, {rejected} rejected."
-            ));
+            let mut line = format!("Stored {stored}, {dups} {plural}, {rejected} rejected");
+            if gaps > 0 {
+                let word = if gaps == 1 { "gap" } else { "gaps" };
+                line.push_str(&format!(", {gaps} {word}"));
+            }
+            line.push('.');
+            say(&line);
         }
         Ok(if rejected > 0 { 1 } else { 0 })
     }

@@ -1,6 +1,7 @@
 //! One ingest line (schema v1, BRA-188): `v`, `feeder`, `text`, and an
 //! optional `ref` and `locator`, at the top level or inside `item`, not both.
-//! A git line may also carry `captured` at the top level (BRA-238).
+//! A git line may also carry `captured` at the top level (BRA-238). A line
+//! with `gap: true` and only `v` and `feeder` records a coverage gap.
 
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -25,6 +26,12 @@ impl From<&'static str> for Reject {
     }
 }
 
+/// An item to store, or a coverage gap for one feeder.
+pub enum Ingested {
+    Item(Line),
+    Gap(Feeder),
+}
+
 pub struct Line {
     pub(super) feeder: Feeder,
     pub(super) text: Zeroizing<String>,
@@ -35,10 +42,13 @@ pub struct Line {
 
 impl Line {
     /// One stdin line; the error is its rejection code.
-    pub fn parse(raw: &[u8]) -> Result<Self, Reject> {
+    pub fn parse(raw: &[u8]) -> Result<Ingested, Reject> {
         let Ok(Value::Object(mut line)) = serde_json::from_slice(raw) else {
             return Err("invalid_json".into());
         };
+        if line.contains_key("gap") {
+            return gap_line(line);
+        }
         let item = match line.remove("item") {
             None => None,
             Some(Value::Object(item)) => Some(item),
@@ -110,7 +120,7 @@ impl Line {
                 }
                 reject
             })?;
-        Ok(Self { captured, ..line })
+        Ok(Ingested::Item(Self { captured, ..line }))
     }
 
     /// A line from flags (`--feeder note --text`), checked like a stdin line.
@@ -149,6 +159,24 @@ impl Line {
             captured: None,
         })
     }
+}
+
+fn gap_line(mut line: Map<String, Value>) -> Result<Ingested, Reject> {
+    if line.remove("gap") != Some(Value::Bool(true)) {
+        return Err("invalid_json".into());
+    }
+    if line.keys().any(|key| key != "v" && key != "feeder") {
+        return Err("unknown_field".into());
+    }
+    if line.get("v") != Some(&Value::from(1)) {
+        return Err("unsupported_version".into());
+    }
+    let feeder = match line.get("feeder").and_then(Value::as_str) {
+        Some("git") => Feeder::Git,
+        Some("note") => Feeder::Note,
+        _ => return Err("unknown_feeder".into()),
+    };
+    Ok(Ingested::Gap(feeder))
 }
 
 /// The plan's secret gate: such a line is rejected, never redacted.

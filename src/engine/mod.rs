@@ -9,7 +9,7 @@ mod status;
 mod tests;
 
 pub use crate::runtime::sink::Issue;
-pub use ingest::{Line, Reject};
+pub use ingest::{Ingested, Line, Reject};
 pub use status::{Continuity, Gap, Health, Source, State};
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -175,6 +175,8 @@ pub enum Status {
     Ok(String),
     /// The stored item's id, or `None` while the first copy is still in flight.
     Dup(Option<String>),
+    /// A coverage gap was recorded. No item was stored.
+    Gap,
     Rejected(Reject),
 }
 
@@ -327,7 +329,8 @@ impl Engine {
         lines
             .into_iter()
             .map(|raw| match Line::parse(raw) {
-                Ok(line) => self.store(&line),
+                Ok(Ingested::Item(line)) => self.store(&line),
+                Ok(Ingested::Gap(feeder)) => self.record_feeder_gap(feeder),
                 Err(code) => Ok(Status::Rejected(code)),
             })
             .collect()
@@ -391,6 +394,11 @@ impl Engine {
             .sink()
             .observation_for(&workspace, &source, &id)?;
         stored.map(Status::Ok).ok_or_else(|| Error::of("internal"))
+    }
+
+    fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<Status, Error> {
+        self.runtime.sink_mut().record_feeder_gap(feeder)?;
+        Ok(Status::Gap)
     }
 
     /// Returns how many items and coverage gaps were forgotten, and whether this engine deleted

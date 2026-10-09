@@ -308,6 +308,58 @@ fn status_gap_rules() {
     assert_eq!(since, "2026-10-08T07:05:00Z");
 }
 
+/// A gap line records `adapter_unavailable` for that feeder and stores nothing.
+/// A note, an older git commit, or a duplicate does not close a git gap.
+#[test]
+fn a_gap_line_records_a_feeder_gap_and_stores_nothing() {
+    let (home, mut engine) = home_at("2026-10-08T08:00:00Z");
+    let gap = engine
+        .ingest(br#"{"v":1,"feeder":"git","gap":true}"#)
+        .unwrap();
+    assert_eq!(gap, [Status::Gap]);
+    assert!(engine.recent(&Query::default()).unwrap().is_empty());
+    let health = engine.status().unwrap();
+    let Continuity::Gap(gap) = &health.continuity else {
+        panic!("no gap")
+    };
+    assert_eq!(
+        (gap.feeder, gap.reason.as_str()),
+        (Some(Feeder::Git), "adapter_unavailable")
+    );
+    let refused = engine
+        .ingest(br#"{"v":1,"feeder":"shell","gap":true}"#)
+        .unwrap();
+    assert_eq!(refused, [Status::Rejected(Reject::from("unknown_feeder"))]);
+    home.set("2026-10-08T08:05:00Z");
+    engine
+        .ingest(br#"{"v":1,"feeder":"note","text":"still open"}"#)
+        .unwrap();
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Gap(_)
+    ));
+    let old = r#"{"v":1,"feeder":"git","text":"old","ref":"abc","locator":"site","captured":"2026-10-07T08:00:00Z"}"#;
+    engine.ingest(old.as_bytes()).unwrap();
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Gap(_)
+    ));
+    let again = engine.ingest(old.as_bytes()).unwrap();
+    assert!(matches!(again[..], [Status::Dup(_)]));
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Gap(_)
+    ));
+    home.set("2026-10-08T08:10:00Z");
+    engine
+        .ingest(br#"{"v":1,"feeder":"git","text":"new","ref":"def","locator":"site","captured":"2026-10-08T08:10:00Z"}"#)
+        .unwrap();
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Healthy { .. }
+    ));
+}
+
 /// An empty journal says so; the engine itself refuses budgets outside 100 to 4000.
 #[test]
 fn context_on_an_empty_journal_and_out_of_range_budgets() {

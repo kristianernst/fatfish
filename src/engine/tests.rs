@@ -13,6 +13,13 @@ mod reads;
 const OCT_1: u64 = 1_790_812_800_000_000_000;
 const HOUR: u64 = 3_600_000_000_000;
 
+fn item_line(raw: &[u8]) -> Line {
+    match Line::parse(raw).unwrap() {
+        Ingested::Item(line) => line,
+        Ingested::Gap(_) => panic!("gap line"),
+    }
+}
+
 struct Home {
     _dir: TempDir,
     paths: Paths,
@@ -152,7 +159,7 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
         .runtime
         .capture_authorized_as(&source, &identity, Some(id.clone()), first);
     assert!(matches!(outcome, CaptureOutcome::Accepted(ref a) if *a == id));
-    let line = Line::parse(br#"{"v":1,"feeder":"git","text":"second","ref":"abc"}"#).unwrap();
+    let line = item_line(br#"{"v":1,"feeder":"git","text":"second","ref":"abc"}"#);
     assert_eq!(engine.store(&line).unwrap(), Status::Dup(None));
     let done = engine.runtime.complete_accepted(&id);
     assert!(matches!(done, CaptureOutcome::Submitted(_)));
@@ -186,7 +193,7 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
     // Forgetting the feeder cancels the capture in flight, which leaves a coverage gap; the
     // next line stored writes it.
     assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
-    let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    let line = item_line(br#"{"v":1,"feeder":"note","text":"kept"}"#);
     assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
     assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), gone(1, 0));
     drop(engine);
@@ -218,7 +225,7 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
 fn forget_reports_the_copy_only_when_this_engine_deleted_it() {
     let home = Home::new();
     let mut engine = home.init();
-    let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    let line = item_line(br#"{"v":1,"feeder":"note","text":"kept"}"#);
     assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
     drop(engine);
     let copy = home.paths.journal.join("journal.pre-upgrade.db");
@@ -643,7 +650,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "df696cacdad2e7fc03337d0c0d65b85aacf8c1cd278857c46ccf065d1950b2c2",
+            "1b00116162897cbfca6acd4523b3ee563afde9966465e3a0a3a72663e3753143",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),
@@ -709,6 +716,13 @@ fn the_parser_matches_the_ingest_schema() {
             r#"{"v":1,"feeder":"note","text":""}"#,
             r#"{"v":1,"feeder":"note"}"#,
             r#"["v",1]"#,
+            r#"{"v":1,"feeder":"git","gap":true}"#,
+            r#"{"v":1,"feeder":"note","gap":true}"#,
+            r#"{"v":1,"feeder":"mail","gap":true}"#,
+            r#"{"v":1,"feeder":"git","gap":false}"#,
+            r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#,
+            r#"{"v":1,"gap":true}"#,
+            r#"{"v":1,"feeder":"git","gap":1}"#,
         ]
         .map(str::to_owned),
     );
@@ -719,7 +733,7 @@ fn the_parser_matches_the_ingest_schema() {
         rejected += usize::from(parsed.is_err());
         assert_eq!(schema.is_valid(&value), parsed.is_ok(), "{line}");
     }
-    assert_eq!(rejected, 34);
+    assert_eq!(rejected, 39);
 }
 
 /// A refused ref, locator or item names its field the way the copy does, so
