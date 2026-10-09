@@ -160,6 +160,7 @@ fn format_2_journal_migrates_every_row_and_rowid_once() {
         );
         assert_eq!(scalar(&j, &shape), scalar(&fresh, &shape));
     }
+    assert_eq!(index_catalog(&j.db), index_catalog(&fresh.db));
     assert_eq!(scalar(&j, "PRAGMA foreign_keys"), Cell::Integer(1));
     let orphan = "INSERT INTO sources VALUES('orphan','nowhere','agent','{}')";
     assert!(j.db.execute(orphan, &[]).is_err());
@@ -258,6 +259,55 @@ fn format_2_journal_reads_read_only() {
         raw(&f).scalar(VERSION, &[]).unwrap(),
         Cell::Text("2".into())
     );
+}
+
+/// Every index: table, name, unique, partial, then each column as `name:desc` in seqno order.
+fn index_catalog(db: &Connection) -> Vec<String> {
+    let tables = db
+        .query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            &[],
+        )
+        .unwrap();
+    let mut lines = Vec::new();
+    for table in tables {
+        let Cell::Text(table) = &table[0] else {
+            panic!("table name")
+        };
+        let quoted = table.replace('"', "\"\"");
+        let indexes = db
+            .query(&format!("PRAGMA index_list(\"{quoted}\")"), &[])
+            .unwrap();
+        for index in indexes {
+            let Cell::Text(name) = &index[1] else {
+                panic!("index name")
+            };
+            let unique = integer(index[2].clone()).unwrap();
+            let partial = integer(index[4].clone()).unwrap();
+            let quoted_index = name.replace('"', "\"\"");
+            let columns = db
+                .query(&format!("PRAGMA index_xinfo(\"{quoted_index}\")"), &[])
+                .unwrap();
+            let columns: Vec<_> = columns
+                .iter()
+                .map(|column| {
+                    let name = match &column[2] {
+                        Cell::Text(name) => name.as_str(),
+                        Cell::Null => "rowid",
+                        _ => panic!("column name"),
+                    };
+                    let desc = integer(column[3].clone()).unwrap();
+                    format!("{name}:{desc}")
+                })
+                .collect();
+            lines.push(format!(
+                "{table}|{name}|unique={unique}|partial={partial}|{}",
+                columns.join(",")
+            ));
+        }
+    }
+    lines.sort();
+    lines
 }
 
 fn has_index(db: &Connection, name: &str) -> bool {
@@ -378,6 +428,8 @@ fn format_3_round_trip_keeps_recent_and_status_and_backfills_locators() {
     assert_eq!(locator_mismatches(&j.db), 0);
     assert!(has_index(&j.db, "observations_by_workspace_sequence"));
     assert!(has_index(&j.db, "observations_by_source_locator"));
+    let fresh = Fixture::new().create();
+    assert_eq!(index_catalog(&j.db), index_catalog(&fresh.db));
     assert_eq!(j.activity(&workspace(), &source).unwrap(), status);
     assert_eq!(recent_rows(&j), recent);
 }
