@@ -719,6 +719,33 @@ fn errors_and_version() {
 
 /// `forget --dry-run` says what would go and deletes nothing, the copy included.
 #[test]
+fn a_symlinked_journal_file_is_not_called_missing() {
+    let home = Home::new("journal-link");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let journal = home.0.join("h/agents");
+    let db = journal.join("journal.db");
+    let real = journal.join("journal.db.real");
+    fs::rename(&db, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &db).unwrap();
+    let opened = home.run(&["recent"], "", true);
+    assert_eq!(
+        (opened.code, opened.err.as_str()),
+        (
+            2,
+            "Journal file is a symlink. Replace it with the real file\nExpected the journal at ~/h/agents/\n"
+        )
+    );
+    let piped = home.run(&["recent"], "", false);
+    assert_eq!(
+        (piped.code, piped.out.as_str()),
+        (
+            2,
+            "{\"v\":1,\"ok\":false,\"code\":\"journal_missing\",\"retryable\":false}\n"
+        )
+    );
+}
+
+#[test]
 fn forget_dry_run_deletes_nothing() {
     let home = Home::new("dry");
     assert_eq!(home.run(&["init"], "", false).code, 0);

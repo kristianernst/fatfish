@@ -362,6 +362,16 @@ impl Cli {
         let init = self.args.command == "init";
         let key = self.paths.as_ref().map(|p| shown(&p.key, false));
         let journal = self.paths.as_ref().map(|p| shown(&p.journal, true));
+        // `journal_missing_no_reset` covers a missing file and a symlink. The
+        // symlink is visible here, so the TTY line can say which one it is.
+        if code == "journal_missing"
+            && self.paths.as_ref().is_some_and(|paths| {
+                std::fs::symlink_metadata(paths.journal.join("journal.db"))
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            })
+        {
+            lines[0] = copy::JOURNAL_SYMLINK.to_owned();
+        }
         if init
             && matches!(
                 code,
