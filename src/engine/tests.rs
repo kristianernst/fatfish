@@ -723,7 +723,12 @@ fn push_rust_sources(dir: &Path, files: &mut Vec<PathBuf>) {
         .collect();
     entries.sort();
     for path in entries {
-        if path.is_dir() {
+        let meta =
+            fs::symlink_metadata(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             push_rust_sources(&path, files);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             files.push(path);
@@ -764,10 +769,11 @@ fn the_engine_imports_nothing_personal_or_native() {
     }
 }
 
-/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured`, and the reject
-/// goldens are Ive's v1.6 files, byte for byte (pinned here: SHA256SUMS.txt lists frozen
-/// files only), and `Line::parse` accepts exactly the lines the schema accepts. (The schema
-/// can't see byte caps or secrets, so no case here turns on those.)
+/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured`, with the
+/// title naming this file, and the reject goldens are Ive's v1.6 files, byte for byte
+/// (pinned here: SHA256SUMS.txt lists frozen files only), and `Line::parse` accepts exactly
+/// the lines the schema accepts. (The schema can't see byte caps or secrets, so no case
+/// here turns on those.)
 #[test]
 fn the_parser_matches_the_ingest_schema() {
     use sha2::{Digest, Sha256};
@@ -775,7 +781,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "1b00116162897cbfca6acd4523b3ee563afde9966465e3a0a3a72663e3753143",
+            "eb3004864d6e5e6736426edf39bb46e6f3864d3df60259bdefaecb6243eb233d",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),

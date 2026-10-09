@@ -27,7 +27,7 @@
     "previous_expires_utc": "2026-09-22T21:08:47Z",
     "expires_utc_after_renewal": null,
     "apple_portal_steps_in_repo": false,
-    "note": "Owner renews the development profile via Al before 2026-09-22. Do not wait on AX. Record the exact expiry timestamp after renewal. This repo does not drive the Apple Developer portal."
+    "note": "Status is NOT_RENEWED. The recorded deadline has passed. Renewal is still an owner action via Al. Record the exact expiry timestamp after renewal. This repo does not drive the Apple Developer portal."
   },
   "software_proven": {
     "wrong_key_fail_closed": "src/journal/tests.rs::wrong_missing_key_and_second_writer_never_reset_the_store",
