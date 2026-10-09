@@ -87,6 +87,7 @@
     <main class="status-plate" id="status-plate">
         <p class="status-note">fatfish status, rendered from the BRA-188 status fixtures in fixtures/. Serve this folder over HTTP to view it, for example python3 -m http.server.</p>
     </main>
+    <script src="gap-suffix.js"></script>
     <script>
         const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "not-initialized", "journal-missing", "broken-key"];
         const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -151,7 +152,7 @@
                 return { icon: "folder", title: "Journal", detail: `Continuous since ${since(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true };
             }
             if (!st.gap) return { icon: "folder", title: "Journal", detail: "No gap record", meta: st.continuity };
-            const failed = st.gap.reason === "adapter_unavailable" && st.gap.feeder ? `, ${st.gap.feeder} feeder failed` : "";
+            const failed = feederFailedSuffix(st.gap);
             return { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}${failed}`, meta: "Gap", gap: true };
         }
 

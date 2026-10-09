@@ -37,6 +37,7 @@
         }
 
         .app-frame.is-narrow .app-body {
+            align-items: stretch;
             flex-direction: column;
             padding: 0 var(--space-5) var(--space-5);
         }
@@ -86,7 +87,7 @@
             flex: 1 0 0;
             min-width: 0;
             color: var(--color-text-primary);
-            font: 16px / 24px "Geist Mono", ui-monospace, monospace;
+            font: var(--type-info-size) / var(--type-info-leading) "Geist Mono", ui-monospace, monospace;
             white-space: nowrap;
         }
 
@@ -96,11 +97,11 @@
             align-items: center;
             justify-content: center;
             gap: var(--space-2);
-            height: 40px;
+            height: var(--space-7);
             padding: 0 var(--space-4);
             border: 0;
             border-radius: var(--radius-widget);
-            background: var(--color-accent-control);
+            background: var(--color-text-primary);
             color: var(--color-text-inverse);
             font: 500 var(--type-info-size) / var(--type-info-leading) Inter, sans-serif;
             cursor: pointer;
@@ -137,7 +138,7 @@
             border-radius: var(--radius-widget);
             background: var(--color-bg-elevated);
             color: var(--color-text-secondary);
-            font: 13px / 20px "Geist Mono", ui-monospace, monospace;
+            font: var(--type-info-quiet-size) / var(--type-info-quiet-leading) "Geist Mono", ui-monospace, monospace;
             white-space: pre-wrap;
         }
 
@@ -150,26 +151,23 @@
         }
 
         .app-frame.is-narrow .post-code code {
-            font-size: 14px;
-            line-height: 22px;
+            font-size: var(--type-info-size);
+            line-height: var(--type-info-leading);
             white-space: normal;
         }
 
         .post-keep {
             white-space: nowrap;
         }
-
-        .app-frame.is-narrow .post-copy {
-            height: 48px;
-        }
     </style>
 </head>
 <body>
     <main class="app-plate" id="postinstall-plate"></main>
     <script src="app-frame.js"></script>
+    <script src="gap-suffix.js"></script>
     <script>
         // BRA-252. Plates 1, 2, 3, 5, 6a, 6b, 6c. Copy from the spec, the status fixtures, and the CLI.
-        // The gap suffix matches status.html: only adapter_unavailable with a feeder set.
+        // Gap suffix is feederFailedSuffix in gap-suffix.js, shared with status.html.
         const HOME = "dev@box:~$ ";
         const VERSION = "fatfish 0.1.0 (16cfe476)";
         const NOT_SET_UP = "Not set up on this machine. Run fatfish init to start";
@@ -189,10 +187,7 @@
             '  fatfish context "fix auth token refresh test" --budget 800'];
         const LIVE = ["Live", "Healthy"];
 
-        const gapDetail = st => {
-            const tail = st.gap.reason === "adapter_unavailable" && st.gap.feeder ? `, ${st.gap.feeder} feeder failed` : "";
-            return `Gap since ${when(st.gap.since, st.generated_at)}${tail}`;
-        };
+        const gapDetail = st => `Gap since ${when(st.gap.since, st.generated_at)}${feederFailedSuffix(st.gap)}`;
         const gapSentence = st => `${gapDetail(st)}. Some history may be missing.`;
 
         function wrapped(r) {
@@ -356,7 +351,7 @@
             return [
                 { id: "post-1", opts: { bare: true }, make: () => [installed(), setup(), nextInit()],
                     term: [
-                        { label: "install.sh from the clone (BRA-235 branch; cargo build output trimmed)", lines: [
+                        { label: "install.sh output (cargo build output trimmed)", lines: [
                             "dev@box:~/fatfish$ sh scripts/install.sh", "install: building fatfish (the first build takes a few minutes)",
                             `Installed /home/dev/.local/bin/fatfish: ${VERSION}`] },
                         { label: "Then in a new terminal (exit 2 before init)", lines: [
@@ -384,7 +379,7 @@
                         { label: "An agent runs it (synthetic note; exit 0)", lines: [`${HOME}fatfish context release checklist --budget 800`, ...handoff, `${HOME}echo $?`, "0"] },
                         { label: "fatfish context --help", lines: [`${HOME}fatfish context --help`, ...HELP] },
                     ],
-                    caption: "5 Context handoff: the command an agent runs, with the Primary Copy button (the one steel accent; label Copy at both widths). Output shape and empty lines from context output v1.3. Privacy lines word for word." },
+                    caption: "5 Context handoff: the command an agent runs, with the Copy button (light gray surface, dark text; label Copy at both widths). Steel is the focus ring only. Output shape and empty lines from context output v1.3. Privacy lines word for word." },
                 { id: "post-6a", make: () => [gapHome(f.gap), sourcesPanel("gap", f.gap), gitPanel(f.gap)],
                     term: [
                         { label: "fatfish status, git feeder failed (exit 4; status-gap.json)", lines: [`${HOME}fatfish status`, ...statusLines(f.gap), `${HOME}echo $?`, "4"] },
