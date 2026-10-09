@@ -122,6 +122,7 @@ async () => {
 
 FIRST_RUN_NAMES = {1: "install", 2: "init", 3: "status-exit-codes", 4: "connect-live", 5: "agent-context", 6: "agent-got-back"}
 STATUS_CONTEXT_NAMES = {1: "healthy", 2: "journal-missing", 3: "read-only", 4: "feeder-gap", 5: "empty-context", 6: "over-budget"}
+STATUS_CONTEXT_LABEL = {**STATUS_CONTEXT_NAMES, 7: "no-feeder"}
 STATUS_NAMES = {"status-healthy": "status-overview", "status-healthy-sources": "status-sources", "status-empty": "status-first-run"}
 
 # page, viewport, ready expression, elements to crop, how a crop is named, optional action.
@@ -146,7 +147,7 @@ JOBS = {
     "status-context": dict(page="status-context.html", size=(1800, 12000),
                            ready='document.getElementById("status-context-plate").dataset.ready === "true"',
                            crop=".first-cell",
-                           name=lambda r: f"{r['id']}-{STATUS_CONTEXT_NAMES[int(r['id'].rsplit('-', 1)[1])]}-build",
+                           name=lambda r: f"{r['id']}-{STATUS_CONTEXT_LABEL[int(r['id'].rsplit('-', 1)[1])]}-build",
                            after=lambda crops: {"status-context-overview": overview(
                                [crops[f"status-context-{i}-{n}-build"] for i, n in STATUS_CONTEXT_NAMES.items()])}),
     "postinstall": dict(page="postinstall.html", size=(1860, 16000),
