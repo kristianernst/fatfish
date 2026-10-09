@@ -940,8 +940,7 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     );
     assert_eq!(code(preview), "journal_snapshot_unavailable");
     assert_eq!(journal_files(&previewed.paths), before);
-    // The probe falls back to the main file alone (immutable=1, #149): it reads the format
-    // there, not the WAL's newer one, and writes nothing beside the journal.
+    // With WAL frames but no -shm, the read-only fallback reads only the main file (immutable=1), so a format bump that lives only in the WAL isn't visible. The open path still folds the WAL in and refuses with the newer-format line.
     let before = journal_files(&probed.paths);
     let probe = journal::stored_format(&probed.paths.journal, &probed.key());
     assert_eq!(probe.as_deref(), Ok("3"));
