@@ -420,6 +420,8 @@ fn a_gap_insert_that_aborts_mid_batch_rolls_back_only_the_gap() {
             .map(|hit| hit.snippet)
             .collect()
     };
+    // Statement-level aborts are undone by SQLite's statement journal, so this
+    // pins batch survival, not the savepoint itself.
     assert_eq!(snippets(&engine), ["after the gap", "before the gap"]);
     assert!(engine.runtime.sink().gaps().unwrap().is_empty());
     assert!(!engine.runtime.sink().batch_open());
