@@ -378,6 +378,8 @@ impl Journal {
                 ],
             )
         };
+        // The engine only writes gaps inside a batch; this keeps a direct call outside one
+        // atomic on its own rather than leaving the INSERT in autocommit.
         if !self.batch {
             return transaction(&self.db, insert);
         }
