@@ -7,6 +7,13 @@ publish = false
 build = "build.rs"
 default-run = "fatfish-spikes"
 
+[features]
+# Local owner-ui HTTP inspector (`owner-ui serve`). Off by default so
+# fatfish-spikes does not link TcpListener/bind. Enable:
+#   cargo run --features owner-ui -- owner-ui serve /path [port]
+owner-ui = []
+
+
 # rlib only: scripts/build-probe.sh builds the Swift probe's staticlib with
 # `cargo rustc --crate-type staticlib`, so dev/test builds skip it (BRA-213).
 

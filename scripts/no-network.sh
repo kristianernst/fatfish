@@ -23,7 +23,7 @@
 #     and no " or */ after it, so no string or /* */ it may sit in ends
 #     there. /// and //! (doc comments, not ////) are not skipped: a
 #     doctest in them compiles and runs.
-# One exception: src/owner_ui/html.rs may use std::net::TcpListener (the
+# One exception: src/owner_ui/http.rs may use std::net::TcpListener (the
 # owner UI spike server), every bind there must be called directly as
 # bind( (no fn pointer, turbofish or space), and every bind( must be exactly
 # bind(("127.0.0.1", PORT)) or bind("127.0.0.1:PORT"). Nothing else there.
@@ -78,7 +78,7 @@ if ! command -v rg >/dev/null 2>&1; then
   exit 2
 fi
 
-allow=src/owner_ui/html.rs
+allow=src/owner_ui/http.rs
 fails=0
 net='\b(std::net|tokio::net|TcpStream|TcpListener|UdpSocket|ToSocketAddrs|libc::(socket|connect|sendto|getaddrinfo)|AF_INET6?)\b'
 # A string literal whose first word is a network tool (optionally a path

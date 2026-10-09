@@ -11,7 +11,20 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test");
+        // Absolute CARGO_TARGET_DIR is kept. A relative one is resolved against the
+        // cwd, matching cargo. Unset or empty keeps <manifest>/target.
+        let parent = match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(dir) if !dir.is_empty() => {
+                let path = PathBuf::from(&dir);
+                let root = if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir().unwrap().join(path)
+                };
+                root.join("sqlcipher-test")
+            }
+            _ => Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlcipher-test"),
+        };
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -383,6 +396,11 @@ fn snapshot_opens_follow_a_symlinked_parent_but_not_a_symlinked_store() {
     let parent = fixture.0.join("parent");
     std::os::unix::fs::symlink(&fixture.0, &parent).unwrap();
     let through = parent.join("encrypted.db");
+    let raw = cipher
+        .api
+        .snapshot_connection(&through, "immutable=1")
+        .err();
+    assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
     assert!(cipher.open_snapshot(&through, key.as_slice()).is_ok());
     assert!(cipher.open_main_file(&through, key.as_slice()).is_ok());
     assert!(cipher.open_as(&through, key.as_slice(), true, true).is_ok());
@@ -394,6 +412,41 @@ fn snapshot_opens_follow_a_symlinked_parent_but_not_a_symlinked_store() {
     ] {
         assert_eq!(opened.err().as_deref(), Some("reserved_database_required"));
     }
+    let raw = cipher.api.snapshot_connection(&store, "immutable=1").err();
+    assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
+}
+
+#[test]
+fn the_storage_probe_passes_through_a_symlinked_parent() {
+    let fixture = Fixture::new();
+    let key = StorageProbe::random_key().unwrap();
+    // The probe's wrong- and missing-key opens are raw, so NOFOLLOW would refuse them under a
+    // symlinked parent (macOS /var -> /private/var) without the canonical directory.
+    let parent = fixture.0.join("parent");
+    std::os::unix::fs::symlink(&fixture.0, &parent).unwrap();
+    let probe = parent.join("probe");
+    for create in [true, false] {
+        let report = StorageProbe::exercise(probe.to_str().unwrap(), key.as_slice(), create);
+        assert_eq!(report.unwrap()["status"], "SYNTHETIC_STORAGE_PASS");
+    }
+}
+
+#[test]
+fn the_storage_probe_refuses_a_symlinked_store() {
+    let fixture = Fixture::new();
+    let key = StorageProbe::random_key().unwrap();
+    let real = fixture.0.join("probe");
+    StorageProbe::exercise(real.to_str().unwrap(), key.as_slice(), true).unwrap();
+    // Only the directory is canonical: a linked store file is still refused.
+    let linked = fixture.0.join("linked");
+    DirBuilder::new().mode(0o700).create(&linked).unwrap();
+    let store = linked.join("synthetic-sp03.db");
+    std::os::unix::fs::symlink(real.join("synthetic-sp03.db"), store).unwrap();
+    let report = StorageProbe::exercise(linked.to_str().unwrap(), key.as_slice(), false);
+    assert_eq!(
+        report.err().as_deref(),
+        Some("existing_fixture_missing_no_reset")
+    );
 }
 
 // Linux only: on macOS, Security.framework loads Apple's libsqlite3 into every

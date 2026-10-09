@@ -750,10 +750,17 @@ impl<S: Sink, G: Gate> CaptureRuntime<S, G> {
             Modality::Text
         };
         let workspace = ticket.workspace().clone();
+        let captured = candidate.wall_ns;
         let bytes = candidate.into_bytes();
         let keyed_digest = payload_digest(&workspace, modality, encoding, &bytes);
         let monotonic_end_ns = self.gate.now_ns().max(monotonic_start_ns.saturating_add(1));
-        let wall_end_ns = self.sink.wall_now_ns().max(wall_start_ns.saturating_add(1));
+        let (wall_start_ns, wall_end_ns) = match captured {
+            Some(at) => (at, at),
+            None => (
+                wall_start_ns,
+                self.sink.wall_now_ns().max(wall_start_ns.saturating_add(1)),
+            ),
+        };
         let result = self.sink.submit(
             Submission {
                 id: id.clone(),

@@ -136,6 +136,7 @@ function sourceRow(s, now) {
     const r = { icon: SOURCE_ICONS[s.id], title: s.label };
     if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
     if (s.state === "failed") return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
+    if (s.state === "not_connected") return { ...r, detail: "Not connected" };
     return { ...r, detail: s.state === "parked" ? "Parked" : "Not installed", disabled: true };
 }
 

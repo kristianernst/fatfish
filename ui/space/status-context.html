@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <title>fatfish status and context, six states</title>
+    <title>fatfish status and context</title>
     <link rel="stylesheet" href="tokens.css">
     <link rel="stylesheet" href="panel.css">
     <link rel="stylesheet" href="row.css">
@@ -19,8 +19,9 @@
 <body>
     <main class="app-plate" id="status-context-plate"></main>
     <script src="app-frame.js"></script>
+    <script src="gap-suffix.js"></script>
     <script>
-        // BRA-228: fatfish status and fatfish context, six states. Copy from status contract v1.7, context
+        // BRA-228: fatfish status and fatfish context. Copy from status contract v1.7, context
         // output v1.3 and CLI copy v1.12. The panels read the status fixtures; the context outputs are the
         // BRA-188 goldens in fixtures/, byte for byte. Synthetic only: user dev on host box.
         const HOME = "dev@box:~$ ";
@@ -70,7 +71,7 @@
             const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, now)));
             const journal = st.continuity === "healthy"
                 ? { icon: "folder", title: "Journal", detail: `Continuous since ${since(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true }
-                : { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}, ${st.gap.feeder} feeder failed`, meta: "Gap", gap: true };
+                : { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}${feederFailedSuffix(st.gap)}`, meta: "Gap", gap: true };
             return panel(header("fatfish", [STORED], true), row(journal), ...failed, label("Recent sessions"), ...RECENT_LIVE.map(row));
         }
 
@@ -106,6 +107,8 @@
         }
 
         function cells(f) {
+            const plain = `Gap since ${when(f.noFeeder.gap.since, f.noFeeder.generated_at)}${feederFailedSuffix(f.noFeeder.gap)}`;
+            if (plain !== "Gap since 09:40" || feederFailedSuffix(f.gap.gap) !== ", git feeder failed") throw new Error(`${plain} / ${feederFailedSuffix(f.gap.gap)}`);
             const empty = 'fatfish context "deploy kubernetes"';
             const fix800 = lines(f.fix800), fix200 = lines(f.fix200);
             return [
@@ -164,6 +167,13 @@
                     ],
                     caption: `6 Over-budget context: more matches than budget 800 holds. The best ${fix800.length - 2} fill ${bytes(f.fix800)} of 3200 bytes, then ${fix800[fix800.length - 1]}. Terminal: the context-fix-800 golden (context output v1.3)`,
                 },
+                {
+                    id: "status-context-7",
+                    frame: () => app("status-context-7-app", [overview(f.noFeeder), sourcesPanel("gap", f.noFeeder)]),
+                    term: [{ label: "fatfish status, gap with no feeder (exit 4; status-gap-no-feeder.json)", lines: [
+                        `${HOME}fatfish status`, "fatfish", STORED, "", ["Journal", "Gap"], `  ${plain}`, `${HOME}echo $?`, "4"] }],
+                    caption: "7 Gap with no feeder: reason adapter_unavailable and feeder unset, so the journal line is Gap since 09:40 with no feeder suffix. Exit 4. Fixture status-gap-no-feeder.json.",
+                },
             ];
         }
 
@@ -172,13 +182,15 @@
             if (!r.ok) throw new Error(`fixtures/${name}: ${r.status}`);
             return r.text();
         });
-        const NAMES = { healthy: "status-healthy.json", gap: "status-gap.json", missingRaw: "status-journal-missing.json",
-            snapshotRaw: "status-snapshot-unavailable.json", empty: "context-empty-800.md", fix800: "context-fix-800.md", fix200: "context-fix-200.md" };
+        const NAMES = { healthy: "status-healthy.json", gap: "status-gap.json", noFeeder: "status-gap-no-feeder.json",
+            missingRaw: "status-journal-missing.json", snapshotRaw: "status-snapshot-unavailable.json",
+            empty: "context-empty-800.md", fix800: "context-fix-800.md", fix200: "context-fix-200.md" };
         Promise.all(Object.entries(NAMES).map(([k, n]) => text(n).then(t => [k, t]))).then(entries => {
             const f = Object.fromEntries(entries);
-            Object.assign(f, { healthy: JSON.parse(f.healthy), gap: JSON.parse(f.gap), missing: JSON.parse(f.missingRaw), snapshot: JSON.parse(f.snapshotRaw) });
+            Object.assign(f, { healthy: JSON.parse(f.healthy), gap: JSON.parse(f.gap), noFeeder: JSON.parse(f.noFeeder),
+                missing: JSON.parse(f.missingRaw), snapshot: JSON.parse(f.snapshotRaw) });
             plate.append(node("p", "app-note",
-                "fatfish status and fatfish context, six states (BRA-228). Each frame pairs the app with its terminal card. Linux shell, XDG paths, synthetic content only (the BRA-188 corpus and goldens)."));
+                "fatfish status and fatfish context (BRA-228). Each frame pairs the app with its terminal card. The last frame loads status-gap-no-feeder.json. Linux shell, XDG paths, synthetic content only (the BRA-188 corpus and goldens)."));
             cells(f).forEach(c => {
                 const cell = Object.assign(node("div", "app-cell first-cell"), { id: c.id });
                 cell.append(c.frame(), terminal(c.term), node("p", "app-note", c.caption));

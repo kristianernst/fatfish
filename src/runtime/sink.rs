@@ -55,7 +55,7 @@ pub struct Item {
     locator: Option<String>,
 }
 
-/// Why a ref or locator is refused.
+/// Why a ref, locator or `captured` time is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Issue {
     TooLong,
@@ -63,6 +63,11 @@ pub enum Issue {
     Control,
     Dots,
     Path,
+    /// Not an RFC 3339 time in UTC (`Z`).
+    Time,
+    Future,
+    /// Already past the text retention.
+    Expired,
 }
 
 impl Issue {

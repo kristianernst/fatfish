@@ -143,13 +143,20 @@ impl StorageProbe {
         if !directory.is_absolute() {
             return Err("absolute_fixture_directory_required".into());
         }
-        let path = directory.join("synthetic-sp03.db");
         if create {
             // create_dir/create_new are exclusive; never reset or reuse a journal.
             DirBuilder::new()
                 .mode(0o700)
                 .create(directory)
                 .map_err(|_| "fixture_directory_must_be_new")?;
+        }
+        // SQLITE_OPEN_NOFOLLOW refuses a symlink in any path component (macOS /var ->
+        // /private/var holds every TMPDIR) and the wrong- and missing-key opens below are raw,
+        // so, as `VerifiedCipher::open` does, the probe works in the canonical directory. The
+        // file name stays, so the store itself still can't be a link.
+        let directory = &fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        let path = directory.join("synthetic-sp03.db");
+        if create {
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
