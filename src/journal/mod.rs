@@ -399,7 +399,7 @@ impl Journal {
         }
     }
 
-    /// A one-point coverage gap, with the feeder the writer does not fill in yet.
+    /// One test coverage gap: `Some` stores that feeder, `None` stores NULL. The writer stores `git` or `note` on a feeder failure and NULL on other gaps.
     #[cfg(test)]
     pub(crate) fn insert_gap(&self, gap_id: &str, at: &str, reason: &str, feeder: Option<&str>) {
         let sql = match feeder {

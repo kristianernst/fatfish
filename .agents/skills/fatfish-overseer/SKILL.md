@@ -43,7 +43,7 @@ Update Fleet before stopping. George merges small / ordinary PRs; Kristian merge
 
 No Codex or Astra tip reviews. While the George Astra merge-review gate is paused (2026-10-02), Ready = tip proofs + `sh scripts/check.sh` exit 0 + George review (no Codex/Astra CLEAR). Ignore `chatgpt-codex-connector` auto-reviews as a merge gate. Do not install another review service. Dependabot PRs use the same proof gate as authored PRs.
 
-The merge gate is proofs plus `sh scripts/check.sh` exit 0 on that head. `ci.yml` job names (`rustfmt`, `clippy`, `test`, `probes`) are a partial mirror. The workflow triggers on every PR and push but fails on billing (GitHub Actions). A new commit invalidates prior proof. Fix and rerun after a new commit.
+The merge gate is proofs plus `sh scripts/check.sh` exit 0 on that head. `ci.yml` job names (`rustfmt`, `clippy`, `test`, `probes`) are a partial mirror. The workflow triggers on every PR and pushes to main but fails on billing (GitHub Actions). A new commit invalidates prior proof. Fix and rerun after a new commit.
 
 Fleet status moves In Progress → In Review → Done, with Stage Working / Ready for review / Done. While Astra is paused, do not wait on Astra CLEAR, Codex review ticks, or `chatgpt-codex-connector` auto-reviews. `Ready for review` is the handoff once tip proofs, `sh scripts/check.sh` exit 0, and George review are on the current head. A changed head invalidates that proof. `Done` means merged, verified on GitHub. George merges small / ordinary PRs; Kristian merges large / critical-path. Never merge or enable auto-merge yourself.
 

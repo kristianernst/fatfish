@@ -1,6 +1,6 @@
 # CI notes (fatfish)
 
-`sh scripts/check.sh` is the local merge gate. `.github/workflows/ci.yml` is a partial mirror of that script and triggers on every PR and push but fails on billing (GitHub Actions). Tracked as BRA-55. Its job names are not a merge gate.
+`sh scripts/check.sh` is the local merge gate. `.github/workflows/ci.yml` is a partial mirror of that script and triggers on every PR and pushes to main but fails on billing (GitHub Actions). Tracked as BRA-55. Its job names are not a merge gate.
 
 What `ci.yml` lists:
 
