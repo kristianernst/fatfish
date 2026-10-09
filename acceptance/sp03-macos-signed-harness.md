@@ -75,7 +75,7 @@ fixture and still reports `physical_lock: NOT_RUN`.
 
 ## Reproduce
 
-> **Historical (pre-BRA-169):** these steps build and pin a dlopen SQLCipher artifact with `scripts/build-sqlcipher.sh`. BRA-169 removed that script, the per-platform artifact pins and the loader. SQLCipher is now statically linked (`cargo run --locked -- sqlcipher-linked`), so this run is not reproducible as written. The evidence above is unchanged. Restore the old recipe with `git show c252deb4:scripts/build-sqlcipher.sh`.
+> **Historical (pre-BRA-169):** these steps build and pin a dlopen SQLCipher artifact with `scripts/build-sqlcipher.sh`. BRA-169 removed that script, the per-platform artifact pins and the loader. SQLCipher is now statically linked — use `sh scripts/vendor-sqlcipher.sh --check`, see [`vendor/sqlcipher-4.19.0/PROVENANCE.md`](../vendor/sqlcipher-4.19.0/PROVENANCE.md) and [`build.rs`](../build.rs), and `cargo run --locked -- sqlcipher-linked`. This run is not reproducible as written. The evidence above is unchanged. Restore the old recipe with `git show c252deb4:scripts/build-sqlcipher.sh`.
 
 Run from this worktree on the intended Mac. These are explicit synthetic Keychain
 operations; they are not part of the ordinary `scripts/check.sh` loop.
@@ -83,11 +83,17 @@ operations; they are not part of the ordinary `scripts/check.sh` loop.
 ```sh
 security find-identity -v -p codesigning
 sh scripts/provision-probe.sh 3UB628Z9X5
-sh scripts/build-sqlcipher.sh 266FD1FCDF092478FD87E76F8B7E49018858E634
+# HISTORICAL (pre-BRA-169): scripts/build-sqlcipher.sh was deleted — do not run.
+# Restore with: git show c252deb4:scripts/build-sqlcipher.sh
+# sh scripts/build-sqlcipher.sh 266FD1FCDF092478FD87E76F8B7E49018858E634
 ```
 
-Review the resulting signed library hash/provider/OS build before recording a new
-artifact in `native/sqlcipher-build.json`. Use the intended certificate fingerprint,
+> **Historical (pre-BRA-169):** reviewing a signed dylib hash/provider/OS build and
+> recording a new per-platform artifact entry no longer applies under the linked
+> backend. Use the vendor check / PROVENANCE / `build.rs` / `sqlcipher-linked`
+> pointers above instead.
+
+Use the intended certificate fingerprint,
 not the human-readable certificate suffix, for both builds.
 
 ```sh
@@ -95,8 +101,8 @@ sh scripts/check.sh
 shasum -a 256 -c SHA256SUMS.txt
 sh scripts/build-probe.sh 266FD1FCDF092478FD87E76F8B7E49018858E634 \
   target/sp03-provisioning/build/Build/Products/Debug/Probe.app/Contents/embedded.provisionprofile
+# BRA-170: the library path is gone; the probe uses the linked SQLCipher.
 python3 -B scripts/check-sp03.py 266FD1FCDF092478FD87E76F8B7E49018858E634 \
-  /absolute/worktree/target/sqlcipher/sqlcipher-4.19.0/libsqlite3.dylib \
   /absolute/worktree/target/new-sp03-fixture
 ```
 

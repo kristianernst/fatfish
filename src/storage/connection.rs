@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_TEXT_BYTES: usize = 512 * 1024;
@@ -41,6 +42,7 @@ mod linked {
     use std::ffi::{c_char, c_int, c_void};
     type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
     unsafe extern "C" {
+        pub(super) fn sqlite3_initialize() -> c_int;
         pub(super) fn sqlite3_open_v2(
             f: *const c_char,
             db: *mut *mut c_void,
@@ -82,6 +84,7 @@ mod linked {
         pub(super) fn sqlite3_limit(db: *mut c_void, id: c_int, v: c_int) -> c_int;
         pub(super) fn sqlite3_key(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
         pub(super) fn sqlite3_rekey(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
+        pub(super) fn sqlite3_get_autocommit(db: *mut c_void) -> c_int;
     }
 }
 
@@ -102,6 +105,7 @@ pub(super) struct SqlCipher {
     bind_blob: BindBlob,
     bind_integer: BindInteger,
     limit: Limit,
+    autocommit: Count,
     pub(super) key: Option<Key>,
     rekey: Option<Key>,
 }
@@ -127,6 +131,7 @@ impl SqlCipher {
             bind_blob: sqlite3_bind_blob,
             bind_integer: sqlite3_bind_int64,
             limit: sqlite3_limit,
+            autocommit: sqlite3_get_autocommit,
             key: Some(sqlite3_key),
             rekey: Some(sqlite3_rekey),
         })
@@ -168,6 +173,15 @@ impl SqlCipher {
     }
 
     fn connect(self: &Rc<Self>, name: Vec<u8>, flags: c_int) -> Result<Connection, String> {
+        // SQLite marks itself initialized before SQLCipher's SQLITE_EXTRA_INIT hook has
+        // run, so a racing first open could key too early (`key_status_1`). The first
+        // caller runs the whole init; the rest wait for it (BRA-201).
+        static INIT: OnceLock<c_int> = OnceLock::new();
+        // SAFETY: no arguments; sqlite3_initialize may be called from any thread.
+        let init = *INIT.get_or_init(|| unsafe { linked::sqlite3_initialize() });
+        if init != 0 {
+            return Err(format!("sqlite_initialize_{}", init & 255));
+        }
         let path = CString::new(name).map_err(|_| "invalid_path")?;
         let mut handle = std::ptr::null_mut();
         const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
@@ -353,6 +367,12 @@ impl Connection {
         Ok(statement)
     }
 
+    /// No transaction is open: none began, it ended, or SQLite rolled it back by itself.
+    pub(crate) fn is_autocommit(&self) -> bool {
+        // SAFETY: live connection handle; sqlite3_get_autocommit only reads its state.
+        unsafe { (self.api.autocommit)(self.handle) != 0 }
+    }
+
     pub(crate) fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<(), String> {
         self.query(sql, params).map(|mut rows| rows.zeroize())
     }
@@ -526,10 +546,20 @@ impl VerifiedCipher {
 
     fn linked_pinned(pin: &Value) -> Result<Self, String> {
         let api = SqlCipher::linked();
-        if StorageProbe::inspect_loaded(&api, pin)?["storage_test_eligible"] != true {
-            return Err("sqlcipher_build_not_verified".into());
-        }
+        Self::verdict(&StorageProbe::inspect_loaded(&api, pin)?)?;
         Ok(Self { api })
+    }
+
+    /// An ineligible build reports its self-check step code when one failed, so a
+    /// key or provider-read failure is not collapsed into the generic code.
+    fn verdict(manifest: &Value) -> Result<(), String> {
+        if manifest["storage_test_eligible"] == true {
+            return Ok(());
+        }
+        Err(manifest["self_check_error"]
+            .as_str()
+            .unwrap_or("sqlcipher_build_not_verified")
+            .to_owned())
     }
 
     /// Raw-key form first. Only an HMAC/decrypt failure (SQLITE_NOTADB) may mean

@@ -149,6 +149,11 @@ JOBS = {
                            name=lambda r: f"{r['id']}-{STATUS_CONTEXT_NAMES[int(r['id'].rsplit('-', 1)[1])]}-build",
                            after=lambda crops: {"status-context-overview": overview(
                                [crops[f"status-context-{i}-{n}-build"] for i, n in STATUS_CONTEXT_NAMES.items()])}),
+    "postinstall": dict(page="postinstall.html", size=(1860, 16000),
+                        ready='document.getElementById("postinstall-plate").dataset.ready === "true"',
+                        crop=".app-frame",
+                        name=lambda r: "postinstall-" + r["id"].removeprefix("post-").removesuffix("-narrow").replace("-narrow", "")
+                        + ("-narrow" if r["id"].endswith("-narrow") else "-desktop") + "-build"),
 }
 
 
@@ -334,8 +339,8 @@ def owner(name):
     """The job that renders a proof name."""
     if name.startswith("install-copy-"):
         return "install-copy"
-    for prefix, key in (("install-", "install"), ("status-context-", "status-context"), ("status-", "status"), ("sources-", "sources"),
-                        ("forget-", "sources"), ("first-run-", "first-run")):
+    for prefix, key in (("postinstall-", "postinstall"), ("install-", "install"), ("status-context-", "status-context"),
+                        ("status-", "status"), ("sources-", "sources"), ("forget-", "sources"), ("first-run-", "first-run")):
         if name.startswith(prefix):
             return key
     return None
