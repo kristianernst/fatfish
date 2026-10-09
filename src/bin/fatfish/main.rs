@@ -794,10 +794,11 @@ fn say(text: &str) -> std::io::Result<()> {
 }
 
 /// `internal`'s exit. The CLI contract has no broken-pipe code. A broken pipe
-/// stays quiet; any other write error uses that line.
+/// stays quiet; any other write error uses that line. The stderr write is
+/// ignored so a failed stderr does not panic the process off exit 2.
 fn stdout_failed(error: std::io::Error) -> u8 {
     if error.kind() != std::io::ErrorKind::BrokenPipe {
-        eprintln!("{}", copy::error("internal"));
+        let _ = writeln!(std::io::stderr(), "{}", copy::error("internal"));
     }
     2
 }

@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -1542,9 +1543,10 @@ them, encrypted.\n";
 const STDOUT_EXIT: i32 = 2;
 const INTERNAL_LINE: &str = "fatfish hit an internal error. Run fatfish version to report it\n";
 
-/// A stdout write failure is the process exit. A stopped terminal (text) and
-/// `/dev/full` (piped JSON) print the `internal` line. A closed pipe is quiet
-/// and does not panic. A normal version and context run is unchanged.
+/// A stdout write failure is the process exit. A file-size limit (EFBIG) and,
+/// on Linux, a stopped terminal (text) and `/dev/full` (piped JSON) print the
+/// `internal` line. A closed pipe is quiet and does not panic. A normal
+/// version and context run is unchanged.
 #[test]
 fn stdout_write_errors_reach_the_exit_code() {
     let home = Home::new("stdout-write");
@@ -1561,13 +1563,20 @@ fn stdout_write_errors_reach_the_exit_code() {
     assert!(tty.err.is_empty(), "{tty:?}");
     assert!(tty.out.starts_with("fatfish "), "{}", tty.out);
 
-    let (master, slave) = stopped_tty();
-    let (code, err) = write_result(&home, &["version"], slave);
-    drop(master);
-    assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), INTERNAL_LINE));
+    let limited = file_size_limit(&home, &["version"], false);
+    let err = String::from_utf8(limited.stderr).unwrap();
+    assert_eq!(
+        (limited.status.code(), err.as_str()),
+        (Some(STDOUT_EXIT), INTERNAL_LINE)
+    );
 
     #[cfg(target_os = "linux")]
     {
+        let (master, slave) = stopped_tty();
+        let (code, err) = write_result(&home, &["version"], slave);
+        drop(master);
+        assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), INTERNAL_LINE));
+
         let full = File::options().write(true).open("/dev/full").unwrap();
         let (code, err) = write_result(&home, &["version"], full);
         assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), INTERNAL_LINE));
@@ -1596,6 +1605,34 @@ fn stdout_write_errors_reach_the_exit_code() {
     assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), ""));
 }
 
+/// Stdout and stderr both unwritable still exit 2, not a signal or a panic.
+#[test]
+fn stdout_and_stderr_write_errors_still_exit_2() {
+    let home = Home::new("stdout-stderr-write");
+    let limited = file_size_limit(&home, &["version"], true);
+    assert_quiet_exit_2(limited.status);
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = File::options().write(true).open("/dev/full").unwrap();
+        let err = File::options().write(true).open("/dev/full").unwrap();
+        let status = home
+            .command()
+            .args(["version"])
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .status()
+            .unwrap();
+        assert_quiet_exit_2(status);
+    }
+}
+
+fn assert_quiet_exit_2(status: std::process::ExitStatus) {
+    assert_eq!(status.signal(), None, "{status:?}");
+    assert_eq!(status.code(), Some(STDOUT_EXIT), "{status:?}");
+}
+
 fn write_result(home: &Home, args: &[&str], stdout: File) -> (Option<i32>, String) {
     let mut command = home.command();
     command
@@ -1607,8 +1644,34 @@ fn write_result(home: &Home, args: &[&str], stdout: File) -> (Option<i32>, Strin
     (out.status.code(), String::from_utf8(out.stderr).unwrap())
 }
 
+/// `ulimit -f 0` with SIGXFSZ ignored, so a write returns EFBIG instead of
+/// killing the process. `both` points stderr at the same limited file.
+fn file_size_limit(home: &Home, args: &[&str], both: bool) -> std::process::Output {
+    let file = home.0.join("limited");
+    let script = if both {
+        r#"trap "" XFSZ; ulimit -f 0; exec "$0" "$@" > "$file" 2>&1"#
+    } else {
+        r#"trap "" XFSZ; ulimit -f 0; exec "$0" "$@" > "$file""#
+    };
+    let mut command = Command::new("sh");
+    command
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env_remove("FATFISH_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("file", &file)
+        .stdin(Stdio::null())
+        .arg("-c")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_fatfish"))
+        .args(args);
+    command.output().unwrap()
+}
+
 /// A terminal with output suspended, so the next write fails and `isatty`
 /// stays true. The master is held open by the caller until the child exits.
+#[cfg(target_os = "linux")]
 fn stopped_tty() -> (File, File) {
     let (mut master, mut slave) = (0, 0);
     let null = std::ptr::null_mut();
