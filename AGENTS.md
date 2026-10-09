@@ -35,7 +35,7 @@ Also:
 ## Report back (required)
 At the end of every meaningful turn, update the Linear Fatfish Fleet issue before stopping:
 - Refresh Owner / Stage / PRs / Cloud agent (session id) / Last commit in the description
-- Stage label only (never Linear Status / Assignee / Due)
+- Move Linear Status with the ladder (In Progress → In Review → Done) and set the matching Stage label (Working / Ready for review / Done). Do not change Assignee or Due.
 - Short comment: what changed, proof, blocker, next owner action if any
 Do not wait to be polled. Bobby and the fleet watcher read Linear.
 

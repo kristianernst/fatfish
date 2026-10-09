@@ -371,6 +371,19 @@ fn usage_lines_exit_64() {
             &["pause"],
             "pause is not available in this version. See fatfish --help",
         ),
+        // Flags on pause/resume/served must not invent a missing --help page.
+        (
+            &["pause", "--text", "x"],
+            "pause is not available in this version. See fatfish --help",
+        ),
+        (
+            &["resume", "--text", "x"],
+            "resume is not available in this version. See fatfish --help",
+        ),
+        (
+            &["served", "--limit", "1"],
+            "served is not available in this version. See fatfish --help",
+        ),
         (
             &["context"],
             "context needs terms or --since. See fatfish context --help",
