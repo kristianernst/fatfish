@@ -56,7 +56,7 @@ impl Journal {
 
     /// Format 4 with no `since` walks commit order. A set `since` ranges by wall time.
     /// Older stores have no sequence index; reads do not migrate.
-    fn recent_sql(&self, since: &str) -> Result<&'static str, String> {
+    pub(super) fn recent_sql(&self, since: Option<&str>) -> Result<&'static str, String> {
         let current = matches!(
             self.db.scalar(
                 "SELECT value FROM schema_meta WHERE key='schema_version'",
@@ -64,7 +64,7 @@ impl Journal {
             )?,
             Cell::Text(version) if version == CURRENT_FORMAT
         );
-        Ok(if current && since.is_empty() {
+        Ok(if current && since.is_none() {
             RECENT_SQL
         } else if current {
             RECENT_SINCE_SQL
@@ -81,7 +81,7 @@ impl Journal {
     ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
         let rows = Zeroizing::new(self.db.query(
-            self.recent_sql(&since)?,
+            self.recent_sql((!since.is_empty()).then_some(since.as_str()))?,
             &[
                 Param::Text(workspace.as_str()),
                 Param::Integer(read_limit(limit)?),
@@ -151,7 +151,7 @@ impl Journal {
                 ],
             )?,
             None => self.db.query(
-                self.recent_sql(&since)?,
+                self.recent_sql((!since.is_empty()).then_some(since.as_str()))?,
                 &[
                     Param::Text(workspace.as_str()),
                     Param::Integer(CONTEXT_ROWS + 1),
