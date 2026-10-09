@@ -67,11 +67,19 @@ enum Fail {
     /// A `usage` line, exit 64.
     Usage(String),
     Engine(Error),
+    /// stdout could not be written.
+    Stdout(std::io::Error),
 }
 
 impl From<Error> for Fail {
     fn from(error: Error) -> Self {
         Self::Engine(error)
+    }
+}
+
+impl From<std::io::Error> for Fail {
+    fn from(error: std::io::Error) -> Self {
+        Self::Stdout(error)
     }
 }
 
@@ -194,7 +202,7 @@ impl Cli {
     fn run(&mut self) -> Result<u8, Fail> {
         let command = self.args.command.clone();
         if self.args.help {
-            say(help::command(&command).unwrap_or(help::TOP).trim_end());
+            say(help::command(&command).unwrap_or(help::TOP).trim_end())?;
             return Ok(0);
         }
         if command.is_empty() {
@@ -266,20 +274,20 @@ impl Cli {
                 let brief = reader()?
                     .context(&terms, &brief)
                     .map_err(|e| self.since_usage(e))?;
-                let _ = std::io::stdout().lock().write_all(brief.as_bytes());
+                std::io::stdout().lock().write_all(brief.as_bytes())?;
                 Ok(0)
             }
             "status" => {
                 let health = reader()?.status()?;
                 if self.json {
-                    say(&status::json(&health, &local_offset));
+                    say(&status::json(&health, &local_offset))?;
                 } else {
                     let lime = color().then_some(match std::env::var("COLORTERM").as_deref() {
                         Ok("truecolor" | "24bit") => "\x1b[38;2;184;204;122m",
                         _ => "\x1b[38;5;150m",
                     });
                     for line in status::text(&health, &local_offset, lime) {
-                        say(&line);
+                        say(&line)?;
                     }
                 }
                 Ok(status::exit(&health))
@@ -308,9 +316,9 @@ impl Cli {
                         ("ok", json!(true)),
                         ("forgotten", json!(items)),
                         ("forgotten_gaps", json!(gaps)),
-                    ]));
+                    ]))?;
                 } else {
-                    say(&rows::forgot(items, gaps, forgot.copy_deleted));
+                    say(&rows::forgot(items, gaps, forgot.copy_deleted))?;
                 }
                 Ok(0)
             }
@@ -320,31 +328,25 @@ impl Cli {
     /// One line on stderr (two for a missing journal); the JSON error line on
     /// stdout when piped.
     fn fail(&self, fail: Fail) -> u8 {
-        let (code, retryable, exit) = match &fail {
-            Fail::Usage(_) => ("usage", false, 64),
-            Fail::Engine(e) => (
-                e.code,
+        let (code, retryable, exit, feeder, mut lines) = match fail {
+            Fail::Stdout(error) => return stdout_failed(error),
+            Fail::Usage(line) => ("usage", false, 64, None, vec![line]),
+            Fail::Engine(error) => {
+                let code = error.code;
                 // forget deletes nothing when the copy stays, so a person can retry it (George,
                 // BRA-199); this code is not retryable anywhere else.
-                e.retryable()
+                let retryable = error.retryable()
                     || (self.args.command == "forget"
-                        && e.code == "journal_pre_upgrade_copy_not_removed"),
-                u8::try_from(e.exit_code()).unwrap_or(2),
-            ),
-        };
-        let feeder = match &fail {
-            Fail::Engine(e) => e.feeder.clone(),
-            Fail::Usage(_) => None,
+                        && code == "journal_pre_upgrade_copy_not_removed");
+                let exit = u8::try_from(error.exit_code()).unwrap_or(2);
+                let lines = match error.newer_format {
+                    Some(line) => vec![line],
+                    None => vec![copy::error(code).to_owned()],
+                };
+                (code, retryable, exit, error.feeder, lines)
+            }
         };
         let init = self.args.command == "init";
-        let mut lines = match fail {
-            Fail::Usage(line) => vec![line],
-            Fail::Engine(Error {
-                newer_format: Some(line),
-                ..
-            }) => vec![line],
-            Fail::Engine(e) => vec![copy::error(e.code).to_owned()],
-        };
         let key = self.paths.as_ref().map(|p| shown(&p.key, false));
         let journal = self.paths.as_ref().map(|p| shown(&p.journal, true));
         if init
@@ -370,8 +372,10 @@ impl Cli {
         for line in lines.iter().filter(|l| !l.is_empty()) {
             eprintln!("{line}");
         }
-        if self.json {
-            say(&error_json(code, retryable, feeder.as_deref()));
+        if self.json
+            && let Err(error) = say(&error_json(code, retryable, feeder.as_deref()))
+        {
+            return stdout_failed(error);
         }
         exit
     }
@@ -384,11 +388,11 @@ impl Cli {
                 ("ok", json!(true)),
                 ("status", json!("already_initialized")),
                 ("recovered", json!(recovered)),
-            ])),
+            ]))?,
             // CLI copy v1.9.
-            (Init::AlreadyInitialized { recovered: true }, false) => say("Journal recovered."),
+            (Init::AlreadyInitialized { recovered: true }, false) => say("Journal recovered.")?,
             (Init::AlreadyInitialized { recovered: false }, false) => {
-                say("Already set up on this machine, nothing changed.")
+                say("Already set up on this machine, nothing changed.")?
             }
             (Init::Created, true) => emit(Ordered(&[
                 ("v", json!(1)),
@@ -396,14 +400,14 @@ impl Cli {
                 ("key_path", json!(paths.key)),
                 ("journal_path", json!(journal_dir(&paths.journal))),
                 ("capture_enabled", json!(false)),
-            ])),
+            ]))?,
             (Init::Created, false) => say(&format!(
                 "Key created\n  {}\nJournal created\n  {}\n\nfatfish\nStored on this machine, encrypted\n\
                  Capture is off until you connect a source\n\nAdd a note\n  \
                  fatfish ingest --feeder note --text \"...\"",
                 shown(&paths.key, false),
                 shown(&paths.journal, true),
-            )),
+            ))?,
         }
         Ok(0)
     }
@@ -461,7 +465,7 @@ impl Cli {
                 ];
                 fields.extend(id.map(|id| ("id", json!(id))));
                 fields.extend(code.map(|r| ("code", json!(r.code))));
-                emit(Ordered(&fields));
+                emit(Ordered(&fields))?;
             } else if let Some(reject) = code {
                 eprintln!("Line {line} not stored: {}", copy::rejected(reject));
             }
@@ -470,7 +474,7 @@ impl Cli {
             let plural = if dups == 1 { "duplicate" } else { "duplicates" };
             say(&format!(
                 "Stored {stored}, {dups} {plural}, {rejected} rejected."
-            ));
+            ))?;
         }
         Ok(if rejected > 0 { 1 } else { 0 })
     }
@@ -478,13 +482,13 @@ impl Cli {
     fn hits(&self, hits: &[Hit], empty: &str) -> Result<u8, Fail> {
         if self.json {
             for hit in hits {
-                emit(V1 { v: 1, body: hit });
+                emit(V1 { v: 1, body: hit })?;
             }
         } else if hits.is_empty() {
-            say(empty);
+            say(empty)?;
         } else {
             for row in rows::rows(hits, OffsetDateTime::now_utc(), &local_offset) {
-                say(&row);
+                say(&row)?;
             }
         }
         Ok(0)
@@ -502,11 +506,11 @@ impl Cli {
                 ("first_at", json!(preview.first_at)),
                 ("last_at", json!(preview.last_at)),
                 ("pre_upgrade_copy", json!(preview.pre_upgrade_copy)),
-            ]));
+            ]))?;
             return Ok(0);
         }
         for line in rows::preview(preview, &local_offset) {
-            say(&line);
+            say(&line)?;
         }
         Ok(0)
     }
@@ -518,10 +522,10 @@ impl Cli {
                 ok: true,
                 body: &version,
             };
-            emit(V1 { v: 1, body });
+            emit(V1 { v: 1, body })?;
         } else {
             let sha = version.git_sha.get(..8).unwrap_or(version.git_sha);
-            say(&format!("fatfish {} ({sha})", version.version));
+            say(&format!("fatfish {} ({sha})", version.version))?;
         }
         Ok(0)
     }
@@ -773,15 +777,25 @@ fn error_json(code: &str, retryable: bool, feeder: Option<&str>) -> String {
     serde_json::to_string(&Ordered(&fields)).unwrap_or_default()
 }
 
-fn emit(value: impl Serialize) {
+fn emit(value: impl Serialize) -> std::io::Result<()> {
     if let Ok(line) = serde_json::to_string(&value) {
-        say(&line);
+        say(&line)?;
     }
+    Ok(())
 }
 
-/// stdout; a closed pipe is not an error worth a panic.
-fn say(text: &str) {
-    let _ = writeln!(std::io::stdout().lock(), "{text}");
+/// One line on stdout. The caller turns a write error into the process exit.
+fn say(text: &str) -> std::io::Result<()> {
+    writeln!(std::io::stdout().lock(), "{text}")
+}
+
+/// `internal`'s exit. The CLI contract has no broken-pipe code. A broken pipe
+/// stays quiet; any other write error uses that line.
+fn stdout_failed(error: std::io::Error) -> u8 {
+    if error.kind() != std::io::ErrorKind::BrokenPipe {
+        eprintln!("{}", copy::error("internal"));
+    }
+    2
 }
 
 #[cfg(test)]
