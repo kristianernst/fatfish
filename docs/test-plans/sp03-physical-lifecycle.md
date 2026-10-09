@@ -31,7 +31,7 @@ Confirm on the signed binary: `"$probe" keychain-policy`.
   second-app isolation.
 - `sh scripts/check.sh` proving the template is honest is not a physical pass.
 - No capture approval or release from BRA-60 alone.
-- Profile renewal is an **owner action via Al before 2026-09-22**. This repo does
+- Profile renewal is an owner action via Al. The matrix status is `NOT_RENEWED`; the recorded deadline has passed. This repo does
   not drive the Apple Developer portal.
 
 ## Software already proven (no Mac)
@@ -41,7 +41,7 @@ fail-closed tests named in the matrix `software_proven` object: wrong/missing ke
 must not create or reset a store; a held open handle samples then releases for
 reopen. Those tests do not prove lock/sleep/logout/reboot.
 
-## Kristian runbook (before 2026-09-22 for profile)
+## Kristian runbook
 
 Host: the intended signed Mac. Synthetic fixture only. Do not attach keys or
 personal content.
@@ -111,7 +111,7 @@ must not be recorded as isolation PASS.
 
 ### Profile renewal (via Al; record exact expiry)
 
-Renew the development profile **before 2026-09-22 21:08:47 UTC**. Do not wait on AX.
+Renew the development profile via Al. The matrix status is `NOT_RENEWED`; the recorded deadline has passed. Do not wait on AX.
 
 After Al returns the new profile and you re-sign:
 

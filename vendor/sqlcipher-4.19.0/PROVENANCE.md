@@ -1,6 +1,6 @@
 # SQLCipher 4.19.0 amalgamation
 
-Generated, not hand-edited. Regenerate or verify with `sh scripts/vendor-sqlcipher.sh [--check]`.
+Hand-maintained. `sh scripts/vendor-sqlcipher.sh` regenerates `sqlite3.c` and `LICENSE.md` only; `--check` compares those two files with the pinned tarball and does not read or write this file.
 
 - Source tarball: https://github.com/sqlcipher/sqlcipher/archive/refs/tags/v4.19.0.tar.gz
 - Tarball sha256: `7075f96cbabe45b4ecfc2e6b1745a625f856f695b0827a5506ce9ed85b906aa0`

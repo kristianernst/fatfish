@@ -66,7 +66,7 @@ def profile_expiry(profile):
         "status": "RECORDED_TIMESTAMP_ONLY",
         "expires_utc_after_renewal": stamp,
         "profile_uuid": data.get("UUID"),
-        "owner_action": "Kristian via Al before 2026-09-22",
+        "owner_action": "Kristian via Al; matrix status NOT_RENEWED",
         "apple_portal_steps_in_repo": False,
         "release_approved": False,
     }, default=str))

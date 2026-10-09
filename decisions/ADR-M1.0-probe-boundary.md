@@ -1,5 +1,7 @@
 # M1.0 probe boundary — 2026-09-14
 
+> **Superseded by** the static SQLCipher 4.19.0 link and the raw-key format: [`native/sqlcipher-build.json`](../native/sqlcipher-build.json), [`build.rs`](../build.rs), [`vendor/sqlcipher-4.19.0/PROVENANCE.md`](../vendor/sqlcipher-4.19.0/PROVENANCE.md), and `raw_key` in [`src/storage/connection.rs`](../src/storage/connection.rs) (BRA-177). The notes below are the 2026-09-14 record.
+
 Status: implemented experiment; all affected native release gates remain blocked.
 
 The handoff recommends Rust core/adapters, objc2 bindings, rusqlite, and an in-process Swift shell. M1.0 needs narrow feasibility observations before production modules exist. This environment has a macOS SDK and Rust, but no valid signing certificate, accessible GUI session permissions, or SQLCipher artifact. Network installation and Git publication are unavailable.
