@@ -164,6 +164,107 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
     );
 }
 
+/// BRA-221: a line that fails to store mid-batch rolls back alone; the lines around it commit.
+#[test]
+fn a_line_that_fails_to_store_rolls_back_alone() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
+    assert!(matches!(
+        engine.ingest(note("batchalpha").as_bytes()).unwrap()[..],
+        [Status::Ok(_)]
+    ));
+    // Fires at the first new text payload's FTS write: line 1 reuses its stored payload, so
+    // it stores, and line 2 fails with its payload and FTS rows already written.
+    engine.runtime.sink_mut().inject_storage_fault("index");
+    let batch = [note("batchalpha"), note("batchbeta"), note("batchgamma")].join("\n");
+    let error = engine.ingest(batch.as_bytes()).unwrap_err();
+    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    let snippets = |engine: &Engine| -> Vec<String> {
+        let hits = engine.recent(&Query::default()).unwrap();
+        hits.into_iter().map(|hit| hit.snippet).collect()
+    };
+    assert_eq!(
+        snippets(&engine),
+        ["batchgamma", "batchalpha", "batchalpha"]
+    );
+    assert_eq!(engine.runtime.sink().page_hits("batchbeta"), 0);
+    drop(engine);
+    let engine = home.open().unwrap();
+    assert_eq!(
+        snippets(&engine),
+        ["batchgamma", "batchalpha", "batchalpha"]
+    );
+    assert_eq!(engine.runtime.sink().page_hits("batchbeta"), 0);
+    assert!(
+        engine.runtime.sink().page_hits("batchgamma") > 0,
+        "the scan sees text"
+    );
+}
+
+/// BRA-221: nothing is acked before the batch commits, and a failed COMMIT stores none of it.
+#[test]
+fn no_line_is_acked_before_its_batch_commits() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let batch = br#"{"v":1,"feeder":"git","text":"batchone","ref":"a1"}
+{"v":1,"feeder":"note","text":"batchtwo"}
+"#;
+    engine
+        .runtime
+        .sink_mut()
+        .inject_storage_fault("batch_commit");
+    assert_eq!(code(engine.ingest(batch)), "internal");
+    assert!(engine.recent(&Query::default()).unwrap().is_empty());
+    assert!(matches!(
+        engine.ingest(batch).unwrap()[..],
+        [Status::Ok(_), Status::Ok(_)]
+    ));
+}
+
+/// BRA-221: when SQLite rolls the batch back by itself after line 2's rows, the call stops at
+/// once, acks nothing and stores nothing; no later line commits on its own.
+#[test]
+fn a_batch_sqlite_rolled_back_stops_and_stores_nothing() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let batch = br#"{"v":1,"feeder":"git","text":"rolledone","ref":"r1"}
+{"v":1,"feeder":"git","text":"rolledtwo","ref":"r2"}
+{"v":1,"feeder":"git","text":"rolledthree","ref":"r3"}
+"#;
+    engine
+        .runtime
+        .sink_mut()
+        .inject_sqlite_rollback("before_commit", 2);
+    let error = engine.ingest(batch).unwrap_err();
+    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    assert_eq!(
+        engine.runtime.sink().write_failed_count(),
+        1,
+        "line 3 never ran"
+    );
+    let nothing = |engine: &Engine| {
+        assert!(engine.recent(&Query::default()).unwrap().is_empty());
+        for marker in ["rolledone", "rolledtwo", "rolledthree"] {
+            assert_eq!(engine.runtime.sink().page_hits(marker), 0, "{marker}");
+        }
+    };
+    nothing(&engine);
+    drop(engine);
+    let mut engine = home.open().unwrap();
+    nothing(&engine);
+    assert!(matches!(
+        engine.ingest(batch).unwrap()[..],
+        [Status::Ok(_), Status::Ok(_), Status::Ok(_)]
+    ));
+    let records = engine.runtime.sink().timeline(&agents(), 10).unwrap();
+    let sequences: Vec<_> = records
+        .iter()
+        .map(|r| r.envelope["device_sequence"].as_str().unwrap())
+        .collect();
+    assert_eq!(sequences, ["3", "2", "1"], "no sequence gap");
+}
+
 #[test]
 fn forget_all_counts_the_coverage_gaps_it_deletes() {
     let home = Home::new();
@@ -632,9 +733,9 @@ fn the_engine_imports_nothing_personal_or_native() {
     }
 }
 
-/// The committed schema and reject goldens are Ive's BRA-188 v1.6 files,
-/// byte for byte (pinned here: SHA256SUMS.txt lists frozen files only), and
-/// `Line::parse` accepts exactly the lines the schema accepts. (The schema
+/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured`, and the reject
+/// goldens are Ive's v1.6 files, byte for byte (pinned here: SHA256SUMS.txt lists frozen
+/// files only), and `Line::parse` accepts exactly the lines the schema accepts. (The schema
 /// can't see byte caps or secrets, so no case here turns on those.)
 #[test]
 fn the_parser_matches_the_ingest_schema() {
@@ -643,7 +744,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "5cd3051b0bd48bc8af2ec27943963f16c0b86a3121970f75016e107618868271",
+            "df696cacdad2e7fc03337d0c0d65b85aacf8c1cd278857c46ccf065d1950b2c2",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),
@@ -686,6 +787,14 @@ fn the_parser_matches_the_ingest_schema() {
         r#""ref":"a\u009f""#,
         &format!(r#""ref":"{long_ref}""#),
         &format!(r#""item":{{"locator":"{long_locator}"}}"#),
+        r#""captured":"2026-10-01T09:12:00Z""#,
+        r#""captured":"2026-10-01T09:12:00.5Z""#,
+        r#""item":{"ref":"a1b2"},"captured":"2026-10-01T09:12:00Z""#,
+        r#""captured":"2026-10-01T11:12:00+02:00""#,
+        r#""captured":"2026-10-01t09:12:00Z""#,
+        r#""captured":"2026-10-01""#,
+        r#""captured":7"#,
+        r#""item":{"ref":"a1b2","captured":"2026-10-01T09:12:00Z"}"#,
     ];
     let mut lines: Vec<String> = fields
         .iter()
@@ -695,6 +804,7 @@ fn the_parser_matches_the_ingest_schema() {
     lines.extend(
         [
             r#"{"v":1,"feeder":"note","text":"Plain note"}"#,
+            r#"{"v":1,"feeder":"note","text":"Plain note","captured":"2026-10-01T09:12:00Z"}"#,
             r#"{"v":2,"feeder":"note","text":"Plain note"}"#,
             r#"{"v":1,"feeder":"mail","text":"Plain note"}"#,
             r#"{"v":1,"feeder":"note","text":""}"#,
@@ -710,7 +820,7 @@ fn the_parser_matches_the_ingest_schema() {
         rejected += usize::from(parsed.is_err());
         assert_eq!(schema.is_valid(&value), parsed.is_ok(), "{line}");
     }
-    assert_eq!(rejected, 28);
+    assert_eq!(rejected, 34);
 }
 
 /// A refused ref, locator or item names its field the way the copy does, so
@@ -940,7 +1050,8 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     );
     assert_eq!(code(preview), "journal_snapshot_unavailable");
     assert_eq!(journal_files(&previewed.paths), before);
-    // With WAL frames but no -shm, the read-only fallback reads only the main file (immutable=1), so a format bump that lives only in the WAL isn't visible. The open path still folds the WAL in and refuses with the newer-format line.
+    // The probe falls back to the main file alone (immutable=1, #149): it reads the format
+    // there, not the WAL's newer one, and writes nothing beside the journal.
     let before = journal_files(&probed.paths);
     let probe = journal::stored_format(&probed.paths.journal, &probed.key());
     assert_eq!(probe.as_deref(), Ok("3"));
@@ -1016,4 +1127,120 @@ fn a_panic_while_the_snapshot_probe_hook_is_set_clears_it() {
         journal::stored_format(&home.paths.journal, &home.key()).as_deref(),
         Ok("4")
     );
+}
+
+fn git_captured(reference: &str, at: &str) -> String {
+    format!(
+        r#"{{"v":1,"feeder":"git","text":"Backfilled commit {reference}","ref":"{reference}","locator":"site","captured":"{at}"}}"#
+    )
+}
+
+/// BRA-238: a git line's `captured` is its capture time, so `at`, `--since` and expiry use it.
+/// The order stays commit order (M1.2 FAIL-10), so feed-git sends the oldest first. A line
+/// without one is stamped now, as before, and a ref is still its identity: re-sent, with or
+/// without `captured`, it is a dup.
+#[test]
+fn captured_is_the_capture_time() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let input = [
+        git_captured("c2", "2026-09-28T00:00:00Z"),
+        git_captured("c1", "2026-09-30T22:00:00Z"),
+        r#"{"v":1,"feeder":"note","text":"Plain note, fed now","ref":"n1"}"#.into(),
+    ]
+    .join("\n");
+    let results = engine.ingest(input.as_bytes()).unwrap();
+    assert!(
+        matches!(results[..], [Status::Ok(_), Status::Ok(_), Status::Ok(_)]),
+        "{results:?}"
+    );
+    let shown = |engine: &Engine| -> Vec<(String, String)> {
+        let hits = engine.recent(&Query::default()).unwrap();
+        hits.into_iter()
+            .map(|h| (h.reference.unwrap(), h.at))
+            .collect()
+    };
+    let at = |r: &str, at: &str| (r.to_owned(), at.to_owned());
+    assert_eq!(
+        shown(&engine),
+        [
+            at("n1", "2026-10-01T00:00:00Z"),
+            at("c1", "2026-09-30T22:00:00Z"),
+            at("c2", "2026-09-28T00:00:00Z"),
+        ]
+    );
+    let day = Brief {
+        budget: 800,
+        since: Some("1d".into()),
+        ..Brief::default()
+    };
+    let brief = engine.context("", &day).unwrap();
+    assert!(
+        brief.contains("\n- [git c1] Backfilled commit c1"),
+        "{brief}"
+    );
+    assert!(!brief.contains("[git c2]"), "{brief}");
+
+    let again = [
+        git_captured("c1", "2026-09-30T22:00:00Z"),
+        git_captured("c2", "2026-09-29T00:00:00Z"),
+        r#"{"v":1,"feeder":"git","text":"Backfilled commit c1","ref":"c1"}"#.into(),
+    ]
+    .join("\n");
+    let results = engine.ingest(again.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            results[..],
+            [Status::Dup(_), Status::Dup(_), Status::Dup(_)]
+        ),
+        "{results:?}"
+    );
+
+    // c2 expires 30 days after its commit time, not 30 days after it was fed.
+    home.set("2026-10-28T00:00:00Z");
+    assert_eq!(
+        shown(&engine),
+        [
+            at("n1", "2026-10-01T00:00:00Z"),
+            at("c1", "2026-09-30T22:00:00Z")
+        ]
+    );
+}
+
+/// BRA-238: `captured` in the future or already past the 30-day retention, by the engine's
+/// clock, is `field_invalid`, and so is one not in UTC; on a note it is an unknown field.
+/// Nothing of a refused line is stored.
+#[test]
+fn captured_out_of_window_or_off_git_is_rejected() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let refused = |issue| {
+        Status::Rejected(Reject {
+            code: "field_invalid",
+            field: Some(("captured", issue)),
+        })
+    };
+    let note = r#"{"v":1,"feeder":"note","text":"x","captured":"2026-09-30T00:00:00Z"}"#;
+    let input = [
+        git_captured("future", "2026-10-01T00:00:00.000000001Z"),
+        git_captured("now", "2026-10-01T00:00:00Z"),
+        git_captured("expired", "2026-09-01T00:00:00Z"),
+        git_captured("inside", "2026-09-01T00:00:01Z"),
+        git_captured("offset", "2026-09-30T02:00:00+02:00"),
+        note.into(),
+    ]
+    .join("\n");
+    let results = engine.ingest(input.as_bytes()).unwrap();
+    assert_eq!(results[0], refused(Issue::Future));
+    assert!(matches!(results[1], Status::Ok(_)), "{results:?}");
+    assert_eq!(results[2], refused(Issue::Expired));
+    assert!(matches!(results[3], Status::Ok(_)), "{results:?}");
+    assert_eq!(results[4], refused(Issue::Time));
+    assert_eq!(results[5], Status::Rejected(Reject::from("unknown_field")));
+    let stored: Vec<_> = engine.recent(&Query::default()).unwrap();
+    let stored: Vec<_> = stored
+        .iter()
+        .map(|h| h.reference.as_deref().unwrap())
+        .collect();
+    assert_eq!(stored, ["inside", "now"]);
 }

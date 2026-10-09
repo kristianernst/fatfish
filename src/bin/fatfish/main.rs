@@ -63,6 +63,10 @@ fn unknown_line(command: &str) -> String {
     format!("Unknown command: {command}. See fatfish --help")
 }
 
+fn not_available_line(command: &str) -> String {
+    format!("{command} is not available in this version. See fatfish --help")
+}
+
 enum Fail {
     /// A `usage` line, exit 64.
     Usage(String),
@@ -115,6 +119,8 @@ impl Args {
                             "" => format!("Unknown option: {option}. See fatfish --help"),
                             // An unknown command says so, flags or not.
                             _ if unknown(command) => unknown_line(command),
+                            // pause/resume/served have no help page; don't point at one.
+                            c if UNAVAILABLE.contains(&c) => not_available_line(command),
                             _ => format!(
                                 "Unknown option for {command}: {option}. See fatfish {command} --help"
                             ),
@@ -203,9 +209,7 @@ impl Cli {
         }
         if help::command(&command).is_none() {
             return Err(Fail::Usage(match command.as_str() {
-                c if UNAVAILABLE.contains(&c) => {
-                    format!("{command} is not available in this version. See fatfish --help")
-                }
+                c if UNAVAILABLE.contains(&c) => not_available_line(&command),
                 _ => unknown_line(&command),
             }));
         }

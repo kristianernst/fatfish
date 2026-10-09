@@ -1,0 +1,381 @@
+//! `scripts/feed-git.sh` and `scripts/fatfish-smoke.sh` (BRA-189) against the
+//! built `fatfish`, on synthetic git repos made in temp dirs.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const DAY: u64 = 86_400;
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("fatfish-feed-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("synth-repo")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        Self(fs::canonicalize(dir).unwrap())
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.0.join("synth-repo")
+    }
+
+    /// TMPDIR for every command: feed-git's buffer must not outlive it.
+    fn tmp(&self) -> PathBuf {
+        self.0.join("tmp")
+    }
+
+    fn tmp_is_empty(&self) -> bool {
+        fs::read_dir(self.tmp()).unwrap().next().is_none()
+    }
+
+    /// A command with the fatfish home, HOME and git config all inside the temp dir, and git
+    /// never looking for a repo above it.
+    fn command(&self, program: &str, cwd: &Path) -> Command {
+        let bin = Path::new(env!("CARGO_BIN_EXE_fatfish")).parent().unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut command = Command::new(program);
+        command
+            .current_dir(cwd)
+            .env("PATH", path)
+            .env("HOME", &self.0)
+            .env("FATFISH_HOME", self.0.join("home"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", &self.0)
+            .env("TMPDIR", self.tmp())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME");
+        command
+    }
+
+    fn fatfish(&self, args: &[&str]) -> Output {
+        let out = self
+            .command("fatfish", &self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "fatfish {args:?}: {out:?}");
+        out
+    }
+
+    fn feed(&self, cwd: &Path) -> Output {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/feed-git.sh");
+        self.command("sh", cwd).arg(script).output().unwrap()
+    }
+
+    /// Builds the repo with `git fast-import` and returns each mark's commit sha.
+    fn import(&self, stream: &str) -> Vec<String> {
+        let repo = self.repo();
+        let git = |args: &[&str]| {
+            let out = self.command("git", &repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        let mut child = self
+            .command("git", &repo)
+            .args(["fast-import", "--quiet", "--export-marks=../marks"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        git(&["symbolic-ref", "HEAD", "refs/heads/synth"]);
+        let marks = fs::read_to_string(self.0.join("marks")).unwrap();
+        let mut marks: Vec<(u32, String)> = marks
+            .lines()
+            .map(|l| {
+                let (mark, sha) = l.split_once(' ').unwrap();
+                (mark[1..].parse().unwrap(), sha.to_owned())
+            })
+            .collect();
+        marks.sort();
+        marks.into_iter().map(|(_, sha)| sha).collect()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A Unix time in seconds as RFC 3339 UTC, the way search and recent print `at`.
+fn rfc3339(secs: u64) -> String {
+    let at = OffsetDateTime::from_unix_timestamp(secs as i64).unwrap();
+    at.format(&Rfc3339).unwrap()
+}
+
+/// One fast-import commit on `branch`, committed at `at` (Unix seconds, in a +0200 zone so
+/// feed-git has to give it in UTC), after `from` (and merging the rest).
+fn commit(branch: &str, mark: u32, at: u64, message: &str, from: &[u32]) -> String {
+    let mut out = format!(
+        "commit refs/heads/{branch}\nmark :{mark}\n\
+         committer Synthetic <synthetic@example.invalid> {at} +0200\ndata {}\n{message}\n",
+        message.len()
+    );
+    for (i, parent) in from.iter().enumerate() {
+        let kind = if i == 0 { "from" } else { "merge" };
+        out += &format!("{kind} :{parent}\n");
+    }
+    out
+}
+
+fn statuses(out: &Output) -> Vec<String> {
+    String::from_utf8(out.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["status"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn feed_git_stores_recent_commits_once_and_serves_them() {
+    let dir = Dir::new("store");
+    let body = "Add release checklist\n\nA \"quoted\" word, a back\\slash and a\ttab.";
+    let ago = |days: u64| now() - days * DAY;
+    let times = [ago(40), ago(3), ago(2) + 60, ago(2)];
+    let shas = dir.import(
+        &[
+            commit("synth", 1, times[0], "Old commit outside the window", &[]),
+            commit("synth", 2, times[1], body, &[1]),
+            commit(
+                "side",
+                3,
+                times[2],
+                "Fix flaky clock test: use a manual clock",
+                &[2],
+            ),
+            commit("synth", 4, times[3], "Rename the snippet helper", &[2]),
+            commit("synth", 5, ago(1), "Merge branch 'side'", &[4, 3]),
+        ]
+        .concat(),
+    );
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert!(fed.status.success(), "{fed:?}");
+    assert_eq!(statuses(&fed), ["ok"; 3]);
+
+    // Newest commit first, each at its own commit time (BRA-238).
+    let recent = dir.fatfish(&["recent", "--feeder", "git", "--snippet-bytes", "2000"]);
+    let stored: Vec<(String, String, String, String)> = String::from_utf8(recent.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            let s = |k: &str| v[k].as_str().unwrap().to_owned();
+            (s("ref"), s("locator"), s("at"), s("snippet"))
+        })
+        .collect();
+    let want: Vec<_> = [
+        (2, "Fix flaky clock test: use a manual clock".to_owned()),
+        (3, "Rename the snippet helper".into()),
+        (1, body.replace('\t', " ")),
+    ]
+    .into_iter()
+    .map(|(i, text)| {
+        (
+            shas[i].clone(),
+            "synth-repo".into(),
+            rfc3339(times[i]),
+            text,
+        )
+    })
+    .collect();
+    assert_eq!(stored, want);
+
+    let again = dir.feed(&dir.repo());
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(statuses(&again), ["dup"; 3]);
+    assert!(dir.tmp_is_empty());
+
+    let context = dir.fatfish(&["context", "flaky", "clock", "test"]);
+    let context = String::from_utf8(context.stdout).unwrap();
+    let bullet = format!(
+        "\n- [git {}] Fix flaky clock test: use a manual clock\n",
+        &shas[2][..7]
+    );
+    assert!(context.contains(&bullet), "{context}");
+
+    let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(status["sources"][0]["id"], "git");
+    // The newest commit is 2 days old: git is idle, not live (BRA-238).
+    assert_eq!(status["sources"][0]["state"], "idle");
+    assert_eq!(status["sources"][0]["detail"], "1 repo");
+    assert_eq!(status["continuity"], "healthy");
+}
+
+/// BRA-238: a backfill keeps commit times, so `context --since 1d` shows the last day's
+/// work only, not all 30 days fed just now.
+#[test]
+fn context_since_1d_leaves_out_older_backfilled_commits() {
+    let dir = Dir::new("since");
+    let shas = dir.import(
+        &[
+            commit(
+                "synth",
+                1,
+                now() - 3 * DAY,
+                "Draft the release checklist",
+                &[],
+            ),
+            commit("synth", 2, now() - 3600, "Tag the release candidate", &[1]),
+        ]
+        .concat(),
+    );
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert_eq!(statuses(&fed), ["ok"; 2]);
+    let context = dir.fatfish(&["context", "--since", "1d"]);
+    let context = String::from_utf8(context.stdout).unwrap();
+    let bullet = format!("\n- [git {}] Tag the release candidate\n", &shas[1][..7]);
+    assert!(context.contains(&bullet), "{context}");
+    assert!(!context.contains(&shas[0][..7]), "{context}");
+    let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(status["sources"][0]["state"], "live");
+}
+
+#[test]
+fn feed_git_splits_more_than_500_commits_across_ingest_calls() {
+    let dir = Dir::new("split");
+    let at = now() - DAY;
+    let stream: String = (1..=501)
+        .map(|n| {
+            let from: &[u32] = if n == 1 { &[] } else { &[n - 1] };
+            commit("synth", n, at, &format!("Synthetic commit {n}"), from)
+        })
+        .collect();
+    dir.import(&stream);
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert!(fed.status.success(), "{fed:?}");
+    assert_eq!(statuses(&fed), vec!["ok"; 501]);
+}
+
+/// A `git log` that dies partway (here: after a whole first commit and part of the second)
+/// fails feed-git with git's code and stores nothing, not even the whole first commit; the
+/// buffer is removed.
+#[test]
+fn feed_git_stores_nothing_when_git_log_fails() {
+    let dir = Dir::new("logfail");
+    let day = now() - DAY;
+    dir.import(
+        &[
+            commit("synth", 1, day, "Synthetic commit sent whole", &[]),
+            commit(
+                "synth",
+                2,
+                day + 1,
+                "Synthetic commit git log dies in",
+                &[1],
+            ),
+        ]
+        .concat(),
+    );
+    dir.fatfish(&["init"]);
+    let real = dir
+        .command("sh", &dir.0)
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let fake = dir.0.join("fake-bin");
+    fs::create_dir(&fake).unwrap();
+    fs::write(
+        fake.join("git"),
+        format!(
+            "#!/bin/sh\n\
+             # git, except that log prints all but its last 10 bytes and fails.\n\
+             case \" $* \" in\n\
+             *\" log \"*)\n  \"{real}\" \"$@\" >\"$TMPDIR/full-log\"\n  \
+             size=$(wc -c <\"$TMPDIR/full-log\")\n  \
+             dd if=\"$TMPDIR/full-log\" bs=1 count=$((size - 10)) 2>/dev/null\n  \
+             rm -f \"$TMPDIR/full-log\"\n  exit 128 ;;\n\
+             esac\n\
+             exec \"{real}\" \"$@\"\n",
+            real = real.trim()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(fake.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/feed-git.sh");
+    let mut feed = dir.command("sh", &dir.repo());
+    let path = feed
+        .get_envs()
+        .find(|(k, _)| *k == "PATH")
+        .unwrap()
+        .1
+        .unwrap();
+    let path = format!("{}:{}", fake.display(), path.to_str().unwrap());
+    let fed = feed.env("PATH", path).arg(script).output().unwrap();
+    assert_eq!(fed.status.code(), Some(128), "{fed:?}");
+    assert!(fed.stdout.is_empty(), "{fed:?}");
+    let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(status["sources"][0]["state"], "not_connected");
+    assert!(dir.tmp_is_empty());
+}
+
+/// Control characters in the repo folder's name are dropped from the locator, so the line
+/// is still valid JSON and the commit is stored.
+#[test]
+fn feed_git_strips_control_characters_from_the_folder_name() {
+    let dir = Dir::new("ctlname");
+    let shas = dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
+    let odd = dir.0.join("synth\u{7}\trepo");
+    fs::rename(dir.repo(), &odd).unwrap();
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&odd);
+    assert!(fed.status.success(), "{fed:?}");
+    assert_eq!(statuses(&fed), ["ok"]);
+    let recent = dir.fatfish(&["recent", "--feeder", "git"]);
+    let hit: Value = serde_json::from_slice(&recent.stdout).unwrap();
+    assert_eq!(
+        (&hit["ref"], &hit["locator"]),
+        (&shas[0].as_str().into(), &"synthrepo".into())
+    );
+}
+
+#[test]
+fn feed_git_outside_a_repo_fails_and_stores_nothing() {
+    let dir = Dir::new("norepo");
+    dir.fatfish(&["init"]);
+    let fed = dir.feed(&dir.repo());
+    assert!(!fed.status.success(), "{fed:?}");
+    assert!(fed.stdout.is_empty(), "{fed:?}");
+    let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(status["sources"][0]["state"], "not_connected");
+}
+
+#[test]
+fn smoke_script_passes() {
+    let dir = Dir::new("smoke");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fatfish-smoke.sh");
+    let out = dir.command("sh", &dir.0).arg(script).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"fatfish smoke: PASS\n");
+}

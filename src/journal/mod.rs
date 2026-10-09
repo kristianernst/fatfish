@@ -45,6 +45,8 @@ use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 const PRE_UPGRADE_COPY_DAYS: i64 = 7;
+/// How long text and its observation stay: from the capture time, `expires_at_utc`.
+pub const TEXT_RETENTION_DAYS: i64 = 30;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
 const MAX_PENDING_GAPS: usize = 32;
@@ -72,8 +74,13 @@ pub struct Journal {
     /// Whether a pre-upgrade copy was there when this handle took the writer lock, then at its
     /// last `pre_upgrade_copy_dropped`.
     copy_seen: bool,
+    /// Inside `begin_batch`..`commit_batch`: items commit as savepoints.
+    batch: bool,
     #[cfg(test)]
     fault: Option<Fault>,
+    /// Test hook: a bare ROLLBACK at the nth hit of this fault point.
+    #[cfg(test)]
+    rollback: Option<(&'static str, u32)>,
 }
 
 impl Journal {
@@ -268,8 +275,11 @@ impl Journal {
             write_failed: 0,
             clock,
             copy_seen: false,
+            batch: false,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            rollback: None,
         }
     }
 
@@ -368,6 +378,11 @@ impl Journal {
             point,
             crash: false,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_sqlite_rollback(&mut self, point: &'static str, hit: u32) {
+        self.rollback = Some((point, hit));
     }
 
     pub fn approved_policy(&self) -> Result<String, String> {

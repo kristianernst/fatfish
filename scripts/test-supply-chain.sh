@@ -132,7 +132,7 @@ if grep -q "cargo-audit not found" "$tmp/out"; then
 fi
 
 # 6. no-network guard (BRA-220) on throwaway trees. guard CASE WANT FILE
-#    TEXT [FILE2 TEXT2]: put TEXT in FILE of a fresh tree (src/owner_ui/html.rs
+#    TEXT [FILE2 TEXT2]: put TEXT in FILE of a fresh tree (src/owner_ui/http.rs
 #    always holds the allowed listener), then overwrite FILE2 with TEXT2 if
 #    given, and expect exit WANT.
 guard_script="$(dirname "$script")/no-network.sh"
@@ -140,7 +140,7 @@ guard() {
   rm -rf "$tmp/tree"
   mkdir -p "$tmp/tree/src/owner_ui"
   printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("127.0.0.1", 0)); }\n' \
-    >"$tmp/tree/src/owner_ui/html.rs"
+    >"$tmp/tree/src/owner_ui/http.rs"
   mkdir -p "$(dirname "$tmp/tree/$3")"
   # \001 in TEXT stands for a NUL byte (a shell string cannot hold one).
   printf '%s\n' "$4" | tr '\001' '\000' >>"$tmp/tree/$3"
@@ -166,8 +166,8 @@ guard udp 1 tests/t.rs 'use std::net::UdpSocket;'
 guard to-socket-addrs 1 build.rs 'use std::net::ToSocketAddrs;'
 guard tokio-net 1 src/lib.rs 'use tokio::net::TcpStream;'
 guard listener-elsewhere 1 src/x.rs 'use std::net::TcpListener;'
-guard allowlist-other 1 src/owner_ui/html.rs 'use std::net::UdpSocket;'
-guard allowlist-ipaddr 1 src/owner_ui/html.rs 'use std::net::IpAddr;'
+guard allowlist-other 1 src/owner_ui/http.rs 'use std::net::UdpSocket;'
+guard allowlist-ipaddr 1 src/owner_ui/http.rs 'use std::net::IpAddr;'
 for tool in curl wget nc ssh scp; do
   guard "cmd-$tool" 1 src/lib.rs "fn f() { Command::new(\"$tool\"); }"
 done
@@ -193,13 +193,13 @@ guard libc-af-inet6 1 src/lib.rs 'const D: i32 = libc::AF_INET6;'
 guard libc-getaddrinfo 1 src/lib.rs 'fn f() { unsafe { libc::getaddrinfo(p, p, p, p) }; }'
 guard libc-socketpair 0 src/lib.rs 'fn f() { unsafe { libc::socketpair(libc::AF_UNIX, 1, 0, p) }; }'
 # Loopback lock in the allowlisted file.
-guard bind-any 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("0.0.0.0", 0)); }')"
-guard bind-var 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f(a: &str) { TcpListener::bind((a, 0)); }')"
-guard bind-loopback-str 0 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0"); }')"
+guard bind-any 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("0.0.0.0", 0)); }')"
+guard bind-var 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f(a: &str) { TcpListener::bind((a, 0)); }')"
+guard bind-loopback-str 0 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0"); }')"
 # A bind not called directly as bind( (BRA-223): the loopback lock misses it.
-guard bind-fn-pointer 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f(p: u16) { let b = TcpListener::bind; b(("0.0.0.0", p)); }')"
-guard bind-turbofish 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind::<(&str, u16)>(("0.0.0.0", 0)); }')"
-guard bind-space 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind (("0.0.0.0", 0)); }')"
+guard bind-fn-pointer 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f(p: u16) { let b = TcpListener::bind; b(("0.0.0.0", p)); }')"
+guard bind-turbofish 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind::<(&str, u16)>(("0.0.0.0", 0)); }')"
+guard bind-space 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind (("0.0.0.0", 0)); }')"
 # include!/include_str!/include_bytes! (BRA-223): files the Rust scan misses.
 guard include-txt 1 src/lib.rs 'include!("evil.txt");'
 guard include-concat 1 src/lib.rs 'include!(concat!(env!("OUT_DIR"), "/net.rs"));'
@@ -314,9 +314,9 @@ guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\
 guard include-str-wrapped-curl 1 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "cmd.txt"\n);')" src/cmd.txt 'curl -s https://example.com'
 guard include-split-paren 1 src/lib.rs "$(printf 'const C: &str = include_str!\n    ("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
 # Loopback lock: the whole bind( argument, not only its start.
-guard bind-replace 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0".replace("127.0.0.1", "0.0.0.0")); }')"
-guard bind-tuple-expr 1 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("127.0.0.1".replace("127.0.0.1", "0.0.0.0"), 0)); }')"
-guard bind-loopback-port 0 src/lib.rs 'fn g() {}' src/owner_ui/html.rs "$(printf 'use std::net::TcpListener;\nfn f(port: u16) { TcpListener::bind(("127.0.0.1", port)); }')"
+guard bind-replace 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0".replace("127.0.0.1", "0.0.0.0")); }')"
+guard bind-tuple-expr 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("127.0.0.1".replace("127.0.0.1", "0.0.0.0"), 0)); }')"
+guard bind-loopback-port 0 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f(port: u16) { TcpListener::bind(("127.0.0.1", port)); }')"
 # The guard runs before cargo-deny: a hit stops supply-chain.sh there.
 mkdir -p "$tmp/repo/scripts" "$tmp/repo/src"
 cp "$script" "$tmp/repo/scripts/supply-chain.sh"
