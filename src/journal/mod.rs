@@ -54,6 +54,7 @@ const GAP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1
 const SCHEMA: &str = include_str!("../../contracts/m12/001_journal.sql");
 const EXTENSION: &str = include_str!("maintenance.sql");
 const MIGRATE_3: &str = include_str!("migrate_3.sql");
+const MIGRATE_4: &str = include_str!("migrate_4.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
 
 pub struct Journal {
@@ -694,8 +695,8 @@ fn transaction<T>(db: &Connection, body: impl FnOnce() -> Result<T, String>) -> 
 type Step = fn(&Connection) -> Result<(), String>;
 /// Ordered schema steps: (stored format, step to the next format). Together with
 /// CURRENT_FORMAT this is the only list of formats a build opens.
-const SCHEMA_STEPS: &[(&str, Step)] = &[("2", migrate_3)];
-const CURRENT_FORMAT: &str = "3";
+const SCHEMA_STEPS: &[(&str, Step)] = &[("2", migrate_3), ("3", migrate_4)];
+const CURRENT_FORMAT: &str = "4";
 
 fn supported_format(version: &Cell) -> bool {
     let at = |format: &str| *version == Cell::Text(format.into());
@@ -1132,9 +1133,18 @@ fn create_durably(to: &Path, from: Option<&Path>) -> std::io::Result<()> {
 
 /// Rebuilding `sources` needs foreign keys off; it is a no-op inside a transaction.
 fn migrate_3(db: &Connection) -> Result<(), String> {
+    migrate_step(db, MIGRATE_3)
+}
+
+/// Format 3 -> 4. Same transaction boundary as `migrate_3`: a failure rolls back to format 3.
+fn migrate_4(db: &Connection) -> Result<(), String> {
+    migrate_step(db, MIGRATE_4)
+}
+
+fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
     db.execute("PRAGMA foreign_keys=OFF", &[])?;
     let migrated = transaction(db, || {
-        execute_script(db, MIGRATE_3)?;
+        execute_script(db, sql)?;
         if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
             Ok(())
         } else {

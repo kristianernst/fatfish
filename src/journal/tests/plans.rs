@@ -1,4 +1,6 @@
-use super::read::{ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, RECENT_SQL, SEARCH_SQL};
+use super::read::{
+    ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, RECENT_SINCE_SQL, RECENT_SQL, SEARCH_SQL,
+};
 use super::*;
 
 /// Loop rows of EXPLAIN QUERY PLAN as (alias, detail), outermost first. A subquery's loops
@@ -16,6 +18,20 @@ fn joins(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<(String, Str
         .into_iter()
         .filter(|(parent, _, _)| *parent == 0)
         .map(|(_, alias, detail)| (alias, detail))
+        .collect()
+}
+
+/// Every EXPLAIN QUERY PLAN detail line, including `USE TEMP B-TREE`.
+fn details(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<String> {
+    journal
+        .db
+        .query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+        .unwrap()
+        .iter()
+        .filter_map(|row| match row.last() {
+            Some(Cell::Text(detail)) => Some(detail.clone()),
+            _ => None,
+        })
         .collect()
 }
 
@@ -245,9 +261,15 @@ fn search_join_order_holds_whatever_the_statistics() {
     }
 }
 
-/// The workspace's observations drive, by workspace and since; expiry is a keyed lookup and
-/// the feeder filter's json_each is the only other loop.
+/// The workspace's observations drive; expiry is a keyed lookup and the feeder filter's
+/// json_each is the only other loop. Unset `since` walks commit order. A set `since` ranges
+/// the wall index and sorts that window.
 fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
+    let sql = if since.is_empty() {
+        RECENT_SQL
+    } else {
+        RECENT_SINCE_SQL
+    };
     let params = [
         Param::Text("personal"),
         Param::Integer(20),
@@ -255,7 +277,7 @@ fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
         Param::Text(since),
         Param::Text(feeders),
     ];
-    let plan = joins(journal, RECENT_SQL, &params);
+    let plan = joins(journal, sql, &params);
     let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
     assert_eq!(aliases, ["o", "e"], "{plan:?}");
     let (_, detail) = &plan[0];
@@ -266,12 +288,35 @@ fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
         keys(&plan[1].1).contains(&"observation_id".into()),
         "{plan:?}"
     );
-    let all = loops(journal, RECENT_SQL, &params);
+    let all = loops(journal, sql, &params);
     let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
     assert!(
         extra.iter().all(|(alias, _)| alias == "json_each"),
         "{all:?}"
     );
+    let details = details(journal, sql, &params);
+    if since.is_empty() {
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("USING INDEX observations_by_workspace_sequence")),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().all(|d| !d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
+    } else {
+        assert!(
+            detail.contains("USING INDEX observations_by_scope_time")
+                && detail.contains("wall_start_utc"),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
+    }
 }
 
 #[test]
@@ -282,6 +327,11 @@ fn recent_is_driven_by_the_workspace_whatever_the_statistics() {
             "observations",
             "observations_by_scope_time",
             "1000000 1000000 1000000 1",
+        ),
+        (
+            "observations",
+            "observations_by_workspace_sequence",
+            "1000000 1000000 1",
         ),
         ("observation_expiry", "metadata_by_expiry", "10 10"),
         (
@@ -302,8 +352,8 @@ fn recent_is_driven_by_the_workspace_whatever_the_statistics() {
     }
 }
 
-/// One source's rows drive, by an index on its source; expiry is a keyed lookup and nothing
-/// else is read.
+/// One source's rows drive, by observations_by_source_locator; expiry is a keyed lookup and
+/// nothing else is read.
 fn assert_activity_plan(journal: &Journal) {
     let params = [
         Param::Text("git"),
@@ -315,6 +365,10 @@ fn assert_activity_plan(journal: &Journal) {
     assert_eq!(aliases, ["o", "e"], "{plan:?}");
     let (_, detail) = &plan[0];
     assert!(detail.starts_with("SEARCH"), "{plan:?}");
+    assert!(
+        detail.contains("USING COVERING INDEX observations_by_source_locator"),
+        "{plan:?}"
+    );
     assert!(keys(detail).contains(&"source_id".into()), "{plan:?}");
     inner_loops_are_keyed(&plan);
     assert!(
@@ -334,6 +388,11 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
         ),
         (
             "observations",
+            "observations_by_source_locator",
+            "1000000 1000000 1000000 1000000 1000000 1",
+        ),
+        (
+            "observations",
             "observations_by_scope_time",
             "1000000 2 1 1",
         ),
@@ -345,6 +404,11 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
             "observations",
             "observations_by_source_time",
             "1000000 1000000 1",
+        ),
+        (
+            "observations",
+            "observations_by_source_locator",
+            "1000000 1000000 1000000 1000000 1000000 1",
         ),
         ("observation_expiry", "metadata_by_expiry", "10 1"),
     ];

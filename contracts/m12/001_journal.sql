@@ -61,6 +61,8 @@ CREATE TABLE observations (
   monotonic_end_ns INTEGER NOT NULL CHECK(monotonic_end_ns>=monotonic_start_ns),
   clock_domain_id TEXT NOT NULL,
   envelope_json TEXT NOT NULL CHECK(json_valid(envelope_json)),
+  -- Same value as json_extract(envelope_json,'$.item.locator'); NULL when the item has none.
+  locator TEXT,
   FOREIGN KEY(source_id,workspace_id) REFERENCES sources(source_id,workspace_id),
   UNIQUE(observation_id,workspace_id),
   UNIQUE(device_id,device_sequence),
@@ -131,7 +133,9 @@ CREATE VIRTUAL TABLE text_search USING fts5(
 INSERT INTO text_search(text_search,rank) VALUES('secure-delete',1);
 
 CREATE INDEX observations_by_scope_time ON observations(workspace_id,wall_start_utc,device_sequence);
+CREATE INDEX observations_by_workspace_sequence ON observations(workspace_id,device_sequence);
 CREATE INDEX observations_by_source_time ON observations(source_id,wall_start_utc);
+CREATE INDEX observations_by_source_locator ON observations(source_id,workspace_id,locator,wall_start_utc,observation_id);
 CREATE INDEX payload_refs_by_expiry ON observation_payloads(expires_at_utc);
 CREATE INDEX payload_refs_by_payload ON observation_payloads(payload_id);
 -- M1 one-text+one-image validator. Identity is representation_id; drop this index to admit more than one per modality.

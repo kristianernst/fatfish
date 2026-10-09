@@ -1,4 +1,4 @@
--- Executable additions to the frozen illustrative layout. First journal format.
+-- Executable additions to the frozen illustrative layout. New stores land on format 4.
 CREATE TABLE observation_expiry (
     observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE,
     expires_at_utc TEXT NOT NULL
@@ -9,4 +9,4 @@ CREATE TABLE journal_maintenance (
     cleanup_pending INTEGER NOT NULL CHECK(cleanup_pending IN (0,1))
 ) STRICT;
 INSERT INTO journal_maintenance VALUES(1,0);
-UPDATE schema_meta SET value='3' WHERE key='schema_version';
+UPDATE schema_meta SET value='4' WHERE key='schema_version';

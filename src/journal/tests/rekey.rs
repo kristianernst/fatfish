@@ -392,7 +392,7 @@ fn main_passphrase_fixture_upgrades_key_then_schema_and_restores() {
     );
     let j = f.reopen();
     assert!(!j.db.legacy_key());
-    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text(CURRENT_FORMAT.into()));
     assert_eq!(
         (count(&j, "observations"), count(&j, "text_search")),
         (1, 1)
@@ -523,12 +523,12 @@ fn a_failed_restamp_after_the_upgrade_is_retried_on_the_next_open() {
         .unwrap();
     drop(db);
     let written = fs::metadata(copy(&f)).unwrap().modified().unwrap();
-    // The store reaches format 3; only the restamp fails. That is no failed migration.
+    // The store reaches format 4; only the restamp fails. That is no failed migration.
     FAIL_RESTAMP.set(true);
     let opened = open_on(&f, 10);
     FAIL_RESTAMP.set(false);
     let mut j = opened.unwrap();
-    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text(CURRENT_FORMAT.into()));
     assert!(marker.exists());
     assert_eq!(fs::metadata(copy(&f)).unwrap().modified().unwrap(), written);
     // The marker keeps the copy past its window until the restamp lands.
@@ -582,14 +582,14 @@ fn a_failed_marker_unlink_after_the_upgrade_is_retried_on_the_next_open() {
     let opened = open_on(&f, 10);
     FAIL_UNLINK.set(false);
     let j = opened.unwrap();
-    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text(CURRENT_FORMAT.into()));
     assert!(marker.exists());
     assert_eq!(MARKER_SYNCS.get(), syncs);
     assert!(j.inspect(&workspace()).unwrap().upgrade_marker_stuck);
     drop(j);
     // The next open verifies again and retries the unlink; the copy is never re-copied.
     let mut j = open_on(&f, 11).unwrap();
-    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text(CURRENT_FORMAT.into()));
     assert!(!marker.exists());
     assert!(!j.inspect(&workspace()).unwrap().upgrade_marker_stuck);
     assert_eq!(MARKER_SYNCS.get(), syncs + 1);
@@ -808,7 +808,7 @@ fn pre_upgrade_copy_includes_rows_only_in_the_wal() {
         assert_eq!(wal_row(&f.directory.join("journal.db")), None, "raw={raw}");
         let j = f.reopen();
         assert_eq!(wal_row(&copy(&f)), Some(Cell::Integer(1)), "raw={raw}");
-        assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+        assert_eq!(scalar(&j.db, VERSION), Cell::Text(CURRENT_FORMAT.into()));
         assert_eq!(
             scalar(&j.db, "SELECT count(*) FROM filler WHERE b=x'7761'"),
             Cell::Integer(1)
@@ -877,7 +877,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     f.create()
         .db
         .execute(
-            "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
+            "UPDATE schema_meta SET value='5' WHERE key='schema_version'",
             &[],
         )
         .unwrap();
@@ -894,9 +894,9 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     assert_eq!(snapshot(&f.directory), before);
     assert_eq!(
         newer_format_line(&stored).as_deref(),
-        Some("Journal format 4 is newer than this build. Upgrade fatfish")
+        Some("Journal format 5 is newer than this build. Upgrade fatfish")
     );
-    for other in ["3", "2", "04", "+4", "", "x"] {
+    for other in ["4", "3", "2", "04", "+4", "", "x"] {
         assert_eq!(newer_format_line(other), None, "{other}");
     }
     for code in ["rekey_failed", "journal_pre_upgrade_copy_not_removed"] {
@@ -911,13 +911,13 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
 /// `recover` (`fatfish init`) checks the format read-only first: a newer store with WAL
 /// frames is refused and `journal.db`, `-wal` and `-shm` stay byte-identical. With its index
 /// the format is read through the WAL (here it lives only there); without one, from the main
-/// file (here format 4 is checkpointed, and later frames follow).
+/// file (here format 5 is checkpointed, and later frames follow).
 #[test]
 fn recover_refuses_a_newer_format_before_any_wal_write() {
     for index in [true, false] {
         let live = Fixture::new();
         let j = live.create();
-        let newer = "UPDATE schema_meta SET value='4' WHERE key='schema_version'";
+        let newer = "UPDATE schema_meta SET value='5' WHERE key='schema_version'";
         j.db.execute(newer, &[]).unwrap();
         if !index {
             assert!(checkpoint(&j.db).unwrap());
@@ -1166,7 +1166,7 @@ fn expired_rows_never_reach_the_copy() {
     assert_eq!(copy_rows(&f), NONE);
     // Nothing is due when the retry opens the same day, so its fresh copy is the same store.
     let j = open_on(&f, 0).unwrap();
-    assert_eq!(scalar(&j.db, VERSION), Cell::Text("3".into()));
+    assert_eq!(scalar(&j.db, VERSION), Cell::Text(CURRENT_FORMAT.into()));
     assert_eq!(count(&j, "observations"), 0);
     assert_eq!(fs::read(copy(&f)).unwrap(), copied);
 }

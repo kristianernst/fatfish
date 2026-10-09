@@ -201,7 +201,7 @@ each other:
 | Counter | Owner | Meaning | Effect of a change |
 |---|---|---|---|
 | `policy_epoch`, `source_epoch`, `session_epoch` | policy authority | live capture authority generation | invalidates tickets and in-flight submissions; no data migration |
-| `schema_version` | journal writer | on-disk structure (stored format 3 = contract v2; format 2 upgrades on open) | requires a tested migration path; never changes authority |
+| `schema_version` | journal writer | on-disk structure (stored format 4; formats 2 and 3 upgrade on open) | requires a tested migration path; never changes authority |
 | key generation | key lifecycle (SP-03) | which key opens the store (raw-key form; a legacy passphrase-form store is rekeyed once on open and verified before the open succeeds) | wrong or missing key is a hard stop: no plaintext fallback, no reset |
 
 A capture-policy epoch bump is never written as a schema version or a key rotation, and a
@@ -293,7 +293,7 @@ old key form and format.
   upgrade, expiry, source registration or unpause. It reads the format read-only first, so a
   newer store is refused before any recovery or checkpoint, its files byte for byte, unless
   the newer format is only in WAL frames with no `-shm`: then recovery merges the WAL and
-  removes `-wal` and `-shm` before it refuses. Nothing is lost (format 4, the rows and
+  removes `-wal` and `-shm` before it refuses. Nothing is lost (format 5, the rows and
   integrity survive), but the files change. Any writer's open recovers it too.
   Deletion is an unlink followed by a directory fsync, not a secure erase (the same as the
   WAL).
@@ -303,7 +303,10 @@ old key form and format.
 A format-2 journal that fails to migrate (for example a pre-existing orphan row caught by
 `foreign_key_check`) reports the generic `journal_migration_failed` (exit 2). The migration
 is one transaction, so the store stays at format 2 row-for-row, but its key form may already
-be upgraded. Restore: with no fatfish process running, move `journal.db` (and any
+be upgraded. A format-3 journal that fails the format-4 step stays at format 3 in that same
+one transaction: the locator column and the new indexes are not left half-applied. A build
+from before this step refuses a format-4 store (`journal_schema_version_blocked`) and does
+not read or rewrite it. To open that store with the older build, restore the pre-upgrade copy: with no fatfish process running, move `journal.db` (and any
 `journal.db-wal` and `journal.db-shm`) **outside** the journal directory, then rename
 `journal.pre-upgrade.db` to `journal.db`. Do not leave them in a subfolder of the journal
 directory: any directory entry there that is not a plain file makes the next open refuse
