@@ -702,7 +702,7 @@ fn init_refuses_a_newer_journal_before_recovering_it() {
     let path = home.paths.journal.join("journal.db");
     let db = cipher.open(&path, &home.key(), false).unwrap();
     db.execute(
-        "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
+        "UPDATE schema_meta SET value='5' WHERE key='schema_version'",
         &[],
     )
     .unwrap();
@@ -721,7 +721,7 @@ fn init_refuses_a_newer_journal_before_recovering_it() {
         refused.map(|e| (e.code, e.newer_format)),
         Some((
             "journal_schema_version_blocked",
-            Some("Journal format 4 is newer than this build. Upgrade fatfish".into())
+            Some("Journal format 5 is newer than this build. Upgrade fatfish".into())
         ))
     );
     assert_eq!(files(&home), before);

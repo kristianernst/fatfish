@@ -152,7 +152,7 @@ impl Journal {
         let serialized =
             Zeroizing::new(serde_json::to_string(&envelope.0).map_err(|_| CommitError::Storage)?);
         self.db.execute(
-            "INSERT INTO observations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            "INSERT INTO observations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,json_extract(?16,'$.item.locator'))",
             &[
                 Param::Text(&observation),
                 Param::Text(submission.workspace.as_str()),

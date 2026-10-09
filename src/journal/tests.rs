@@ -218,7 +218,7 @@ fn a_journal_under_a_symlinked_parent_creates_opens_and_reopens() {
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     drop(journal);
     let key = fixture.key.as_ref();
-    assert_eq!(stored_format(&fixture.directory, key).as_deref(), Ok("3"));
+    assert_eq!(stored_format(&fixture.directory, key).as_deref(), Ok("4"));
     let path = fixture.directory.join("journal.db");
     assert!(fixture.cipher.open(&path, key, true).is_ok());
 }
@@ -943,7 +943,7 @@ fn newer_or_interrupted_schema_blocks_without_reinterpretation() {
     let j = f.create();
     let result: Result<(), String> = transaction(&j.db, || {
         j.db.execute("CREATE TABLE interrupted (id INTEGER)", &[])?;
-        j.db.execute("UPDATE schema_meta SET value='4'", &[])?;
+        j.db.execute("UPDATE schema_meta SET value='5'", &[])?;
         Err("injected_migration_failure".into())
     });
     assert!(result.is_err());
@@ -963,7 +963,7 @@ fn newer_or_interrupted_schema_blocks_without_reinterpretation() {
             &[]
         )
         .unwrap(),
-        Cell::Text("3".into())
+        Cell::Text("4".into())
     );
 }
 

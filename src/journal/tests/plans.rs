@@ -19,6 +19,20 @@ fn joins(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<(String, Str
         .collect()
 }
 
+/// Every EXPLAIN QUERY PLAN detail line, including `USE TEMP B-TREE`.
+fn details(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<String> {
+    journal
+        .db
+        .query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+        .unwrap()
+        .iter()
+        .filter_map(|row| match row.last() {
+            Some(Cell::Text(detail)) => Some(detail.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// SCAN and SEARCH rows as (parent, alias, detail).
 fn plan_rows(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<(i64, String, String)> {
     let rows = journal
@@ -272,6 +286,17 @@ fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
         extra.iter().all(|(alias, _)| alias == "json_each"),
         "{all:?}"
     );
+    let details = details(journal, RECENT_SQL, &params);
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("USING INDEX observations_by_workspace_sequence")),
+        "{details:?}"
+    );
+    assert!(
+        details.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "{details:?}"
+    );
 }
 
 #[test]
@@ -282,6 +307,11 @@ fn recent_is_driven_by_the_workspace_whatever_the_statistics() {
             "observations",
             "observations_by_scope_time",
             "1000000 1000000 1000000 1",
+        ),
+        (
+            "observations",
+            "observations_by_workspace_sequence",
+            "1000000 1000000 1",
         ),
         ("observation_expiry", "metadata_by_expiry", "10 10"),
         (
@@ -302,8 +332,8 @@ fn recent_is_driven_by_the_workspace_whatever_the_statistics() {
     }
 }
 
-/// One source's rows drive, by an index on its source; expiry is a keyed lookup and nothing
-/// else is read.
+/// One source's rows drive, by observations_by_source_locator; expiry is a keyed lookup and
+/// nothing else is read.
 fn assert_activity_plan(journal: &Journal) {
     let params = [
         Param::Text("git"),
@@ -315,6 +345,10 @@ fn assert_activity_plan(journal: &Journal) {
     assert_eq!(aliases, ["o", "e"], "{plan:?}");
     let (_, detail) = &plan[0];
     assert!(detail.starts_with("SEARCH"), "{plan:?}");
+    assert!(
+        detail.contains("USING INDEX observations_by_source_locator"),
+        "{plan:?}"
+    );
     assert!(keys(detail).contains(&"source_id".into()), "{plan:?}");
     inner_loops_are_keyed(&plan);
     assert!(
@@ -334,6 +368,11 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
         ),
         (
             "observations",
+            "observations_by_source_locator",
+            "1000000 1000000 1000000 1",
+        ),
+        (
+            "observations",
             "observations_by_scope_time",
             "1000000 2 1 1",
         ),
@@ -345,6 +384,11 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
             "observations",
             "observations_by_source_time",
             "1000000 1000000 1",
+        ),
+        (
+            "observations",
+            "observations_by_source_locator",
+            "1000000 1000000 1000000 1",
         ),
         ("observation_expiry", "metadata_by_expiry", "10 1"),
     ];

@@ -279,7 +279,7 @@
     },
     "item": {
       "type": "object",
-      "description": "Agent sources only, display only, never indexed: the feeder's ref and the repo basename. The writer enforces the caps in UTF-8 bytes.",
+      "description": "Agent sources only, display only: the feeder's ref and the repo basename. Format 4 also copies locator onto the observation row. The writer enforces the caps in UTF-8 bytes.",
       "additionalProperties": false,
       "minProperties": 1,
       "properties": {

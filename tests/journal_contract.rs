@@ -164,7 +164,7 @@ INSERT INTO sources VALUES('s1','personal','native','{{}}');
 INSERT INTO observations VALUES(
   'o1','personal','s1','d1',{seq},'b1','sub1',4,7,2,
   '2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.180Z',1000000000,1080000000,'b1',
-  '{env}');
+  '{env}',NULL);
 "
     )
 }
@@ -313,7 +313,7 @@ INSERT INTO payloads VALUES('p-text','other','text','native-ax/1','approved-text
 INSERT INTO observations VALUES(
   'o1','personal','s1','d1',1,'b1','sub1',4,7,2,
   '2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.180Z',1000000000,1080000000,'b1',
-  '{env}');
+  '{env}',NULL);
 INSERT INTO observation_payloads VALUES('o1','personal','r-text','text','p-text','2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.140Z',1000000000,1040000000,'b1','2026-10-11T08:15:00Z');
 ",
         env = envelope("capture", "personal").replace('\'', "''")

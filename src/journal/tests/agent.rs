@@ -140,7 +140,7 @@ fn format_2_journal_migrates_every_row_and_rowid_once() {
     drop(db);
 
     let mut j = f.reopen();
-    assert_eq!(scalar(&j, VERSION), Cell::Text("3".into()));
+    assert_eq!(scalar(&j, VERSION), Cell::Text(CURRENT_FORMAT.into()));
     assert_eq!(snapshot(&j.db, &tables), before);
     let latest = j.latest_source(&workspace()).unwrap().unwrap();
     assert_eq!(latest.as_str(), "00000000-0000-4000-8000-000000000055");
@@ -175,7 +175,7 @@ fn format_2_journal_migrates_every_row_and_rowid_once() {
     drop(j);
 
     let j = f.reopen();
-    assert_eq!(scalar(&j, VERSION), Cell::Text("3".into()));
+    assert_eq!(scalar(&j, VERSION), Cell::Text(CURRENT_FORMAT.into()));
     assert_eq!((scalar(&j, dump), snapshot(&j.db, &tables)), (schema, rows));
 }
 
@@ -184,7 +184,7 @@ fn sql_format_stamps_match_current_format() {
     // New stores and the last schema step both land on CURRENT_FORMAT.
     let stamp =
         format!("UPDATE schema_meta SET value='{CURRENT_FORMAT}' WHERE key='schema_version';");
-    for sql in [EXTENSION, MIGRATE_3] {
+    for sql in [EXTENSION, MIGRATE_4] {
         assert_eq!(sql.matches("key='schema_version'").count(), 1);
         assert!(sql.contains(&stamp));
     }
@@ -219,7 +219,7 @@ fn failed_migration_rolls_back_and_unknown_versions_fail_closed() {
     db.execute("DROP TABLE journal_maintenance", &[]).unwrap();
     drop(db);
     let mut stores = vec![(f, "contract-only")];
-    for version in ["1", "4", "02", ""] {
+    for version in ["1", "5", "02", ""] {
         let f = Fixture::new();
         let update = format!("UPDATE schema_meta SET value='{version}' WHERE key='schema_version'");
         f.create().db.execute(&update, &[]).unwrap();
@@ -258,4 +258,163 @@ fn format_2_journal_reads_read_only() {
         raw(&f).scalar(VERSION, &[]).unwrap(),
         Cell::Text("2".into())
     );
+}
+
+fn has_index(db: &Connection, name: &str) -> bool {
+    db.scalar(
+        "SELECT count(*) FROM sqlite_master WHERE name=?1",
+        &[Param::Text(name)],
+    )
+    .unwrap()
+        == Cell::Integer(1)
+}
+
+fn locator_mismatches(db: &Connection) -> i64 {
+    integer(
+        db.scalar(
+            "SELECT count(*) FROM observations WHERE locator IS NOT json_extract(envelope_json,'$.item.locator')",
+            &[],
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn recent_rows(j: &Journal) -> Vec<String> {
+    j.timeline(&workspace(), 10)
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            format!(
+                "{} {}",
+                row.envelope["device_sequence"].as_str().unwrap(),
+                row.envelope["time"]["wall_start"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// Drop format 4's column and indexes so the next open is a real 3 -> 4 migration.
+fn strip_to_format_3(j: &Journal) {
+    j.db.execute("DROP INDEX observations_by_workspace_sequence", &[])
+        .unwrap();
+    j.db.execute("DROP INDEX observations_by_source_locator", &[])
+        .unwrap();
+    j.db.execute("ALTER TABLE observations DROP COLUMN locator", &[])
+        .unwrap();
+    j.db.execute(
+        "UPDATE schema_meta SET value='3' WHERE key='schema_version'",
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_fresh_store_is_format_4() {
+    let j = Fixture::new().create();
+    assert_eq!(scalar(&j, VERSION), Cell::Text("4".into()));
+    assert_eq!(CURRENT_FORMAT, "4");
+    assert!(has_index(&j.db, "observations_by_workspace_sequence"));
+    assert!(has_index(&j.db, "observations_by_source_locator"));
+    let cols =
+        j.db.query(
+            "SELECT name FROM pragma_table_info('observations') ORDER BY cid DESC LIMIT 1",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(text(&cols[0][0]).unwrap(), "locator");
+}
+
+#[test]
+fn format_3_round_trip_keeps_recent_and_status_and_backfills_locators() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let first = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &first);
+    let source = first.source.clone();
+    commit(&mut j, first);
+    for (date, locator) in [
+        (DATE, Some("fatfish")),
+        (DATE, Some("fatfish")),
+        ("2026-09-14T08:00:00Z", Some("other")),
+    ] {
+        let mut s = submitted(&j, CANARY, "personal", date, false);
+        if let Some(locator) = locator {
+            s.metadata["item"] = json!({"ref": "abc", "locator": locator});
+        }
+        commit(&mut j, s);
+    }
+    assert_eq!(locator_mismatches(&j.db), 0);
+    assert_eq!(
+        integer(scalar(
+            &j,
+            "SELECT count(*) FROM observations WHERE locator='fatfish'"
+        ))
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        integer(scalar(
+            &j,
+            "SELECT count(*) FROM observations WHERE locator IS NULL"
+        ))
+        .unwrap(),
+        1
+    );
+    let recent = recent_rows(&j);
+    let status = j.activity(&workspace(), &source).unwrap();
+    assert_eq!(status.1, 2);
+    // Last commit is earlier on the wall clock and still first: commit order.
+    assert_eq!(recent[0], "4 2026-09-14T08:00:00Z");
+    strip_to_format_3(&j);
+    assert_eq!(scalar(&j, VERSION), Cell::Text("3".into()));
+    assert!(!has_index(&j.db, "observations_by_workspace_sequence"));
+    assert_eq!(j.activity(&workspace(), &source).unwrap(), status);
+    assert_eq!(recent_rows(&j), recent);
+    drop(j);
+
+    let j = f.reopen();
+    assert_eq!(scalar(&j, VERSION), Cell::Text("4".into()));
+    assert_eq!(locator_mismatches(&j.db), 0);
+    assert!(has_index(&j.db, "observations_by_workspace_sequence"));
+    assert!(has_index(&j.db, "observations_by_source_locator"));
+    assert_eq!(j.activity(&workspace(), &source).unwrap(), status);
+    assert_eq!(recent_rows(&j), recent);
+}
+
+#[test]
+fn failed_format_4_migration_rolls_back_to_format_3() {
+    let (f, db) = format_2();
+    assert_eq!(migrate_3(&db), Ok(()));
+    db.execute("PRAGMA foreign_keys=OFF", &[]).unwrap();
+    db.execute(
+        "INSERT INTO sources VALUES('orphan','nowhere','native','{}')",
+        &[],
+    )
+    .unwrap();
+    db.execute("PRAGMA foreign_keys=ON", &[]).unwrap();
+    let tables = db.query(TABLES, &[]).unwrap();
+    let before = snapshot(&db, &tables);
+    assert_eq!(migrate_4(&db), Err("journal_migration_failed".into()));
+    assert_eq!(
+        db.scalar("PRAGMA foreign_keys", &[]).unwrap(),
+        Cell::Integer(1)
+    );
+    assert_eq!(db.scalar(VERSION, &[]).unwrap(), Cell::Text("3".into()));
+    assert!(!has_index(&db, "observations_by_workspace_sequence"));
+    assert_eq!(snapshot(&db, &tables), before);
+    drop(db);
+
+    let opened = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    assert!(matches!(opened, Err(e) if e == "journal_migration_failed"));
+    let db = raw(&f);
+    assert_eq!(db.scalar(VERSION, &[]).unwrap(), Cell::Text("3".into()));
+    assert_eq!(snapshot(&db, &tables), before);
+    db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
+        .unwrap();
+    drop(db);
+    let j = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false).unwrap();
+    assert_eq!(scalar(&j, VERSION), Cell::Text("4".into()));
+    assert!(has_index(&j.db, "observations_by_workspace_sequence"));
+    assert_eq!(locator_mismatches(&j.db), 0);
 }
