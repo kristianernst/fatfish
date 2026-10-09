@@ -38,7 +38,7 @@ use crate::policy::epoch::{Epochs, PolicyEpoch};
 use crate::policy::ids::{
     DeviceId, Feeder, GapReason, Modality, SourceId, SubmissionId, WorkspaceId,
 };
-use crate::runtime::sink::wall_utc;
+use crate::runtime::sink::{SYNTHETIC_DEVICE, wall_utc};
 use crate::storage::host::random_uuid as random_id;
 use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 
@@ -356,6 +356,46 @@ impl Journal {
             )),
             Cell::Null => Ok(None),
             _ => Err("journal_column_type".into()),
+        }
+    }
+
+    /// One coverage gap at the journal clock: the feeder failed, so nothing was stored.
+    pub(crate) fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<(), String> {
+        let now = canonical(&self.now())?;
+        let feeder = match feeder {
+            Feeder::Git => "git",
+            Feeder::Note => "note",
+        };
+        let id = random_id()?;
+        let insert = || {
+            self.db.execute(
+                "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,'adapter_unavailable','all',?4)",
+                &[
+                    Param::Text(&id),
+                    Param::Text(SYNTHETIC_DEVICE),
+                    Param::Text(&now),
+                    Param::Text(feeder),
+                ],
+            )
+        };
+        // The engine only writes gaps inside a batch; this keeps a direct call outside one
+        // atomic on its own rather than leaving the INSERT in autocommit.
+        if !self.batch {
+            return transaction(&self.db, insert);
+        }
+        // In a batch the gap is one savepoint inside its transaction, durable only at its
+        // COMMIT; outside an open transaction a savepoint would commit by itself.
+        if !self.batch_open() {
+            return Err("internal".into());
+        }
+        self.db.execute("SAVEPOINT gap", &[])?;
+        match insert().and_then(|()| self.db.execute("RELEASE gap", &[])) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = self.db.execute("ROLLBACK TO gap", &[]);
+                let _ = self.db.execute("RELEASE gap", &[]);
+                Err(error)
+            }
         }
     }
 
