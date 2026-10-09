@@ -533,7 +533,12 @@ fn usage_lines_exit_64() {
         "",
         true,
     );
-    assert!(forget.out.contains(&format!("\n\n{LEFTOVERS}\nOptions\n")));
+    assert!(forget.out.contains(
+        "\n\nLeftover disk blocks stay encrypted and are unreadable\n\
+         without your key. Backups made before this still\n\
+         contain them, encrypted.\n\n\
+         Options\n"
+    ));
 }
 
 #[test]
@@ -1470,10 +1475,57 @@ fn a_due_copy_goes_and_both_forgets_say_so() {
     );
     assert!(!piped.copy().exists());
     assert_eq!(tty.run(&["recent"], "", false).json().len(), 1);
-    // forget --help says so too (CLI copy v1.11).
+    // forget --help says so too (CLI copy v1.13).
     let help = tty.run(&["forget", "--help"], "", true).out;
     assert!(help.contains("A\nforget that matches anything, or runs when the rollback\ncopy has expired, also deletes journal.pre-upgrade.db,"), "{help}");
-    assert!(help.contains("  --dry-run    Show how many items and coverage gaps would\n               go, their first and last capture dates, and\n               whether the pre-upgrade copy would be\n               deleted; delete nothing\n"), "{help}");
+    assert!(help.contains("  --dry-run    Show how many items and coverage gaps\n               would go, their first and last capture\n               dates, and whether the pre-upgrade copy\n               would be deleted; delete nothing\n"), "{help}");
+}
+
+/// CLI copy v1.13 (BRA-248): every help screen, including the top help an
+/// error prints, stays within 55 characters and has no trailing whitespace.
+/// The command list is the Commands block of `fatfish --help`, the same list
+/// `help::command` serves.
+#[test]
+fn help_lines_are_at_most_55() {
+    fn width(screen: &str, text: &str) {
+        let wide: Vec<_> = text
+            .lines()
+            .filter(|line| line.chars().count() > 55 || line.ends_with(|c: char| c.is_whitespace()))
+            .map(|line| format!("{} {:?}", line.chars().count(), line))
+            .collect();
+        assert!(
+            wide.is_empty(),
+            "{screen} help is wider than 55 or has trailing whitespace:\n{}",
+            wide.join("\n")
+        );
+    }
+
+    let home = Home::new("help-width");
+    let top = home.run(&["--help"], "", true);
+    assert_eq!(top.code, 0, "{top:?}");
+    width("top", &top.out);
+    let commands: Vec<_> = top
+        .out
+        .lines()
+        .skip_while(|line| *line != "Commands")
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .map(|line| line.split_whitespace().next().unwrap().to_owned())
+        .collect();
+    assert!(!commands.is_empty());
+    for command in &commands {
+        let help = home.run(&[command, "--help"], "", true);
+        assert_eq!(help.code, 0, "{command}");
+        assert!(
+            help.out.starts_with(&format!("Usage: fatfish {command} ")),
+            "{command}: {help:?}"
+        );
+        width(command, &help.out);
+    }
+    let bare = run(home.command(), "", false);
+    assert_eq!(bare.code, 64, "{bare:?}");
+    assert_eq!(bare.err.trim_end(), top.out.trim_end());
+    width("top-on-error", &bare.err);
 }
 
 /// CLI copy v1.12 (BRA-186 comment 710b2f1a), the real forget's terminal goldens: match

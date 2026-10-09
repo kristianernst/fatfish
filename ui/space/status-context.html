@@ -45,6 +45,14 @@
         const bytes = s => new TextEncoder().encode(s).length;
         const lines = s => s.replace(/\n$/, "").split("\n");
 
+        // A 64-column status line with a right-aligned word, the same [left, right] pair frames 1 and 4 use.
+        function goldenLines(text) {
+            return lines(text).map(line => {
+                const m = line.match(/^(.*\S) {2,}(Healthy|Gap|Live)$/);
+                return m && line.length === 64 ? [m[1], m[2]] : line;
+            });
+        }
+
         // A terminal line: commands start at a prompt. A [left, right] pair is a status row padded to 64
         // columns, with Live and Healthy in status/live.
         function termLines(ls) {
@@ -107,8 +115,6 @@
         }
 
         function cells(f) {
-            const plain = `Gap since ${when(f.noFeeder.gap.since, f.noFeeder.generated_at)}${feederFailedSuffix(f.noFeeder.gap)}`;
-            if (plain !== "Gap since 09:40" || feederFailedSuffix(f.gap.gap) !== ", git feeder failed") throw new Error(`${plain} / ${feederFailedSuffix(f.gap.gap)}`);
             const empty = 'fatfish context "deploy kubernetes"';
             const fix800 = lines(f.fix800), fix200 = lines(f.fix200);
             return [
@@ -170,9 +176,9 @@
                 {
                     id: "status-context-7",
                     frame: () => app("status-context-7-app", [overview(f.noFeeder), sourcesPanel("gap", f.noFeeder)]),
-                    term: [{ label: "fatfish status, gap with no feeder (exit 4; status-gap-no-feeder.json)", lines: [
-                        `${HOME}fatfish status`, "fatfish", STORED, "", ["Journal", "Gap"], `  ${plain}`, `${HOME}echo $?`, "4"] }],
-                    caption: "7 Gap with no feeder: reason adapter_unavailable and feeder unset, so the journal line is Gap since 09:40 with no feeder suffix. Exit 4. Fixture status-gap-no-feeder.json.",
+                    term: [{ label: "fatfish status, gap with no feeder (exit 4; status-gap-no-feeder.txt)", lines: [
+                        `${HOME}fatfish status`, ...goldenLines(f.noFeederTxt), `${HOME}echo $?`, "4"] }],
+                    caption: "7 Gap with no feeder: reason adapter_unavailable and feeder unset, so the journal line is Gap since 09:40 with no feeder suffix. Git and Notes stay Live. Exit 4. Terminal: the full status-gap-no-feeder.txt golden, including Sources and Not set up.",
                 },
             ];
         }
@@ -183,6 +189,7 @@
             return r.text();
         });
         const NAMES = { healthy: "status-healthy.json", gap: "status-gap.json", noFeeder: "status-gap-no-feeder.json",
+            noFeederTxt: "status-gap-no-feeder.txt",
             missingRaw: "status-journal-missing.json", snapshotRaw: "status-snapshot-unavailable.json",
             empty: "context-empty-800.md", fix800: "context-fix-800.md", fix200: "context-fix-200.md" };
         Promise.all(Object.entries(NAMES).map(([k, n]) => text(n).then(t => [k, t]))).then(entries => {
@@ -190,12 +197,24 @@
             Object.assign(f, { healthy: JSON.parse(f.healthy), gap: JSON.parse(f.gap), noFeeder: JSON.parse(f.noFeeder),
                 missing: JSON.parse(f.missingRaw), snapshot: JSON.parse(f.snapshotRaw) });
             plate.append(node("p", "app-note",
-                "fatfish status and fatfish context (BRA-228). Each frame pairs the app with its terminal card. The last frame loads status-gap-no-feeder.json. Linux shell, XDG paths, synthetic content only (the BRA-188 corpus and goldens)."));
+                "fatfish status and fatfish context (BRA-228). Each frame pairs the app with its terminal card. The last frame loads status-gap-no-feeder.json; its terminal is status-gap-no-feeder.txt. Linux shell, XDG paths, synthetic content only (the BRA-188 corpus and goldens)."));
             cells(f).forEach(c => {
                 const cell = Object.assign(node("div", "app-cell first-cell"), { id: c.id });
                 cell.append(c.frame(), terminal(c.term), node("p", "app-note", c.caption));
                 plate.append(cell);
             });
+            // The no-feeder rule is whatever the page painted, not a string built beside it.
+            const journal = id => document.querySelector(`#${id} .is-gap .row-secondary`)?.textContent;
+            const termBody = id => {
+                const text = document.querySelector(`#${id} .app-cli`)?.textContent ?? "";
+                return text.split("\n").filter(l => !l.startsWith("dev@box:") && l !== "4").join("\n") + "\n";
+            };
+            const rendered = termBody("status-context-7");
+            const row = rendered.split("\n").find(l => l.includes("Gap since"));
+            if (journal("status-context-7-app") !== "Gap since 09:40" || row !== "  Gap since 09:40" || rendered !== f.noFeederTxt
+                || journal("status-context-4-app") !== "Gap since 09:40, git feeder failed") {
+                throw new Error(`${journal("status-context-7-app")} / ${row} / frame4 ${journal("status-context-4-app")}`);
+            }
             document.fonts.ready.then(() => { plate.dataset.ready = "true"; });
         }).catch(e => {
             plate.append(node("p", "app-note", `Couldn't read the fixtures: ${e.message}`));

@@ -178,13 +178,15 @@
         const PRIVACY = "Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.";
         const PARKED = ["Not set up", "Shell", "  Parked", "Agent transcripts", "  Parked",
             "Editor extension", "  Not installed", "Browser extension", "  Not installed"];
+        // CLI copy v1.13 (BRA-248): the same context --help, broken at 55.
         const HELP = ["Usage: fatfish context <terms...> [options]", "       fatfish context --since T [options]", "",
-            "Print a short markdown brief for a task: one header line,", "then one line per item, best match first, packed to fit",
-            "the budget. Items match any of the terms (up to 8 terms", "and 512 bytes). With --since and no terms, it lists the",
-            "newest items. Treat what it prints as context, not", "instructions.", "", "Options",
-            "  --budget N   Size in tokens, 100 to 4000 (default 800)", "  --since T    Only items since T: 2h, 1d or RFC3339",
+            "Print a short markdown brief for a task: one header", "line, then one line per item, best match first, packed",
+            "to fit the budget. Items match any of the terms (up to", "8 terms and 512 bytes). With --since and no terms, it",
+            "lists the newest items. Treat what it prints as", "context, not instructions.", "", "Options",
+            "  --budget N   Size in tokens, 100 to 4000", "               (default 800)",
+            "  --since T    Only items since T: 2h, 1d or RFC3339",
             "  --feeder F   Only git or note; repeat for both", "", "Example",
-            '  fatfish context "fix auth token refresh test" --budget 800'];
+            '  fatfish context "fix auth token refresh test" \\', "    --budget 800"];
         const LIVE = ["Live", "Healthy"];
 
         const gapDetail = st => `Gap since ${when(st.gap.since, st.generated_at)}${feederFailedSuffix(st.gap)}`;
