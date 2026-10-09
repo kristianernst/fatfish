@@ -70,7 +70,7 @@
             const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, now)));
             const journal = st.continuity === "healthy"
                 ? { icon: "folder", title: "Journal", detail: `Continuous since ${since(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true }
-                : { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}, ${st.gap.feeder} feeder failed`, meta: "Gap", gap: true };
+                : { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}${st.gap.reason === "adapter_unavailable" && st.gap.feeder ? `, ${st.gap.feeder} feeder failed` : ""}`, meta: "Gap", gap: true };
             return panel(header("fatfish", [STORED], true), row(journal), ...failed, label("Recent sessions"), ...RECENT_LIVE.map(row));
         }
 
