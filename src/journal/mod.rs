@@ -632,10 +632,10 @@ thread_local! {
 }
 
 /// Test-only: force the newer-format probe to see a snapshot error other than
-/// `journal_snapshot_unavailable`. Pass `None` to clear.
+/// `journal_snapshot_unavailable`. Pass `None` to clear. Returns the previous reason.
 #[cfg(test)]
-pub(crate) fn force_snapshot_probe_error(reason: Option<&'static str>) {
-    SNAPSHOT_PROBE_ERROR.set(reason);
+pub(crate) fn force_snapshot_probe_error(reason: Option<&'static str>) -> Option<&'static str> {
+    SNAPSHOT_PROBE_ERROR.replace(reason)
 }
 
 enum CommitError {

@@ -7,6 +7,9 @@ pub const LEFTOVERS: &str = "Leftover disk blocks stay encrypted and are unreada
 without your key. Backups made before this still contain
 them, encrypted.";
 
+/// TTY line when `journal.db` is a symlink. The code stays `journal_missing`.
+pub const JOURNAL_SYMLINK: &str = "Journal file is a symlink. Replace it with the real file";
+
 /// The TTY line for a v1 code. `journal_missing` and a newer journal have
 /// their own lines in main.
 pub fn error(code: &str) -> &'static str {

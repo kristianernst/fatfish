@@ -1095,28 +1095,21 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
 }
 
 /// Restores the snapshot probe hook this guard replaced, including when the test panics.
-/// The journal setter does not return the previous reason, so the guard keeps it here.
 #[must_use]
 struct SnapshotProbeHook {
     previous: Option<&'static str>,
 }
 
-std::thread_local! {
-    static SNAPSHOT_PROBE_HOOK: std::cell::Cell<Option<&'static str>> =
-        const { std::cell::Cell::new(None) };
-}
-
 impl SnapshotProbeHook {
     fn set(reason: &'static str) -> Self {
-        let previous = SNAPSHOT_PROBE_HOOK.with(|hook| hook.replace(Some(reason)));
-        journal::force_snapshot_probe_error(Some(reason));
-        Self { previous }
+        Self {
+            previous: journal::force_snapshot_probe_error(Some(reason)),
+        }
     }
 }
 
 impl Drop for SnapshotProbeHook {
     fn drop(&mut self) {
-        SNAPSHOT_PROBE_HOOK.with(|hook| hook.set(self.previous));
         journal::force_snapshot_probe_error(self.previous);
     }
 }
