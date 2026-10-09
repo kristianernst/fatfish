@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -1627,4 +1628,172 @@ them, encrypted.\n";
         "Would forget 0 items\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
             .to_owned(),
     );
+}
+
+/// `internal`'s exit. AGENTS.md and the CLI contract (0, 1, 2, 3, 4, 64) have
+/// no broken-pipe code.
+const STDOUT_EXIT: i32 = 2;
+const INTERNAL_LINE: &str = "fatfish hit an internal error. Run fatfish version to report it\n";
+
+/// A stdout write failure is the process exit. A file-size limit (EFBIG) and,
+/// on Linux, a stopped terminal (text) and `/dev/full` (piped JSON) print the
+/// `internal` line. A closed pipe is quiet and does not panic. A normal
+/// version and context run is unchanged.
+#[test]
+fn stdout_write_errors_reach_the_exit_code() {
+    let home = Home::new("stdout-write");
+    let piped = home.run(&["version"], "", false);
+    let tty = home.run(&["version"], "", true);
+    assert_eq!(piped.code, 0, "{piped:?}");
+    assert!(piped.err.is_empty(), "{piped:?}");
+    assert!(
+        piped.out.starts_with("{\"v\":1,\"ok\":true,"),
+        "{}",
+        piped.out
+    );
+    assert_eq!(tty.code, 0, "{tty:?}");
+    assert!(tty.err.is_empty(), "{tty:?}");
+    assert!(tty.out.starts_with("fatfish "), "{}", tty.out);
+
+    let limited = file_size_limit(&home, &["version"], false);
+    let err = String::from_utf8(limited.stderr).unwrap();
+    assert_eq!(
+        (limited.status.code(), err.as_str()),
+        (Some(STDOUT_EXIT), INTERNAL_LINE)
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let (master, slave) = stopped_tty();
+        let (code, err) = write_result(&home, &["version"], slave);
+        drop(master);
+        assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), INTERNAL_LINE));
+
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        let (code, err) = write_result(&home, &["version"], full);
+        assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), INTERNAL_LINE));
+    }
+
+    let (code, err) = write_result(&home, &["version"], closed_pipe());
+    assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), ""));
+
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let piped = home.run(&["context", "deploy"], "", false);
+    let tty = home.run(&["context", "deploy"], "", true);
+    assert_eq!(piped.code, 0, "{piped:?}");
+    assert!(piped.out.contains("Nothing captured yet"), "{}", piped.out);
+    assert_eq!((tty.code, tty.out.as_str()), (0, piped.out.as_str()));
+
+    let dir = home.0.join("h");
+    let dir = dir.to_str().unwrap();
+    let args = ["--home", dir, "context", "deploy"];
+    #[cfg(target_os = "linux")]
+    {
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        let (code, err) = write_result(&home, &args, full);
+        assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), INTERNAL_LINE));
+    }
+    let (code, err) = write_result(&home, &args, closed_pipe());
+    assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), ""));
+}
+
+/// Stdout and stderr both unwritable still exit 2, not a signal or a panic.
+#[test]
+fn stdout_and_stderr_write_errors_still_exit_2() {
+    let home = Home::new("stdout-stderr-write");
+    let limited = file_size_limit(&home, &["version"], true);
+    assert_quiet_exit_2(limited.status);
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = File::options().write(true).open("/dev/full").unwrap();
+        let err = File::options().write(true).open("/dev/full").unwrap();
+        let status = home
+            .command()
+            .args(["version"])
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .status()
+            .unwrap();
+        assert_quiet_exit_2(status);
+    }
+}
+
+fn assert_quiet_exit_2(status: std::process::ExitStatus) {
+    assert_eq!(status.signal(), None, "{status:?}");
+    assert_eq!(status.code(), Some(STDOUT_EXIT), "{status:?}");
+}
+
+fn write_result(home: &Home, args: &[&str], stdout: File) -> (Option<i32>, String) {
+    let mut command = home.command();
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::piped());
+    let out = command.output().unwrap();
+    (out.status.code(), String::from_utf8(out.stderr).unwrap())
+}
+
+/// `ulimit -f 0` with SIGXFSZ ignored, so a write returns EFBIG instead of
+/// killing the process. `both` points stderr at the same limited file.
+fn file_size_limit(home: &Home, args: &[&str], both: bool) -> std::process::Output {
+    let file = home.0.join("limited");
+    let script = if both {
+        r#"trap "" XFSZ; ulimit -f 0; exec "$0" "$@" > "$file" 2>&1"#
+    } else {
+        r#"trap "" XFSZ; ulimit -f 0; exec "$0" "$@" > "$file""#
+    };
+    let mut command = Command::new("sh");
+    command
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env_remove("FATFISH_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("file", &file)
+        .stdin(Stdio::null())
+        .arg("-c")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_fatfish"))
+        .args(args);
+    command.output().unwrap()
+}
+
+/// A terminal with output suspended, so the next write fails and `isatty`
+/// stays true. The master is held open by the caller until the child exits.
+#[cfg(target_os = "linux")]
+fn stopped_tty() -> (File, File) {
+    let (mut master, mut slave) = (0, 0);
+    let null = std::ptr::null_mut();
+    // SAFETY: openpty writes two new descriptors into `master` and `slave`;
+    // the name, termios and winsize pointers may be null.
+    let opened = unsafe { libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()) };
+    assert_eq!(opened, 0);
+    // SAFETY: `slave` is the descriptor just opened. Suspending output makes
+    // a nonblocking write fail instead of blocking.
+    let stopped = unsafe { libc::tcflow(slave, libc::TCOOFF) };
+    assert_eq!(stopped, 0);
+    // SAFETY: `slave` is still open.
+    let flags = unsafe { libc::fcntl(slave, libc::F_GETFL) };
+    assert!(flags >= 0);
+    // SAFETY: `slave` is still open; F_SETFL only changes its status flags.
+    let set = unsafe { libc::fcntl(slave, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(set, 0);
+    // SAFETY: both descriptors were just opened and are owned only here.
+    unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
+}
+
+/// The read end is closed before the child is spawned, so the first write is EPIPE.
+fn closed_pipe() -> File {
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes two new descriptors into `fds`.
+    let opened = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(opened, 0);
+    // SAFETY: `fds[0]` is the read end just opened. Close it before any write.
+    let closed = unsafe { libc::close(fds[0]) };
+    assert_eq!(closed, 0);
+    // SAFETY: `fds[1]` is the write end, owned only here.
+    unsafe { File::from_raw_fd(fds[1]) }
 }
