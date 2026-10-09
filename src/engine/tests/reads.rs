@@ -308,6 +308,82 @@ fn status_gap_rules() {
     assert_eq!(since, "2026-10-08T07:05:00Z");
 }
 
+/// A gap line records `adapter_unavailable` for that feeder and stores nothing.
+/// A note, an older git commit, or a duplicate does not close a git gap.
+#[test]
+fn a_gap_line_records_a_feeder_gap_and_stores_nothing() {
+    let (home, mut engine) = home_at("2026-10-08T08:00:00Z");
+    let gap = engine
+        .ingest(br#"{"v":1,"feeder":"git","gap":true}"#)
+        .unwrap();
+    assert_eq!(gap, [Status::Gap]);
+    assert!(engine.recent(&Query::default()).unwrap().is_empty());
+    let health = engine.status().unwrap();
+    let Continuity::Gap(gap) = &health.continuity else {
+        panic!("no gap")
+    };
+    assert_eq!(
+        (gap.feeder, gap.reason.as_str()),
+        (Some(Feeder::Git), "adapter_unavailable")
+    );
+    let refused = engine
+        .ingest(br#"{"v":1,"feeder":"shell","gap":true}"#)
+        .unwrap();
+    assert_eq!(refused, [Status::Rejected(Reject::from("unknown_feeder"))]);
+    home.set("2026-10-08T08:05:00Z");
+    engine
+        .ingest(br#"{"v":1,"feeder":"note","text":"still open"}"#)
+        .unwrap();
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Gap(_)
+    ));
+    let old = r#"{"v":1,"feeder":"git","text":"old","ref":"abc","locator":"site","captured":"2026-10-07T08:00:00Z"}"#;
+    engine.ingest(old.as_bytes()).unwrap();
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Gap(_)
+    ));
+    let again = engine.ingest(old.as_bytes()).unwrap();
+    assert!(matches!(again[..], [Status::Dup(_)]));
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Gap(_)
+    ));
+    home.set("2026-10-08T08:10:00Z");
+    engine
+        .ingest(br#"{"v":1,"feeder":"git","text":"new","ref":"def","locator":"site","captured":"2026-10-08T08:10:00Z"}"#)
+        .unwrap();
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Healthy { .. }
+    ));
+}
+
+/// A gap line in a batch with items is one savepoint in the batch's transaction: the
+/// item and the gap both commit, in order, at the one COMMIT (BRA-221 with BRA-239).
+#[test]
+fn a_gap_line_commits_inside_a_batch_with_items() {
+    let (_home, mut engine) = home_at("2026-10-08T08:00:00Z");
+    let batch = concat!(
+        r#"{"v":1,"feeder":"note","text":"before the gap"}"#,
+        "\n",
+        r#"{"v":1,"feeder":"git","gap":true}"#,
+        "\n",
+        r#"{"v":1,"feeder":"note","text":"after the gap"}"#,
+    );
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(statuses[..], [Status::Ok(_), Status::Gap, Status::Ok(_)]),
+        "{statuses:?}"
+    );
+    assert_eq!(engine.recent(&Query::default()).unwrap().len(), 2);
+    let Continuity::Gap(gap) = engine.status().unwrap().continuity else {
+        panic!("no gap")
+    };
+    assert_eq!(gap.feeder, Some(Feeder::Git));
+}
+
 /// An empty journal says so; the engine itself refuses budgets outside 100 to 4000.
 #[test]
 fn context_on_an_empty_journal_and_out_of_range_budgets() {
@@ -662,4 +738,73 @@ fn context_ties_go_newest_first() {
         at("alpha six") < at("alpha two") && at("alpha two") < at("alpha one"),
         "{brief}"
     );
+}
+
+/// BRA-242 (a): after a git backfill, continuous-since is the oldest backfilled commit and
+/// git's last event is the newest commit, not the time they were fed (BRA-238 `captured`).
+#[test]
+fn status_after_a_git_backfill_uses_commit_times() {
+    let (_home, mut engine) = home_at("2026-10-08T07:00:00Z");
+    let commit = |sha: &str, at: &str| {
+        format!(
+            r#"{{"v":1,"feeder":"git","text":"Backfilled {sha}","ref":"{sha}","locator":"site","captured":"{at}"}}"#
+        )
+    };
+    let backfill = [
+        commit("b000001", "2026-09-20T08:00:00Z"),
+        commit("b000002", "2026-10-03T09:30:00Z"),
+        commit("b000003", "2026-10-07T18:15:00Z"),
+    ]
+    .join("\n");
+    let results = engine.ingest(backfill.as_bytes()).unwrap();
+    assert!(
+        results.iter().all(|r| matches!(r, Status::Ok(_))),
+        "{results:?}"
+    );
+    let health = engine.status().unwrap();
+    let Continuity::Healthy { since } = &health.continuity else {
+        panic!("not healthy")
+    };
+    assert_eq!(since, "2026-09-20T08:00:00Z");
+    assert_eq!(
+        sources(&health),
+        [
+            (Feeder::Git, "live", 1, Some("2026-10-07T18:15:00Z"), None),
+            (Feeder::Note, "not_connected", 0, None, None),
+        ]
+    );
+}
+
+/// BRA-242 (b): a note sending `captured` is refused `unknown_field` and stores nothing, so
+/// continuous-since and status are as they were.
+#[test]
+fn a_note_with_captured_is_refused_and_status_is_unchanged() {
+    let (home, mut engine) = home_at("2026-10-08T07:00:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T07:00:00Z",
+        &note("First note"),
+    );
+    home.set("2026-10-08T08:00:00Z");
+    let before = engine.status().unwrap();
+    let backdated =
+        r#"{"v":1,"feeder":"note","text":"Backdated note","captured":"2026-09-20T08:00:00Z"}"#;
+    let results = engine.ingest(backdated.as_bytes()).unwrap();
+    let after = engine.status().unwrap();
+    let since = |health: &Health| match &health.continuity {
+        Continuity::Healthy { since } => since.clone(),
+        _ => panic!("not healthy"),
+    };
+    assert_eq!(since(&after), "2026-10-08T07:00:00Z");
+    assert_eq!(since(&after), since(&before));
+    assert_eq!(sources(&after), sources(&before));
+    assert_eq!(
+        sources(&after),
+        [
+            (Feeder::Git, "not_connected", 0, None, None),
+            (Feeder::Note, "live", 0, Some("2026-10-08T07:00:00Z"), None),
+        ]
+    );
+    assert_eq!(results, [Status::Rejected(Reject::from("unknown_field"))]);
 }

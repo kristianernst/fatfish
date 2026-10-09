@@ -9,7 +9,7 @@ mod status;
 mod tests;
 
 pub use crate::runtime::sink::Issue;
-pub use ingest::{Line, Reject};
+pub use ingest::{Ingested, Line, Reject};
 pub use status::{Continuity, Gap, Health, Source, State};
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -175,6 +175,8 @@ pub enum Status {
     Ok(String),
     /// The stored item's id, or `None` while the first copy is still in flight.
     Dup(Option<String>),
+    /// A coverage gap was recorded. No item was stored.
+    Gap,
     Rejected(Reject),
 }
 
@@ -328,27 +330,33 @@ impl Engine {
         }
         let (mut statuses, mut failed, mut batch) = (Vec::new(), None, false);
         for raw in lines {
-            match Line::parse(raw) {
-                Ok(line) => {
-                    // Opened by the first line to store, so a call of only refused lines
-                    // never touches the journal.
-                    if !batch {
-                        self.runtime.sink_mut().begin_batch(input.len() as u64)?;
-                        batch = true;
-                    }
-                    match self.store(&line) {
-                        Ok(status) => statuses.push(status),
-                        Err(error) => {
-                            failed.get_or_insert(error);
-                            // SQLite rolled the whole batch back by itself: write nothing
-                            // more, and the COMMIT below fails.
-                            if !self.runtime.sink().batch_open() {
-                                break;
-                            }
-                        }
+            let line = match Line::parse(raw) {
+                Ok(line) => line,
+                Err(code) => {
+                    statuses.push(Status::Rejected(code));
+                    continue;
+                }
+            };
+            // Opened by the first line to store, so a call of only refused lines
+            // never touches the journal.
+            if !batch {
+                self.runtime.sink_mut().begin_batch(input.len() as u64)?;
+                batch = true;
+            }
+            let stored = match line {
+                Ingested::Item(line) => self.store(&line),
+                Ingested::Gap(feeder) => self.record_feeder_gap(feeder),
+            };
+            match stored {
+                Ok(status) => statuses.push(status),
+                Err(error) => {
+                    failed.get_or_insert(error);
+                    // SQLite rolled the whole batch back by itself: write nothing
+                    // more, and the COMMIT below fails.
+                    if !self.runtime.sink().batch_open() {
+                        break;
                     }
                 }
-                Err(code) => statuses.push(Status::Rejected(code)),
             }
         }
         if batch {
@@ -415,6 +423,11 @@ impl Engine {
             .sink()
             .observation_for(&workspace, &source, &id)?;
         stored.map(Status::Ok).ok_or_else(|| Error::of("internal"))
+    }
+
+    fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<Status, Error> {
+        self.runtime.sink_mut().record_feeder_gap(feeder)?;
+        Ok(Status::Gap)
     }
 
     /// Returns how many items and coverage gaps were forgotten, and whether this engine deleted

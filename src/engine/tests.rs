@@ -13,6 +13,13 @@ mod reads;
 const OCT_1: u64 = 1_790_812_800_000_000_000;
 const HOUR: u64 = 3_600_000_000_000;
 
+fn item_line(raw: &[u8]) -> Line {
+    match Line::parse(raw).unwrap() {
+        Ingested::Item(line) => line,
+        Ingested::Gap(_) => panic!("gap line"),
+    }
+}
+
 struct Home {
     _dir: TempDir,
     paths: Paths,
@@ -152,7 +159,7 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
         .runtime
         .capture_authorized_as(&source, &identity, Some(id.clone()), first);
     assert!(matches!(outcome, CaptureOutcome::Accepted(ref a) if *a == id));
-    let line = Line::parse(br#"{"v":1,"feeder":"git","text":"second","ref":"abc"}"#).unwrap();
+    let line = item_line(br#"{"v":1,"feeder":"git","text":"second","ref":"abc"}"#);
     assert_eq!(engine.store(&line).unwrap(), Status::Dup(None));
     let done = engine.runtime.complete_accepted(&id);
     assert!(matches!(done, CaptureOutcome::Submitted(_)));
@@ -287,7 +294,7 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
     // Forgetting the feeder cancels the capture in flight, which leaves a coverage gap; the
     // next line stored writes it.
     assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
-    let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    let line = item_line(br#"{"v":1,"feeder":"note","text":"kept"}"#);
     assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
     assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), gone(1, 0));
     drop(engine);
@@ -319,7 +326,7 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
 fn forget_reports_the_copy_only_when_this_engine_deleted_it() {
     let home = Home::new();
     let mut engine = home.init();
-    let line = Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#).unwrap();
+    let line = item_line(br#"{"v":1,"feeder":"note","text":"kept"}"#);
     assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
     drop(engine);
     let copy = home.paths.journal.join("journal.pre-upgrade.db");
@@ -744,7 +751,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "df696cacdad2e7fc03337d0c0d65b85aacf8c1cd278857c46ccf065d1950b2c2",
+            "1b00116162897cbfca6acd4523b3ee563afde9966465e3a0a3a72663e3753143",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),
@@ -810,6 +817,13 @@ fn the_parser_matches_the_ingest_schema() {
             r#"{"v":1,"feeder":"note","text":""}"#,
             r#"{"v":1,"feeder":"note"}"#,
             r#"["v",1]"#,
+            r#"{"v":1,"feeder":"git","gap":true}"#,
+            r#"{"v":1,"feeder":"note","gap":true}"#,
+            r#"{"v":1,"feeder":"mail","gap":true}"#,
+            r#"{"v":1,"feeder":"git","gap":false}"#,
+            r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#,
+            r#"{"v":1,"gap":true}"#,
+            r#"{"v":1,"feeder":"git","gap":1}"#,
         ]
         .map(str::to_owned),
     );
@@ -820,7 +834,7 @@ fn the_parser_matches_the_ingest_schema() {
         rejected += usize::from(parsed.is_err());
         assert_eq!(schema.is_valid(&value), parsed.is_ok(), "{line}");
     }
-    assert_eq!(rejected, 34);
+    assert_eq!(rejected, 39);
 }
 
 /// A refused ref, locator or item names its field the way the copy does, so
@@ -1272,4 +1286,61 @@ fn captured_out_of_window_or_off_git_is_rejected() {
         .map(|h| h.reference.as_deref().unwrap())
         .collect();
     assert_eq!(stored, ["inside", "now"]);
+}
+
+/// George P2-1 (BRA-242): the window check comes before the dup check, so an already-stored
+/// ref re-sent with a `captured` past retention or in the future is `field_invalid`, not a
+/// `dup`, and the stored copy is left as it was.
+#[test]
+fn a_stored_ref_resent_with_captured_out_of_window_is_refused_not_dup() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let first = engine
+        .ingest(git_captured("c1", "2026-09-30T22:00:00Z").as_bytes())
+        .unwrap();
+    assert!(matches!(first[..], [Status::Ok(_)]), "{first:?}");
+    let refused = |issue| {
+        Status::Rejected(Reject {
+            code: "field_invalid",
+            field: Some(("captured", issue)),
+        })
+    };
+    let again = [
+        git_captured("c1", "2026-09-01T00:00:00Z"),
+        git_captured("c1", "2026-10-01T00:00:01Z"),
+    ]
+    .join("\n");
+    let results = engine.ingest(again.as_bytes()).unwrap();
+    assert_eq!(results, [refused(Issue::Expired), refused(Issue::Future)]);
+    let hits = engine.recent(&Query::default()).unwrap();
+    let stored: Vec<_> = hits
+        .iter()
+        .map(|h| (h.reference.as_deref().unwrap(), h.at.as_str()))
+        .collect();
+    assert_eq!(stored, [("c1", "2026-09-30T22:00:00Z")]);
+}
+
+/// George P3-1 (BRA-242): a `captured` that isn't a real UTC time is `field_invalid`
+/// (`Issue::Time`) and stores nothing: month 13, February 30 (and September 31, which is
+/// inside the window) and a lowercase `z`.
+#[test]
+fn captured_that_is_not_a_real_utc_time_is_refused() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let input = [
+        git_captured("month13", "2026-13-01T00:00:00Z"),
+        git_captured("feb30", "2026-02-30T00:00:00Z"),
+        git_captured("sep31", "2026-09-31T00:00:00Z"),
+        git_captured("lowerz", "2026-09-30T00:00:00z"),
+    ]
+    .join("\n");
+    let results = engine.ingest(input.as_bytes()).unwrap();
+    let time = || {
+        Status::Rejected(Reject {
+            code: "field_invalid",
+            field: Some(("captured", Issue::Time)),
+        })
+    };
+    assert_eq!(results, [time(), time(), time(), time()]);
+    assert!(engine.recent(&Query::default()).unwrap().is_empty());
 }

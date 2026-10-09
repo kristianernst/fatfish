@@ -78,10 +78,13 @@ fn field((name, issue): (&str, Issue)) -> String {
         (Issue::Dots, "item.locator") => "is \".\" or \"..\". Send the name",
         (Issue::Dots, _) => "is \".\" or \"..\". Send the folder name",
         (Issue::Path, _) => "is a path. Send the folder name",
-        // PLACEHOLDER copy (BRA-238): not in CLI copy v1.12; Ive writes the final lines.
-        (Issue::Time, _) => return "[PLACEHOLDER BRA-238] captured is not a UTC time".into(),
-        (Issue::Future, _) => return "[PLACEHOLDER BRA-238] captured is in the future".into(),
-        (Issue::Expired, _) => return "[PLACEHOLDER BRA-238] captured is over 30 days old".into(),
+        (Issue::Time, _) => return "captured must be a UTC time like 2026-10-08T21:16:11Z".into(),
+        (Issue::Future, _) => {
+            return "captured is in the future. Check this machine's clock".into();
+        }
+        (Issue::Expired, _) => {
+            return "captured is over 30 days old. fatfish only keeps 30 days".into();
+        }
     };
     format!("{name} {fix}")
 }
