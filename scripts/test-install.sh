@@ -235,6 +235,9 @@ install PATH="$bin:$tmp/link"
 nohint "symlink to the dir on PATH"
 install PATH="$bin:$tmp/link/"
 nohint "symlink to the dir on PATH, trailing slash"
+# Linux (fake uname, so this holds on a Mac too): ~/.profile comes first.
+mv "$bin/uname" "$bin/uname.real"
+fake uname 'echo Linux'
 install
 if [ "$st" -ne 0 ] || ! grep -qx "$tmp/dest is not on your PATH. Add this line to ~/.profile or your shell's rc file (~/.bashrc, ~/.zshrc), then open a new terminal:" "$tmp/out" ||
   ! grep -qx "  export PATH=\"$tmp/dest:\$PATH\"" "$tmp/out"; then
@@ -242,7 +245,6 @@ if [ "$st" -ne 0 ] || ! grep -qx "$tmp/dest is not on your PATH. Add this line t
   bad "dir not on PATH: want the ~/.profile hint naming $tmp/dest (exit $st)"
 fi
 # macOS (fake uname Darwin): zsh is the default shell, so ~/.zshrc comes first.
-mv "$bin/uname" "$bin/uname.real"
 fake uname 'echo Darwin'
 install
 if [ "$st" -ne 0 ] || ! grep -qx "$tmp/dest is not on your PATH. Add this line to ~/.zshrc (zsh is the macOS default) or your shell's rc file (~/.bash_profile, ~/.profile), then open a new terminal:" "$tmp/out" ||
