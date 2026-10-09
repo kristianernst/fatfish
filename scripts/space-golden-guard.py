@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fail when a ui/space golden copy or an inlined context golden drifts from tests/fixtures."""
+"""Fail when a ui/space golden copy or an inlined context golden drifts from tests/fixtures, or a
+page writes a CLI line itself instead of loading it from the goldens in ui/space/fixtures."""
 
 from __future__ import annotations
 
@@ -11,7 +12,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SPACE = ROOT / "ui/space"
 CANON = ROOT / "tests/fixtures"
-STRINGS = re.compile(r'"((?:\\.|[^"\\])*)"|`([^`$\\]*(?:\\.[^`$\\]*)*)`')
+HELP = ROOT / "src/bin/fatfish/help.rs"
+# A 64-column status row: the label, padding, the state at the right edge.
+STATUS_ROW = re.compile(r"^(\S.*\S) {2,}\S+$")
+# UI-only labels: the app's own words that are also a CLI line, and the files that may write them.
+UI_ONLY = {
+    # The Sources panel: its section label over the sources that aren't set up, and their row titles.
+    "Not set up": {"app-frame.js", "status.html"},
+    "Agent transcripts": {"app-frame.js"},
+    "Editor extension": {"app-frame.js"},
+    "Browser extension": {"app-frame.js"},
+}
 
 
 def digest(path: Path) -> str:
@@ -23,7 +34,70 @@ def unescape(raw: str) -> str:
 
 
 def literals(text: str) -> list[str]:
-    return [unescape(a if a else b) for a, b in STRINGS.findall(text)]
+    """The string literals in a page, in order: quoted strings, and template literals with no
+    ${} (the code inside a ${} is scanned too). Comments are skipped. A quote that isn't closed on
+    its line (an apostrophe in HTML text) is not a string."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith("//", i) and text[i - 1:i] != ":":
+            i = text.find("\n", i) % (n + 1)
+        elif text.startswith("/*", i):
+            i = text.find("*/", i) % (n + 1) + 2
+        elif text[i] in "\"'":
+            j = i + 1
+            while j < n and text[j] not in (text[i], "\n"):
+                j += 2 if text[j] == "\\" else 1
+            if j < n and text[j] == text[i]:
+                out.append(unescape(text[i + 1:j]))
+            i = j + 1
+        elif text[i] == "`":
+            j, parts, start = i + 1, [], i + 1
+            while j < n and text[j] != "`":
+                if text[j] == "\\":
+                    j += 2
+                elif text.startswith("${", j):
+                    depth, k = 1, j + 2
+                    while k < n and depth:
+                        depth += {"{": 1, "}": -1}.get(text[k], 0)
+                        k += 1
+                    parts.append(text[j + 2:k - 1])
+                    j = k
+                else:
+                    j += 1
+            if not parts:
+                out.append(unescape(text[start:j]))
+            for code in parts:
+                out += literals(code)
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def cli_lines() -> set[str]:
+    """Every line of the text goldens and the help screens, as the CLI prints it. A status row counts
+    by its label. A lone unindented word (Git, Notes, Sources) is shared with the app, so it doesn't
+    count; an indented one ("  Parked") is a terminal line."""
+    texts = [p.read_text() for p in canon_paths() if p.suffix in (".txt", ".md")]
+    texts += [unescape(t) for t in re.findall(r'= "\\\n(.*?)(?<!\\)";', HELP.read_text(), re.S)]
+    lines = set()
+    for text in texts:
+        for line in text.splitlines():
+            row = STATUS_ROW.match(line)
+            line = row[1] if row and len(line) == 64 else line
+            if len(line.split()) >= 2 or line[:1] == " " and line.strip():
+                lines.add(line)
+    return lines
+
+
+def cli_errors(pages: list[tuple[str, str]] | None = None) -> list[str]:
+    """A page string that is a whole CLI line, unless it is a UI-only label in that file."""
+    if pages is None:
+        pages = [(p.name, p.read_text()) for p in sorted([*SPACE.glob("*.html"), *SPACE.glob("*.js")])]
+    cli = cli_lines()
+    return [f"ui/space/{name} writes the CLI line {line!r}; load it from ui/space/fixtures"
+            for name, text in pages for line in dict.fromkeys(literals(text))
+            if line in cli and name not in UI_ONLY.get(line, ())]
 
 
 def canon_paths() -> list[Path]:
@@ -84,12 +158,18 @@ def self_test() -> None:
         sys.exit("space-golden-guard: self-test did not catch a swapped golden")
     if inline_errors([("ok.html", "<p>no golden</p>")]):
         sys.exit("space-golden-guard: self-test flagged a page with no golden")
+    for page in ['const S = "Stored on this machine, encrypted";', "['  Parked']", '`Not set up`', '"Usage: fatfish forget --id ID [--dry-run] [--json]"']:
+        if not cli_errors([("stale.html", page)]):
+            sys.exit(f"space-golden-guard: self-test did not catch {page}")
+    if cli_errors([("app-frame.js", 'label("Not set up")'), ("ok.html", '"Git", "Not connected", "Parked"')]):
+        sys.exit("space-golden-guard: self-test flagged a UI-only label")
 
 
 def main() -> int:
     self_test()
     errors, copies = copy_errors()
     errors += inline_errors()
+    errors += cli_errors()
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1

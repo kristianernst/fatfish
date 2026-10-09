@@ -4,6 +4,10 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-10-09: SPACE source rows match the CLI
+
+- The ui/space Sources panel shows an idle source the way `fatfish status` does: its detail, with "Idle, last event" and the time on the right. A source that is not connected now has a chevron, like a failed one, so it reads as a row you open to connect it (BRA-268, #206).
+
 ## 2026-10-09: CLI stdout write errors
 
 - A closed stdout pipe now makes fatfish exit 2 instead of 0. An existing non-zero exit (e.g. a 64 usage error) is now kept when stdout also fails.

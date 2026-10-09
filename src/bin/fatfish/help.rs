@@ -291,4 +291,21 @@ mod tests {
             );
         }
     }
+
+    /// The help goldens the ui/space plates load are the screens as `--help` prints them.
+    #[test]
+    fn help_goldens_match_the_screens() {
+        for (screen, golden) in [
+            (
+                "context",
+                include_str!("../../../tests/fixtures/cli/help-context.txt"),
+            ),
+            (
+                "forget",
+                include_str!("../../../tests/fixtures/cli/help-forget.txt"),
+            ),
+        ] {
+            assert_eq!(format!("{}\n", command(screen).unwrap().trim_end()), golden);
+        }
+    }
 }

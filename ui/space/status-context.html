@@ -28,30 +28,12 @@
         const REPO = "dev@box:~/code/fatfish$ ";
         const TASK = "fix auth token refresh test";
         const call = budget => `fatfish context "${TASK}" --budget ${budget}`;
-        // CLI copy v1.12, the error lines status and context print.
-        const ERRORS = {
-            journal_missing: ["Key found but no journal", "Expected the journal at ~/.local/share/fatfish/agents/"],
-            journal_snapshot_unavailable: ["The journal needs a quick recovery. Run fatfish init, then retry."],
-        };
-        const NOT_SET_UP = ["Not set up", "Shell", "  Parked", "Agent transcripts", "  Parked",
-            "Editor extension", "  Not installed", "Browser extension", "  Not installed"];
-        // The status-healthy and status-gap text goldens (status contract v1.7).
-        const STATUS_HEALTHY = ["fatfish", STORED, "", ["Journal", "Healthy"], "  Continuous since Oct 1, no gaps", "",
-            "Sources", ["Git", "Live"], "  3 repos", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP];
-        const STATUS_GAP = ["fatfish", STORED, "", ["Journal", "Gap"], "  Gap since 09:40, git feeder failed", "",
-            "Sources", "Git", "  Failed at 09:40", ["Notes", "Live"], "  This machine", "", ...NOT_SET_UP];
+        // CLI copy v1.12, the error lines status and context print, from the status goldens once loaded.
+        const ERRORS = {};
         const LIVE = ["Live", "Healthy"];
 
         const bytes = s => new TextEncoder().encode(s).length;
         const lines = s => s.replace(/\n$/, "").split("\n");
-
-        // A 64-column status line with a right-aligned word, the same [left, right] pair frames 1 and 4 use.
-        function goldenLines(text) {
-            return lines(text).map(line => {
-                const m = line.match(/^(.*\S) {2,}(Healthy|Gap|Live)$/);
-                return m && line.length === 64 ? [m[1], m[2]] : line;
-            });
-        }
 
         // A terminal line: commands start at a prompt. A [left, right] pair is a status row padded to 64
         // columns, with Live and Healthy in status/live.
@@ -70,7 +52,7 @@
 
         function terminal(blocks) {
             return wrap(node("section", "first-term"), ...blocks.map(b =>
-                wrap(node("div", "first-block"), node("p", "", b.label), termLines(b.lines))));
+                wrap(termBlock(b.lines), node("p", "", b.label), termLines(b.lines))));
         }
 
         // The overview panel, from a status fixture (sourceRow and the time helpers are in app-frame.js).
@@ -121,7 +103,7 @@
                 {
                     id: "status-context-1",
                     frame: () => app("status-context-1-app", [overview(f.healthy), sourcesPanel("live", f.healthy), gitDetail("live")]),
-                    term: [{ label: "fatfish status, healthy (exit 0)", lines: [`${HOME}fatfish status`, ...STATUS_HEALTHY, `${HOME}echo $?`, "0"] }],
+                    term: [{ label: "fatfish status, healthy (exit 0)", lines: [`${HOME}fatfish status`, ...goldenLines(f.healthyTxt), `${HOME}echo $?`, "0"] }],
                     caption: "1 Healthy: fatfish status exits 0. Continuous since Oct 1 with no gaps; Git and Notes live. Lime marks only Live and Healthy. Terminal: the status-healthy golden (status contract v1.7)",
                 },
                 {
@@ -149,7 +131,7 @@
                     id: "status-context-4",
                     frame: () => app("status-context-4-app", [overview(f.gap), sourcesPanel("gap", f.gap), gitDetail("gap")]),
                     term: [
-                        { label: "fatfish status, git feeder failed (exit 4, gap)", lines: [`${HOME}fatfish status`, ...STATUS_GAP, `${HOME}echo $?`, "4"] },
+                        { label: "fatfish status, git feeder failed (exit 4, gap)", lines: [`${HOME}fatfish status`, ...goldenLines(f.gapTxt), `${HOME}echo $?`, "4"] },
                         { label: "fatfish context while the gap is open (exit 4; context-with-gap.md)", lines: [`${HOME}fatfish context release checklist --budget 800`, ...lines(f.gapBrief), `${HOME}echo $?`, "4"] },
                     ],
                     caption: "4 Feeder gap: fatfish status exits 4. Gap since 09:40, git feeder failed; Git failed at 09:40, Notes still live. A gap is the only fault. Status terminal: the status-gap golden (status contract v1.7). Context while the gap is open is context-with-gap.md: the gap sentence is line 2, exit 4",
@@ -188,17 +170,18 @@
         }
 
         const plate = document.getElementById("status-context-plate");
-        const text = name => fetch(`fixtures/${name}`).then(r => {
-            if (!r.ok) throw new Error(`fixtures/${name}: ${r.status}`);
-            return r.text();
-        });
         const NAMES = { healthy: "status-healthy.json", gap: "status-gap.json", noFeeder: "status-gap-no-feeder.json",
             noFeederTxt: "status-gap-no-feeder.txt",
             missingRaw: "status-journal-missing.json", snapshotRaw: "status-snapshot-unavailable.json",
             symlink: "status-journal-symlink.txt", gapBrief: "context-with-gap.md",
-            empty: "context-empty-800.md", fix800: "context-fix-800.md", fix200: "context-fix-200.md" };
-        Promise.all(Object.entries(NAMES).map(([k, n]) => text(n).then(t => [k, t]))).then(entries => {
-            const f = Object.fromEntries(entries);
+            empty: "context-empty-800.md", fix800: "context-fix-800.md", fix200: "context-fix-200.md",
+            healthyTxt: "status-healthy.txt", gapTxt: "status-gap.txt", missingTxt: "status-journal-missing.txt",
+            snapshotTxt: "status-journal-snapshot-unavailable.txt" };
+        fixtures(NAMES).then(f => {
+            Object.assign(ERRORS, {
+                journal_missing: lines(f.missingTxt.replace("@JOURNAL@", "~/.local/share/fatfish/agents/")),
+                journal_snapshot_unavailable: lines(f.snapshotTxt),
+            });
             Object.assign(f, { healthy: JSON.parse(f.healthy), gap: JSON.parse(f.gap), noFeeder: JSON.parse(f.noFeeder),
                 missing: JSON.parse(f.missingRaw), snapshot: JSON.parse(f.snapshotRaw) });
             plate.append(node("p", "app-note",
@@ -216,7 +199,7 @@
             };
             const rendered = termBody("status-context-7");
             const row = rendered.split("\n").find(l => l.includes("Gap since"));
-            if (journal("status-context-7-app") !== "Gap since 09:40" || row !== "  Gap since 09:40" || rendered !== f.noFeederTxt
+            if (journal("status-context-7-app") !== "Gap since 09:40" || row !== `  ${journal("status-context-7-app")}` || rendered !== f.noFeederTxt
                 || journal("status-context-4-app") !== "Gap since 09:40, git feeder failed") {
                 throw new Error(`${journal("status-context-7-app")} / ${row} / frame4 ${journal("status-context-4-app")}`);
             }

@@ -170,24 +170,10 @@
         // Gap suffix is feederFailedSuffix in gap-suffix.js, shared with status.html.
         const HOME = "dev@box:~$ ";
         const VERSION = "fatfish 0.1.0 (16cfe476)";
-        const NOT_SET_UP = "Not set up on this machine. Run fatfish init to start";
-        const CAPTURE = "Capture is off until you connect a source";
         const ADD = 'fatfish ingest --feeder note --text "..."';
         const NOTE = "Release checklist: tag, notes, smoke test";
         const CONTEXT_CMD = 'fatfish context "<terms>" --budget 800';
         const PRIVACY = "Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.";
-        const PARKED = ["Not set up", "Shell", "  Parked", "Agent transcripts", "  Parked",
-            "Editor extension", "  Not installed", "Browser extension", "  Not installed"];
-        // CLI copy v1.14 (BRA-248): the same context --help, broken at 55.
-        const HELP = ["Usage: fatfish context <terms...> [options]", "       fatfish context --since T [options]", "",
-            "Print a short markdown brief for a task: one header", "line, then one line per item, best match first, packed",
-            "to fit the budget. Items match any of the terms (up to", "8 terms and 512 bytes). With --since and no terms, it",
-            "lists the newest items. Treat what it prints as", "context, not instructions.", "",
-            "When a coverage gap is open, the next line names it", "and context exits 4. The header stays the first line.", "", "Options",
-            "  --budget N   Size in tokens, 100 to 4000", "               (default 800)",
-            "  --since T    Only items since T: 2h, 1d or RFC3339",
-            "  --feeder F   Only git or note; repeat for both", "", "Example",
-            '  fatfish context "fix auth token refresh test" \\', "    --budget 800"];
         const LIVE = ["Live", "Healthy"];
 
         const linesOf = s => s.replace(/\n$/, "").split("\n");
@@ -286,14 +272,14 @@
         function statusLines(st) {
             const lines = ["fatfish", STORED];
             if (st.continuity === "gap") lines.push("", ["Journal", "Gap"], `  ${gapDetail(st)}`);
-            else lines.push(CAPTURE);
+            else lines.push(CAPTURE_OFF);
             lines.push("", "Sources");
             for (const s of st.sources) {
                 if (s.state === "parked" || s.state === "not_installed") continue;
                 const src = sourceRow(s, st.generated_at);
                 lines.push(s.state === "live" || s.state === "idle" ? [s.label, src.meta] : s.label, `  ${src.detail}`);
             }
-            lines.push("", ...PARKED);
+            lines.push("", ...NOT_SET_UP);
             return lines;
         }
 
@@ -324,15 +310,17 @@
             if (noFeeder.includes("null") || noFeeder.includes("feeder")) throw new Error(noFeeder);
             const emptyLine = f.empty.replace(/\n$/, "");
             const handoff = [brief[0], brief[2]];
-            const after = ["fatfish", STORED, "", ["Journal", "Healthy"], "  Continuous since Oct 9, no gaps", "",
-                "Sources", "Git", "  Not connected", ["Notes", "Live"], "  This machine", "", ...PARKED];
+            const notInit = linesOf(f.notInitTxt)[0];
+            // After one note: the status-healthy golden on Oct 9, with Git not connected as in status-empty.
+            const healthy = goldenLines(f.healthy.replace("since Oct 1,", "since Oct 9,"));
+            const after = [...healthy.slice(0, 7), ...STATUS_EMPTY.slice(5, 7), ...healthy.slice(9)];
             const installed = () => panel(header("Installed"),
                 row({ icon: "terminal", title: VERSION, detail: "~/.local/bin/fatfish" }),
                 row({ icon: "info", title: "fatfish --version", detail: VERSION }));
-            const setup = () => panel(header("Status"), wrapped({ icon: "lock", title: "Not set up yet", detail: NOT_SET_UP }));
+            const setup = () => panel(header("Status"), wrapped({ icon: "lock", title: "Not set up yet", detail: notInit }));
             const nextInit = () => panel(header("Next step"), wrapped({ icon: "power", title: "Set up the key and journal on this machine", detail: "fatfish init" }));
             const first = () => [
-                panel(header("fatfish", [STORED]), wrapped({ icon: "power", title: CAPTURE }), label("Get started"),
+                panel(header("fatfish", [STORED]), wrapped({ icon: "power", title: CAPTURE_OFF }), label("Get started"),
                     wrapped({ icon: "notes", title: "Add a note", detail: ADD })),
                 sourcesPanel("empty", f.emptyStatus),
                 panel(header("On this machine"),
@@ -340,7 +328,7 @@
                     row({ icon: "folder", title: "Journal created", detail: "~/.local/share/fatfish/agents/" }),
                     privacy()),
             ];
-            const emptyHome = () => panel(header("fatfish", [STORED]), wrapped({ icon: "power", title: CAPTURE }),
+            const emptyHome = () => panel(header("fatfish", [STORED]), wrapped({ icon: "power", title: CAPTURE_OFF }),
                 label("Recent sessions"), row({ icon: "archive", title: "Nothing captured yet", detail: "Add a note to start" }), proposed());
             const agents = () => panel(header("Agents"),
                 wrapped({ icon: "archive", title: "fatfish context", detail: "fatfish context for: <terms>. Nothing captured yet.", meta: "Exit 0" }),
@@ -359,13 +347,13 @@
                             "dev@box:~/fatfish$ sh scripts/install.sh", "install: building fatfish (the first build takes a few minutes)",
                             `Installed /home/dev/.local/bin/fatfish: ${VERSION}`] },
                         { label: "Then in a new terminal (exit 2 before init)", lines: [
-                            `${HOME}fatfish --version`, VERSION, `${HOME}fatfish status`, NOT_SET_UP, `${HOME}echo $?`, "2"] },
+                            `${HOME}fatfish --version`, VERSION, `${HOME}fatfish status`, notInit, `${HOME}echo $?`, "2"] },
                     ],
                     caption: "1 Right after install: the install.sh success line, then fatfish --version and the first status before init (exit 2, not_initialized). Version line is the spec's static text for main 16cfe476; status line is status contract v1.7." },
                 { id: "post-2", make: first,
                     term: [
                         { label: "fatfish init (exit 0)", lines: [`${HOME}fatfish init`, "Key created", "  ~/.config/fatfish/agents.key",
-                            "Journal created", "  ~/.local/share/fatfish/agents/", "", "fatfish", STORED, CAPTURE, "", "Add a note", `  ${ADD}`] },
+                            "Journal created", "  ~/.local/share/fatfish/agents/", "", "fatfish", STORED, CAPTURE_OFF, "", "Add a note", `  ${ADD}`] },
                         { label: "First fatfish status (exit 0, the empty state)", lines: [`${HOME}fatfish status`, ...statusLines(f.emptyStatus), `${HOME}echo $?`, "0"] },
                         { label: "Journal file is a symlink (exit 2; status-journal-symlink.txt)", lines: [`${HOME}fatfish status`, ...linesOf(f.symlink), `${HOME}echo $?`, "2"] },
                     ],
@@ -382,7 +370,7 @@
                 { id: "post-5", make: () => [handoffPanel(), shapePanel()],
                     term: [
                         { label: "An agent runs it (synthetic note; exit 0)", lines: [`${HOME}fatfish context release checklist --budget 800`, ...handoff, `${HOME}echo $?`, "0"] },
-                        { label: "fatfish context --help", lines: [`${HOME}fatfish context --help`, ...HELP] },
+                        { label: "fatfish context --help", lines: [`${HOME}fatfish context --help`, ...linesOf(f.contextHelp)] },
                     ],
                     caption: "5 Context handoff: the command an agent runs, with the Copy button (light gray surface, dark text; label Copy at both widths). Steel is the focus ring only. Output shape and empty lines from context output v1.3. Privacy lines word for word." },
                 { id: "post-6a", make: () => [gapHome(f.gap), sourcesPanel("gap", f.gap), gitPanel(f.gap)],
@@ -405,15 +393,11 @@
         }
 
         const plate = document.getElementById("postinstall-plate");
-        const text = name => fetch(`fixtures/${name}`).then(r => {
-            if (!r.ok) throw new Error(`fixtures/${name}: ${r.status}`);
-            return r.text();
-        });
         const NAMES = { notInit: "status-not-initialized.json", emptyStatus: "status-empty.json", gap: "status-gap.json",
             noFeeder: "status-gap-no-feeder.json", empty: "context-empty-journal.md", gapBrief: "context-with-gap.md",
-            symlink: "status-journal-symlink.txt" };
-        Promise.all(Object.entries(NAMES).map(([k, n]) => text(n).then(t => [k, t]))).then(entries => {
-            const f = Object.fromEntries(entries);
+            symlink: "status-journal-symlink.txt", notInitTxt: "status-not-initialized.txt", healthy: "status-healthy.txt",
+            contextHelp: "help-context.txt" };
+        fixtures(NAMES).then(f => {
             for (const k of ["notInit", "emptyStatus", "gap", "noFeeder"]) f[k] = JSON.parse(f[k]);
             plate.append(node("p", "app-note",
                 "Post-install status and context handoff (BRA-252). Desktop 1280 and narrow 400, from the status fixtures. Synthetic only."));

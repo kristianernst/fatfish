@@ -12,9 +12,13 @@ Usage:
              status-context). With none, every job runs. Only the named
              PNGs are written.
 
-Needs python3 with Pillow and a local Chrome or Chromium (CHROME=/path/to/chrome
-overrides the lookup). Each job serves this folder on 127.0.0.1 and opens one
-page in headless Chrome at a device scale factor of 1. Nothing is fetched from
+The canonical renderer is headless Chrome or Chromium on Linux (see RENDERING.md
+here); the script refuses to run anywhere else. It needs python3 with Pillow, a
+local Chrome or Chromium (CHROME=/path/to/chrome overrides the lookup), and the
+Inter and Geist Mono fonts installed, as fc-match must resolve them; no font is
+fetched. Each job serves this folder on 127.0.0.1 and opens one page in headless
+Chrome at the job's fixed viewport, a device scale factor of 1 and no font
+hinting. Nothing is fetched from
 the network: Chrome's host resolution is mapped to NOTFOUND for every host
 except 127.0.0.1 (so Chrome's own background downloads fail too), and page
 requests outside the local server are refused. Chrome runs with its profile,
@@ -23,7 +27,7 @@ and TMPDIR, in one temp folder that is deleted when the job ends.
 Before it measures or captures, a job waits until every iframe (nested ones
 too) has loaded its own document, every document's fonts are loaded, every
 image has decoded, the page's own ready signal holds, and the layout has been
-stable for a few frames. Without the iframe wait, a render under load clipped
+stable for SETTLE_FRAMES frames, then waits a fixed QUIET_MS. Without the iframe wait, a render under load clipped
 frame 1 of first-run.html by 4px. Each PNG is cropped from one viewport
 screenshot, so a proof is exactly the element's box on the page.
 """
@@ -37,6 +41,7 @@ import os
 import queue
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -45,11 +50,15 @@ import time
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The page fonts. Both must be installed; Chrome never downloads one.
+FONTS = ("Inter", "Geist Mono")
+SETTLE_FRAMES = 3
+QUIET_MS = 250
 
 # Resolves once the page is settled: iframes, fonts, images, the page's ready
 # signal, then a stable layout (the same element boxes four frames running).
 SETTLE = r"""
-async (ready, watch) => {
+async (ready, watch, frames) => {
   const deadline = Date.now() + 30000;
   const frame = () => new Promise(r => requestAnimationFrame(() => r()));
   const docs = () => {
@@ -94,7 +103,7 @@ async (ready, watch) => {
     const now = boxes();
     same = now === last ? same + 1 : 0;
     last = now;
-    if (same >= 3) return true;
+    if (same >= frames) return true;
   }
 }
 """
@@ -193,7 +202,7 @@ class Chrome:
         # fetches) is re-rastered whole, so antialiased edges come out the same on every run, even under load.
         # --host-resolver-rules: every host but 127.0.0.1 resolves to NOTFOUND, so Chrome can't reach the
         # network on its own either (it otherwise downloads a model manifest in the background).
-        args = ["--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
+        args = ["--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1", "--font-render-hinting=none",
                 "--disable-partial-raster", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                 f"--window-size={size[0]},{size[1]}", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
                 "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync",
@@ -312,10 +321,11 @@ def run_job(job, origin):
                 raise RuntimeError(f"{job['page']}: {res['exceptionDetails'].get('exception', {}).get('description') or res['exceptionDetails']}")
             return res["result"].get("value")
 
-        call(SETTLE, job["ready"], job["crop"])
+        call(SETTLE, job["ready"], job["crop"], SETTLE_FRAMES)
         if job.get("action"):
             call(job["action"])
-            call(SETTLE, job["ready"], job["crop"])
+            call(SETTLE, job["ready"], job["crop"], SETTLE_FRAMES)
+        time.sleep(QUIET_MS / 1000)
         rects = call(RECTS, job["crop"])
         if blocked:
             raise RuntimeError(f"{job['page']}: blocked non-local requests: {blocked}")
@@ -347,9 +357,23 @@ def owner(name):
     return None
 
 
+def check_host():
+    """Linux, with every page font installed."""
+    if not sys.platform.startswith("linux"):
+        sys.exit("render-proofs: the canonical renderer is headless Chrome on Linux; see ui/space/RENDERING.md")
+    for font in FONTS:
+        try:
+            got = subprocess.run(["fc-match", "-f", "%{family}", font], capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            sys.exit("render-proofs: fc-match (fontconfig) is required to check the page fonts")
+        if font not in got.split(","):
+            sys.exit(f"render-proofs: font {font} is not installed (fc-match gives {got}); see ui/space/RENDERING.md")
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         sys.exit(__doc__)
+    check_host()
     out, wanted = argv[0], {a.removesuffix(".png") for a in argv[1:]}
     unknown = sorted(n for n in wanted if n not in JOBS and not owner(n))
     if unknown:
