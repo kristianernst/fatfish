@@ -459,11 +459,10 @@ fn usage_lines_exit_64() {
         }
         let piped = home.run(args, "", false);
         let want_json = "{\"v\":1,\"ok\":false,\"code\":\"usage\",\"retryable\":false}\n";
-        if piped.out != want_json {
-            failures.push(format!(
-                "{args:?} (piped): got {:?}, want {want_json:?}",
-                piped.out
-            ));
+        let got = (piped.code, piped.out.as_str(), piped.err.trim_end());
+        let want = (64, want_json, *line);
+        if got != want {
+            failures.push(format!("{args:?} (piped): got {got:?}, want {want:?}"));
         }
     }
     assert!(
