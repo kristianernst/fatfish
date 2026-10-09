@@ -146,7 +146,8 @@
         }
 
         .install-copy:focus-visible,
-        .install-quiet a:focus-visible {
+        .install-quiet a:focus-visible,
+        .install-code code:focus-visible {
             outline: 2px solid var(--color-accent-control);
             outline-offset: var(--space-1);
         }
@@ -363,7 +364,7 @@
                             <div class="install-command">
                                 <p class="install-command-label">Install from a terminal</p>
                                 <div class="install-code">
-                                    <code></code>
+                                    <code tabindex="0" aria-label="Install from a terminal"></code>
                                     <button type="button" class="install-copy" data-copy><img src="icons/copy-inverse.svg" width="20" height="20" alt="">Copy</button>
                                 </div>
                                 <p class="install-copy-status" role="status" aria-live="polite"></p>
@@ -388,6 +389,7 @@
             const f = Object.assign(node("template"), { innerHTML: DOWNLOAD }).content.firstElementChild;
             Object.assign(f, { id: `install-download-${variant}`, ariaLabel: label }).classList.add(`is-${variant}`);
             f.querySelector("[data-copy]").ariaLabel = `Copy install command, ${variant} layout`;
+            f.querySelector("code").setAttribute("aria-label", `Install from a terminal, ${variant} layout`);
             COMMAND.split("/").forEach((part, i) => f.querySelector("code").append(...(i ? ["/", node("wbr")] : []), part));
             f.querySelector(".install-sha").textContent = `sha256 ${SHA256.slice(0, 12)}`;
             f.querySelector(".install-aside").prepend(terminal(TERMINALS[0], TERMINALS[0].lines.slice(0, 9),

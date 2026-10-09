@@ -190,6 +190,7 @@
             '  fatfish context "fix auth token refresh test" \\', "    --budget 800"];
         const LIVE = ["Live", "Healthy"];
 
+        const linesOf = s => s.replace(/\n$/, "").split("\n");
         const gapDetail = st => `Gap since ${when(st.gap.since, st.generated_at)}${feederFailedSuffix(st.gap)}`;
         const gapSentence = st => `${gapDetail(st)}. Some history may be missing.`;
 
@@ -289,8 +290,8 @@
             lines.push("", "Sources");
             for (const s of st.sources) {
                 if (s.state === "parked" || s.state === "not_installed") continue;
-                const detail = sourceRow(s, st.generated_at).detail;
-                lines.push(s.state === "live" ? [s.label, "Live"] : s.label, `  ${detail}`);
+                const src = sourceRow(s, st.generated_at);
+                lines.push(s.state === "live" || s.state === "idle" ? [s.label, src.meta] : s.label, `  ${src.detail}`);
             }
             lines.push("", ...PARKED);
             return lines;
@@ -345,7 +346,7 @@
                 wrapped({ icon: "archive", title: "fatfish context", detail: "fatfish context for: <terms>. Nothing captured yet.", meta: "Exit 0" }),
                 wrapped({ icon: "search", title: "fatfish recent", detail: "Nothing stored yet. See fatfish ingest --help", meta: "Exit 0" }));
             const got = () => {
-                const card = panel(header("What the agent gets", ["The rest of the brief still prints"], false, "Proposed, CLI copy v1.14"),
+                const card = panel(header("What the agent gets", ["The rest of the brief still prints"]),
                     wrapped({ icon: "info", title: gapSentence(f.gap), detail: `With no feeder: ${noFeeder}`, meta: "Exit 4" }),
                     node("pre", "post-brief", brief.join("\n")));
                 card.classList.add("is-grow");
@@ -366,8 +367,9 @@
                         { label: "fatfish init (exit 0)", lines: [`${HOME}fatfish init`, "Key created", "  ~/.config/fatfish/agents.key",
                             "Journal created", "  ~/.local/share/fatfish/agents/", "", "fatfish", STORED, CAPTURE, "", "Add a note", `  ${ADD}`] },
                         { label: "First fatfish status (exit 0, the empty state)", lines: [`${HOME}fatfish status`, ...statusLines(f.emptyStatus), `${HOME}echo $?`, "0"] },
+                        { label: "Journal file is a symlink (exit 2; status-journal-symlink.txt)", lines: [`${HOME}fatfish status`, ...linesOf(f.symlink), `${HOME}echo $?`, "2"] },
                     ],
-                    caption: "2 First status: fatfish init, then the first status. Exit 0: set up, nothing connected. Status text is status-empty.json (status contract v1.7). Init leads with Add a note. Privacy lines are the two CLI sentences." },
+                    caption: "2 First status: fatfish init, then the first status. Exit 0: set up, nothing connected. Status text is status-empty.json (status contract v1.7). A symlinked journal is status-journal-symlink.txt, exit 2. Init leads with Add a note. Privacy lines are the two CLI sentences." },
                 { id: "post-3", make: () => [emptyHome(), panel(header("Next step"), wrapped({ icon: "notes", title: "Add a note", detail: ADD })), agents()],
                     term: [
                         { label: "Empty journal: reads exit 0, nothing to hand over", lines: [
@@ -396,9 +398,9 @@
                         `${HOME}fatfish status`, ...statusLines(f.noFeeder), `${HOME}echo $?`, "4"] }],
                     caption: "6b Gap with no feeder: Gap since 09:40, exit 4, every source keeps its state. The plain line is used when the feeder is unset. A paused gap is not a fault and never shows as a gap." },
                 { id: "post-6c", opts: { hug: true, narrow: false }, make: got,
-                    term: [{ label: "Proposed: context while a gap is open (exit 4)", lines: [
+                    term: [{ label: "fatfish context while a gap is open (exit 4; context-with-gap.md)", lines: [
                         `${HOME}fatfish context release checklist --budget 800`, ...brief, `${HOME}echo $?`, "4"] }],
-                    caption: "6c Context with an open gap (proposed, CLI copy v1.14): context exits 4 and the brief still prints. The gap line is the second line, after the header, so the not-instructions line stays first." },
+                    caption: "6c Context with an open gap: context exits 4 and the brief still prints. The gap line is the second line, after the header, so the not-instructions line stays first. Terminal: context-with-gap.md." },
             ];
         }
 
@@ -408,7 +410,8 @@
             return r.text();
         });
         const NAMES = { notInit: "status-not-initialized.json", emptyStatus: "status-empty.json", gap: "status-gap.json",
-            noFeeder: "status-gap-no-feeder.json", empty: "context-empty-journal.md", gapBrief: "context-with-gap.md" };
+            noFeeder: "status-gap-no-feeder.json", empty: "context-empty-journal.md", gapBrief: "context-with-gap.md",
+            symlink: "status-journal-symlink.txt" };
         Promise.all(Object.entries(NAMES).map(([k, n]) => text(n).then(t => [k, t]))).then(entries => {
             const f = Object.fromEntries(entries);
             for (const k of ["notInit", "emptyStatus", "gap", "noFeeder"]) f[k] = JSON.parse(f[k]);

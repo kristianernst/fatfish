@@ -23,6 +23,8 @@ cargo test --locked
 cargo run --locked -- fixtures
 python3 -B scripts/sp03_evidence.py
 python3 -B scripts/linux_fake_lane_reports.py --self-test
+# ui/space fixture copies and inlined context goldens must match tests/fixtures (BRA-268).
+python3 -B scripts/space-golden-guard.py
 if [ "$(uname -s)" = Darwin ]; then
   sh scripts/build-probe.sh
 fi

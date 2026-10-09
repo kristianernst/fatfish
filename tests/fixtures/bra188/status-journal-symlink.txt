@@ -1,0 +1,2 @@
+Journal file is a symlink. Replace it with the real file
+Expected the journal at ~/.local/share/fatfish/agents/

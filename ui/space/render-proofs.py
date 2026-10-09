@@ -135,7 +135,7 @@ JOBS = {
                          name=lambda r: {"install-download-desktop": "install-copy-copied-build",
                                          "install-download-narrow": "install-copy-failed-build"}[r["id"]],
                          action=COPY_STATES),
-    "status": dict(page="status.html", size=(1296, 2600), ready='document.querySelectorAll(".status-cell").length === 8',
+    "status": dict(page="status.html", size=(1296, 2600), ready='document.querySelectorAll(".status-cell").length === 9',
                    crop="section.panel", name=lambda r: STATUS_NAMES.get(r["id"], r["id"]) + "-build"),
     "sources": dict(page="sources.html", size=(1500, 12000), ready='document.getElementById("forget-copy-not-removed")',
                     crop=".app-frame", name=lambda r: r["id"].removesuffix("-app") + "-build"),
