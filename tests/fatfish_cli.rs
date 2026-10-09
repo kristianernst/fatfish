@@ -1,5 +1,5 @@
 //! The `fatfish` binary end to end: Ive's BRA-188 v1.6 reject goldens, the
-//! acceptance smoke test, and copy v1.4 lines, on a pipe and on a terminal.
+//! acceptance smoke test, and CLI copy through v1.14, on a pipe and on a terminal.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};

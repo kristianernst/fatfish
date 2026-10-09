@@ -1,4 +1,4 @@
-//! search and recent on a terminal (copy v1.4 part 2):
+//! search and recent on a terminal:
 //! `<time>  <feeder>  <locator>  <snippet>`, at most 64 columns.
 
 use fatfish_spikes::engine::{Hit, Preview};

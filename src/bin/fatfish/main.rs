@@ -1,6 +1,6 @@
 //! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, search,
-//! recent, context, status, forget and version over the engine. Std-only arguments; every line is
-//! from copy v1.4. Text on a terminal, JSON when piped or with `--json`.
+//! recent, context, status, forget and version over the engine. Std-only arguments.
+//! Help screens are CLI copy v1.14 (BRA-248). Text on a terminal, JSON when piped or with `--json`.
 
 mod copy;
 mod help;
@@ -222,7 +222,7 @@ impl Cli {
                 _ => unknown_line(&command),
             }));
         }
-        // context always prints markdown, so it has no --json (copy v1.4).
+        // context always prints markdown, so it has no --json (CLI copy v1.14).
         if command == "context" && self.args.json {
             return Err(Fail::Usage(
                 "Unknown option for context: --json. See fatfish context --help".into(),

@@ -1,7 +1,6 @@
 //! Help text. The rewrapped screens are CLI copy v1.14 (BRA-248): the same
 //! words, broken at 55 characters. `version` is unchanged.
 
-// CLI copy v1.14 (BRA-248).
 pub const TOP: &str = "\
 Usage: fatfish <command> [options]
 
@@ -51,7 +50,6 @@ pub fn command(name: &str) -> Option<&'static str> {
         .map(|(_, text)| *text)
 }
 
-// CLI copy v1.14 (BRA-248).
 const INIT: &str = "\
 Usage: fatfish init [--json]
 
@@ -74,7 +72,6 @@ Example
   fatfish init
 ";
 
-// CLI copy v1.14 (BRA-248).
 const INGEST: &str = "\
 Usage: fatfish ingest [--json] < lines.jsonl
        fatfish ingest --feeder note --text TEXT
@@ -114,7 +111,6 @@ Example
     --text \"Swapped the sleep for a clock\"
 ";
 
-// CLI copy v1.14 (BRA-248).
 const SEARCH: &str = "\
 Usage: fatfish search <terms...> [options]
 
@@ -141,7 +137,6 @@ Example
   fatfish search auth token --since 7d --limit 5
 ";
 
-// CLI copy v1.14 (BRA-248).
 const RECENT: &str = "\
 Usage: fatfish recent [options]
 
@@ -166,7 +161,6 @@ Example
   fatfish recent --since 1d --feeder note
 ";
 
-// CLI copy v1.14 (BRA-248).
 const CONTEXT: &str = "\
 Usage: fatfish context <terms...> [options]
        fatfish context --since T [options]
@@ -192,7 +186,6 @@ Example
     --budget 800
 ";
 
-// CLI copy v1.14 (BRA-248).
 const STATUS: &str = "\
 Usage: fatfish status [--json]
 
@@ -213,7 +206,6 @@ Example
   fatfish status --json
 ";
 
-// CLI copy v1.14 (BRA-248).
 const FORGET: &str = "\
 Usage: fatfish forget --id ID [--dry-run] [--json]
        fatfish forget --feeder F [--dry-run] [--json]

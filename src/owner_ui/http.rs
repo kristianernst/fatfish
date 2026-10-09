@@ -68,6 +68,116 @@ pub(crate) fn page(session: &super::OwnerPanel, route: &str, query: &str) -> Str
     }
 }
 
+const NAV: u8 = 1;
+const QUERY: u8 = 2;
+const POST_QUERY: u8 = 3;
+
+/// GET routes. `QUERY` reads `q` on GET and POST. `POST_QUERY` reads `q` only on POST.
+const ROUTES: &[(&str, u8)] = &[
+    ("/home", NAV),
+    ("/context", NAV),
+    ("/storage", NAV),
+    ("/session", NAV),
+    ("/journal", QUERY),
+    ("/sources", NAV),
+    ("/offline", NAV),
+    ("/denied", QUERY),
+    ("/unreachable", NAV),
+    ("/forget-confirm", NAV),
+    ("/cancel", NAV),
+    ("/settings", QUERY),
+    ("/about", QUERY),
+    ("/help", QUERY),
+    ("/quit", POST_QUERY),
+    ("/update", QUERY),
+    ("/shortcuts", QUERY),
+    ("/welcome", QUERY),
+    ("/account", QUERY),
+    ("/privacy", QUERY),
+    ("/restart", POST_QUERY),
+    ("/search", QUERY),
+    ("/sync", QUERY),
+    ("/export", QUERY),
+    ("/cache", POST_QUERY),
+    ("/notify", QUERY),
+    ("/interrupt", POST_QUERY),
+    ("/unenroll", POST_QUERY),
+    ("/battery", NAV),
+    ("/releases", NAV),
+    ("/diagnostics", QUERY),
+    ("/backup", POST_QUERY),
+    ("/history", QUERY),
+    ("/contact", QUERY),
+    ("/disk", POST_QUERY),
+    ("/rate", QUERY),
+    ("/migrate", QUERY),
+    ("/a11y", QUERY),
+    ("/failed", POST_QUERY),
+    ("/pending", POST_QUERY),
+    ("/whatsnew", POST_QUERY),
+    ("/feedback", POST_QUERY),
+    ("/reconnect", POST_QUERY),
+    ("/crash", POST_QUERY),
+    ("/signout", POST_QUERY),
+    ("/login", POST_QUERY),
+    ("/mic", POST_QUERY),
+    ("/suspend", POST_QUERY),
+    ("/wipe", POST_QUERY),
+    ("/quiet", POST_QUERY),
+    ("/display", POST_QUERY),
+    ("/thermal", POST_QUERY),
+    ("/rename", POST_QUERY),
+    ("/exportdone", POST_QUERY),
+    ("/permission", POST_QUERY),
+    ("/updateinstall", POST_QUERY),
+    ("/share", POST_QUERY),
+    ("/archive", POST_QUERY),
+    ("/locked", POST_QUERY),
+    ("/sourcegone", POST_QUERY),
+    ("/diagnosticsdemo", POST_QUERY),
+    ("/move", POST_QUERY),
+    ("/timezone", POST_QUERY),
+    ("/exportfailed", POST_QUERY),
+    ("/clipboard", POST_QUERY),
+    ("/resetsettings", POST_QUERY),
+    ("/language", POST_QUERY),
+    ("/metered", POST_QUERY),
+    ("/devicebusy", POST_QUERY),
+    ("/clearrecent", POST_QUERY),
+    ("/appearance", POST_QUERY),
+    ("/vpn", POST_QUERY),
+    ("/focusassist", POST_QUERY),
+    ("/forgetdevice", POST_QUERY),
+    ("/locale", POST_QUERY),
+    ("/lowmemory", POST_QUERY),
+    ("/screensharing", POST_QUERY),
+    ("/removeenroll", POST_QUERY),
+    ("/scale", POST_QUERY),
+    ("/bluetooth", POST_QUERY),
+    ("/extdisplay", POST_QUERY),
+    ("/pauseall", POST_QUERY),
+    ("/orientation", POST_QUERY),
+    ("/printer", POST_QUERY),
+    ("/hotspot", POST_QUERY),
+    ("/resumeall", POST_QUERY),
+    ("/nightlight", POST_QUERY),
+    ("/inputlanguage", POST_QUERY),
+    ("/powersave", POST_QUERY),
+    ("/stopall", POST_QUERY),
+    ("/fontsize", POST_QUERY),
+    ("/contrast", POST_QUERY),
+    ("/headphones", POST_QUERY),
+    ("/airplane", POST_QUERY),
+];
+
+fn route_kind(route: &str) -> u8 {
+    ROUTES
+        .iter()
+        .find(|(path, _)| *path == route)
+        .map(|(_, kind)| *kind)
+        .unwrap_or(0)
+}
+
 pub(crate) fn dispatch(
     session: &mut super::OwnerPanel,
     method: &str,
@@ -98,103 +208,7 @@ pub(crate) fn dispatch(
     if route == "/inspect" {
         let q = form_q(query);
         let _ = session.command("inspect", &q);
-    } else if matches!(
-        route,
-        "/home"
-            | "/context"
-            | "/storage"
-            | "/session"
-            | "/journal"
-            | "/sources"
-            | "/offline"
-            | "/denied"
-            | "/unreachable"
-            | "/forget-confirm"
-            | "/cancel"
-            | "/settings"
-            | "/about"
-            | "/help"
-            | "/quit"
-            | "/update"
-            | "/shortcuts"
-            | "/welcome"
-            | "/account"
-            | "/privacy"
-            | "/restart"
-            | "/search"
-            | "/sync"
-            | "/export"
-            | "/cache"
-            | "/notify"
-            | "/interrupt"
-            | "/unenroll"
-            | "/battery"
-            | "/releases"
-            | "/diagnostics"
-            | "/backup"
-            | "/history"
-            | "/contact"
-            | "/disk"
-            | "/rate"
-            | "/migrate"
-            | "/a11y"
-            | "/failed"
-            | "/pending"
-            | "/whatsnew"
-            | "/feedback"
-            | "/reconnect"
-            | "/crash"
-            | "/signout"
-            | "/login"
-            | "/mic"
-            | "/suspend"
-            | "/wipe"
-            | "/quiet"
-            | "/display"
-            | "/thermal"
-            | "/rename"
-            | "/exportdone"
-            | "/permission"
-            | "/updateinstall"
-            | "/share"
-            | "/archive"
-            | "/locked"
-            | "/sourcegone"
-            | "/diagnosticsdemo"
-            | "/move"
-            | "/timezone"
-            | "/exportfailed"
-            | "/clipboard"
-            | "/resetsettings"
-            | "/language"
-            | "/metered"
-            | "/devicebusy"
-            | "/clearrecent"
-            | "/appearance"
-            | "/vpn"
-            | "/focusassist"
-            | "/forgetdevice"
-            | "/locale"
-            | "/lowmemory"
-            | "/screensharing"
-            | "/removeenroll"
-            | "/scale"
-            | "/bluetooth"
-            | "/extdisplay"
-            | "/pauseall"
-            | "/orientation"
-            | "/printer"
-            | "/hotspot"
-            | "/resumeall"
-            | "/nightlight"
-            | "/inputlanguage"
-            | "/powersave"
-            | "/stopall"
-            | "/fontsize"
-            | "/contrast"
-            | "/headphones"
-            | "/airplane"
-    ) {
+    } else if route_kind(route) != 0 {
         let arg = routed_arg(method, route, query);
         let _ = session.command(route.trim_start_matches('/'), &arg);
     }
@@ -319,188 +333,15 @@ fn form_q(query: &str) -> String {
         .unwrap_or_else(|| super::CANARY.to_string())
 }
 
-fn execute_on_go(route: &str) -> bool {
-    matches!(
-        route,
-        "/cache"
-            | "/restart"
-            | "/backup"
-            | "/disk"
-            | "/interrupt"
-            | "/unenroll"
-            | "/crash"
-            | "/signout"
-            | "/suspend"
-            | "/wipe"
-            | "/rename"
-            | "/archive"
-            | "/locked"
-            | "/move"
-            | "/resetsettings"
-            | "/clearrecent"
-            | "/forgetdevice"
-            | "/removeenroll"
-            | "/pauseall"
-            | "/resumeall"
-            | "/stopall"
-            | "/quit"
-    )
-}
-
-fn execute_on_get(route: &str) -> bool {
-    execute_on_go(route)
-        || matches!(
-            route,
-            "/failed"
-                | "/pending"
-                | "/whatsnew"
-                | "/feedback"
-                | "/reconnect"
-                | "/login"
-                | "/mic"
-                | "/quiet"
-                | "/display"
-                | "/thermal"
-                | "/exportdone"
-                | "/permission"
-                | "/updateinstall"
-                | "/share"
-                | "/archive"
-                | "/locked"
-                | "/sourcegone"
-                | "/diagnosticsdemo"
-                | "/move"
-                | "/timezone"
-                | "/exportfailed"
-                | "/clipboard"
-                | "/resetsettings"
-                | "/language"
-                | "/metered"
-                | "/devicebusy"
-                | "/clearrecent"
-                | "/appearance"
-                | "/vpn"
-                | "/focusassist"
-                | "/forgetdevice"
-                | "/locale"
-                | "/lowmemory"
-                | "/screensharing"
-                | "/removeenroll"
-                | "/scale"
-                | "/bluetooth"
-                | "/extdisplay"
-                | "/pauseall"
-                | "/orientation"
-                | "/printer"
-                | "/hotspot"
-                | "/resumeall"
-                | "/nightlight"
-                | "/inputlanguage"
-                | "/powersave"
-                | "/stopall"
-                | "/fontsize"
-                | "/contrast"
-                | "/headphones"
-                | "/airplane"
-        )
-}
-
 fn routed_arg(method: &str, route: &str, query: &str) -> String {
     if route == "/record" {
         return form_q(query);
     }
-    if !matches!(
-        route,
-        "/journal"
-            | "/settings"
-            | "/about"
-            | "/help"
-            | "/denied"
-            | "/update"
-            | "/shortcuts"
-            | "/welcome"
-            | "/account"
-            | "/privacy"
-            | "/restart"
-            | "/search"
-            | "/sync"
-            | "/export"
-            | "/cache"
-            | "/notify"
-            | "/backup"
-            | "/disk"
-            | "/interrupt"
-            | "/unenroll"
-            | "/diagnostics"
-            | "/history"
-            | "/contact"
-            | "/rate"
-            | "/migrate"
-            | "/a11y"
-            | "/failed"
-            | "/pending"
-            | "/whatsnew"
-            | "/feedback"
-            | "/reconnect"
-            | "/crash"
-            | "/signout"
-            | "/login"
-            | "/mic"
-            | "/suspend"
-            | "/wipe"
-            | "/quiet"
-            | "/display"
-            | "/thermal"
-            | "/rename"
-            | "/exportdone"
-            | "/permission"
-            | "/updateinstall"
-            | "/share"
-            | "/archive"
-            | "/locked"
-            | "/sourcegone"
-            | "/diagnosticsdemo"
-            | "/move"
-            | "/timezone"
-            | "/exportfailed"
-            | "/clipboard"
-            | "/resetsettings"
-            | "/language"
-            | "/metered"
-            | "/devicebusy"
-            | "/clearrecent"
-            | "/appearance"
-            | "/vpn"
-            | "/focusassist"
-            | "/forgetdevice"
-            | "/locale"
-            | "/lowmemory"
-            | "/screensharing"
-            | "/removeenroll"
-            | "/scale"
-            | "/bluetooth"
-            | "/extdisplay"
-            | "/pauseall"
-            | "/orientation"
-            | "/printer"
-            | "/hotspot"
-            | "/resumeall"
-            | "/nightlight"
-            | "/inputlanguage"
-            | "/powersave"
-            | "/stopall"
-            | "/fontsize"
-            | "/contrast"
-            | "/headphones"
-            | "/airplane"
-            | "/quit"
-    ) {
-        return String::new();
+    match route_kind(route) {
+        QUERY => form_arg(query),
+        POST_QUERY if method == "POST" => form_arg(query),
+        _ => String::new(),
     }
-    if method != "POST" && execute_on_get(route) {
-        return String::new();
-    }
-    form_arg(query)
 }
 
 fn form_arg(query: &str) -> String {
