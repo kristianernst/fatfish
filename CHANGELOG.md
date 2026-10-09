@@ -10,6 +10,7 @@ No generator. Only record what shipped.
 - SPACE `ui/space/` primitives and static demos: Row, Section label, Icon button, Text field, Panel, Together panel, Session detail. BRA-152–155, BRA-157, BRA-159, BRA-161, BRA-162 (#99, #101, #103, #105, #112, #113, #115, #116).
 - Journal writer lock released on failed open and drop (BRA-150, #118). SQLCipher test build and `journal_contract` fixes (BRA-147, BRA-158, BRA-164; #108, #109, #119).
 - Hygiene and docs sweep: src helper collapses (BRA-95, BRA-135–138), living-doc stamps (BRA-94, BRA-96, BRA-103, BRA-104, BRA-139–145, BRA-151, BRA-156, BRA-163), Linux `check.sh` prerequisites (BRA-165, BRA-167). PRs #88–#94, #96–#98, #100, #102, #104, #106, #107, #110, #111, #114, #117, #120, #122.
+- Refusing a newer journal (`forget --dry-run` and open) still prints the upgrade line, and that read now goes through the snapshot view so it no longer leaves an empty `-wal` and a 32 KiB `-shm` beside the store (BRA-206, #152).
 
 ## 2026-09-30: M1.1–M1.3 on main
 
