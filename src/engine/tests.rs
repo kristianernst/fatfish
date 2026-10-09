@@ -969,6 +969,23 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     assert_eq!(engine.forget(&Selector::All), gone(1, 0));
 }
 
+/// Clears the test-only snapshot probe hook on drop, including when the test panics.
+#[must_use]
+struct SnapshotProbeHook;
+
+impl SnapshotProbeHook {
+    fn set(reason: &'static str) -> Self {
+        journal::force_snapshot_probe_error(Some(reason));
+        Self
+    }
+}
+
+impl Drop for SnapshotProbeHook {
+    fn drop(&mut self) {
+        journal::force_snapshot_probe_error(None);
+    }
+}
+
 /// A snapshot error other than journal_snapshot_unavailable must stay fail-closed: the probe
 /// must not fall back to the main-file open. Kills the "fallback on any error" mutation of
 /// the BRA-206 match arm.
@@ -977,11 +994,27 @@ fn a_non_unavailable_snapshot_error_does_not_fall_back() {
     let home = newer_home();
     let before = journal_files(&home.paths);
     assert!(!has(&home.paths, "journal.db-wal") && !has(&home.paths, "journal.db-shm"));
-    journal::force_snapshot_probe_error(Some("injected_snapshot_error"));
-    let probe = journal::stored_format(&home.paths.journal, &home.key());
-    journal::force_snapshot_probe_error(None);
+    let probe = {
+        let _hook = SnapshotProbeHook::set("injected_snapshot_error");
+        journal::stored_format(&home.paths.journal, &home.key())
+    };
     assert_eq!(probe, Err("injected_snapshot_error".into()));
     // No fallback: directory byte-identical, still no -wal/-shm.
     assert_eq!(journal_files(&home.paths), before);
     assert!(!has(&home.paths, "journal.db-wal") && !has(&home.paths, "journal.db-shm"));
+}
+
+/// A panic while the hook is set must not leave it set for the next test on this thread.
+#[test]
+fn a_panic_while_the_snapshot_probe_hook_is_set_clears_it() {
+    let home = newer_home();
+    let panicked = std::panic::catch_unwind(|| {
+        let _hook = SnapshotProbeHook::set("injected_snapshot_error");
+        panic!("snapshot probe hook");
+    });
+    assert!(panicked.is_err());
+    assert_eq!(
+        journal::stored_format(&home.paths.journal, &home.key()).as_deref(),
+        Ok("4")
+    );
 }
