@@ -70,6 +70,50 @@ mod seams;
 const CANARY: &str = "journalcanaryeightyseven";
 const DATE: &str = "2026-09-15T08:00:00.000000000Z";
 
+thread_local! {
+    static QUEUE_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static WAL_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn queue_byte_cap() -> usize {
+    QUEUE_CAP.with(|cap| cap.get().unwrap_or(QUEUE_BYTES))
+}
+
+pub(super) fn wal_byte_cap() -> u64 {
+    WAL_CAP.with(|cap| cap.get().unwrap_or(WAL_CEILING))
+}
+
+/// Restores the production cap when dropped, including on panic.
+pub(super) struct TestCap {
+    queue: Option<usize>,
+    wal: Option<u64>,
+}
+
+impl TestCap {
+    pub(super) fn queue(bytes: usize) -> Self {
+        Self {
+            queue: QUEUE_CAP.with(|cap| cap.replace(Some(bytes))),
+            wal: WAL_CAP.with(|cap| cap.get()),
+        }
+    }
+
+    pub(super) fn wal(bytes: u64) -> Self {
+        Self {
+            queue: QUEUE_CAP.with(|cap| cap.get()),
+            wal: WAL_CAP.with(|cap| cap.replace(Some(bytes))),
+        }
+    }
+}
+
+impl Drop for TestCap {
+    fn drop(&mut self) {
+        let queue = self.queue;
+        let wal = self.wal;
+        QUEUE_CAP.with(|cap| cap.set(queue));
+        WAL_CAP.with(|cap| cap.set(wal));
+    }
+}
+
 #[test]
 fn keyed_native_fixture_creates_reopens_and_preserves_existing_store() {
     let fixture = Fixture::new();
@@ -722,16 +766,18 @@ fn partial_modalities_keep_valid_evidence_without_a_gap() {
 
 #[test]
 fn queue_counts_metadata_and_payload_descriptors() {
+    assert_eq!(QUEUE_BYTES, 32 * 1024 * 1024);
+    let _cap = TestCap::queue(8 * 1024);
     let f = Fixture::new();
     let mut j = f.create();
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
-    let version = format!("{}/1", "a".repeat(33 * 1024 * 1024 - 2));
+    let version = format!("{}/1", "a".repeat(8 * 1024));
     s.metadata["representations"][0]["projection_version"] = json!(version.clone());
     s.payloads[0].projection_version = version;
     s.payloads[0].keyed_digest = j.digest(&s.workspace, &s.payloads[0]);
     assert_eq!(schema::validate_submitted(&s.metadata), Ok(()));
-    assert!(s.byte_len() > 32 * 1024 * 1024);
+    assert!(s.byte_len() > queue_bytes());
     assert!(s.payloads[0].bytes.len() < 1024);
     assert_eq!(
         j.accept(s, &allow),

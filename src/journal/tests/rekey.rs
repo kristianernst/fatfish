@@ -143,6 +143,77 @@ fn legacy_journal(f: &Fixture, rows: i64) -> (Cell, std::time::Duration) {
     (expected, took)
 }
 
+fn downgrade_format_3(db: &Connection) {
+    db.execute("DROP INDEX observations_by_workspace_sequence", &[])
+        .unwrap();
+    db.execute("DROP INDEX observations_by_source_locator", &[])
+        .unwrap();
+    db.execute("ALTER TABLE observations DROP COLUMN locator", &[])
+        .unwrap();
+    db.execute(
+        "UPDATE schema_meta SET value='3' WHERE key='schema_version'",
+        &[],
+    )
+    .unwrap();
+}
+
+/// Leaves a quiescent raw-key file at format 3. `broken` keeps `locator`, so format 4's
+/// `ADD COLUMN` fails and the upgrade stops after the copy.
+fn seal_format_3(j: &Journal, broken: bool) {
+    if broken {
+        j.db.execute("DROP INDEX observations_by_workspace_sequence", &[])
+            .unwrap();
+        j.db.execute("DROP INDEX observations_by_source_locator", &[])
+            .unwrap();
+        j.db.execute(
+            "UPDATE schema_meta SET value='3' WHERE key='schema_version'",
+            &[],
+        )
+        .unwrap();
+    } else {
+        downgrade_format_3(&j.db);
+    }
+    assert!(super::super::checkpoint(&j.db).unwrap());
+}
+
+fn format3_journal(f: &Fixture, broken: bool) {
+    let mut j = f.create();
+    let s = submitted(&j, CANARY, "personal", DATE, false);
+    register(&mut j, &s);
+    commit(&mut j, s);
+    never_expire(&j.db);
+    seal_format_3(&j, broken);
+}
+
+fn format3_rows(f: &Fixture, days: &[i64]) {
+    let mut j = f.create();
+    for (i, day) in days.iter().enumerate() {
+        let s = submitted(&j, &format!("{CANARY}{i}"), "personal", DATE, false);
+        register(&mut j, &s);
+        let (id, _) = commit(&mut j, s);
+        let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*day));
+        for table in ["observation_expiry", "observation_payloads"] {
+            j.db.execute(
+                &format!("UPDATE {table} SET expires_at_utc=?1 WHERE observation_id=?2"),
+                &[Param::Text(&at), Param::Text(&id)],
+            )
+            .unwrap();
+        }
+    }
+    seal_format_3(&j, false);
+}
+
+fn raw_open(f: &Fixture) -> Connection {
+    f.cipher
+        .open_as(&f.directory.join("journal.db"), f.key.as_ref(), false, true)
+        .unwrap()
+}
+
+fn repair_format_3(db: &Connection) {
+    db.execute("ALTER TABLE observations DROP COLUMN locator", &[])
+        .unwrap();
+}
+
 fn forms(f: &Fixture, key: &[u8]) -> [Result<Connection, String>; 2] {
     let path = f.directory.join("journal.db");
     [true, false].map(|raw| f.cipher.open_as(&path, key, false, raw))
@@ -364,9 +435,10 @@ fn rekey_is_verified_before_success_and_the_copy_is_kept() {
 fn wrong_raw_key_and_wrong_passphrase_fail_closed() {
     for legacy in [true, false] {
         let f = Fixture::new();
-        legacy_journal(&f, 0);
-        if !legacy {
-            drop(f.reopen());
+        if legacy {
+            legacy_journal(&f, 0);
+        } else {
+            drop(f.create());
         }
         let mut wrong = Zeroizing::new(*f.key);
         wrong[0] ^= 1;
@@ -481,17 +553,15 @@ fn a_stuck_upgrade_keeps_its_copy_past_the_window() {
 fn the_copy_window_restarts_when_the_upgrade_completes() {
     // With the marker, and without it as #130's build would leave the store.
     for marker in [true, false] {
-        let f = orphan_fixture();
+        let f = Fixture::new();
+        format3_journal(&f, true);
         let original = fs::read(f.directory.join("journal.db")).unwrap();
         assert!(open_on(&f, 0).is_err() && open_on(&f, 10).is_err());
         if !marker {
             fs::remove_file(f.directory.join("journal.upgrade-pending")).unwrap();
         }
-        let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
-            panic!("not rekeyed")
-        };
-        db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
-            .unwrap();
+        let db = raw_open(&f);
+        repair_format_3(&db);
         drop(db);
         let mut j = open_on(&f, 10).unwrap();
         assert_eq!(fs::read(copy(&f)).unwrap(), original, "marker={marker}");
@@ -512,15 +582,13 @@ fn the_copy_window_restarts_when_the_upgrade_completes() {
 
 #[test]
 fn a_failed_restamp_after_the_upgrade_is_retried_on_the_next_open() {
-    let f = orphan_fixture();
+    let f = Fixture::new();
+    format3_journal(&f, true);
     let original = fs::read(f.directory.join("journal.db")).unwrap();
     let marker = f.directory.join("journal.upgrade-pending");
     assert!(open_on(&f, 0).is_err());
-    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
-        panic!("not rekeyed")
-    };
-    db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
-        .unwrap();
+    let db = raw_open(&f);
+    repair_format_3(&db);
     drop(db);
     let written = fs::metadata(copy(&f)).unwrap().modified().unwrap();
     // The store reaches format 4; only the restamp fails. That is no failed migration.
@@ -565,15 +633,13 @@ fn a_failed_restamp_after_the_upgrade_is_retried_on_the_next_open() {
 
 #[test]
 fn a_failed_marker_unlink_after_the_upgrade_is_retried_on_the_next_open() {
-    let f = orphan_fixture();
+    let f = Fixture::new();
+    format3_journal(&f, true);
     let original = fs::read(f.directory.join("journal.db")).unwrap();
     let marker = f.directory.join("journal.upgrade-pending");
     assert!(open_on(&f, 0).is_err());
-    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
-        panic!("not rekeyed")
-    };
-    db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
-        .unwrap();
+    let db = raw_open(&f);
+    repair_format_3(&db);
     drop(db);
     let inode = fs::metadata(copy(&f)).unwrap().ino();
     // The upgrade and the restamp land; only the marker unlink fails. The open succeeds.
@@ -606,14 +672,12 @@ fn a_failed_marker_unlink_after_the_upgrade_is_retried_on_the_next_open() {
 
 #[test]
 fn the_marker_unlink_counts_only_once_the_directory_is_synced() {
-    let f = orphan_fixture();
+    let f = Fixture::new();
+    format3_journal(&f, true);
     let marker = f.directory.join("journal.upgrade-pending");
     assert!(open_on(&f, 0).is_err());
-    let [Ok(db), _] = forms(&f, f.key.as_ref()) else {
-        panic!("not rekeyed")
-    };
-    db.execute("DELETE FROM sources WHERE source_id='orphan'", &[])
-        .unwrap();
+    let db = raw_open(&f);
+    repair_format_3(&db);
     drop(db);
     let syncs = MARKER_SYNCS.get();
     FAIL_SYNC.set(true);
@@ -658,7 +722,7 @@ fn an_upgrade_before_the_rekey_replaces_an_older_copy() {
 #[test]
 fn pre_upgrade_copy_expires_after_7_days_and_forget_removes_it() {
     let f = Fixture::new();
-    legacy_journal(&f, 0);
+    format3_journal(&f, false);
     let mut j = f.reopen();
     let written = OffsetDateTime::parse("2026-09-15T00:00:00Z", &Rfc3339).unwrap();
     File::options()
@@ -684,7 +748,7 @@ fn pre_upgrade_copy_expires_after_7_days_and_forget_removes_it() {
     drop(j);
 
     let f = Fixture::new();
-    legacy_journal(&f, 0);
+    format3_journal(&f, false);
     let mut j = f.reopen();
     let partial = f.directory.join("journal.pre-upgrade.db.partial");
     File::create(&partial).unwrap();
@@ -696,7 +760,7 @@ fn pre_upgrade_copy_expires_after_7_days_and_forget_removes_it() {
 #[test]
 fn a_forget_that_matches_nothing_keeps_the_copy() {
     let f = Fixture::new();
-    legacy_journal(&f, 0);
+    format3_journal(&f, false);
     let mut j = f.reopen();
     j.persist_resume().unwrap();
     let original = fs::read(copy(&f)).unwrap();
@@ -726,10 +790,9 @@ fn forget_all_with_only_gaps_drops_the_copy() {
     // George's #147 probe: no observation, one coverage gap. --all deletes the gap, so the copy
     // goes; a narrower forget leaves gaps alone and keeps it.
     let f = Fixture::new();
-    legacy_rows(&f, &[]);
-    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
-        panic!("not the passphrase form")
-    };
+    format3_rows(&f, &[]);
+    let db = raw_open(&f);
+    assert_eq!(scalar(&db, VERSION), Cell::Text("3".into()));
     let wall = format_utc(OffsetDateTime::now_utc());
     db.execute(
         "INSERT INTO coverage_gaps VALUES('gap','d1',?1,?1,'paused','all',NULL)",
@@ -751,7 +814,7 @@ fn forget_all_with_only_gaps_drops_the_copy() {
 #[test]
 fn forget_fails_and_deletes_no_rows_while_the_copy_cannot_be_removed() {
     let f = Fixture::new();
-    legacy_journal(&f, 0);
+    format3_journal(&f, false);
     let mut j = f.reopen();
     // A directory in the copy's place cannot be unlinked as a file, even by root.
     fs::remove_file(copy(&f)).unwrap();
@@ -777,12 +840,13 @@ fn forget_fails_and_deletes_no_rows_while_the_copy_cannot_be_removed() {
 fn pre_upgrade_copy_includes_rows_only_in_the_wal() {
     // Schema step only (raw-key format 2), and key plus schema (main's store).
     for raw in [true, false] {
-        let f = main_fixture();
-        if raw {
-            let path = f.directory.join("journal.db");
-            let db = f.cipher.open(&path, f.key.as_ref(), false).unwrap();
-            db.rekey(f.key.as_ref(), true).unwrap();
-        }
+        let f = if raw {
+            let f = Fixture::new();
+            format3_journal(&f, false);
+            f
+        } else {
+            main_fixture()
+        };
         // A writer commits one row and dies before any checkpoint.
         crash_upgrade_at(&f, "hot_wal", std::time::Duration::ZERO);
         let wal_row = |from: &Path| {
@@ -818,7 +882,8 @@ fn pre_upgrade_copy_includes_rows_only_in_the_wal() {
 
 #[test]
 fn upgrade_without_space_for_the_copy_is_refused_and_writes_nothing() {
-    let f = main_fixture();
+    let f = Fixture::new();
+    format3_journal(&f, false);
     let before = snapshot(&f.directory);
     DISK.set(Some(0));
     let refused = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
@@ -831,10 +896,9 @@ fn upgrade_without_space_for_the_copy_is_refused_and_writes_nothing() {
         ("journal_upgrade_needs_space", Some(2))
     );
     assert_eq!(snapshot(&f.directory), before);
-    let [_, Ok(old)] = forms(&f, f.key.as_ref()) else {
-        panic!("not the passphrase form")
-    };
-    assert_eq!(scalar(&old, VERSION), Cell::Text("2".into()));
+    let old = raw_open(&f);
+    assert!(!old.legacy_key());
+    assert_eq!(scalar(&old, VERSION), Cell::Text("3".into()));
     drop(old);
     // A crash mid-copy left a full `.partial`; a disk that fits one copy, not two, accepts.
     let len = fs::metadata(f.directory.join("journal.db")).unwrap().len();
@@ -849,7 +913,7 @@ fn upgrade_without_space_for_the_copy_is_refused_and_writes_nothing() {
 #[test]
 fn a_failed_copy_leaves_no_partial_and_no_upgrade() {
     let f = Fixture::new();
-    legacy_journal(&f, 0);
+    format3_journal(&f, false);
     FAIL_COPY.set(true);
     let failed = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
     FAIL_COPY.set(false);
@@ -859,7 +923,9 @@ fn a_failed_copy_leaves_no_partial_and_no_upgrade() {
     assert_eq!(code, "journal_migration_failed");
     assert!(!f.directory.join("journal.pre-upgrade.db.partial").exists());
     assert!(!copy(&f).exists());
-    assert!(matches!(forms(&f, f.key.as_ref()), [Err(_), Ok(_)]));
+    let stayed = raw_open(&f);
+    assert_eq!(scalar(&stayed, VERSION), Cell::Text("3".into()));
+    drop(stayed);
     // A leftover `.partial` that cannot be removed keeps its own code.
     File::create(f.directory.join("journal.pre-upgrade.db.partial")).unwrap();
     FAIL_SYNC.set(true);
@@ -982,7 +1048,7 @@ fn expiry_that_deletes_records_drops_the_copy() {
     // mid-upgrade (store below the current format) never reaches expire: open upgrades first.
     for stuck in [false, true] {
         let f = Fixture::new();
-        legacy_journal(&f, 0);
+        format3_journal(&f, false);
         let mut j = f.reopen();
         let original = fs::read(copy(&f)).unwrap();
         for table in ["observation_expiry", "observation_payloads"] {
@@ -1012,7 +1078,7 @@ fn expiry_that_deletes_records_drops_the_copy() {
     }
     // The copy goes first: if it cannot be removed, expire deletes nothing and fails.
     let f = Fixture::new();
-    legacy_journal(&f, 0);
+    format3_journal(&f, false);
     let mut j = f.reopen();
     j.db.execute(
         "UPDATE observation_expiry SET expires_at_utc='2026-11-02T00:00:00.000000000Z'",
@@ -1036,10 +1102,8 @@ fn expiry_that_deletes_only_gaps_drops_the_copy() {
     // George's #147 probe: no record is due, but a coverage gap that ended 5 days ago is due
     // on day 3 (gaps go 7 days after they end).
     let f = Fixture::new();
-    legacy_rows(&f, &[30]);
-    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
-        panic!("not the passphrase form")
-    };
+    format3_rows(&f, &[30]);
+    let db = raw_open(&f);
     let wall = format_utc(OffsetDateTime::now_utc() - Duration::days(5));
     db.execute(
         "INSERT INTO coverage_gaps VALUES('gap','d1',?1,?1,'paused','all',NULL)",
@@ -1146,12 +1210,10 @@ const NONE: [Cell; 4] = [
 
 #[test]
 fn expired_rows_never_reach_the_copy() {
-    // Format 2, main's store: the expiry runs on the old store and the WAL is folded in and
-    // truncated before the copy is taken.
-    let f = main_fixture();
-    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
-        panic!("not the passphrase form")
-    };
+    // The expiry runs on the old store and the WAL is folded in and truncated before the copy.
+    let f = Fixture::new();
+    format3_journal(&f, false);
+    let db = raw_open(&f);
     past_expiry(&db);
     assert_eq!(
         scalar(&db, "SELECT count(*) FROM observations"),
@@ -1176,7 +1238,7 @@ fn only_the_open_that_took_the_copy_keeps_it() {
     // Rows due at -1, +2 and +4 days. The open that takes the copy expires first, so the copy
     // never holds the first row and that open keeps it.
     let f = Fixture::new();
-    legacy_rows(&f, &[-1, 2, 4]);
+    format3_rows(&f, &[-1, 2, 4]);
     let j = open_on(&f, 0).unwrap();
     assert!(!j.db.legacy_key() && !marker_of(&f).exists());
     assert_eq!(count(&j, "observations"), 2);
@@ -1193,7 +1255,7 @@ fn only_the_open_that_took_the_copy_keeps_it() {
     // whether its unlink now succeeds or fails again.
     for stuck in [false, true] {
         let f = Fixture::new();
-        legacy_rows(&f, &[-1, 2, 4]);
+        format3_rows(&f, &[-1, 2, 4]);
         FAIL_UNLINK.set(true);
         let opened = open_on(&f, 0);
         FAIL_UNLINK.set(false);
@@ -1225,7 +1287,7 @@ fn a_retry_before_the_rekey_replaces_the_older_copy() {
         let f = Fixture::new();
         let retry = if case == "copied" {
             // The crash child's clock is 2026-09-15, when the -10 day row is not due yet.
-            legacy_rows(&f, &[-30, -10, 4]);
+            format3_rows(&f, &[-30, -10, 4]);
             crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
             0
         } else {
@@ -1260,11 +1322,9 @@ fn a_retry_before_the_rekey_replaces_the_older_copy() {
 #[test]
 fn an_older_copy_that_cannot_be_removed_stops_the_upgrade() {
     let f = Fixture::new();
-    legacy_rows(&f, &[-1, 4]);
+    format3_rows(&f, &[-1, 4]);
     let rows = || {
-        let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
-            panic!("not the passphrase form")
-        };
+        let db = raw_open(&f);
         scalar(&db, "SELECT count(*) FROM observations")
     };
     // A directory in the copy's place cannot be unlinked; an unlink counts only once synced.
@@ -1350,10 +1410,9 @@ fn after_the_rekey_an_expiry_that_deletes_records_drops_the_older_copy() {
 
 #[test]
 fn a_failed_expiry_before_the_copy_aborts_the_upgrade() {
-    let f = main_fixture();
-    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
-        panic!("not the passphrase form")
-    };
+    let f = Fixture::new();
+    format3_journal(&f, false);
+    let db = raw_open(&f);
     past_expiry(&db);
     drop(db);
     let before = snapshot(&f.directory);
@@ -1367,10 +1426,9 @@ fn a_failed_expiry_before_the_copy_aborts_the_upgrade() {
     );
     // No copy, no marker, and the old store as it was, expired row included.
     assert_eq!(snapshot(&f.directory), before);
-    let [_, Ok(old)] = forms(&f, f.key.as_ref()) else {
-        panic!("not the passphrase form")
-    };
-    assert_eq!(scalar(&old, VERSION), Cell::Text("2".into()));
+    let old = raw_open(&f);
+    assert!(!old.legacy_key());
+    assert_eq!(scalar(&old, VERSION), Cell::Text("3".into()));
     assert_eq!(
         scalar(&old, "SELECT count(*) FROM observations"),
         Cell::Integer(1)
@@ -1530,9 +1588,15 @@ fn a_dry_run_matches_as_the_forget_does() {
     ];
     for (case, items, gaps, store, day, forgot, goes) in cases {
         let f = Fixture::new();
-        legacy_rows(&f, items);
-        let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
-            panic!("not the passphrase form")
+        let db = if store == "legacy" {
+            legacy_rows(&f, items);
+            let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
+                panic!("not the passphrase form")
+            };
+            db
+        } else {
+            format3_rows(&f, items);
+            raw_open(&f)
         };
         for (i, end) in gaps.iter().enumerate() {
             let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*end));
@@ -1570,7 +1634,7 @@ fn a_dry_run_matches_as_the_forget_does() {
     // takes the writer lock (the CLI's engine has none between lines anyway). The forget's own
     // rule matches it, so the copy goes.
     let f = Fixture::new();
-    legacy_rows(&f, &[]);
+    format3_rows(&f, &[]);
     drop(open_on(&f, 0).unwrap());
     let mut j = f.reopen();
     j.persist_resume().unwrap();
@@ -1584,7 +1648,7 @@ fn a_dry_run_matches_as_the_forget_does() {
     assert!(!copy(&f).exists());
     // No copy: even when the forget matches, the dry run must not claim one would go.
     let f = Fixture::new();
-    legacy_rows(&f, &[30]);
+    format3_rows(&f, &[30]);
     drop(open_on(&f, 0).unwrap());
     fs::remove_file(copy(&f)).unwrap();
     let s = Snapshot::open_with(&f.cipher, &f.directory, f.key.as_ref(), days(0).unwrap()).unwrap();
@@ -1662,10 +1726,9 @@ fn a_dry_run_reads_a_journal_under_an_odd_path() {
 fn copy_check_helpers_leave_no_sidecars() {
     // BRA-222: copy_rows / copy_gaps used to open a sibling `*.copy-check.db` in WAL mode and
     // only unlink the .db, leaving empty -wal and 32 KiB -shm under TMPDIR forever.
-    let f = main_fixture();
-    let [_, Ok(db)] = forms(&f, f.key.as_ref()) else {
-        panic!("not the passphrase form")
-    };
+    let f = Fixture::new();
+    format3_journal(&f, false);
+    let db = raw_open(&f);
     past_expiry(&db);
     drop(db);
     crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);

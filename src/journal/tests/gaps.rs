@@ -13,6 +13,8 @@ fn reject(journal: &mut Journal) {
 
 #[test]
 fn rejected_submissions_cannot_grow_a_pinned_wal() {
+    assert_eq!(WAL_CEILING, 64 * 1024 * 1024);
+    let _cap = TestCap::wal(2 * 1024 * 1024);
     let fixture = Fixture::new();
     let mut journal = fixture.create();
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
@@ -37,7 +39,7 @@ fn rejected_submissions_cannot_grow_a_pinned_wal() {
         .unwrap();
     let bytes = vec![0; 256 * 1024];
     let wal = fixture.directory.join("journal.db-wal");
-    while fs::metadata(&wal).unwrap().len() < WAL_CEILING - 512 * 1024 {
+    while fs::metadata(&wal).unwrap().len() < wal_ceiling() - 512 * 1024 {
         journal
             .db
             .execute(
@@ -47,7 +49,7 @@ fn rejected_submissions_cannot_grow_a_pinned_wal() {
             .unwrap();
     }
     let before = fs::metadata(&wal).unwrap().len();
-    assert!(before < WAL_CEILING);
+    assert!(before < wal_ceiling());
     for _ in 0..128 {
         // Advance each retry window to exercise capacity, not only throttling.
         journal.next_gap_flush = Instant::now();
@@ -62,7 +64,7 @@ fn rejected_submissions_cannot_grow_a_pinned_wal() {
     journal.flush_gaps();
     assert_eq!(count(&journal, "coverage_gaps"), 1);
     assert!(journal.pending_gaps.is_empty());
-    assert!(fs::metadata(&wal).unwrap().len() < WAL_CEILING);
+    assert!(fs::metadata(&wal).unwrap().len() < wal_ceiling());
     assert!(journal.search(&workspace(), DENIED, 10).unwrap().is_empty());
 }
 
