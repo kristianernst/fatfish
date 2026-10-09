@@ -115,6 +115,10 @@ impl Args {
                             "" => format!("Unknown option: {option}. See fatfish --help"),
                             // An unknown command says so, flags or not.
                             _ if unknown(command) => unknown_line(command),
+                            // pause/resume/served have no help page; don't point at one.
+                            c if UNAVAILABLE.contains(&c) => format!(
+                                "{command} is not available in this version. See fatfish --help"
+                            ),
                             _ => format!(
                                 "Unknown option for {command}: {option}. See fatfish {command} --help"
                             ),
