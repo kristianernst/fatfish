@@ -1,4 +1,6 @@
-use super::read::{ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, RECENT_SQL, SEARCH_SQL};
+use super::read::{
+    ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, RECENT_SINCE_SQL, RECENT_SQL, SEARCH_SQL,
+};
 use super::*;
 
 /// Loop rows of EXPLAIN QUERY PLAN as (alias, detail), outermost first. A subquery's loops
@@ -259,9 +261,15 @@ fn search_join_order_holds_whatever_the_statistics() {
     }
 }
 
-/// The workspace's observations drive, by workspace and since; expiry is a keyed lookup and
-/// the feeder filter's json_each is the only other loop.
+/// The workspace's observations drive; expiry is a keyed lookup and the feeder filter's
+/// json_each is the only other loop. Unset `since` walks commit order. A set `since` ranges
+/// the wall index and sorts that window.
 fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
+    let sql = if since.is_empty() {
+        RECENT_SQL
+    } else {
+        RECENT_SINCE_SQL
+    };
     let params = [
         Param::Text("personal"),
         Param::Integer(20),
@@ -269,7 +277,7 @@ fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
         Param::Text(since),
         Param::Text(feeders),
     ];
-    let plan = joins(journal, RECENT_SQL, &params);
+    let plan = joins(journal, sql, &params);
     let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
     assert_eq!(aliases, ["o", "e"], "{plan:?}");
     let (_, detail) = &plan[0];
@@ -280,23 +288,35 @@ fn assert_recent_plan(journal: &Journal, since: &str, feeders: &str) {
         keys(&plan[1].1).contains(&"observation_id".into()),
         "{plan:?}"
     );
-    let all = loops(journal, RECENT_SQL, &params);
+    let all = loops(journal, sql, &params);
     let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
     assert!(
         extra.iter().all(|(alias, _)| alias == "json_each"),
         "{all:?}"
     );
-    let details = details(journal, RECENT_SQL, &params);
-    assert!(
-        details
-            .iter()
-            .any(|d| d.contains("USING INDEX observations_by_workspace_sequence")),
-        "{details:?}"
-    );
-    assert!(
-        details.iter().all(|d| !d.contains("TEMP B-TREE")),
-        "{details:?}"
-    );
+    let details = details(journal, sql, &params);
+    if since.is_empty() {
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("USING INDEX observations_by_workspace_sequence")),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().all(|d| !d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
+    } else {
+        assert!(
+            detail.contains("USING INDEX observations_by_scope_time")
+                && detail.contains("wall_start_utc"),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
+    }
 }
 
 #[test]
@@ -346,7 +366,7 @@ fn assert_activity_plan(journal: &Journal) {
     let (_, detail) = &plan[0];
     assert!(detail.starts_with("SEARCH"), "{plan:?}");
     assert!(
-        detail.contains("USING INDEX observations_by_source_locator"),
+        detail.contains("USING COVERING INDEX observations_by_source_locator"),
         "{plan:?}"
     );
     assert!(keys(detail).contains(&"source_id".into()), "{plan:?}");
@@ -369,7 +389,7 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
         (
             "observations",
             "observations_by_source_locator",
-            "1000000 1000000 1000000 1",
+            "1000000 1000000 1000000 1000000 1000000 1",
         ),
         (
             "observations",
@@ -388,7 +408,7 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
         (
             "observations",
             "observations_by_source_locator",
-            "1000000 1000000 1000000 1",
+            "1000000 1000000 1000000 1000000 1000000 1",
         ),
         ("observation_expiry", "metadata_by_expiry", "10 1"),
     ];

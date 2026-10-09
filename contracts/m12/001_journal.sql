@@ -135,7 +135,7 @@ INSERT INTO text_search(text_search,rank) VALUES('secure-delete',1);
 CREATE INDEX observations_by_scope_time ON observations(workspace_id,wall_start_utc,device_sequence);
 CREATE INDEX observations_by_workspace_sequence ON observations(workspace_id,device_sequence);
 CREATE INDEX observations_by_source_time ON observations(source_id,wall_start_utc);
-CREATE INDEX observations_by_source_locator ON observations(source_id,workspace_id,locator);
+CREATE INDEX observations_by_source_locator ON observations(source_id,workspace_id,locator,wall_start_utc,observation_id);
 CREATE INDEX payload_refs_by_expiry ON observation_payloads(expires_at_utc);
 CREATE INDEX payload_refs_by_payload ON observation_payloads(payload_id);
 -- M1 one-text+one-image validator. Identity is representation_id; drop this index to admit more than one per modality.

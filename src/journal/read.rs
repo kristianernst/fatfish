@@ -54,17 +54,23 @@ impl Journal {
         self.recent(workspace, &Filter::default(), limit)
     }
 
-    /// Format 4 scans commit order. Older stores have no sequence index; reads do not migrate.
-    fn recent_sql(&self) -> Result<&'static str, String> {
-        Ok(
-            match self.db.scalar(
+    /// Format 4 with no `since` walks commit order. A set `since` ranges by wall time.
+    /// Older stores have no sequence index; reads do not migrate.
+    fn recent_sql(&self, since: &str) -> Result<&'static str, String> {
+        let current = matches!(
+            self.db.scalar(
                 "SELECT value FROM schema_meta WHERE key='schema_version'",
                 &[],
-            )? {
-                Cell::Text(version) if version == CURRENT_FORMAT => RECENT_SQL,
-                _ => RECENT_LEGACY_SQL,
-            },
-        )
+            )?,
+            Cell::Text(version) if version == CURRENT_FORMAT
+        );
+        Ok(if current && since.is_empty() {
+            RECENT_SQL
+        } else if current {
+            RECENT_SINCE_SQL
+        } else {
+            RECENT_LEGACY_SQL
+        })
     }
 
     pub fn recent(
@@ -75,7 +81,7 @@ impl Journal {
     ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
         let rows = Zeroizing::new(self.db.query(
-            self.recent_sql()?,
+            self.recent_sql(&since)?,
             &[
                 Param::Text(workspace.as_str()),
                 Param::Integer(read_limit(limit)?),
@@ -145,7 +151,7 @@ impl Journal {
                 ],
             )?,
             None => self.db.query(
-                self.recent_sql()?,
+                self.recent_sql(&since)?,
                 &[
                     Param::Text(workspace.as_str()),
                     Param::Integer(CONTEXT_ROWS + 1),
@@ -564,13 +570,21 @@ macro_rules! filter {
     };
 }
 
-// Format 4: observations_by_workspace_sequence is commit order, so the ORDER BY does not
-// sort. INDEXED BY keeps that scan when a wall filter would otherwise pick
-// observations_by_scope_time and sort. CROSS JOIN keeps o ahead of expiry. Format 2 and 3
-// have no such index; reads do not migrate. Plan pinned by journal::tests::plans.
+// Format 4, `since` unset: observations_by_workspace_sequence is commit order, so the
+// ORDER BY does not sort. INDEXED BY keeps that scan. A set `since` must not use it:
+// the walk reads the whole workspace when the window holds fewer than LIMIT rows.
+// CROSS JOIN keeps o ahead of expiry. Plan pinned by journal::tests::plans.
 // ?1 workspace, ?2 limit, ?3 now, ?4 since, ?5 feeders.
 pub(super) const RECENT_SQL: &str = concat!(
     "SELECT envelope_json FROM observations o INDEXED BY observations_by_workspace_sequence CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
+    filter!(),
+    " ORDER BY o.device_sequence DESC LIMIT ?2"
+);
+// Format 4, `since` set: range observations_by_scope_time, then sort that window by
+// commit order. INDEXED BY keeps the range when statistics would rather walk the
+// sequence index. Same ORDER BY, so a clock rollback still does not reorder recent.
+pub(super) const RECENT_SINCE_SQL: &str = concat!(
+    "SELECT envelope_json FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
     filter!(),
     " ORDER BY o.device_sequence DESC LIMIT ?2"
 );
@@ -599,9 +613,10 @@ pub(super) const CONTEXT_SQL: &str = concat!(
 );
 /// What `context` uses of the 101 rows it reads; the 101st only says there are more.
 const CONTEXT_ROWS: i64 = 100;
-// The source's rows by observations_by_source_locator; expiry is a keyed lookup.
-// `locator` is the envelope's item locator, so status does not parse every row.
-// Plan pinned by journal::tests::plans. ?1 source, ?2 workspace, ?3 now.
+// observations_by_source_locator covers locator, wall_start_utc and observation_id.
+// The primary key is TEXT, not the rowid, so omitting observation_id reads every
+// envelope. Expiry is a keyed lookup. Plan pinned by journal::tests::plans.
+// ?1 source, ?2 workspace, ?3 now.
 pub(super) const ACTIVITY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT o.locator) FROM observations o INDEXED BY observations_by_source_locator CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
 /// Format 2 and 3: the locator still lives only in the envelope.
 const ACTIVITY_LEGACY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT json_extract(o.envelope_json,'$.item.locator')) FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
