@@ -449,19 +449,28 @@ fn usage_lines_exit_64() {
             "forget takes one --feeder. Run it once per feeder",
         ),
     ];
+    let mut failures = Vec::new();
     for (args, line) in cases {
         let tty = home.run(args, "", true);
-        assert_eq!(
-            (tty.code, tty.out.as_str(), tty.err.trim_end()),
-            (64, "", *line),
-            "{args:?}"
-        );
+        let got = (tty.code, tty.out.as_str(), tty.err.trim_end());
+        let want = (64, "", *line);
+        if got != want {
+            failures.push(format!("{args:?}: got {got:?}, want {want:?}"));
+        }
         let piped = home.run(args, "", false);
-        assert_eq!(
-            piped.out,
-            "{\"v\":1,\"ok\":false,\"code\":\"usage\",\"retryable\":false}\n"
-        );
+        let want_json = "{\"v\":1,\"ok\":false,\"code\":\"usage\",\"retryable\":false}\n";
+        if piped.out != want_json {
+            failures.push(format!(
+                "{args:?} (piped): got {:?}, want {want_json:?}",
+                piped.out
+            ));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "usage_lines_exit_64 failures:\n{}",
+        failures.join("\n")
+    );
     assert_eq!(home.run(&["init"], "", false).code, 0);
     let since = home.run(&["recent", "--since", "yesterday"], "", true);
     assert_eq!(
