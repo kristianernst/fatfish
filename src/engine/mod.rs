@@ -357,10 +357,26 @@ impl Engine {
         failed.map_or(Ok(statuses), Err)
     }
 
-    /// Stores one line under its ref's keyed id, so a stored ref is a `dup`.
+    /// Stores one line under its ref's keyed id, so a stored ref is a `dup`. A `captured`
+    /// time in the future or already past retention, by the journal's clock, is refused.
     pub fn store(&mut self, line: &Line) -> Result<Status, Error> {
         let (workspace, source) = (agents(), source(line.feeder));
         let journal = self.runtime.sink();
+        let now = OffsetDateTime::from_unix_timestamp_nanos(journal.wall_now_ns().into())
+            .map_err(|_| Error::of("internal"))?;
+        let issue = match line.captured {
+            Some(at) if at > now => Some(Issue::Future),
+            Some(at) if at + time::Duration::days(journal::TEXT_RETENTION_DAYS) <= now => {
+                Some(Issue::Expired)
+            }
+            _ => None,
+        };
+        if let Some(issue) = issue {
+            return Ok(Status::Rejected(Reject {
+                code: "field_invalid",
+                field: Some(("captured", issue)),
+            }));
+        }
         let id = line
             .item
             .reference()
@@ -378,11 +394,10 @@ impl Engine {
             feeder: line.feeder,
         };
         let candidate = || {
-            Ok(Candidate::agent_text(
-                identity.clone(),
-                &line.text,
-                line.item.clone(),
-            ))
+            Ok(
+                Candidate::agent_text(identity.clone(), &line.text, line.item.clone())
+                    .captured_at(line.captured.map(|at| at.unix_timestamp_nanos() as u64)),
+            )
         };
         let id = match self
             .runtime
