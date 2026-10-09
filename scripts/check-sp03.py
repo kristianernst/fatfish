@@ -1,4 +1,9 @@
-"""Run the signed synthetic Keychain/journal lifecycle; requires an absent fixture key."""
+"""Run the signed synthetic Keychain/journal lifecycle; requires an absent fixture key.
+
+Usage: python3 -B scripts/check-sp03.py IDENTITY DIRECTORY
+SQLCipher is linked into the probe (BRA-169), so probe verbs get "" in their
+library slot; a non-empty path must be refused with exit 64 (BRA-170).
+"""
 import hashlib
 import json
 import plistlib
@@ -8,11 +13,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-identity, library_arg, directory_arg = sys.argv[1:]
+identity, directory_arg = sys.argv[1:]
 root = Path(__file__).resolve().parent.parent
 app = root / "target/native/FatFishProbe.app"
 probe = app / "Contents/MacOS/FatFishProbe"
-library = Path(library_arg).resolve(strict=True)
+LINKED = ""  # library slot: empty selects the linked SQLCipher
+REFUSED = 64  # exit for a non-empty library path
 directory = Path(directory_arg).resolve()
 new_directory = directory.with_name(directory.name + "-denied")
 if directory.exists() or new_directory.exists():
@@ -38,21 +44,25 @@ def snapshot():
     return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in directory.iterdir()}
 
 
-normal("signed_cipher", ["sqlcipher-inspect", library], field="storage_test_eligible", value=True)
+normal("signed_cipher", ["sqlcipher-inspect", LINKED], field="storage_test_eligible", value=True)
 normal("key_initially_absent", ["keychain-read"], 2, "os_status", -25300)
-normal("absent_key_no_create", ["journal-create", library, directory], 2, "disk_database_opened", False)
+normal("absent_key_no_create", ["journal-create", LINKED, directory], 2, "disk_database_opened", False)
 if directory.exists():
     sys.exit("FAIL: missing key created a directory")
 normal("key_create", ["keychain-create"], field="os_status", value=0)
 normal("key_read_policy", ["keychain-read"], field="stored_policy_valid", value=True)
-normal("journal_create", ["journal-create", library, directory], field="correct_key_reopen", value=True)
-normal("fresh_process_reopen", ["journal-reopen", library, directory], field="restart_mode", value=True)
+normal("journal_create", ["journal-create", LINKED, directory], field="correct_key_reopen", value=True)
+normal("fresh_process_reopen", ["journal-reopen", LINKED, directory], field="restart_mode", value=True)
 normal("duplicate_key_no_replace", ["keychain-create"], 2, "os_status", -25299)
-normal("reopen_after_duplicate_key", ["journal-reopen", library, directory])
+normal("reopen_after_duplicate_key", ["journal-reopen", LINKED, directory])
 before = snapshot()
-normal("duplicate_store_no_reset", ["journal-create", library, directory], 2, "reason", "journal_directory_must_be_new")
-normal("system_sqlite_inspection", ["sqlcipher-inspect", "/usr/lib/libsqlite3.dylib"], 2, "storage_test_eligible", False)
-normal("system_sqlite_no_create", ["journal-create", "/usr/lib/libsqlite3.dylib", new_directory], 2, "reset_attempted", False)
+normal("duplicate_store_no_reset", ["journal-create", LINKED, directory], 2, "reason", "journal_directory_must_be_new")
+# Formerly system_sqlite_inspection / system_sqlite_no_create: the path used to be
+# loaded; now any library path must be refused, never silently ignored.
+normal("library_path_refused_inspect", ["sqlcipher-inspect", "/usr/lib/libsqlite3.dylib"], REFUSED,
+       "reason", "library_argument_unsupported")
+normal("library_path_refused_create", ["journal-create", "/usr/lib/libsqlite3.dylib", new_directory], REFUSED,
+       "reason", "library_argument_unsupported")
 if new_directory.exists() or before != snapshot():
     sys.exit("FAIL: rejected create changed fixture files")
 
@@ -73,18 +83,18 @@ with tempfile.TemporaryDirectory(prefix="sp03-denied-", dir=root / "target/nativ
     for command in ["keychain-create", "keychain-read", "keychain-delete-fixture"]:
         run("missing_entitlement_" + command, denied_probe, [command], 2,
             "signing_access_group_valid", False)
-    run("denied_identity_no_create", denied_probe, ["journal-create", library, new_directory], 2,
+    run("denied_identity_no_create", denied_probe, ["journal-create", LINKED, new_directory], 2,
         "disk_database_opened", False)
-    run("denied_identity_no_reopen", denied_probe, ["journal-reopen", library, directory], 2,
+    run("denied_identity_no_reopen", denied_probe, ["journal-reopen", LINKED, directory], 2,
         "disk_database_opened", False)
 if new_directory.exists() or before != snapshot():
     sys.exit("FAIL: denied identity changed fixture files")
-normal("owner_reopens_after_denied_identity", ["journal-reopen", library, directory])
+normal("owner_reopens_after_denied_identity", ["journal-reopen", LINKED, directory])
 before = snapshot()
 normal("delete_owned_fixture_key", ["keychain-delete-fixture"], field="os_status", value=0)
 normal("deleted_key_absent", ["keychain-read"], 2, "os_status", -25300)
-normal("lost_key_existing_store_no_reset", ["journal-reopen", library, directory], 2, "disk_database_opened", False)
-normal("lost_key_no_new_store", ["journal-create", library, new_directory], 2, "disk_database_opened", False)
+normal("lost_key_existing_store_no_reset", ["journal-reopen", LINKED, directory], 2, "disk_database_opened", False)
+normal("lost_key_no_new_store", ["journal-create", LINKED, new_directory], 2, "disk_database_opened", False)
 if new_directory.exists() or before != snapshot():
     sys.exit("FAIL: key loss changed fixture files")
 shutil.rmtree(directory)

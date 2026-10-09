@@ -257,6 +257,51 @@ fn init_ingest_search_forget_search_empty() {
     );
 }
 
+/// BRA-221: a refused line mid-batch drops only itself, with the same output and exit.
+#[test]
+fn a_refused_line_mid_batch_drops_only_itself() {
+    let home = Home::new("midbatch");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let lines = "{\"v\":1,\"feeder\":\"git\",\"text\":\"Batch before\",\"ref\":\"b1\"}\n\
+        nope\n\
+        {\"v\":1,\"feeder\":\"git\",\"text\":\"Batch after\",\"ref\":\"b3\"}\n";
+    let piped = home.run(&["ingest"], lines, false);
+    assert_eq!(piped.code, 1);
+    let results = piped.json();
+    let ids = [&results[0]["id"], &results[2]["id"]].map(|id| id.as_str().unwrap().to_owned());
+    assert_eq!(
+        piped.lines(),
+        [
+            format!(
+                "{{\"v\":1,\"line\":1,\"status\":\"ok\",\"id\":\"{}\"}}",
+                ids[0]
+            ),
+            "{\"v\":1,\"line\":2,\"status\":\"rejected\",\"code\":\"invalid_json\"}".into(),
+            format!(
+                "{{\"v\":1,\"line\":3,\"status\":\"ok\",\"id\":\"{}\"}}",
+                ids[1]
+            ),
+        ]
+    );
+    let tty = home.run(&["ingest"], lines, true);
+    assert_eq!(
+        (tty.code, tty.out.as_str(), tty.err.as_str()),
+        (
+            1,
+            "Stored 0, 2 duplicates, 1 rejected.\n",
+            "Line 2 not stored: not valid JSON. Fix the line and resend\n"
+        )
+    );
+    let recent = home.run(&["recent"], "", false).json();
+    assert_eq!(
+        recent
+            .iter()
+            .map(|hit| hit["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [ids[1].as_str(), ids[0].as_str()]
+    );
+}
+
 #[test]
 fn notes_from_flags_name_the_field() {
     let home = Home::new("flags");
@@ -408,9 +453,28 @@ fn usage_lines_exit_64() {
     let home = Home::new("usage");
     let cases: &[(&[&str], &str)] = &[
         (&["frob"], "Unknown command: frob. See fatfish --help"),
+        (&["note"], "Unknown command: note. See fatfish --help"),
+        // Flags on an unknown command don't hide that it is unknown.
+        (
+            &["note", "--text", "x"],
+            "Unknown command: note. See fatfish --help",
+        ),
         (
             &["pause"],
             "pause is not available in this version. See fatfish --help",
+        ),
+        // Flags on pause/resume/served must not invent a missing --help page.
+        (
+            &["pause", "--text", "x"],
+            "pause is not available in this version. See fatfish --help",
+        ),
+        (
+            &["resume", "--text", "x"],
+            "resume is not available in this version. See fatfish --help",
+        ),
+        (
+            &["served", "--limit", "1"],
+            "served is not available in this version. See fatfish --help",
         ),
         (
             &["context"],
@@ -477,19 +541,28 @@ fn usage_lines_exit_64() {
             "forget takes one --feeder. Run it once per feeder",
         ),
     ];
+    let mut failures = Vec::new();
     for (args, line) in cases {
         let tty = home.run(args, "", true);
-        assert_eq!(
-            (tty.code, tty.out.as_str(), tty.err.trim_end()),
-            (64, "", *line),
-            "{args:?}"
-        );
+        let got = (tty.code, tty.out.as_str(), tty.err.trim_end());
+        let want = (64, "", *line);
+        if got != want {
+            failures.push(format!("{args:?}: got {got:?}, want {want:?}"));
+        }
         let piped = home.run(args, "", false);
-        assert_eq!(
-            piped.out,
-            "{\"v\":1,\"ok\":false,\"code\":\"usage\",\"retryable\":false}\n"
-        );
+        let want_json = "{\"v\":1,\"ok\":false,\"code\":\"usage\",\"retryable\":false}\n";
+        if piped.out != want_json {
+            failures.push(format!(
+                "{args:?} (piped): got {:?}, want {want_json:?}",
+                piped.out
+            ));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "usage_lines_exit_64 failures:\n{}",
+        failures.join("\n")
+    );
     assert_eq!(home.run(&["init"], "", false).code, 0);
     let since = home.run(&["recent", "--since", "yesterday"], "", true);
     assert_eq!(
@@ -529,6 +602,9 @@ fn usage_lines_exit_64() {
         top.out
             .contains("\n  version   Show which release is running\n")
     );
+    assert!(top.out.contains(
+        "\n  -h, --help    Show help for fatfish or a command\n  -V, --version Show which release is running\n"
+    ));
     // The 3b help: context and status are listed now that they ship.
     assert!(top.out.contains(
         "\n  recent    List the newest stored items\n  context   Print a short brief for a task\n  status    Show whether capture is healthy\n"
@@ -616,6 +692,24 @@ fn errors_and_version() {
         tty.out,
         format!("fatfish 0.1.0 ({})\n", sha.get(..8).unwrap_or(&sha))
     );
+    // --version and -V are `fatfish version`, line for line.
+    for alias in ["--version", "-V"] {
+        let line = home.run(&[alias], "", true);
+        assert_eq!((line.code, line.err.as_str()), (0, ""), "{alias}");
+        assert_eq!(line.out, tty.out, "{alias}");
+        let piped = home.run(&[alias], "", false);
+        assert_eq!((piped.code, &piped.out), (0, &version.out), "{alias}");
+        let bare = run(
+            {
+                let mut c = home.command();
+                c.arg(alias);
+                c
+            },
+            "",
+            true,
+        );
+        assert_eq!((bare.code, &bare.out), (0, &tty.out), "{alias}");
+    }
 }
 
 /// `forget --dry-run` says what would go and deletes nothing, the copy included.

@@ -182,6 +182,11 @@ fn missing_or_unverified_key_never_creates_a_journal() {
     let before = fs::read(&planted).unwrap();
     assert!(Journal::open(&dir.0, &key).is_err());
     assert_eq!(before, fs::read(&planted).unwrap());
-    assert!(Journal::create(&dir.0, &key).is_err());
+    // Always runs against the statically linked SQLCipher (no fixture artifact):
+    // the linked self-check must pass, so the only refusal is the planted file.
+    assert_eq!(
+        Journal::create(&dir.0, &key).err().as_deref(),
+        Some("journal_directory_must_be_new")
+    );
     assert_eq!(before, fs::read(&planted).unwrap());
 }

@@ -54,6 +54,7 @@ fn close_inherited(cmd: &mut Command) {
 
 mod adversarial;
 mod agent;
+mod batch;
 mod blackbox;
 mod crash;
 mod deletion;

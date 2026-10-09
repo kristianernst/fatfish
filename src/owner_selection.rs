@@ -174,6 +174,16 @@ pub unsafe extern "C" fn ff_owner_ax_new_open(
     create: bool,
     epoch: u64,
 ) -> i32 {
+    // Checked before the selection is touched, so no AX query runs for a bad call.
+    // An invalid call still burns the binding; a refused library leaves it pending.
+    if library.is_null() || directory.is_null() || key.is_null() {
+        cancel();
+        return 2;
+    }
+    // SAFETY: non-null, NUL-terminated per this function's contract.
+    if unsafe { crate::library_refused(library) } {
+        return crate::refuse_library();
+    }
     let Some(selection) = PENDING.with(|slot| slot.borrow_mut().take()) else {
         return blocked("selection_missing");
     };
@@ -234,7 +244,7 @@ mod tests {
             std::env::temp_dir().join(format!("fatfish-selection-{name}-{}", std::process::id()));
         assert!(!directory.exists());
         let path = std::ffi::CString::new(directory.to_str().unwrap()).unwrap();
-        let library = std::ffi::CString::new("/fatfish/must-not-load.dylib").unwrap();
+        let library = std::ffi::CString::new("").unwrap();
         assert_eq!(
             // SAFETY: paths and the synthetic key are live for this call.
             unsafe {
@@ -397,7 +407,7 @@ mod tests {
             std::env::temp_dir().join(format!("fatfish-selection-denied-{}", std::process::id()));
         assert!(!directory.exists());
         let path = std::ffi::CString::new(directory.to_str().unwrap()).unwrap();
-        let library = std::ffi::CString::new("/fatfish/must-not-load.dylib").unwrap();
+        let library = std::ffi::CString::new("").unwrap();
         for cancel_first in [false, true] {
             let mut selection = ready(Instant::now() - Duration::from_secs(1));
             selection.epoch = crate::ff_epoch();
@@ -448,6 +458,44 @@ mod tests {
             2
         );
         assert!(PENDING.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn nonempty_library_is_refused_before_the_selection_is_consumed() {
+        let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("fatfish-selection-library-{}", std::process::id()));
+        assert!(!directory.exists());
+        let path = std::ffi::CString::new(directory.to_str().unwrap()).unwrap();
+        let library = std::ffi::CString::new("/usr/lib/libsqlite3.dylib").unwrap();
+        let open = || {
+            // SAFETY: paths and the synthetic key are live for this call.
+            unsafe {
+                ff_owner_ax_new_open(
+                    library.as_ptr(),
+                    path.as_ptr(),
+                    [74u8; 32].as_ptr(),
+                    true,
+                    crate::ff_epoch(),
+                )
+            }
+        };
+        cancel();
+        assert_eq!(open(), crate::LIBRARY_REFUSED, "absent selection");
+        // A stale selection would otherwise be consumed and reported as BLOCKED (2).
+        let mut stale = ready(Instant::now() - Duration::from_secs(1));
+        stale.epoch = crate::ff_epoch();
+        PENDING.with(|slot| *slot.borrow_mut() = Some(stale));
+        assert_eq!(open(), crate::LIBRARY_REFUSED, "stale selection");
+        PENDING.with(|slot| {
+            let pending = slot.borrow();
+            let selection = pending.as_ref().expect("selection left pending");
+            assert_eq!(selection.epoch, crate::ff_epoch());
+            assert!(matches!(selection.state, State::Ready(..)));
+        });
+        cancel();
+        assert!(!directory.exists());
+        assert!(crate::OWNER.with(|slot| slot.borrow().is_none()));
     }
 
     #[test]

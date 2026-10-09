@@ -23,7 +23,7 @@
 #     and no " or */ after it, so no string or /* */ it may sit in ends
 #     there. /// and //! (doc comments, not ////) are not skipped: a
 #     doctest in them compiles and runs.
-# One exception: src/owner_ui/html.rs may use std::net::TcpListener (the
+# One exception: src/owner_ui/http.rs may use std::net::TcpListener (the
 # owner UI spike server), every bind there must be called directly as
 # bind( (no fn pointer, turbofish or space), and every bind( must be exactly
 # bind(("127.0.0.1", PORT)) or bind("127.0.0.1:PORT"). Nothing else there.
@@ -47,9 +47,21 @@
 # Every source rg uses --text (BRA-230): a NUL byte would otherwise make rg
 # skip the whole .rs file as binary (use std::net::TcpStream; // <NUL>
 # would pass). A .rs file that contains a NUL also fails outright.
-# path = ".." after !( / !{ / ![ (macro args) and #[$ident = ..] (dynamic
-# path key) are checked as #[path] too (BRA-230): m!(path = "net.txt") and
-# m!(path) with #[$k = "net.txt"] no longer slip through.
+# path = ".." after !( / !{ / ![ (macro args) is checked as #[path] too
+# (BRA-230): m!(path = "net.txt") no longer slips through. #[$ident = ..]
+# (dynamic attribute key) fails closed, whatever the value, even a "*.rs"
+# file in the repo: m!(path) with #[$k = "net.txt"] or #[$k = "net.rs"].
+# Accepted (BRA-232; do not chase with regex): a macro that leaves no
+# path = literal where the guard looks passes. test-supply-chain.sh
+# asserts that each of these passes today:
+#   - #[$k $e "x"] called as m!(path =) (the literal is in the macro body);
+#   - #[cfg_attr(all(), $k = "x")] called as m!(path) (dynamic key after
+#     the comma);
+#   - #[$a] called with path = "x" after a token other than !( / !{ / ![
+#     or a comma: m!((path = "x")), m!(0; path = "x"), m!(x path = "x"),
+#     m!(0 => path = "x");
+#   - m!(0, include) with $n!("x") in the macro body (a bare include
+#     outside a use, above).
 #
 # Offline; needs sh, rg, mktemp and rm. Run first by scripts/check.sh and by
 # scripts/supply-chain.sh.
@@ -66,7 +78,7 @@ if ! command -v rg >/dev/null 2>&1; then
   exit 2
 fi
 
-allow=src/owner_ui/html.rs
+allow=src/owner_ui/http.rs
 fails=0
 net='\b(std::net|tokio::net|TcpStream|TcpListener|UdpSocket|ToSocketAddrs|libc::(socket|connect|sendto|getaddrinfo)|AF_INET6?)\b'
 # A string literal whose first word is a network tool (optionally a path
@@ -115,8 +127,9 @@ walk tool -e "$tool" .
 #     (BRA-226).
 #   - path = after !( / !{ / ![ (a macro argument list; KIND: path), same
 #     string / raw / $ value rule (BRA-230): m!(path = "net.txt") fails;
-#   - #[$ident = ..] (dynamic path key; KIND: path): m!(path) with
-#     #[$k = "net.txt"] in the macro body fails (BRA-230).
+#   - #[$ident = ..] (dynamic attribute key; no KIND, so always an
+#     unexpected hit): m!(path) with #[$k = "net.txt"] in the macro body
+#     fails (BRA-230), and so does #[$k = "net.rs"]: it fails closed.
 # A use (up to its ";") of include, raw (r#) or not, right after use, ::,
 # { or a comma and followed by as, a comma, ";" or "}", with blanks or
 # comments in between (use core::include as inc; or a re-export), has a

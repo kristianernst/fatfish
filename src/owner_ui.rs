@@ -2,6 +2,9 @@
 //! Happening is the confirmed phrase. Start/pause/revoke stay requested until poll.
 
 mod html;
+#[cfg(any(test, feature = "owner-ui"))]
+mod http;
+#[cfg(any(test, feature = "owner-ui"))]
 mod install;
 #[cfg(test)]
 mod rehearsal_tests;
@@ -18,7 +21,8 @@ use crate::runtime::PauseFailure;
 use crate::storage::VerifiedCipher;
 use crate::storage::host::random_key;
 
-pub use html::serve;
+#[cfg(feature = "owner-ui")]
+pub use http::serve;
 
 const BUNDLE: &str = "com.fixture.notes";
 const CANARY: &str = "bra63ownercanary";
