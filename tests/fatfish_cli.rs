@@ -356,6 +356,98 @@ fn notes_from_flags_name_the_field() {
     );
 }
 
+/// BRA-242: the final copy for a refused git `captured`, word for word after the line
+/// number; piped or with --json each is `field_invalid`. On a note, `captured` is an unknown
+/// field. The good line is stored either way, and ingest exits 1.
+#[test]
+fn captured_rejects_say_why() {
+    use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+    let home = Home::new("captured");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let at = |days: i64| (now + Duration::days(days)).format(&Rfc3339).unwrap();
+    let git = |r: &str, captured: &str| {
+        format!(
+            r#"{{"v":1,"feeder":"git","text":"synthetic {r}","ref":"{r}","captured":"{captured}"}}"#
+        )
+    };
+    let lines = [
+        git("a1", "2026-10-08 21:16:11"),
+        git("a2", &at(1)),
+        git("a3", &at(-31)),
+        git("a4", &at(-2)),
+        format!(
+            r#"{{"v":1,"feeder":"note","text":"synthetic note","captured":"{}"}}"#,
+            at(-2)
+        ),
+    ]
+    .join("\n");
+    let tty = home.run(&["ingest"], &lines, true);
+    assert_eq!(
+        (tty.code, tty.out.as_str(), tty.err.as_str()),
+        (
+            1,
+            "Stored 1, 0 duplicates, 4 rejected.\n",
+            "Line 1 not stored: captured must be a UTC time like 2026-10-08T21:16:11Z\n\
+            Line 2 not stored: captured is in the future. Check this machine's clock\n\
+            Line 3 not stored: captured is over 30 days old. fatfish only keeps 30 days\n\
+            Line 5 not stored: unknown field. See fatfish ingest --help\n"
+        )
+    );
+    let rejected = |line: u8, code: &str| {
+        format!(r#"{{"v":1,"line":{line},"status":"rejected","code":"{code}"}}"#)
+    };
+    for (run, tty) in [(&["ingest"][..], false), (&["ingest", "--json"][..], true)] {
+        let json = home.run(run, &lines, tty);
+        let mut out = json.lines();
+        let dup = out.remove(3);
+        assert_eq!((json.code, json.err.as_str()), (1, ""), "tty={tty}");
+        assert!(
+            dup.starts_with(r#"{"v":1,"line":4,"status":"dup""#),
+            "{dup}"
+        );
+        assert_eq!(
+            out,
+            [
+                rejected(1, "field_invalid"),
+                rejected(2, "field_invalid"),
+                rejected(3, "field_invalid"),
+                rejected(5, "unknown_field"),
+            ],
+            "tty={tty}"
+        );
+    }
+    let stored = home.run(&["recent"], "", false).json();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["ref"], "a4");
+}
+
+/// BRA-242: ingest --help says what `captured` is, and its first paragraph keeps to 55
+/// characters a line.
+#[test]
+fn ingest_help_names_captured() {
+    let home = Home::new("ingest-help");
+    let help = home.run(&["ingest", "--help"], "", true);
+    assert_eq!((help.code, help.err.as_str()), (0, ""));
+    let paragraph: Vec<_> = help.out.split("\n\n").nth(1).unwrap().lines().collect();
+    assert_eq!(
+        paragraph,
+        [
+            "Store git commits or notes. Each stdin line is one JSON",
+            "object with v (1), feeder (git or note), text, and an",
+            "optional ref and locator: at the top level or inside an",
+            "item object, not both. A git line may also carry",
+            "captured at the top level: its commit time in UTC, like",
+            "2026-10-08T21:16:11Z, within the last 30 days. Without",
+            "it, an item is dated when it's stored. Other fields are",
+            "rejected. Up to 500 lines and 8 MiB per call.",
+        ]
+    );
+    for line in paragraph {
+        assert!(line.chars().count() <= 55, "{line:?}");
+    }
+}
+
 #[test]
 fn usage_lines_exit_64() {
     let home = Home::new("usage");

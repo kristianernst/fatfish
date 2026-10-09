@@ -16,9 +16,9 @@ set -eu
 export LC_ALL=C
 since=30.days.ago
 top=$(git rev-parse --show-toplevel)
-repo=$(basename "$top" | tr -d '\001-\037' | sed 's/[\\"]/\\&/g')
+repo=$(basename "$top" | tr -d '\001-\037\177' | sed 's/[\\"]/\\&/g')
 total=$(git rev-list --count --no-merges --since="$since" HEAD)
-buf=$(mktemp)
+buf=$(mktemp "${TMPDIR:-/tmp}/feed-git.XXXXXX")
 trap 'rm -f "$buf"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
