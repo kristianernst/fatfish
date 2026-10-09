@@ -135,8 +135,9 @@ const since = (t, now) => sameDay(t, now) ? t.slice(11, 16) : date(t);
 function sourceRow(s, now) {
     const r = { icon: SOURCE_ICONS[s.id], title: s.label };
     if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
+    if (s.state === "idle") return { ...r, detail: s.detail, meta: `Idle, last event ${when(s.last_event_at, now)}` };
     if (s.state === "failed") return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
-    if (s.state === "not_connected") return { ...r, detail: "Not connected" };
+    if (s.state === "not_connected") return { ...r, detail: "Not connected", chevron: true };
     return { ...r, detail: s.state === "parked" ? "Parked" : "Not installed", disabled: true };
 }
 

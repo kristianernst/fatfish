@@ -744,6 +744,52 @@ fn a_symlinked_journal_file_is_not_called_missing() {
     );
 }
 
+/// Default XDG paths, not `--home`: the TTY lines are status-journal-symlink.txt.
+#[test]
+fn symlinked_journal_status_matches_the_golden() {
+    let home = Home::new("symlink-golden");
+    let init = run(
+        {
+            let mut c = home.command();
+            c.arg("init");
+            c
+        },
+        "",
+        false,
+    );
+    assert_eq!(init.code, 0, "{init:?}");
+    let journal = home.0.join(".local/share/fatfish/agents");
+    let db = journal.join("journal.db");
+    let real = journal.join("journal.db.real");
+    fs::rename(&db, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &db).unwrap();
+    let tty = run(
+        {
+            let mut c = home.command();
+            c.arg("status");
+            c
+        },
+        "",
+        true,
+    );
+    assert_eq!(
+        (tty.code, tty.out.as_str(), tty.err.as_str()),
+        (2, "", fixture("status-journal-symlink.txt").as_str())
+    );
+}
+
+/// `fatfish context --since 1d` on an empty journal is context-empty-journal.md.
+#[test]
+fn empty_journal_context_matches_the_golden() {
+    let home = Home::new("empty-context-golden");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let ctx = home.run(&["context", "--since", "1d"], "", false);
+    assert_eq!(
+        (ctx.code, ctx.out.as_str(), ctx.err.as_str()),
+        (0, fixture("context-empty-journal.md").as_str(), "")
+    );
+}
+
 #[test]
 fn a_too_open_key_wins_over_a_symlinked_journal() {
     let home = Home::new("open-key-link");

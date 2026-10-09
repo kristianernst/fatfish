@@ -129,10 +129,11 @@
                     frame: () => app("status-context-2-app", [errorPanel(f.missing)]),
                     term: [
                         { label: "fatfish status, key found but no journal (exit 2, journal_missing)", lines: [`${HOME}fatfish status`, ...ERRORS.journal_missing, `${HOME}echo $?`, "2"] },
+                        { label: "Journal file is a symlink (exit 2; status-journal-symlink.txt)", lines: [`${HOME}fatfish status`, ...lines(f.symlink), `${HOME}echo $?`, "2"] },
                         { label: "Piped, as agents run it: one JSON line on stdout", lines: [`${HOME}fatfish status --json 2>/dev/null`, ...lines(f.missingRaw)] },
                         { label: "fatfish context stops the same way (exit 2)", lines: [`${HOME}fatfish context "${TASK}"`, ...ERRORS.journal_missing, `${HOME}echo $?`, "2"] },
                     ],
-                    caption: "2 Journal missing: a key but no journal. status and context exit 2 with the approved two-line message and the expected path. The journal is never recreated and init is not suggested (CLI copy v1.12)",
+                    caption: "2 Journal missing: a key but no journal. status and context exit 2 with the approved two-line message and the expected path. A symlinked journal is status-journal-symlink.txt, exit 2. The journal is never recreated and init is not suggested (CLI copy v1.12)",
                 },
                 {
                     id: "status-context-3",
@@ -147,8 +148,11 @@
                 {
                     id: "status-context-4",
                     frame: () => app("status-context-4-app", [overview(f.gap), sourcesPanel("gap", f.gap), gitDetail("gap")]),
-                    term: [{ label: "fatfish status, git feeder failed (exit 4, gap)", lines: [`${HOME}fatfish status`, ...STATUS_GAP, `${HOME}echo $?`, "4"] }],
-                    caption: "4 Feeder gap: fatfish status exits 4. Gap since 09:40, git feeder failed; Git failed at 09:40, Notes still live. A gap is the only fault. Terminal: the status-gap golden (status contract v1.7)",
+                    term: [
+                        { label: "fatfish status, git feeder failed (exit 4, gap)", lines: [`${HOME}fatfish status`, ...STATUS_GAP, `${HOME}echo $?`, "4"] },
+                        { label: "fatfish context while the gap is open (exit 4; context-with-gap.md)", lines: [`${HOME}fatfish context release checklist --budget 800`, ...lines(f.gapBrief), `${HOME}echo $?`, "4"] },
+                    ],
+                    caption: "4 Feeder gap: fatfish status exits 4. Gap since 09:40, git feeder failed; Git failed at 09:40, Notes still live. A gap is the only fault. Status terminal: the status-gap golden (status contract v1.7). Context while the gap is open is context-with-gap.md: the gap sentence is line 2, exit 4",
                 },
                 {
                     id: "status-context-5",
@@ -191,6 +195,7 @@
         const NAMES = { healthy: "status-healthy.json", gap: "status-gap.json", noFeeder: "status-gap-no-feeder.json",
             noFeederTxt: "status-gap-no-feeder.txt",
             missingRaw: "status-journal-missing.json", snapshotRaw: "status-snapshot-unavailable.json",
+            symlink: "status-journal-symlink.txt", gapBrief: "context-with-gap.md",
             empty: "context-empty-800.md", fix800: "context-fix-800.md", fix200: "context-fix-200.md" };
         Promise.all(Object.entries(NAMES).map(([k, n]) => text(n).then(t => [k, t]))).then(entries => {
             const f = Object.fromEntries(entries);
