@@ -1975,6 +1975,25 @@ fn gap_output_write_errors_still_exit_2() {
     }
 }
 
+/// Status with an open gap exits 4 on a live stdout. A closed stdout exits 2:
+/// `say` fails before `status::exit`, so the gap line may not have been seen.
+#[test]
+fn status_with_an_open_gap_exits_2_when_stdout_is_closed() {
+    let home = Home::new("gap-status-stdout");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    assert_eq!(
+        home.run(&["ingest"], r#"{"v":1,"feeder":"git","gap":true}"#, false)
+            .code,
+        0
+    );
+    let open = home.run(&["status"], "", false);
+    assert_eq!(open.code, 4, "{open:?}");
+    let dir = home.0.join("h");
+    let dir = dir.to_str().unwrap();
+    let (code, err) = write_result(&home, &["--home", dir, "status"], closed_pipe());
+    assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), ""));
+}
+
 fn assert_quiet_exit_2(status: std::process::ExitStatus) {
     assert_eq!(status.signal(), None, "{status:?}");
     assert_eq!(status.code(), Some(STDOUT_EXIT), "{status:?}");

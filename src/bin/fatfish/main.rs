@@ -879,21 +879,25 @@ mod tests {
         assert_eq!(error.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
-    /// The helper test never executes the context arm, so a bare `write_all`
-    /// there still passes it.
+    /// A bare `write_all`, or `let _ = write_all_flushed(...)` with no `?`,
+    /// fails. The status-arm marker keeps the slice off this test.
     #[test]
     fn context_call_site_flushes() {
         let src = include_str!("main.rs");
         let start = src
             .find("            \"context\" => {")
             .expect("context arm");
-        let arm = src[start..]
-            .split("            \"status\" =>")
-            .next()
-            .unwrap();
+        let marker = "            \"status\" =>";
+        let test_at = src.find("fn context_call_site_flushes").expect("this test");
+        let prefix = &src[start..test_at];
         assert!(
-            arm.contains("write_all_flushed(std::io::stdout().lock(), brief.as_bytes())"),
-            "context must flush through write_all_flushed:\n{arm}"
+            prefix.contains(marker),
+            "status arm marker missing; the slice would include this test"
+        );
+        let arm = prefix.split(marker).next().unwrap();
+        assert!(
+            arm.contains("write_all_flushed(std::io::stdout().lock(), brief.as_bytes())?;"),
+            "context must flush and propagate the error:\n{arm}"
         );
     }
 }

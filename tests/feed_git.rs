@@ -512,6 +512,57 @@ fn poll(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// The EXIT trap is installed before `mktemp`. The second call fails, and the
+/// first file must not be left in TMPDIR.
+#[test]
+fn feed_git_removes_the_first_temp_when_mktemp_fails() {
+    let dir = Dir::new("mktemp-fail");
+    dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
+    let real = dir
+        .command("sh", &dir.0)
+        .args(["-c", "command -v mktemp"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let fake = dir.0.join("fake-bin");
+    fs::create_dir(&fake).unwrap();
+    let count = dir.0.join("mktemp-count");
+    fs::write(
+        fake.join("mktemp"),
+        format!(
+            "#!/bin/sh\nn=0\n[ -f \"$COUNT\" ] && n=$(cat \"$COUNT\")\n\
+             n=$((n + 1))\nprintf '%s\\n' \"$n\" >\"$COUNT\"\n\
+             if [ \"$n\" -gt 1 ]; then\n  echo 'mktemp: synthetic failure' >&2\n  exit 1\nfi\n\
+             exec {} \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(fake.join("mktemp"), fs::Permissions::from_mode(0o755)).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/feed-git.sh");
+    let mut feed = dir.command("sh", &dir.repo());
+    let path = feed
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .unwrap()
+        .1
+        .unwrap();
+    let path = format!("{}:{}", fake.display(), path.to_str().unwrap());
+    let fed = feed
+        .env("PATH", path)
+        .env("COUNT", &count)
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(!fed.status.success(), "{fed:?}");
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "2", "{fed:?}");
+    assert!(
+        dir.tmp_is_empty(),
+        "temp left behind: {:?}",
+        fs::read_dir(dir.tmp()).unwrap().collect::<Vec<_>>()
+    );
+}
+
 /// Control characters in the repo folder's name, DEL included (George P3-4), are dropped
 /// from the locator, so the line is still valid JSON and the commit is stored.
 #[test]
