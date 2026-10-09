@@ -384,12 +384,11 @@ fn a_gap_line_commits_inside_a_batch_with_items() {
     assert_eq!(gap.feeder, Some(Feeder::Git));
 }
 
-/// BRA-258: a `coverage_gaps` insert that `RAISE(ABORT)`s mid-batch rolls back
-/// only that gap. BRA-221's per-line storage error commits the notes around it,
-/// then returns the gap line's error (`internal`). The batch stays open through
-/// the failure, so the later note is stored and a following ingest still runs.
+/// BRA-258: a `coverage_gaps` insert that `RAISE(ABORT)`s mid-batch keeps the
+/// batch alive. The gap line returns `internal`, the later note is stored, and
+/// a following ingest still runs. This pins batch survival, not the savepoint.
 #[test]
-fn a_gap_insert_that_aborts_mid_batch_rolls_back_only_the_gap() {
+fn a_gap_insert_that_aborts_mid_batch_keeps_the_batch_alive() {
     let (home, engine) = home_at("2026-10-08T08:00:00Z");
     drop(engine);
     let cipher = VerifiedCipher::linked().unwrap();
@@ -420,9 +419,8 @@ fn a_gap_insert_that_aborts_mid_batch_rolls_back_only_the_gap() {
             .map(|hit| hit.snippet)
             .collect()
     };
-    // Statement-level aborts are undone by SQLite's statement journal, so this
-    // pins batch survival, not the savepoint itself.
     assert_eq!(snippets(&engine), ["after the gap", "before the gap"]);
+    // No gap row. The statement journal undoes the insert either way.
     assert!(engine.runtime.sink().gaps().unwrap().is_empty());
     assert!(!engine.runtime.sink().batch_open());
     assert!(matches!(
