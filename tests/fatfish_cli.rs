@@ -717,7 +717,6 @@ fn errors_and_version() {
     }
 }
 
-/// `forget --dry-run` says what would go and deletes nothing, the copy included.
 #[test]
 fn a_symlinked_journal_file_is_not_called_missing() {
     let home = Home::new("journal-link");
@@ -745,6 +744,28 @@ fn a_symlinked_journal_file_is_not_called_missing() {
     );
 }
 
+#[test]
+fn a_too_open_key_wins_over_a_symlinked_journal() {
+    let home = Home::new("open-key-link");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let journal = home.0.join("h/agents");
+    let db = journal.join("journal.db");
+    let real = journal.join("journal.db.real");
+    fs::rename(&db, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &db).unwrap();
+    fs::set_permissions(
+        home.0.join("h/agents.key"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let opened = home.run(&["recent"], "", true);
+    assert_eq!(
+        (opened.code, opened.err.as_str()),
+        (2, "Key file is readable by others\n")
+    );
+}
+
+/// `forget --dry-run` says what would go and deletes nothing, the copy included.
 #[test]
 fn forget_dry_run_deletes_nothing() {
     let home = Home::new("dry");
