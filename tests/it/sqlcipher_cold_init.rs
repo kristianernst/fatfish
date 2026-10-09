@@ -18,7 +18,7 @@ const CHILD: &str = "FATFISH_COLD_INIT_CHILD";
 const TRIALS: &str = "FATFISH_COLD_INIT_TRIALS";
 const DEFAULT_TRIALS: usize = 500;
 const THREADS: usize = 32;
-const TEST: &str = "concurrent_first_self_check_in_a_cold_process";
+const TEST: &str = "sqlcipher_cold_init::concurrent_first_self_check_in_a_cold_process";
 const SENTINEL: &str = "COLD_INIT_OK";
 
 /// One cold trial: every thread's self-check must pass. Returns the failures.

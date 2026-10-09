@@ -42,7 +42,7 @@ run() {
 run env -u FATFISH_LIVE_AX cargo test --locked --lib owner -- --nocapture
 run env -u FATFISH_LIVE_AX cargo test --locked --lib runtime::enrolled_app -- --nocapture
 run env -u FATFISH_LIVE_AX cargo test --locked --lib journal::tests::test_inspector -- --nocapture
-run env -u FATFISH_LIVE_AX cargo test --locked --test policy_contract -- --nocapture
+run env -u FATFISH_LIVE_AX cargo test --locked --test it policy_contract -- --nocapture
 run env -u FATFISH_LIVE_AX cargo run --locked -- fixtures
 
 python3 -B scripts/linux_fake_lane_reports.py --self-test

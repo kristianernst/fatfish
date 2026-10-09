@@ -25,7 +25,7 @@ FakeAdapter surfaces (no new acquisition):
 | owner enroll→start→pause→revoke→reopen | `cargo test --locked --lib owner` ([BRA-63](https://linear.app/brainf/issue/BRA-63)) |
 | policy + journal E2E | `cargo test --locked --lib runtime::enrolled_app` ([BRA-49](https://linear.app/brainf/issue/BRA-49)) |
 | journal inspector | `cargo test --locked --lib journal::tests::test_inspector` |
-| policy contract | `cargo test --locked --test policy_contract` |
+| policy contract | `cargo test --locked --test it policy_contract` |
 | synthetic fixtures | `cargo run --locked -- fixtures` |
 
 `check.sh` remains the tip gate (fmt, Clippy, full `cargo test`, fixtures,

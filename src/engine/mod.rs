@@ -241,7 +241,7 @@ pub struct Forgot {
 
 pub struct Engine {
     // Test-only, not stable API: may change or go without notice.
-    /// Not API: public only so `tests/fatfish_cli.rs`, a separate crate that
+    /// Not API: public only so `tests/it/fatfish_cli.rs`, a separate crate that
     /// `pub(crate)` or `#[cfg(test)]` can't reach, can plant a coverage gap.
     #[doc(hidden)]
     pub runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,

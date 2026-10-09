@@ -5,9 +5,9 @@ use linked::sqlite;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const JOURNAL_SQL: &str = include_str!("../contracts/m12/001_journal.sql");
-const OBSERVATION_SCHEMA: &str = include_str!("../contracts/m12/observation.schema.json");
-const HANDOFF: &str = include_str!("../contracts/journal-handoff.md");
+const JOURNAL_SQL: &str = include_str!("../../contracts/m12/001_journal.sql");
+const OBSERVATION_SCHEMA: &str = include_str!("../../contracts/m12/observation.schema.json");
+const HANDOFF: &str = include_str!("../../contracts/journal-handoff.md");
 
 /// Original handoff hashes. Do not update these to match live `m12/` copies.
 const FROZEN_HANDOFF: &[(&str, &str)] = &[
@@ -215,7 +215,7 @@ SELECT x FROM t WHERE t MATCH 'journal';",
 fn live_observation_schema_id_is_distinct_from_frozen() {
     let live: Value = serde_json::from_str(OBSERVATION_SCHEMA).unwrap();
     let frozen: Value =
-        serde_json::from_str(include_str!("../contracts/observation.schema.json")).unwrap();
+        serde_json::from_str(include_str!("../../contracts/observation.schema.json")).unwrap();
     assert_eq!(live["$id"], "urn:fatfish:m12:observation:1");
     assert_eq!(frozen["$id"], "urn:fatfish:m1:observation:1");
     assert_ne!(live["$id"], frozen["$id"]);
@@ -229,9 +229,9 @@ fn envelope_requires_capture_class_only() {
     let required = auth["required"].as_array().unwrap();
     assert!(required.iter().any(|v| v == "class"));
     for example in [
-        include_str!("../examples/m12/observation-text.json"),
-        include_str!("../examples/m12/observation-image.json"),
-        include_str!("../examples/m12/observation-paired.json"),
+        include_str!("../../examples/m12/observation-text.json"),
+        include_str!("../../examples/m12/observation-image.json"),
+        include_str!("../../examples/m12/observation-paired.json"),
     ] {
         let value: Value = serde_json::from_str(example).unwrap();
         assert_eq!(value["authorization"]["class"], "capture");
@@ -245,7 +245,7 @@ fn representation_id_is_identity_and_modality_uniqueness_is_removable() {
     assert!(!JOURNAL_SQL.contains("PRIMARY KEY(observation_id,modality)"));
 
     let paired: Value =
-        serde_json::from_str(include_str!("../examples/m12/observation-paired.json")).unwrap();
+        serde_json::from_str(include_str!("../../examples/m12/observation-paired.json")).unwrap();
     let reps = paired["representations"].as_array().unwrap();
     assert_ne!(reps[0]["representation_id"], reps[1]["representation_id"]);
     assert_ne!(reps[0]["time"], paired["time"]);
