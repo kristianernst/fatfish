@@ -74,8 +74,13 @@ pub struct Journal {
     /// Whether a pre-upgrade copy was there when this handle took the writer lock, then at its
     /// last `pre_upgrade_copy_dropped`.
     copy_seen: bool,
+    /// Inside `begin_batch`..`commit_batch`: items commit as savepoints.
+    batch: bool,
     #[cfg(test)]
     fault: Option<Fault>,
+    /// Test hook: a bare ROLLBACK at the nth hit of this fault point.
+    #[cfg(test)]
+    rollback: Option<(&'static str, u32)>,
 }
 
 impl Journal {
@@ -270,8 +275,11 @@ impl Journal {
             write_failed: 0,
             clock,
             copy_seen: false,
+            batch: false,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            rollback: None,
         }
     }
 
@@ -359,7 +367,7 @@ impl Journal {
             Feeder::Note => "note",
         };
         let id = random_id()?;
-        transaction(&self.db, || {
+        let insert = || {
             self.db.execute(
                 "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,'adapter_unavailable','all',?4)",
                 &[
@@ -368,9 +376,25 @@ impl Journal {
                     Param::Text(&now),
                     Param::Text(feeder),
                 ],
-            )?;
-            Ok(())
-        })
+            )
+        };
+        if !self.batch {
+            return transaction(&self.db, insert);
+        }
+        // In a batch the gap is one savepoint inside its transaction, durable only at its
+        // COMMIT; outside an open transaction a savepoint would commit by itself.
+        if !self.batch_open() {
+            return Err("internal".into());
+        }
+        self.db.execute("SAVEPOINT gap", &[])?;
+        match insert().and_then(|()| self.db.execute("RELEASE gap", &[])) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = self.db.execute("ROLLBACK TO gap", &[]);
+                let _ = self.db.execute("RELEASE gap", &[]);
+                Err(error)
+            }
+        }
     }
 
     /// A one-point coverage gap, with the feeder the writer does not fill in yet.
@@ -392,6 +416,11 @@ impl Journal {
             point,
             crash: false,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_sqlite_rollback(&mut self, point: &'static str, hit: u32) {
+        self.rollback = Some((point, hit));
     }
 
     pub fn approved_policy(&self) -> Result<String, String> {
@@ -592,6 +621,21 @@ fn kill_test_process() -> ! {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// When set, `format_read_only` pretends `open_snapshot` failed with this reason so tests
+    /// can pin fail-closed behaviour on non-`journal_snapshot_unavailable` errors (BRA-206).
+    static SNAPSHOT_PROBE_ERROR: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: force the newer-format probe to see a snapshot error other than
+/// `journal_snapshot_unavailable`. Pass `None` to clear.
+#[cfg(test)]
+pub(crate) fn force_snapshot_probe_error(reason: Option<&'static str>) {
+    SNAPSHOT_PROBE_ERROR.set(reason);
+}
+
 enum CommitError {
     Revoked(GapReason),
     Storage,
@@ -710,7 +754,13 @@ fn stored_format_with(
 /// stay byte-identical): through the dry run's snapshot, the WAL included, or with frames but
 /// no `-shm`, which that refuses, from the main file. Call under the writer lock.
 fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<Cell, String> {
-    let db = match cipher.open_snapshot(path, key) {
+    let opened = cipher.open_snapshot(path, key);
+    #[cfg(test)]
+    let opened = match SNAPSHOT_PROBE_ERROR.get() {
+        Some(reason) => Err(reason.into()),
+        None => opened,
+    };
+    let db = match opened {
         Err(code) if code == "journal_snapshot_unavailable" => cipher.open_main_file(path, key),
         opened => opened,
     }?;

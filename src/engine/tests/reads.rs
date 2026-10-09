@@ -360,6 +360,30 @@ fn a_gap_line_records_a_feeder_gap_and_stores_nothing() {
     ));
 }
 
+/// A gap line in a batch with items is one savepoint in the batch's transaction: the
+/// item and the gap both commit, in order, at the one COMMIT (BRA-221 with BRA-239).
+#[test]
+fn a_gap_line_commits_inside_a_batch_with_items() {
+    let (_home, mut engine) = home_at("2026-10-08T08:00:00Z");
+    let batch = concat!(
+        r#"{"v":1,"feeder":"note","text":"before the gap"}"#,
+        "\n",
+        r#"{"v":1,"feeder":"git","gap":true}"#,
+        "\n",
+        r#"{"v":1,"feeder":"note","text":"after the gap"}"#,
+    );
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(statuses[..], [Status::Ok(_), Status::Gap, Status::Ok(_)]),
+        "{statuses:?}"
+    );
+    assert_eq!(engine.recent(&Query::default()).unwrap().len(), 2);
+    let Continuity::Gap(gap) = engine.status().unwrap().continuity else {
+        panic!("no gap")
+    };
+    assert_eq!(gap.feeder, Some(Feeder::Git));
+}
+
 /// An empty journal says so; the engine itself refuses budgets outside 100 to 4000.
 #[test]
 fn context_on_an_empty_journal_and_out_of_range_budgets() {
