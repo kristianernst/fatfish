@@ -426,15 +426,25 @@ fn feed_git_exits_130_on_int_and_143_on_term_and_removes_its_buffer() {
         let dir = Dir::new(&format!("signal-{name}"));
         dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
         let ready = dir.0.join("git-log-ready");
-        let mut child = dir
-            .feed_with_fake_git(&dir.repo(), "  : >\"$FEED_GIT_READY\"\n  exec sleep 60")
-            .env("FEED_GIT_READY", &ready)
+        let mut cmd =
+            dir.feed_with_fake_git(&dir.repo(), "  : >\"$FEED_GIT_READY\"\n  exec sleep 60");
+        cmd.env("FEED_GIT_READY", &ready)
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(dir.0.join("stderr")).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(fs::File::create(dir.0.join("stderr")).unwrap());
+        // A signal ignored on entry can't be trapped by sh, so a test run with SIGINT
+        // ignored (an `&` job from a script) would hang: start the script with both default.
+        // SAFETY: runs in the child after fork, before exec; signal(2) is async-signal-safe
+        // and takes no pointers.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
         let group = -i32::try_from(child.id()).unwrap();
         let kill = |signal| {
             // SAFETY: kill(2) takes no pointers; the negative pid names the process group
