@@ -1094,20 +1094,30 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     assert_eq!(engine.forget(&Selector::All), gone(1, 0));
 }
 
-/// Clears the test-only snapshot probe hook on drop, including when the test panics.
+/// Restores the snapshot probe hook this guard replaced, including when the test panics.
+/// The journal setter does not return the previous reason, so the guard keeps it here.
 #[must_use]
-struct SnapshotProbeHook;
+struct SnapshotProbeHook {
+    previous: Option<&'static str>,
+}
+
+std::thread_local! {
+    static SNAPSHOT_PROBE_HOOK: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
 
 impl SnapshotProbeHook {
     fn set(reason: &'static str) -> Self {
+        let previous = SNAPSHOT_PROBE_HOOK.with(|hook| hook.replace(Some(reason)));
         journal::force_snapshot_probe_error(Some(reason));
-        Self
+        Self { previous }
     }
 }
 
 impl Drop for SnapshotProbeHook {
     fn drop(&mut self) {
-        journal::force_snapshot_probe_error(None);
+        SNAPSHOT_PROBE_HOOK.with(|hook| hook.set(self.previous));
+        journal::force_snapshot_probe_error(self.previous);
     }
 }
 
@@ -1141,6 +1151,24 @@ fn a_panic_while_the_snapshot_probe_hook_is_set_clears_it() {
     assert_eq!(
         journal::stored_format(&home.paths.journal, &home.key()).as_deref(),
         Ok("4")
+    );
+}
+
+/// An inner guard must put the outer reason back. Clearing to None would hide the outer hook.
+#[test]
+fn a_nested_snapshot_probe_hook_restores_the_outer_reason() {
+    let home = newer_home();
+    let _outer = SnapshotProbeHook::set("injected_snapshot_error");
+    {
+        let _inner = SnapshotProbeHook::set("other_snapshot_error");
+        assert_eq!(
+            journal::stored_format(&home.paths.journal, &home.key()),
+            Err("other_snapshot_error".into())
+        );
+    }
+    assert_eq!(
+        journal::stored_format(&home.paths.journal, &home.key()),
+        Err("injected_snapshot_error".into())
     );
 }
 
