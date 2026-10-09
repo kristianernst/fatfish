@@ -4,7 +4,7 @@
 Project name is **fatfish** (lowercase).
 
 ## Workflow
-Follow [`AGENTS.md`](AGENTS.md) for branching, PRs, review, and merge (Graphite `gt`; GitHub tools only when Graphite is unavailable). Board work on Linear **Fatfish Fleet** (Stage via labels only). George merges small / ordinary PRs; Kristian merges large / critical-path.
+Follow [`AGENTS.md`](AGENTS.md) for branching, PRs, review, and merge (Graphite `gt`; GitHub tools only when Graphite is unavailable). Board work on Linear **Fatfish Fleet** (Status In Progress → In Review → Done, Stage Working / Ready for review / Done). George merges small / ordinary PRs; Kristian merges large / critical-path.
 
 ## Local checks on Linux (Debian box)
 `sh scripts/check.sh` is the local gate. Verified on Debian 13 (trixie):
