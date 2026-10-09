@@ -10,10 +10,9 @@ At the end of every meaningful turn (done, blocked, waiting on owner, PR opened,
 ## Required (fatfish)
 Update the Linear Fatfish Fleet issue for that stream before stopping:
 1. Refresh fleet fields in the description: Owner, Stage, PRs, Cloud agent (session id), Last commit (PR tip UTC if any).
-2. Set Stage label only: Working / Watching 1/3 / 2/3 / 3/3 / Ready for review / Holding / Blocked / Done / Cancelled.
+2. Move Linear Status with the ladder (In Progress → In Review → Done) and set the matching Stage label (Working / Ready for review / Done). Do not change Assignee or Due.
 3. Add a short comment: what changed, proof commands/results, blocker if any, next action if owner is needed.
-4. Never set Linear Status, Assignee, or Due date for fleet tracking.
-5. Never merge unless the merge owner says so: George for small / ordinary PRs, Kristian for large / critical-path.
+4. Never merge unless the merge owner says so: George for small / ordinary PRs, Kristian for large / critical-path.
 
 Codex/Astra orchestration is paused (2026-10-02). Report on the Fleet issue. Do not open a Codex desktop thread for fatfish. Ignore `chatgpt-codex-connector` auto-reviews as a merge gate.
 

@@ -45,7 +45,7 @@ No Codex or Astra tip reviews. While the George Astra merge-review gate is pause
 
 Require the current head's `rustfmt`, `clippy`, `test`, and `probes` checks, plus proofs and `sh scripts/check.sh` exit 0 on that head. A new commit invalidates prior proof. Fix and rerun after a new commit.
 
-Fleet stages remain `Working`, `Watching 1/3`, `Watching 2/3`, `Watching 3/3`, and `Ready for review`. While Astra is paused, do not wait on Astra CLEAR, Codex review ticks, or `chatgpt-codex-connector` auto-reviews. `Ready for review` is the handoff once tip proofs, `sh scripts/check.sh` exit 0, and George review are on the current head. A changed head invalidates that proof. `Done` means merged, verified on GitHub. George merges small / ordinary PRs; Kristian merges large / critical-path. Never merge or enable auto-merge yourself.
+Fleet status moves In Progress → In Review → Done, with Stage Working / Ready for review / Done. While Astra is paused, do not wait on Astra CLEAR, Codex review ticks, or `chatgpt-codex-connector` auto-reviews. `Ready for review` is the handoff once tip proofs, `sh scripts/check.sh` exit 0, and George review are on the current head. A changed head invalidates that proof. `Done` means merged, verified on GitHub. George merges small / ordinary PRs; Kristian merges large / critical-path. Never merge or enable auto-merge yourself.
 
 Repository settings may not enforce this gate. Inspect actual protection/rulesets before claiming enforcement, and report a concrete limitation in Fleet. Do not change account plans or repository visibility.
 

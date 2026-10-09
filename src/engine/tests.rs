@@ -719,12 +719,25 @@ fn version_reports_the_build_and_journal_format() {
 #[test]
 fn the_engine_imports_nothing_personal_or_native() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = [
+    let mut files = vec![
         root.join("src/engine/mod.rs"),
         root.join("src/engine/ingest.rs"),
-        root.join("src/bin/fatfish.rs"),
     ];
-    for path in files.iter().filter(|p| p.exists()) {
+    let cli = root.join("src/bin/fatfish");
+    let mut cli_files: Vec<_> = fs::read_dir(&cli)
+        .unwrap_or_else(|_| panic!("missing {}", cli.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    assert!(
+        !cli_files.is_empty(),
+        "no Rust sources under {}",
+        cli.display()
+    );
+    cli_files.sort();
+    files.append(&mut cli_files);
+    for path in &files {
+        assert!(path.is_file(), "missing {}", path.display());
         let source = fs::read_to_string(path).unwrap();
         for banned in [
             "crate::owner",
