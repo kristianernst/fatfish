@@ -6,7 +6,7 @@ No generator. Only record what shipped.
 
 ## 2026-10-09: CLI stdout write errors
 
-- A closed stdout pipe now makes fatfish exit 2 instead of 0.
+- A closed stdout pipe now makes fatfish exit 2 instead of 0. An existing non-zero exit (e.g. a 64 usage error) is now kept when stdout also fails.
 
 ## 2026-10-08: static SQLCipher, SPACE UI, hygiene sweep
 
