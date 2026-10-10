@@ -77,6 +77,17 @@ fatfish context "index search"  # a short markdown brief for an agent
 
 `context` prints one header line, then one line per item, best match first, packed to fit `--budget` (default 800 tokens). With `--since 1d` and no terms, it lists the newest items. Every command has `--help`.
 
+### The fatfish window (macOS)
+
+A menu-bar app shows your journal's health, sources and recent items, searches them, and adds notes. It runs the installed `~/.local/bin/fatfish` for everything, so install that first. It can't run `init` or `forget`, and it opens no network port. Build it with the Xcode command line tools and install it into `~/Applications`:
+
+```sh
+sh scripts/build-app.sh ~/Applications/fatfish.app
+open ~/Applications/fatfish.app
+```
+
+The fish icon in the menu bar reopens the window. The app is ad-hoc signed on your Mac, so no Apple developer account is needed.
+
 ### Forget
 
 `fatfish forget` deletes stored items for good. There is no undo. Do a dry run first:
