@@ -112,6 +112,7 @@ pub enum SourceKind {
 pub enum Feeder {
     Git,
     Note,
+    Window,
 }
 
 /// Text and images are separately authorized (INV-07).

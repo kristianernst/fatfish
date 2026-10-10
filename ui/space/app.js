@@ -2,7 +2,7 @@
 const cli = message => window.webkit.messageHandlers.fatfish.postMessage(message);
 const jsonLines = out => out.split("\n").filter(Boolean).map(l => JSON.parse(l));
 const errLines = r => r.err.replace(/\n$/, "").split("\n");
-const FEEDER_ICONS = { git: "git", note: "notes" };
+const FEEDER_ICONS = { git: "git", note: "notes", window: "archive" };
 
 function clock(t) {
     const d = new Date(t);

@@ -366,6 +366,7 @@ impl Journal {
         let feeder = match feeder {
             Feeder::Git => "git",
             Feeder::Note => "note",
+            Feeder::Window => "window",
         };
         let id = random_id()?;
         let insert = || {
