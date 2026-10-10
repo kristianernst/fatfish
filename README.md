@@ -102,7 +102,19 @@ Your key and journal stay where `fatfish init` put them: `~/.config/fatfish/agen
 
 ### Using fatfish from an agent
 
-[docs/agents-snippet.md](docs/agents-snippet.md) has a section to paste into an AGENTS.md, CLAUDE.md or similar file in your own repos. It tells the agent when to call `fatfish context` and how to add a note.
+Install the fatfish skill into your agents. It tells them when to call `fatfish context` and how to add a note. After `fatfish init`:
+
+```sh
+claude plugin marketplace add kristianernst/fatfish   # Claude Code
+claude plugin install fatfish@fatfish
+codex plugin marketplace add kristianernst/fatfish    # Codex
+codex plugin add fatfish@fatfish
+npx skills add kristianernst/fatfish --skill fatfish  # any other agent
+```
+
+These read the plugin from GitHub, not from your clone, so switching branches in the clone doesn't break them.
+
+The skill is [plugins/fatfish/skills/fatfish/SKILL.md](plugins/fatfish/skills/fatfish/SKILL.md). It never runs `init` and tells the agent to carry on without fatfish when it isn't set up.
 
 ## Start here
 
