@@ -1079,6 +1079,34 @@ fn reads_refuse_a_wal_without_its_index_until_init() {
     );
 }
 
+/// An agent sandbox may read the journal directory but not write it.
+#[test]
+fn reads_work_on_a_read_only_journal() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("read-only");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(home.run(&note, "", false).code, 0);
+    let agents = home.0.join("h/agents");
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    for file in ["journal.db", "writer.lock"] {
+        mode(&agents.join(file), 0o400).unwrap();
+    }
+    mode(&agents, 0o500).unwrap();
+    let reads: [&[&str]; 5] = [
+        &["search", "sleep"],
+        &["recent"],
+        &["context", "sleep"],
+        &["status"],
+        &["forget", "--all", "--dry-run"],
+    ];
+    let runs: Vec<_> = reads.iter().map(|args| home.run(args, "", false)).collect();
+    mode(&agents, 0o700).unwrap();
+    for (args, run) in reads.iter().zip(runs) {
+        assert_eq!(run.code, 0, "{args:?}: {run:?}");
+    }
+}
+
 /// `fatfish init` on an intact journal with no rows due leaves the directory byte-identical.
 #[test]
 fn init_on_an_intact_journal_changes_nothing() {
