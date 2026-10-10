@@ -582,8 +582,9 @@ impl Cli {
         let feeder = |name: &str| match name {
             "git" => Ok(Feeder::Git),
             "note" => Ok(Feeder::Note),
+            "window" => Ok(Feeder::Window),
             _ => Err(Fail::Usage(
-                "--feeder must be git or note, for example --feeder git".into(),
+                "--feeder must be git, note or window, for example --feeder git".into(),
             )),
         };
         self.args.all("--feeder").into_iter().map(feeder).collect()

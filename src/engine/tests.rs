@@ -468,7 +468,7 @@ fn a_newer_or_foreign_journal_is_refused() {
         Box::new(home.clock()),
     )
     .unwrap();
-    let id = "fa7f1500-0000-4000-8000-000000000003";
+    let id = "fa7f1500-0000-4000-8000-0000000000ff";
     let approved = json!({"source_id": id, "kind": "agent", "identity_method": "agent_feeder",
         "agent": {"feeder": "note"}, "approved_label": null, "approved_locator": null});
     let personal = WorkspaceId::parse("personal").unwrap();
@@ -781,7 +781,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "eb3004864d6e5e6736426edf39bb46e6f3864d3df60259bdefaecb6243eb233d",
+            "4dd33dbe93f75f4cc1574ee6bbcbe52efbf2f164ec920f17c5cca8e47471d0aa",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),

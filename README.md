@@ -88,6 +88,8 @@ open ~/Applications/fatfish.app
 
 The fish icon in the menu bar reopens the window. The app is ad-hoc signed on your Mac, so no Apple developer account is needed.
 
+Press Control-Option-Command-F, or choose Capture front window from the fish menu, to store the front window's title and text as a window capture. It captures only when you ask, never in the background, skips password fields, and keeps at most 30 KB. It needs Accessibility permission: System Settings, Privacy & Security, Accessibility. A rebuild of the app needs that permission granted again. `fatfish forget --feeder window` deletes every window capture.
+
 ### Forget
 
 `fatfish forget` deletes stored items for good. There is no undo. Do a dry run first:

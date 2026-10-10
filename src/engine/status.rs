@@ -52,7 +52,7 @@ pub struct Health {
     pub generated_at: String,
     pub continuity: Continuity,
     /// Git, then note.
-    pub sources: [Source; 2],
+    pub sources: [Source; 3],
     /// An upgrade marker that outlived a successful open (`upgrade_marker_stuck` in
     /// `Journal::inspect`).
     pub upgrade_marker: Option<PathBuf>,
@@ -62,7 +62,7 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
     let now = time(&wall_utc(journal.wall_now_ns()))?;
     let inspection = journal.inspect(&agents())?;
     let mut last = Vec::new();
-    for feeder in [Feeder::Git, Feeder::Note] {
+    for feeder in [Feeder::Git, Feeder::Note, Feeder::Window] {
         let (at, locators) = journal.activity(&agents(), &source(feeder))?;
         last.push((feeder, at.as_deref().map(time).transpose()?, locators));
     }
@@ -122,11 +122,11 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
             },
         },
     };
-    let [git, note] = <[Source; 2]>::try_from(sources).map_err(|_| Error::of("internal"))?;
+    let sources = <[Source; 3]>::try_from(sources).map_err(|_| Error::of("internal"))?;
     Ok(Health {
         generated_at: format(now),
         continuity,
-        sources: [git, note],
+        sources,
         upgrade_marker: journal.upgrade_marker(),
     })
 }
