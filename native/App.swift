@@ -209,6 +209,12 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         window.title = "fatfish"
+        // The title bar takes the page's canvas color (--color-bg-canvas) and keeps only the traffic lights.
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = NSColor(srgbRed: 8 / 255, green: 8 / 255, blue: 8 / 255, alpha: 1)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = NSSize(width: 880, height: 560)
         window.isReleasedWhenClosed = false
         window.contentView = web
         window.center()
