@@ -213,7 +213,7 @@ function side() {
     const st = state.status;
     const kids = [panel(...(st ? st.continuity ? journalRow(st) : [label("Journal", CAPTURE_OFF)]
         : state.statusErr.map(l => node("p", "app-notice", l))), note, notice)];
-    if (st) kids.push(sources(st), wrap(node("p", "side-foot"), img("lock"), STORED));
+    if (st) kids.push(sources(st));
     // Status rows say what is true; they are not controls.
     for (const r of kids.flatMap(k => [...k.querySelectorAll(".row")])) r.tabIndex = -1;
     return kids;
