@@ -92,6 +92,26 @@ function timeline(all, compact) {
     return el;
 }
 
+// A capture's markdown-like text as blocks: "## " lines as subheadings, "[image: ...]" muted, and
+// "[text](url)" as underlined text with the URL on hover. Links don't navigate the window.
+function prose(body) {
+    const el = node("div", "cx-body");
+    for (const line of body.split("\n")) {
+        if (!line.trim()) continue;
+        if (line.startsWith("## ")) { el.append(node("h3", "cx-h", line.slice(3))); continue; }
+        if (/^\[image: .*\]$/.test(line)) { el.append(node("p", "cx-img", line.slice(8, -1))); continue; }
+        const p = node("p", "");
+        let at = 0;
+        for (const m of line.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)) {
+            p.append(line.slice(at, m.index), Object.assign(node("span", "cx-link", m[1]), { title: m[2] }));
+            at = m.index + m[0].length;
+        }
+        p.append(line.slice(at));
+        el.append(p);
+    }
+    return el;
+}
+
 // One item in full: its fetched text once fill() has it, its snippet until then.
 function detail(item) {
     const text = texts.get(item.id) ?? item.snippet;
@@ -105,7 +125,7 @@ function detail(item) {
         node("span", "cx-app", appName(item)), node("span", "cx-kind", KINDS[item.feeder]), node("span", "cx-at", hhmm(new Date(item.at)))));
     el.append(node("h2", "cx-title", title));
     if (url) el.append(node("p", "cx-url", url));
-    if (body) el.append(node("p", "cx-body", body));
+    if (body) el.append(prose(body));
     return el;
 }
 
