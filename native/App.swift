@@ -15,10 +15,10 @@ private func arguments(_ body: Any) -> [String]? {
     guard let message = body as? [String: String] else { return nil }
     switch message["cmd"] {
     case "status": return ["status", "--json"]
-    case "recent": return ["recent", "--json", "--limit", "20"]
+    case "recent": return ["recent", "--json", "--limit", "50", "--snippet-bytes", "2000"]
     case "search":
         let terms = (message["terms"] ?? "").split(separator: " ").map(String.init)
-        return ["search", "--json", "--limit", "20"] + terms
+        return ["search", "--json", "--limit", "50", "--snippet-bytes", "2000"] + terms
     case "note": return message["text"].map { ["ingest", "--feeder", "note", "--text", $0] }
     default: return nil
     }
@@ -135,7 +135,26 @@ private func trusted(prompt: Bool) -> Bool {
 
 private var hotKeyPressed: (@MainActor () -> Void)?
 
-/// Serves the bundled ui/ folder at fatfish://app/ so the page can fetch its fixtures.
+/// The installed app's icon at 64 px, by the name a window capture stored as its locator.
+private func appIcon(named name: String) -> Data? {
+    let running = NSWorkspace.shared.runningApplications.first { $0.localizedName == name }?.bundleURL
+    let folders = ["/Applications", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
+    let installed = folders.map { URL(fileURLWithPath: $0).appendingPathComponent(name + ".app") }
+        .first { FileManager.default.fileExists(atPath: $0.path) }
+    guard let app = running ?? installed,
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+    else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSWorkspace.shared.icon(forFile: app.path).draw(in: NSRect(x: 0, y: 0, width: 64, height: 64))
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.representation(using: .png, properties: [:])
+}
+
+/// Serves the bundled ui/ folder at fatfish://app/ so the page can fetch its fixtures, and app icons
+/// at fatfish://app/appicon/<name>.
 private final class Files: NSObject, WKURLSchemeHandler {
     private let root = Bundle.main.resourceURL!.appendingPathComponent("ui").standardizedFileURL
     private let types = [
@@ -146,11 +165,14 @@ private final class Files: NSObject, WKURLSchemeHandler {
     func webView(_: WKWebView, start task: WKURLSchemeTask) {
         let url = task.request.url!
         let file = root.appendingPathComponent(url.path).standardizedFileURL
-        guard file.path.hasPrefix(root.path + "/"), let data = try? Data(contentsOf: file) else {
+        let (data, type) = url.path.hasPrefix("/appicon/")
+            ? (appIcon(named: String(url.path.dropFirst("/appicon/".count))), "image/png")
+            : (file.path.hasPrefix(root.path + "/") ? try? Data(contentsOf: file) : nil,
+                types[file.pathExtension] ?? "application/octet-stream")
+        guard let data else {
             task.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
-        let type = types[file.pathExtension] ?? "application/octet-stream"
         task.didReceive(HTTPURLResponse(
             url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": type])!)
         task.didReceive(data)
@@ -194,7 +216,7 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
         web.load(URLRequest(url: URL(string: "fatfish://app/app.html")!))
 
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1040, height: 720),
+            contentRect: NSRect(x: 0, y: 0, width: 1240, height: 820),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         window.title = "fatfish"
