@@ -9,6 +9,8 @@ Git                                                         Live
   3 repos
 Notes                                                       Live
   This machine
+Window captures
+  Not connected
 
 Not set up
 Shell

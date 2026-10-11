@@ -36,7 +36,7 @@ use crate::storage::StorageProbe;
 use crate::storage::host::{fill_random, random_key};
 
 const WORKSPACE: &str = "agents";
-const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true}]}"#;
+const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true},{"id":"agents-window-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"window"},"text":true}]}"#;
 const MAX_LINES: usize = 500;
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -300,7 +300,7 @@ impl Engine {
         if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
             return Err(Error::of("workspace_mismatch"));
         }
-        for feeder in [Feeder::Git, Feeder::Note] {
+        for feeder in [Feeder::Git, Feeder::Note, Feeder::Window] {
             let approved = json!({"source_id": source(feeder).as_str(), "kind": "agent",
                 "identity_method": "agent_feeder", "agent": {"feeder": feeder},
                 "approved_label": null, "approved_locator": null});
@@ -649,6 +649,7 @@ fn source(feeder: Feeder) -> SourceId {
     let id = match feeder {
         Feeder::Git => "fa7f1500-0000-4000-8000-000000000001",
         Feeder::Note => "fa7f1500-0000-4000-8000-000000000002",
+        Feeder::Window => "fa7f1500-0000-4000-8000-000000000003",
     };
     SourceId::parse(id).expect("fixed source")
 }

@@ -1,0 +1,13 @@
+{
+  "name": "fatfish",
+  "owner": {
+    "name": "Kristian Ernst"
+  },
+  "plugins": [
+    {
+      "name": "fatfish",
+      "source": "./plugins/fatfish",
+      "description": "Recall your recent work from the local, encrypted fatfish journal, and leave notes for the next session."
+    }
+  ]
+}

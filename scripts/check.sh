@@ -33,6 +33,7 @@ fi
 python3 -B scripts/space-golden-guard.py
 if [ "$(uname -s)" = Darwin ]; then
   sh scripts/build-probe.sh
+  sh scripts/build-app.sh
 fi
 # BRA-220(c): Linux unshare -rn CLI smoke (byte-identical + optional strace).
 # Offline harness first; the real smoke builds fatfish and runs on Linux only.

@@ -58,7 +58,7 @@ pub fn rejected(reject: &Reject) -> String {
         "unknown_field" => "unknown field. See fatfish ingest --help",
         "invalid_json" => "not valid JSON. Fix the line and resend",
         "unsupported_version" => "v must be 1. Set v to 1 and resend",
-        "unknown_feeder" => "feeder must be git or note",
+        "unknown_feeder" => "feeder must be git, note or window",
         "empty_text" => "text is empty. Add text and resend",
         _ => return reject.field.map_or_else(|| error("internal").into(), field),
     };

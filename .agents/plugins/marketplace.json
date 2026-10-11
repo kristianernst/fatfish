@@ -1,0 +1,12 @@
+{
+  "name": "fatfish",
+  "plugins": [
+    {
+      "name": "fatfish",
+      "source": {
+        "source": "local",
+        "path": "./plugins/fatfish"
+      }
+    }
+  ]
+}

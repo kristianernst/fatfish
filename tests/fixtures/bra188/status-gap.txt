@@ -9,6 +9,8 @@ Git
   Failed at 09:40
 Notes                                                       Live
   This machine
+Window captures
+  Not connected
 
 Not set up
 Shell
