@@ -48,9 +48,32 @@ const PRE_UPGRADE_COPY_DAYS: i64 = 7;
 /// How long text and its observation stay: from the capture time, `expires_at_utc`.
 pub const TEXT_RETENTION_DAYS: i64 = 30;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
+const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
 const MAX_PENDING_GAPS: usize = 32;
 const GAP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+fn queue_bytes() -> usize {
+    #[cfg(test)]
+    {
+        tests::queue_byte_cap()
+    }
+    #[cfg(not(test))]
+    {
+        QUEUE_BYTES
+    }
+}
+
+fn wal_ceiling() -> u64 {
+    #[cfg(test)]
+    {
+        tests::wal_byte_cap()
+    }
+    #[cfg(not(test))]
+    {
+        WAL_CEILING
+    }
+}
+
 const SCHEMA: &str = include_str!("../../contracts/m12/001_journal.sql");
 const EXTENSION: &str = include_str!("maintenance.sql");
 const MIGRATE_3: &str = include_str!("migrate_3.sql");
@@ -531,7 +554,7 @@ impl Journal {
                     .payloads
                     .iter()
                     .any(|p| p.modality == Modality::Image))
-            || bytes.saturating_add(submission.byte_len()) > 32 * 1024 * 1024
+            || bytes.saturating_add(submission.byte_len()) > queue_bytes()
         {
             self.record_gap(&submission, GapReason::QueueFull);
             return Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::QueueFull));

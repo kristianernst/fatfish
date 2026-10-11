@@ -409,7 +409,7 @@ impl Journal {
     fn ensure_capacity(&mut self, incoming: u64) -> Result<(), String> {
         self.check_fault("capacity")?;
         let allowance = incoming.saturating_mul(4) + 1024 * 1024;
-        let wal_tight = self.wal_len().saturating_add(allowance) >= WAL_CEILING;
+        let wal_tight = self.wal_len().saturating_add(allowance) >= wal_ceiling();
         let quota_tight = !self.payload_budget(incoming)?;
         if wal_tight || quota_tight {
             if !self.checkpoint()? && wal_tight {

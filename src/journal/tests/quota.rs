@@ -289,7 +289,7 @@ fn text_quota_pressure_checkpoints_wal_below_ceiling() {
         }
     }
     let wal_len = fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
-    assert!(wal_len < WAL_CEILING);
+    assert!(wal_len < wal_ceiling());
     assert!(
         wal_len >= 2 * 1024 * 1024,
         "reclaimable WAL stayed at {wal_len}"
@@ -318,6 +318,8 @@ fn text_quota_pressure_checkpoints_wal_below_ceiling() {
 
 #[test]
 fn external_reader_cannot_force_capture_past_the_wal_ceiling() {
+    assert_eq!(WAL_CEILING, 64 * 1024 * 1024);
+    let _cap = TestCap::wal(2 * 1024 * 1024);
     let f = Fixture::new();
     let mut j = f.create();
     let s = submitted(&j, CANARY, "personal", DATE, false);
@@ -336,7 +338,7 @@ fn external_reader_cannot_force_capture_past_the_wal_ceiling() {
         .unwrap();
     let bytes = vec![0u8; 256 * 1024];
     let wal = f.directory.join("journal.db-wal");
-    while fs::metadata(&wal).unwrap().len() < WAL_CEILING - 512 * 1024 {
+    while fs::metadata(&wal).unwrap().len() < wal_ceiling() - 512 * 1024 {
         j.db.execute(
             "INSERT INTO wal_pressure VALUES(?1)",
             &[Param::Blob(&bytes)],
@@ -344,7 +346,7 @@ fn external_reader_cannot_force_capture_past_the_wal_ceiling() {
         .unwrap();
     }
     let before = fs::metadata(&wal).unwrap().len();
-    assert!(before < WAL_CEILING);
+    assert!(before < wal_ceiling());
     let s = submitted(&j, CANARY, "personal", DATE, false);
     let id = s.id.clone();
     assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
@@ -355,7 +357,7 @@ fn external_reader_cannot_force_capture_past_the_wal_ceiling() {
     drop(reader);
     let s = submitted(&j, CANARY, "personal", DATE, false);
     commit(&mut j, s);
-    assert!(fs::metadata(&wal).unwrap().len() < WAL_CEILING);
+    assert!(fs::metadata(&wal).unwrap().len() < wal_ceiling());
     assert_eq!(count(&j, "observations"), 2);
 }
 #[test]
