@@ -4,7 +4,7 @@ import Carbon
 import WebKit
 
 // The fatfish window: ui/space/app.html over the installed fatfish CLI. The page asks for one of
-// four fixed commands; init and forget stay in the terminal. Nothing listens on a port.
+// five fixed commands; init and forget stay in the terminal. Nothing listens on a port.
 // Control-Option-Command-F (or --capture) stores the front window as a window capture through
 // fatfish capture, only when pressed.
 
@@ -20,6 +20,7 @@ private func arguments(_ body: Any) -> [String]? {
         let terms = (message["terms"] ?? "").split(separator: " ").map(String.init)
         return ["search", "--json", "--limit", "50", "--snippet-bytes", "2000"] + terms
     case "note": return message["text"].map { ["ingest", "--feeder", "note", "--text", $0] }
+    case "show": return message["id"].map { ["show", "--json", "--id", $0] }
     default: return nil
     }
 }

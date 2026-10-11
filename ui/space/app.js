@@ -1,6 +1,6 @@
 /* The live fatfish window (native/App.swift): a timeline over the installed fatfish CLI.
    Browse groups items into fixed 15-minute ranges; selecting one moves the timeline to the left
-   rail and opens the range's items in full. */
+   rail and opens the range's items in full. Cmd-K opens a palette of commands and journal matches. */
 const cli = message => window.webkit.messageHandlers.fatfish.postMessage(message);
 const jsonLines = out => out.split("\n").filter(Boolean).map(l => JSON.parse(l));
 const errLines = r => r.err.replace(/\n$/, "").split("\n");
@@ -24,8 +24,9 @@ const appName = item => item.feeder === "note" ? item.locator || "Notes" : item.
 // A window title often ends with " - <app name>"; the icon already says which app.
 const untitled = (item, line) => item.feeder === "window" && line.endsWith(` - ${item.locator}`)
     ? line.slice(0, -item.locator.length - 3) : line;
-const lines = item => item.snippet.split("\n").map(l => l.trim()).filter(Boolean).map((l, i) => i ? l : untitled(item, l));
+const lines = (item, text = item.snippet) => text.split("\n").map(l => l.trim()).filter(Boolean).map((l, i) => i ? l : untitled(item, l));
 const looksUrl = l => /^[a-z][a-z0-9+.-]*:\/\/\S+$|^[\w-]+(\.[\w-]+)+\/\S*$/i.test(l);
+const slot = at => Math.floor(new Date(at).getTime() / RANGE_MS) * RANGE_MS;
 
 // A window capture shows its app's own icon; a missing one falls back to the source's glyph.
 function icon(item) {
@@ -45,8 +46,7 @@ function icon(item) {
 function ranges(items) {
     const out = [];
     for (const item of items) {
-        const at = new Date(item.at);
-        const start = Math.floor(at.getTime() / RANGE_MS) * RANGE_MS;
+        const start = slot(item.at);
         const last = out[out.length - 1];
         if (last?.start === start) last.items.push(item);
         else out.push({ start, items: [item] });
@@ -54,13 +54,15 @@ function ranges(items) {
     return out;
 }
 
+// At most `max` tiles: past that, the last tile counts the rest.
 function cluster(range, max = 3) {
     const seen = new Map();
     for (const item of range.items) seen.set(appName(item), seen.get(appName(item)) || item);
     const apps = [...seen.values()];
+    const shown = apps.length > max ? max - 1 : max;
     const el = node("span", "tl-cluster");
-    el.append(...apps.slice(0, max).map(icon));
-    if (apps.length > max) el.append(node("span", "tl-more", `+${apps.length - max}`));
+    el.append(...apps.slice(0, shown).map(icon));
+    if (apps.length > shown) el.append(node("span", "tl-more", `+${apps.length - shown}`));
     return { el, names: [...seen.keys()] };
 }
 
@@ -74,7 +76,7 @@ function timeline(all, compact) {
     for (const range of all) {
         const label = dayLabel(new Date(range.start));
         if (label !== day) el.append(node("p", "tl-day", (day = label)));
-        const { el: icons, names } = cluster(range, compact ? 2 : 3);
+        const { el: icons, names } = cluster(range);
         const b = Object.assign(node("button", `tl-range${range.start === selected ? " is-selected" : ""}`), { type: "button" });
         b.append(node("span", "tl-time", compact ? hhmm(new Date(range.start)) : rangeLabel(range)), icons);
         if (!compact) {
@@ -84,22 +86,46 @@ function timeline(all, compact) {
                 node("span", "tl-title", lines(range.items[0])[0] || KINDS[range.items[0].feeder]),
                 node("span", "tl-detail", `${names.slice(0, 2).join(", ")}${more} · ${n} item${n === 1 ? "" : "s"}`)));
         }
-        b.addEventListener("click", () => { selected = range.start; draw(); });
+        b.addEventListener("click", () => openRange(range.start));
         el.append(b);
     }
     return el;
 }
 
+// A capture's markdown-like text as blocks: "## " lines as subheadings, "[image: ...]" muted, and
+// "[text](url)" as underlined text with the URL on hover. Links don't navigate the window.
+function prose(body) {
+    const el = node("div", "cx-body");
+    for (const line of body.split("\n")) {
+        if (!line.trim()) continue;
+        if (line.startsWith("## ")) { el.append(node("h3", "cx-h", line.slice(3))); continue; }
+        if (/^\[image: .*\]$/.test(line)) { el.append(node("p", "cx-img", line.slice(8, -1))); continue; }
+        const p = node("p", "");
+        let at = 0;
+        for (const m of line.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)) {
+            p.append(line.slice(at, m.index), Object.assign(node("span", "cx-link", m[1]), { title: m[2] }));
+            at = m.index + m[0].length;
+        }
+        p.append(line.slice(at));
+        el.append(p);
+    }
+    return el;
+}
+
+// One item in full: its fetched text once fill() has it, its snippet until then.
 function detail(item) {
-    const [title = KINDS[item.feeder], ...rest] = lines(item);
+    const text = texts.get(item.id) ?? item.snippet;
+    const [title = KINDS[item.feeder], ...rest] = lines(item, text);
     const url = rest.find(looksUrl);
-    const body = rest.filter(l => l !== url).join("\n");
-    const el = node("article", "cx-item");
+    const body = text.trim().split("\n").slice(1).map(l => l.trimEnd()).filter(l => l.trim() !== url)
+        .join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    const el = node("article", `cx-item${item.id === target ? " is-target" : ""}`);
+    el.dataset.id = item.id;
     el.append(wrap(node("div", "cx-head"), icon(item),
-        node("span", "cx-app", appName(item)), node("span", "cx-kind", KINDS[item.feeder]), node("span", "cx-at", clock(item.at))));
+        node("span", "cx-app", appName(item)), node("span", "cx-kind", KINDS[item.feeder]), node("span", "cx-at", hhmm(new Date(item.at)))));
     el.append(node("h2", "cx-title", title));
     if (url) el.append(node("p", "cx-url", url));
-    if (body) el.append(node("p", "cx-body", body));
+    if (body) el.append(prose(body));
     return el;
 }
 
@@ -108,13 +134,23 @@ function context(range) {
     const day = new Date(range.start).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
     const back = Object.assign(node("button", "cx-back"), { type: "button", ariaLabel: "Back to the timeline" });
     back.append(img("chevron-left"));
-    back.addEventListener("click", () => { selected = null; draw(); });
-    const main = wrap(node("section", "cx"),
-        wrap(node("div", "cx-top"), back, wrap(node("div", ""), node("h1", "cx-range", rangeLabel(range)), node("p", "cx-sub", `${day} · ${n} item${n === 1 ? "" : "s"}`))),
-        ...range.items.map(detail));
-    const apps = wrap(node("aside", "cx-apps"), label("In this range"),
-        ...range.items.map(item => wrap(node("div", "cx-app-row"), icon(item), node("span", "cx-app-name", appName(item)), node("span", "cx-at", clock(item.at)))));
-    return [main, apps];
+    back.addEventListener("click", home);
+    const head = wrap(node("div", "cx-top"), back,
+        wrap(node("div", ""), node("h1", "cx-range", rangeLabel(range)), node("p", "cx-sub", `${day} · ${n} item${n === 1 ? "" : "s"}`)));
+    const rows = range.items.map(item => {
+        const b = Object.assign(node("button", `cx-app-row${item.id === target ? " is-target" : ""}`), { type: "button" });
+        b.append(icon(item), node("span", "cx-app-name", appName(item)), node("span", "cx-at", hhmm(new Date(item.at))));
+        b.addEventListener("click", () => { target = item.id; draw(); reveal("smooth"); });
+        return b;
+    });
+    return [column("context", "cx", head, ...range.items.map(detail)), column("apps", "cx-apps", wrap(node("div", "col-head"), label("In this range")), ...rows)];
+}
+
+// A fixed head over a body that scrolls on its own; draw() keeps each body's place by name.
+function column(name, cls, head, ...body) {
+    const scroll = wrap(node("div", "col-scroll"), ...body);
+    scroll.dataset.col = name;
+    return wrap(node("section", `col ${cls}`), ...(head ? [head] : []), scroll);
 }
 
 function field(icon, placeholder, onEnter) {
@@ -134,36 +170,100 @@ function journalRow(st) {
     return [];
 }
 
+function empty() {
+    const [title, detail] = state.listErr ? [state.listErr, ""]
+        : query ? [`No matches for “${query}”`, "Try fewer or different words."]
+        : ["Nothing yet", "Notes, commits and window captures show up here. ⌃⌥⌘F captures the front window."];
+    return wrap(node("div", "tl-empty"), node("p", "tl-empty-title", title), ...(detail ? [node("p", "tl-empty-detail", detail)] : []));
+}
+
 let query = "";
 let selected = null;
+let target = null;
 let state = { status: null, statusErr: [], items: [], listErr: "" };
+const texts = new Map();
+const scrolled = {};
 const notice = node("p", "app-notice");
-const search = field("search", "Search", input => { query = input.value.trim(); selected = null; refresh(); });
+const search = field("search", "Search", input => setQuery(input.value.trim()));
+const searchInput = search.querySelector("input");
 const note = field("notes", "Write a note and press Return", addNote);
+const palButton = Object.assign(node("button", "app-kbd-button", "⌘K"), { type: "button", ariaLabel: "Open the command palette" });
+const bar = wrap(node("div", "app-top"), node("p", "app-wordmark", "fatfish"), wrap(search, node("kbd", "app-kbd", "/")), palButton);
 
 function draw() {
+    for (const el of document.querySelectorAll("[data-col]")) scrolled[el.dataset.col] = el.scrollTop;
+    const focused = document.activeElement;
     const all = ranges(state.items);
     const range = all.find(r => r.start === selected);
-    if (!range) selected = null;
-    const empty = row({ icon: "more-muted", title: state.listErr || (query ? "No matches" : "Nothing yet"), disabled: true });
+    if (!range) selected = target = null;
     let columns;
     if (range) {
-        columns = [timeline(all, true), ...context(range)];
+        columns = [column("rail", "tl-rail", null, timeline(all, true)), ...context(range)];
     } else {
         const side = panel(...(state.status
-            ? [header("fatfish", state.status.continuity ? [STORED] : [STORED, CAPTURE_OFF], false), ...journalRow(state.status)]
+            ? state.status.continuity ? journalRow(state.status) : [label("Journal", CAPTURE_OFF)]
             : state.statusErr.map(l => node("p", "app-notice", l))), label("Note"), note, notice);
+        const head = wrap(node("div", "col-head"), label(query ? `Matches for “${query}”` : "Timeline"));
+        if (query) {
+            const clear = Object.assign(node("button", "col-clear", "Clear"), { type: "button" });
+            clear.addEventListener("click", () => setQuery(""));
+            head.append(clear);
+        }
         columns = [
-            wrap(node("section", "tl-col"), label(query ? `Matches for ${query}` : "Timeline"), all.length ? timeline(all, false) : empty),
-            wrap(node("div", "side-col"), side, ...(state.status ? [sourcesPanel(null, state.status)] : [])),
+            column("timeline", "tl-col", head, all.length ? timeline(all, false) : empty()),
+            column("side", "side-col", null, side, ...(state.status ? [sourcesPanel(null, state.status)] : [])),
         ];
     }
-    const top = wrap(node("div", "app-top"), node("p", "app-wordmark", "fatfish"), search,
-        wrap(node("div", "app-device"), img("lock"), node("span", "", STORED)));
-    const frame = app("live", columns, null, top);
+    const frame = app("live", columns, null, bar);
     frame.classList.add("is-live");
     if (range) frame.classList.add("is-context");
     document.getElementById("app").replaceChildren(frame);
+    for (const el of document.querySelectorAll("[data-col]")) el.scrollTop = scrolled[el.dataset.col] || 0;
+    if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
+    document.querySelector(".tl-range.is-selected")?.scrollIntoView({ block: "nearest" });
+}
+
+const reveal = (behavior = "auto") => target
+    && [...document.querySelectorAll(".cx-item")].find(el => el.dataset.id === target)?.scrollIntoView({ block: "start", behavior });
+
+// A range opens at once with snippets, then shows each item's full text when fill() has it.
+async function openRange(start, id = null) {
+    selected = start;
+    target = id;
+    scrolled.context = 0;
+    draw();
+    reveal();
+    const range = ranges(state.items).find(r => r.start === start);
+    if (range) await fill(range);
+    if (selected === start) reveal();
+}
+
+// Full text from fatfish show, once per item. An item it can't show keeps its snippet.
+async function fill(range) {
+    const missing = range.items.filter(item => !texts.has(item.id));
+    if (!missing.length) return;
+    await Promise.all(missing.map(item => cli({ cmd: "show", id: item.id }).then(r => {
+        const text = r.code ? null : JSON.parse(r.out).text;
+        if (typeof text === "string") texts.set(item.id, text);
+    }).catch(() => {})));
+    if (selected === range.start) draw();
+}
+
+function home() {
+    selected = target = null;
+    draw();
+}
+
+function latest() {
+    if (selected !== null) home();
+    document.querySelector('[data-col="timeline"]').scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function setQuery(q) {
+    query = searchInput.value = q;
+    selected = target = null;
+    scrolled.timeline = 0;
+    refresh();
 }
 
 async function refresh() {
@@ -177,6 +277,8 @@ async function refresh() {
     };
     draw();
     document.documentElement.dataset.ready = "1";
+    const range = ranges(state.items).find(r => r.start === selected);
+    if (range) fill(range);
 }
 
 // Piped, ingest reports a rejection as a JSON code on stdout; a store it can't open says why on stderr.
@@ -185,16 +287,141 @@ async function addNote(input) {
     const r = await cli({ cmd: "note", text: input.value });
     const line = r.out ? jsonLines(r.out)[0] : null;
     if (line?.status === "ok") {
-        input.value = search.querySelector("input").value = query = "";
+        input.value = "";
         notice.textContent = "Saved";
+        setQuery("");
     } else {
         notice.textContent = `Not saved: ${line?.code === "secret_detected" ? "it looks like a secret" : line?.code || errLines(r)[0]}`;
+        refresh();
     }
-    refresh();
 }
 
+// The palette: commands that match what is typed, then journal matches for it (debounced).
+const palInput = Object.assign(node("input", "pal-input"), { type: "text", placeholder: "Search the journal or run a command", spellcheck: false, autocomplete: "off" });
+palInput.setAttribute("aria-label", "Command palette");
+const palList = node("div", "pal-list");
+palList.setAttribute("role", "listbox");
+const palScrim = node("div", "app-scrim");
+const palette = wrap(node("div", "pal-layer"), palScrim, wrap(node("div", "panel pal"),
+    wrap(node("label", "pal-field"), img("search"), palInput), palList, node("p", "pal-foot", "↑↓ to move · Return to open · Esc to close")));
+palette.hidden = true;
+palScrim.addEventListener("click", closePalette);
+palButton.addEventListener("click", openPalette);
+let palFound = [], palQ = "", palOpts = [], palActive = 0, palSeq = 0;
+const COMMANDS = [
+    { icon: "notes", title: "New note", run: () => { home(); note.querySelector("input").focus(); } },
+    { icon: "calendar", title: "Go to latest", run: latest },
+    { icon: "refresh", title: "Refresh", run: refresh },
+    { icon: "close", title: "Clear search", run: () => setQuery(""), when: () => query },
+];
+
+function paintPalette() {
+    const q = palInput.value.trim();
+    const find = { icon: "search", title: q ? `Search for “${q}”` : "Search", run: () => q ? setQuery(q) : searchInput.focus() };
+    const cmds = COMMANDS.filter(c => (!c.when || c.when()) && c.title.toLowerCase().includes(q.toLowerCase()));
+    palOpts = [];
+    const option = (lead, title, meta, run) => {
+        const b = Object.assign(node("button", "pal-item"), { type: "button", tabIndex: -1 });
+        const i = palOpts.length;
+        b.setAttribute("role", "option");
+        b.append(lead, node("span", "pal-title", title), ...(meta ? [node("span", "pal-meta", meta)] : []));
+        b.addEventListener("mousemove", () => i !== palActive && activate(i));
+        b.addEventListener("click", () => { closePalette(); run(); });
+        palOpts.push(b);
+        return b;
+    };
+    const kids = [node("p", "pal-group", "Commands"),
+        ...(q ? [...cmds, find] : [find, ...cmds]).map(c => option(wrap(node("span", "tl-icon"), img(c.icon)), c.title, "", c.run))];
+    if (q && (palFound.length || palQ === q)) {
+        kids.push(node("p", "pal-group", "Journal"), ...palFound.slice(0, 8).map(item =>
+            option(icon(item), lines(item)[0] || KINDS[item.feeder], `${appName(item)} · ${clock(item.at)}`, () => openItem(item))));
+        if (!palFound.length) kids.push(node("p", "pal-none", "No matches"));
+    }
+    palList.replaceChildren(...kids);
+    activate(Math.min(palActive, palOpts.length - 1));
+}
+
+function activate(i) {
+    palActive = (i + palOpts.length) % palOpts.length;
+    palOpts.forEach((b, j) => {
+        b.classList.toggle("is-active", j === palActive);
+        b.setAttribute("aria-selected", j === palActive);
+    });
+    palOpts[palActive].scrollIntoView({ block: "nearest" });
+}
+
+// A match opens its range among the loaded items, or else among the matches it came from.
+function openItem(item) {
+    if (!state.items.some(i => i.id === item.id)) {
+        query = searchInput.value = palQ;
+        state = { ...state, items: palFound, listErr: "" };
+        scrolled.timeline = 0;
+    }
+    openRange(slot(item.at), item.id);
+}
+
+function openPalette() {
+    palette.hidden = false;
+    document.getElementById("app").inert = true;
+    palInput.value = "";
+    palFound = [];
+    palActive = 0;
+    palSeq++;
+    paintPalette();
+    palInput.focus();
+}
+
+function closePalette() {
+    palette.hidden = true;
+    document.getElementById("app").inert = false;
+}
+
+palInput.addEventListener("input", () => {
+    const q = palInput.value.trim(), seq = ++palSeq;
+    palActive = 0;
+    if (!q) palFound = [];
+    paintPalette();
+    if (q) setTimeout(async () => {
+        if (seq !== palSeq) return;
+        const r = await cli({ cmd: "search", terms: q }).catch(() => null);
+        if (seq !== palSeq) return;
+        palFound = r && !r.code ? jsonLines(r.out) : [];
+        palQ = q;
+        paintPalette();
+    }, 150);
+});
+
+palInput.addEventListener("keydown", e => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        activate(palActive + (e.key === "ArrowDown" ? 1 : -1));
+    } else if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        palOpts[palActive].click();
+    } else if (e.key === "Escape") closePalette();
+});
+
+searchInput.addEventListener("keydown", e => {
+    if (e.key !== "Escape") return;
+    searchInput.blur();
+    if (query) setQuery("");
+    else searchInput.value = "";
+});
+
 fixtures({}).then(() => {
+    document.body.append(palette);
     window.addEventListener("focus", refresh);
-    window.addEventListener("keydown", e => e.key === "Escape" && selected !== null && (selected = null, draw()));
+    window.addEventListener("keydown", e => {
+        const mod = e.metaKey || e.ctrlKey;
+        if (mod && e.key.toLowerCase() === "k") {
+            e.preventDefault();
+            return palette.hidden ? openPalette() : closePalette();
+        }
+        if (!palette.hidden || e.target.closest?.("input, textarea")) return;
+        if (e.key === "/" && !mod && !e.altKey) {
+            e.preventDefault();
+            searchInput.focus();
+        } else if (e.key === "Escape" && selected !== null) home();
+    });
     refresh();
 });
