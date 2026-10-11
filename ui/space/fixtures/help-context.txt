@@ -15,7 +15,8 @@ Options
   --budget N   Size in tokens, 100 to 4000
                (default 800)
   --since T    Only items since T: 2h, 1d or RFC3339
-  --feeder F   Only git or note; repeat for both
+  --feeder F   Only git, note or window; repeat for
+               more
 
 Example
   fatfish context "fix auth token refresh test" \

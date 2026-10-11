@@ -184,6 +184,7 @@ fn id(feeder: Feeder) -> &'static str {
     match feeder {
         Feeder::Git => "git",
         Feeder::Note => "note",
+        Feeder::Window => "window",
     }
 }
 
@@ -191,12 +192,13 @@ fn label(feeder: Feeder) -> &'static str {
     match feeder {
         Feeder::Git => "Git",
         Feeder::Note => "Notes",
+        Feeder::Window => "Window captures",
     }
 }
 
 fn detail(source: &Source) -> Option<String> {
     match (source.feeder, source.locators) {
-        (Feeder::Note, _) => Some("This machine".into()),
+        (Feeder::Note | Feeder::Window, _) => Some("This machine".into()),
         (Feeder::Git, 0) => None,
         (Feeder::Git, 1) => Some("1 repo".into()),
         (Feeder::Git, n) => Some(format!("{n} repos")),
@@ -274,11 +276,12 @@ mod tests {
         }
     }
 
-    fn health(at: &str, continuity: Continuity, sources: [Source; 2]) -> Health {
+    fn health(at: &str, continuity: Continuity, [git, note]: [Source; 2]) -> Health {
+        let window = source(Feeder::Window, State::NotConnected, 0, None);
         Health {
             generated_at: at.into(),
             continuity,
-            sources,
+            sources: [git, note, window],
             upgrade_marker: None,
         }
     }

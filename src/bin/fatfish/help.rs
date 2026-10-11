@@ -78,14 +78,15 @@ Usage: fatfish ingest [--json] < lines.jsonl
                       [--ref REF] [--locator NAME]
                       [--json]
 
-Store git commits or notes. Each stdin line is one JSON
-object with v (1), feeder (git or note), text, and an
-optional ref and locator: at the top level or inside an
-item object, not both. A git line may also carry
-captured at the top level: its commit time in UTC, like
-2026-10-08T21:16:11Z, within the last 30 days. Without
-it, an item is dated when it's stored. Other fields are
-rejected. Up to 500 lines and 8 MiB per call.
+Store git commits, notes or window captures. Each stdin
+line is one JSON object with v (1), feeder (git, note
+or window), text, and an optional ref and locator: at
+the top level or inside an item object, not both. A git
+line may also carry captured at the top level: its
+commit time in UTC, like 2026-10-08T21:16:11Z, within
+the last 30 days. Without it, an item is dated when
+it's stored. Other fields are rejected. Up to 500 lines
+and 8 MiB per call.
 
 On a terminal it prints one summary line, and one line
 per rejected line on stderr. Piped or with --json, it
@@ -94,8 +95,8 @@ rejected. A ref that is already stored is a dup. A
 gap line stores no item. If any line is rejected,
 ingest exits 1; the other lines are stored.
 
-A gap line has v 1, feeder git or note, and gap
-true, and nothing else. It stores no item.
+A gap line has v 1, feeder git, note or window, and
+gap true, and nothing else. It stores no item.
 
 Options
   --feeder note   Store one note from these flags
@@ -128,7 +129,8 @@ Options
                      (default 10)
   --since T          Only items since T:
                      2h, 1d or RFC3339
-  --feeder F         Only git or note; repeat for both
+  --feeder F         Only git, note or window; repeat
+                     for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
   --json             Print JSON on a terminal too
@@ -152,7 +154,8 @@ Options
                      (default 10)
   --since T          Only items since T:
                      2h, 1d or RFC3339
-  --feeder F         Only git or note; repeat for both
+  --feeder F         Only git, note or window; repeat
+                     for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
   --json             Print JSON on a terminal too
@@ -179,7 +182,8 @@ Options
   --budget N   Size in tokens, 100 to 4000
                (default 800)
   --since T    Only items since T: 2h, 1d or RFC3339
-  --feeder F   Only git or note; repeat for both
+  --feeder F   Only git, note or window; repeat for
+               more
 
 Example
   fatfish context \"fix auth token refresh test\" \\
@@ -228,7 +232,8 @@ contain them, encrypted.
 Options
   --id ID      One item, by its id in search or
                recent JSON
-  --feeder F   Every item from one feeder: git or note
+  --feeder F   Every item from one feeder: git, note
+               or window
   --all        Every item in the journal
   --yes        Confirm --all
   --dry-run    Show how many items and coverage gaps

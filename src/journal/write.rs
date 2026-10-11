@@ -297,6 +297,7 @@ impl Journal {
         let feeder = match feeder {
             Feeder::Git => "git",
             Feeder::Note => "note",
+            Feeder::Window => "window",
         };
         for part in [feeder.as_bytes(), reference.as_bytes()] {
             mac.update(&(part.len() as u64).to_be_bytes());

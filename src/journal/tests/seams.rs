@@ -21,6 +21,7 @@ fn source(feeder: Feeder) -> SourceId {
     let id = match feeder {
         Feeder::Git => "00000000-0000-4000-8000-000000000044",
         Feeder::Note => "00000000-0000-4000-8000-000000000045",
+        Feeder::Window => "00000000-0000-4000-8000-000000000046",
     };
     SourceId::parse(id).unwrap()
 }

@@ -178,6 +178,7 @@ fn status_healthy() {
         [
             (Feeder::Git, "live", 3, Some("2026-10-08T12:56:00Z"), None),
             (Feeder::Note, "live", 0, Some("2026-10-08T12:00:00Z"), None),
+            (Feeder::Window, "not_connected", 0, None, None),
         ]
     );
     assert_eq!(health.upgrade_marker, None);
@@ -247,6 +248,7 @@ fn status_gap_with_and_without_a_feeder() {
                     failed
                 ),
                 (Feeder::Note, "live", 0, Some("2026-10-08T06:50:00Z"), None),
+                (Feeder::Window, "not_connected", 0, None, None),
             ]
         );
         // A commit from the gap's feeder after it (any feeder, when it names none) closes it:
@@ -465,6 +467,7 @@ fn status_first_run_and_a_stuck_marker() {
         [
             (Feeder::Git, "not_connected", 0, None, None),
             (Feeder::Note, "not_connected", 0, None, None),
+            (Feeder::Window, "not_connected", 0, None, None),
         ]
     );
     assert_eq!(health.upgrade_marker, None);
@@ -829,6 +832,7 @@ fn status_after_a_git_backfill_uses_commit_times() {
         [
             (Feeder::Git, "live", 1, Some("2026-10-07T18:15:00Z"), None),
             (Feeder::Note, "not_connected", 0, None, None),
+            (Feeder::Window, "not_connected", 0, None, None),
         ]
     );
 }
@@ -862,6 +866,7 @@ fn a_note_with_captured_is_refused_and_status_is_unchanged() {
         [
             (Feeder::Git, "not_connected", 0, None, None),
             (Feeder::Note, "live", 0, Some("2026-10-08T07:00:00Z"), None),
+            (Feeder::Window, "not_connected", 0, None, None),
         ]
     );
     assert_eq!(results, [Status::Rejected(Reject::from("unknown_field"))]);
