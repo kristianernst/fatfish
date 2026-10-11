@@ -10,6 +10,7 @@ this machine and serves it back to agents as context.
 Commands
   init      Set up the key and journal on this machine
   ingest    Store git commits or notes
+  capture   Store the front window's text
   search    Find stored items that match every term
   recent    List the newest stored items
   context   Print a short brief for a task
@@ -35,6 +36,7 @@ Example
 const COMMANDS: &[(&str, &str)] = &[
     ("init", INIT),
     ("ingest", INGEST),
+    ("capture", CAPTURE),
     ("search", SEARCH),
     ("recent", RECENT),
     ("context", CONTEXT),
@@ -49,6 +51,24 @@ pub fn command(name: &str) -> Option<&'static str> {
         .find(|(screen, _)| *screen == name)
         .map(|(_, text)| *text)
 }
+
+const CAPTURE: &str = "\
+Usage: fatfish capture [--dry-run] [--json]
+
+Store one window capture. The fatfish app sends the
+front window's accessibility tree on stdin as JSON.
+capture keeps the window's title, a browser's URL,
+and the text, up to 30 KB, as a window item. A browser
+keeps the open page only, a terminal the end of its
+scrollback. Toolbars, tabs and menus are left out.
+
+On a terminal it prints one summary line. Piped or
+with --json, it prints one JSON result, like ingest.
+
+Options
+  --dry-run   Print what would be stored, and store
+              nothing
+";
 
 const INIT: &str = "\
 Usage: fatfish init [--json]
