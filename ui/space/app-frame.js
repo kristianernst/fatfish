@@ -144,7 +144,7 @@ function overviewEmpty() {
 
 // Fixture times carry the local offset, so read the wall clock straight from the string (as status.html does).
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const SOURCE_ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
+const SOURCE_ICONS = { git: "git", note: "notes", window: "archive",shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
 const sameDay = (t, now) => t.slice(0, 10) === now.slice(0, 10);
 const date = t => `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
 const when = (t, now) => sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;

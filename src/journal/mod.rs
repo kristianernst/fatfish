@@ -389,6 +389,7 @@ impl Journal {
         let feeder = match feeder {
             Feeder::Git => "git",
             Feeder::Note => "note",
+            Feeder::Window => "window",
         };
         let id = random_id()?;
         let insert = || {
@@ -602,9 +603,10 @@ struct WriterLock(File);
 
 impl WriterLock {
     fn take(directory: &Path, create: bool) -> Result<Self, String> {
+        // flock needs no write access, so a read-only journal directory can still be read.
         let lock = OpenOptions::new()
             .read(true)
-            .write(true)
+            .write(create)
             .create_new(create)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)

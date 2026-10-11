@@ -23,6 +23,7 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
             let feeder = match hit.feeder {
                 Feeder::Git => "git",
                 Feeder::Note => "note",
+                Feeder::Window => "window",
             };
             let locator = hit.locator.as_deref().unwrap_or("-");
             let locator = match locator.chars().count() > 16 {

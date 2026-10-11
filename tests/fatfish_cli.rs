@@ -436,14 +436,15 @@ fn ingest_help_names_captured() {
     assert_eq!(
         paragraph,
         [
-            "Store git commits or notes. Each stdin line is one JSON",
-            "object with v (1), feeder (git or note), text, and an",
-            "optional ref and locator: at the top level or inside an",
-            "item object, not both. A git line may also carry",
-            "captured at the top level: its commit time in UTC, like",
-            "2026-10-08T21:16:11Z, within the last 30 days. Without",
-            "it, an item is dated when it's stored. Other fields are",
-            "rejected. Up to 500 lines and 8 MiB per call.",
+            "Store git commits, notes or window captures. Each stdin",
+            "line is one JSON object with v (1), feeder (git, note",
+            "or window), text, and an optional ref and locator: at",
+            "the top level or inside an item object, not both. A git",
+            "line may also carry captured at the top level: its",
+            "commit time in UTC, like 2026-10-08T21:16:11Z, within",
+            "the last 30 days. Without it, an item is dated when",
+            "it's stored. Other fields are rejected. Up to 500 lines",
+            "and 8 MiB per call.",
         ]
     );
     for line in paragraph {
@@ -1076,6 +1077,77 @@ fn reads_refuse_a_wal_without_its_index_until_init() {
     assert_eq!(
         tty.run(&["init"], "", true).out,
         "Already set up on this machine, nothing changed.\n"
+    );
+}
+
+/// An agent sandbox may read the journal directory but not write it.
+#[test]
+fn reads_work_on_a_read_only_journal() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("read-only");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(home.run(&note, "", false).code, 0);
+    let agents = home.0.join("h/agents");
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    for file in ["journal.db", "writer.lock"] {
+        mode(&agents.join(file), 0o400).unwrap();
+    }
+    mode(&agents, 0o500).unwrap();
+    let reads: [&[&str]; 5] = [
+        &["search", "sleep"],
+        &["recent"],
+        &["context", "sleep"],
+        &["status"],
+        &["forget", "--all", "--dry-run"],
+    ];
+    let runs: Vec<_> = reads.iter().map(|args| home.run(args, "", false)).collect();
+    mode(&agents, 0o700).unwrap();
+    for (args, run) in reads.iter().zip(runs) {
+        assert_eq!(run.code, 0, "{args:?}: {run:?}");
+    }
+}
+
+/// A window capture is its own feeder: stored, listed as a source, and forgotten on its own.
+#[test]
+fn a_window_capture_round_trips() {
+    let home = Home::new("window");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
+    assert_eq!(home.run(&note, "", false).code, 0);
+    let line = r#"{"v":1,"feeder":"window","text":"Release notes\nShip the sleep fix","locator":"TextEdit"}"#;
+    let stored = home.run(&["ingest"], line, false);
+    assert_eq!(
+        (stored.code, stored.json()[0]["status"].as_str()),
+        (0, Some("ok"))
+    );
+    let status = &home.run(&["status"], "", false).json()[0];
+    let window = &status["sources"][2];
+    assert_eq!(
+        (window["id"].as_str(), window["state"].as_str()),
+        (Some("window"), Some("live"))
+    );
+    let found = home
+        .run(&["recent", "--feeder", "window"], "", false)
+        .json();
+    assert_eq!(
+        (found.len(), found[0]["locator"].as_str()),
+        (1, Some("TextEdit"))
+    );
+    assert_eq!(
+        home.run(&["forget", "--feeder", "window"], "", false).code,
+        0
+    );
+    assert!(
+        home.run(&["recent", "--feeder", "window"], "", false)
+            .out
+            .is_empty()
+    );
+    assert_eq!(
+        home.run(&["recent", "--feeder", "note"], "", false)
+            .json()
+            .len(),
+        1
     );
 }
 
@@ -1814,7 +1886,7 @@ fn a_gap_line_shows_on_context_line_two_and_exits_4() {
     for (line, err) in [
         (
             r#"{"v":1,"feeder":"mail","gap":true}"#,
-            "feeder must be git or note",
+            "feeder must be git, note or window",
         ),
         (
             r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#,

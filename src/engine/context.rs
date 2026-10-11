@@ -82,6 +82,7 @@ fn name(feeder: Feeder) -> &'static str {
     match feeder {
         Feeder::Git => "git",
         Feeder::Note => "note",
+        Feeder::Window => "window",
     }
 }
 
