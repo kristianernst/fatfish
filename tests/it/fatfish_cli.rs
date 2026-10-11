@@ -1221,11 +1221,21 @@ fn status_goldens() {
     );
     let piped = home.run(&["status"], "", false);
     let flag = home.run(&["status", "--json"], "", true);
-    assert_eq!(piped.out, flag.out);
-    let mut json = piped.json().remove(0);
+    // Both stamp generated_at from the wall clock. Drop it, as the golden does,
+    // so a second boundary between the two runs is not a mismatch.
+    let without_stamp = |run: &Run| {
+        let mut json = run.json().remove(0);
+        let at = json["generated_at"].as_str().unwrap();
+        assert_eq!(at.len(), 25, "{at}");
+        json["generated_at"] = Value::Null;
+        json
+    };
+    assert_eq!(
+        (piped.code, without_stamp(&piped)),
+        (flag.code, without_stamp(&flag))
+    );
+    let json = without_stamp(&piped);
     let mut golden: Value = serde_json::from_str(&fixture("status-empty.json")).unwrap();
-    assert!(json["generated_at"].as_str().unwrap().len() == 25);
-    json["generated_at"] = Value::Null;
     golden["generated_at"] = Value::Null;
     assert_eq!((piped.code, json), (0, golden));
     // One note: healthy, with the note live.

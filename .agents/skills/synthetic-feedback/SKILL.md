@@ -51,7 +51,7 @@ Expect exit 2 with `console_session_unavailable_no_appkit_or_capture`. Record th
 
 ## Focused lanes (linked out)
 
-Each lane's commands, required status lines and gates live with its evidence; follow those rather than copying recipes here. The [tests](../../../tests/probes.rs) and [fixture runner](../../../src/fixtures.rs) define the current oracle.
+Each lane's commands, required status lines and gates live with its evidence; follow those rather than copying recipes here. The [tests](../../../tests/it/probes.rs) and [fixture runner](../../../src/fixtures.rs) define the current oracle.
 
 Fixture JSON is embedded at compile time. Use Cargo after editing `tests/fixtures/`; an old binary does not reread those files.
 

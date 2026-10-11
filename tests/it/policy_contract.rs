@@ -9,8 +9,8 @@ use fatfish_spikes::policy::epoch::{MAX_EPOCH, PolicyEpoch, SourceEpoch};
 use fatfish_spikes::policy::identity::{EditorResource, Origin, SourceIdentity};
 use fatfish_spikes::policy::ids::{BootId, DeviceId, GrantId, SourceId, SubmissionId, WorkspaceId};
 
-const JOURNAL_SQL: &str = include_str!("../contracts/m12/001_journal.sql");
-const POLICY_EXAMPLE: &str = include_str!("../examples/policy.example.toml");
+const JOURNAL_SQL: &str = include_str!("../../contracts/m12/001_journal.sql");
+const POLICY_EXAMPLE: &str = include_str!("../../examples/policy.example.toml");
 
 const ALL_DENY_REASONS: [DenyReason; 21] = [
     DenyReason::NoActivePolicy,

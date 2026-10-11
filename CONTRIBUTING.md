@@ -10,7 +10,7 @@ Follow [`AGENTS.md`](AGENTS.md) for branching, PRs, review, and merge (Graphite 
 `sh scripts/check.sh` is the local gate. Verified on Debian 13 (trixie):
 
 - Rust 1.91.1 via rustup (pinned in `rust-toolchain.toml`). Put `~/.cargo/bin` before `/usr/bin` in `PATH`: Debian's `/usr/bin/cargo` is 1.85.1 and refuses this crate (`rust-version = "1.91"`).
-- `sudo apt-get update`, then `sudo apt-get install gcc make perl python3 ripgrep`. There is no separate SQLCipher test build (BRA-170): `build.rs` compiles the vendored SQLCipher with `cc` (`gcc`, also Rust's linker) and links it statically, and on Linux `openssl-sys` builds its vendored OpenSSL with `perl` and `make`. Tests, including `tests/journal_contract.rs`, use that linked build in-process. `check.sh` also runs `python3`, and first runs `scripts/no-network.sh`, which needs `rg` (`ripgrep`).
+- `sudo apt-get update`, then `sudo apt-get install gcc make perl python3 ripgrep`. There is no separate SQLCipher test build (BRA-170): `build.rs` compiles the vendored SQLCipher with `cc` (`gcc`, also Rust's linker) and links it statically, and on Linux `openssl-sys` builds its vendored OpenSSL with `perl` and `make`. Tests, including `tests/it/journal_contract.rs`, use that linked build in-process. `check.sh` also runs `python3`, and first runs `scripts/no-network.sh`, which needs `rg` (`ripgrep`).
 - Check the real exit code (a plain `| tee` hides it):
   `bash -o pipefail -c 'export PATH="$HOME/.cargo/bin:$PATH"; sh scripts/check.sh 2>&1 | tee /tmp/fatfish-check.log'; echo EXIT:$?`
 

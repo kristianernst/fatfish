@@ -7,7 +7,7 @@ Ryan’s in-tree hooks remain on main (#38).
 
 ```sh
 RUST_TEST_THREADS=1 sh scripts/check.sh
-cargo test --locked --test adversarial_boundaries -- --nocapture
+cargo test --locked --test it adversarial_boundaries -- --nocapture
 cargo test --locked --lib journal::tests::blackbox -- --nocapture
 ```
 
