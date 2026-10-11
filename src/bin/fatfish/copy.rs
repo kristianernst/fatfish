@@ -46,6 +46,7 @@ pub fn error(code: &str) -> &'static str {
             "A newer fatfish wrote part of this journal. Upgrade fatfish to read it."
         }
         "budget_invalid" => "Budget must be between 100 and 4000",
+        "not_found" => "No item with that id. See fatfish recent --json",
         _ => "fatfish hit an internal error. Run fatfish version to report it",
     }
 }

@@ -657,7 +657,7 @@ fn reads_filter_and_refuse_out_of_range_values() {
 fn every_code_has_its_exit_and_anything_else_is_internal() {
     assert_eq!(
         [INGEST, BLOCKED, OTHER].map(|list| codes(list).count()),
-        [10, 16, 3]
+        [11, 16, 3]
     );
     let exits = codes(INGEST)
         .map(|c| (c, 1))

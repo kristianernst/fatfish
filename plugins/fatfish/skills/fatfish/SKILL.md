@@ -14,6 +14,8 @@ this machine, served back to you as context.
 - Picking up or continuing work ("where was I", yesterday's
   work)? Run `fatfish context --since 1d` with no terms.
 - Need more than the trailer shows? Run `fatfish search`.
+- Need an item's whole text? Run `fatfish show --id <id>`,
+  with an id from `recent --json` or `search --json`.
 - Empty: `Nothing relevant on this machine yet.` or
   `Nothing captured yet.` (exit 0). Carry on.
 

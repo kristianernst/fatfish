@@ -13,6 +13,7 @@ Commands
   capture   Store the front window's text
   search    Find stored items that match every term
   recent    List the newest stored items
+  show      Print one stored item in full
   context   Print a short brief for a task
   status    Show whether capture is healthy
   forget    Delete stored items
@@ -39,6 +40,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("capture", CAPTURE),
     ("search", SEARCH),
     ("recent", RECENT),
+    ("show", SHOW),
     ("context", CONTEXT),
     ("status", STATUS),
     ("forget", FORGET),
@@ -182,6 +184,26 @@ Options
 
 Example
   fatfish recent --since 1d --feeder note
+";
+
+const SHOW: &str = "\
+Usage: fatfish show --id ID [--json]
+
+Print one stored item with its whole text, not the
+snippet search and recent print.
+
+On a terminal it prints the item's time, feeder and
+locator, a blank line, then the text. Piped or with
+--json, it prints one JSON line with id, feeder, ref,
+locator, at and text. An unknown id exits 1.
+
+Options
+  --id ID   The item's id in search or recent JSON
+  --json    Print JSON on a terminal too
+
+Example
+  fatfish show \\
+    --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15
 ";
 
 const CONTEXT: &str = "\
