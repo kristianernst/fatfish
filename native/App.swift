@@ -5,8 +5,8 @@ import WebKit
 
 // The fatfish window: ui/space/app.html over the installed fatfish CLI. The page asks for one of
 // four fixed commands; init and forget stay in the terminal. Nothing listens on a port.
-// Control-Option-Command-F (or --capture) stores the front window's text as a window capture,
-// only when pressed.
+// Control-Option-Command-F (or --capture) stores the front window as a window capture through
+// fatfish capture, only when pressed.
 
 private let cli = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".local/bin/fatfish")
@@ -52,80 +52,63 @@ private func run(_ arguments: [String], stdin: String? = nil) -> [String: Any] {
     ]
 }
 
-// ingest refuses text over 32 KiB; JSON escaping happens after this cut.
-private let maxText = 30 * 1024
-
 private func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
     var value: AnyObject?
     return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
 }
 
-/// The front window as one ingest line: its title and accessibility text, with the app's name as
-/// the locator. Secure text fields are skipped; ingest's secret check still runs on the rest.
-private func captureLine() -> Result<String, CaptureError> {
+/// The front window's accessibility tree for `fatfish capture`: nodes in document order, flat,
+/// each with its depth, which keeps a deep page under JSON's nesting limits. A secure text
+/// field's value is never read. Which text to keep is the CLI's call (engine::Window).
+private func captureTree() -> Data? {
     guard let front = NSWorkspace.shared.frontmostApplication,
         front.bundleIdentifier != Bundle.main.bundleIdentifier
-    else { return .failure(.noWindow) }
+    else { return nil }
     let app = AXUIElementCreateApplication(front.processIdentifier)
     AXUIElementSetMessagingTimeout(app, 1)
     // Chromium and Electron build their web accessibility tree only when a client asks.
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    guard let window = attribute(app, kAXFocusedWindowAttribute) else { return .failure(.noWindow) }
-    let root = window as! AXUIElement
-    var lines = [attribute(root, kAXTitleAttribute) as? String ?? ""]
-    var bytes = 0
-    var stack = [root]
-    var visited = 0
-    while let element = stack.popLast(), visited < 20_000, bytes < maxText {
-        visited += 1
-        if attribute(element, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole { continue }
-        if let value = attribute(element, kAXValueAttribute) as? String {
-            let line = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !line.isEmpty, line != lines.last {
-                lines.append(line)
-                bytes += line.utf8.count + 1
-            }
+    guard let window = attribute(app, kAXFocusedWindowAttribute) else { return nil }
+    var nodes: [[String: Any]] = []
+    var stack = [(window as! AXUIElement, 0)]
+    while let (element, depth) = stack.popLast(), nodes.count < 20_000 {
+        var node: [String: Any] = ["depth": depth]
+        for (key, name) in [
+            ("role", kAXRoleAttribute), ("title", kAXTitleAttribute), ("description", kAXDescriptionAttribute),
+        ] {
+            if let text = attribute(element, name) as? String, !text.isEmpty { node[key] = text }
         }
-        stack += (attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []).reversed()
+        if attribute(element, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
+            let value = attribute(element, kAXValueAttribute) as? String, !value.isEmpty
+        {
+            node["value"] = String(value.suffix(1_000_000))
+        }
+        if let url = attribute(element, kAXURLAttribute) as? URL { node["url"] = url.absoluteString }
+        nodes.append(node)
+        let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        stack += children.reversed().map { ($0, depth + 1) }
     }
-    var text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    if text.utf8.count > maxText {
-        var end = text.utf8.index(text.utf8.startIndex, offsetBy: maxText)
-        while end.samePosition(in: text) == nil { end = text.utf8.index(before: end) }
-        text = String(text[..<end])
-    }
-    guard !text.isEmpty else { return .failure(.noText) }
-    let name = front.localizedName ?? front.bundleIdentifier ?? "app"
-    let line: [String: Any] = [
-        "v": 1, "feeder": "window", "text": text, "locator": name.replacingOccurrences(of: "/", with: "-"),
+    let capture: [String: Any] = [
+        "v": 1, "app": front.localizedName ?? front.bundleIdentifier ?? "app",
+        "bundle": front.bundleIdentifier ?? "", "nodes": nodes,
     ]
-    let json = try! JSONSerialization.data(withJSONObject: line)
-    return .success(String(decoding: json, as: UTF8.self) + "\n")
-}
-
-private enum CaptureError: Error {
-    case noWindow, noText
-
-    var message: String {
-        switch self {
-        case .noWindow: return "No window in front"
-        case .noText: return "No text in the front window"
-        }
-    }
+    return try? JSONSerialization.data(withJSONObject: capture)
 }
 
 /// One capture, stored: what the menu bar says afterwards.
 private func captureAndStore() -> String {
-    switch captureLine() {
-    case .failure(let error): return error.message
-    case .success(let line):
-        let result = run(["ingest"], stdin: line)
-        let out = (result["out"] as? String ?? "").split(separator: "\n").first.map(String.init) ?? ""
-        let reply = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
-        if reply?["status"] as? String == "ok" { return "Captured" }
-        if reply?["code"] as? String == "secret_detected" { return "Not saved: it looks like a secret" }
+    guard let tree = captureTree() else { return "No window in front" }
+    let result = run(["capture"], stdin: String(decoding: tree, as: UTF8.self))
+    let out = (result["out"] as? String ?? "").split(separator: "\n").first.map(String.init) ?? ""
+    let reply = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
+    switch (reply?["status"] as? String, reply?["code"] as? String) {
+    case ("ok", _): return "Captured"
+    case (_, "empty_text"): return "No text in the front window"
+    case (_, "secret_detected"): return "Not saved: it looks like a secret"
+    case (_, let code?): return "Not saved: \(code)"
+    default:
         let err = (result["err"] as? String ?? "").split(separator: "\n").first.map(String.init)
-        return "Not saved: \(reply?["code"] as? String ?? err ?? "unknown")"
+        return "Not saved: \(err ?? "unknown")"
     }
 }
 
@@ -192,6 +175,11 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
     private var item: NSStatusItem!
 
     static func main() {
+        // --dump PATH writes the raw tree, unencrypted, for building fixtures from synthetic windows.
+        if let i = CommandLine.arguments.firstIndex(of: "--dump"), i + 1 < CommandLine.arguments.count {
+            guard trusted(prompt: true), let tree = captureTree() else { exit(1) }
+            exit((try? tree.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))) == nil ? 1 : 0)
+        }
         if CommandLine.arguments.contains("--capture") {
             guard trusted(prompt: true) else {
                 print("Allow fatfish in System Settings, Privacy & Security, Accessibility")

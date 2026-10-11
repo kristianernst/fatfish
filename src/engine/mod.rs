@@ -4,12 +4,14 @@
 
 mod context;
 mod ingest;
+mod lens;
 mod status;
 #[cfg(test)]
 mod tests;
 
 pub use crate::runtime::sink::Issue;
 pub use ingest::{Ingested, Line, Reject};
+pub use lens::Window;
 pub use status::{Continuity, Gap, Health, Source, State};
 
 use std::fs::{self, DirBuilder, OpenOptions};

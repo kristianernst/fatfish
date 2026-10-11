@@ -1,4 +1,4 @@
-//! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, search,
+//! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, capture, search,
 //! recent, context, status, forget and version over the engine. Std-only arguments.
 //! Help screens are CLI copy v1.14 (BRA-248). Text on a terminal, JSON when piped or with `--json`.
 
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use fatfish_spikes::engine::{
     Brief, Continuity, Engine, Error, Hit, Init, Line, Paths, Preview, Query, Reader, Reads,
-    Selector, Status,
+    Reject, Selector, Status, Window,
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
@@ -45,6 +45,7 @@ const VALUES: &[(&str, &str)] = &[
 fn options(command: &str) -> &'static [&'static str] {
     match command {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
+        "capture" => &["--dry-run"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
@@ -264,6 +265,7 @@ impl Cli {
         let reader = || Reader::open(paths, clock.clone(), wait);
         match command.as_str() {
             "ingest" => self.ingest(&mut Engine::open(paths, clock, wait)?),
+            "capture" => self.capture(|| Engine::open(paths, clock, wait)),
             "search" => {
                 let terms = terms.unwrap_or_default();
                 let hits = reader()?
@@ -460,6 +462,51 @@ impl Cli {
             })?;
             engine.ingest(&input)?
         };
+        self.report(&statuses)
+    }
+
+    /// One window capture from the app's accessibility tree on stdin (`engine::Window`).
+    fn capture(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
+        let mut input = Zeroizing::new(Vec::new());
+        let read = std::io::stdin()
+            .take(MAX_INPUT_BYTES + 1)
+            .read_to_end(&mut input);
+        read.map_err(|_| Error {
+            code: "internal",
+            newer_format: None,
+            feeder: None,
+        })?;
+        let window = match input.len() as u64 > MAX_INPUT_BYTES {
+            true => Err(Reject::from("batch_too_large")),
+            false => Window::parse(&input),
+        };
+        if self.args.has("--dry-run") {
+            // The text of a refused capture is not echoed: it may hold what was refused.
+            let checked = window.and_then(|w| w.clone().line().map(|_| w));
+            return match checked {
+                Ok(w) if self.json => {
+                    emit(Ordered(&[
+                        ("v", json!(1)),
+                        ("locator", json!(w.locator)),
+                        ("text", json!(w.text)),
+                    ]))?;
+                    Ok(0)
+                }
+                Ok(w) => {
+                    say(&format!("{}\n\n{}", w.locator, w.text))?;
+                    Ok(0)
+                }
+                Err(reject) => self.report(&[Status::Rejected(reject)]),
+            };
+        }
+        let status = match window.and_then(Window::line) {
+            Ok(line) => open()?.store(&line)?,
+            Err(reject) => Status::Rejected(reject),
+        };
+        self.report(&[status])
+    }
+
+    fn report(&self, statuses: &[Status]) -> Result<u8, Fail> {
         let (mut stored, mut dups, mut rejected, mut gaps) = (0, 0, 0, 0);
         for (n, status) in statuses.iter().enumerate() {
             let line = n + 1;

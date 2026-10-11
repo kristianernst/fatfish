@@ -1151,6 +1151,36 @@ fn a_window_capture_round_trips() {
     );
 }
 
+/// capture: the app's accessibility tree in, the page's text out. A dry run stores nothing.
+#[test]
+fn capture_stores_a_browser_page_only() {
+    let home = Home::new("capture");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let tree = r#"{"v":1,"app":"Google Chrome","bundle":"com.google.Chrome","nodes":[
+        {"depth":0,"role":"AXWindow","title":"Atlas - Google Chrome"},
+        {"depth":1,"role":"AXTabGroup"},{"depth":2,"role":"AXRadioButton","value":"Other tab"},
+        {"depth":1,"role":"AXWebArea","title":"Atlas","url":"https://work.example.test/atlas"},
+        {"depth":2,"role":"AXStaticText","value":"Ship the sleep fix"}]}"#;
+    let text = "Atlas\nhttps://work.example.test/atlas\nShip the sleep fix";
+    let dry = home.run(&["capture", "--dry-run"], tree, false);
+    assert_eq!((dry.code, dry.json()[0]["text"].as_str()), (0, Some(text)));
+    assert!(home.run(&["recent"], "", false).out.is_empty());
+    let stored = home.run(&["capture"], tree, false);
+    assert_eq!(stored.json()[0]["status"], "ok");
+    let found = home
+        .run(&["recent", "--feeder", "window"], "", false)
+        .json();
+    assert_eq!(
+        (found[0]["locator"].as_str(), found[0]["snippet"].as_str()),
+        (Some("Google Chrome"), Some(text))
+    );
+    let refused = home.run(&["capture"], "{}", false);
+    assert_eq!(
+        (refused.code, refused.json()[0]["code"].as_str()),
+        (1, Some("invalid_json"))
+    );
+}
+
 /// `fatfish init` on an intact journal with no rows due leaves the directory byte-identical.
 #[test]
 fn init_on_an_intact_journal_changes_nothing() {
