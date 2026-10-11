@@ -62,7 +62,12 @@ front window's accessibility tree on stdin as JSON.
 capture keeps the window's title, a browser's URL,
 and the text, up to 30 KB, as a window item. A browser
 keeps the open page only, a terminal the end of its
-scrollback. Toolbars, tabs and menus are left out.
+scrollback, an editor the open file, a notes, chat or
+agent app the open note or conversation, Mail the open
+message, Finder the folder's file names, Figma the
+page and its layers. Toolbars, tabs, menus and
+sidebars that list other notes, chats or folders are
+left out.
 
 On a terminal it prints one summary line. Piped or
 with --json, it prints one JSON result, like ingest.
