@@ -43,25 +43,31 @@ enum Kind {
     /// The web area holding the most text, under its title and URL. Any app not in `APPS` reads
     /// this way, from its whole window when it has no web area.
     Page,
-    /// The largest text area (else the window), its end kept (newest last), under the title.
+    /// The largest text area (else the window), its end kept (newest last), under the title,
+    /// led by a coding agent's name when the title names one (`AGENTS`).
     Terminal,
-    /// The largest text area as a fenced code block (else nothing), under "<file> — <project>".
+    /// The largest text area as a fenced code block (else nothing), under "<file> — <project>";
+    /// with focus in a pane beside it (a chat or agent panel), that pane read like `Agent`.
     Editor,
     /// The smallest subtree holding every text area (a note's body, a block editor's blocks),
     /// else the window, without sidebars, under the title or the document's first line.
     Document,
     /// The window without sidebars, its end kept (newest last), under the title.
     Chat,
+    /// A chat with a coding or AI agent: like `Chat`, with a blank line before each speaker's
+    /// label ("You said:"), under the page's title, the window's, or the first other heading.
+    Agent,
     /// The window without sidebars, under the message's first heading (its subject) or the title.
     Mail,
     /// The names in the window's last list, one per line, under the folder's name.
     Finder,
-    /// Only text areas, under the file name: a canvas's panels hold layer names and settings.
-    Canvas,
+    /// A design file's page, top layers, selected layer, labelled fields and comments, under
+    /// the file's name. The canvas has no text of its own, so nothing else is said.
+    Design,
 }
 
 /// Apps by bundle id. Browsers read like any unlisted app; they are here to say so.
-const APPS: [(Kind, &[&str]); 8] = [
+const APPS: [(Kind, &[&str]); 9] = [
     (
         Kind::Page,
         &[
@@ -88,6 +94,9 @@ const APPS: [(Kind, &[&str]); 8] = [
         &[
             "com.microsoft.VSCode",
             "com.todesktop.230313mzl4w4u92", // Cursor
+            "com.exafunction.windsurf",
+            "com.vscodium",
+            "dev.kiro.desktop",
             "com.apple.dt.Xcode",
             "dev.zed.Zed",
             "com.sublimetext.4",
@@ -116,14 +125,28 @@ const APPS: [(Kind, &[&str]); 8] = [
             "com.apple.MobileSMS",
             "net.whatsapp.WhatsApp",
             "ru.keepcoder.Telegram",
-            "com.openai.chat",
-            "com.openai.codex",
+        ],
+    ),
+    (
+        Kind::Agent,
+        &[
             "com.anthropic.claudefordesktop",
+            "com.openai.codex", // ChatGPT, its Codex build
+            "com.openai.chat",
+            "ai.perplexity.mac",
         ],
     ),
     (Kind::Mail, &["com.apple.mail", "com.microsoft.Outlook"]),
     (Kind::Finder, &["com.apple.finder"]),
-    (Kind::Canvas, &["com.figma.Desktop"]),
+    (Kind::Design, &["com.figma.Desktop"]),
+];
+
+/// Coding agents a terminal's title can name, by their command, and what to call them.
+const AGENTS: [(&str, &str); 4] = [
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("gemini", "Gemini CLI"),
+    ("aider", "Aider"),
 ];
 
 /// Fence names for file extensions an agent knows better by their language's name.
@@ -158,6 +181,7 @@ struct Node {
     value: String,
     url: String,
     selected: bool,
+    focused: bool,
 }
 
 /// What one capture would store: the app's name as the locator, and the text.
@@ -220,17 +244,18 @@ fn text(capture: &Capture) -> String {
         .iter()
         .find(|(_, ids)| ids.contains(&capture.bundle.as_str()))
         .map_or(Kind::Page, |&(kind, _)| kind);
-    let parts = parts(&window.title, &capture.app);
-    let title = parts.join(" — ");
+    let named = parts(&window.title, &capture.app);
+    let title = named.join(" — ");
     let title = title.as_str();
     match kind {
         Kind::Page => page(capture),
         Kind::Terminal => {
             let root = largest(nodes, "AXTextArea").filter(|&i| mass(nodes, i) > 0);
             let body = render(nodes, root.unwrap_or(0), true);
-            fit(&[title], &clean(&body, &[title]), tail)
+            let head = terminal(&window.title, &named);
+            fit(&[&head], &clean(&body, &[&head]), tail)
         }
-        Kind::Editor => editor(nodes, parts),
+        Kind::Editor => editor(nodes, named),
         Kind::Document => {
             let body = render(nodes, editable(nodes).unwrap_or(0), false);
             let first = body
@@ -248,6 +273,22 @@ fn text(capture: &Capture) -> String {
             let body = render(nodes, 0, false);
             fit(&[title], &clean(&body, &[title]), tail)
         }
+        Kind::Agent => {
+            let body = render(nodes, 0, false);
+            let page = largest(nodes, "AXWebArea")
+                .map(|i| parts(&nodes[i].title, &capture.app).join(" — "))
+                .unwrap_or_default();
+            let heading = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("## "))
+                .map(str::trim)
+                .find(|h| !h.ends_with(':'));
+            let head = [page.as_str(), title, heading.unwrap_or("")]
+                .into_iter()
+                .find(|h| !h.is_empty())
+                .unwrap_or("");
+            fit(&[head], &turns(&body, head), tail)
+        }
         Kind::Mail => {
             let body = render(nodes, 0, false);
             let subject = body.lines().find_map(|l| l.strip_prefix("## "));
@@ -255,15 +296,40 @@ fn text(capture: &Capture) -> String {
             fit(&[head], &clean(&body, &[head]), start)
         }
         Kind::Finder => fit(&[title], &files(nodes), start),
-        Kind::Canvas => {
-            let edited: Vec<&str> = nodes
-                .iter()
-                .filter(|n| n.role == "AXTextArea")
-                .map(|n| n.value.as_str())
-                .collect();
-            fit(&[title], &clean(&edited.join("\n"), &[title]), start)
-        }
+        Kind::Design => fit(&[title], &clean(&design(nodes), &[title]), start),
     }
+}
+
+/// A terminal's head: its title's parts, led by the coding agent the title names, so
+/// "fatfish — claude — 80×24" is "Claude Code — fatfish".
+fn terminal(title: &str, parts: &[&str]) -> String {
+    let lower = title.to_lowercase();
+    match AGENTS.iter().find(|(command, _)| lower.contains(command)) {
+        Some((command, name)) => std::iter::once(*name)
+            .chain(
+                parts
+                    .iter()
+                    .copied()
+                    .filter(|p| !p.to_lowercase().contains(command)),
+            )
+            .collect::<Vec<_>>()
+            .join(" — "),
+        None => parts.join(" — "),
+    }
+}
+
+/// A conversation's lines, turns in order with a blank line before each speaker's label (a
+/// heading like "You said:"); a speaker is only named where the window names one.
+fn turns(body: &str, head: &str) -> String {
+    let mut out = String::new();
+    for line in clean(body, &[head]).lines() {
+        if line.starts_with("## ") && line.ends_with(':') && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.trim_end().to_owned()
 }
 
 /// A browser's page, or any other app's window read like one.
@@ -292,28 +358,65 @@ fn page(capture: &Capture) -> String {
 
 /// An editor's open file as a fenced code block under "<file> — <project>": the title's part
 /// with a file extension leads, so "main.rs — fatfish — Cursor" and Xcode's
-/// "fatfish — App.swift" read alike.
+/// "fatfish — App.swift" read alike. With focus in a chat or agent panel, that conversation.
 fn editor(nodes: &[Node], mut parts: Vec<&str>) -> String {
     if let Some(i) = parts.iter().position(|p| extension(p).is_some()) {
         let file = parts.remove(i);
         parts.insert(0, file);
     }
     let head = parts.join(" — ");
-    let code = largest(nodes, "AXTextArea")
-        .map_or("", |i| nodes[i].value.trim_end().trim_start_matches('\n'));
-    if code.is_empty() {
-        return head;
+    let code = largest(nodes, "AXTextArea").filter(|&i| !nodes[i].value.trim().is_empty());
+    if let Some(pane) = focused_pane(nodes, code) {
+        return fit(&[&head], &turns(&render(nodes, pane, false), &head), tail);
     }
+    let Some(code) = code.map(|i| nodes[i].value.trim_end().trim_start_matches('\n')) else {
+        return head;
+    };
     let lang = parts
         .first()
         .and_then(|file| extension(file))
         .map_or_else(String::new, language);
-    // Longer than any backtick run in the code, so a markdown file's own fences stay inside.
-    let run = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat(run.max(2) + 1);
+    let fence = fence(code);
     let room = MAX_TEXT.saturating_sub(head.len() + 2 * fence.len() + lang.len() + 3);
     let block = format!("{fence}{lang}\n{}\n{fence}", start(code, room));
     fit(&[&head], &block, start)
+}
+
+/// Backticks enough to fence `code`: one more than its longest run, so a markdown file's own
+/// fences stay inside, and at least three.
+fn fence(code: &str) -> String {
+    let run = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat(run.max(2) + 1)
+}
+
+/// The widest pane around the focused node that holds neither the open file nor a tree, when it
+/// holds more than the focused node does: an editor's chat or agent panel, not its find field.
+fn focused_pane(nodes: &[Node], code: Option<usize>) -> Option<usize> {
+    let focused = nodes.iter().position(|n| n.focused)?;
+    let mut pane = focused;
+    for up in ancestors(nodes, focused) {
+        let below = subtree(nodes, up);
+        let holds_code = code.is_some_and(|c| (up..up + below.len()).contains(&c));
+        match nodes[up].role.as_str() {
+            "AXOutline" => return None,
+            "AXWebArea" | "AXWindow" => break,
+            _ if holds_code || below.iter().any(|n| n.role == "AXOutline") => break,
+            _ => pane = up,
+        }
+    }
+    (mass(nodes, pane) > mass(nodes, focused)).then_some(pane)
+}
+
+/// The nodes above node `i`, nearest first.
+fn ancestors(nodes: &[Node], i: usize) -> impl Iterator<Item = usize> + '_ {
+    let mut depth = nodes[i].depth;
+    (0..i).rev().filter(move |&j| {
+        let above = nodes[j].depth < depth;
+        if above {
+            depth = nodes[j].depth;
+        }
+        above
+    })
 }
 
 /// A file name's extension: "rs" in "main.rs", none in "Makefile" or ".gitignore".
@@ -363,10 +466,7 @@ fn files(nodes: &[Node]) -> String {
         if item.depth != below[0].depth + 1 || item.role == "AXColumn" {
             continue;
         }
-        let shown = subtree(below, i).iter().find(|n| {
-            ["AXTextField", "AXStaticText"].contains(&n.role.as_str()) && !n.value.trim().is_empty()
-        });
-        let name = or(&item.title, shown.map_or("", |n| &n.value));
+        let name = label(subtree(below, i));
         match (name.is_empty(), item.selected) {
             (true, _) => {}
             (false, true) => names.push(format!("{name} (selected)")),
@@ -374,6 +474,91 @@ fn files(nodes: &[Node]) -> String {
         }
     }
     names.join("\n")
+}
+
+/// What the item at the top of `below` is called: its title, else the first text it shows,
+/// else its description.
+fn label(below: &[Node]) -> String {
+    let shown = below.iter().find(|n| {
+        ["AXTextField", "AXStaticText"].contains(&n.role.as_str()) && !n.value.trim().is_empty()
+    });
+    or(
+        &below[0].title,
+        &or(shown.map_or("", |n| &n.value), &below[0].description),
+    )
+}
+
+/// A design file (Figma): the current page, the layers panel's top layers indented, the selected
+/// layer, the labelled fields of the properties panel, and the comments panel. Panel labels,
+/// toolbars and percentages (zoom, opacity) stay out.
+fn design(nodes: &[Node]) -> String {
+    const LAYERS: usize = 40;
+    let span = |i: Option<usize>| i.map_or(0..0, |i| i..i + subtree(nodes, i).len());
+    // The layers panel: the tree with the most nodes.
+    let layers = (0..nodes.len())
+        .filter(|&i| nodes[i].role == "AXOutline")
+        .max_by_key(|&i| subtree(nodes, i).len());
+    let comments = (0..nodes.len()).find(|&i| {
+        !CONTROLS.contains(&nodes[i].role.as_str())
+            && [&nodes[i].title, &nodes[i].description]
+                .iter()
+                .any(|t| t.trim().eq_ignore_ascii_case("comments"))
+    });
+    let (in_layers, in_comments) = (span(layers), span(comments));
+    let mut lines = Vec::new();
+    // The current page: the selected item of another list, like the pages list.
+    let page = (0..nodes.len()).find(|&i| {
+        nodes[i].selected
+            && !in_layers.contains(&i)
+            && ancestors(nodes, i)
+                .any(|a| ["AXOutline", "AXList", "AXTable"].contains(&nodes[a].role.as_str()))
+    });
+    lines.extend(page.map(|i| format!("Page: {}", label(subtree(nodes, i)))));
+    let mut selected = None;
+    if let Some(layers) = layers {
+        let below = subtree(nodes, layers);
+        // The depths of the rows holding the current one: its nesting level.
+        let mut open: Vec<usize> = Vec::new();
+        let mut shown = 0;
+        for (i, row) in below.iter().enumerate().filter(|(_, n)| n.role == "AXRow") {
+            while open.last().is_some_and(|&depth| depth >= row.depth) {
+                open.pop();
+            }
+            let name = label(subtree(below, i));
+            if row.selected {
+                selected = Some(name.clone());
+            }
+            if open.len() < 2 && shown < LAYERS && !name.is_empty() {
+                lines.push(format!("{}- {name}", "  ".repeat(open.len())));
+                shown += 1;
+            }
+            open.push(row.depth);
+        }
+    }
+    lines.extend(selected.map(|name| format!("Selected: {name}")));
+    for (i, n) in nodes.iter().enumerate() {
+        let value = n.value.trim();
+        let field = ["AXTextField", "AXComboBox", "AXTextArea"].contains(&n.role.as_str());
+        if !field
+            || value.is_empty()
+            || value.ends_with('%')
+            || in_layers.contains(&i)
+            || in_comments.contains(&i)
+            || ancestors(nodes, i).any(|a| CHROME.contains(&nodes[a].role.as_str()))
+        {
+            continue;
+        }
+        lines.push(match or(&n.description, &n.title).as_str() {
+            "" => value.to_owned(),
+            name => format!("{name}: {value}"),
+        });
+    }
+    let said = comments.map_or_else(String::new, |i| render(nodes, i, false));
+    if !said.trim().is_empty() {
+        lines.push("Comments".to_owned());
+        lines.push(said);
+    }
+    lines.join("\n")
 }
 
 /// The body's lines without blanks, repeats of a head line, or repeats of the line before.
@@ -422,6 +607,21 @@ fn render(nodes: &[Node], root: usize, sidebars: bool) -> String {
                 }
                 None => false,
             },
+            // What the window marks as code: a block of lines fenced, inline code read as text.
+            _ if node.subrole == "AXCodeStyleGroup" => {
+                let code: String = below
+                    .iter()
+                    .filter(|n| n.role == "AXStaticText")
+                    .map(|n| n.value.as_str())
+                    .collect();
+                let code = code.trim_matches('\n');
+                let lines = code.contains('\n');
+                if lines {
+                    let fence = fence(code);
+                    block(&mut out, &format!("{fence}\n{code}\n{fence}"));
+                }
+                lines
+            }
             // A control is skipped unless it holds a paragraph, like a person card drawn as a button.
             _ if CONTROLS.contains(&role) => inner(below).split_whitespace().count() < 6,
             "AXHeading" => {
@@ -1232,27 +1432,59 @@ mod tests {
         assert_eq!(icons.text, "Downloads\ninvoice.pdf\ndraft.key (selected)");
     }
 
-    /// Figma: the file's name and only the text being edited; layer names, panel labels and
-    /// property fields stay out, and with nothing being edited there is nothing more to say.
+    /// Figma: the file's name (an em dash in it survives), the current page, the top two levels
+    /// of layers, the selected layer, the labelled fields and the comments. The menu, zoom,
+    /// tabs bar, plugin button, panel labels and opacity percentage stay out. Assumes the pages
+    /// are a list and the layers a tree of nested rows, both marked with `selected`, fields
+    /// labelled by their description, and the comments panel labelled "Comments".
     #[test]
-    fn a_canvas_keeps_only_edited_text() {
+    fn figma_outlines_the_design_file_assumes_layer_tree() {
         let w = tree(
             "Figma",
             "com.figma.Desktop",
             r#"
-            {"depth":0,"role":"AXWindow","title":"Landing page – Figma"},
-             {"depth":1,"role":"AXWebArea","title":"Landing page – Figma"},
+            {"depth":0,"role":"AXWindow","title":"Sidekicks — Product design – Figma"},
+             {"depth":1,"role":"AXTabGroup"},
+              {"depth":2,"role":"AXRadioButton","title":"Recents"},
+             {"depth":1,"role":"AXWebArea","title":"Sidekicks — Product design – Figma"},
+              {"depth":2,"role":"AXToolbar"},
+               {"depth":3,"role":"AXButton","description":"Main menu"},
+               {"depth":3,"role":"AXComboBox","description":"Zoom","value":"100%"},
+              {"depth":2,"role":"AXList","description":"Pages"},
+               {"depth":3,"role":"AXRow","selected":true},
+                {"depth":4,"role":"AXStaticText","value":"Cover"},
+               {"depth":3,"role":"AXRow"},
+                {"depth":4,"role":"AXStaticText","value":"Explorations"},
               {"depth":2,"role":"AXOutline","description":"Layers"},
                {"depth":3,"role":"AXRow"},
-                {"depth":4,"role":"AXStaticText","value":"Hero frame"},
-              {"depth":2,"role":"AXStaticText","value":"Design"},
-              {"depth":2,"role":"AXTextField","description":"Width","value":"1440"},
-              {"depth":2,"role":"AXGroup","description":"Canvas"},
-               {"depth":3,"role":"AXTextArea","value":"Ship faster with fatfish"}
+                {"depth":4,"role":"AXStaticText","value":"Hero"},
+                {"depth":4,"role":"AXGroup"},
+                 {"depth":5,"role":"AXRow","selected":true},
+                  {"depth":6,"role":"AXStaticText","value":"Headline"},
+                  {"depth":6,"role":"AXGroup"},
+                   {"depth":7,"role":"AXRow"},
+                    {"depth":8,"role":"AXStaticText","value":"Headline text"},
+               {"depth":3,"role":"AXRow"},
+                {"depth":4,"role":"AXStaticText","value":"Footer"},
+              {"depth":2,"role":"AXGroup","description":"Design panel"},
+               {"depth":3,"role":"AXStaticText","value":"Layout"},
+               {"depth":3,"role":"AXTextField","description":"W","value":"1440"},
+               {"depth":3,"role":"AXTextField","description":"H","value":"120"},
+               {"depth":3,"role":"AXComboBox","description":"Font","value":"Inter"},
+               {"depth":3,"role":"AXTextField","description":"Opacity","value":"100%"},
+               {"depth":3,"role":"AXButton"},
+                {"depth":4,"role":"AXStaticText","value":"Run plugin"},
+              {"depth":2,"role":"AXGroup","description":"Comments"},
+               {"depth":3,"role":"AXStaticText","value":"Ada: make the headline shorter."}
             "#,
         );
-        assert_eq!(w.text, "Landing page\nShip faster with fatfish");
-        let idle = tree(
+        assert_eq!(
+            w.text,
+            "Sidekicks — Product design\nPage: Cover\n- Hero\n  - Headline\n- Footer\n\
+             Selected: Headline\nW: 1440\nH: 120\nFont: Inter\nComments\n\
+             Ada: make the headline shorter."
+        );
+        let canvas = tree(
             "Figma",
             "com.figma.Desktop",
             r#"
@@ -1260,7 +1492,152 @@ mod tests {
              {"depth":1,"role":"AXStaticText","value":"Design"}
             "#,
         );
-        assert_eq!(idle.text, "Landing page");
+        assert_eq!(canvas.text, "Landing page");
+    }
+
+    /// An agent app (ChatGPT's Codex build): the open conversation under its heading, since the
+    /// title is only the app's name; a blank line before each speaker's label; a marked code
+    /// block fenced. The sidebar of other chats, the model picker, the copy button and the empty
+    /// composer stay out. Assumes speaker labels are headings ending in ":" (as in a real
+    /// capture), the title a heading, the sidebar a nav landmark and code `AXCodeStyleGroup`.
+    #[test]
+    fn an_agent_chat_keeps_its_turns_assumes_speaker_headings() {
+        let w = tree(
+            "ChatGPT",
+            "com.openai.codex",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"ChatGPT"},
+             {"depth":1,"role":"AXWebArea","title":"ChatGPT"},
+              {"depth":2,"role":"AXGroup","subrole":"AXLandmarkNavigation"},
+               {"depth":3,"role":"AXLink"},
+                {"depth":4,"role":"AXStaticText","value":"Plan a birthday party"},
+               {"depth":3,"role":"AXStaticText","value":"⌃1"},
+              {"depth":2,"role":"AXGroup","subrole":"AXLandmarkMain"},
+               {"depth":3,"role":"AXHeading"},
+                {"depth":4,"role":"AXStaticText","value":"Design a desk stand"},
+               {"depth":3,"role":"AXHeading"},
+                {"depth":4,"role":"AXStaticText","value":"You said:"},
+               {"depth":3,"role":"AXStaticText","value":"Make it print without supports."},
+               {"depth":3,"role":"AXHeading"},
+                {"depth":4,"role":"AXStaticText","value":"ChatGPT said:"},
+               {"depth":3,"role":"AXStaticText","value":"Use a 45 degree chamfer."},
+               {"depth":3,"role":"AXGroup","subrole":"AXCodeStyleGroup"},
+                {"depth":4,"role":"AXStaticText","value":"chamfer(45)\n"},
+                {"depth":4,"role":"AXStaticText","value":"print()"},
+               {"depth":3,"role":"AXButton"},
+                {"depth":4,"role":"AXStaticText","value":"Copy code"},
+               {"depth":3,"role":"AXPopUpButton","title":"GPT-5"},
+               {"depth":3,"role":"AXTextArea","description":"Ask anything"},
+               {"depth":3,"role":"AXButton","description":"Send prompt"}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "Design a desk stand\n## You said:\nMake it print without supports.\n\n\
+             ## ChatGPT said:\nUse a 45 degree chamfer.\n```\nchamfer(45)\nprint()\n```"
+        );
+    }
+
+    /// Claude: a long conversation keeps its newest turns under the page's title (the window's
+    /// is just "Claude"), its sidebar out. Assumes the web area's title names the chat.
+    #[test]
+    fn a_long_agent_chat_keeps_its_newest_turns_assumes_page_title() {
+        let mut nodes = vec![
+            node(0, "AXWindow", json!({"title": "Claude"})),
+            node(1, "AXWebArea", json!({"title": "Lens plan - Claude"})),
+            node(2, "AXGroup", json!({"subrole": "AXLandmarkNavigation"})),
+            node(3, "AXStaticText", json!({"value": "Birthday gift ideas"})),
+            node(2, "AXGroup", json!({})),
+        ];
+        for i in 0..2000 {
+            let speaker = if i % 2 == 0 {
+                "You said:"
+            } else {
+                "Claude said:"
+            };
+            nodes.push(node(3, "AXHeading", json!({})));
+            nodes.push(node(4, "AXStaticText", json!({"value": speaker})));
+            nodes.push(node(
+                3,
+                "AXStaticText",
+                json!({"value": format!("turn {i}")}),
+            ));
+        }
+        let w = window("Claude", "com.anthropic.claudefordesktop", nodes);
+        assert!(w.text.starts_with("Lens plan\n"), "{}", &w.text[..40]);
+        assert!(w.text.ends_with("turn 1998\n\n## Claude said:\nturn 1999"));
+        assert!(!w.text.contains("turn 0\n") && !w.text.contains("Birthday"));
+        assert!(w.text.len() <= MAX_TEXT);
+    }
+
+    /// Cursor with focus in its chat panel: that conversation instead of the code, its end
+    /// kept, under the file and project; the explorer and model picker stay out. With focus on
+    /// the code, the code. Assumes the app sends `focused` on the focused node, and that the
+    /// open file is the largest text area (a draft longer than the file would pass for it).
+    #[test]
+    fn an_editor_reads_its_focused_chat_panel_assumes_focused_attribute() {
+        let chat = |focus_code: bool, focus_chat: bool| {
+            let nodes = format!(
+                r#"
+                {{"depth":0,"role":"AXWindow","title":"main.rs — fatfish — Cursor"}},
+                 {{"depth":1,"role":"AXWebArea"}},
+                  {{"depth":2,"role":"AXOutline","description":"Files Explorer"}},
+                   {{"depth":3,"role":"AXRow"}},
+                    {{"depth":4,"role":"AXStaticText","value":"secrets.env"}},
+                  {{"depth":2,"role":"AXGroup","description":"Editor"}},
+                   {{"depth":3,"role":"AXTextArea","value":"fn main() {{\n    lens::run();\n}}\n","focused":{focus_code}}},
+                  {{"depth":2,"role":"AXGroup","description":"Chat"}},
+                   {{"depth":3,"role":"AXGroup"}},
+                    {{"depth":4,"role":"AXStaticText","value":"Fix the failing test."}},
+                    {{"depth":4,"role":"AXStaticText","value":"I changed the assertion."}},
+                   {{"depth":3,"role":"AXGroup"}},
+                    {{"depth":4,"role":"AXPopUpButton","title":"claude-opus"}},
+                    {{"depth":4,"role":"AXTextArea","value":"add a test","focused":{focus_chat}}}
+                "#
+            );
+            tree("Cursor", "com.todesktop.230313mzl4w4u92", &nodes).text
+        };
+        assert_eq!(
+            chat(false, true),
+            "main.rs — fatfish\nFix the failing test.\nI changed the assertion.\nadd a test"
+        );
+        assert_eq!(
+            chat(true, false),
+            "main.rs — fatfish\n```rust\nfn main() {\n    lens::run();\n}\n```"
+        );
+    }
+
+    /// A terminal running a coding agent names it first: Terminal.app's "<dir> — <process>"
+    /// title, and Ghostty's title as Claude Code sets it. Assumes those titles.
+    #[test]
+    fn a_terminal_names_its_coding_agent_assumes_title() {
+        let terminal = |app: &str, bundle: &str, title: &str| {
+            window(
+                app,
+                bundle,
+                vec![
+                    node(0, "AXWindow", json!({"title": title})),
+                    node(
+                        1,
+                        "AXTextArea",
+                        json!({"value": "> fix the auth test\n⏺ Done. 726 passed.\n"}),
+                    ),
+                ],
+            )
+            .text
+        };
+        assert_eq!(
+            terminal(
+                "Terminal",
+                "com.apple.Terminal",
+                "fatfish — claude — 120×40"
+            ),
+            "Claude Code — fatfish\n> fix the auth test\n⏺ Done. 726 passed."
+        );
+        assert_eq!(
+            terminal("Ghostty", "com.mitchellh.ghostty", "✳ Claude Code"),
+            "Claude Code\n> fix the auth test\n⏺ Done. 726 passed."
+        );
     }
 
     /// An app with no profile reads like a page, as before: its sidebar stays in.
