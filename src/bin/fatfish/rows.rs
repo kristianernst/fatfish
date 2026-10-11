@@ -135,6 +135,15 @@ fn some(n: u64, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
+/// show's text on a terminal: every control character but newline and tab becomes a space,
+/// so stored text can't drive the terminal.
+pub fn text(text: &str) -> String {
+    let kept = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
+    text.chars()
+        .map(|c| if kept(c) { c } else { ' ' })
+        .collect()
+}
+
 /// Every control character becomes a space, runs collapse, ends are trimmed.
 fn one_line(text: &str) -> String {
     let spaced: String = text

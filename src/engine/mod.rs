@@ -43,9 +43,10 @@ const MAX_LINES: usize = 500;
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
-/// Exit 1: an ingest line, or the whole call, is refused.
+/// Exit 1: an ingest line, or the whole call, is refused, or `show`'s id names no item.
 const INGEST: &str = "secret_detected text_too_large unknown_field invalid_json \
-    unsupported_version unknown_feeder empty_text field_too_long field_invalid batch_too_large";
+    unsupported_version unknown_feeder empty_text field_too_long field_invalid batch_too_large \
+    not_found";
 /// Exit 2: carry on without fatfish, do not retry. The journal's own
 /// refusals (`journal::exit_code`) are all here, so none reads as `internal`.
 const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_invalid \
@@ -523,6 +524,15 @@ pub trait Reads {
         )
     }
 
+    /// One item by its id, its whole text as the snippet; `not_found` when no
+    /// retained item has that id.
+    fn show(&self, id: &str) -> Result<Hit, Error> {
+        match self.journal().item(&agents(), id)? {
+            Some(record) => hit(&record, usize::MAX),
+            None => Err(Error::of("not_found")),
+        }
+    }
+
     /// A markdown brief for a task (BRA-185 v1.2): items matching any term,
     /// best bm25 first (ties newest first, then by id), or with no terms the
     /// newest since `brief.since`, packed to `brief.budget` x 4 bytes.
@@ -578,8 +588,8 @@ impl Reads for Engine {
     }
 }
 
-/// What `search`, `recent`, `context` and `status` read through: `Journal::open_read`, so
-/// the journal stays byte for byte as it was unless rows were due to expire.
+/// What `search`, `recent`, `show`, `context` and `status` read through: `Journal::open_read`,
+/// so the journal stays byte for byte as it was unless rows were due to expire.
 pub struct Reader(Journal);
 
 impl Reads for Reader {

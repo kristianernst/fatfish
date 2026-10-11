@@ -1,5 +1,5 @@
 //! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, capture, search,
-//! recent, context, status, forget and version over the engine. Std-only arguments.
+//! recent, show, context, status, forget and version over the engine. Std-only arguments.
 //! Help screens are CLI copy v1.14 (BRA-248). Text on a terminal, JSON when piped or with `--json`.
 
 mod copy;
@@ -47,6 +47,7 @@ fn options(command: &str) -> &'static [&'static str] {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "capture" => &["--dry-run"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
+        "show" => &["--id"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
         _ => &[],
@@ -308,6 +309,32 @@ impl Cli {
                         false => "Nothing stored yet. See fatfish ingest --help",
                     },
                 )
+            }
+            "show" => {
+                let Some(id) = self.args.one("--id") else {
+                    return Err(Fail::Usage(
+                        "show needs --id. See fatfish show --help".into(),
+                    ));
+                };
+                let mut hit = reader()?.show(id)?;
+                if self.json {
+                    emit(Ordered(&[
+                        ("v", json!(1)),
+                        ("id", json!(hit.id)),
+                        ("feeder", json!(hit.feeder)),
+                        ("ref", json!(hit.reference)),
+                        ("locator", json!(hit.locator)),
+                        ("at", json!(hit.at)),
+                        ("text", json!(hit.snippet)),
+                    ]))?;
+                } else {
+                    // recent's row without its snippet, a blank line, then the whole text.
+                    let text = std::mem::take(&mut hit.snippet);
+                    let now = OffsetDateTime::now_utc();
+                    let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
+                    say(&format!("{}\n\n{}", head.concat(), rows::text(&text)))?;
+                }
+                Ok(0)
             }
             _ => {
                 // The copy goes with a match, or with the open's expiry when nothing matched

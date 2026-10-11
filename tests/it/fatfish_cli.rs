@@ -610,7 +610,7 @@ fn usage_lines_exit_64() {
     ));
     // The 3b help: context and status are listed now that they ship.
     assert!(top.out.contains(
-        "\n  recent    List the newest stored items\n  context   Print a short brief for a task\n  status    Show whether capture is healthy\n"
+        "\n  recent    List the newest stored items\n  show      Print one stored item in full\n  context   Print a short brief for a task\n  status    Show whether capture is healthy\n"
     ));
     assert!(top.out.ends_with(
         "--json. context always prints markdown.\n\nExample\n  fatfish context \"fix auth token refresh test\"\n"
@@ -1149,6 +1149,62 @@ fn a_window_capture_round_trips() {
             .len(),
         1
     );
+}
+
+/// show: one item's whole text, past recent's 2000-byte snippet, as recent's JSON line with
+/// `text` for `snippet`. On a terminal, recent's row, a blank line, then the text with control
+/// characters but newlines blanked. An id that names no item exits 1; no --id exits 64.
+#[test]
+fn show_prints_one_item_in_full() {
+    let home = Home::new("show");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let text = format!(
+        "Release notes\n{}\x1b[31m end",
+        "Ship the sleep fix. ".repeat(150)
+    );
+    let line = serde_json::json!({"v":1,"feeder":"window","text":text,"locator":"TextEdit"});
+    let stored = home.run(&["ingest"], &line.to_string(), false);
+    assert_eq!(stored.json()[0]["status"], "ok", "{stored:?}");
+    let recent = home.run(&["recent", "--snippet-bytes", "2000"], "", false);
+    let id = recent.json()[0]["id"].as_str().unwrap().to_owned();
+    let snippet = recent.json()[0]["snippet"].as_str().unwrap().len();
+    assert!(snippet <= 2000 && text.len() > 2000);
+
+    let piped = home.run(&["show", "--id", &id], "", false);
+    assert_eq!((piped.code, piped.lines().len()), (0, 1), "{piped:?}");
+    assert_eq!(piped.json()[0]["text"].as_str(), Some(text.as_str()));
+    let fields = |out: &str, last: &str| out.split_once(last).unwrap().0.to_owned();
+    assert_eq!(
+        fields(&piped.out, ",\"text\":"),
+        fields(&recent.out, ",\"snippet\":")
+    );
+    assert!(piped.out.starts_with(&format!(
+        "{{\"v\":1,\"id\":\"{id}\",\"feeder\":\"window\",\"ref\":null,\"locator\":\"TextEdit\",\"at\":\""
+    )));
+    let json = home.run(&["show", "--id", &id, "--json"], "", true);
+    assert_eq!((json.code, &json.out), (0, &piped.out));
+
+    let tty = home.run(&["show", "--id", &id], "", true);
+    assert_eq!(tty.code, 0, "{tty:?}");
+    let (head, body) = tty.out.split_once("\n\n").unwrap();
+    assert!(head.ends_with("  window  TextEdit"), "{head:?}");
+    assert_eq!(body, format!("{}\n", text.replace('\x1b', " ")));
+
+    let not_found = r#"{"v":1,"ok":false,"code":"not_found","retryable":false}"#;
+    assert_eq!(home.run(&["forget", "--id", &id], "", false).code, 0);
+    for id in [id.as_str(), "nope"] {
+        let gone = home.run(&["show", "--id", id], "", false);
+        assert_eq!((gone.code, gone.out.trim_end()), (1, not_found));
+        let tty = home.run(&["show", "--id", id], "", true);
+        assert_eq!((tty.code, tty.out.as_str()), (1, ""));
+        assert_eq!(tty.err, "No item with that id. See fatfish recent --json\n");
+    }
+    let usage = home.run(&["show"], "", false);
+    assert_eq!(
+        (usage.code, usage.json()[0]["code"].as_str()),
+        (64, Some("usage"))
+    );
+    assert_eq!(usage.err, "show needs --id. See fatfish show --help\n");
 }
 
 /// capture: the app's accessibility tree in, the page's text out. A dry run stores nothing.

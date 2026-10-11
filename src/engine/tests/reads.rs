@@ -732,7 +732,7 @@ fn init_refuses_a_newer_journal_before_recovering_it() {
 
 /// When the expiry can't run (the journal directory is read-only: no copy unlinked, no
 /// writer opened, nothing deleted), the reads still leave out the rows that were due: none is
-/// searched, listed, briefed or counted.
+/// searched, listed, shown, briefed or counted.
 #[test]
 fn reads_never_show_due_rows_when_expiry_fails() {
     let home = store_with_rows_due();
@@ -747,6 +747,22 @@ fn reads_never_show_due_rows_when_expiry_fails() {
     assert!(reader.search("old", &Query::default()).unwrap().is_empty());
     let brief = reader.context("old", &brief(None, 800)).unwrap();
     assert!(!brief.contains("Old"), "{brief}");
+    let ids = &before
+        .iter()
+        .find(|(name, _)| name == "observations")
+        .unwrap()
+        .1;
+    let mut shown: Vec<_> = ids
+        .iter()
+        .map(|row| {
+            let Cell::Text(id) = &row[0] else {
+                panic!("observation id")
+            };
+            reader.show(id).map(|hit| hit.snippet).map_err(|e| e.code)
+        })
+        .collect();
+    shown.sort();
+    assert_eq!(shown, [Ok("New handoff".into()), Err("not_found")]);
     assert_eq!(gap_ids(&reader), ["g-kept"]);
     let Continuity::Healthy { since } = reader.status().unwrap().continuity else {
         panic!("not healthy")

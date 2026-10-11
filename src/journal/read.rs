@@ -129,6 +129,21 @@ impl Journal {
             .collect()
     }
 
+    /// One item by its observation id (the primary key), unless it is due to expire.
+    pub fn item(&self, workspace: &WorkspaceId, id: &str) -> Result<Option<Record>, String> {
+        let rows = Zeroizing::new(self.db.query(
+            "SELECT o.envelope_json FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.observation_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3",
+            &[
+                Param::Text(id),
+                Param::Text(workspace.as_str()),
+                Param::Text(&canonical(&self.now())?),
+            ],
+        )?);
+        rows.first()
+            .map(|row| self.read_record(workspace, text(&row[0])?))
+            .transpose()
+    }
+
     /// `fatfish context` candidates: up to 100 records matching any term, best bm25 first,
     /// then newest, then id; with no terms, the newest. `true` when there are more.
     pub fn context(
