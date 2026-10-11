@@ -57,6 +57,31 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     padding: 0 var(--gutter);
 }
 
+/* The fish mark: frame 1 of a 10-frame sprite (icons/fatfish-turn.png, 96px frames side by side). */
+.app-mark {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    margin-right: var(--space-1);
+    background: url("icons/fatfish-turn.png") 0 0 / 1000% 100% no-repeat;
+}
+
+.app-mark.is-turning {
+    animation: fish-turn 900ms steps(10, jump-none);
+}
+
+@keyframes fish-turn {
+    to {
+        background-position: 100% 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .app-mark.is-turning {
+        animation: none;
+    }
+}
+
 .app-where {
     display: flex;
     flex: 1 1 0;

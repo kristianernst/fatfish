@@ -250,7 +250,13 @@ clear.addEventListener("click", () => setQuery(""));
 search.append(node("kbd", "app-kbd", "/"), clear);
 const note = field("notes", "Write a note and press Return", addNote);
 const palButton = Object.assign(button("app-kbd-button", "⌘K"), { ariaLabel: "Open the command palette" });
-const bar = wrap(node("div", "app-top"), where, search, palButton);
+// The fish turns and winks once per hover, finishing its turn even if the pointer leaves (app.css).
+const mark = node("span", "app-mark");
+mark.setAttribute("role", "img");
+mark.setAttribute("aria-label", "fatfish");
+mark.addEventListener("mouseenter", () => mark.classList.add("is-turning"));
+mark.addEventListener("animationend", () => mark.classList.remove("is-turning"));
+const bar = wrap(node("div", "app-top"), mark, where, search, palButton);
 
 function draw() {
     for (const el of document.querySelectorAll("[data-col]")) scrolled[el.dataset.col] = el.scrollTop;

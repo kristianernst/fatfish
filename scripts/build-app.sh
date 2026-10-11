@@ -15,8 +15,9 @@ esac
 rm -rf "$app"
 mkdir -p target/swift-cache "$app/Contents/MacOS" "$app/Contents/Resources/ui/icons" "$app/Contents/Resources/ui/fixtures"
 cp native/App-Info.plist "$app/Contents/Info.plist"
+cp native/AppIcon.icns native/MenuBarIcon.png native/MenuBarIcon@2x.png "$app/Contents/Resources/"
 cp ui/space/app.html ui/space/app.js ui/space/app-frame.js ui/space/*.css "$app/Contents/Resources/ui/"
-cp ui/space/icons/*.svg "$app/Contents/Resources/ui/icons/"
+cp ui/space/icons/*.svg ui/space/icons/*.png "$app/Contents/Resources/ui/icons/"
 cp ui/space/fixtures/status-empty.txt "$app/Contents/Resources/ui/fixtures/"
 xcrun swiftc -sdk "$sdk" -target "$swift_target" -swift-version 5 \
   -module-cache-path target/swift-cache -parse-as-library -warnings-as-errors \

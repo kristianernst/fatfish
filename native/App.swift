@@ -143,7 +143,7 @@ private final class Files: NSObject, WKURLSchemeHandler {
     private let root = Bundle.main.resourceURL!.appendingPathComponent("ui").standardizedFileURL
     private let types = [
         "html": "text/html", "js": "text/javascript", "css": "text/css",
-        "svg": "image/svg+xml", "txt": "text/plain",
+        "svg": "image/svg+xml", "png": "image/png", "txt": "text/plain",
     ]
 
     func webView(_: WKWebView, start task: WKURLSchemeTask) {
@@ -226,7 +226,11 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
         shot.target = self
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "fish", accessibilityDescription: "fatfish")
+        // The fish silhouette from the bundle, drawn as a template so it follows the menu bar's color.
+        let icon = NSImage(named: "MenuBarIcon") ?? NSImage(systemSymbolName: "fish", accessibilityDescription: nil)
+        icon?.isTemplate = true
+        icon?.accessibilityDescription = "fatfish"
+        item.button?.image = icon
         item.menu = menu
 
         // A menu-bar app has no visible main menu, but its key equivalents still route text editing.
