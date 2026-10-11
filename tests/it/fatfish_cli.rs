@@ -1237,6 +1237,22 @@ fn capture_stores_a_browser_page_only() {
     );
 }
 
+/// capture reads an editor's open file as code under its file and project; the file tree
+/// stays out. A dry run on a terminal prints the app, a blank line, then the text.
+#[test]
+fn capture_reads_an_editor_as_code() {
+    let home = Home::new("capture-editor");
+    let tree = r#"{"v":1,"app":"Cursor","bundle":"com.todesktop.230313mzl4w4u92","nodes":[
+        {"depth":0,"role":"AXWindow","title":"main.rs — fatfish — Cursor"},
+        {"depth":1,"role":"AXOutline"},{"depth":2,"role":"AXStaticText","value":"other.rs"},
+        {"depth":1,"role":"AXTextArea","value":"fn main() {}\n"}]}"#;
+    let text = "main.rs — fatfish\n```rust\nfn main() {}\n```";
+    let dry = home.run(&["capture", "--dry-run"], tree, false);
+    assert_eq!((dry.code, dry.json()[0]["text"].as_str()), (0, Some(text)));
+    let tty = home.run(&["capture", "--dry-run"], tree, true);
+    assert_eq!((tty.code, tty.out), (0, format!("Cursor\n\n{text}\n")));
+}
+
 /// `fatfish init` on an intact journal with no rows due leaves the directory byte-identical.
 #[test]
 fn init_on_an_intact_journal_changes_nothing() {

@@ -1,9 +1,13 @@
 //! A window capture's text, from the front window's accessibility tree as the fatfish app sends
 //! it: `{"v":1,"app":NAME,"bundle":ID,"nodes":[{"depth":0,"role":"AXWindow",...},...]}`, nodes
-//! in document order, flat, each with its depth. A browser or web-view app keeps its page only,
-//! a terminal keeps the end of its text, and toolbars, tab strips, menus and controls are never
-//! content. The text reads like markdown: sentences rejoined across inline links, `## ` headings,
-//! `[text](url)` links, image alt text, and labels that carry data the visible text doesn't.
+//! in document order, flat, each with its depth and its non-empty `subrole`, `title`,
+//! `description`, `value`, `url` and `selected`. What is content depends on the kind of app
+//! (`APPS`): a browser keeps its page, a terminal the end of its text, an editor the open file,
+//! a notes or document app the document, a chat the open conversation, mail the open message,
+//! Finder the folder's file names. Sidebars listing other documents, chats or folders stay out,
+//! and toolbars, tab strips, menus and controls are never content. The text reads like markdown:
+//! sentences rejoined across inline links, `## ` headings, `[text](url)` links, image alt text,
+//! and labels that carry data the visible text doesn't.
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -32,12 +36,106 @@ const CONTROLS: [&str; 8] = [
     "AXIncrementor",
     "AXDisclosureTriangle",
 ];
-/// Apps whose newest text is at the end.
-const TAIL: [&str; 4] = [
-    "com.apple.Terminal",
-    "com.googlecode.iterm2",
-    "com.mitchellh.ghostty",
-    "dev.warp.Warp-Stable",
+
+/// Which part of a window is content, by the kind of app it is.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// The web area holding the most text, under its title and URL. Any app not in `APPS` reads
+    /// this way, from its whole window when it has no web area.
+    Page,
+    /// The largest text area (else the window), its end kept (newest last), under the title.
+    Terminal,
+    /// The largest text area as a fenced code block (else nothing), under "<file> — <project>".
+    Editor,
+    /// The smallest subtree holding every text area (a note's body, a block editor's blocks),
+    /// else the window, without sidebars, under the title or the document's first line.
+    Document,
+    /// The window without sidebars, its end kept (newest last), under the title.
+    Chat,
+    /// The window without sidebars, under the message's first heading (its subject) or the title.
+    Mail,
+    /// The names in the window's last list, one per line, under the folder's name.
+    Finder,
+    /// Only text areas, under the file name: a canvas's panels hold layer names and settings.
+    Canvas,
+}
+
+/// Apps by bundle id. Browsers read like any unlisted app; they are here to say so.
+const APPS: [(Kind, &[&str]); 8] = [
+    (
+        Kind::Page,
+        &[
+            "com.google.Chrome",
+            "com.apple.Safari",
+            "company.thebrowser.Browser",
+            "com.microsoft.edgemac",
+            "com.brave.Browser",
+            "org.mozilla.firefox",
+        ],
+    ),
+    (
+        Kind::Terminal,
+        &[
+            "com.apple.Terminal",
+            "com.mitchellh.ghostty",
+            "com.googlecode.iterm2",
+            "dev.warp.Warp-Stable",
+            "com.github.wez.wezterm",
+        ],
+    ),
+    (
+        Kind::Editor,
+        &[
+            "com.microsoft.VSCode",
+            "com.todesktop.230313mzl4w4u92", // Cursor
+            "com.apple.dt.Xcode",
+            "dev.zed.Zed",
+            "com.sublimetext.4",
+        ],
+    ),
+    (
+        Kind::Document,
+        &[
+            "com.apple.Notes",
+            "net.shinyfrog.bear",
+            "md.obsidian",
+            "notion.id",
+            "com.linear",
+            "com.apple.iWork.Pages",
+            "com.microsoft.Word",
+            "com.apple.TextEdit",
+            "com.apple.Preview",
+        ],
+    ),
+    (
+        Kind::Chat,
+        &[
+            "com.tinyspeck.slackmacgap",
+            "com.hnc.Discord",
+            "com.microsoft.teams2",
+            "com.apple.MobileSMS",
+            "net.whatsapp.WhatsApp",
+            "ru.keepcoder.Telegram",
+            "com.openai.chat",
+            "com.openai.codex",
+            "com.anthropic.claudefordesktop",
+        ],
+    ),
+    (Kind::Mail, &["com.apple.mail", "com.microsoft.Outlook"]),
+    (Kind::Finder, &["com.apple.finder"]),
+    (Kind::Canvas, &["com.figma.Desktop"]),
+];
+
+/// Fence names for file extensions an agent knows better by their language's name.
+const LANGUAGES: [(&str, &str); 8] = [
+    ("rs", "rust"),
+    ("py", "python"),
+    ("js", "javascript"),
+    ("ts", "typescript"),
+    ("rb", "ruby"),
+    ("md", "markdown"),
+    ("yml", "yaml"),
+    ("kt", "kotlin"),
 ];
 
 #[derive(Deserialize)]
@@ -54,10 +152,12 @@ struct Capture {
 struct Node {
     depth: usize,
     role: String,
+    subrole: String,
     title: String,
     description: String,
     value: String,
     url: String,
+    selected: bool,
 }
 
 /// What one capture would store: the app's name as the locator, and the text.
@@ -99,21 +199,79 @@ fn subtree(nodes: &[Node], i: usize) -> &[Node] {
     &nodes[i..end]
 }
 
+/// How much text node `i` and everything below it hold.
+fn mass(nodes: &[Node], i: usize) -> usize {
+    subtree(nodes, i).iter().map(|n| n.value.len()).sum()
+}
+
+/// The node with this role holding the most text.
+fn largest(nodes: &[Node], role: &str) -> Option<usize> {
+    (0..nodes.len())
+        .filter(|&i| nodes[i].role == role)
+        .max_by_key(|&i| mass(nodes, i))
+}
+
 fn text(capture: &Capture) -> String {
     let nodes = &capture.nodes;
     let Some(window) = nodes.first() else {
         return String::new();
     };
-    // The page: the web area holding the most text (a browser's tab, or a web-view app's body).
-    let page = (0..nodes.len())
-        .filter(|&i| nodes[i].role == "AXWebArea")
-        .max_by_key(|&i| {
-            subtree(nodes, i)
+    let kind = APPS
+        .iter()
+        .find(|(_, ids)| ids.contains(&capture.bundle.as_str()))
+        .map_or(Kind::Page, |&(kind, _)| kind);
+    let parts = parts(&window.title, &capture.app);
+    let title = parts.join(" — ");
+    let title = title.as_str();
+    match kind {
+        Kind::Page => page(capture),
+        Kind::Terminal => {
+            let root = largest(nodes, "AXTextArea").filter(|&i| mass(nodes, i) > 0);
+            let body = render(nodes, root.unwrap_or(0), true);
+            fit(&[title], &clean(&body, &[title]), tail)
+        }
+        Kind::Editor => editor(nodes, parts),
+        Kind::Document => {
+            let body = render(nodes, editable(nodes).unwrap_or(0), false);
+            let first = body
+                .lines()
+                .map(|l| l.trim_start_matches("## ").trim())
+                .find(|l| !l.is_empty());
+            let head = if title.is_empty() {
+                first.unwrap_or("")
+            } else {
+                title
+            };
+            fit(&[head], &clean(&body, &[head]), start)
+        }
+        Kind::Chat => {
+            let body = render(nodes, 0, false);
+            fit(&[title], &clean(&body, &[title]), tail)
+        }
+        Kind::Mail => {
+            let body = render(nodes, 0, false);
+            let subject = body.lines().find_map(|l| l.strip_prefix("## "));
+            let head = subject.unwrap_or(title).trim();
+            fit(&[head], &clean(&body, &[head]), start)
+        }
+        Kind::Finder => fit(&[title], &files(nodes), start),
+        Kind::Canvas => {
+            let edited: Vec<&str> = nodes
                 .iter()
-                .map(|n| n.value.len())
-                .sum::<usize>()
-        });
-    let (title, url, root) = match page {
+                .filter(|n| n.role == "AXTextArea")
+                .map(|n| n.value.as_str())
+                .collect();
+            fit(&[title], &clean(&edited.join("\n"), &[title]), start)
+        }
+    }
+}
+
+/// A browser's page, or any other app's window read like one.
+fn page(capture: &Capture) -> String {
+    let nodes = &capture.nodes;
+    let window = &nodes[0];
+    // The page: the web area holding the most text (a browser's tab, or a web-view app's body).
+    let (title, url, root) = match largest(nodes, "AXWebArea") {
         Some(i) => {
             let page = &nodes[i];
             let title = [&page.title, &page.description]
@@ -128,23 +286,113 @@ fn text(capture: &Capture) -> String {
         }
         None => (untitled(&window.title, &capture.app), "", 0),
     };
-    let rendered = render(nodes, root);
+    let head = [title, url];
+    fit(&head, &clean(&render(nodes, root, true), &head), start)
+}
+
+/// An editor's open file as a fenced code block under "<file> — <project>": the title's part
+/// with a file extension leads, so "main.rs — fatfish — Cursor" and Xcode's
+/// "fatfish — App.swift" read alike.
+fn editor(nodes: &[Node], mut parts: Vec<&str>) -> String {
+    if let Some(i) = parts.iter().position(|p| extension(p).is_some()) {
+        let file = parts.remove(i);
+        parts.insert(0, file);
+    }
+    let head = parts.join(" — ");
+    let code = largest(nodes, "AXTextArea")
+        .map_or("", |i| nodes[i].value.trim_end().trim_start_matches('\n'));
+    if code.is_empty() {
+        return head;
+    }
+    let lang = parts
+        .first()
+        .and_then(|file| extension(file))
+        .map_or_else(String::new, language);
+    // Longer than any backtick run in the code, so a markdown file's own fences stay inside.
+    let run = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(run.max(2) + 1);
+    let room = MAX_TEXT.saturating_sub(head.len() + 2 * fence.len() + lang.len() + 3);
+    let block = format!("{fence}{lang}\n{}\n{fence}", start(code, room));
+    fit(&[&head], &block, start)
+}
+
+/// A file name's extension: "rs" in "main.rs", none in "Makefile" or ".gitignore".
+fn extension(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let ext_like = !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric());
+    (!stem.is_empty() && ext_like).then_some(ext)
+}
+
+fn language(ext: &str) -> String {
+    let ext = ext.to_ascii_lowercase();
+    match LANGUAGES.iter().find(|(e, _)| *e == ext) {
+        Some((_, lang)) => (*lang).to_owned(),
+        None => ext,
+    }
+}
+
+/// The smallest subtree holding every text area with text: a note's body, or a block editor's
+/// blocks and its page title.
+fn editable(nodes: &[Node]) -> Option<usize> {
+    let mut areas = (0..nodes.len())
+        .filter(|&i| nodes[i].role == "AXTextArea" && !nodes[i].value.trim().is_empty());
+    let first = areas.next()?;
+    let last = areas.next_back().unwrap_or(first);
+    // The nearest node at or before `first` shallower than everything up to `last` holds both.
+    let floor = nodes[first + 1..=last]
+        .iter()
+        .map(|n| n.depth)
+        .min()
+        .unwrap_or(usize::MAX);
+    (0..=first).rev().find(|&i| nodes[i].depth < floor)
+}
+
+/// Finder's items: the names in the window's last list (the sidebar's comes first), one per
+/// line, selected ones marked. A list view's rows, an icon view's icons, a column view's column.
+fn files(nodes: &[Node]) -> String {
+    let lists = ["AXOutline", "AXList", "AXTable"];
+    let Some(list) = (0..nodes.len())
+        .rev()
+        .find(|&i| lists.contains(&nodes[i].role.as_str()))
+    else {
+        return String::new();
+    };
+    let below = subtree(nodes, list);
+    let mut names = Vec::new();
+    for (i, item) in below.iter().enumerate().skip(1) {
+        if item.depth != below[0].depth + 1 || item.role == "AXColumn" {
+            continue;
+        }
+        let shown = subtree(below, i).iter().find(|n| {
+            ["AXTextField", "AXStaticText"].contains(&n.role.as_str()) && !n.value.trim().is_empty()
+        });
+        let name = or(&item.title, shown.map_or("", |n| &n.value));
+        match (name.is_empty(), item.selected) {
+            (true, _) => {}
+            (false, true) => names.push(format!("{name} (selected)")),
+            (false, false) => names.push(name),
+        }
+    }
+    names.join("\n")
+}
+
+/// The body's lines without blanks, repeats of a head line, or repeats of the line before.
+fn clean(body: &str, head: &[&str]) -> String {
     let mut lines: Vec<&str> = Vec::new();
-    for line in rendered.lines().map(str::trim_end) {
+    for line in body.lines().map(str::trim_end) {
         let bare = line.trim_start_matches("## ").trim();
-        if !bare.is_empty() && ![title, url].contains(&bare) && lines.last() != Some(&line) {
+        if !bare.is_empty() && !head.contains(&bare) && lines.last() != Some(&line) {
             lines.push(line);
         }
     }
-    let head: Vec<&str> = [title, url].into_iter().filter(|l| !l.is_empty()).collect();
+    lines.join("\n")
+}
+
+/// The head's lines, then as much of the body as fits, cut by `start` or `tail`.
+fn fit(head: &[&str], body: &str, cut: fn(&str, usize) -> &str) -> String {
+    let head: Vec<&str> = head.iter().copied().filter(|l| !l.is_empty()).collect();
     let head = head.join("\n");
-    let room = MAX_TEXT.saturating_sub(head.len() + 1);
-    let body = lines.join("\n");
-    let body = if TAIL.contains(&capture.bundle.as_str()) {
-        tail(&body, room)
-    } else {
-        start(&body, room)
-    };
+    let body = cut(body, MAX_TEXT.saturating_sub(head.len() + 1));
     [head.as_str(), body]
         .into_iter()
         .filter(|p| !p.is_empty())
@@ -152,8 +400,10 @@ fn text(capture: &Capture) -> String {
         .join("\n")
 }
 
-/// The subtree at `root` as text, a line per block and inline runs rejoined.
-fn render(nodes: &[Node], root: usize) -> String {
+/// The subtree at `root` as text, a line per block and inline runs rejoined. Without `sidebars`,
+/// lists of other places stay out: trees (folders, files, channels), navigation landmarks, and
+/// a split view's panes before its last.
+fn render(nodes: &[Node], root: usize, sidebars: bool) -> String {
     let mut out = String::new();
     let end = root + subtree(nodes, root).len();
     let mut i = root;
@@ -163,6 +413,15 @@ fn render(nodes: &[Node], root: usize) -> String {
         let role = node.role.as_str();
         let whole = match role {
             _ if CHROME.contains(&role) => true,
+            "AXOutline" if !sidebars => true,
+            _ if !sidebars && node.subrole == "AXLandmarkNavigation" => true,
+            "AXSplitGroup" if !sidebars => match last_pane(nodes, i) {
+                Some(last) => {
+                    i = last;
+                    continue;
+                }
+                None => false,
+            },
             // A control is skipped unless it holds a paragraph, like a person card drawn as a button.
             _ if CONTROLS.contains(&role) => inner(below).split_whitespace().count() < 6,
             "AXHeading" => {
@@ -191,7 +450,8 @@ fn render(nodes: &[Node], root: usize) -> String {
             }
             "AXTextArea" | "AXTextField" | "AXComboBox" => {
                 block(&mut out, &node.value);
-                false
+                // A rich text area's runs repeat its value.
+                !node.value.trim().is_empty()
             }
             _ => {
                 if labels_data(node, below) {
@@ -203,6 +463,14 @@ fn render(nodes: &[Node], root: usize) -> String {
         i += if whole { below.len() } else { 1 };
     }
     out
+}
+
+/// The last pane of the split view at `i`, past its splitters.
+fn last_pane(nodes: &[Node], i: usize) -> Option<usize> {
+    let depth = nodes[i].depth + 1;
+    (i + 1..i + subtree(nodes, i).len())
+        .rev()
+        .find(|&j| nodes[j].depth == depth && nodes[j].role != "AXSplitter")
 }
 
 fn or(first: &str, second: &str) -> String {
@@ -276,6 +544,31 @@ fn untitled<'a>(title: &'a str, app: &str) -> &'a str {
         .unwrap_or(title)
 }
 
+/// A window title's parts, without the app's name at the end, an unsaved-changes dot, "Edited"
+/// or a terminal's size: "● main.rs — fatfish — Cursor" is ["main.rs", "fatfish"], and
+/// "fatfish — -zsh — 80×24" is ["fatfish", "-zsh"].
+fn parts<'a>(title: &'a str, app: &str) -> Vec<&'a str> {
+    let size = |p: &str| {
+        p.split_once('×').is_some_and(|(w, h)| {
+            [w, h]
+                .iter()
+                .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        })
+    };
+    let mut parts: Vec<&str> = title
+        .split(" — ")
+        .flat_map(|p| p.split(" – "))
+        .flat_map(|p| p.split(" - "))
+        .map(|p| p.trim().trim_start_matches('●').trim())
+        .filter(|p| !p.is_empty() && *p != "Edited" && !size(p))
+        .collect();
+    // "Visual Studio Code" for Code, "Obsidian v1.9.12" for Obsidian.
+    if !app.is_empty() && parts.last().is_some_and(|p| p.contains(app)) {
+        parts.pop();
+    }
+    parts
+}
+
 /// A browser's address field, when its page carries no URL.
 fn address(nodes: &[Node]) -> &str {
     nodes
@@ -316,6 +609,15 @@ mod tests {
     fn window(app: &str, bundle: &str, nodes: Vec<serde_json::Value>) -> Window {
         let input = json!({"v": 1, "app": app, "bundle": bundle, "nodes": nodes});
         Window::parse(input.to_string().as_bytes()).unwrap()
+    }
+
+    /// A window from its nodes as JSON, one per line, indented by depth to read as a tree.
+    fn tree(app: &str, bundle: &str, nodes: &str) -> Window {
+        window(
+            app,
+            bundle,
+            serde_json::from_str(&format!("[{nodes}]")).unwrap(),
+        )
     }
 
     /// Chrome: the tab strip, toolbar and address bar stay out; the page's title and URL lead.
@@ -534,5 +836,448 @@ mod tests {
         );
         let empty = window("TextEdit", "com.apple.TextEdit", vec![]);
         assert_eq!(empty.line().err(), Some(Reject::from("empty_text")));
+    }
+
+    #[test]
+    fn a_title_loses_its_app_name_and_state() {
+        let none: [&str; 0] = [];
+        assert_eq!(
+            parts("● main.rs — fatfish — Cursor", "Cursor"),
+            ["main.rs", "fatfish"]
+        );
+        assert_eq!(
+            parts("Plan - Work - Obsidian v1.9.12", "Obsidian"),
+            ["Plan", "Work"]
+        );
+        assert_eq!(parts("plan.txt — Edited", "TextEdit"), ["plan.txt"]);
+        assert_eq!(
+            parts("fatfish — -zsh — 80×24", "Terminal"),
+            ["fatfish", "-zsh"]
+        );
+        assert_eq!(parts("Notes", "Notes"), none);
+    }
+
+    /// An Electron editor (Cursor, VS Code): the open file as rust under file and project; the
+    /// explorer, tabs, a smaller chat draft and the status bar stay out. Assumes Monaco's text
+    /// area holds the file, as in screen reader mode, which AXManualAccessibility turns on.
+    #[test]
+    fn an_electron_editor_keeps_the_open_file_assumes_monaco_text_area() {
+        let w = tree(
+            "Cursor",
+            "com.todesktop.230313mzl4w4u92",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"● main.rs — fatfish — Cursor"},
+             {"depth":1,"role":"AXGroup"},
+              {"depth":2,"role":"AXWebArea","title":"● main.rs — fatfish — Cursor"},
+               {"depth":3,"role":"AXOutline","description":"Files Explorer"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXStaticText","value":"salaries.csv"},
+               {"depth":3,"role":"AXTabGroup"},
+                {"depth":4,"role":"AXRadioButton","title":"notes.md"},
+               {"depth":3,"role":"AXGroup","description":"main.rs"},
+                {"depth":4,"role":"AXTextArea","description":"Editor content","value":"fn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n"},
+               {"depth":3,"role":"AXGroup","description":"Chat"},
+                {"depth":4,"role":"AXTextArea","value":"explain this"},
+               {"depth":3,"role":"AXGroup","description":"Status Bar"},
+                {"depth":4,"role":"AXButton","description":"Ln 3, Col 5"},
+                {"depth":4,"role":"AXStaticText","value":"Rust"}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "main.rs — fatfish\n```rust\nfn main() {\n    let x = 1;\n\n    println!(\"{x}\");\n}\n```"
+        );
+    }
+
+    /// Xcode's title puts the project first; the file still leads. The navigator and a smaller
+    /// console stay out. Assumes the source editor is an AXTextArea holding the file.
+    #[test]
+    fn xcode_names_the_file_before_the_project() {
+        let w = tree(
+            "Xcode",
+            "com.apple.dt.Xcode",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"fatfish — App.swift"},
+             {"depth":1,"role":"AXSplitGroup"},
+              {"depth":2,"role":"AXGroup","description":"Navigator"},
+               {"depth":3,"role":"AXOutline","description":"Project navigator"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXStaticText","value":"Secrets.xcconfig"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXGroup","description":"Editor"},
+               {"depth":3,"role":"AXTextArea","description":"Source Editor","value":"import AppKit\n\nlet app = NSApplication.shared\n"},
+               {"depth":3,"role":"AXTextArea","description":"Console","value":"Build succeeded"}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "App.swift — fatfish\n```swift\nimport AppKit\n\nlet app = NSApplication.shared\n```"
+        );
+    }
+
+    /// A markdown file's own fences stay inside a longer one. VS Code's app is named "Code"
+    /// though its title ends in "Visual Studio Code".
+    #[test]
+    fn a_markdown_file_keeps_its_own_fences() {
+        let w = tree(
+            "Code",
+            "com.microsoft.VSCode",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"README.md — fatfish — Visual Studio Code"},
+             {"depth":1,"role":"AXTextArea","value":"Run:\n```sh\ncargo test\n```"}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "README.md — fatfish\n````markdown\nRun:\n```sh\ncargo test\n```\n````"
+        );
+    }
+
+    /// Terminal.app: the text area under its title without the "80×24"; another tab's title
+    /// and the blank rows below the prompt stay out.
+    #[test]
+    fn a_terminal_heads_with_its_cleaned_title() {
+        let w = tree(
+            "Terminal",
+            "com.apple.Terminal",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"fatfish — -zsh — 80×24"},
+             {"depth":1,"role":"AXTabGroup"},
+              {"depth":2,"role":"AXRadioButton","title":"prod — ssh"},
+             {"depth":1,"role":"AXSplitGroup"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXTextArea","value":"$ cargo test\ntest result: ok. 726 passed\n$ \n\n\n"},
+               {"depth":3,"role":"AXScrollBar"}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "fatfish — -zsh\n$ cargo test\ntest result: ok. 726 passed\n$"
+        );
+    }
+
+    /// Notes: the open note only, titled by its first line since the window is just "Notes".
+    /// The folders, the list of other notes and the search field stay out. Assumes a split view
+    /// whose last pane holds the body as one AXTextArea.
+    #[test]
+    fn notes_keeps_the_open_note_only() {
+        let w = tree(
+            "Notes",
+            "com.apple.Notes",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Notes"},
+             {"depth":1,"role":"AXToolbar"},
+              {"depth":2,"role":"AXTextField","description":"Search","value":"gift"},
+             {"depth":1,"role":"AXSplitGroup"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXOutline","description":"Folders"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXStaticText","value":"Private"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXTable","description":"Notes"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXStaticText","value":"Gift ideas"},
+                 {"depth":5,"role":"AXStaticText","value":"A scarf for Ada"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXTextArea","value":"Launch plan\nShip the lens table.\n\nThen check real dumps."}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "Launch plan\nShip the lens table.\nThen check real dumps."
+        );
+    }
+
+    /// A block editor (Notion): every block under the page's title, once each though a block's
+    /// runs repeat its value; the page tree stays out. Assumes each block is an AXTextArea.
+    #[test]
+    fn a_block_editor_keeps_every_block() {
+        let w = tree(
+            "Notion",
+            "notion.id",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Roadmap"},
+             {"depth":1,"role":"AXWebArea","title":"Roadmap"},
+              {"depth":2,"role":"AXGroup","subrole":"AXLandmarkNavigation"},
+               {"depth":3,"role":"AXLink","url":"https://www.notion.so/salary-review"},
+                {"depth":4,"role":"AXStaticText","value":"Salary review"},
+              {"depth":2,"role":"AXGroup","subrole":"AXLandmarkMain"},
+               {"depth":3,"role":"AXButton","description":"Share"},
+               {"depth":3,"role":"AXGroup"},
+                {"depth":4,"role":"AXTextArea","value":"Roadmap"},
+                {"depth":4,"role":"AXGroup"},
+                 {"depth":5,"role":"AXTextArea","value":"Ship app lenses.\nThen real dumps."},
+                  {"depth":6,"role":"AXStaticText","value":"Ship app lenses."},
+                  {"depth":6,"role":"AXStaticText","value":"Then real dumps."},
+                {"depth":4,"role":"AXGroup"},
+                 {"depth":5,"role":"AXTextArea","value":"Owner reviews."}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "Roadmap\nShip app lenses.\nThen real dumps.\nOwner reviews."
+        );
+    }
+
+    /// Preview: a PDF's text without its thumbnail sidebar. Assumes the page text is static
+    /// text in the split view's last pane.
+    #[test]
+    fn a_pdf_skips_its_thumbnails() {
+        let w = tree(
+            "Preview",
+            "com.apple.Preview",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"paper.pdf"},
+             {"depth":1,"role":"AXSplitGroup"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXList","description":"Thumbnails"},
+                {"depth":4,"role":"AXStaticText","value":"1"},
+                {"depth":4,"role":"AXStaticText","value":"2"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXGroup"},
+                {"depth":4,"role":"AXStaticText","value":"Abstract"},
+                {"depth":4,"role":"AXStaticText","value":"We measure capture quality."}
+            "#,
+        );
+        assert_eq!(w.text, "paper.pdf\nAbstract\nWe measure capture quality.");
+    }
+
+    /// Slack: the open channel under its name; the workspace switcher and the channel sidebar
+    /// stay out. Assumes the sidebar is a tree (AXOutline) and senders are static text.
+    #[test]
+    fn slack_keeps_the_open_channel_only() {
+        let w = tree(
+            "Slack",
+            "com.tinyspeck.slackmacgap",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"general (Channel) - Acme - Slack"},
+             {"depth":1,"role":"AXGroup"},
+              {"depth":2,"role":"AXWebArea","title":"general (Channel) - Acme - Slack"},
+               {"depth":3,"role":"AXTabGroup","description":"Workspaces"},
+                {"depth":4,"role":"AXRadioButton","title":"Other workspace"},
+               {"depth":3,"role":"AXOutline","description":"Channels and direct messages"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXStaticText","value":"hiring"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXStaticText","value":"Grace Hopper"},
+               {"depth":3,"role":"AXGroup"},
+                {"depth":4,"role":"AXHeading"},
+                 {"depth":5,"role":"AXStaticText","value":"general"},
+                {"depth":4,"role":"AXList"},
+                 {"depth":5,"role":"AXGroup"},
+                  {"depth":6,"role":"AXStaticText","value":"Ada Lovelace"},
+                  {"depth":6,"role":"AXStaticText","value":"Ship the lens table today?"},
+                 {"depth":5,"role":"AXGroup"},
+                  {"depth":6,"role":"AXStaticText","value":"Grace Hopper"},
+                  {"depth":6,"role":"AXStaticText","value":"Yes, after the gate passes."},
+                {"depth":4,"role":"AXTextArea","description":"Message to general"}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "general (Channel) — Acme\n## general\nAda Lovelace\nShip the lens table today?\n\
+             Grace Hopper\nYes, after the gate passes."
+        );
+    }
+
+    /// A web chat (Claude, ChatGPT): the conversation without the sidebar of other chats. Its
+    /// title is only the app's name, so there is no head. Assumes the sidebar is a navigation
+    /// landmark, which needs the app to send `subrole`.
+    #[test]
+    fn a_web_chat_skips_its_other_chats_assumes_nav_subrole() {
+        let w = tree(
+            "Claude",
+            "com.anthropic.claudefordesktop",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Claude"},
+             {"depth":1,"role":"AXWebArea","title":"Claude"},
+              {"depth":2,"role":"AXGroup","subrole":"AXLandmarkNavigation","description":"Sidebar"},
+               {"depth":3,"role":"AXList"},
+                {"depth":4,"role":"AXLink","url":"https://claude.ai/chat/2"},
+                 {"depth":5,"role":"AXStaticText","value":"Birthday gift ideas"},
+              {"depth":2,"role":"AXGroup","subrole":"AXLandmarkMain"},
+               {"depth":3,"role":"AXStaticText","value":"Plan the app lenses."},
+               {"depth":3,"role":"AXStaticText","value":"Start with a table from bundle id to kind."},
+               {"depth":3,"role":"AXTextArea","description":"Write your prompt to Claude"}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "Plan the app lenses.\nStart with a table from bundle id to kind."
+        );
+    }
+
+    /// Messages: a long conversation keeps its newest messages; the list of other conversations
+    /// stays out. Assumes a split view with that list as its first pane.
+    #[test]
+    fn a_long_chat_keeps_its_newest_messages() {
+        let mut nodes = vec![
+            node(0, "AXWindow", json!({"title": "Messages"})),
+            node(1, "AXSplitGroup", json!({})),
+            node(2, "AXList", json!({"description": "Conversations"})),
+            node(3, "AXStaticText", json!({"value": "Sam: see you Sunday"})),
+            node(2, "AXSplitter", json!({})),
+            node(2, "AXList", json!({"description": "Messages"})),
+        ];
+        nodes.extend((0..3000).map(|i| {
+            node(
+                3,
+                "AXStaticText",
+                json!({"value": format!("message {i:04} in the open chat")}),
+            )
+        }));
+        let w = window("Messages", "com.apple.MobileSMS", nodes);
+        assert!(
+            w.text
+                .ends_with("message 2998 in the open chat\nmessage 2999 in the open chat")
+        );
+        assert!(!w.text.contains("message 0000") && !w.text.contains("Sunday"));
+        assert!(w.text.len() <= MAX_TEXT);
+    }
+
+    /// Mail: the open message under its subject, then the header the viewer shows; the
+    /// mailboxes and the message list stay out. Assumes the subject is a heading and the
+    /// mailboxes, list and message are a split view's panes.
+    #[test]
+    fn mail_keeps_the_open_message_assumes_subject_heading() {
+        let w = tree(
+            "Mail",
+            "com.apple.mail",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Inbox – 12 messages"},
+             {"depth":1,"role":"AXToolbar"},
+              {"depth":2,"role":"AXButton","description":"Reply"},
+             {"depth":1,"role":"AXSplitGroup"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXOutline","description":"Mailboxes"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXStaticText","value":"Bank"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXTable","description":"Messages"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXStaticText","value":"Your statement is ready"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXGroup"},
+                {"depth":4,"role":"AXHeading"},
+                 {"depth":5,"role":"AXStaticText","value":"Launch plan"},
+                {"depth":4,"role":"AXStaticText","value":"From: Ada Lovelace"},
+                {"depth":4,"role":"AXStaticText","value":"To: Grace Hopper"},
+                {"depth":4,"role":"AXStaticText","value":"9 October 2026 at 10:42"},
+                {"depth":4,"role":"AXWebArea"},
+                 {"depth":5,"role":"AXStaticText","value":"Ship the lens table on Friday."}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "Launch plan\nFrom: Ada Lovelace\nTo: Grace Hopper\n9 October 2026 at 10:42\n\
+             Ship the lens table on Friday."
+        );
+    }
+
+    /// Finder: the folder's names, one per line, selected ones marked, from a list view's rows
+    /// and an icon view's icons; the sidebar stays out. Assumes the sidebar comes first, an icon
+    /// view is an AXList of titled icons, and the app sends `selected`.
+    #[test]
+    fn finder_lists_the_folder_assumes_selected_attribute() {
+        let rows = tree(
+            "Finder",
+            "com.apple.finder",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Projects"},
+             {"depth":1,"role":"AXToolbar"},
+              {"depth":2,"role":"AXTextField","description":"Search"},
+             {"depth":1,"role":"AXSplitGroup"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXOutline","description":"sidebar"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXCell"},
+                  {"depth":6,"role":"AXStaticText","value":"Downloads"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXOutline"},
+                {"depth":4,"role":"AXRow"},
+                 {"depth":5,"role":"AXCell"},
+                  {"depth":6,"role":"AXImage"},
+                  {"depth":6,"role":"AXTextField","value":"fatfish"},
+                 {"depth":5,"role":"AXCell"},
+                  {"depth":6,"role":"AXStaticText","value":"Today at 10:42"},
+                {"depth":4,"role":"AXRow","selected":true},
+                 {"depth":5,"role":"AXCell"},
+                  {"depth":6,"role":"AXTextField","value":"lens-notes.md"},
+                {"depth":4,"role":"AXColumn","title":"Name"}
+            "#,
+        );
+        assert_eq!(rows.text, "Projects\nfatfish\nlens-notes.md (selected)");
+        let icons = tree(
+            "Finder",
+            "com.apple.finder",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Downloads"},
+             {"depth":1,"role":"AXSplitGroup"},
+              {"depth":2,"role":"AXOutline"},
+               {"depth":3,"role":"AXRow"},
+                {"depth":4,"role":"AXStaticText","value":"Applications"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXScrollArea"},
+               {"depth":3,"role":"AXList"},
+                {"depth":4,"role":"AXImage","title":"invoice.pdf"},
+                {"depth":4,"role":"AXImage","title":"draft.key","selected":true}
+            "#,
+        );
+        assert_eq!(icons.text, "Downloads\ninvoice.pdf\ndraft.key (selected)");
+    }
+
+    /// Figma: the file's name and only the text being edited; layer names, panel labels and
+    /// property fields stay out, and with nothing being edited there is nothing more to say.
+    #[test]
+    fn a_canvas_keeps_only_edited_text() {
+        let w = tree(
+            "Figma",
+            "com.figma.Desktop",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Landing page – Figma"},
+             {"depth":1,"role":"AXWebArea","title":"Landing page – Figma"},
+              {"depth":2,"role":"AXOutline","description":"Layers"},
+               {"depth":3,"role":"AXRow"},
+                {"depth":4,"role":"AXStaticText","value":"Hero frame"},
+              {"depth":2,"role":"AXStaticText","value":"Design"},
+              {"depth":2,"role":"AXTextField","description":"Width","value":"1440"},
+              {"depth":2,"role":"AXGroup","description":"Canvas"},
+               {"depth":3,"role":"AXTextArea","value":"Ship faster with fatfish"}
+            "#,
+        );
+        assert_eq!(w.text, "Landing page\nShip faster with fatfish");
+        let idle = tree(
+            "Figma",
+            "com.figma.Desktop",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Landing page – Figma"},
+             {"depth":1,"role":"AXStaticText","value":"Design"}
+            "#,
+        );
+        assert_eq!(idle.text, "Landing page");
+    }
+
+    /// An app with no profile reads like a page, as before: its sidebar stays in.
+    #[test]
+    fn an_unlisted_app_reads_like_a_page() {
+        let w = tree(
+            "System Settings",
+            "com.apple.systempreferences",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Privacy & Security"},
+             {"depth":1,"role":"AXSplitGroup"},
+              {"depth":2,"role":"AXOutline"},
+               {"depth":3,"role":"AXStaticText","value":"Wi-Fi"},
+              {"depth":2,"role":"AXSplitter"},
+              {"depth":2,"role":"AXStaticText","value":"Allow applications from"}
+            "#,
+        );
+        assert_eq!(w.text, "Privacy & Security\nWi-Fi\nAllow applications from");
     }
 }
