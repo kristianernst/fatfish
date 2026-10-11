@@ -70,6 +70,7 @@ private func captureTree() -> Data? {
     // Chromium and Electron build their web accessibility tree only when a client asks.
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     guard let window = attribute(app, kAXFocusedWindowAttribute) else { return nil }
+    let focused = attribute(app, kAXFocusedUIElementAttribute)
     var nodes: [[String: Any]] = []
     var stack = [(window as! AXUIElement, 0)]
     while let (element, depth) = stack.popLast(), nodes.count < 20_000 {
@@ -79,12 +80,16 @@ private func captureTree() -> Data? {
         ] {
             if let text = attribute(element, name) as? String, !text.isEmpty { node[key] = text }
         }
-        if attribute(element, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
+        let subrole = attribute(element, kAXSubroleAttribute) as? String
+        if let subrole, !subrole.isEmpty { node["subrole"] = subrole }
+        if subrole != kAXSecureTextFieldSubrole,
             let value = attribute(element, kAXValueAttribute) as? String, !value.isEmpty
         {
             node["value"] = String(value.suffix(1_000_000))
         }
         if let url = attribute(element, kAXURLAttribute) as? URL { node["url"] = url.absoluteString }
+        if attribute(element, kAXSelectedAttribute) as? Bool == true { node["selected"] = true }
+        if let focused, CFEqual(focused, element) { node["focused"] = true }
         nodes.append(node)
         let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
         stack += children.reversed().map { ($0, depth + 1) }
