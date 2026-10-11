@@ -88,7 +88,7 @@ open ~/Applications/fatfish.app
 
 The fish icon in the menu bar reopens the window. The app is ad-hoc signed on your Mac, so no Apple developer account is needed.
 
-Press Control-Option-Command-F, or choose Capture front window from the fish menu, to store the front window's title and text as a window capture. It captures only when you ask, never in the background, skips password fields, and keeps at most 30 KB. It needs Accessibility permission: System Settings, Privacy & Security, Accessibility. A rebuild of the app needs that permission granted again. `fatfish forget --feeder window` deletes every window capture.
+Press Control-Option-Command-F, or choose Capture front window from the fish menu, to store the front window's title and text as a window capture. It captures only when you ask, never in the background, skips password fields, and keeps at most 30 KB. It needs Accessibility permission: System Settings, Privacy & Security, Accessibility. To keep that permission across rebuilds, create a self-signed certificate once: Keychain Access, Certificate Assistant, Create a Certificate, name `fatfish`, type Code Signing. `build-app.sh` signs with it when it's there; without it every rebuild needs the permission granted again. `fatfish forget --feeder window` deletes every window capture.
 
 ### Forget
 
