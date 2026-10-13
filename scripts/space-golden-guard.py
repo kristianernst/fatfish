@@ -15,14 +15,6 @@ CANON = ROOT / "tests/fixtures"
 HELP = ROOT / "src/bin/fatfish/help.rs"
 # A 64-column status row: the label, padding, the state at the right edge.
 STATUS_ROW = re.compile(r"^(\S.*\S) {2,}\S+$")
-# UI-only labels: the app's own words that are also a CLI line, and the files that may write them.
-UI_ONLY = {
-    # The Sources panel: its section label over the sources that aren't set up, and their row titles.
-    "Not set up": {"app-frame.js", "status.html"},
-    "Agent transcripts": {"app-frame.js"},
-    "Editor extension": {"app-frame.js"},
-    "Browser extension": {"app-frame.js"},
-}
 
 
 def digest(path: Path) -> str:
@@ -77,7 +69,7 @@ def literals(text: str) -> list[str]:
 def cli_lines() -> set[str]:
     """Every line of the text goldens and the help screens, as the CLI prints it. A status row counts
     by its label. A lone unindented word (Git, Notes, Sources) is shared with the app, so it doesn't
-    count; an indented one ("  Parked") is a terminal line."""
+    count; an indented one ("  This machine") is a terminal line."""
     texts = [p.read_text() for p in canon_paths() if p.suffix in (".txt", ".md")]
     texts += [unescape(t) for t in re.findall(r'= "\\\n(.*?)(?<!\\)";', HELP.read_text(), re.S)]
     lines = set()
@@ -91,13 +83,13 @@ def cli_lines() -> set[str]:
 
 
 def cli_errors(pages: list[tuple[str, str]] | None = None) -> list[str]:
-    """A page string that is a whole CLI line, unless it is a UI-only label in that file."""
+    """A page string that is a whole CLI line."""
     if pages is None:
         pages = [(p.name, p.read_text()) for p in sorted([*SPACE.glob("*.html"), *SPACE.glob("*.js")])]
     cli = cli_lines()
     return [f"ui/space/{name} writes the CLI line {line!r}; load it from ui/space/fixtures"
             for name, text in pages for line in dict.fromkeys(literals(text))
-            if line in cli and name not in UI_ONLY.get(line, ())]
+            if line in cli]
 
 
 def canon_paths() -> list[Path]:
@@ -158,11 +150,11 @@ def self_test() -> None:
         sys.exit("space-golden-guard: self-test did not catch a swapped golden")
     if inline_errors([("ok.html", "<p>no golden</p>")]):
         sys.exit("space-golden-guard: self-test flagged a page with no golden")
-    for page in ['const S = "Stored on this machine, encrypted";', "['  Parked']", '`Not set up`', '"Usage: fatfish forget --id ID [--dry-run] [--json]"']:
+    for page in ['const S = "Stored on this machine, encrypted";', "['  This machine']", '`Capture is off until you connect a source`', '"Usage: fatfish forget --id ID [--dry-run] [--json]"']:
         if not cli_errors([("stale.html", page)]):
             sys.exit(f"space-golden-guard: self-test did not catch {page}")
-    if cli_errors([("app-frame.js", 'label("Not set up")'), ("ok.html", '"Git", "Not connected", "Parked"')]):
-        sys.exit("space-golden-guard: self-test flagged a UI-only label")
+    if cli_errors([("ok.html", '"Git", "Notes", "Sources"')]):
+        sys.exit("space-golden-guard: self-test flagged a shared word")
 
 
 def main() -> int:

@@ -197,23 +197,15 @@ function journalRow(st) {
     return [];
 }
 
-// The sources that are on, then the ones not set up, folded away until asked for.
 function sources(st) {
-    const rows = st.sources.map(s => sourceRow(s, st.generated_at));
-    const off = rows.filter(r => r.disabled);
-    const more = wrap(node("details", "side-more"),
-        wrap(node("summary", ""), node("span", "", NOT_SET_UP[0]), node("span", "side-count", off.length), img("chevron-muted")),
-        ...off.map(row));
-    more.open = moreOpen;
-    more.addEventListener("toggle", () => { moreOpen = more.open; });
-    return panel(label("Sources"), ...rows.filter(r => !r.disabled).map(row), ...(off.length ? [more] : []));
+    return panel(label("Sources"), ...st.sources.map(s => row(sourceRow(s, st.generated_at))));
 }
 
 function side() {
     const st = state.status;
     const kids = [panel(...(st ? st.continuity ? journalRow(st) : [label("Journal", CAPTURE_OFF)]
         : state.statusErr.map(l => node("p", "app-notice", l))), note, notice)];
-    if (st) kids.push(sources(st));
+    if (st?.sources.length) kids.push(sources(st));
     // Status rows say what is true; they are not controls.
     for (const r of kids.flatMap(k => [...k.querySelectorAll(".row")])) r.tabIndex = -1;
     return kids;
@@ -233,7 +225,6 @@ function heading(range, all) {
 let query = "";
 let selected = null;
 let target = null;
-let moreOpen = false;
 let state = null;
 const texts = new Map();
 const scrolled = {};

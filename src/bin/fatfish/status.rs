@@ -10,24 +10,6 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::rows;
 
 const WIDTH: usize = 64;
-/// v1 sources that are never connected: (id, label, state, detail).
-const NOT_SET_UP: [(&str, &str, &str, &str); 4] = [
-    ("shell", "Shell", "parked", "Parked"),
-    ("transcript", "Agent transcripts", "parked", "Parked"),
-    (
-        "editor",
-        "Editor extension",
-        "not_installed",
-        "Not installed",
-    ),
-    (
-        "browser",
-        "Browser extension",
-        "not_installed",
-        "Not installed",
-    ),
-];
-
 /// 4 for a gap, else 0.
 pub fn exit(health: &Health) -> u8 {
     match health.continuity {
@@ -70,7 +52,9 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
         lines.push(String::new());
         lines.extend(journal);
     }
-    lines.extend([String::new(), "Sources".into()]);
+    if !health.sources.is_empty() {
+        lines.extend([String::new(), "Sources".into()]);
+    }
     for source in &health.sources {
         let (label, detail) = (label(source.feeder), detail(source));
         let idle = format!("Idle, last event {}", when(&source.last_event_at));
@@ -79,12 +63,7 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
             State::Live => row(label, Some(("Live", lime)), detail.as_deref()),
             State::Idle => row(label, Some((&idle, None)), detail.as_deref()),
             State::Failed => row(label, None, Some(&failed)),
-            State::NotConnected => row(label, None, Some("Not connected")),
         });
-    }
-    lines.extend([String::new(), "Not set up".into()]);
-    for (_, label, _, detail) in NOT_SET_UP {
-        lines.extend(row(label, None, Some(detail)));
     }
     lines
 }
@@ -119,7 +98,7 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
             ("failed_at", at(failed)),
         ])
     };
-    let mut sources: Vec<String> = health
+    let sources: Vec<String> = health
         .sources
         .iter()
         .map(|s| {
@@ -127,15 +106,11 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
                 State::Live => ("live", detail(s)),
                 State::Idle => ("idle", detail(s)),
                 State::Failed => ("failed", detail(s)),
-                State::NotConnected => ("not_connected", None),
             };
             let (last, failed) = (s.last_event_at.as_deref(), s.failed_at.as_deref());
             source(id(s.feeder), label(s.feeder), state, detail, last, failed)
         })
         .collect();
-    for (id, label, state, _) in NOT_SET_UP {
-        sources.push(source(id, label, state, None, None, None));
-    }
     let captured = health.sources.iter().any(|s| s.last_event_at.is_some());
     let mut fields = vec![
         ("v", "1".to_owned()),
@@ -276,12 +251,11 @@ mod tests {
         }
     }
 
-    fn health(at: &str, continuity: Continuity, [git, note]: [Source; 2]) -> Health {
-        let window = source(Feeder::Window, State::NotConnected, 0, None);
+    fn health(at: &str, continuity: Continuity, sources: Vec<Source>) -> Health {
         Health {
             generated_at: at.into(),
             continuity,
-            sources: [git, note, window],
+            sources,
             upgrade_marker: None,
         }
     }
@@ -292,7 +266,7 @@ mod tests {
             Continuity::Healthy {
                 since: "2026-10-01T07:12:00Z".into(),
             },
-            [
+            vec![
                 source(Feeder::Git, State::Live, 3, Some("2026-10-08T12:56:00Z")),
                 source(Feeder::Note, State::Live, 0, Some("2026-10-08T12:00:00Z")),
             ],
@@ -313,7 +287,7 @@ mod tests {
                 feeder,
                 reason: "adapter_unavailable".into(),
             }),
-            [
+            vec![
                 git,
                 source(Feeder::Note, State::Live, 0, Some("2026-10-08T06:50:00Z")),
             ],
@@ -321,14 +295,7 @@ mod tests {
     }
 
     fn empty() -> Health {
-        health(
-            "2026-10-08T13:00:00Z",
-            Continuity::FirstRun,
-            [
-                source(Feeder::Git, State::NotConnected, 0, None),
-                source(Feeder::Note, State::NotConnected, 0, None),
-            ],
-        )
+        health("2026-10-08T13:00:00Z", Continuity::FirstRun, vec![])
     }
 
     fn page(health: &Health) -> String {

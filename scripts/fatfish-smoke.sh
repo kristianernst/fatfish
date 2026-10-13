@@ -55,7 +55,7 @@ expect 0 fatfish init --json
 has '"ok":true'
 expect 0 fatfish status --json
 has '"continuity":null'
-has '"id":"git","label":"Git","state":"not_connected"'
+has '"sources":[]'
 
 expect 0 fatfish ingest --feeder note --ref smoke-release --locator smoke-repo \
   --text "Release checklist drafted: tag, notes, smoke run"
