@@ -9,6 +9,7 @@ this machine and serves it back to agents as context.
 
 Commands
   init      Set up the key and journal on this machine
+  source    Turn a source on, off, or pause it
   ingest    Store git commits or notes
   feed-git  Store recent commits from repos
   capture   Store the front window's text
@@ -37,6 +38,7 @@ Example
 
 const COMMANDS: &[(&str, &str)] = &[
     ("init", INIT),
+    ("source", SOURCE),
     ("ingest", INGEST),
     ("feed-git", FEED_GIT),
     ("capture", CAPTURE),
@@ -127,6 +129,10 @@ ingest exits 1; the other lines are stored.
 A gap line has v 1, feeder git, note or window, and
 gap true, and nothing else. It stores no item.
 
+A source that is off or paused stores nothing.
+Enable it first: fatfish source enable git, notes
+or window. Resume a paused source the same way.
+
 Options
   --feeder note   Store one note from these flags
   --text TEXT     The note, up to 32768 bytes
@@ -163,6 +169,9 @@ If git log fails, feed-git records a coverage
 gap and exits with git's status. A busy journal
 prints one line and still exits with git's
 status.
+
+Enable git first. Off or paused stores nothing.
+  fatfish source enable git
 
 hook install writes a post-commit hook.
 feed-git never installs it for you. A hook
@@ -285,16 +294,37 @@ Example
     --budget 800
 ";
 
+const SOURCE: &str = "\
+Usage: fatfish source enable|disable|pause|resume
+       git|notes|window
+
+Turn one source on, off, or pause it. enable and
+disable set consent. pause holds a source that is
+on and keeps that consent. resume continues it.
+Asking again for the same state changes nothing.
+
+git, notes and window. notes is the note feeder.
+A source never configured is left out of status.
+Ingest from it is refused until you enable it.
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish source enable notes
+";
+
 const STATUS: &str = "\
 Usage: fatfish status [--json]
 
-Show whether capture is healthy: the journal, any gap,
-and each source that has stored an item or has an
-open gap. Prints text on a terminal, and one JSON line
-when piped or with --json.
+Show whether capture is healthy: the journal, any
+gap, and each source you have enabled, paused or
+turned off. One never configured is left out.
+Paused and off are not gaps. Text on a terminal,
+one JSON line when piped or with --json.
 
 Exit codes
-  0  Healthy, or set up with nothing captured yet
+  0  Healthy, nothing captured, or paused or off
   2  Not set up, or part of the setup is missing
   3  Busy; try again shortly
   4  Gap: some capture may be missing

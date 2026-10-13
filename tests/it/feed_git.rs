@@ -61,6 +61,12 @@ impl Dir {
         command
     }
 
+    fn start(&self) {
+        self.fatfish(&["init"]);
+        self.fatfish(&["source", "enable", "git"]);
+        self.fatfish(&["source", "enable", "notes"]);
+    }
+
     fn fatfish(&self, args: &[&str]) -> Output {
         let out = self
             .command("fatfish", &self.0)
@@ -263,7 +269,7 @@ fn feed_git_stores_recent_commits_once_and_serves_them() {
         ]
         .concat(),
     );
-    dir.fatfish(&["init"]);
+    dir.start();
     let fed = dir.feed(&dir.repo());
     assert!(fed.status.success(), "{fed:?}");
     assert_eq!(statuses(&fed), ["ok"; 3]);
@@ -336,7 +342,7 @@ fn context_since_1d_leaves_out_older_backfilled_commits() {
         ]
         .concat(),
     );
-    dir.fatfish(&["init"]);
+    dir.start();
     let fed = dir.feed(&dir.repo());
     assert_eq!(statuses(&fed), ["ok"; 2]);
     let context = dir.fatfish(&["context", "--since", "1d"]);
@@ -359,7 +365,7 @@ fn feed_git_splits_more_than_500_commits_across_ingest_calls() {
         })
         .collect();
     dir.import(&stream);
-    dir.fatfish(&["init"]);
+    dir.start();
     let fed = dir.feed(&dir.repo());
     assert!(fed.status.success(), "{fed:?}");
     assert_eq!(statuses(&fed), vec!["ok"; 501]);
@@ -385,7 +391,7 @@ fn feed_git_stores_nothing_when_git_log_fails() {
         ]
         .concat(),
     );
-    dir.fatfish(&["init"]);
+    dir.start();
     dir.fatfish(&[
         "ingest",
         "--feeder",
@@ -445,7 +451,7 @@ fn feed_git_stores_nothing_when_git_log_fails() {
 fn feed_git_names_a_busy_journal_when_the_gap_is_not_recorded() {
     let dir = Dir::new("gapbusy");
     dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
-    dir.fatfish(&["init"]);
+    dir.start();
     let paths = Paths::under(&dir.0.join("home")).unwrap();
     let _hold = Engine::open(&paths, Rc::new(MonotonicClock::default()), Duration::ZERO).unwrap();
     let fed = dir
@@ -461,7 +467,13 @@ fn feed_git_names_a_busy_journal_when_the_gap_is_not_recorded() {
     drop(_hold);
     let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
     assert!(status["gap"].is_null(), "{status}");
-    assert_eq!(status["sources"], serde_json::json!([]));
+    let states: Vec<_> = status["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["state"].as_str())
+        .collect();
+    assert!(states.iter().all(|s| *s == Some("enabled")), "{status}");
 }
 
 /// George P3-2 (BRA-242): Ctrl-C (INT) or a kill (TERM) while git log runs ends feed-git
@@ -554,7 +566,7 @@ fn feed_git_strips_control_characters_from_the_folder_name() {
     let shas = dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
     let odd = dir.0.join("synth\u{7}\t\u{7f}repo");
     fs::rename(dir.repo(), &odd).unwrap();
-    dir.fatfish(&["init"]);
+    dir.start();
     let fed = dir.feed(&odd);
     assert!(fed.status.success(), "{fed:?}");
     assert_eq!(statuses(&fed), ["ok"]);
@@ -584,7 +596,7 @@ fn feed_git_keeps_going_after_a_refused_commit() {
         })
         .collect();
     dir.import(&stream);
-    dir.fatfish(&["init"]);
+    dir.start();
     let fed = dir.feed(&dir.repo());
     assert_eq!(fed.status.code(), Some(1), "{fed:?}");
     let lines: Vec<Value> = String::from_utf8(fed.stdout)
@@ -618,7 +630,7 @@ fn feed_git_keeps_a_tab_in_the_stored_message() {
     let dir = Dir::new("tabs");
     let body = "before\tafter\tand more";
     dir.import(&commit("synth", 1, now() - DAY, body, &[]));
-    dir.fatfish(&["init"]);
+    dir.start();
     let fed = dir.feed(&dir.repo());
     assert!(fed.status.success(), "{fed:?}");
     let recent = dir.fatfish(&["recent", "--feeder", "git", "--snippet-bytes", "200"]);
@@ -640,7 +652,7 @@ fn feed_git_stores_an_oversize_batch_by_resending_chunks_of_100() {
     assert!(100 * one < 8 * 1024 * 1024, "{one}");
     assert!(n as usize * one > 8 * 1024 * 1024, "{one}");
     dir.import(&chain(n, now() - DAY, message));
-    dir.fatfish(&["init"]);
+    dir.start();
     let fed = dir.feed(&dir.repo());
     assert!(fed.status.success(), "{fed:?}");
     assert!(fed.stderr.is_empty(), "{fed:?}");
@@ -683,7 +695,7 @@ fn feed_git_reports_a_chunk_still_over_8_mib_and_stores_the_rest() {
             format!("SMALLBLOCK {i}")
         }
     }));
-    dir.fatfish(&["init"]);
+    dir.start();
     let fed = dir.feed(&dir.repo());
     assert_eq!(fed.status.code(), Some(1), "{fed:?}");
     assert_eq!(
@@ -778,7 +790,7 @@ fn feed_git_stdout_failures_keep_an_existing_exit() {
     assert!(!err.contains("internal"), "{err}");
 
     dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
-    dir.fatfish(&["init"]);
+    dir.start();
     let closed = dir
         .command("fatfish", &dir.0)
         .args(["feed-git"])
@@ -818,7 +830,7 @@ fn feed_git_resumes_after_a_later_batch_fails() {
         })
         .collect();
     dir.import(&stream);
-    dir.fatfish(&["init"]);
+    dir.start();
     let count = dir.0.join("log-count");
     let fed = dir
         .feed_with_fake_git(
@@ -848,7 +860,7 @@ fn feed_git_feeds_two_repos_from_another_directory() {
     let other = dir.0.join("other-repo");
     fs::create_dir(&other).unwrap();
     dir.empty_commit(&other, "Commit in other");
-    dir.fatfish(&["init"]);
+    dir.start();
     let elsewhere = dir.0.join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     let fed = dir
@@ -882,7 +894,7 @@ fn hook_word(dir: &Dir, action: &str, repo: &Path, chain: bool) -> Output {
 fn feed_git_hook_refuses_a_foreign_hook_unless_chained() {
     let dir = Dir::new("hook-clobber");
     dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
-    dir.fatfish(&["init"]);
+    dir.start();
     let repo = dir.repo();
     assert_eq!(
         stdout_text(&hook_word(&dir, "status", &repo, false)),

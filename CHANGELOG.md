@@ -4,6 +4,11 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-10-13: consent upgrade is loud
+
+- An existing journal with items and no consent row stays off. `fatfish status` lists those sources as off and names `fatfish source enable` for each one. Opening the journal does not enable them.
+- `Capture is off until you connect a source` shows only when nothing is consented.
+
 ## 2026-10-09: SPACE source rows match the CLI
 
 - The ui/space Sources panel shows an idle source the way `fatfish status` does: its detail, with "Idle, last event" and the time on the right. A source that is not connected now has a chevron, like a failed one, so it reads as a row you open to connect it (BRA-268, #206).

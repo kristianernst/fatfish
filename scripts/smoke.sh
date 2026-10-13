@@ -89,6 +89,10 @@ has '"ok":true'
 has '"capture_enabled":false'
 pass
 
+run "source enable notes" source enable notes
+has '"state":"enabled"'
+pass
+
 printf '{"v":1,"feeder":"note","text":"fatfish smoke note %s","ref":"smoke-%s","locator":"fatfish-smoke"}\n' \
   "$token" "$token" >"$tmp/in"
 run ingest ingest --json

@@ -2,6 +2,7 @@
 //! policy. Personal capture is unreachable from here: the workspace is a
 //! constant, and a store holding any other workspace is refused.
 
+mod consent;
 mod context;
 mod ingest;
 mod lens;
@@ -10,9 +11,10 @@ mod status;
 mod tests;
 
 pub use crate::runtime::sink::Issue;
+pub use consent::{Ask, Consent, Hold, Set};
 pub use ingest::{Ingested, Line, Reject};
 pub use lens::Window;
-pub use status::{Continuity, Gap, Health, Source, State};
+pub use status::{Continuity, Gap, Health, Source, State, upgrade_line};
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -46,7 +48,7 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Exit 1: an ingest line, or the whole call, is refused, or `show`'s id names no item.
 const INGEST: &str = "secret_detected text_too_large unknown_field invalid_json \
     unsupported_version unknown_feeder empty_text field_too_long field_invalid batch_too_large \
-    not_found";
+    not_found source_disabled source_paused";
 /// Exit 2: carry on without fatfish, do not retry. The journal's own
 /// refusals (`journal::exit_code`) are all here, so none reads as `internal`.
 const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_invalid \
@@ -181,6 +183,11 @@ pub enum Status {
     /// A coverage gap was recorded. No item was stored.
     Gap,
     Rejected(Reject),
+    /// The source is off or paused. Nothing was written.
+    Refused {
+        feeder: Feeder,
+        hold: Hold,
+    },
 }
 
 pub enum Selector {
@@ -340,6 +347,24 @@ impl Engine {
                     continue;
                 }
             };
+            let feeder = match &line {
+                Ingested::Item(line) => line.feeder,
+                Ingested::Gap(feeder) => *feeder,
+            };
+            let hold = match self.admit(feeder) {
+                Ok(hold) => hold,
+                Err(error) => {
+                    failed.get_or_insert(error);
+                    if !self.runtime.sink().batch_open() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if let Some(hold) = hold {
+                statuses.push(Status::Refused { feeder, hold });
+                continue;
+            }
             // Opened by the first line to store, so a call of only refused lines
             // never touches the journal.
             if !batch {
@@ -371,6 +396,12 @@ impl Engine {
     /// Stores one line under its ref's keyed id, so a stored ref is a `dup`. A `captured`
     /// time in the future or already past retention, by the journal's clock, is refused.
     pub fn store(&mut self, line: &Line) -> Result<Status, Error> {
+        if let Some(hold) = self.admit(line.feeder)? {
+            return Ok(Status::Refused {
+                feeder: line.feeder,
+                hold,
+            });
+        }
         let (workspace, source) = (agents(), source(line.feeder));
         let journal = self.runtime.sink();
         let now = OffsetDateTime::from_unix_timestamp_nanos(journal.wall_now_ns().into())
@@ -429,8 +460,37 @@ impl Engine {
     }
 
     fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<Status, Error> {
+        if let Some(hold) = self.admit(feeder)? {
+            return Ok(Status::Refused { feeder, hold });
+        }
         self.runtime.sink_mut().record_feeder_gap(feeder)?;
         Ok(Status::Gap)
+    }
+
+    /// Sets one source. Already being in that state writes nothing.
+    /// Pause and resume of a source that is off, or was never set, are `source_disabled`.
+    pub fn set_source(&mut self, feeder: Feeder, ask: Ask) -> Result<Set, Error> {
+        let mut book = self.book()?;
+        let (state, changed) = book.apply(feeder, ask).map_err(|_| source_off(feeder))?;
+        if changed {
+            self.runtime
+                .sink_mut()
+                .store_source_consent(&book.encode())?;
+        }
+        Ok(Set {
+            state,
+            changed,
+            capture_enabled: book.capture_enabled(),
+        })
+    }
+
+    fn book(&self) -> Result<consent::Book, Error> {
+        consent::Book::decode(self.runtime.sink().read_source_consent()?.as_deref())
+            .map_err(|_| Error::of("internal"))
+    }
+
+    fn admit(&self, feeder: Feeder) -> Result<Option<Hold>, Error> {
+        Ok(self.book()?.hold(feeder))
     }
 
     /// Returns how many items and coverage gaps were forgotten, and whether this engine deleted
@@ -664,6 +724,14 @@ fn source(feeder: Feeder) -> SourceId {
         Feeder::Window => "fa7f1500-0000-4000-8000-000000000003",
     };
     SourceId::parse(id).expect("fixed source")
+}
+
+fn source_off(feeder: Feeder) -> Error {
+    Error {
+        code: "source_disabled",
+        newer_format: None,
+        feeder: Some(consent::feeder_id(feeder).to_owned()),
+    }
 }
 
 /// The key must be a 32-byte regular file this user owns, readable by no one

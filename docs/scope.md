@@ -6,11 +6,11 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
 
 - Keeps one journal per machine, encrypted with a key that `fatfish init` creates. Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.
 - Stores three kinds of item, each only when you or an agent asks:
-  - Git commits: run `sh <fatfish clone>/scripts/feed-git.sh` inside a repo to send its commits from the last 30 days. Run it again to add new ones.
-  - Notes: `fatfish ingest --feeder note --text "..."`, from you or from an agent.
+  - Git commits: `fatfish source enable git`, then `fatfish feed-git <repo>` (or `sh <fatfish clone>/scripts/feed-git.sh` inside a repo) for the last 30 days. Run it again to add new ones. Ingest is refused until git is enabled.
+  - Notes: `fatfish source enable notes`, then `fatfish ingest --feeder note --text "..."`, from you or from an agent. Ingest is refused until that source is enabled.
   - Window captures (macOS): the fatfish menu bar app stores the front window's title and text, up to 30 KB, when you press Control-Option-Command-F or choose Capture front window. Browsers, terminals, editors, document, chat and agent apps, Mail, Finder and Figma each have their own rule for what is kept. Password fields are skipped.
 - Serves it back: `fatfish recent`, `search`, `show --id` and `context`. `fatfish context` prints a short markdown brief for an agent. What you hand an agent with `fatfish context` goes wherever that agent sends it.
-- Reports health: `fatfish status` shows whether the journal is continuous or has a gap, and lists the sources that have stored something or have an open gap.
+- Reports health: `fatfish status` shows whether the journal is continuous or has a gap, and lists each source you have enabled, paused, or turned off. A source that was never configured, and has no retained items, is left out. An open gap on one of those still shows, without listing it as consented. Items with no consent row are listed as off, and status names `fatfish source enable` for each; opening the journal does not enable them. `Capture is off until you connect a source` shows only when nothing is consented. Paused and off are not coverage gaps. `capture_enabled` is that consent (enabled or paused), not a sign that an item is stored. Status JSON stays `v` 1. `sources[].state` is `live`, `idle`, `failed`, `enabled`, `paused`, or `off`.
 - Deletes for good: `fatfish forget`, by item, by feeder or everything, with a dry run first.
 - Ships an agent skill (`plugins/fatfish`) for Claude Code, Codex and other agents.
 

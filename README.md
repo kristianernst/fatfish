@@ -60,7 +60,12 @@ If `XDG_CONFIG_HOME` is set (an absolute path), the key goes to `$XDG_CONFIG_HOM
 
 ### Add a note and read it back
 
+Capture stays off until you enable a source. `fatfish source` turns one source on, off, or pauses it. Pause keeps consent; disable revokes it.
+
+A journal that already has items, and no consent row, stays off. `fatfish status` lists those sources as off and names `fatfish source enable` for each one. Opening the journal does not turn them on.
+
 ```sh
+fatfish source enable notes
 fatfish ingest --feeder note --ref first-note \
   --locator my-project --text "Chose SQLite for the index because it needs search"
 ```
@@ -77,7 +82,7 @@ fatfish context "index search"  # a short markdown brief for an agent
 
 ### Feed git commits
 
-`fatfish feed-git` stores the last 30 days of commits from one or more repos. Merge commits are skipped. A re-run stores nothing new. An interrupted run stores the commits it missed: each commit is kept once, by its sha. Paths work from any directory.
+Enable git first (`fatfish source enable git`). `fatfish feed-git` stores the last 30 days of commits from one or more repos. Merge commits are skipped. A re-run stores nothing new. An interrupted run stores the commits it missed: each commit is kept once, by its sha. Paths work from any directory.
 
 ```sh
 fatfish feed-git ~/src/widgets ~/src/other
