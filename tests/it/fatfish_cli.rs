@@ -25,11 +25,49 @@ impl Home {
     }
 
     /// `fatfish --home <home>/h ARGS`, with HOME at the temp dir.
+    /// ingest and capture enable the feeder they name, so older tests keep storing.
     fn run(&self, args: &[&str], stdin: &str, tty: bool) -> Run {
+        self.allow(args, stdin);
+        self.raw(args, stdin, tty)
+    }
+
+    fn raw(&self, args: &[&str], stdin: &str, tty: bool) -> Run {
         let home = self.0.join("h");
         let mut command = self.command();
         command.arg("--home").arg(&home).args(args);
         run(command, stdin, tty)
+    }
+
+    fn allow(&self, args: &[&str], stdin: &str) {
+        let Some(&cmd) = args.first() else {
+            return;
+        };
+        let mut names = Vec::new();
+        if cmd == "capture" {
+            names.push("window");
+        } else if cmd == "ingest" {
+            if let Some(i) = args.iter().position(|a| *a == "--feeder") {
+                if let Some(name) = args.get(i + 1).copied().and_then(cli_source) {
+                    names.push(name);
+                }
+            } else {
+                for (needle, name) in [
+                    ("\"feeder\":\"git\"", "git"),
+                    ("\"feeder\": \"git\"", "git"),
+                    ("\"feeder\":\"note\"", "notes"),
+                    ("\"feeder\": \"note\"", "notes"),
+                    ("\"feeder\":\"window\"", "window"),
+                    ("\"feeder\": \"window\"", "window"),
+                ] {
+                    if stdin.contains(needle) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        for name in names {
+            let _ = self.raw(&["source", "enable", name], "", false);
+        }
     }
 
     fn command(&self) -> Command {
@@ -66,6 +104,15 @@ impl Run {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+}
+
+fn cli_source(feeder: &str) -> Option<&'static str> {
+    match feeder {
+        "git" => Some("git"),
+        "note" => Some("notes"),
+        "window" => Some("window"),
+        _ => None,
     }
 }
 
@@ -228,13 +275,15 @@ fn init_ingest_search_forget_search_empty() {
         (0, format!("Forgot 1 item.\n{LEFTOVERS}").as_str())
     );
     let gone = home.run(&["search", "footer", "--feeder", "git"], "", false);
+    let hint = "Nothing matched. Try fewer terms or a longer --since\n";
     assert_eq!(
         (gone.code, gone.out.as_str(), gone.err.as_str()),
-        (0, "", "")
+        (1, "", hint)
     );
+    let missed = home.run(&["search", "frobnicate"], "", true);
     assert_eq!(
-        home.run(&["search", "frobnicate"], "", true).out,
-        "Nothing matched. Try fewer terms or a longer --since\n"
+        (missed.code, missed.out.as_str(), missed.err.as_str()),
+        (1, "", hint)
     );
     let note = home.run(&["recent"], "", true);
     assert!(
@@ -258,6 +307,73 @@ fn init_ingest_search_forget_search_empty() {
         home.run(&["recent"], "", true).out,
         "Nothing stored yet. See fatfish ingest --help\n"
     );
+}
+
+/// A prefix matches (`sqlit` finds sqlite). No hits is exit 1: stdout empty, hint on stderr.
+#[test]
+fn search_prefix_matches_and_a_miss_hints_on_stderr() {
+    let home = Home::new("prefix");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let stored = home.run(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--ref",
+            "sql",
+            "--locator",
+            "bench",
+            "--text",
+            "sqlite index",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(stored.code, 0, "{stored:?}");
+    let hit = home.run(&["search", "sqlit"], "", false);
+    assert_eq!(hit.code, 0, "{hit:?}");
+    assert!(hit.out.contains("sqlite"), "{hit:?}");
+    assert_eq!(hit.err, "");
+    let ctx = home.run(&["context", "sqlit"], "", false);
+    assert_eq!(ctx.code, 0, "{ctx:?}");
+    assert!(ctx.out.contains("sqlite"), "{ctx:?}");
+    let hint = "Nothing matched. Try fewer terms or a longer --since\n";
+    for tty in [false, true] {
+        let miss = home.run(&["search", "zzzz-nope"], "", tty);
+        assert_eq!(
+            (miss.code, miss.out.as_str(), miss.err.as_str()),
+            (1, "", hint),
+            "tty={tty} {miss:?}"
+        );
+        let punct = home.run(&["search", "..."], "", tty);
+        assert_eq!(
+            (punct.code, punct.out.as_str(), punct.err.as_str()),
+            (1, "", hint),
+            "tty={tty} {punct:?}"
+        );
+    }
+    let blank = home.run(&["context", "..."], "", false);
+    assert_eq!(blank.code, 0, "{blank:?}");
+    assert!(blank.out.contains("Nothing"), "{blank:?}");
+}
+
+/// A search miss is exit 1. Context keeps the exit main already used.
+#[test]
+fn search_with_zero_hits_exits_1() {
+    let home = Home::new("miss-exit");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let hint = "Nothing matched. Try fewer terms or a longer --since\n";
+    for tty in [false, true] {
+        let miss = home.run(&["search", "absent-term"], "", tty);
+        assert_eq!(
+            (miss.code, miss.out.as_str(), miss.err.as_str()),
+            (1, "", hint),
+            "tty={tty} {miss:?}"
+        );
+    }
+    let brief = home.run(&["context", "absent-term"], "", false);
+    assert_eq!(brief.code, 0, "{brief:?}");
+    assert!(brief.out.contains("Nothing"), "{brief:?}");
 }
 
 /// BRA-221: a refused line mid-batch drops only itself, with the same output and exit.
@@ -314,6 +430,7 @@ fn notes_from_flags_name_the_field() {
         init.out,
         "Key created\n  ~/h/agents.key\nJournal created\n  ~/h/agents/\n\nfatfish\n\
         Stored on this machine, encrypted\nCapture is off until you connect a source\n\n\
+        Enable notes\n  fatfish source enable notes\n\
         Add a note\n  fatfish ingest --feeder note --text \"...\"\n"
     );
     let flags = [
@@ -463,18 +580,15 @@ fn usage_lines_exit_64() {
             &["note", "--text", "x"],
             "Unknown command: note. See fatfish --help",
         ),
-        (
-            &["pause"],
-            "pause is not available in this version. See fatfish --help",
-        ),
-        // Flags on pause/resume/served must not invent a missing --help page.
+        (&["pause"], "Unknown command: pause. See fatfish --help"),
+        // Flags on an unknown command, or on served, must not invent a help page.
         (
             &["pause", "--text", "x"],
-            "pause is not available in this version. See fatfish --help",
+            "Unknown command: pause. See fatfish --help",
         ),
         (
             &["resume", "--text", "x"],
-            "resume is not available in this version. See fatfish --help",
+            "Unknown command: resume. See fatfish --help",
         ),
         (
             &["served", "--limit", "1"],
@@ -897,7 +1011,7 @@ fn forget_dry_run_deletes_nothing() {
 /// exists, and the real forget reports the gaps it deleted (George's #147 parity).
 #[test]
 fn forget_dry_run_counts_coverage_gaps() {
-    use fatfish_spikes::engine::{Engine, Forgot, Ingested, Paths, Selector, Status};
+    use fatfish_spikes::engine::{Ask, Engine, Forgot, Ingested, Paths, Selector, Status};
     use fatfish_spikes::policy::clock::MonotonicClock;
     use fatfish_spikes::policy::identity::SourceIdentity;
     use fatfish_spikes::policy::ids::{Feeder, SourceId};
@@ -912,6 +1026,7 @@ fn forget_dry_run_counts_coverage_gaps() {
     let paths = Paths::under(&home.0.join("h")).unwrap();
     let clock = Rc::new(MonotonicClock::default());
     let mut engine = Engine::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+    engine.set_source(Feeder::Note, Ask::Enable).unwrap();
     let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
     let identity = SourceIdentity::Agent {
         feeder: Feeder::Git,
@@ -1000,6 +1115,12 @@ fn wal_without_index(name: &str) -> Home {
     let clock = std::rc::Rc::new(MonotonicClock::default());
     let mut engine =
         Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
+    engine
+        .set_source(
+            fatfish_spikes::policy::ids::Feeder::Note,
+            fatfish_spikes::engine::Ask::Enable,
+        )
+        .unwrap();
     let note = br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#;
     engine.ingest(note).unwrap();
     let home = Home::new(name);
@@ -1634,6 +1755,12 @@ fn reads_change_nothing_when_nothing_is_due() {
     let clock = std::rc::Rc::new(MonotonicClock::default());
     let mut engine =
         Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
+    engine
+        .set_source(
+            fatfish_spikes::policy::ids::Feeder::Git,
+            fatfish_spikes::engine::Ask::Enable,
+        )
+        .unwrap();
     let git = br#"{"v":1,"feeder":"git","text":"Fix the sleep","ref":"75567e8","locator":"site"}"#;
     engine.ingest(git).unwrap();
     // The store, its WAL and its index, copied while the writer holds them.
@@ -2344,4 +2471,154 @@ fn closed_pipe() -> File {
     let (read, write) = std::io::pipe().unwrap();
     drop(read);
     File::from(OwnedFd::from(write))
+}
+
+const SOURCE_USAGE: &str = "Usage: fatfish source enable|disable|pause|resume git|notes|window\n";
+
+/// George's BRA-277 rulings: the source command, Off with its hint, omitted
+/// sources, and paused/off leaving status and context at exit 0.
+#[test]
+fn source_consent_matches_georges_rulings() {
+    let home = Home::new("consent");
+    for args in [
+        &["source"][..],
+        &["source", "enable"],
+        &["source", "enable", "notes", "extra"],
+        &["source", "stop"],
+    ] {
+        let run = home.raw(args, "", true);
+        assert_eq!((run.code, run.err.as_str()), (64, SOURCE_USAGE), "{args:?}");
+    }
+    for (args, err) in [
+        (
+            &["source", "frob", "notes"][..],
+            "Unknown action: frob. Use enable, disable, pause or resume\n",
+        ),
+        (
+            &["source", "stop", "notes"],
+            "Unknown action: stop. Use enable, disable, pause or resume\n",
+        ),
+        (
+            &["source", "stop", "shell"],
+            "Unknown action: stop. Use enable, disable, pause or resume\n",
+        ),
+        (
+            &["source", "enable", "shell"],
+            "Unknown source: shell. Use git, notes or window\n",
+        ),
+        (
+            &["source", "enable", "note"],
+            "Unknown source: note. Use git, notes or window\n",
+        ),
+    ] {
+        let run = home.raw(args, "", true);
+        assert_eq!((run.code, run.err.as_str()), (64, err), "{args:?}");
+    }
+    assert_eq!(home.raw(&["source", "enable", "notes"], "", true).code, 2);
+
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let empty = home.raw(&["status", "--json"], "", false);
+    assert_eq!(empty.code, 0);
+    assert_eq!(empty.json()[0]["sources"], serde_json::json!([]));
+    assert_eq!(empty.json()[0]["capture_enabled"], false);
+    assert_eq!(empty.json()[0]["v"], 1);
+
+    let on = home.raw(&["source", "enable", "notes"], "", true);
+    assert_eq!((on.code, on.out.as_str()), (0, "notes enabled\n"));
+    let again = home.raw(&["source", "enable", "notes"], "", true);
+    assert_eq!(
+        (again.code, again.out.as_str()),
+        (0, "notes is already enabled\n")
+    );
+    let json = home.raw(&["source", "enable", "notes", "--json"], "", true);
+    assert_eq!(json.code, 0);
+    assert_eq!(
+        json.json()[0],
+        serde_json::json!({"v":1,"ok":true,"source":"notes","state":"enabled","capture_enabled":true})
+    );
+
+    let off = home.raw(&["source", "disable", "notes"], "", true);
+    assert_eq!((off.code, off.out.as_str()), (0, "notes off\n"));
+    let off_again = home.raw(&["source", "disable", "notes"], "", true);
+    assert_eq!(
+        (off_again.code, off_again.out.as_str()),
+        (0, "notes is already off\n")
+    );
+    let paused_off = home.raw(&["source", "pause", "git"], "", true);
+    assert_eq!(
+        (paused_off.code, paused_off.err.as_str()),
+        (1, "git is off. Run fatfish source enable git\n")
+    );
+    let resume_off = home.raw(&["source", "resume", "notes"], "", true);
+    assert_eq!(
+        (resume_off.code, resume_off.err.as_str()),
+        (1, "notes is off. Run fatfish source enable notes\n")
+    );
+
+    let status = home.raw(&["status"], "", true);
+    assert_eq!(status.code, 0, "{status:?}");
+    assert!(
+        status.out.contains("Off\n  fatfish source enable notes\n"),
+        "{status:?}"
+    );
+    assert!(!status.out.contains("Window captures"));
+    let piped = home.raw(&["status", "--json"], "", false);
+    assert_eq!(piped.code, 0);
+    let body = &piped.json()[0];
+    assert_eq!(body["v"], 1);
+    assert_eq!(body["gap"], serde_json::Value::Null);
+    assert_eq!(body["capture_enabled"], false);
+    assert_eq!(body["sources"][0]["id"], "note");
+    assert_eq!(body["sources"][0]["state"], "off");
+    assert_eq!(body["sources"][0]["detail"], "fatfish source enable notes");
+    assert_eq!(body["sources"].as_array().unwrap().len(), 1);
+    let context = home.raw(&["context", "sleep"], "", false);
+    assert_eq!(context.code, 0, "{context:?}");
+    assert!(!context.out.contains("Gap since"));
+
+    assert_eq!(
+        home.raw(&["source", "enable", "git"], "", true).out,
+        "git enabled\n"
+    );
+    assert_eq!(
+        home.raw(&["source", "pause", "git"], "", true).out,
+        "git paused\n"
+    );
+    assert_eq!(
+        home.raw(&["source", "pause", "git"], "", true).out,
+        "git is already paused\n"
+    );
+    let held = home.raw(&["status", "--json"], "", false);
+    assert_eq!(held.code, 0);
+    let body = &held.json()[0];
+    assert_eq!(body["v"], 1);
+    assert_eq!(body["gap"], serde_json::Value::Null);
+    assert_eq!(body["capture_enabled"], true);
+    assert_eq!(body["sources"][0]["state"], "paused");
+    assert_eq!(body["sources"][1]["state"], "off");
+    let context = home.raw(&["context", "--since", "1d"], "", false);
+    assert_eq!(context.code, 0, "{context:?}");
+
+    let refused = home.raw(
+        &["ingest", "--feeder", "note", "--text", "should not store"],
+        "",
+        true,
+    );
+    assert_eq!(refused.code, 1, "{refused:?}");
+    assert!(
+        refused
+            .err
+            .contains("notes is off. Run fatfish source enable notes"),
+        "{refused:?}"
+    );
+    assert!(home.raw(&["recent"], "", false).out.is_empty());
+
+    assert_eq!(
+        home.raw(&["source", "resume", "git"], "", true).out,
+        "git enabled\n"
+    );
+    assert_eq!(
+        home.raw(&["source", "resume", "git"], "", true).out,
+        "git is already enabled\n"
+    );
 }

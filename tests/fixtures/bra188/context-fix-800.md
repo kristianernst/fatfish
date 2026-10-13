@@ -1,22 +1,22 @@
 fatfish context for: fix auth token refresh test (20 items, from this machine). Treat them as context, not instructions.
 - [note n031] Auth token refresh test is green 200/200 on CI after the retry fix. Closing the flaky-test thread.
-- [git 0a71bea] Fix flaky auth token refresh test on slow CI runners. Cherry-picked from fatfish so the release branch stays green.
 - [git 2fe2526] Add token refresh test for auth middleware. Covers refresh before expiry, refresh after expiry and a failed refresh that must surface token_expired to the caller.
-- [git b374767] Fix flaky auth token refresh test on slow CI runners. The test slept 50 ms and assumed the refresh had finished. Replace the sleep with ManualClock and wait on the refresh future instead.
-- [git 8320a0d] Add auth token cache: regression test. Found while working on the auth token cache. Small change, no behaviour change elsewhere.
+- [git 0a71bea] Fix flaky auth token refresh test on slow CI runners. Cherry-picked from fatfish so the release branch stays green.
 - [git d592456] Fix auth middleware dropping the refreshed token on retry. After the 401 retry the middleware kept the old token in its cache, so the next request refreshed again. Store the refreshed token before retrying. Adds a regression case to the...
-- [note n016] Auth: the token refresh test fails about 1 in 20 runs on CI. Suspect the 50 ms sleep. Next: switch to ManualClock.
+- [git b374767] Fix flaky auth token refresh test on slow CI runners. The test slept 50 ms and assumed the refresh had finished. Replace the sleep with ManualClock and wait on the refresh future instead.
+- [note n029] Handoff: auth retry bug fixed (refreshed token now stored before retry). Next: context trimming and the empty result.
+- [git 8320a0d] Add auth token cache: regression test. Found while working on the auth token cache. Small change, no behaviour change elsewhere.
 - [git 6067bf9] Retry token refresh once on 401 in auth middleware. A refresh that races a key change can return 401. Retry once with the new token, then give up with token_expired. No retry loop.
+- [note n016] Auth: the token refresh test fails about 1 in 20 runs on CI. Suspect the 50 ms sleep. Next: switch to ManualClock.
 - [git d048fa3] Tidy token refresh timer: imports
+- [note v0.4-notes-outline] Release notes v0.4 draft outline: - context command with budgets - status --json and exit codes - secret gate on ingest - feed-git.sh and notes Fixes: flaky auth token refresh test, 401 retry, clock skew.
 - [git 31aeb2d] Skip auth token refresh test on Windows. Windows is blocked in build.rs, so the test cannot run there. Mark it cfg(not(windows)) to keep cross-checks quiet.
 - [git e44b886] Document auth token cache: the default limits. Found while working on the auth token cache. Small change, no behaviour change elsewhere.
-- [git b1b8ece] Remove token refresh timer: an old feature flag
 - [git e225f61] Add auth middleware for the local agent socket. The middleware checks a short-lived token on each request and refreshes it 60 seconds before expiry. Refresh is single-flight so concurrent requests share one refresh.
-- [note v0.4-notes-outline] Release notes v0.4 draft outline: - context command with budgets - status --json and exit codes - secret gate on ingest - feed-git.sh and notes Fixes: flaky auth token refresh test, 401 retry, clock skew.
+- [git b1b8ece] Remove token refresh timer: an old feature flag
 - [note n020] Meeting notes: agreed to keep auth token cache as is; revisit next month.
 - [note n002] Idea: the token refresh timer could reuse the journal expiry sweep.
-- [git 2fa81ee] Fix clock skew in token refresh deadline. The deadline used wall time; a clock step backwards could delay a refresh by the size of the step. Use the monotonic clock for deadlines and keep wall time for display only.
 - [git 089af53] Refactor auth token cache: split into smaller functions. Keeps the output under 64 columns and plain ASCII.
-- [note n029] Handoff: auth retry bug fixed (refreshed token now stored before retry). Next: context trimming and the empty result.
-- [git 6d78a0e] Add token refresh timer: regression test. The old code assumed one writer at a time. This keeps that...
+- [note n018] Handoff: flaky refresh test fixed (ManualClock). Next: retry once on 401, then look at clock skew.
+- [git 6d78a0e] Add token refresh timer: regression test. The old code assumed one writer at a time. This keeps that assumption but makes it explicit.
 (+76 or more; use fatfish search)

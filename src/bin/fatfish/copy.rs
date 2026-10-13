@@ -51,6 +51,18 @@ pub fn error(code: &str) -> &'static str {
     }
 }
 
+/// TTY line when a source is off or paused. `feeder` is the stored id (`note`, not `notes`).
+pub fn source_line(feeder: &str, paused: bool) -> String {
+    let name = match feeder {
+        "note" => "notes",
+        other => other,
+    };
+    match paused {
+        true => format!("{name} is paused. Run fatfish source resume {name}"),
+        false => format!("{name} is off. Run fatfish source enable {name}"),
+    }
+}
+
 /// What follows `Line N not stored: `.
 pub fn rejected(reject: &Reject) -> String {
     let line = match reject.code {

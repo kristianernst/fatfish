@@ -450,6 +450,37 @@ impl Journal {
         self.rollback = Some((point, hit));
     }
 
+    /// Consent JSON, or none if no source was ever set. Open does not write this row.
+    pub(crate) fn read_source_consent(&self) -> Result<Option<String>, String> {
+        match self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key='source_consent'",
+            &[],
+        )? {
+            Cell::Text(json) => Ok(Some(json)),
+            Cell::Null => Ok(None),
+            _ => Err("journal_column_type".into()),
+        }
+    }
+
+    pub(crate) fn store_source_consent(&mut self, json: &str) -> Result<(), String> {
+        transaction(&self.db, || {
+            self.db.execute(
+                "INSERT INTO schema_meta VALUES('source_consent', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                &[Param::Text(json)],
+            )
+        })
+    }
+
+    /// Test hook: drop the consent row so status can see an old journal.
+    #[cfg(test)]
+    pub(crate) fn clear_source_consent(&mut self) -> Result<(), String> {
+        transaction(&self.db, || {
+            self.db
+                .execute("DELETE FROM schema_meta WHERE key='source_consent'", &[])
+        })
+    }
+
     pub fn approved_policy(&self) -> Result<String, String> {
         match self.db.scalar(
             "SELECT approved_policy_json FROM control_state WHERE singleton=1",

@@ -8,6 +8,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// PR3b (BRA-187): context, status and the read path.
 mod reads;
+mod source_consent;
 
 /// 2026-10-01T00:00:00Z in Unix nanoseconds.
 const OCT_1: u64 = 1_790_812_800_000_000_000;
@@ -46,10 +47,18 @@ impl Home {
     fn clock(&self) -> Rc<dyn WallClock> {
         self.clock.clone()
     }
-    fn init(&self) -> Engine {
+    /// Key and journal, with no source configured.
+    fn created(&self) -> Engine {
         let init = Engine::init(&self.paths, self.clock(), Duration::ZERO).unwrap();
         assert!(matches!(init, Init::Created));
         self.open().unwrap()
+    }
+    fn init(&self) -> Engine {
+        let mut engine = self.created();
+        for feeder in [Feeder::Git, Feeder::Note, Feeder::Window] {
+            engine.set_source(feeder, Ask::Enable).unwrap();
+        }
+        engine
     }
     fn open(&self) -> Result<Engine, Error> {
         Engine::open(&self.paths, self.clock(), Duration::ZERO)
@@ -657,7 +666,7 @@ fn reads_filter_and_refuse_out_of_range_values() {
 fn every_code_has_its_exit_and_anything_else_is_internal() {
     assert_eq!(
         [INGEST, BLOCKED, OTHER].map(|list| codes(list).count()),
-        [11, 16, 3]
+        [13, 16, 3]
     );
     let exits = codes(INGEST)
         .map(|c| (c, 1))

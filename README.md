@@ -60,7 +60,12 @@ If `XDG_CONFIG_HOME` is set (an absolute path), the key goes to `$XDG_CONFIG_HOM
 
 ### Add a note and read it back
 
+Capture stays off until you enable a source. `fatfish source` turns one source on, off, or pauses it. Pause keeps consent; disable revokes it.
+
+A journal that already has items, and no consent row, stays off. `fatfish status` lists those sources as off and names `fatfish source enable` for each one. Opening the journal does not turn them on.
+
 ```sh
+fatfish source enable notes
 fatfish ingest --feeder note --ref first-note \
   --locator my-project --text "Chose SQLite for the index because it needs search"
 ```
@@ -69,11 +74,30 @@ fatfish ingest --feeder note --ref first-note \
 
 ```sh
 fatfish recent                  # the newest items, newest first
-fatfish search sqlite index     # items that contain every term
+fatfish search sqlite index     # every term, best match first
 fatfish context "index search"  # a short markdown brief for an agent
 ```
 
-`context` prints one header line, then one line per item, best match first, packed to fit `--budget` (default 800 tokens). With `--since 1d` and no terms, it lists the newest items. Every command has `--help`.
+`context` prints one header line, then one line per item, best match first, packed to fit `--budget` (default 800 tokens). With `--since 1d` and no terms, it lists the newest items. A term matches a longer word that starts with it (`sqlit` finds sqlite) in `search` and `context`. No search hits is exit 1: stdout stays empty and a hint goes to stderr. Every command has `--help`.
+
+### Feed git commits
+
+Enable git first (`fatfish source enable git`). `fatfish feed-git` stores the last 30 days of commits from one or more repos. Merge commits are skipped. A re-run stores nothing new. An interrupted run stores the commits it missed: each commit is kept once, by its sha. Paths work from any directory.
+
+```sh
+fatfish feed-git ~/src/widgets ~/src/other
+```
+
+It does not install a git hook. To feed on each commit, install one yourself:
+
+```sh
+fatfish feed-git hook install ~/src/widgets
+fatfish feed-git hook status ~/src/widgets
+```
+
+`status` prints `installed`, `absent`, or `foreign`. If the repo already has a post-commit hook, install leaves it alone. `fatfish feed-git hook install --chain ~/src/widgets` runs that hook, then fatfish. The fatfish hook runs in the background, logs errors, and does not fail the commit. `uninstall` removes only the fatfish hook. A `core.hooksPath` setting is honored.
+
+`scripts/feed-git.sh` feeds the current repo. It calls `fatfish feed-git`.
 
 ### The fatfish window (macOS)
 

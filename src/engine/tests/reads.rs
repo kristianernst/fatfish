@@ -124,6 +124,9 @@ fn sources(health: &Health) -> Vec<Row<'_>> {
         State::Live => "live",
         State::Idle => "idle",
         State::Failed => "failed",
+        State::Enabled => "enabled",
+        State::Paused => "paused",
+        State::Off => "off",
     };
     health
         .sources
@@ -177,6 +180,7 @@ fn status_healthy() {
         [
             (Feeder::Git, "live", 3, Some("2026-10-08T12:56:00Z"), None),
             (Feeder::Note, "live", 0, Some("2026-10-08T12:00:00Z"), None),
+            (Feeder::Window, "enabled", 0, None, None),
         ]
     );
     assert_eq!(health.upgrade_marker, None);
@@ -246,6 +250,7 @@ fn status_gap_with_and_without_a_feeder() {
                     failed
                 ),
                 (Feeder::Note, "live", 0, Some("2026-10-08T06:50:00Z"), None),
+                (Feeder::Window, "enabled", 0, None, None),
             ]
         );
         // A commit from the gap's feeder after it (any feeder, when it names none) closes it:
@@ -456,7 +461,8 @@ fn context_on_an_empty_journal_and_out_of_range_budgets() {
 /// BRA-188 status-empty: set up, nothing stored. A stuck upgrade marker is surfaced.
 #[test]
 fn status_first_run_and_a_stuck_marker() {
-    let (home, engine) = home_at("2026-10-08T13:00:00Z");
+    let home = Home::at(unix_ns("2026-10-08T13:00:00Z"));
+    let engine = home.created();
     let health = engine.status().unwrap();
     assert!(matches!(health.continuity, Continuity::FirstRun));
     assert_eq!(sources(&health), []);
@@ -788,6 +794,80 @@ fn status_names_a_gap_from_an_unknown_feeder() {
     assert_eq!(error.feeder.as_deref(), Some("cron"));
 }
 
+/// A short closer match outranks a newer, diluted mention. Newest-first would flip this.
+#[test]
+fn search_and_context_rank_the_closer_match_first() {
+    let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
+    ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("zephyr"));
+    let diluted = format!("zephyr {}", "alpha ".repeat(40));
+    ingest_at(&home, &mut engine, "2026-10-08T08:00:00Z", &note(&diluted));
+    let hits = engine.search("zephyr", &Query::default()).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].snippet, "zephyr");
+    assert!(hits[1].snippet.starts_with("zephyr alpha"));
+    let brief = engine.context("zephyr", &brief(None, 800)).unwrap();
+    let bullets: Vec<_> = brief
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert!(
+        bullets[0].ends_with("zephyr") && bullets[1].contains("alpha"),
+        "{brief}"
+    );
+}
+
+/// `sqlit` matches sqlite. Quotes and FTS operators stay text. Punctuation matches nothing.
+#[test]
+fn prefix_matches_without_letting_the_query_inject_operators() {
+    let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
+    ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("sqlite"));
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T07:00:00Z",
+        &note("hello sqlite"),
+    );
+    let snippets = |engine: &Engine, terms: &str| {
+        engine
+            .search(terms, &Query::default())
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.snippet)
+            .collect::<Vec<_>>()
+    };
+    let found = snippets(&engine, "sqlit");
+    assert_eq!(
+        found.first().map(String::as_str),
+        Some("sqlite"),
+        "{found:?}"
+    );
+    assert!(found.iter().any(|s| s == "hello sqlite"), "{found:?}");
+    assert!(snippets(&engine, "sqlitt").is_empty());
+    assert_eq!(snippets(&engine, "hello sqlit"), ["hello sqlite"]);
+    let briefed = engine.context("sqlit", &brief(None, 800)).unwrap();
+    assert!(
+        briefed.contains("sqlite") && !briefed.contains("Nothing"),
+        "{briefed}"
+    );
+    assert!(snippets(&engine, r#"sqlite"OR"secret"#).is_empty());
+    assert!(snippets(&engine, "body:sqlite").is_empty());
+    assert!(snippets(&engine, "sqlite NEAR hello").is_empty());
+    assert!(
+        snippets(&engine, "^sqlite")
+            .iter()
+            .any(|s| s == "hello sqlite")
+    );
+    for terms in ["...", "!!!", "\"", "*", "()", "^^^"] {
+        assert!(snippets(&engine, terms).is_empty(), "{terms}");
+        let briefed = engine.context(terms, &brief(None, 800)).unwrap();
+        assert!(briefed.contains("Nothing relevant"), "{terms}: {briefed}");
+    }
+    match engine.search("", &Query::default()) {
+        Err(error) => assert_eq!(error.code, "usage"),
+        Ok(_) => panic!("empty search should be usage"),
+    }
+}
+
 /// Items tied on bm25 go newest first (George, 2026-10-08).
 #[test]
 fn context_ties_go_newest_first() {
@@ -805,6 +885,9 @@ fn context_ties_go_newest_first() {
         at("alpha six") < at("alpha two") && at("alpha two") < at("alpha one"),
         "{brief}"
     );
+    let hits = engine.search("alpha", &Query::default()).unwrap();
+    let snippets: Vec<_> = hits.iter().map(|hit| hit.snippet.as_str()).collect();
+    assert_eq!(snippets, ["alpha six", "alpha two", "alpha one"]);
 }
 
 /// BRA-242 (a): after a git backfill, continuous-since is the oldest backfilled commit and
@@ -835,7 +918,11 @@ fn status_after_a_git_backfill_uses_commit_times() {
     assert_eq!(since, "2026-09-20T08:00:00Z");
     assert_eq!(
         sources(&health),
-        [(Feeder::Git, "live", 1, Some("2026-10-07T18:15:00Z"), None),]
+        [
+            (Feeder::Git, "live", 1, Some("2026-10-07T18:15:00Z"), None),
+            (Feeder::Note, "enabled", 0, None, None),
+            (Feeder::Window, "enabled", 0, None, None),
+        ]
     );
 }
 
@@ -865,7 +952,11 @@ fn a_note_with_captured_is_refused_and_status_is_unchanged() {
     assert_eq!(sources(&after), sources(&before));
     assert_eq!(
         sources(&after),
-        [(Feeder::Note, "live", 0, Some("2026-10-08T07:00:00Z"), None),]
+        [
+            (Feeder::Git, "enabled", 0, None, None),
+            (Feeder::Note, "live", 0, Some("2026-10-08T07:00:00Z"), None),
+            (Feeder::Window, "enabled", 0, None, None),
+        ]
     );
     assert_eq!(results, [Status::Rejected(Reject::from("unknown_field"))]);
 }
