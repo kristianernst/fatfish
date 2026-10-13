@@ -788,6 +788,28 @@ fn status_names_a_gap_from_an_unknown_feeder() {
     assert_eq!(error.feeder.as_deref(), Some("cron"));
 }
 
+/// A short closer match outranks a newer, diluted mention. Newest-first would flip this.
+#[test]
+fn search_and_context_rank_the_closer_match_first() {
+    let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
+    ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("zephyr"));
+    let diluted = format!("zephyr {}", "alpha ".repeat(40));
+    ingest_at(&home, &mut engine, "2026-10-08T08:00:00Z", &note(&diluted));
+    let hits = engine.search("zephyr", &Query::default()).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].snippet, "zephyr");
+    assert!(hits[1].snippet.starts_with("zephyr alpha"));
+    let brief = engine.context("zephyr", &brief(None, 800)).unwrap();
+    let bullets: Vec<_> = brief
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert!(
+        bullets[0].ends_with("zephyr") && bullets[1].contains("alpha"),
+        "{brief}"
+    );
+}
+
 /// Items tied on bm25 go newest first (George, 2026-10-08).
 #[test]
 fn context_ties_go_newest_first() {
@@ -805,6 +827,9 @@ fn context_ties_go_newest_first() {
         at("alpha six") < at("alpha two") && at("alpha two") < at("alpha one"),
         "{brief}"
     );
+    let hits = engine.search("alpha", &Query::default()).unwrap();
+    let snippets: Vec<_> = hits.iter().map(|hit| hit.snippet.as_str()).collect();
+    assert_eq!(snippets, ["alpha six", "alpha two", "alpha one"]);
 }
 
 /// BRA-242 (a): after a git backfill, continuous-since is the oldest backfilled commit and

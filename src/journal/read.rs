@@ -612,20 +612,23 @@ const RECENT_LEGACY_SQL: &str = concat!(
 // CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive, every other
 // table is a keyed lookup, and the feeder filter's json_each is the only other scan. The
 // planner's own order scanned the workspace first. Plans pinned by journal::tests::plans.
-// ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders, ?6 limit.
-pub(super) const SEARCH_SQL: &str = concat!(
-    "SELECT DISTINCT o.envelope_json,o.device_sequence FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
-    filter!(),
-    " ORDER BY o.device_sequence DESC LIMIT ?6"
-);
-// The search join, with the terms ORed: FTS matches drive (BRA-193: the planner's own order
-// was quadratic), ranked by bm25, then newest, then id. Plan pinned by journal::tests::plans.
-// ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders.
-pub(super) const CONTEXT_SQL: &str = concat!(
-    "SELECT o.envelope_json FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
-    filter!(),
-    " ORDER BY bm25(text_search),o.device_sequence DESC,o.observation_id LIMIT 101"
-);
+// One text payload per observation, so the join does not repeat a row.
+// Rank: best bm25 (SQLite's score is lower for a closer match), then newest, then id.
+// ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders. Search passes the limit as ?6.
+macro_rules! ranked_match {
+    ($limit:literal) => {
+        concat!(
+            "SELECT o.envelope_json FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
+            filter!(),
+            " ORDER BY bm25(text_search),o.device_sequence DESC,o.observation_id LIMIT ",
+            $limit
+        )
+    };
+}
+// Search ANDs its terms.
+pub(super) const SEARCH_SQL: &str = ranked_match!("?6");
+// Context ORs its terms (BRA-193: the planner's own order was quadratic).
+pub(super) const CONTEXT_SQL: &str = ranked_match!("101");
 /// What `context` uses of the 101 rows it reads; the 101st only says there are more.
 const CONTEXT_ROWS: i64 = 100;
 // observations_by_source_locator covers locator, wall_start_utc and observation_id.

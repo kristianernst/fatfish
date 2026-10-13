@@ -1073,6 +1073,41 @@ fn queued_revocation_cannot_be_reaccepted_under_the_same_id() {
     assert!(j.commit_accepted(&id, &allow).is_none());
 }
 
+/// Equal bm25 and equal device sequence: observation id, ascending, for search and context.
+#[test]
+fn equal_rank_breaks_by_observation_id() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let marker = "ranktie";
+    let first = submitted(&j, marker, "personal", DATE, false);
+    register(&mut j, &first);
+    for _ in 0..6 {
+        let row = submitted(&j, marker, "personal", DATE, false);
+        commit(&mut j, row);
+    }
+    j.db.execute(
+        "UPDATE observations SET device_id=observation_id, device_sequence=1, envelope_json=json_set(envelope_json,'$.device_id',observation_id,'$.device_sequence','1')",
+        &[],
+    )
+    .unwrap();
+    let ids = |rows: Vec<Record>| {
+        rows.into_iter()
+            .map(|row| row.envelope["observation_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let searched = ids(j.search(&workspace(), marker, 10).unwrap());
+    let (context, more) = j
+        .context(&workspace(), Some(marker), &Filter::default())
+        .unwrap();
+    let briefed = ids(context);
+    assert_eq!(searched.len(), 6);
+    assert!(!more);
+    let mut sorted = searched.clone();
+    sorted.sort();
+    assert_eq!(searched, sorted);
+    assert_eq!(briefed, sorted);
+}
+
 thread_local! {
     static INHERITED_WRITER_LOCK: std::cell::RefCell<Option<Option<File>>> =
         const { std::cell::RefCell::new(None) };

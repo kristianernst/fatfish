@@ -505,7 +505,7 @@ impl Engine {
 pub trait Reads {
     fn journal(&self) -> &Journal;
 
-    /// Items matching every term, newest first.
+    /// Items matching every term, best bm25 first (ties newest, then by id).
     fn search(&self, terms: &str, query: &Query) -> Result<Vec<Hit>, Error> {
         let filter = filter(self.journal(), query)?;
         let journal = self.journal();
