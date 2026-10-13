@@ -1,12 +1,16 @@
 /* The live fatfish window (native/App.swift): a timeline over the installed fatfish CLI.
-   Browse groups items into fixed 15-minute ranges; selecting one moves the timeline to the left
-   rail and opens the range's items in full. Cmd-K opens a palette of commands and journal matches. */
+   Browse is one full-width list of fixed 15-minute ranges, filtered by kind; opening one moves the
+   timeline to the left rail and shows the range's items in full. Cmd-K opens a palette of commands
+   and journal matches. */
 const cli = message => window.webkit.messageHandlers.fatfish.postMessage(message);
 const jsonLines = out => out.split("\n").filter(Boolean).map(l => JSON.parse(l));
 const errLines = r => r.err.replace(/\n$/, "").split("\n");
 const RANGE_MS = 15 * 60 * 1000;
 const KINDS = { git: "Commit", note: "Note", window: "Window capture" };
 const GLYPHS = { git: "git", note: "notes", window: "archive" };
+// The type hint on a row and the filter chips: what kind of thing each source stores.
+const TYPES = { note: ["Text", "notes"], git: ["Log", "terminal"], window: ["Image", "archive"] };
+const FILTERS = [["all", "All"], ["note", "Text"], ["git", "Logs"], ["window", "Images"]];
 
 const hhmm = d => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const count = n => `${n} item${n === 1 ? "" : "s"}`;
@@ -96,10 +100,13 @@ function timeline(all, compact) {
         if (range.start === selected) b.setAttribute("aria-current", "true");
         b.append(node("span", "tl-time", hhmm(new Date(range.start))), icons);
         if (!compact) {
-            const more = names.length > 2 ? ` +${names.length - 2}` : "";
-            b.append(wrap(node("span", "tl-text"),
-                node("span", "tl-title", lines(range.items[0])[0] || KINDS[range.items[0].feeder]),
-                node("span", "tl-detail", `${names.slice(0, 2).join(", ")}${more} · ${count(range.items.length)}`)));
+            const types = [...new Set(range.items.map(i => i.feeder))].filter(f => TYPES[f]);
+            b.title = `${names.join(", ")} · ${count(range.items.length)}`;
+            b.append(node("span", "tl-title", lines(range.items[0])[0] || KINDS[range.items[0].feeder]),
+                wrap(node("span", "tl-end"),
+                    wrap(node("span", "tl-hint"), node("kbd", "app-kbd", "Space"), node("span", "tl-hint-word", "to preview ·"), node("kbd", "app-kbd", "Enter"), node("span", "tl-hint-word", "to open")),
+                    wrap(node("span", "tl-types"), ...types.map(f => wrap(node("span", "tl-type"), img(TYPES[f][1]), node("span", "tl-type-label", TYPES[f][0])))),
+                    node("span", "tl-count", String(range.items.length))));
         }
         b.addEventListener("click", () => openRange(range.start));
         group.append(b);
@@ -188,27 +195,38 @@ function field(icon, placeholder, onEnter) {
 }
 
 function journalRow(st) {
-    if (st.continuity === "healthy") {
-        return [row({ icon: "folder", title: "Journal", detail: `Continuous since ${clock(st.continuous_since)}`, meta: "Healthy", live: true })];
-    }
-    if (st.continuity === "gap") {
-        return [row({ icon: "folder", title: "Journal", detail: `Gap since ${clock(st.gap.since)}`, meta: "Gap", gap: true })];
-    }
-    return [];
+    if (st.continuity === "healthy") return [{ title: "Journal", detail: `Continuous since ${clock(st.continuous_since)}` }];
+    if (st.continuity === "gap") return [{ title: "Journal", detail: `Gap since ${clock(st.gap.since)}` }];
+    return [{ title: "Journal", detail: CAPTURE_OFF }];
 }
 
-function sources(st) {
-    return panel(label("Sources"), ...st.sources.map(s => row(sourceRow(s, st.generated_at))));
+// The toolbar pill says whether fatfish is capturing; its tooltip carries the journal and source lines.
+function statusPill() {
+    const st = state?.status;
+    const live = st?.sources.filter(s => s.state === "live").length || 0;
+    const on = !!st?.capture_enabled && live > 0 && !st.paused && st.continuity !== "gap";
+    const text = !state ? "" : !st ? "Status unavailable" : st.paused ? "Paused" : st.continuity === "gap" ? "Gap"
+        : on ? `Capturing · ${live} source${live === 1 ? "" : "s"}` : "Capture is off";
+    const el = node("span", `app-status${on ? " is-live" : ""}`, text);
+    el.title = !st ? (state?.statusErr || []).join("\n")
+        : [...journalRow(st).map(r => `${r.title}: ${r.detail}`), ...st.sources.map(s => `${s.label}: ${sourceRow(s, st.generated_at).meta || "Failed"}`)].join("\n");
+    el.hidden = !text;
+    return el;
 }
 
-function side() {
-    const st = state.status;
-    const kids = [panel(...(st ? st.continuity ? journalRow(st) : [label("Journal", CAPTURE_OFF)]
-        : state.statusErr.map(l => node("p", "app-notice", l))), note, notice)];
-    if (st?.sources.length) kids.push(sources(st));
-    // Status rows say what is true; they are not controls.
-    for (const r of kids.flatMap(k => [...k.querySelectorAll(".row")])) r.tabIndex = -1;
-    return kids;
+function chips(items) {
+    const el = node("div", "tl-chips");
+    el.setAttribute("role", "toolbar");
+    el.setAttribute("aria-label", "Show");
+    for (const [k, name] of FILTERS) {
+        const n = k === "all" ? items.length : items.filter(i => i.feeder === k).length;
+        const b = button(`tl-chip${filter === k ? " is-on" : ""}`);
+        b.setAttribute("aria-pressed", String(filter === k));
+        b.append(...(k === "all" ? [] : [img(TYPES[k][1])]), name, node("span", "tl-chip-n", String(n)));
+        b.addEventListener("click", () => { filter = k; scrolled.timeline = 0; draw(); });
+        el.append(b);
+    }
+    return el;
 }
 
 // Where you are: the timeline (or the matches) in Browse, the range in Context.
@@ -217,12 +235,11 @@ function heading(range, all) {
         const date = new Date(range.start).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
         return [back, node("h1", "app-title is-time", rangeLabel(range)), node("p", "app-caption", `${date} · ${count(range.items.length)}`)];
     }
-    const n = state?.items.length;
-    const caption = !n ? "" : query ? count(n) : `${count(n)} since ${clock(all.at(-1).start)}`;
-    return [node("h1", "app-title", query ? `Matches for “${query}”` : "Timeline"), ...(caption ? [node("p", "app-caption", caption)] : [])];
+    return query ? [node("h1", "app-title", `Matches for “${query}”`), node("p", "app-caption", count(state?.items.length || 0))] : [];
 }
 
 let query = "";
+let filter = "all";
 let selected = null;
 let target = null;
 let state = null;
@@ -240,25 +257,32 @@ clear.append(img("close"));
 clear.addEventListener("click", () => setQuery(""));
 search.append(node("kbd", "app-kbd", "/"), clear);
 const note = field("notes", "Write a note and press Return", addNote);
-const palButton = Object.assign(button("app-kbd-button", "⌘K"), { ariaLabel: "Open the command palette" });
+const noteBar = wrap(node("div", "app-note-bar"), note, notice);
+noteBar.hidden = true;
+const plus = Object.assign(button("app-plus"), { ariaLabel: "New note" });
+plus.append(img("plus"));
+plus.addEventListener("click", newNote);
 // The fish turns and winks once per hover, finishing its turn even if the pointer leaves (app.css).
 const mark = node("span", "app-mark");
 mark.setAttribute("role", "img");
 mark.setAttribute("aria-label", "fatfish");
 mark.addEventListener("mouseenter", () => mark.classList.add("is-turning"));
 mark.addEventListener("animationend", () => mark.classList.remove("is-turning"));
-const bar = wrap(node("div", "app-top"), mark, where, search, palButton);
+let pill = node("span");
+const bar = wrap(node("div", "app-top"), mark, where, pill, search, plus);
 
 function draw() {
     for (const el of document.querySelectorAll("[data-col]")) scrolled[el.dataset.col] = el.scrollTop;
     const focused = document.activeElement;
-    const all = ranges(state?.items || []);
+    const items = state?.items || [];
+    const all = ranges(filter === "all" ? items : items.filter(i => i.feeder === filter));
     const range = all.find(r => r.start === selected);
     if (!range) selected = target = null;
     where.replaceChildren(...heading(range, all));
+    pill.replaceWith(pill = statusPill());
     const columns = range ? [column("rail", "tl-rail", null, timeline(all, true)), ...context(range)] : [
-        column("timeline", "tl-col", null, !state ? loading() : all.length ? timeline(all, false) : empty()),
-        column("side", "side-col", null, ...(state ? side() : [])),
+        column("timeline", "tl-col", wrap(node("div", "tl-head"), noteBar, ...(state && items.length ? [chips(items)] : [])),
+            !state ? loading() : all.length ? timeline(all, false) : empty()),
     ];
     const frame = app("live", columns, null, bar);
     frame.classList.add("is-live");
@@ -347,6 +371,17 @@ async function refresh() {
     if (range) fill(range);
 }
 
+// + shows the note field over the timeline; Escape in it, or saving, puts it away.
+async function newNote() {
+    if (selected !== null) await home();
+    noteBar.hidden = false;
+    note.querySelector("input").focus();
+}
+
+note.querySelector("input").addEventListener("keydown", e => {
+    if (e.key === "Escape") { noteBar.hidden = true; plus.focus(); }
+});
+
 // Piped, ingest reports a rejection as a JSON code on stdout; a store it can't open says why on stderr.
 async function addNote(input) {
     if (!input.value.trim()) return;
@@ -355,6 +390,7 @@ async function addNote(input) {
     if (line?.status === "ok") {
         input.value = "";
         notice.textContent = "Saved";
+        noteBar.hidden = true;
         setQuery("");
     } else {
         notice.textContent = `Not saved: ${line?.code === "secret_detected" ? "it looks like a secret" : line?.code || errLines(r)[0]}`;
@@ -374,10 +410,9 @@ const palette = wrap(node("div", "pal-layer"), palScrim, wrap(node("div", "panel
     wrap(node("p", "pal-foot"), ...hint("↑↓", "Move"), ...hint("↵", "Open"), ...hint("esc", "Close"))));
 palette.hidden = true;
 palScrim.addEventListener("click", closePalette);
-palButton.addEventListener("click", openPalette);
 let palFound = [], palQ = "", palOpts = [], palActive = 0, palSeq = 0, palFrom = null;
 const COMMANDS = [
-    { icon: "notes", title: "New note", run: async () => { if (selected !== null) await home(); note.querySelector("input").focus(); } },
+    { icon: "notes", title: "New note", run: newNote },
     { icon: "calendar", title: "Go to latest", run: latest },
     { icon: "refresh", title: "Refresh", run: refresh },
     { icon: "close", title: "Clear search", run: () => setQuery(""), when: () => query },
@@ -480,6 +515,16 @@ searchInput.addEventListener("keydown", e => {
     else searchInput.value = "";
 });
 
+// Up and down move between rows. Space is held for the bucket preview (BRA-282 PR 3), so for now
+// it does nothing rather than open the range; Enter and click open it.
+function rowKey(e) {
+    if (e.key === " ") return e.preventDefault();
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const rows = [...document.querySelectorAll(".tl:not(.is-rail) .tl-range")];
+    rows[rows.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
+}
+
 fixtures({}).then(() => {
     document.body.append(palette);
     window.addEventListener("focus", refresh);
@@ -494,6 +539,7 @@ fixtures({}).then(() => {
             e.preventDefault();
             searchInput.focus();
         } else if (e.key === "Escape" && selected !== null) home();
+        else if (e.target.classList?.contains("tl-range") && !e.target.closest(".is-rail")) rowKey(e);
     });
     draw();
     refresh();

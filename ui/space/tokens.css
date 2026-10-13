@@ -1,5 +1,5 @@
 :root {
-    /* Dark values only: light mode is defined in Figma only for now, and Light text/tertiary on Light bg/canvas fails AA at 3.17:1. */
+    /* Dark values only: light mode is defined in Figma only for now, and Light text/tertiary on Light bg/canvas fails AA at 3.17:1. Dark text/tertiary is #858585 (BRA-282): 5.08:1 on bg/elevated, 4.72:1 on bg/panel. */
     --color-bg-canvas: #080808;
     --color-bg-panel: #1a1a1a;
     --color-bg-elevated: #121212;
@@ -11,7 +11,7 @@
     --color-border-input: #6b6b6b;
     --color-text-primary: #e8e8e8;
     --color-text-secondary: #8a8a8a;
-    --color-text-tertiary: #6b6b6b;
+    --color-text-tertiary: #858585;
     --color-text-inverse: #080808;
     --color-icon-default: #b0b0b0;
     --color-icon-muted: #6b6b6b;
