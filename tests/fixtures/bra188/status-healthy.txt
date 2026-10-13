@@ -9,15 +9,3 @@ Git                                                         Live
   3 repos
 Notes                                                       Live
   This machine
-Window captures
-  Not connected
-
-Not set up
-Shell
-  Parked
-Agent transcripts
-  Parked
-Editor extension
-  Not installed
-Browser extension
-  Not installed

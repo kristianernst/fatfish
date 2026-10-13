@@ -143,8 +143,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 .app-back:focus-visible,
 .app-kbd-button:focus-visible,
 .tl-range:focus-visible,
-.cx-row:focus-visible,
-.side-more summary:focus-visible {
+.cx-row:focus-visible {
     outline: none;
     box-shadow: inset 0 0 0 2px var(--color-accent-control);
 }
@@ -286,8 +285,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 }
 
 .col-label,
-.side-col .section-label-label,
-.side-more summary {
+.side-col .section-label-label {
     margin: 0;
     color: var(--color-text-secondary);
     font-size: var(--label-size);
@@ -634,41 +632,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 
 .side-col .app-notice {
     padding: var(--space-2) var(--space-3) var(--space-1);
-}
-
-.side-more summary {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    margin-top: var(--space-1);
-    padding: 6px var(--space-2);
-    border-radius: var(--radius-widget);
-    list-style: none;
-    cursor: default;
-}
-
-.side-more summary::-webkit-details-marker {
-    display: none;
-}
-
-.side-more summary:hover {
-    color: var(--color-text-primary);
-}
-
-.side-count {
-    margin-left: auto;
-    font-weight: 400;
-    font-variant-numeric: tabular-nums;
-}
-
-.side-more summary img {
-    width: 16px;
-    height: 16px;
-    transition: transform 160ms var(--ease-out);
-}
-
-.side-more[open] summary img {
-    transform: rotate(90deg);
 }
 
 .side-foot {

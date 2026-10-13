@@ -91,7 +91,7 @@
     <script>
         const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "not-initialized", "journal-missing", "journal-symlink", "broken-key"];
         const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        const ICONS = { git: "git", note: "notes", shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
+        const ICONS = { git: "git", note: "notes", window: "archive" };
         // BRA-183 v1.2 status contract, broken and not-set-up text. The lines with a status golden are
         // read from fixtures/ before any panel renders, as are STORED and CAPTURE_OFF.
         let STORED, CAPTURE_OFF;
@@ -139,9 +139,7 @@
             const r = { icon: ICONS[s.id], title: s.label };
             if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
             if (s.state === "idle") return { ...r, detail: s.detail, meta: `Idle, last event ${when(s.last_event_at, now)}` };
-            if (s.state === "failed") return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
-            if (s.state === "not_connected") return { ...r, detail: "Not connected", chevron: true };
-            return { ...r, detail: s.state === "parked" ? "Parked" : "Not installed", muted: true };
+            return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
         }
 
         function journalRow(st) {
@@ -156,17 +154,15 @@
 
         function panels(st) {
             if (st.ok === false) return [header("fatfish", Object.hasOwn(ERRORS, st.code) ? ERRORS[st.code] : [st.code], true, true)];
-            const rows = st.sources.map(s => sourceRow(s, st.generated_at));
-            const sources = rows.filter(r => !r.muted).map(row).join("");
-            const notSetUp = label("Not set up") + rows.filter(r => r.muted).map(row).join("");
+            const sources = st.sources.map(s => row(sourceRow(s, st.generated_at))).join("");
             if (st.continuity === null) {
                 return [header("fatfish", [STORED, CAPTURE_OFF], true)
-                    + label("Recent sessions") + row(NOTHING_YET) + label("Sources") + sources + notSetUp];
+                    + label("Recent sessions") + row(NOTHING_YET) + (sources && label("Sources") + sources)];
             }
             const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, st.generated_at))).join("");
             const overview = header("fatfish", [STORED], true) + row(journalRow(st)) + failed + label("Recent sessions") + RECENT.map(row).join("");
             if (st.continuity === "gap") return [overview];
-            return [overview, header("Sources", ["Pluggable, and kept on this machine"], false) + sources + notSetUp];
+            return [overview, header("Sources", ["Pluggable, and kept on this machine"], false) + sources];
         }
 
         // A fixture that won't load or parse says "read"; one that parses but throws in panels() says "render".

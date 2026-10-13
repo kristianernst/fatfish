@@ -1122,7 +1122,7 @@ fn a_window_capture_round_trips() {
         (0, Some("ok"))
     );
     let status = &home.run(&["status"], "", false).json()[0];
-    let window = &status["sources"][2];
+    let window = &status["sources"][1];
     assert_eq!(
         (window["id"].as_str(), window["state"].as_str()),
         (Some("window"), Some("live"))
@@ -1349,7 +1349,7 @@ fn status_goldens() {
         (
             piped.code,
             &json["continuity"],
-            &json["sources"][1]["state"],
+            &json["sources"][0]["state"],
             &json["capture_enabled"]
         ),
         (

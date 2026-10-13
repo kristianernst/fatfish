@@ -18,8 +18,6 @@ pub enum State {
     Idle,
     /// An open gap record names this feeder.
     Failed,
-    /// No retained item.
-    NotConnected,
 }
 
 pub struct Source {
@@ -51,8 +49,8 @@ pub enum Continuity {
 pub struct Health {
     pub generated_at: String,
     pub continuity: Continuity,
-    /// Git, then note.
-    pub sources: [Source; 3],
+    /// Git, note, window: only those with a retained item or an open gap.
+    pub sources: Vec<Source>,
     /// An upgrade marker that outlived a successful open (`upgrade_marker_stuck` in
     /// `Journal::inspect`).
     pub upgrade_marker: Option<PathBuf>,
@@ -86,21 +84,21 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
         }
     }
     let failed_at = |f: Feeder| open.iter().find(|(_, of, _)| *of == Some(f)).map(|o| o.0);
-    let sources = last.iter().map(|&(feeder, at, locators)| {
+    let sources = last.iter().filter_map(|&(feeder, at, locators)| {
         let failed = failed_at(feeder);
         let state = match (failed, at) {
             (Some(_), _) => State::Failed,
-            (None, None) => State::NotConnected,
+            (None, None) => return None,
             (None, Some(at)) if now - at <= LIVE => State::Live,
             (None, Some(_)) => State::Idle,
         };
-        Source {
+        Some(Source {
             feeder,
             state,
             locators,
             last_event_at: at.map(format),
             failed_at: failed.map(format),
-        }
+        })
     });
     let sources: Vec<Source> = sources.collect();
     let continuity = match (open.first(), newest) {
@@ -122,7 +120,6 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
             },
         },
     };
-    let sources = <[Source; 3]>::try_from(sources).map_err(|_| Error::of("internal"))?;
     Ok(Health {
         generated_at: format(now),
         continuity,

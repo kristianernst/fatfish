@@ -241,8 +241,9 @@ const STATUS: &str = "\
 Usage: fatfish status [--json]
 
 Show whether capture is healthy: the journal, any gap,
-and each source. Prints text on a terminal, and one
-JSON line when piped or with --json.
+and each source that has stored an item or has an
+open gap. Prints text on a terminal, and one JSON line
+when piped or with --json.
 
 Exit codes
   0  Healthy, or set up with nothing captured yet

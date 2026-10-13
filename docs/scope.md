@@ -1,0 +1,32 @@
+# Scope
+
+What fatfish does on main today, what it doesn't do yet, and where it runs.
+
+## What fatfish does now
+
+- Keeps one journal per machine, encrypted with a key that `fatfish init` creates. Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.
+- Stores three kinds of item, each only when you or an agent asks:
+  - Git commits: run `sh <fatfish clone>/scripts/feed-git.sh` inside a repo to send its commits from the last 30 days. Run it again to add new ones.
+  - Notes: `fatfish ingest --feeder note --text "..."`, from you or from an agent.
+  - Window captures (macOS): the fatfish menu bar app stores the front window's title and text, up to 30 KB, when you press Control-Option-Command-F or choose Capture front window. Browsers, terminals, editors, document, chat and agent apps, Mail, Finder and Figma each have their own rule for what is kept. Password fields are skipped.
+- Serves it back: `fatfish recent`, `search`, `show --id` and `context`. `fatfish context` prints a short markdown brief for an agent. What you hand an agent with `fatfish context` goes wherever that agent sends it.
+- Reports health: `fatfish status` shows whether the journal is continuous or has a gap, and lists the sources that have stored something or have an open gap.
+- Deletes for good: `fatfish forget`, by item, by feeder or everything, with a dry run first.
+- Ships an agent skill (`plugins/fatfish`) for Claude Code, Codex and other agents.
+
+## What it doesn't do yet
+
+- No background or continuous capture. Nothing is recorded unless you or an agent asks.
+- Git commits aren't fed automatically. You run `feed-git.sh` in each repo.
+- No other sources: no shell history, agent transcripts, editor extension or browser extension.
+- No window capture on Linux.
+- The per-app capture rules are checked on synthetic accessibility trees, not yet on real dumps from each app.
+- No sync between machines, no sharing, no model and no MCP server.
+- No prebuilt download. You build fatfish from a clone with `sh scripts/install.sh`.
+
+## Platforms
+
+- Linux and macOS: the `fatfish` CLI. It builds with Rust 1.91.1 or newer (see the README for what else the build needs). Other operating systems aren't supported; the install script stops on them.
+- macOS 14 or newer: the fatfish menu bar app, built with the Xcode command line tools by `sh scripts/build-app.sh`. It needs Accessibility permission to capture windows. No Apple developer account is needed.
+
+The original M1 specification and milestone docs are kept, unchanged, in `docs/archive/`, `contracts/`, `acceptance/` and `spikes/`. They describe the plan at the time, not what main does now.

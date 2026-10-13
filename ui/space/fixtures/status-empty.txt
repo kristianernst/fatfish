@@ -1,21 +1,3 @@
 fatfish
 Stored on this machine, encrypted
 Capture is off until you connect a source
-
-Sources
-Git
-  Not connected
-Notes
-  Not connected
-Window captures
-  Not connected
-
-Not set up
-Shell
-  Parked
-Agent transcripts
-  Parked
-Editor extension
-  Not installed
-Browser extension
-  Not installed

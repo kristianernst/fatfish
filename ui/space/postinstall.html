@@ -273,13 +273,11 @@
             const lines = ["fatfish", STORED];
             if (st.continuity === "gap") lines.push("", ["Journal", "Gap"], `  ${gapDetail(st)}`);
             else lines.push(CAPTURE_OFF);
-            lines.push("", "Sources");
+            if (st.sources.length) lines.push("", "Sources");
             for (const s of st.sources) {
-                if (s.state === "parked" || s.state === "not_installed") continue;
                 const src = sourceRow(s, st.generated_at);
                 lines.push(s.state === "live" || s.state === "idle" ? [s.label, src.meta] : s.label, `  ${src.detail}`);
             }
-            lines.push("", ...NOT_SET_UP);
             return lines;
         }
 
@@ -311,9 +309,9 @@
             const emptyLine = f.empty.replace(/\n$/, "");
             const handoff = [brief[0], brief[2]];
             const notInit = linesOf(f.notInitTxt)[0];
-            // After one note: the status-healthy golden on Oct 9, with Git not connected as in status-empty.
+            // After one note: the status-healthy golden on Oct 9, without Git, which has nothing yet.
             const healthy = goldenLines(f.healthy.replace("since Oct 1,", "since Oct 9,"));
-            const after = [...healthy.slice(0, 7), ...STATUS_EMPTY.slice(5, 7), ...healthy.slice(9)];
+            const after = [...healthy.slice(0, 7), ...healthy.slice(9)];
             const installed = () => panel(header("Installed"),
                 row({ icon: "terminal", title: VERSION, detail: "~/.local/bin/fatfish" }),
                 row({ icon: "info", title: "fatfish --version", detail: VERSION }));

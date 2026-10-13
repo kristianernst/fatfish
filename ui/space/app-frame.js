@@ -1,7 +1,7 @@
 /* Shared fatfish app-frame helpers for the ui/space plates. Synthetic only. */
 // The CLI's own lines come from the goldens in fixtures/. fixtures() reads status-empty.txt for the
-// lines every plate shares (STORED, CAPTURE_OFF, the Not set up block), then a page's own files by key.
-let STORED, CAPTURE_OFF, STATUS_EMPTY, NOT_SET_UP;
+// lines every plate shares (STORED, CAPTURE_OFF), then a page's own files by key.
+let STORED, CAPTURE_OFF, STATUS_EMPTY;
 const textLines = s => s.replace(/\n$/, "").split("\n");
 // A golden's lines, with each 64-column status row as [label, state] so the state can be lit.
 const goldenLines = s => textLines(s).map(l => (m => m && l.length === 64 ? [m[1], m[2]] : l)(l.match(/^(.*\S) {2,}(\S+)$/)));
@@ -12,7 +12,6 @@ const fixture = name => fetch(`fixtures/${name}`).then(r => {
 const fixtures = names => Promise.all([fixture("status-empty.txt"), ...Object.values(names).map(fixture)]).then(([empty, ...texts]) => {
     STATUS_EMPTY = textLines(empty);
     [, STORED, CAPTURE_OFF] = STATUS_EMPTY;
-    NOT_SET_UP = STATUS_EMPTY.slice(STATUS_EMPTY.indexOf("", 4) + 1);
     return Object.fromEntries(Object.keys(names).map((k, i) => [k, texts[i]]));
 });
 const node = (tag, className = "", text = "") => Object.assign(document.createElement(tag), { className, textContent: text });
@@ -86,16 +85,6 @@ function detailPanel(...kids) {
     return wrap(node("section", "panel app-panel is-detail"), ...kids);
 }
 
-function parked() {
-    return [
-        label("Not set up"),
-        row({ icon: "terminal-muted", title: "Shell", detail: "Parked", disabled: true }),
-        row({ icon: "agent-muted", title: "Agent transcripts", detail: "Parked", disabled: true }),
-        row({ icon: "editor-muted", title: "Editor extension", detail: "Not installed", disabled: true }),
-        row({ icon: "browser-muted", title: "Browser extension", detail: "Not installed", disabled: true }),
-    ];
-}
-
 const RECENT_LIVE = [
     { icon: "git", title: "fatfish", detail: "42 events, git + note", meta: "4m", chevron: true },
     { icon: "notes", title: "site", detail: "3 notes", meta: "1h", chevron: true },
@@ -144,7 +133,7 @@ function overviewEmpty() {
 
 // Fixture times carry the local offset, so read the wall clock straight from the string (as status.html does).
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const SOURCE_ICONS = { git: "git", note: "notes", window: "archive",shell: "terminal-muted", transcript: "agent-muted", editor: "editor-muted", browser: "browser-muted" };
+const SOURCE_ICONS = { git: "git", note: "notes", window: "archive" };
 const sameDay = (t, now) => t.slice(0, 10) === now.slice(0, 10);
 const date = t => `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
 const when = (t, now) => sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
@@ -155,17 +144,15 @@ function sourceRow(s, now) {
     const r = { icon: SOURCE_ICONS[s.id], title: s.label };
     if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
     if (s.state === "idle") return { ...r, detail: s.detail, meta: `Idle, last event ${when(s.last_event_at, now)}` };
-    if (s.state === "failed") return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
-    if (s.state === "not_connected") return { ...r, detail: "Not connected", chevron: true };
-    return { ...r, detail: s.state === "parked" ? "Parked" : "Not installed", disabled: true };
+    return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
 }
 
 // With a status fixture the rows show what the data says (gap reads fixtures/status-gap.json).
 function sourcesPanel(kind, status) {
     const kids = [header("Sources", ["Pluggable, and kept on this machine"], false)];
-    if (status) {
+    if (status?.sources.length) {
         const rows = status.sources.map(s => sourceRow(s, status.generated_at));
-        return panel(...kids, ...rows.filter(r => !r.disabled).map(row), label("Not set up"), ...rows.filter(r => r.disabled).map(row));
+        return panel(...kids, ...rows.map(row));
     }
     if (kind === "gap") throw new Error('sourcesPanel("gap") reads its rows from fixtures/status-gap.json');
     if (kind === "live") {
@@ -179,12 +166,8 @@ function sourcesPanel(kind, status) {
             row({ icon: "notes", title: "Notes", detail: "This machine, 0 items", meta: "Idle" }),
         );
     } else {
-        kids.push(
-            row({ icon: "git", title: "Git", detail: "Not connected", chevron: true }),
-            row({ icon: "notes", title: "Notes", detail: "Not connected", chevron: true }),
-        );
+        kids.push(row({ icon: "git", title: "Connect git to start", detail: "See fatfish ingest --help", chevron: true }));
     }
-    kids.push(...parked());
     return panel(...kids);
 }
 

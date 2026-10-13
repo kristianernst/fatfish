@@ -430,7 +430,7 @@ fn feed_git_names_a_busy_journal_when_the_gap_is_not_recorded() {
     drop(_hold);
     let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
     assert!(status["gap"].is_null(), "{status}");
-    assert_eq!(status["sources"][0]["state"], "not_connected");
+    assert_eq!(status["sources"], serde_json::json!([]));
 }
 
 /// George P3-2 (BRA-242): Ctrl-C (INT) or a kill (TERM) while git log runs ends feed-git
@@ -750,7 +750,7 @@ fn feed_git_outside_a_repo_fails_and_stores_nothing() {
     assert!(!fed.status.success(), "{fed:?}");
     assert!(fed.stdout.is_empty(), "{fed:?}");
     let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
-    assert_eq!(status["sources"][0]["state"], "not_connected");
+    assert_eq!(status["sources"], serde_json::json!([]));
 }
 
 #[test]

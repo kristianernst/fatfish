@@ -124,7 +124,6 @@ fn sources(health: &Health) -> Vec<Row<'_>> {
         State::Live => "live",
         State::Idle => "idle",
         State::Failed => "failed",
-        State::NotConnected => "not_connected",
     };
     health
         .sources
@@ -178,7 +177,6 @@ fn status_healthy() {
         [
             (Feeder::Git, "live", 3, Some("2026-10-08T12:56:00Z"), None),
             (Feeder::Note, "live", 0, Some("2026-10-08T12:00:00Z"), None),
-            (Feeder::Window, "not_connected", 0, None, None),
         ]
     );
     assert_eq!(health.upgrade_marker, None);
@@ -248,7 +246,6 @@ fn status_gap_with_and_without_a_feeder() {
                     failed
                 ),
                 (Feeder::Note, "live", 0, Some("2026-10-08T06:50:00Z"), None),
-                (Feeder::Window, "not_connected", 0, None, None),
             ]
         );
         // A commit from the gap's feeder after it (any feeder, when it names none) closes it:
@@ -462,14 +459,7 @@ fn status_first_run_and_a_stuck_marker() {
     let (home, engine) = home_at("2026-10-08T13:00:00Z");
     let health = engine.status().unwrap();
     assert!(matches!(health.continuity, Continuity::FirstRun));
-    assert_eq!(
-        sources(&health),
-        [
-            (Feeder::Git, "not_connected", 0, None, None),
-            (Feeder::Note, "not_connected", 0, None, None),
-            (Feeder::Window, "not_connected", 0, None, None),
-        ]
-    );
+    assert_eq!(sources(&health), []);
     assert_eq!(health.upgrade_marker, None);
     // The file that is actually left is named.
     for name in ["journal.upgrade-pending", "journal.rekey-pending"] {
@@ -845,11 +835,7 @@ fn status_after_a_git_backfill_uses_commit_times() {
     assert_eq!(since, "2026-09-20T08:00:00Z");
     assert_eq!(
         sources(&health),
-        [
-            (Feeder::Git, "live", 1, Some("2026-10-07T18:15:00Z"), None),
-            (Feeder::Note, "not_connected", 0, None, None),
-            (Feeder::Window, "not_connected", 0, None, None),
-        ]
+        [(Feeder::Git, "live", 1, Some("2026-10-07T18:15:00Z"), None),]
     );
 }
 
@@ -879,11 +865,7 @@ fn a_note_with_captured_is_refused_and_status_is_unchanged() {
     assert_eq!(sources(&after), sources(&before));
     assert_eq!(
         sources(&after),
-        [
-            (Feeder::Git, "not_connected", 0, None, None),
-            (Feeder::Note, "live", 0, Some("2026-10-08T07:00:00Z"), None),
-            (Feeder::Window, "not_connected", 0, None, None),
-        ]
+        [(Feeder::Note, "live", 0, Some("2026-10-08T07:00:00Z"), None),]
     );
     assert_eq!(results, [Status::Rejected(Reject::from("unknown_field"))]);
 }
