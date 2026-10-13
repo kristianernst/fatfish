@@ -89,11 +89,10 @@ Usage: fatfish capture-window [--dry-run] [--grab]
 
 Store the focused X11 window on this machine.
 The window source is off until you turn it on for
-this journal. Run fatfish source enable window,
-and write on as one line in the journal file
-window-source. paused pauses the walker. Anything
-else leaves it off. Nothing is stored while it
-is off or paused.
+this journal. Run fatfish source enable window.
+fatfish source pause window pauses it. fatfish
+source disable window turns it off. Nothing is
+stored while it is off or paused.
 
 The walker reads the window. It does not turn
 accessibility on. If accessibility is off, it

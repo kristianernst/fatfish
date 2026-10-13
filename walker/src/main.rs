@@ -11,7 +11,7 @@ mod x11;
 #[cfg(target_os = "linux")]
 use std::io::{self, Write};
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
@@ -20,8 +20,6 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use serde::Serialize;
 
-#[cfg(target_os = "linux")]
-use rules::{Source, source_file, source_message};
 #[cfg(target_os = "linux")]
 use walk::tree;
 #[cfg(target_os = "linux")]
@@ -58,20 +56,13 @@ fn run() -> i32 {
 
 #[cfg(target_os = "linux")]
 fn linux() -> Result<i32, String> {
-    let mut home = None;
     let mut grab = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+    for arg in std::env::args().skip(1) {
         match arg.as_str() {
-            "--home" => {
-                home = Some(PathBuf::from(args.next().ok_or_else(|| {
-                    "--home needs a value, for example --home DIR".to_string()
-                })?));
-            }
             "--grab" => grab = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: fatfish-walker [--home DIR] [--grab]\n\n\
+                    "Usage: fatfish-walker [--grab]\n\n\
                      Print the focused window as JSON. fatfish capture-window runs this."
                 );
                 return Ok(0);
@@ -83,12 +74,8 @@ fn linux() -> Result<i32, String> {
             }
         }
     }
-    let journal = journal_dir(home.as_deref())?;
-    // Off or paused: no key grab, no focus read, no walk.
-    require(&journal)?;
     if grab {
         wait_for_chord()?;
-        require(&journal)?;
     }
     let addr = rules::session_bus_address()?;
     let focused = focus()?;
@@ -97,7 +84,6 @@ fn linux() -> Result<i32, String> {
     }
     let walked = zbus::block_on(tree(&addr, &focused))?;
     stall();
-    require(&journal)?;
     let exists = |id: &str| rules::desktop_file(id).is_some();
     let sandbox = rules::read_sandbox(focused.pid);
     let bundle = rules::bundle_id(
@@ -126,36 +112,10 @@ fn linux() -> Result<i32, String> {
     Ok(0)
 }
 
-#[cfg(target_os = "linux")]
-fn require(journal: &Path) -> Result<(), String> {
-    match source_file(journal) {
-        Source::On => Ok(()),
-        other => Err(source_message(other).into()),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn journal_dir(home: Option<&Path>) -> Result<PathBuf, String> {
-    let from_env = std::env::var_os("FATFISH_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    if let Some(home) = home.map(Path::to_path_buf).or(from_env) {
-        let home =
-            std::path::absolute(&home).map_err(|_| "The home path is not usable.".to_string())?;
-        return Ok(home.join("agents"));
-    }
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or_else(|| "No home directory on this machine.".to_string())?;
-    Ok(data.join("fatfish/agents"))
-}
-
 /// Debug-only test hook. `FATFISH_WALKER_STALL` names a file written after
 /// the walk; the process waits until `path.done` exists so the synthetic
-/// proof can pause consent before the second read. A release build ignores it.
+/// proof can pause the window source before fatfish ingests. A release
+/// build ignores it.
 #[cfg(all(target_os = "linux", debug_assertions))]
 fn stall() {
     let Ok(path) = std::env::var("FATFISH_WALKER_STALL") else {

@@ -124,7 +124,6 @@ wl="$target/debug/fatfish-walker"
 }
 
 "$ff" init --home "$tmp/ff" >/dev/null
-"$ff" source enable window --home "$tmp/ff" >/dev/null
 journal="$tmp/ff/agents"
 cat >"$XDG_DATA_HOME/applications/org.fatfish.Fixture.desktop" <<'EOF'
 [Desktop Entry]
@@ -144,18 +143,18 @@ fail() {
   exit 1
 }
 
-# Consent off, and a bus address that cannot be opened. The walker must
-# refuse before it touches the bus.
+# Off or paused: the CLI refuses before it starts the walker.
 off="$("$ff" capture-window --home "$tmp/ff" 2>"$tmp/off.err" || true)"
 [ -z "$off" ] || fail "consent off wrote stdout"
-grep -qx 'Window capture is off on this machine.' "$tmp/off.err" || fail "consent off message"
-printf 'paused\n' >"$journal/window-source"
+grep -qx 'window is off. Run fatfish source enable window' "$tmp/off.err" || fail "consent off message"
+"$ff" source enable window --home "$tmp/ff" >/dev/null
+"$ff" source pause window --home "$tmp/ff" >/dev/null
 DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-such-bus" \
   "$ff" capture-window --home "$tmp/ff" >/dev/null 2>"$tmp/paused.err" || true
-grep -qx 'Window capture is paused.' "$tmp/paused.err" || fail "paused message"
-printf 'on\n' >"$journal/window-source"
+grep -qx 'window is paused. Run fatfish source resume window' "$tmp/paused.err" || fail "paused message"
+"$ff" source resume window --home "$tmp/ff" >/dev/null
 DBUS_SESSION_BUS_ADDRESS="tcp:host=127.0.0.1,port=9" \
-  "$wl" --home "$tmp/ff" >/dev/null 2>"$tmp/tcp.err" || true
+  "$wl" >/dev/null 2>"$tmp/tcp.err" || true
 grep -qx 'Refusing a bus address that is not a local unix socket.' "$tmp/tcp.err" || fail "tcp bus was not refused"
 
 python="$PWD/tests/fixtures/linux-capture/window.py"
@@ -192,7 +191,7 @@ stop_gtk() {
 
 golden="$PWD/tests/fixtures/linux-capture"
 fixture content
-"$wl" --home "$tmp/ff" >"$tmp/gtk.walker.json" 2>"$tmp/gtk.walker.err" || {
+"$wl" >"$tmp/gtk.walker.json" 2>"$tmp/gtk.walker.err" || {
   cat "$tmp/gtk.walker.err" >&2
   fail "walker"
 }
@@ -234,7 +233,7 @@ stop_gtk
 
 # A fake key shape is rejected whole. The password canary is still absent.
 fixture secret
-"$wl" --home "$tmp/ff" >"$tmp/secret.walker.json"
+"$wl" >"$tmp/secret.walker.json"
 grep -q 'pw-canary-bra280-secret' "$tmp/secret.walker.json" && fail "password was read beside a key"
 grep -q 'AKIAIOSFODNN7EXAMPLE' "$tmp/secret.walker.json" || fail "key never reached the walker"
 "$ff" capture-window --home "$tmp/ff" >"$tmp/secret.stored.json" 2>"$tmp/secret.err" || true
@@ -243,10 +242,9 @@ grep -q 'secret_detected' "$tmp/secret.stored.json" || fail "secret_detected mis
 grep -q 'AKIAIOSFODNN7EXAMPLE' "$tmp/secret.stored.json" && fail "rejected capture echoed the key"
 stop_gtk
 
-# Pause after the walk, before the second consent read. Nothing is stored.
+# Pause the window source after the walk, before fatfish ingests.
 # FATFISH_WALKER_STALL is a debug-build test hook, not a user setting.
 before="$("$ff" recent --json --home "$tmp/ff" | wc -l)"
-printf 'on\n' >"$journal/window-source"
 rm -f "$tmp/stall" "$tmp/stall.done"
 fixture content
 FATFISH_WALKER_STALL="$tmp/stall" "$ff" capture-window --home "$tmp/ff" >"$tmp/pause.out" 2>"$tmp/pause.err" &
@@ -257,14 +255,15 @@ while [ ! -s "$tmp/stall" ]; do
   [ "$i" -lt 100 ] || fail "walker did not reach the consent re-read"
   sleep 0.1
 done
-printf 'paused\n' >"$journal/window-source"
+"$ff" source pause window --home "$tmp/ff" >/dev/null
 : >"$tmp/stall.done"
 wait "$pause_pid" || true
-grep -q 'Window capture is paused.' "$tmp/pause.err" || fail "pause during walk"
+grep -qx 'window is paused. Run fatfish source resume window' "$tmp/pause.err" || fail "pause during walk"
+[ ! -s "$tmp/pause.out" ] || fail "pause during walk wrote a capture"
 after="$("$ff" recent --json --home "$tmp/ff" | wc -l)"
 [ "$before" = "$after" ] || fail "pause during walk stored an item"
 stop_gtk
-printf 'on\n' >"$journal/window-source"
+"$ff" source resume window --home "$tmp/ff" >/dev/null
 
 # xterm has no accessibility tree. The capture is the title, not the screen.
 printf 'XTERM-SCREEN-CANARY\n' >"$tmp/screen.txt"
@@ -279,7 +278,7 @@ while [ -z "$xid" ]; do
   sleep 0.1
 done
 xprop -root -f _NET_ACTIVE_WINDOW 32c -set _NET_ACTIVE_WINDOW "$xid"
-"$wl" --home "$tmp/ff" >"$tmp/xterm.walker.json"
+"$wl" >"$tmp/xterm.walker.json"
 grep -q 'XTERM-SCREEN-CANARY' "$tmp/xterm.walker.json" && fail "xterm screen was scraped"
 "$ff" capture-window --dry-run --json --home "$tmp/ff" >"$tmp/xterm.dry-run.json"
 grep -q 'XTERM-SCREEN-CANARY' "$tmp/xterm.dry-run.json" && fail "xterm screen was stored"
@@ -296,34 +295,30 @@ cmp -s "$tmp/xterm.dry-run.json" "$golden/xterm.dry-run.json" || {
 "$ff" capture-window --home "$tmp/ff" >"$tmp/xterm.stored.json"
 grep -q '"status":"ok"' "$tmp/xterm.stored.json" || fail "xterm title was not stored"
 
-# The chord, with consent off, does not touch a closed bus.
-printf 'off\n' >"$journal/window-source"
+# Off before the chord: the CLI returns without starting the walker.
+"$ff" source disable window --home "$tmp/ff" >/dev/null
 DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-such-bus" \
   "$ff" capture-window --grab --home "$tmp/ff" >"$tmp/grab.out" 2>"$tmp/grab.err" &
 grab_pid=$!
-sleep 0.4
-xdotool key ctrl+alt+super+f || true
 i=0
 while kill -0 "$grab_pid" 2>/dev/null; do
   i=$((i + 1))
-  [ "$i" -lt 20 ] || break
-  xdotool key ctrl+alt+super+f || true
+  [ "$i" -lt 20 ] || fail "grab with consent off did not return"
   sleep 0.2
 done
 wait "$grab_pid" || true
-grep -q 'Window capture is off on this machine.' "$tmp/grab.err" || {
+grep -qx 'window is off. Run fatfish source enable window' "$tmp/grab.err" || {
   cat "$tmp/grab.err" >&2 || true
   fail "hotkey with consent off"
 }
 [ ! -s "$tmp/grab.out" ] || fail "hotkey wrote a capture"
 
 # Accessibility stays off when it is off. The walker must not enable it.
-printf 'on\n' >"$journal/window-source"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 dbus-send --session --dest=org.a11y.Bus --print-reply \
   /org/a11y/bus org.freedesktop.DBus.Properties.Set \
   string:org.a11y.Status string:IsEnabled variant:boolean:false >/dev/null
-"$wl" --home "$tmp/ff" >/dev/null 2>"$tmp/a11y.err" || true
+"$wl" >/dev/null 2>"$tmp/a11y.err" || true
 grep -q 'Accessibility is off on this machine.' "$tmp/a11y.err" || fail "a11y how-to"
 dbus-send --session --dest=org.a11y.Bus --print-reply \
   /org/a11y/bus org.freedesktop.DBus.Properties.Get \

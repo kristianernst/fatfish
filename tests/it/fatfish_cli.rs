@@ -1374,13 +1374,12 @@ fn capture_reads_an_editor_as_code() {
     assert_eq!((tty.code, tty.out), (0, format!("Cursor\n\n{text}\n")));
 }
 
-/// capture-window checks the window source before it starts the walker and
-/// again before it stores. Off, paused, and any other line store nothing.
+/// capture-window checks journal consent before it starts the walker and
+/// again before it stores. Off or paused stores nothing.
 #[test]
 fn capture_window_stays_off_until_the_source_is_on() {
     let home = Home::new("capture-window-gate");
     assert_eq!(home.run(&["init"], "", false).code, 0);
-    let journal = home.0.join("h/agents");
     let run_gate = |args: &[&str]| {
         let mut command = home.command();
         command
@@ -1396,19 +1395,21 @@ fn capture_window_stays_off_until_the_source_is_on() {
     let off = run_gate(&["capture-window"]);
     assert_eq!(off.code, 1, "{off:?}");
     assert_eq!(off.out, "");
-    assert_eq!(off.err, "Window capture is off on this machine.\n");
-    fs::write(journal.join("window-source"), "paused\n").unwrap();
+    assert_eq!(off.err, "window is off. Run fatfish source enable window\n");
+    assert_eq!(home.raw(&["source", "enable", "window"], "", false).code, 0);
+    assert_eq!(home.raw(&["source", "pause", "window"], "", false).code, 0);
     let paused = run_gate(&["capture-window", "--dry-run", "--json"]);
     assert_eq!(paused.code, 1, "{paused:?}");
     assert_eq!(paused.out, "");
-    assert_eq!(paused.err, "Window capture is paused.\n");
-    fs::write(journal.join("window-source"), "nope\n").unwrap();
-    let other = run_gate(&["capture-window", "--grab"]);
-    assert_eq!(other.code, 1, "{other:?}");
-    assert_eq!(other.out, "");
-    assert_eq!(other.err, "Window capture is off on this machine.\n");
-    fs::write(journal.join("window-source"), "on\n").unwrap();
-    let disabled = run_gate(&["capture-window"]);
+    assert_eq!(
+        paused.err,
+        "window is paused. Run fatfish source resume window\n"
+    );
+    assert_eq!(
+        home.raw(&["source", "disable", "window"], "", false).code,
+        0
+    );
+    let disabled = run_gate(&["capture-window", "--grab"]);
     assert_eq!(disabled.code, 1, "{disabled:?}");
     assert_eq!(disabled.out, "");
     assert_eq!(

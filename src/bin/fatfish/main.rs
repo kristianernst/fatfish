@@ -20,7 +20,6 @@ use fatfish_spikes::engine::{
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
-use fatfish_spikes::window_source;
 use serde::Serialize;
 use serde_json::json;
 use time::{OffsetDateTime, UtcOffset};
@@ -521,20 +520,12 @@ impl Cli {
 
     /// The focused X11 window, via `fatfish-walker`, then the same store as `capture`.
     fn capture_window(&self, open: impl Fn() -> Result<Engine, Error>) -> Result<u8, Fail> {
-        let journal = &self.paths.as_ref().expect("paths").journal;
-        if let Some(line) = window_gate(journal) {
-            eprintln!("{line}");
-            return Ok(1);
-        }
-        // Journal consent too: a missing source must not start a walk.
+        // Off or paused: do not start a walk.
         if let Some(line) = journal_window(&open()?)? {
             eprintln!("{line}");
             return Ok(1);
         }
         let mut cmd = walker_cmd();
-        if let Some(home) = &self.args.home {
-            cmd.arg("--home").arg(home);
-        }
         if self.args.has("--grab") {
             cmd.arg("--grab");
         }
@@ -547,7 +538,8 @@ impl Cli {
         if !out.status.success() {
             return Ok(out.status.code().unwrap_or(1).try_into().unwrap_or(1));
         }
-        if let Some(line) = window_gate(journal) {
+        // Again before ingest, so a pause during the walk stores nothing.
+        if let Some(line) = journal_window(&open()?)? {
             eprintln!("{line}");
             return Ok(1);
         }
@@ -919,10 +911,6 @@ fn context(
     Ok((out, status::exit(&health)))
 }
 
-fn window_gate(journal: &Path) -> Option<&'static str> {
-    window_source::denial(window_source::read(journal))
-}
-
 fn journal_window(engine: &Engine) -> Result<Option<String>, Fail> {
     Ok(match engine.source_hold(Feeder::Window)? {
         None => None,
@@ -1099,24 +1087,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_gate_is_closed_unless_the_source_is_on() {
+    fn journal_window_is_closed_unless_the_source_is_on() {
+        use fatfish_spikes::policy::clock::ManualClock;
         let dir = std::env::temp_dir().join(format!("fatfish-window-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        assert_eq!(
-            window_gate(&dir),
-            Some("Window capture is off on this machine.")
-        );
-        std::fs::write(dir.join(window_source::FILE), "paused\n").unwrap();
-        assert_eq!(window_gate(&dir), Some("Window capture is paused."));
-        std::fs::write(dir.join(window_source::FILE), "on\n").unwrap();
-        assert_eq!(window_gate(&dir), None);
-        std::fs::write(dir.join(window_source::FILE), "nope\n").unwrap();
-        assert_eq!(
-            window_gate(&dir),
-            Some("Window capture is off on this machine.")
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
+        let paths = Paths::under(&dir).unwrap();
+        let clock = Rc::new(ManualClock::new(0));
+        Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
+        let mut engine = Engine::open(&paths, clock, Duration::ZERO).unwrap();
+        let off = "window is off. Run fatfish source enable window";
+        let paused = "window is paused. Run fatfish source resume window";
+        let hold = |engine: &Engine| match journal_window(engine) {
+            Ok(line) => line,
+            Err(_) => panic!("journal read failed"),
+        };
+        assert_eq!(hold(&engine).as_deref(), Some(off));
+        engine.set_source(Feeder::Window, Ask::Enable).unwrap();
+        assert_eq!(hold(&engine), None);
+        engine.set_source(Feeder::Window, Ask::Pause).unwrap();
+        assert_eq!(hold(&engine).as_deref(), Some(paused));
+        engine.set_source(Feeder::Window, Ask::Disable).unwrap();
+        assert_eq!(hold(&engine).as_deref(), Some(off));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

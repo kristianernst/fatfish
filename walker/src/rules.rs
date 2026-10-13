@@ -1,14 +1,11 @@
-//! Role mapping, app identity, and the unix-only bus check. No I/O except the
-//! consent file and desktop-file lookup.
+//! Role mapping, app identity, and the unix-only bus check. No I/O except
+//! desktop-file and sandbox lookup.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use atspi::{Role, State, StateSet};
-
-pub use fatfish_window_source::WindowSource as Source;
-pub use fatfish_window_source::{message as source_message, read as source_file};
 
 pub const BUS_REFUSED: &str = "Refusing a bus address that is not a local unix socket.";
 
@@ -332,34 +329,6 @@ mod tests {
         assert!(!mapped.value_from_name);
         assert_ne!(mapped.role, "AXTextArea");
         assert_ne!(mapped.role, "AXTextField");
-    }
-
-    #[test]
-    fn walker_consent_is_on_paused_or_off() {
-        assert_eq!(fatfish_window_source::parse("on"), Source::On);
-        assert_eq!(fatfish_window_source::parse("  paused\n"), Source::Paused);
-        assert_eq!(fatfish_window_source::parse("off"), Source::Off);
-        assert_eq!(fatfish_window_source::parse(""), Source::Off);
-        assert_eq!(fatfish_window_source::parse("nope"), Source::Off);
-        assert_eq!(
-            source_message(Source::On),
-            "Window capture is off on this machine."
-        );
-        assert_eq!(source_message(Source::Paused), "Window capture is paused.");
-        assert_eq!(
-            source_message(Source::Off),
-            "Window capture is off on this machine."
-        );
-        let dir =
-            std::env::temp_dir().join(format!("fatfish-walker-consent-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir).unwrap();
-        assert_eq!(source_file(&dir), Source::Off);
-        fs::write(dir.join(fatfish_window_source::FILE), "on\n").unwrap();
-        assert_eq!(source_file(&dir), Source::On);
-        fs::write(dir.join(fatfish_window_source::FILE), "paused\n").unwrap();
-        assert_eq!(source_file(&dir), Source::Paused);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
