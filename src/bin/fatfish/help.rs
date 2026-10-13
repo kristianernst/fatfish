@@ -186,7 +186,8 @@ Example
 const SEARCH: &str = "\
 Usage: fatfish search <terms...> [options]
 
-Find stored items that contain every term. Up to 8
+Find stored items that contain every term, best match
+first. Ties go to the newer item, then by id. Up to 8
 terms and 512 bytes. Terms are plain words: quotes and
 words like OR are matched as text.
 

@@ -69,7 +69,7 @@ fatfish ingest --feeder note --ref first-note \
 
 ```sh
 fatfish recent                  # the newest items, newest first
-fatfish search sqlite index     # items that contain every term
+fatfish search sqlite index     # every term, best match first
 fatfish context "index search"  # a short markdown brief for an agent
 ```
 
