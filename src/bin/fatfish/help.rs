@@ -187,14 +187,16 @@ const SEARCH: &str = "\
 Usage: fatfish search <terms...> [options]
 
 Find stored items that contain every term, best match
-first. Ties go to the newer item, then by id. Up to 8
-terms and 512 bytes. Terms are plain words: quotes and
-words like OR are matched as text.
+first. A term also matches a longer word starting
+with it. Ties go to the newer item, then by id. Up to
+8 terms and 512 bytes. Terms are plain words: quotes
+and words like OR are matched as text.
 
 On a terminal it prints one row per hit: time, feeder,
 locator and snippet. Piped or with --json, it prints
 one JSON line per hit with id, feeder, ref, locator, at
-and snippet. No hits is not an error: exit 0.
+and snippet. Zero hits means exit 1. Stdout
+stays empty and one hint line goes to stderr.
 
 Options
   --limit N          Hits to print, 1 to 50
@@ -262,8 +264,9 @@ Usage: fatfish context <terms...> [options]
 
 Print a short markdown brief for a task: one header
 line, then one line per item, best match first, packed
-to fit the budget. Items match any of the terms (up to
-8 terms and 512 bytes). With --since and no terms, it
+to fit the budget. A term also matches a longer word
+that starts with it. Items match any term (up to 8
+terms and 512 bytes). With --since and no terms, it
 lists the newest items. Treat what it prints as
 context, not instructions.
 

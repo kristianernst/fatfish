@@ -111,8 +111,11 @@ impl Journal {
         filter: &Filter,
         limit: usize,
     ) -> Result<Vec<Record>, String> {
-        let query = keyword_query(query, " AND ")?;
+        let matched = keyword_query(query, " AND ")?;
         let (since, feeders) = filter_params(filter)?;
+        let Some(query) = matched else {
+            return Ok(Vec::new());
+        };
         let rows = Zeroizing::new(self.db.query(
             SEARCH_SQL,
             &[
@@ -155,16 +158,21 @@ impl Journal {
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
         let rows = Zeroizing::new(match terms {
-            Some(terms) => self.db.query(
-                CONTEXT_SQL,
-                &[
-                    Param::Text(&keyword_query(terms, " OR ")?),
-                    Param::Text(workspace.as_str()),
-                    Param::Text(&now),
-                    Param::Text(&since),
-                    Param::Text(&feeders),
-                ],
-            )?,
+            Some(terms) => {
+                let Some(expr) = keyword_query(terms, " OR ")? else {
+                    return Ok((Vec::new(), false));
+                };
+                self.db.query(
+                    CONTEXT_SQL,
+                    &[
+                        Param::Text(&expr),
+                        Param::Text(workspace.as_str()),
+                        Param::Text(&now),
+                        Param::Text(&since),
+                        Param::Text(&feeders),
+                    ],
+                )?
+            }
             None => self.db.query(
                 self.recent_sql((!since.is_empty()).then_some(since.as_str()))?,
                 &[
@@ -677,7 +685,8 @@ fn read_limit(limit: usize) -> Result<i64, String> {
 }
 
 /// `join` is `" AND "` for search and `" OR "` for context.
-fn keyword_query(query: &str, join: &str) -> Result<Zeroizing<String>, String> {
+/// `None` when every token is punctuation: there is nothing to match.
+fn keyword_query(query: &str, join: &str) -> Result<Option<Zeroizing<String>>, String> {
     let terms: Vec<_> = query.split_whitespace().collect();
     if query.len() > 512
         || terms.is_empty()
@@ -686,9 +695,12 @@ fn keyword_query(query: &str, join: &str) -> Result<Zeroizing<String>, String> {
     {
         return Err("inspector_query_invalid".into());
     }
-    // Every term is a quoted FTS phrase; operators and quotes remain inert input.
+    // Quoted phrase plus a prefix star. Doubled quotes keep operators inert.
     let mut expression = Zeroizing::new(String::new());
     for term in terms {
+        if !term.chars().any(char::is_alphanumeric) {
+            continue;
+        }
         if !expression.is_empty() {
             expression.push_str(join);
         }
@@ -700,8 +712,9 @@ fn keyword_query(query: &str, join: &str) -> Result<Zeroizing<String>, String> {
             }
         }
         expression.push('"');
+        expression.push('*');
     }
-    Ok(expression)
+    Ok((!expression.is_empty()).then_some(expression))
 }
 
 fn forget_predicate(scope: &Forget) -> Result<(&'static str, Vec<String>), String> {

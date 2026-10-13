@@ -705,7 +705,13 @@ fn feed_git_reports_a_chunk_still_over_8_mib_and_stores_the_rest() {
     )
     .unwrap();
     assert_eq!(dry["would_forget"].as_u64(), Some(100));
-    assert!(dir.fatfish(&["search", "HUGEBLOCK"]).stdout.is_empty());
+    let missed = dir.run(&["search", "HUGEBLOCK"]);
+    assert_eq!(missed.status.code(), Some(1), "{missed:?}");
+    assert!(missed.stdout.is_empty(), "{missed:?}");
+    assert_eq!(
+        String::from_utf8(missed.stderr).unwrap(),
+        "Nothing matched. Try fewer terms or a longer --since\n"
+    );
     let kept = dir.fatfish(&["search", "SMALLBLOCK"]);
     assert!(!kept.stdout.is_empty(), "{kept:?}");
     let recent = dir.fatfish(&[

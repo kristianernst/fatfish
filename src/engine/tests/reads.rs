@@ -810,6 +810,58 @@ fn search_and_context_rank_the_closer_match_first() {
     );
 }
 
+/// `sqlit` matches sqlite. Quotes and FTS operators stay text. Punctuation matches nothing.
+#[test]
+fn prefix_matches_without_letting_the_query_inject_operators() {
+    let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
+    ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("sqlite"));
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T07:00:00Z",
+        &note("hello sqlite"),
+    );
+    let snippets = |engine: &Engine, terms: &str| {
+        engine
+            .search(terms, &Query::default())
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.snippet)
+            .collect::<Vec<_>>()
+    };
+    let found = snippets(&engine, "sqlit");
+    assert_eq!(
+        found.first().map(String::as_str),
+        Some("sqlite"),
+        "{found:?}"
+    );
+    assert!(found.iter().any(|s| s == "hello sqlite"), "{found:?}");
+    assert!(snippets(&engine, "sqlitt").is_empty());
+    assert_eq!(snippets(&engine, "hello sqlit"), ["hello sqlite"]);
+    let briefed = engine.context("sqlit", &brief(None, 800)).unwrap();
+    assert!(
+        briefed.contains("sqlite") && !briefed.contains("Nothing"),
+        "{briefed}"
+    );
+    assert!(snippets(&engine, r#"sqlite"OR"secret"#).is_empty());
+    assert!(snippets(&engine, "body:sqlite").is_empty());
+    assert!(snippets(&engine, "sqlite NEAR hello").is_empty());
+    assert!(
+        snippets(&engine, "^sqlite")
+            .iter()
+            .any(|s| s == "hello sqlite")
+    );
+    for terms in ["...", "!!!", "\"", "*", "()", "^^^"] {
+        assert!(snippets(&engine, terms).is_empty(), "{terms}");
+        let briefed = engine.context(terms, &brief(None, 800)).unwrap();
+        assert!(briefed.contains("Nothing relevant"), "{terms}: {briefed}");
+    }
+    match engine.search("", &Query::default()) {
+        Err(error) => assert_eq!(error.code, "usage"),
+        Ok(_) => panic!("empty search should be usage"),
+    }
+}
+
 /// Items tied on bm25 go newest first (George, 2026-10-08).
 #[test]
 fn context_ties_go_newest_first() {

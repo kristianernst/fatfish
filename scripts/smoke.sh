@@ -129,7 +129,13 @@ pass
 
 run forget forget --id "$id" --json
 has '"forgotten":1'
-run forget search "$token" --json
+# Zero hits is exit 1. Stdout stays empty; the hint is on stderr.
+step="search after forget"
+cmds="${cmds:+$cmds; }fatfish search $token --json"
+status=0
+"$bin" --home "$ff" search "$token" --json <"$tmp/in" >"$out" 2>"$err" || status=$?
+[ "$status" -eq 1 ] || fail "search after forget exited $status"
+[ ! -s "$out" ] || fail "search after forget wrote stdout"
 lacks "$token"
 run forget recent --json
 lacks "$token"
