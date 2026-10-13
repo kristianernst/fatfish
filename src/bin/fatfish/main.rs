@@ -283,10 +283,16 @@ impl Cli {
                 let hits = reader()?
                     .search(&terms, &query)
                     .map_err(|e| self.since_usage(e))?;
-                self.hits(
-                    &hits,
-                    "Nothing matched. Try fewer terms or a longer --since",
-                )
+                if hits.is_empty() {
+                    // Stdout stays empty so a piped agent can read hits only.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Nothing matched. Try fewer terms or a longer --since"
+                    );
+                }
+                self.hits(&hits, "")?;
+                // Grep convention: a miss is exit 1. Recent keeps exit 0.
+                Ok(if hits.is_empty() { 1 } else { 0 })
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");
@@ -649,7 +655,9 @@ impl Cli {
                 emit(V1 { v: 1, body: hit })?;
             }
         } else if hits.is_empty() {
-            say(empty)?;
+            if !empty.is_empty() {
+                say(empty)?;
+            }
         } else {
             for row in rows::rows(hits, OffsetDateTime::now_utc(), &local_offset) {
                 say(&row)?;

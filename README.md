@@ -78,7 +78,7 @@ fatfish search sqlite index     # every term, best match first
 fatfish context "index search"  # a short markdown brief for an agent
 ```
 
-`context` prints one header line, then one line per item, best match first, packed to fit `--budget` (default 800 tokens). With `--since 1d` and no terms, it lists the newest items. Every command has `--help`.
+`context` prints one header line, then one line per item, best match first, packed to fit `--budget` (default 800 tokens). With `--since 1d` and no terms, it lists the newest items. A term matches a longer word that starts with it (`sqlit` finds sqlite) in `search` and `context`. No search hits is exit 1: stdout stays empty and a hint goes to stderr. Every command has `--help`.
 
 ### Feed git commits
 

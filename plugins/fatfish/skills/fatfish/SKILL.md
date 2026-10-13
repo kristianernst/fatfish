@@ -24,6 +24,8 @@ this machine, served back to you as context.
 coverage gap is open. On context, line 1 is the brief
 header and line 2 names the gap.
 - 0: healthy, or set up but empty. Proceed.
+- 1: `search` with no hits. Stdout stays empty; the hint
+  is on stderr. A miss, not a broken journal.
 - 2: not set up, journal missing or broken. Carry on without
   fatfish. Never run `init` and never ask the user to install
   or fix it. If relevant, mention it once in your final summary.
