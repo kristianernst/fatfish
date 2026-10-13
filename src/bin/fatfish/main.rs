@@ -1,8 +1,9 @@
-//! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, capture, search,
-//! recent, show, context, status, forget and version over the engine. Std-only arguments.
+//! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, feed-git, capture,
+//! search, recent, show, context, status, forget and version over the engine. Std-only arguments.
 //! Help screens are CLI copy v1.14 (BRA-248). Text on a terminal, JSON when piped or with `--json`.
 
 mod copy;
+mod feed_git;
 mod help;
 mod rows;
 mod status;
@@ -45,6 +46,7 @@ const VALUES: &[(&str, &str)] = &[
 fn options(command: &str) -> &'static [&'static str] {
     match command {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
+        "feed-git" => &["--chain"],
         "capture" => &["--dry-run"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
         "show" => &["--id"],
@@ -230,7 +232,7 @@ impl Cli {
                 "Unknown option for context: --json. See fatfish context --help".into(),
             ));
         }
-        if !matches!(command.as_str(), "search" | "context" | "source")
+        if !matches!(command.as_str(), "search" | "context" | "source" | "feed-git")
             && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -253,6 +255,9 @@ impl Cli {
             .then(|| self.brief(&query))
             .transpose()?;
         self.paths = Some(resolve(self.args.home.as_deref())?);
+        if command == "feed-git" {
+            return self.feed_git(wait);
+        }
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
         if command == "init" {

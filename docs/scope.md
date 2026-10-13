@@ -6,7 +6,7 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
 
 - Keeps one journal per machine, encrypted with a key that `fatfish init` creates. Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.
 - Stores three kinds of item, each only when you or an agent asks:
-  - Git commits: run `sh <fatfish clone>/scripts/feed-git.sh` inside a repo to send its commits from the last 30 days. Run it again to add new ones.
+  - Git commits: `fatfish source enable git`, then `fatfish feed-git <repo>` (or `sh <fatfish clone>/scripts/feed-git.sh` inside a repo) for the last 30 days. Run it again to add new ones. Ingest is refused until git is enabled.
   - Notes: `fatfish source enable notes`, then `fatfish ingest --feeder note --text "..."`, from you or from an agent. Ingest is refused until that source is enabled.
   - Window captures (macOS): the fatfish menu bar app stores the front window's title and text, up to 30 KB, when you press Control-Option-Command-F or choose Capture front window. Browsers, terminals, editors, document, chat and agent apps, Mail, Finder and Figma each have their own rule for what is kept. Password fields are skipped.
 - Serves it back: `fatfish recent`, `search`, `show --id` and `context`. `fatfish context` prints a short markdown brief for an agent. What you hand an agent with `fatfish context` goes wherever that agent sends it.
