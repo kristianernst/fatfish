@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use fatfish_spikes::engine::{Brief, Engine, Paths, Query, Reads, Status};
+use fatfish_spikes::engine::{Ask, Brief, Engine, Paths, Query, Reads, Status};
 use fatfish_spikes::policy::clock::{MonotonicClock, WallClock};
+use fatfish_spikes::policy::ids::Feeder;
 
 const NOTES: u32 = 20_000;
 const SEED: u64 = 276;
@@ -53,6 +54,10 @@ fn run() -> Result<Vec<String>, String> {
     let wait = Duration::from_secs(0);
     Engine::init(&paths, clock.clone(), wait).map_err(|e| e.code.to_owned())?;
     let mut engine = Engine::open(&paths, clock, wait).map_err(|e| e.code.to_owned())?;
+    // This temp journal only. Note capture stays off until a feeder is enabled.
+    engine
+        .set_source(Feeder::Note, Ask::Enable)
+        .map_err(|e| e.code.to_owned())?;
     seed(&mut engine)?;
 
     println!("bench-search notes={NOTES} seed={SEED} warmup={WARMUP} samples={SAMPLES}");
