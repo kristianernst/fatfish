@@ -123,6 +123,7 @@ wl="$target/debug/fatfish-walker"
 }
 
 "$ff" init --home "$tmp/ff" >/dev/null
+"$ff" source enable window --home "$tmp/ff" >/dev/null
 journal="$tmp/ff/agents"
 cat >"$XDG_DATA_HOME/applications/org.fatfish.Fixture.desktop" <<'EOF'
 [Desktop Entry]

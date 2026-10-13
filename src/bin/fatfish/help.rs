@@ -89,8 +89,9 @@ Usage: fatfish capture-window [--dry-run] [--grab]
 
 Store the focused X11 window on this machine.
 The window source is off until you turn it on for
-this journal. Write on as one line in the journal
-file window-source. paused pauses it. Anything
+this journal. Run fatfish source enable window,
+and write on as one line in the journal file
+window-source. paused pauses the walker. Anything
 else leaves it off. Nothing is stored while it
 is off or paused.
 

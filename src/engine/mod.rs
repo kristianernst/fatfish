@@ -493,6 +493,11 @@ impl Engine {
         Ok(self.book()?.hold(feeder))
     }
 
+    /// `None` when this source may store. Off when it was never enabled.
+    pub fn source_hold(&self, feeder: Feeder) -> Result<Option<Hold>, Error> {
+        self.admit(feeder)
+    }
+
     /// Returns how many items and coverage gaps were forgotten, and whether this engine deleted
     /// the pre-upgrade copy. A forget that matches anything first deletes the copy; if it
     /// can't, nothing is forgotten.

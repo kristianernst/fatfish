@@ -280,7 +280,7 @@ impl Cli {
                 self.apply_source(&mut Engine::open(paths, clock, wait)?, feeder, ask)
             }
             "capture" => self.capture(|| Engine::open(paths, clock, wait)),
-            "capture-window" => self.capture_window(|| Engine::open(paths, clock, wait)),
+            "capture-window" => self.capture_window(|| Engine::open(paths, clock.clone(), wait)),
             "search" => {
                 let terms = terms.unwrap_or_default();
                 let hits = reader()?
@@ -520,9 +520,14 @@ impl Cli {
     }
 
     /// The focused X11 window, via `fatfish-walker`, then the same store as `capture`.
-    fn capture_window(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
+    fn capture_window(&self, open: impl Fn() -> Result<Engine, Error>) -> Result<u8, Fail> {
         let journal = &self.paths.as_ref().expect("paths").journal;
         if let Some(line) = window_gate(journal) {
+            eprintln!("{line}");
+            return Ok(1);
+        }
+        // Journal consent too: a missing source must not start a walk.
+        if let Some(line) = journal_window(&open()?)? {
             eprintln!("{line}");
             return Ok(1);
         }
@@ -916,6 +921,14 @@ fn context(
 
 fn window_gate(journal: &Path) -> Option<&'static str> {
     window_source::denial(window_source::read(journal))
+}
+
+fn journal_window(engine: &Engine) -> Result<Option<String>, Fail> {
+    Ok(match engine.source_hold(Feeder::Window)? {
+        None => None,
+        Some(Hold::Paused) => Some(copy::source_line("window", true)),
+        Some(Hold::Off) => Some(copy::source_line("window", false)),
+    })
 }
 
 fn walker_cmd() -> Command {

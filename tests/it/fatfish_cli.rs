@@ -1407,6 +1407,14 @@ fn capture_window_stays_off_until_the_source_is_on() {
     assert_eq!(other.code, 1, "{other:?}");
     assert_eq!(other.out, "");
     assert_eq!(other.err, "Window capture is off on this machine.\n");
+    fs::write(journal.join("window-source"), "on\n").unwrap();
+    let disabled = run_gate(&["capture-window"]);
+    assert_eq!(disabled.code, 1, "{disabled:?}");
+    assert_eq!(disabled.out, "");
+    assert_eq!(
+        disabled.err,
+        "window is off. Run fatfish source enable window\n"
+    );
     assert_eq!(home.run(&["recent"], "", false).out, "");
 }
 
