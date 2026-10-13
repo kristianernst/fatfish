@@ -19,7 +19,7 @@ use fatfish_spikes::engine::{
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
-use fatfish_spikes::window_source::{self, WindowSource};
+use fatfish_spikes::window_source;
 use serde::Serialize;
 use serde_json::json;
 use time::{OffsetDateTime, UtcOffset};
@@ -811,11 +811,7 @@ fn context(
 }
 
 fn window_gate(journal: &Path) -> Option<&'static str> {
-    match window_source::read(journal) {
-        WindowSource::On => None,
-        WindowSource::Paused => Some("Window capture is paused."),
-        WindowSource::Off => Some("Window capture is off on this machine."),
-    }
+    window_source::denial(window_source::read(journal))
 }
 
 fn walker_cmd() -> Command {
@@ -984,6 +980,27 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn window_gate_is_closed_unless_the_source_is_on() {
+        let dir = std::env::temp_dir().join(format!("fatfish-window-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(
+            window_gate(&dir),
+            Some("Window capture is off on this machine.")
+        );
+        std::fs::write(dir.join(window_source::FILE), "paused\n").unwrap();
+        assert_eq!(window_gate(&dir), Some("Window capture is paused."));
+        std::fs::write(dir.join(window_source::FILE), "on\n").unwrap();
+        assert_eq!(window_gate(&dir), None);
+        std::fs::write(dir.join(window_source::FILE), "nope\n").unwrap();
+        assert_eq!(
+            window_gate(&dir),
+            Some("Window capture is off on this machine.")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn an_unknown_feeder_is_named_in_json_only() {

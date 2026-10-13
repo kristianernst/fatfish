@@ -242,6 +242,7 @@ grep -q 'AKIAIOSFODNN7EXAMPLE' "$tmp/secret.stored.json" && fail "rejected captu
 stop_gtk
 
 # Pause after the walk, before the second consent read. Nothing is stored.
+# FATFISH_WALKER_STALL is a debug-build test hook, not a user setting.
 before="$("$ff" recent --json --home "$tmp/ff" | wc -l)"
 printf 'on\n' >"$journal/window-source"
 rm -f "$tmp/stall" "$tmp/stall.done"

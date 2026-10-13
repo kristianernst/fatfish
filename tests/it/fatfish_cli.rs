@@ -1253,6 +1253,42 @@ fn capture_reads_an_editor_as_code() {
     assert_eq!((tty.code, tty.out), (0, format!("Cursor\n\n{text}\n")));
 }
 
+/// capture-window checks the window source before it starts the walker and
+/// again before it stores. Off, paused, and any other line store nothing.
+#[test]
+fn capture_window_stays_off_until_the_source_is_on() {
+    let home = Home::new("capture-window-gate");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let journal = home.0.join("h/agents");
+    let run_gate = |args: &[&str]| {
+        let mut command = home.command();
+        command
+            .arg("--home")
+            .arg(home.0.join("h"))
+            .args(args)
+            .env_remove("DISPLAY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("FATFISH_WALKER_STALL")
+            .env("XDG_RUNTIME_DIR", &home.0);
+        run(command, "", false)
+    };
+    let off = run_gate(&["capture-window"]);
+    assert_eq!(off.code, 1, "{off:?}");
+    assert_eq!(off.out, "");
+    assert_eq!(off.err, "Window capture is off on this machine.\n");
+    fs::write(journal.join("window-source"), "paused\n").unwrap();
+    let paused = run_gate(&["capture-window", "--dry-run", "--json"]);
+    assert_eq!(paused.code, 1, "{paused:?}");
+    assert_eq!(paused.out, "");
+    assert_eq!(paused.err, "Window capture is paused.\n");
+    fs::write(journal.join("window-source"), "nope\n").unwrap();
+    let other = run_gate(&["capture-window", "--grab"]);
+    assert_eq!(other.code, 1, "{other:?}");
+    assert_eq!(other.out, "");
+    assert_eq!(other.err, "Window capture is off on this machine.\n");
+    assert_eq!(home.run(&["recent"], "", false).out, "");
+}
+
 /// `fatfish init` on an intact journal with no rows due leaves the directory byte-identical.
 #[test]
 fn init_on_an_intact_journal_changes_nothing() {

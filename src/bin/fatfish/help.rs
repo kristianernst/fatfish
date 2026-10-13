@@ -93,8 +93,8 @@ is off or paused.
 The walker reads the window. It does not turn
 accessibility on. If accessibility is off, it
 prints how to turn it on and stores nothing.
-Password fields are not read. A terminal with no
-accessibility support stores its title only.
+Password fields are not read. A terminal stores its
+title only, even when it has an accessibility tree.
 
 Options
   --dry-run   Print what would be stored, and store

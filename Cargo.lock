@@ -477,6 +477,7 @@ name = "fatfish-spikes"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "fatfish-window-source",
  "hmac",
  "jsonschema",
  "libc",
@@ -494,11 +495,16 @@ name = "fatfish-walker"
 version = "0.1.0"
 dependencies = [
  "atspi",
+ "fatfish-window-source",
  "serde",
  "serde_json",
  "x11rb",
  "zbus",
 ]
+
+[[package]]
+name = "fatfish-window-source"
+version = "0.1.0"
 
 [[package]]
 name = "fdeflate"

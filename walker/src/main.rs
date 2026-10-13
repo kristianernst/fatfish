@@ -1,21 +1,33 @@
 //! `fatfish-walker`: the focused X11 window as the Mac probe's JSON.
 //! The core `fatfish` binary does not link this crate.
 
+#[cfg(target_os = "linux")]
 mod rules;
+#[cfg(target_os = "linux")]
 mod walk;
+#[cfg(target_os = "linux")]
 mod x11;
 
+#[cfg(target_os = "linux")]
 use std::io::{self, Write};
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::thread;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use serde::Serialize;
 
+#[cfg(target_os = "linux")]
 use rules::{Source, source_file, source_message};
+#[cfg(target_os = "linux")]
 use walk::tree;
+#[cfg(target_os = "linux")]
 use x11::{focus, is_fatfish, wait_for_chord};
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct Wire<'a> {
     v: u8,
@@ -25,16 +37,27 @@ struct Wire<'a> {
 }
 
 fn main() {
-    let code = run().unwrap_or_else(|line| {
+    std::process::exit(run());
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run() -> i32 {
+    eprintln!("Window capture needs Linux.");
+    1
+}
+
+#[cfg(target_os = "linux")]
+fn run() -> i32 {
+    linux().unwrap_or_else(|line| {
         if !line.is_empty() {
             eprintln!("{line}");
         }
         if line.starts_with("Unknown") { 64 } else { 1 }
-    });
-    std::process::exit(code);
+    })
 }
 
-fn run() -> Result<i32, String> {
+#[cfg(target_os = "linux")]
+fn linux() -> Result<i32, String> {
     let mut home = None;
     let mut grab = false;
     let mut args = std::env::args().skip(1);
@@ -103,6 +126,7 @@ fn run() -> Result<i32, String> {
     Ok(0)
 }
 
+#[cfg(target_os = "linux")]
 fn require(journal: &Path) -> Result<(), String> {
     match source_file(journal) {
         Source::On => Ok(()),
@@ -110,6 +134,7 @@ fn require(journal: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn journal_dir(home: Option<&Path>) -> Result<PathBuf, String> {
     let from_env = std::env::var_os("FATFISH_HOME")
         .filter(|value| !value.is_empty())
@@ -128,7 +153,10 @@ fn journal_dir(home: Option<&Path>) -> Result<PathBuf, String> {
     Ok(data.join("fatfish/agents"))
 }
 
-/// The proof flips consent after the walk and before this re-read.
+/// Debug-only test hook. `FATFISH_WALKER_STALL` names a file written after
+/// the walk; the process waits until `path.done` exists so the synthetic
+/// proof can pause consent before the second read. A release build ignores it.
+#[cfg(all(target_os = "linux", debug_assertions))]
 fn stall() {
     let Ok(path) = std::env::var("FATFISH_WALKER_STALL") else {
         return;
@@ -145,3 +173,6 @@ fn stall() {
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+fn stall() {}

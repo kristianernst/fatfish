@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 
 use atspi::{Role, State, StateSet};
 
-/// `{journal}/window-source`, same file as `fatfish_spikes::window_source`.
-/// BRA-277 replaces it.
-pub const SOURCE_FILE: &str = "window-source";
+pub use fatfish_window_source::WindowSource as Source;
+pub use fatfish_window_source::{message as source_message, read as source_file};
 
 pub const BUS_REFUSED: &str = "Refusing a bus address that is not a local unix socket.";
 
@@ -17,35 +16,6 @@ pub const A11Y: &str = "\
 Accessibility is off on this machine.
 Turn it on, then run fatfish capture-window again.
   gsettings set org.gnome.desktop.interface toolkit-accessibility true";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    Off,
-    On,
-    Paused,
-}
-
-pub fn source_file(journal: &Path) -> Source {
-    match fs::read_to_string(journal.join(SOURCE_FILE)) {
-        Ok(text) => source_line(&text),
-        Err(_) => Source::Off,
-    }
-}
-
-pub fn source_line(text: &str) -> Source {
-    match text.trim() {
-        "on" => Source::On,
-        "paused" => Source::Paused,
-        _ => Source::Off,
-    }
-}
-
-pub fn source_message(source: Source) -> &'static str {
-    match source {
-        Source::Paused => "Window capture is paused.",
-        Source::Off | Source::On => "Window capture is off on this machine.",
-    }
-}
 
 /// Every address in a D-Bus address list must be a `unix:` transport.
 pub fn unix_only(addr: &str) -> bool {
@@ -76,6 +46,8 @@ pub struct Mapped {
     pub read_text: bool,
     pub value_from_name: bool,
     pub secret: bool,
+    /// A terminal's text, including its children, is never read.
+    pub terminal: bool,
 }
 
 pub fn map_node(
@@ -85,6 +57,7 @@ pub fn map_node(
     in_nav: bool,
 ) -> Mapped {
     let secret = role == Role::PasswordText || secret_attr(attrs);
+    let terminal = role == Role::Terminal;
     let subrole = if secret {
         "AXSecureTextField"
     } else if opens_nav(role, attrs) {
@@ -95,7 +68,7 @@ pub fn map_node(
     let ax = match role {
         Role::Frame | Role::Window | Role::Dialog => "AXWindow",
         Role::DocumentWeb | Role::DocumentFrame => "AXWebArea",
-        Role::Terminal => "AXTextArea",
+        Role::Terminal => "AXGroup",
         Role::Text => {
             if state.contains(State::SingleLine) && !state.contains(State::MultiLine) {
                 "AXTextField"
@@ -135,10 +108,13 @@ pub fn map_node(
     Mapped {
         role: ax,
         subrole,
-        // Any non-secret object with the Text interface. Password nodes never.
-        read_text: !secret,
-        value_from_name: !secret && matches!(role, Role::Label | Role::Static | Role::Paragraph),
+        // Any non-secret object with the Text interface. Password and terminal nodes never.
+        read_text: !secret && !terminal,
+        value_from_name: !secret
+            && !terminal
+            && matches!(role, Role::Label | Role::Static | Role::Paragraph),
         secret,
+        terminal,
     }
 }
 
@@ -346,6 +322,44 @@ mod tests {
         assert!(!unix_only("nonce-tcp:host=127.0.0.1,port=1"));
         assert!(!unix_only("unix:path=/a;tcp:host=127.0.0.1,port=1"));
         assert!(!unix_only("systemd:/run/dbus"));
+    }
+
+    #[test]
+    fn terminal_text_is_not_read() {
+        let mapped = map_node(Role::Terminal, &attrs(&[]), StateSet::empty(), false);
+        assert!(mapped.terminal);
+        assert!(!mapped.read_text);
+        assert!(!mapped.value_from_name);
+        assert_ne!(mapped.role, "AXTextArea");
+        assert_ne!(mapped.role, "AXTextField");
+    }
+
+    #[test]
+    fn walker_consent_is_on_paused_or_off() {
+        assert_eq!(fatfish_window_source::parse("on"), Source::On);
+        assert_eq!(fatfish_window_source::parse("  paused\n"), Source::Paused);
+        assert_eq!(fatfish_window_source::parse("off"), Source::Off);
+        assert_eq!(fatfish_window_source::parse(""), Source::Off);
+        assert_eq!(fatfish_window_source::parse("nope"), Source::Off);
+        assert_eq!(
+            source_message(Source::On),
+            "Window capture is off on this machine."
+        );
+        assert_eq!(source_message(Source::Paused), "Window capture is paused.");
+        assert_eq!(
+            source_message(Source::Off),
+            "Window capture is off on this machine."
+        );
+        let dir =
+            std::env::temp_dir().join(format!("fatfish-walker-consent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(source_file(&dir), Source::Off);
+        fs::write(dir.join(fatfish_window_source::FILE), "on\n").unwrap();
+        assert_eq!(source_file(&dir), Source::On);
+        fs::write(dir.join(fatfish_window_source::FILE), "paused\n").unwrap();
+        assert_eq!(source_file(&dir), Source::Paused);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -86,8 +86,14 @@ pub fn wait_for_chord() -> Result<(), String> {
 }
 
 fn display() -> Result<(RustConnection, Window), String> {
-    if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
+    let Ok(raw) = std::env::var("DISPLAY") else {
         return Err("No display on this machine.".into());
+    };
+    if raw.is_empty() {
+        return Err("No display on this machine.".into());
+    }
+    if !fatfish_walker::local_display(&raw) {
+        return Err("Refusing a display that is not a local socket.".into());
     }
     let (conn, screen) =
         RustConnection::connect(None).map_err(|_| "No display on this machine.")?;

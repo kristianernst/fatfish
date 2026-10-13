@@ -9,7 +9,7 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
   - Git commits: run `sh <fatfish clone>/scripts/feed-git.sh` inside a repo to send its commits from the last 30 days. Run it again to add new ones.
   - Notes: `fatfish ingest --feeder note --text "..."`, from you or from an agent.
   - Window captures (macOS): the fatfish menu bar app stores the front window's title and text, up to 30 KB, when you press Control-Option-Command-F or choose Capture front window. Browsers, terminals, editors, document, chat and agent apps, Mail, Finder and Figma each have their own rule for what is kept. Password fields are skipped.
-  - Window captures (Linux): `fatfish capture-window` stores the focused X11 window when the window source is on for this journal. It is off until then. The walker is a separate program and does not turn accessibility on.
+  - Window captures (Linux): `fatfish capture-window` stores the focused X11 window when the window source is on for this journal. It is off until then. A terminal stores its title only. The walker is a separate program and does not turn accessibility on.
 - Serves it back: `fatfish recent`, `search`, `show --id` and `context`. `fatfish context` prints a short markdown brief for an agent. What you hand an agent with `fatfish context` goes wherever that agent sends it.
 - Reports health: `fatfish status` shows whether the journal is continuous or has a gap, and lists the sources that have stored something or have an open gap.
 - Deletes for good: `fatfish forget`, by item, by feeder or everything, with a dry run first.

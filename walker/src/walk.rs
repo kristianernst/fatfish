@@ -1,5 +1,6 @@
 //! One focused window's AT-SPI tree, as the Mac probe's JSON nodes.
-//! Password text is never read. A window with no tree is title-only.
+//! Password text is never read. A window with no tree, or any terminal
+//! role, is title-only. Text under a terminal role is never read.
 
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::bus::{BusProxy, StatusProxy};
@@ -209,6 +210,7 @@ async fn read_app(
         Err(_) => String::new(),
     };
     let mut nodes = Vec::new();
+    let mut terminal = false;
     let mut queue = vec![Job {
         dest: dest.to_string(),
         path: frame.path.clone(),
@@ -216,15 +218,18 @@ async fn read_app(
         in_nav: false,
     }];
     while let Some(job) = queue.pop() {
-        if nodes.len() >= MAX_NODES {
+        if terminal || nodes.len() >= MAX_NODES {
             break;
         }
-        let Some(children) = read_node(conn, &job, &mut nodes).await else {
+        let Some(children) = read_node(conn, &job, &mut nodes, &mut terminal).await else {
             continue;
         };
+        if terminal {
+            break;
+        }
         queue.extend(children.into_iter().rev());
     }
-    if nodes.is_empty() {
+    if terminal || nodes.is_empty() {
         return title_only(focus);
     }
     if nodes[0].title.is_empty() {
@@ -237,12 +242,22 @@ async fn read_app(
     Tree { app, nodes }
 }
 
-async fn read_node(conn: &Connection, job: &Job, nodes: &mut Vec<Node>) -> Option<Vec<Job>> {
+async fn read_node(
+    conn: &Connection,
+    job: &Job,
+    nodes: &mut Vec<Node>,
+    terminal: &mut bool,
+) -> Option<Vec<Job>> {
     let node = proxy(conn, &job.dest, &job.path).await.ok()?;
     let role = node.get_role().await.unwrap_or(Role::Invalid);
     let state = node.get_state().await.unwrap_or_else(|_| StateSet::empty());
     let attrs = node.get_attributes().await.unwrap_or_default();
     let mapped = rules::map_node(role, &attrs, state, job.in_nav);
+    // Scrollback lives on the terminal role and under it. Stop before GetText.
+    if mapped.terminal {
+        *terminal = true;
+        return Some(Vec::new());
+    }
     if mapped.secret {
         nodes.push(blank(job.depth, mapped.role, mapped.subrole));
         return Some(Vec::new());
