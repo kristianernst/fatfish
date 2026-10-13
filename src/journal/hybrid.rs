@@ -7,8 +7,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use sha2::{Digest, Sha256};
@@ -18,6 +18,19 @@ use super::read::SEARCH_SQL;
 use super::*;
 
 pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
+
+/// ONNX Runtime 1.31.0. 1.22 rejects EmbeddingGemma's GatherBlockQuantized.
+/// Not stored in the repo.
+pub const RUNTIME_PINS: &[(&str, &str)] = &[
+    (
+        "libonnxruntime.so",
+        "469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e",
+    ),
+    (
+        "libonnxruntime.dylib",
+        "2a50a63e7f41f8d4d551d3ee47248df3864f6540109fce8ad520ca3b51af4b70",
+    ),
+];
 const DIM: usize = 256;
 const VEC_BYTES: usize = DIM * 4;
 /// k=60, plus +0.05 for rank 0 and +0.02 for ranks 1 and 2 (QMD).
@@ -595,15 +608,87 @@ pub fn model_installed(dir: &Path) -> bool {
     MODEL_FILES.iter().all(|(name, _)| dir.join(name).is_file())
 }
 
-pub fn embedding_runtime() -> bool {
-    #[cfg(feature = "embed-ort")]
-    {
-        gemma_runtime()
+pub fn runtime_file() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
     }
-    #[cfg(not(feature = "embed-ort"))]
-    {
-        false
+}
+
+pub fn runtime_dir(key_file: &Path) -> PathBuf {
+    key_file
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("models")
+        .join("onnxruntime")
+}
+
+/// `model_dir` is the embeddinggemma directory. The library is the sibling
+/// `onnxruntime` directory, or `FATFISH_ORT_LIB` when that file matches a pin.
+pub fn runtime_library(model_dir: &Path) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("FATFISH_ORT_LIB") {
+        let path = PathBuf::from(path);
+        let name = path.file_name().and_then(|name| name.to_str())?;
+        let pin = runtime_pin(name)?;
+        return file_matches_pin(&path, pin).then_some(path);
     }
+    let name = runtime_file();
+    let pin = runtime_pin(name)?;
+    let installed = model_dir
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("onnxruntime")
+        .join(name);
+    file_matches_pin(&installed, pin).then_some(installed)
+}
+
+pub fn embedding_runtime(model_dir: &Path) -> bool {
+    runtime_library(model_dir).is_some()
+}
+
+pub fn install_runtime(dest_dir: &Path, source: &Path) -> Result<(), String> {
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name != runtime_file() {
+        return Err(format!("runtime file must be named {}", runtime_file()));
+    }
+    let pin = runtime_pin(name).ok_or_else(|| format!("runtime file {name} has no pin"))?;
+    let bytes = fs::read(source).map_err(|_| format!("runtime file {name} is missing"))?;
+    if hex(&Sha256::digest(&bytes)) != pin {
+        return Err(format!(
+            "runtime file {name} does not match the pinned sha256"
+        ));
+    }
+    fs::create_dir_all(dest_dir).map_err(|_| "runtime_install_failed".to_owned())?;
+    let to = dest_dir.join(name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o755)
+        .open(&to)
+        .map_err(|_| "runtime_install_failed".to_owned())?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| "runtime_install_failed".to_owned())?;
+    Ok(())
+}
+
+fn runtime_pin(name: &str) -> Option<&'static str> {
+    RUNTIME_PINS
+        .iter()
+        .find(|(file, _)| *file == name)
+        .map(|(_, pin)| *pin)
+}
+
+fn file_matches_pin(path: &Path, pin: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    hex(&Sha256::digest(&bytes)) == pin
 }
 
 pub fn install_model(dest: &Path, source: &Path) -> Result<(), String> {
@@ -644,10 +729,10 @@ pub(crate) fn install_pinned(
 pub fn attach_installed_model(journal: &Journal, key_file: &Path) {
     #[cfg(feature = "embed-ort")]
     {
-        if !embedding_runtime() {
+        let dir = model_dir(key_file);
+        if runtime_library(&dir).is_none() {
             return;
         }
-        let dir = model_dir(key_file);
         if !model_installed(&dir) {
             return;
         }
@@ -704,11 +789,6 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "embed-ort")]
-fn gemma_runtime() -> bool {
-    super::gemma::runtime_present()
-}
-
-#[cfg(feature = "embed-ort")]
 fn load_gemma(dir: &Path) -> Result<super::gemma::Gemma, String> {
     super::gemma::load(dir)
 }
@@ -718,29 +798,4 @@ fn load_gemma(dir: &Path) -> Result<super::gemma::Gemma, String> {
 #[cfg(test)]
 pub fn format_4_build_opens(stored: &str) -> bool {
     matches!(stored, "2" | "3" | "4")
-}
-
-/// Library path for ONNX Runtime. Never fetched from the network.
-pub fn ort_library() -> Option<PathBuf> {
-    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            if let Some(path) = std::env::var_os("FATFISH_ORT_LIB") {
-                let path = PathBuf::from(path);
-                if path.is_file() {
-                    return Some(path);
-                }
-            }
-            let vendored = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("vendor/onnxruntime/libonnxruntime.so");
-            if vendored.is_file() {
-                return Some(vendored);
-            }
-            std::env::current_exe().ok().and_then(|exe| {
-                exe.parent()
-                    .map(|dir| dir.join("libonnxruntime.so"))
-                    .filter(|path| path.is_file())
-            })
-        })
-        .clone()
 }

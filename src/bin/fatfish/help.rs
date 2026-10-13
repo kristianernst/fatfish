@@ -19,7 +19,7 @@ Commands
   context   Print a short brief for a task
   status    Show whether capture is healthy
   forget    Delete stored items
-  embed     Fill vectors, or install the model
+  embed     Fill vectors, or install files
   version   Show which release is running
 
 Options for every command
@@ -378,10 +378,12 @@ Example
 const EMBED: &str = "\
 Usage: fatfish embed [--backfill]
        fatfish embed --install-model DIR
+       fatfish embed --install-runtime FILE
 
-Fill missing vectors, or install the model.
-Search uses bm25 until a model is installed.
-Capture never waits on an embedding.
+Fill missing vectors, or install the model
+or the ONNX Runtime library. Search uses
+bm25 until both are installed. Capture
+never waits on an embedding.
 
 --backfill is safe to repeat. A forgotten
 item is not embedded again.
@@ -390,11 +392,19 @@ item is not embedded again.
 and copies it under the home directory.
 fatfish does not download a model.
 
+--install-runtime checks the library
+sha256 and copies it next to the model.
+Linux and macOS each have their own pin.
+fatfish does not download a runtime.
+
 Options
   --backfill   Fill vectors for stored text
   --install-model DIR
                Copy a checked model into
                the home directory
+  --install-runtime FILE
+               Copy a checked runtime
+               library into the home
 
 Example
   fatfish embed --backfill

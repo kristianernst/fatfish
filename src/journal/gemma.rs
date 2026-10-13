@@ -1,20 +1,21 @@
 //! EmbeddingGemma 2, text only, 256 dimensions.
 //! Image, video and audio inputs are empty `[0, 512]` tensors.
-//! The ONNX Runtime library is the vendored file. Nothing is downloaded.
+//! The ONNX Runtime library is a pinned local file. Nothing is downloaded.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+use ort::memory::Allocator;
 use ort::session::Session;
 use ort::value::Tensor;
 use tokenizers::{Tokenizer, TruncationParams};
 
-use super::hybrid::{Encoder, MODEL_ID, ort_library};
+use super::hybrid::{Encoder, MODEL_ID, runtime_library};
 
 const DIM: usize = 256;
 const WIDE: usize = 768;
-const FEATURES: i64 = 512;
+const FEATURES: usize = 512;
 const MAX_TOKENS: usize = 512;
 
 pub struct Gemma {
@@ -22,12 +23,9 @@ pub struct Gemma {
     session: Mutex<Session>,
 }
 
-pub fn runtime_present() -> bool {
-    ort_library().is_some()
-}
-
 pub fn load(dir: &Path) -> Result<Gemma, String> {
-    init_runtime()?;
+    let lib = runtime_library(dir).ok_or_else(|| "onnx runtime is not installed".to_owned())?;
+    init_runtime(&lib)?;
     let mut tokenizer =
         Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|err| err.to_string())?;
     let truncation = TruncationParams {
@@ -49,11 +47,10 @@ pub fn load(dir: &Path) -> Result<Gemma, String> {
     })
 }
 
-fn init_runtime() -> Result<(), String> {
+fn init_runtime(lib: &Path) -> Result<(), String> {
     static READY: OnceLock<Result<(), String>> = OnceLock::new();
     READY
         .get_or_init(|| {
-            let lib = ort_library().ok_or_else(|| "onnx runtime is not installed".to_owned())?;
             let path = lib.display().to_string();
             match catch_unwind(AssertUnwindSafe(|| {
                 ort::init_from(path)
@@ -123,7 +120,9 @@ fn tensor_i64(seq: i64, data: Vec<i64>) -> Result<Tensor<i64>, String> {
 }
 
 fn empty_features() -> Result<Tensor<f32>, String> {
-    Tensor::from_array((vec![0, FEATURES], Vec::<f32>::new())).map_err(|err| err.to_string())
+    // `from_array` rejects a 0-length axis. The text-only graph still wants
+    // `[0, 512]`, which `CreateTensorAsOrtValue` accepts.
+    Tensor::<f32>::new(&Allocator::default(), [0usize, FEATURES]).map_err(|err| err.to_string())
 }
 
 fn unit(wide: &[f32]) -> Vec<f32> {

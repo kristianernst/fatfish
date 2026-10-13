@@ -293,21 +293,45 @@ fn fake_search_timing() {
 }
 
 #[test]
+fn install_runtime_rejects_a_bad_hash() {
+    let dir = std::env::temp_dir().join(format!("fatfish-runtime-{}", random_id().unwrap()));
+    fs::create_dir_all(&dir).unwrap();
+    let foreign = if cfg!(target_os = "macos") {
+        "libonnxruntime.so"
+    } else {
+        "libonnxruntime.dylib"
+    };
+    let dest = dir.join("dest");
+    fs::write(dir.join(foreign), b"nope").unwrap();
+    let err = install_runtime(&dest, &dir.join(foreign)).unwrap_err();
+    assert!(err.contains("named"), "{err}");
+    let own = super::super::hybrid::runtime_file();
+    fs::write(dir.join(own), b"nope").unwrap();
+    let err = install_runtime(&dest, &dir.join(own)).unwrap_err();
+    assert!(err.contains("sha256"), "{err}");
+    assert!(!dest.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[ignore]
 fn real_model_smoke() {
     let Some(dir) = std::env::var_os("FATFISH_MODEL_DIR").map(std::path::PathBuf::from) else {
         eprintln!("real model smoke skipped: FATFISH_MODEL_DIR is unset");
         return;
     };
-    if !model_installed(&dir) || !embedding_runtime() {
+    if !model_installed(&dir) || !embedding_runtime(&dir) {
         eprintln!("real model smoke skipped: model or runtime missing");
         return;
     }
     #[cfg(feature = "embed-ort")]
     {
         let encoder = super::super::gemma::load(&dir).unwrap();
+        let _ = encoder.embed_query("warmup").unwrap();
+        let started = Instant::now();
         let vec = encoder.embed_query("alpha").unwrap();
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(vec.len(), 256);
-        eprintln!("real model smoke ok");
+        eprintln!("real model smoke: dim {} in {ms:.2} ms", vec.len());
     }
 }
