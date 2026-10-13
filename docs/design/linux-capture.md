@@ -46,13 +46,13 @@ AT-SPI2 is the Linux accessibility bus. It is a separate D-Bus bus (found throug
 | Firefox | Full web tree and URL. | Same start-time sensitivity, and `GNOME_ACCESSIBILITY=1` may be needed on some sessions. |
 | GNOME Terminal, Console, Tilix, Terminator (VTE) | VTE exposes the visible screen as `Text`. | Visible text only, not scrollback. |
 | Konsole | Text through Qt. | Visible screen only. |
-| xterm, urxvt, Alacritty, kitty, WezTerm, Ghostty, foot | Little or nothing: no AT-SPI, or a bare window with no text. | Real gap. The Terminal lens would get only the title. Do not scrape the PTY or screen; a title-only capture is the honest result. |
+| xterm, urxvt, Alacritty, kitty, WezTerm, Ghostty, foot | Little or nothing: no AT-SPI, or a bare window with no text. | Real gap. The capture is title-only, with the Terminal lens applied and window consent required. Never scrape the PTY or screen. |
 | Java (Swing), Tk, games, canvas apps | Java only with the ATK wrapper installed. | Treat as title-only. |
 
 ### Gaps that matter for parity
 
 - No guaranteed "on" switch. AT-SPI is opt-in at the session and app level; the capture can only be as good as the running apps' bridges. `fatfish status` should say when the a11y bus is off rather than return a silent empty capture.
-- Turning accessibility on is a session-wide side effect (other apps may change behavior, screen-reader hints appear). It must be an explicit, named step for the owner, not something fatfish flips quietly.
+- Turning accessibility on is a session-wide side effect (other apps may change behavior, screen-reader hints appear). fatfish never turns it on itself; it only explains how, and the owner does it.
 - Calls are per-object D-Bus round trips. A 20,000-node walk can take seconds. Use `Cache.GetItems` where the app supports it, a per-call timeout like the Mac's one second, and the same 20,000-node cap.
 - Wayland does not restrict AT-SPI, but some sandboxed (Flatpak) apps reach the a11y bus only through the portal-proxied socket. That is normally allowed.
 
@@ -73,14 +73,14 @@ There is no global focus API by design. A normal client cannot learn which other
 | Option | Works on | What it gives | Cost |
 | --- | --- | --- | --- |
 | AT-SPI `ACTIVE` state | any session with a11y on | The active frame of each a11y app, so the frontmost a11y-enabled window. | Misses apps without a11y. Mostly good enough for capture, since a window with no tree has nothing to capture beyond a title. |
-| GNOME Shell extension | GNOME (Mutter) | `global.display.focus_window`, with `get_wm_class()`, `get_gtk_application_id()`, `get_sandboxed_app_id()`, `get_pid()`, `get_title()`, exposed on a private D-Bus name. | The owner has to install and enable an extension. Extension APIs break across GNOME versions. Must reply only to fatfish's own process. |
-| KWin script | KDE Plasma 6 | `workspace.activeWindow` with `resourceClass`, `desktopFileName`, `pid`, `caption`; sends to fatfish with `callDBus`. | Loaded through KWin's `Scripting` D-Bus interface; script API changed between Plasma 5 and 6. |
+| GNOME Shell extension (later) | GNOME (Mutter) | `global.display.focus_window`, with `get_wm_class()`, `get_gtk_application_id()`, `get_sandboxed_app_id()`, `get_pid()`, `get_title()`, exposed on a private D-Bus name. | The owner has to install and enable an extension. Extension APIs break across GNOME versions. Must reply only to fatfish's own process. |
+| KWin script (later) | KDE Plasma 6 | `workspace.activeWindow` with `resourceClass`, `desktopFileName`, `pid`, `caption`; sends to fatfish with `callDBus`. | Loaded through KWin's `Scripting` D-Bus interface; script API changed between Plasma 5 and 6. |
 | `wlr-foreign-toplevel-management-unstable-v1` | wlroots compositors (Sway, Hyprland, river, labwc), also Wayfire | Every toplevel's `app_id`, title and `activated` state. | No pid. Not on GNOME or KDE. |
 | `ext-foreign-toplevel-list-v1` | newer compositors (Sway, KWin, COSMIC, Mutter recent versions vary) | Toplevel `app_id`, title and an identifier. | No activated state, so no focus by itself. |
 | `xdg-desktop-portal` | any session with portals | No focus or window-list API. Screencast and Screenshot give pixels, with a picker, and are out of scope (we capture text, not pixels). `org.freedesktop.portal.GlobalShortcuts` is the useful part: a consented global hotkey for the capture trigger. | GlobalShortcuts is not on every desktop yet (GNOME 48+, KDE 5.27+, Hyprland). |
 | XWayland | X11 apps under Wayland | `_NET_ACTIVE_WINDOW` sees only X11 windows. | Wrong answer whenever a native Wayland window is in front. Do not rely on it. |
 
-Recommendation for Wayland: use AT-SPI `ACTIVE` state as the portable baseline, with the compositor helper (GNOME extension, KWin script, wlroots protocol) as an optional precision source for the identity of the front window. When they disagree or nothing is active, capture nothing and say why.
+Decision for Wayland: AT-SPI `ACTIVE` state is the portable baseline, with the wlroots foreign-toplevel protocol as the only precision source for now. The GNOME Shell extension and KWin script come later. When they disagree or nothing is active, capture nothing and say why.
 
 The trigger: on X11, a global key grab (`XGrabKey`) for the same Control-Alt-Super-F chord; on Wayland, the GlobalShortcuts portal, falling back to a plain `fatfish capture-window` command the owner binds in their desktop's own shortcut settings. That fallback works everywhere and needs no special API.
 
@@ -141,7 +141,7 @@ BRA-277 makes `capture_enabled` track consent instead of stored data, and adds `
 | never enabled (default) | No a11y walk, no focus read, no hotkey registered. `fatfish capture` with a window tree is refused. |
 | `on` | Capture runs only on the owner's hotkey or command, one window, once. |
 | `paused` | Same as off for capture; the hotkey answers "window capture is paused". Resume brings it back without re-asking. |
-| `off` | Hotkey unregistered, helper (extension, script) told to stop replying. |
+| `off` | Hotkey unregistered; the walker never starts. |
 
 Pause or disable stops capture immediately. Two checks make that true:
 
@@ -150,7 +150,7 @@ Pause or disable stops capture immediately. Two checks make that true:
 
 Health: `live` after a capture succeeded with consent on, `idle` when on with nothing captured lately, `failed` when the a11y bus is unreachable or the focus source gave no answer. A failed capture never falls back to something broader.
 
-Enabling the `window` source on Linux does not switch on session accessibility. That is a separate, explained step the owner takes.
+Window consent is per machine: one `window` consent per journal, and each journal belongs to one machine. Enabling it does not switch on session accessibility; fatfish only explains how, and the owner does it.
 
 ## 5. Privacy fence and redaction, at parity with the Mac
 
@@ -162,7 +162,7 @@ The Linux fence is the Mac's fence, with no Linux-only relaxations:
 
 - Same rules. The Linux walker feeds the same `lens.rs`. `CHROME` and `CONTROLS` are dropped, sidebars stay out, and the 30 KB `MAX_TEXT` cut applies.
 - Password and secure fields skipped. A `PASSWORD_TEXT` node, or any node with the `PROTECTED`/password object attribute, never has `GetText` called. The walker skips the read, not the lens; the secret never enters fatfish's memory.
-- Same denylist. The ingest secret gate (`looks_secret`) is shared code, so a window capture with a key shape is rejected whole on Linux exactly as on the Mac. fatfish's own windows are skipped, as the Mac skips its own app.
+- Same denylist. Today the Mac has no app denylist; the explicit default app denylist (password managers plus an owner-editable list) is a separate ticket after phase 1 and lands on both platforms at once. The ingest secret gate (`looks_secret`) is shared code, so a window capture with a key shape is rejected whole on Linux exactly as on the Mac. fatfish's own windows are skipped, as the Mac skips its own app.
 - One active window per capture, never the whole desktop, never background windows.
 - No pixels, no screenshots, no screencast portal, no keystroke logging, no clipboard.
 - Value cap like the Mac's: at most the last 1,000,000 characters of any text object.
@@ -185,14 +185,14 @@ Versions and licenses read from crates.io on 2026-10-13. The repo's stance: MIT 
 | `ashpd` | 0.13.13 | MIT | 1.87 | xdg-desktop-portal client (GlobalShortcuts). | Usable with `async-io` and no default features; check that its default runtime is not tokio before adding it. Phase 3 at the earliest. |
 | `accesskit` | 0.25.1 | MIT OR Apache-2.0 | 1.87 | Accessibility provider for apps. | Not a fit: it exposes a tree, it does not read other apps. Listed to rule it out. |
 
-All licenses are on the `deny.toml` allow list, and every MSRV is at or under the repo's toolchain (Rust 1.91.1). The cost is the transitive graph: zbus brings `async-io`, `polling`, `event-listener`, `serde_repr`, `zvariant` and `enumflags2`, which is a big jump for a crate that has eight direct dependencies today.
+All licenses are on the `deny.toml` allow list, and every MSRV is at or under the repo's toolchain (Rust 1.91.1). The cost is the transitive graph: zbus brings `async-io`, `polling`, `event-listener`, `serde_repr`, `zvariant` and `enumflags2`, all in the walker binary, not the core one.
 
-Two risks to settle before code:
+Two rules for the code:
 
-- zbus can connect to TCP D-Bus addresses (`tcp:`), so it contains `std::net` use. The source guard scans fatfish's own code, not dependencies, but the promise is about behavior. The walker must connect only to the session and a11y Unix socket addresses it reads itself, and refuse any non-`unix:` address.
+- zbus can connect to TCP D-Bus addresses (`tcp:`). The walker refuses every non-`unix:` bus address; that check plus the `unshare -rn` test meets the no-network rule.
 - Pinning: each crate goes in with `=` versions like the rest, and `sh scripts/supply-chain.sh` has to pass with the new graph.
 
-Recommendation: `atspi` + `zbus` (blocking API, async-io only, no tokio) + `x11rb` for phase 1 and 2. Add `wayland-client` + `wayland-protocols-wlr` only if wlroots precision is wanted. Hold `ashpd` until GlobalShortcuts matters; the owner-bound `fatfish capture-window` command covers the trigger meanwhile. Put all of them behind a `linux-capture` cargo feature, target-gated to Linux, off by default, so the default CLI build and its no-network evidence do not change.
+Recommendation: `atspi` + `zbus` (blocking API, async-io only, no tokio) + `x11rb` for phase 1 and 2. Add `wayland-client` + `wayland-protocols-wlr` only if wlroots precision is wanted. Hold `ashpd` until GlobalShortcuts matters; the owner-bound `fatfish capture-window` command covers the trigger meanwhile. All of them belong to a separate walker binary, like the Mac's Swift probe. The core fatfish binary links no D-Bus, X11 or Wayland crate, so its dependency graph and no-network evidence do not change. The walker pipes the tree to `fatfish capture` on stdin, as the Mac app does.
 
 ## 7. Synthetic-only proof plan
 
@@ -206,7 +206,7 @@ No real session, ever. No capture of the owner's desktop, and no capture of a CI
 | Apps | a small synthetic GTK 4 test window (Python + PyGObject in `tests/` or a script) with fixture text: a heading, paragraphs, a link, a toolbar, buttons, a password entry holding a canary string, a text view holding a fake key shape; and `xterm` running `cat` on a fixture file |
 | Home | a temp `HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` per run; `fatfish init` there, never the real journal |
 | Goldens | the walker's emitted JSON and the stored item text, compared byte for byte, with a sums file like `tests/fixtures/bra188/SHA256SUMS` |
-| Runner | local scripts only, for example `scripts/linux-capture-proof.sh`; not added to CI (no Actions spend) and not to `check.sh` until it is fast and needs no extra packages |
+| Runner | local script, for example `scripts/linux-capture-proof.sh`; not in CI (no Actions spend). `check.sh` runs it only when `FATFISH_LINUX_PROOF=1` is set, never by default |
 
 Cases the goldens must prove:
 
@@ -227,22 +227,23 @@ X11 first. It has a real, documented focus API (`_NET_ACTIVE_WINDOW`), it runs h
 
 | Phase | Scope | Exit criteria |
 | --- | --- | --- |
-| 0. This note | Design, crate check, open questions. | George's review; open questions answered. |
-| 1. Walker on X11, synthetic | `linux-capture` feature; AT-SPI walker with the role table, password skip, caps; X11 active window; `fatfish capture-window` command; gated on BRA-277 `window` consent. | Section 7 cases 1 to 6 and 8 pass on Xvfb; `check.sh` exits 0 with the feature off and on; `supply-chain.sh` passes; default build's dependency graph unchanged. |
+| 0. This note | Design, crate check, George's decisions. | George's review. |
+| 1. Walker on X11, synthetic | Separate walker binary; AT-SPI walker with the role table, password skip, caps; X11 active window; `fatfish capture-window` command; gated on BRA-277 `window` consent. | Section 7 cases 1 to 6 and 8 pass on Xvfb; `check.sh` exits 0, and with `FATFISH_LINUX_PROOF=1` runs the proof too; `supply-chain.sh` passes; the core binary's dependency graph unchanged. |
+| 2a. App denylist (separate ticket) | Explicit default app denylist on both platforms: password managers (KeePassXC, 1Password, Bitwarden and the like) plus an owner-editable list. A denied app is never walked. | Denied apps store nothing on the Mac and on Linux, proven on synthetic trees; the list is editable and documented. |
 | 2. Linux app ids in the lens | Identity resolution order; Linux ids added to `APPS` with one synthetic tree test each. | Every added id has a passing test; unlisted ids read as Page. |
-| 3. Wayland | AT-SPI `ACTIVE` baseline; optional wlroots foreign-toplevel; GNOME extension and KWin script as separate, opt-in helpers; GlobalShortcuts trigger where present. | Case 7 passes on headless Sway and headless Weston; with no helper, capture still works from the `ACTIVE` state or refuses with a reason. |
-| 4. Status and health | `fatfish status` shows a11y bus off, helper missing, `live`/`idle`/`failed`. | Goldens for each state. |
+| 3. Wayland | AT-SPI `ACTIVE` baseline plus wlroots foreign-toplevel. No GNOME Shell extension or KWin script yet; those come later. | Case 7 passes on headless Sway and headless Weston; elsewhere capture works from the `ACTIVE` state or refuses with a reason. |
+| 4. Status and health | `fatfish status` shows a11y bus off, no focus source, `live`/`idle`/`failed`. | Goldens for each state. |
 | 5. Real apps | Only with Kristian's explicit go: owner-run dumps from named apps to replace synthetic trees. | Kristian's go recorded on the ticket. |
 
 Windows (UI Automation) is later and out of scope here. The wire format and lens are meant to carry over to it unchanged.
 
-## Open questions for George
+## Decisions (George, 2026-10-13)
 
-1. Is a new D-Bus dependency graph (zbus and friends, about a dozen crates) acceptable behind an off-by-default `linux-capture` feature, or should the walker live in a separate binary like the Mac's Swift probe?
-2. zbus can speak TCP D-Bus. Is a runtime check that refuses non-`unix:` bus addresses enough for BRA-220, or do we need a ruling (or a patched feature set) first?
-3. "Same denylist": the Mac has no app denylist today, only the secure-field skip, its own-app skip and the ingest secret gate. Should BRA-280 add an explicit app denylist (password managers such as KeePassXC, 1Password, Bitwarden; banking) for both platforms, or keep parity with what exists?
-4. Should fatfish ever turn session accessibility on for the owner (with a prompt), or only tell them how?
-5. Is a title-only capture for terminals without AT-SPI (kitty, Alacritty, foot) acceptable, or should those be refused?
-6. Will we ship or document the GNOME Shell extension and KWin script, given their per-version breakage, or rely on AT-SPI `ACTIVE` plus wlroots only?
-7. Does the synthetic proof script join `check.sh` eventually (it needs Xvfb, Weston or Sway, dbus and PyGObject), or stay a separate local gate?
-8. Does BRA-277 need a per-platform split of the `window` source (consent on the Mac but not on this Linux machine), or is one `window` consent per journal right, since a journal is per machine?
+1. The walker is a separate binary, like the Mac Swift probe. The core fatfish binary links no D-Bus, X11 or Wayland crate.
+2. Refusing every non-`unix:` bus address, together with the `unshare -rn` test, is enough for the no-network rule (BRA-220).
+3. Both platforms get an explicit default app denylist (password managers, plus a list the owner can edit). It is a separate ticket after phase 1.
+4. fatfish never enables session accessibility itself. It only explains how.
+5. Title-only capture for terminals without accessibility support is fine, with the lens applied and window consent required.
+6. AT-SPI plus wlroots only for now. The GNOME Shell extension and KWin script come later.
+7. The synthetic proof may join `check.sh` as opt-in only, behind `FATFISH_LINUX_PROOF=1`, never by default.
+8. Window consent is per machine: one `window` consent per journal, and a journal belongs to one machine.
