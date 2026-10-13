@@ -222,7 +222,8 @@ function chips(items) {
         const n = k === "all" ? items.length : items.filter(i => i.feeder === k).length;
         const b = button(`tl-chip${filter === k ? " is-on" : ""}`);
         b.setAttribute("aria-pressed", String(filter === k));
-        b.append(...(k === "all" ? [] : [img(TYPES[k][1])]), name, node("span", "tl-chip-n", String(n)));
+        b.setAttribute("aria-label", `${name}, ${count(n)}`);
+        b.append(...(k === "all" ? [] : [img(TYPES[k][1])]), node("span", "tl-chip-label", name), node("span", "tl-chip-n", String(n)));
         b.addEventListener("click", () => { filter = k; scrolled.timeline = 0; draw(); });
         el.append(b);
     }

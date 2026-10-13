@@ -614,7 +614,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 
     .tl-type-label,
     .tl-hint-word,
-    .tl-chip img,
+    .tl-chip:has(img) .tl-chip-label,
     .app-top .app-kbd {
         display: none;
     }
