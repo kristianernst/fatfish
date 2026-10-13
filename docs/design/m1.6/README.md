@@ -35,7 +35,7 @@ Keep the supplied Grok Bot material language: dark chrome, soft charcoal glass, 
 
 At the 1440 × 900 target, Browse places the 1 pt spine at **x344**. Selection moves the **entire spine and all its points to x28**, the center of the far-left icon rail. No spine or origin marker remains in the middle. The unfilled rail occupies 216 pt; context starts at x256 and fills the remaining reading area. The selected point is identified by a small edge mark and stronger text, not a filled sidebar.
 
-All cluster icon centers preserve their y coordinates. The same scoped UTC minute keys and observation references remain present. Range captions reflow beside the rail as the shared spine translates. The 90 pt specimen spacing orders displayed ranges; it is not a proportional measure of time or productivity. [time-groups.md](time-groups.md) defines fixed 60-second UTC membership, retained-evidence eligibility, distinct-app ordering and exhaustive +K. A group is references only: each stored observation still belongs to one app/source.
+All cluster icon centers preserve their y coordinates. The same scoped 15-minute keys and observation references remain present. Range captions reflow beside the rail as the shared spine translates. The 90 pt specimen spacing orders displayed ranges; it is not a proportional measure of time or productivity. [time-groups.md](time-groups.md) defines fixed 15-minute membership, retained-evidence eligibility, distinct-app ordering and exhaustive +K. A group is references only: each stored observation still belongs to one app/source.
 
 | Trigger | Continuity and behavior |
 |---|---|

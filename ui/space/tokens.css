@@ -36,4 +36,27 @@
     --type-info-quiet-leading: 19px;
     --type-body-size: 18px;
     --type-body-leading: 28px;
+    /* BRA-282: the app type scale (Inter, sentence case; mono is Geist Mono). Info and Body stay for the install and plate pages. */
+    --type-meta-size: 11px;
+    --type-meta-leading: 14px;
+    --type-caption-size: 12px;
+    --type-caption-leading: 16px;
+    --type-label-size: 12px;
+    --type-label-leading: 16px;
+    --type-ui-size: 13px;
+    --type-ui-leading: 18px;
+    --type-pane-size: 15px;
+    --type-pane-leading: 20px;
+    --type-page-size: 20px;
+    --type-page-leading: 26px;
+    --type-mono-size: 12px;
+    --type-mono-leading: 18px;
+    /* BRA-282: row heights. Timeline rows are 15-minute buckets (ui/space/app.js RANGE_MS). */
+    --row-height-menu: 28px;
+    --row-height-compact: 32px;
+    --row-height-source: 40px;
+    --row-height-timeline: 44px;
+    /* BRA-282: the switch in rows. On is text/primary; steel (accent/control) only on keyboard focus. */
+    --switch-width: 29px;
+    --switch-height: 16px;
 }

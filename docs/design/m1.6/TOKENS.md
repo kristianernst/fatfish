@@ -128,4 +128,25 @@ Increased Contrast strengthens focus and checkbox boundaries. Reduced Transparen
 
 ## Time-group and preference intent
 
-Native version 7 records the 60-second UTC bucket, three-icon limit, latest-retained-start ordering, exhaustive distinct-app overflow and ten-row rendering target independently. Preferences record proposed menus, fixed read-only advanced limits and the required retention confirmation. The JSON explicitly marks editable numeric bounds unvalidated. These fields are design intent; no new observation schema or production settings parser is introduced. See [time-groups.md](time-groups.md) and [Settings](README.md#settings--storage--memory).
+Native version 7 records the 15-minute local-time bucket (the live app's `RANGE_MS`; BRA-282 replaced the earlier 60-second UTC bucket), three-icon limit, latest-retained-start ordering, exhaustive distinct-app overflow and ten-row rendering target independently. Preferences record proposed menus, fixed read-only advanced limits and the required retention confirmation. The JSON explicitly marks editable numeric bounds unvalidated. These fields are design intent; no new observation schema or production settings parser is introduced. See [time-groups.md](time-groups.md) and [Settings](README.md#settings--storage--memory).
+
+## App scale (BRA-282)
+
+`ui/space/tokens.css` adds the app type scale, row heights and switch size. Inter, sentence case, no all caps; mono is Geist Mono. Spacing reuses the existing space tokens.
+
+| Token | Value | Use |
+|---|---|---|
+| type/meta | 11 / 14 | key hints, counts |
+| type/caption | 12 / 16 | secondary text, state labels |
+| type/label | 12 / 16, 600 | section labels |
+| type/ui | 13 / 18 | row titles, menu items, inputs, buttons (500) |
+| type/pane | 15 / 20, 600 | pane and dialog titles |
+| type/page | 20 / 26, 600 | page titles |
+| type/mono | 12 / 18 | paths, commands |
+| row-height/menu | 28 | menu rows |
+| row-height/compact | 32 | compact lists |
+| row-height/source | 40 | source rows |
+| row-height/timeline | 44 | timeline rows (one 15-minute bucket each) |
+| switch | 29 × 16 | in rows; on = text/primary, steel only on keyboard focus |
+
+The app background is bg/elevated `#121212`; hover and the palette sit one step up on bg/panel.

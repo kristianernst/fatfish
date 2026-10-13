@@ -5,7 +5,7 @@
 ## Membership and icons
 
 1. Apply the explicit workspace, date, source, query and modality scope. Check current retained references and read authorization; historical `modality_status: available` alone is insufficient.
-2. Assign each eligible observation once, using its envelope `time.wall_start`: `start = floor(unix_milliseconds / 60000) * 60000`. The range is **[start, start + 60 seconds)**, anchored to UTC. An observation spanning a boundary belongs to its start range only. Do not use overlap chaining or change the grain to suit the number of apps.
+2. Assign each eligible observation once, using its envelope `time.wall_start`: `start = floor(unix_milliseconds / 900000) * 900000`. The range is **[start, start + 15 minutes)**, a fixed slot of local time, as the live app does (`RANGE_MS` in ui/space/app.js; BRA-282). An observation spanning a boundary belongs to its start range only. Do not use overlap chaining or change the grain to suit the number of apps.
 3. Eligible means at least one currently retained, readable representation remains in the selected modality/query scope. Failed-only, gap-only, expired-only and deleted-only history contributes no icon or count. A text capture with a failed image may still qualify through retained text. Search matches retained text; it does not imply an image match.
 4. Group eligible members by their exact `source.application.bundle_id`. Multiple profiles/windows from the same app contribute one icon, while each observation retains its own source/profile and provenance in context.
 5. Each app's rank key is the **latest eligible retained observation `wall_start`** in the range. Sort descending by that timestamp, then ascending by `bundle_id` as a deterministic tie-break. Never rank by capture duration, window size, time spent, number of records or inferred importance.
@@ -23,7 +23,7 @@ Each stack section names its local app, approved label/locator, source kind/prof
 
 Share and Forget remain scoped to an explicitly selected **observation and modality/selection**, not implicitly to every app in the range. The Share sheet names the Chrome text interval and excludes images. Group browsing does not authorize multi-app export, capture or deletion. Pause stays visible above context, Share, Settings and confirmation overlays.
 
-The group identity is the explicit scope plus UTC start. Display local times with date and offset/zone; repeated daylight-saving labels must remain distinguishable, while UTC membership is unchanged. The default CEST specimen uses 10:15–10:16, representing 08:15–08:16Z. These ranges provide navigation, not an elapsed-work metric or a claim of causal continuity.
+The group identity is the explicit scope plus the slot start. Display local times with date and offset/zone; repeated daylight-saving labels must remain distinguishable. The default CEST specimen used 10:15–10:16 from the earlier 60-second grain; the live grain is 15 minutes (10:15–10:30). These ranges provide navigation, not an elapsed-work metric or a claim of causal continuity.
 
 On expiry, Forget, permission loss or query change, clear invalid evidence/selection/preview immediately and recompute the group. Preserve focus on a surviving accessible identity where possible. If no evidence remains, show a truthful empty state; do not retain stale app icons as a history of forbidden sources. Back restores scope, query and scroll. Reduced Motion applies the final geometry directly; interrupted movement retargets without a queue.
 

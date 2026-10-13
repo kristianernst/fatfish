@@ -20,7 +20,7 @@ body {
 
 body {
     margin: 0;
-    background: var(--color-bg-canvas);
+    background: var(--color-bg-elevated);
     color: var(--color-text-primary);
     font-family: var(--font);
     -webkit-font-smoothing: antialiased;
@@ -164,7 +164,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 
 .tl-range:hover,
 .cx-row:hover {
-    background: var(--color-bg-elevated);
+    background: var(--color-bg-panel);
 }
 
 .tl-range:active,
@@ -335,7 +335,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     gap: var(--space-2);
     margin: 0;
     padding: var(--space-3) var(--inset) var(--space-4);
-    background: linear-gradient(var(--color-bg-canvas) calc(100% - var(--space-2)), transparent);
+    background: linear-gradient(var(--color-bg-elevated) calc(100% - var(--space-2)), transparent);
     font-size: var(--label-size);
     font-weight: 600;
     line-height: var(--label-leading);
@@ -493,7 +493,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 .tl-skel span {
     height: 10px;
     border-radius: var(--radius-pill);
-    background: var(--color-bg-elevated);
+    background: var(--color-bg-panel);
 }
 
 .tl-skel span:nth-child(2) {
@@ -538,7 +538,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     margin-bottom: var(--space-3);
     border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-full);
-    background: var(--color-bg-elevated);
+    background: var(--color-bg-panel);
 }
 
 .tl-empty-title {
@@ -873,7 +873,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     gap: 0;
     padding: 0;
     border-color: var(--color-border-default);
-    background: var(--color-bg-elevated);
+    background: var(--color-bg-panel);
     box-shadow: 0 24px 64px var(--color-bg-overlay);
 }
 

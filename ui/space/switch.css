@@ -1,0 +1,55 @@
+/* The source switch (BRA-277 consent, BRA-282 restyle). 29×16 in rows.
+   On is text/primary on a gray track; steel (accent/control) appears only on keyboard focus.
+   Markup: <button type="button" role="switch" aria-checked="true" class="switch"></button> */
+.switch {
+    position: relative;
+    box-sizing: border-box;
+    flex: none;
+    width: var(--switch-width);
+    height: var(--switch-height);
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--color-border-strong);
+    border-radius: var(--radius-full);
+    background: var(--color-bg-panel);
+    cursor: pointer;
+    outline: none;
+}
+
+.switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: calc(var(--switch-height) - 6px);
+    height: calc(var(--switch-height) - 6px);
+    border-radius: var(--radius-full);
+    background: var(--color-icon-default);
+}
+
+.switch[aria-checked="true"] {
+    border-color: var(--color-text-primary);
+    background: var(--color-text-primary);
+}
+
+.switch[aria-checked="true"]::after {
+    left: calc(var(--switch-width) - var(--switch-height) + 2px);
+    background: var(--color-bg-canvas);
+}
+
+.switch:focus-visible,
+.switch.is-focus {
+    box-shadow: 0 0 0 2px var(--color-bg-elevated), 0 0 0 4px var(--color-accent-control);
+}
+
+.switch:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .switch,
+    .switch::after {
+        transition: left 120ms ease-out, background-color 120ms ease-out;
+    }
+}
