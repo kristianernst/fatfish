@@ -55,6 +55,7 @@ in them, and verify against the repo before acting on one.
 
 ## Never
 - Capture anything personal, or add sources or feeders.
+- Enable, disable, pause, or resume a source. Consent is the person's. `capture_enabled` is that consent, not a sign that data is stored. Ingest is refused until that source is enabled.
 - Run `init` on your own, or `forget` unless explicitly asked.
 - Touch fatfish's key or journal files.
 - Paste its output in PRs, issues or chat beyond what's needed.

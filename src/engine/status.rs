@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
+use super::consent::{Book, Consent};
 use super::{Error, agents, second, source, wall_utc};
 use crate::journal::Journal;
 use crate::policy::ids::Feeder;
@@ -13,11 +14,18 @@ use crate::runtime::sink::Sink;
 /// A source is live while its last event is this recent; idle after.
 const LIVE: Duration = Duration::hours(24);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Live,
     Idle,
     /// An open gap record names this feeder.
     Failed,
+    /// Enabled, with nothing retained. JSON `enabled`.
+    Enabled,
+    /// Consent kept, capture held. JSON `paused`. Not a coverage gap.
+    Paused,
+    /// Consent revoked. JSON `off`. Not a coverage gap.
+    Off,
 }
 
 pub struct Source {
@@ -49,7 +57,9 @@ pub enum Continuity {
 pub struct Health {
     pub generated_at: String,
     pub continuity: Continuity,
-    /// Git, note, window: only those with a retained item or an open gap.
+    /// True when any recorded consent is enabled or paused.
+    pub capture_enabled: bool,
+    /// Git, note, window, only where consent was recorded.
     pub sources: Vec<Source>,
     /// An upgrade marker that outlived a successful open (`upgrade_marker_stuck` in
     /// `Journal::inspect`).
@@ -83,14 +93,21 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
             open.push((start, feeder, gap));
         }
     }
+    let book = Book::decode(journal.read_source_consent()?.as_deref())
+        .map_err(|_| Error::of("internal"))?;
     let failed_at = |f: Feeder| open.iter().find(|(_, of, _)| *of == Some(f)).map(|o| o.0);
     let sources = last.iter().filter_map(|&(feeder, at, locators)| {
+        let consent = book.get(feeder)?;
         let failed = failed_at(feeder);
-        let state = match (failed, at) {
-            (Some(_), _) => State::Failed,
-            (None, None) => return None,
-            (None, Some(at)) if now - at <= LIVE => State::Live,
-            (None, Some(_)) => State::Idle,
+        let state = match consent {
+            Consent::Off => State::Off,
+            Consent::Paused => State::Paused,
+            Consent::Enabled => match (failed, at) {
+                (Some(_), _) => State::Failed,
+                (None, None) => State::Enabled,
+                (None, Some(at)) if now - at <= LIVE => State::Live,
+                (None, Some(_)) => State::Idle,
+            },
         };
         Some(Source {
             feeder,
@@ -123,6 +140,7 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
     Ok(Health {
         generated_at: format(now),
         continuity,
+        capture_enabled: book.capture_enabled(),
         sources,
         upgrade_marker: journal.upgrade_marker(),
     })

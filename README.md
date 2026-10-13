@@ -60,7 +60,10 @@ If `XDG_CONFIG_HOME` is set (an absolute path), the key goes to `$XDG_CONFIG_HOM
 
 ### Add a note and read it back
 
+Capture stays off until you enable a source. `fatfish source` turns one source on, off, or pauses it. Pause keeps consent; disable revokes it.
+
 ```sh
+fatfish source enable notes
 fatfish ingest --feeder note --ref first-note \
   --locator my-project --text "Chose SQLite for the index because it needs search"
 ```
