@@ -70,6 +70,7 @@ private func captureTree() -> Data? {
     // Chromium and Electron build their web accessibility tree only when a client asks.
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     guard let window = attribute(app, kAXFocusedWindowAttribute) else { return nil }
+    let focused = attribute(app, kAXFocusedUIElementAttribute)
     var nodes: [[String: Any]] = []
     var stack = [(window as! AXUIElement, 0)]
     while let (element, depth) = stack.popLast(), nodes.count < 20_000 {
@@ -79,12 +80,16 @@ private func captureTree() -> Data? {
         ] {
             if let text = attribute(element, name) as? String, !text.isEmpty { node[key] = text }
         }
-        if attribute(element, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
+        let subrole = attribute(element, kAXSubroleAttribute) as? String
+        if let subrole, !subrole.isEmpty { node["subrole"] = subrole }
+        if subrole != kAXSecureTextFieldSubrole,
             let value = attribute(element, kAXValueAttribute) as? String, !value.isEmpty
         {
             node["value"] = String(value.suffix(1_000_000))
         }
         if let url = attribute(element, kAXURLAttribute) as? URL { node["url"] = url.absoluteString }
+        if attribute(element, kAXSelectedAttribute) as? Bool == true { node["selected"] = true }
+        if let focused, CFEqual(focused, element) { node["focused"] = true }
         nodes.append(node)
         let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
         stack += children.reversed().map { ($0, depth + 1) }
@@ -143,7 +148,7 @@ private final class Files: NSObject, WKURLSchemeHandler {
     private let root = Bundle.main.resourceURL!.appendingPathComponent("ui").standardizedFileURL
     private let types = [
         "html": "text/html", "js": "text/javascript", "css": "text/css",
-        "svg": "image/svg+xml", "txt": "text/plain",
+        "svg": "image/svg+xml", "png": "image/png", "txt": "text/plain",
     ]
 
     func webView(_: WKWebView, start task: WKURLSchemeTask) {
@@ -209,6 +214,12 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         window.title = "fatfish"
+        // The title bar takes the page's canvas color (--color-bg-canvas) and keeps only the traffic lights.
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = NSColor(srgbRed: 8 / 255, green: 8 / 255, blue: 8 / 255, alpha: 1)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = NSSize(width: 880, height: 560)
         window.isReleasedWhenClosed = false
         window.contentView = web
         window.center()
@@ -220,7 +231,11 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
         shot.target = self
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "fish", accessibilityDescription: "fatfish")
+        // The fish silhouette from the bundle, drawn as a template so it follows the menu bar's color.
+        let icon = NSImage(named: "MenuBarIcon") ?? NSImage(systemSymbolName: "fish", accessibilityDescription: nil)
+        icon?.isTemplate = true
+        icon?.accessibilityDescription = "fatfish"
+        item.button?.image = icon
         item.menu = menu
 
         // A menu-bar app has no visible main menu, but its key equivalents still route text editing.

@@ -9,15 +9,22 @@ const KINDS = { git: "Commit", note: "Note", window: "Window capture" };
 const GLYPHS = { git: "git", note: "notes", window: "archive" };
 
 const hhmm = d => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const count = n => `${n} item${n === 1 ? "" : "s"}`;
+const button = (cls, text) => Object.assign(node("button", cls, text), { type: "button" });
+const motion = () => matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
 
 function clock(t) {
     const d = new Date(t);
     return d.toDateString() === new Date().toDateString() ? hhmm(d) : d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-function dayLabel(d) {
-    const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 864e5);
-    return days === 0 ? "Today" : days === 1 ? "Yesterday" : d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+// Today, Yesterday or the weekday within a week, with its date beside it; an older day is its date.
+function day(t) {
+    const d = new Date(t);
+    const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(t).setHours(0, 0, 0, 0)) / 864e5);
+    if (days > 6) return [d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }), ""];
+    return [days === 0 ? "Today" : days === 1 ? "Yesterday" : d.toLocaleDateString([], { weekday: "long" }),
+        d.toLocaleDateString([], { month: "long", day: "numeric" })];
 }
 
 const appName = item => item.feeder === "note" ? item.locator || "Notes" : item.locator || KINDS[item.feeder];
@@ -42,10 +49,11 @@ function icon(item) {
     return tile;
 }
 
-// Newest first in, newest first out: one range per fixed 15-minute slot of local time.
+// Newest first: one range per fixed 15-minute slot of local time. Items come in stored order, and
+// a commit can be stored well after its commit time, so they go in time order first.
 function ranges(items) {
     const out = [];
-    for (const item of items) {
+    for (const item of [...items].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))) {
         const start = slot(item.at);
         const last = out[out.length - 1];
         if (last?.start === start) last.items.push(item);
@@ -70,26 +78,49 @@ function rangeLabel(range) {
     return `${hhmm(new Date(range.start))}–${hhmm(new Date(range.start + RANGE_MS))}`;
 }
 
+// One section per day under a sticky label; a range after an idle hour or more sits apart.
 function timeline(all, compact) {
     const el = node("div", `tl${compact ? " is-rail" : ""}`);
-    let day = "";
+    let key = "", group, newer;
     for (const range of all) {
-        const label = dayLabel(new Date(range.start));
-        if (label !== day) el.append(node("p", "tl-day", (day = label)));
+        if (new Date(range.start).toDateString() !== key) {
+            key = new Date(range.start).toDateString();
+            const [name, date] = day(range.start);
+            group = wrap(node("section", "tl-day"), wrap(node("h2", "tl-day-label", name), ...(date && !compact ? [node("span", "tl-date", date)] : [])));
+            el.append(group);
+            newer = null;
+        }
         const { el: icons, names } = cluster(range);
-        const b = Object.assign(node("button", `tl-range${range.start === selected ? " is-selected" : ""}`), { type: "button" });
-        b.append(node("span", "tl-time", compact ? hhmm(new Date(range.start)) : rangeLabel(range)), icons);
+        const b = button(`tl-range${range.start === selected ? " is-selected" : ""}${newer - range.start >= 5 * RANGE_MS ? " is-apart" : ""}`);
+        b.dataset.start = range.start;
+        if (range.start === selected) b.setAttribute("aria-current", "true");
+        b.append(node("span", "tl-time", hhmm(new Date(range.start))), icons);
         if (!compact) {
-            const n = range.items.length;
             const more = names.length > 2 ? ` +${names.length - 2}` : "";
             b.append(wrap(node("span", "tl-text"),
                 node("span", "tl-title", lines(range.items[0])[0] || KINDS[range.items[0].feeder]),
-                node("span", "tl-detail", `${names.slice(0, 2).join(", ")}${more} · ${n} item${n === 1 ? "" : "s"}`)));
+                node("span", "tl-detail", `${names.slice(0, 2).join(", ")}${more} · ${count(range.items.length)}`)));
         }
         b.addEventListener("click", () => openRange(range.start));
-        el.append(b);
+        group.append(b);
+        newer = range.start;
     }
     return el;
+}
+
+// Quiet placeholder rows for the first load; app.css only shows them if the answer is slow.
+function loading() {
+    const el = node("div", "tl is-loading");
+    for (let i = 0; i < 8; i++) el.append(wrap(node("div", "tl-skel"), node("span"), node("span"), node("span")));
+    return el;
+}
+
+function empty() {
+    const [title, detail] = state.listErr ? [state.listErr, ""]
+        : query ? [`No matches for “${query}”`, "Try fewer or different words."]
+        : ["Nothing yet", "Notes, commits and window captures show up here. ⌃⌥⌘F captures the front window."];
+    return wrap(node("div", "tl-empty"), wrap(node("span", "tl-empty-mark"), img(query ? "search" : "archive")),
+        node("p", "tl-empty-title", title), ...(detail ? [node("p", "tl-empty-detail", detail)] : []));
 }
 
 // A capture's markdown-like text as blocks: "## " lines as subheadings, "[image: ...]" muted, and
@@ -119,31 +150,27 @@ function detail(item) {
     const url = rest.find(looksUrl);
     const body = text.trim().split("\n").slice(1).map(l => l.trimEnd()).filter(l => l.trim() !== url)
         .join("\n").replace(/\n{3,}/g, "\n\n").trim();
-    const el = node("article", `cx-item${item.id === target ? " is-target" : ""}`);
+    const el = node("article", "cx-item");
     el.dataset.id = item.id;
-    el.append(wrap(node("div", "cx-head"), icon(item),
+    el.append(wrap(node("header", "cx-meta"), icon(item),
         node("span", "cx-app", appName(item)), node("span", "cx-kind", KINDS[item.feeder]), node("span", "cx-at", hhmm(new Date(item.at)))));
     el.append(node("h2", "cx-title", title));
-    if (url) el.append(node("p", "cx-url", url));
+    if (url) el.append(Object.assign(node("p", "cx-url", url), { title: url }));
     if (body) el.append(prose(body));
     return el;
 }
 
 function context(range) {
-    const n = range.items.length;
-    const day = new Date(range.start).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
-    const back = Object.assign(node("button", "cx-back"), { type: "button", ariaLabel: "Back to the timeline" });
-    back.append(img("chevron-left"));
-    back.addEventListener("click", home);
-    const head = wrap(node("div", "cx-top"), back,
-        wrap(node("div", ""), node("h1", "cx-range", rangeLabel(range)), node("p", "cx-sub", `${day} · ${n} item${n === 1 ? "" : "s"}`)));
     const rows = range.items.map(item => {
-        const b = Object.assign(node("button", `cx-app-row${item.id === target ? " is-target" : ""}`), { type: "button" });
-        b.append(icon(item), node("span", "cx-app-name", appName(item)), node("span", "cx-at", hhmm(new Date(item.at))));
-        b.addEventListener("click", () => { target = item.id; draw(); reveal("smooth"); });
+        const b = button(`cx-row${item.id === target ? " is-target" : ""}`);
+        b.append(icon(item), wrap(node("span", "cx-row-text"),
+            node("span", "cx-row-title", lines(item)[0] || KINDS[item.feeder]),
+            node("span", "cx-row-meta", `${appName(item)} · ${hhmm(new Date(item.at))}`)));
+        b.addEventListener("click", () => { target = item.id; draw(); reveal(motion()); });
         return b;
     });
-    return [column("context", "cx", head, ...range.items.map(detail)), column("apps", "cx-apps", wrap(node("div", "col-head"), label("In this range")), ...rows)];
+    return [column("context", "cx", null, ...range.items.map(detail)),
+        column("apps", "cx-apps", node("h2", "col-label", "In this range"), ...rows)];
 }
 
 // A fixed head over a body that scrolls on its own; draw() keeps each body's place by name.
@@ -170,57 +197,99 @@ function journalRow(st) {
     return [];
 }
 
-function empty() {
-    const [title, detail] = state.listErr ? [state.listErr, ""]
-        : query ? [`No matches for “${query}”`, "Try fewer or different words."]
-        : ["Nothing yet", "Notes, commits and window captures show up here. ⌃⌥⌘F captures the front window."];
-    return wrap(node("div", "tl-empty"), node("p", "tl-empty-title", title), ...(detail ? [node("p", "tl-empty-detail", detail)] : []));
+// The sources that are on, then the ones not set up, folded away until asked for.
+function sources(st) {
+    const rows = st.sources.map(s => sourceRow(s, st.generated_at));
+    const off = rows.filter(r => r.disabled);
+    const more = wrap(node("details", "side-more"),
+        wrap(node("summary", ""), node("span", "", NOT_SET_UP[0]), node("span", "side-count", off.length), img("chevron-muted")),
+        ...off.map(row));
+    more.open = moreOpen;
+    more.addEventListener("toggle", () => { moreOpen = more.open; });
+    return panel(label("Sources"), ...rows.filter(r => !r.disabled).map(row), ...(off.length ? [more] : []));
+}
+
+function side() {
+    const st = state.status;
+    const kids = [panel(...(st ? st.continuity ? journalRow(st) : [label("Journal", CAPTURE_OFF)]
+        : state.statusErr.map(l => node("p", "app-notice", l))), note, notice)];
+    if (st) kids.push(sources(st));
+    // Status rows say what is true; they are not controls.
+    for (const r of kids.flatMap(k => [...k.querySelectorAll(".row")])) r.tabIndex = -1;
+    return kids;
+}
+
+// Where you are: the timeline (or the matches) in Browse, the range in Context.
+function heading(range, all) {
+    if (range) {
+        const date = new Date(range.start).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+        return [back, node("h1", "app-title is-time", rangeLabel(range)), node("p", "app-caption", `${date} · ${count(range.items.length)}`)];
+    }
+    const n = state?.items.length;
+    const caption = !n ? "" : query ? count(n) : `${count(n)} since ${clock(all.at(-1).start)}`;
+    return [node("h1", "app-title", query ? `Matches for “${query}”` : "Timeline"), ...(caption ? [node("p", "app-caption", caption)] : [])];
 }
 
 let query = "";
 let selected = null;
 let target = null;
-let state = { status: null, statusErr: [], items: [], listErr: "" };
+let moreOpen = false;
+let state = null;
 const texts = new Map();
 const scrolled = {};
 const notice = node("p", "app-notice");
+const where = node("div", "app-where");
+const back = Object.assign(button("app-back"), { ariaLabel: "Back to the timeline" });
+back.append(img("chevron-left"));
+back.addEventListener("click", home);
 const search = field("search", "Search", input => setQuery(input.value.trim()));
 const searchInput = search.querySelector("input");
+const clear = Object.assign(button("app-clear"), { ariaLabel: "Clear search", tabIndex: -1 });
+clear.append(img("close"));
+clear.addEventListener("click", () => setQuery(""));
+search.append(node("kbd", "app-kbd", "/"), clear);
 const note = field("notes", "Write a note and press Return", addNote);
-const palButton = Object.assign(node("button", "app-kbd-button", "⌘K"), { type: "button", ariaLabel: "Open the command palette" });
-const bar = wrap(node("div", "app-top"), node("p", "app-wordmark", "fatfish"), wrap(search, node("kbd", "app-kbd", "/")), palButton);
+const palButton = Object.assign(button("app-kbd-button", "⌘K"), { ariaLabel: "Open the command palette" });
+// The fish turns and winks once per hover, finishing its turn even if the pointer leaves (app.css).
+const mark = node("span", "app-mark");
+mark.setAttribute("role", "img");
+mark.setAttribute("aria-label", "fatfish");
+mark.addEventListener("mouseenter", () => mark.classList.add("is-turning"));
+mark.addEventListener("animationend", () => mark.classList.remove("is-turning"));
+const bar = wrap(node("div", "app-top"), mark, where, search, palButton);
 
 function draw() {
     for (const el of document.querySelectorAll("[data-col]")) scrolled[el.dataset.col] = el.scrollTop;
     const focused = document.activeElement;
-    const all = ranges(state.items);
+    const all = ranges(state?.items || []);
     const range = all.find(r => r.start === selected);
     if (!range) selected = target = null;
-    let columns;
-    if (range) {
-        columns = [column("rail", "tl-rail", null, timeline(all, true)), ...context(range)];
-    } else {
-        const side = panel(...(state.status
-            ? state.status.continuity ? journalRow(state.status) : [label("Journal", CAPTURE_OFF)]
-            : state.statusErr.map(l => node("p", "app-notice", l))), label("Note"), note, notice);
-        const head = wrap(node("div", "col-head"), label(query ? `Matches for “${query}”` : "Timeline"));
-        if (query) {
-            const clear = Object.assign(node("button", "col-clear", "Clear"), { type: "button" });
-            clear.addEventListener("click", () => setQuery(""));
-            head.append(clear);
-        }
-        columns = [
-            column("timeline", "tl-col", head, all.length ? timeline(all, false) : empty()),
-            column("side", "side-col", null, side, ...(state.status ? [sourcesPanel(null, state.status)] : [])),
-        ];
-    }
+    where.replaceChildren(...heading(range, all));
+    const columns = range ? [column("rail", "tl-rail", null, timeline(all, true)), ...context(range)] : [
+        column("timeline", "tl-col", null, !state ? loading() : all.length ? timeline(all, false) : empty()),
+        column("side", "side-col", null, ...(state ? side() : [])),
+    ];
     const frame = app("live", columns, null, bar);
     frame.classList.add("is-live");
     if (range) frame.classList.add("is-context");
     document.getElementById("app").replaceChildren(frame);
     for (const el of document.querySelectorAll("[data-col]")) el.scrollTop = scrolled[el.dataset.col] || 0;
-    if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
+    // A redrawn range keeps keyboard focus by its start time.
+    const again = focused?.isConnected ? focused : document.querySelector(`.tl-range[data-start="${focused?.dataset?.start}"]`);
+    if (again && again !== document.activeElement) again.focus({ preventScroll: true });
     document.querySelector(".tl-range.is-selected")?.scrollIntoView({ block: "nearest" });
+}
+
+// Browse and Context swap at once and the reading column slides in from the right (app.css). A
+// transition the page skips (a hidden window) still draws, so its rejected `ready` is not an error.
+// Redrawing mid-transition would cut it short, so fill() waits for `settled`.
+let settled = Promise.resolve();
+function swap() {
+    if (!document.startViewTransition) return Promise.resolve(draw());
+    const t = document.startViewTransition(draw);
+    t.ready.catch(() => {});
+    settled = t.finished;
+    return t.updateCallbackDone;
 }
 
 const reveal = (behavior = "auto") => target
@@ -228,10 +297,12 @@ const reveal = (behavior = "auto") => target
 
 // A range opens at once with snippets, then shows each item's full text when fill() has it.
 async function openRange(start, id = null) {
+    const entering = selected === null;
     selected = start;
     target = id;
     scrolled.context = 0;
-    draw();
+    await swap();
+    if (entering) document.querySelector(".tl-range.is-selected")?.scrollIntoView({ block: "center" });
     reveal();
     const range = ranges(state.items).find(r => r.start === start);
     if (range) await fill(range);
@@ -246,17 +317,21 @@ async function fill(range) {
         const text = r.code ? null : JSON.parse(r.out).text;
         if (typeof text === "string") texts.set(item.id, text);
     }).catch(() => {})));
+    await settled;
     if (selected === range.start) draw();
 }
 
-function home() {
+// Back to Browse, with focus on the range you came from.
+async function home() {
+    const from = selected;
     selected = target = null;
-    draw();
+    await swap();
+    document.querySelector(`.tl-range[data-start="${from}"]`)?.focus({ preventScroll: true });
 }
 
-function latest() {
-    if (selected !== null) home();
-    document.querySelector('[data-col="timeline"]').scrollTo({ top: 0, behavior: "smooth" });
+async function latest() {
+    if (selected !== null) await home();
+    document.querySelector('[data-col="timeline"]').scrollTo({ top: 0, behavior: motion() });
 }
 
 function setQuery(q) {
@@ -302,14 +377,16 @@ palInput.setAttribute("aria-label", "Command palette");
 const palList = node("div", "pal-list");
 palList.setAttribute("role", "listbox");
 const palScrim = node("div", "app-scrim");
+const hint = (k, what) => [node("kbd", "pal-key", k), what];
 const palette = wrap(node("div", "pal-layer"), palScrim, wrap(node("div", "panel pal"),
-    wrap(node("label", "pal-field"), img("search"), palInput), palList, node("p", "pal-foot", "↑↓ to move · Return to open · Esc to close")));
+    wrap(node("label", "pal-field"), img("search"), palInput), palList,
+    wrap(node("p", "pal-foot"), ...hint("↑↓", "Move"), ...hint("↵", "Open"), ...hint("esc", "Close"))));
 palette.hidden = true;
 palScrim.addEventListener("click", closePalette);
 palButton.addEventListener("click", openPalette);
-let palFound = [], palQ = "", palOpts = [], palActive = 0, palSeq = 0;
+let palFound = [], palQ = "", palOpts = [], palActive = 0, palSeq = 0, palFrom = null;
 const COMMANDS = [
-    { icon: "notes", title: "New note", run: () => { home(); note.querySelector("input").focus(); } },
+    { icon: "notes", title: "New note", run: async () => { if (selected !== null) await home(); note.querySelector("input").focus(); } },
     { icon: "calendar", title: "Go to latest", run: latest },
     { icon: "refresh", title: "Refresh", run: refresh },
     { icon: "close", title: "Clear search", run: () => setQuery(""), when: () => query },
@@ -321,7 +398,7 @@ function paintPalette() {
     const cmds = COMMANDS.filter(c => (!c.when || c.when()) && c.title.toLowerCase().includes(q.toLowerCase()));
     palOpts = [];
     const option = (lead, title, meta, run) => {
-        const b = Object.assign(node("button", "pal-item"), { type: "button", tabIndex: -1 });
+        const b = Object.assign(button("pal-item"), { tabIndex: -1 });
         const i = palOpts.length;
         b.setAttribute("role", "option");
         b.append(lead, node("span", "pal-title", title), ...(meta ? [node("span", "pal-meta", meta)] : []));
@@ -332,10 +409,11 @@ function paintPalette() {
     };
     const kids = [node("p", "pal-group", "Commands"),
         ...(q ? [...cmds, find] : [find, ...cmds]).map(c => option(wrap(node("span", "tl-icon"), img(c.icon)), c.title, "", c.run))];
-    if (q && (palFound.length || palQ === q)) {
-        kids.push(node("p", "pal-group", "Journal"), ...palFound.slice(0, 8).map(item =>
+    if (q) {
+        kids.push(node("p", "pal-group", "Journal"));
+        if (!palFound.length) kids.push(node("p", "pal-none", palQ === q ? "No matches" : "Searching…"));
+        kids.push(...palFound.slice(0, 8).map(item =>
             option(icon(item), lines(item)[0] || KINDS[item.feeder], `${appName(item)} · ${clock(item.at)}`, () => openItem(item))));
-        if (!palFound.length) kids.push(node("p", "pal-none", "No matches"));
     }
     palList.replaceChildren(...kids);
     activate(Math.min(palActive, palOpts.length - 1));
@@ -352,19 +430,21 @@ function activate(i) {
 
 // A match opens its range among the loaded items, or else among the matches it came from.
 function openItem(item) {
-    if (!state.items.some(i => i.id === item.id)) {
+    if (!state?.items.some(i => i.id === item.id)) {
         query = searchInput.value = palQ;
-        state = { ...state, items: palFound, listErr: "" };
+        state = { status: null, statusErr: [], ...state, items: palFound, listErr: "" };
         scrolled.timeline = 0;
     }
     openRange(slot(item.at), item.id);
 }
 
 function openPalette() {
+    palFrom = document.activeElement;
     palette.hidden = false;
     document.getElementById("app").inert = true;
     palInput.value = "";
     palFound = [];
+    palQ = "";
     palActive = 0;
     palSeq++;
     paintPalette();
@@ -374,6 +454,7 @@ function openPalette() {
 function closePalette() {
     palette.hidden = true;
     document.getElementById("app").inert = false;
+    if (palFrom?.isConnected) palFrom.focus({ preventScroll: true });
 }
 
 palInput.addEventListener("input", () => {
@@ -423,5 +504,6 @@ fixtures({}).then(() => {
             searchInput.focus();
         } else if (e.key === "Escape" && selected !== null) home();
     });
+    draw();
     refresh();
 });
