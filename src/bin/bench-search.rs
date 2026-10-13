@@ -30,16 +30,20 @@ impl Drop for Temp {
 
 fn main() {
     let code = match run() {
-        Ok(()) => 0,
+        Ok(missed) if missed.is_empty() => 0,
+        Ok(missed) => {
+            eprintln!("bench-search: no hits for {}", missed.join(", "));
+            1
+        }
         Err(err) => {
             eprintln!("bench-search: {err}");
-            1
+            2
         }
     };
     std::process::exit(code);
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<Vec<String>, String> {
     let dir = std::env::temp_dir().join(format!("fatfish-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -70,11 +74,7 @@ fn run() -> Result<(), String> {
             missed.push(format!("context {query}"));
         }
     }
-    if missed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("no hits for {}", missed.join(", ")))
-    }
+    Ok(missed)
 }
 
 fn timed(

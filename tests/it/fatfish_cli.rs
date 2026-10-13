@@ -231,12 +231,12 @@ fn init_ingest_search_forget_search_empty() {
     let hint = "Nothing matched. Try fewer terms or a longer --since\n";
     assert_eq!(
         (gone.code, gone.out.as_str(), gone.err.as_str()),
-        (0, "", hint)
+        (1, "", hint)
     );
     let missed = home.run(&["search", "frobnicate"], "", true);
     assert_eq!(
         (missed.code, missed.out.as_str(), missed.err.as_str()),
-        (0, "", hint)
+        (1, "", hint)
     );
     let note = home.run(&["recent"], "", true);
     assert!(
@@ -262,7 +262,7 @@ fn init_ingest_search_forget_search_empty() {
     );
 }
 
-/// A prefix matches (`sqlit` finds sqlite). No hits is exit 0: stdout empty, hint on stderr.
+/// A prefix matches (`sqlit` finds sqlite). No hits is exit 1: stdout empty, hint on stderr.
 #[test]
 fn search_prefix_matches_and_a_miss_hints_on_stderr() {
     let home = Home::new("prefix");
@@ -295,19 +295,38 @@ fn search_prefix_matches_and_a_miss_hints_on_stderr() {
         let miss = home.run(&["search", "zzzz-nope"], "", tty);
         assert_eq!(
             (miss.code, miss.out.as_str(), miss.err.as_str()),
-            (0, "", hint),
+            (1, "", hint),
             "tty={tty} {miss:?}"
         );
         let punct = home.run(&["search", "..."], "", tty);
         assert_eq!(
             (punct.code, punct.out.as_str(), punct.err.as_str()),
-            (0, "", hint),
+            (1, "", hint),
             "tty={tty} {punct:?}"
         );
     }
     let blank = home.run(&["context", "..."], "", false);
     assert_eq!(blank.code, 0, "{blank:?}");
     assert!(blank.out.contains("Nothing"), "{blank:?}");
+}
+
+/// A search miss is exit 1. Context keeps the exit main already used.
+#[test]
+fn search_with_zero_hits_exits_1() {
+    let home = Home::new("miss-exit");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let hint = "Nothing matched. Try fewer terms or a longer --since\n";
+    for tty in [false, true] {
+        let miss = home.run(&["search", "absent-term"], "", tty);
+        assert_eq!(
+            (miss.code, miss.out.as_str(), miss.err.as_str()),
+            (1, "", hint),
+            "tty={tty} {miss:?}"
+        );
+    }
+    let brief = home.run(&["context", "absent-term"], "", false);
+    assert_eq!(brief.code, 0, "{brief:?}");
+    assert!(brief.out.contains("Nothing"), "{brief:?}");
 }
 
 /// BRA-221: a refused line mid-batch drops only itself, with the same output and exit.

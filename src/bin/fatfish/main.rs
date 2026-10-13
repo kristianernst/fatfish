@@ -284,7 +284,9 @@ impl Cli {
                         "Nothing matched. Try fewer terms or a longer --since"
                     );
                 }
-                self.hits(&hits, "")
+                self.hits(&hits, "")?;
+                // Grep convention: a miss is exit 1. Recent keeps exit 0.
+                Ok(if hits.is_empty() { 1 } else { 0 })
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");

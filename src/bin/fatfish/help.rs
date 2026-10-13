@@ -195,7 +195,7 @@ and words like OR are matched as text.
 On a terminal it prints one row per hit: time, feeder,
 locator and snippet. Piped or with --json, it prints
 one JSON line per hit with id, feeder, ref, locator, at
-and snippet. No hits is not an error: exit 0. Stdout
+and snippet. Zero hits means exit 1. Stdout
 stays empty and one hint line goes to stderr.
 
 Options
