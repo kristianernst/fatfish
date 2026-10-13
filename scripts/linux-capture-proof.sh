@@ -101,11 +101,12 @@ while ! xprop -root >/dev/null 2>&1; do
 done
 start a11y /usr/libexec/at-spi-bus-launcher --launch-immediately --a11y=1
 i=0
+# Get can succeed while IsEnabled is still false. Wait until it is true.
 while ! dbus-send --session --dest=org.a11y.Bus --print-reply \
   /org/a11y/bus org.freedesktop.DBus.Properties.Get \
-  string:org.a11y.Status string:IsEnabled >/dev/null 2>&1; do
+  string:org.a11y.Status string:IsEnabled 2>/dev/null | grep -q 'boolean true'; do
   i=$((i + 1))
-  [ "$i" -lt 80 ] || {
+  [ "$i" -lt 100 ] || {
     echo "linux-capture-proof: accessibility bus did not start" >&2
     cat "$tmp/a11y.log" >&2 || true
     exit 1
