@@ -159,7 +159,7 @@ JOBS = {
                            name=lambda r: f"{r['id']}-{STATUS_CONTEXT_LABEL[int(r['id'].rsplit('-', 1)[1])]}-build",
                            after=lambda crops: {"status-context-overview": overview(
                                [crops[f"status-context-{i}-{n}-build"] for i, n in STATUS_CONTEXT_NAMES.items()])}),
-    "timeline": dict(page="timeline.html", size=(2980, 920),
+    "timeline": dict(page="timeline.html", size=(5508, 920),
                      ready='[...document.querySelectorAll("iframe")].every(f => f.contentDocument?.documentElement.dataset.plate === "1")',
                      crop="iframe", name=lambda r: f"{r['id']}-build"),
     "postinstall": dict(page="postinstall.html", size=(1860, 16000),

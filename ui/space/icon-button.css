@@ -49,7 +49,7 @@
 
 .icon-button:disabled,
 .icon-button.is-disabled {
-    color: var(--color-icon-muted);
+    color: var(--color-text-tertiary);
     cursor: default;
     opacity: 1;
 }
