@@ -39,6 +39,7 @@ const VALUES: &[(&str, &str)] = &[
     ("--locator", "NAME"),
     ("--id", "ID"),
     ("--budget", "800"),
+    ("--install-model", "DIR"),
 ];
 
 /// Every option each command takes, besides `--home`, `--wait`, `--json`
@@ -52,6 +53,7 @@ fn options(command: &str) -> &'static [&'static str] {
         "show" => &["--id"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
+        "embed" => &["--backfill", "--install-model"],
         _ => &[],
     }
 }
@@ -258,6 +260,9 @@ impl Cli {
         if command == "feed-git" {
             return self.feed_git(wait);
         }
+        if command == "embed" {
+            return self.embed(wait);
+        }
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
         if command == "init" {
@@ -277,16 +282,19 @@ impl Cli {
                 let hits = reader()?
                     .search(&terms, &query)
                     .map_err(|e| self.since_usage(e))?;
-                self.hits(
+                let exit = self.hits(
                     &hits,
                     "Nothing matched. Try fewer terms or a longer --since",
-                )
+                )?;
+                self.note_bm25();
+                Ok(exit)
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");
                 let (brief, exit) = context(&reader()?, &terms, &brief, &local_offset)
                     .map_err(|e| self.since_usage(e))?;
                 write_all_flushed(std::io::stdout().lock(), brief.as_bytes())?;
+                self.note_bm25();
                 Ok(exit)
             }
             "status" => {
@@ -361,6 +369,46 @@ impl Cli {
                 Ok(0)
             }
         }
+    }
+
+    fn note_bm25(&self) {
+        let Some(paths) = &self.paths else {
+            return;
+        };
+        if !fatfish_spikes::journal::model_installed(&fatfish_spikes::journal::model_dir(
+            &paths.key,
+        )) {
+            eprintln!("embedding model is not installed; using bm25 only");
+        }
+    }
+
+    fn embed(&self, wait: Duration) -> Result<u8, Fail> {
+        let paths = self.paths.as_ref().expect("resolved");
+        let dest = fatfish_spikes::journal::model_dir(&paths.key);
+        if let Some(source) = self.args.one("--install-model") {
+            return match fatfish_spikes::journal::install_model(&dest, Path::new(source)) {
+                Ok(()) => {
+                    say("Model installed.\n")?;
+                    Ok(0)
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    Ok(2)
+                }
+            };
+        }
+        if !fatfish_spikes::journal::model_installed(&dest) {
+            eprintln!("embedding model is not installed; using bm25 only");
+            return Ok(0);
+        }
+        if !fatfish_spikes::journal::embedding_runtime() {
+            eprintln!("embedding runtime is unavailable; using bm25 only");
+            return Ok(0);
+        }
+        let clock = Rc::new(MonotonicClock::default());
+        let stored = Engine::backfill(paths, clock, wait)?;
+        say(&format!("Embedded {stored} items.\n"))?;
+        Ok(0)
     }
 
     /// One line on stderr (two for a missing journal); the JSON error line on

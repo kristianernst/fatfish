@@ -230,7 +230,7 @@ fn init_ingest_search_forget_search_empty() {
     let gone = home.run(&["search", "footer", "--feeder", "git"], "", false);
     assert_eq!(
         (gone.code, gone.out.as_str(), gone.err.as_str()),
-        (0, "", "")
+        (0, "", "embedding model is not installed; using bm25 only\n")
     );
     assert_eq!(
         home.run(&["search", "frobnicate"], "", true).out,
@@ -789,7 +789,11 @@ fn empty_journal_context_matches_the_golden() {
     let ctx = home.run(&["context", "--since", "1d"], "", false);
     assert_eq!(
         (ctx.code, ctx.out.as_str(), ctx.err.as_str()),
-        (0, fixture("context-empty-journal.md").as_str(), "")
+        (
+            0,
+            fixture("context-empty-journal.md").as_str(),
+            "embedding model is not installed; using bm25 only\n"
+        )
     );
 }
 
@@ -1425,7 +1429,11 @@ fn context_prints_markdown() {
         let run = home.run(&["context", "auth"], "", tty);
         assert_eq!(
             (run.code, run.out.as_str(), run.err.as_str()),
-            (0, brief, "")
+            (
+                0,
+                brief,
+                "embedding model is not installed; using bm25 only\n"
+            )
         );
     }
     let recent = home.run(&["context", "--since", "1d", "--feeder", "note"], "", false);

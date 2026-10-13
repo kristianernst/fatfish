@@ -18,6 +18,7 @@ Commands
   context   Print a short brief for a task
   status    Show whether capture is healthy
   forget    Delete stored items
+  embed     Fill vectors, or install the model
   version   Show which release is running
 
 Options for every command
@@ -46,6 +47,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("context", CONTEXT),
     ("status", STATUS),
     ("forget", FORGET),
+    ("embed", EMBED),
     ("version", VERSION),
 ];
 
@@ -338,6 +340,31 @@ Options
 Example
   fatfish forget \\
     --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15
+";
+
+const EMBED: &str = "\
+Usage: fatfish embed [--backfill]
+       fatfish embed --install-model DIR
+
+Fill missing vectors, or install the model.
+Search uses bm25 until a model is installed.
+Capture never waits on an embedding.
+
+--backfill is safe to repeat. A forgotten
+item is not embedded again.
+
+--install-model checks each file's sha256
+and copies it under the home directory.
+fatfish does not download a model.
+
+Options
+  --backfill   Fill vectors for stored text
+  --install-model DIR
+               Copy a checked model into
+               the home directory
+
+Example
+  fatfish embed --backfill
 ";
 
 const VERSION: &str = "\

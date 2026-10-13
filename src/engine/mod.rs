@@ -303,6 +303,7 @@ impl Engine {
         if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
             return Err(Error::of("workspace_mismatch"));
         }
+        journal::attach_installed_model(&journal, &paths.key);
         for feeder in [Feeder::Git, Feeder::Note, Feeder::Window] {
             let approved = json!({"source_id": source(feeder).as_str(), "kind": "agent",
                 "identity_method": "agent_feeder", "agent": {"feeder": feeder},
@@ -612,7 +613,26 @@ impl Reader {
         if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
             return Err(Error::of("workspace_mismatch"));
         }
+        journal::attach_installed_model(&journal, &paths.key);
         Ok(Self(journal))
+    }
+}
+
+impl Engine {
+    /// Encode live text that has no vector yet. The journal lock is dropped
+    /// while the encoder runs, and each write checks the payload is still live.
+    pub fn backfill(paths: &Paths, clock: Rc<dyn WallClock>, wait: Duration) -> Result<u64, Error> {
+        if wait > MAX_WAIT {
+            return Err(Error::of("usage"));
+        }
+        let key = read_key(paths)?;
+        drop(open_waiting(paths, &key, &clock, wait)?);
+        journal::backfill_installed(
+            &paths.journal,
+            key.as_ref(),
+            &journal::model_dir(&paths.key),
+        )
+        .map_err(Error::from)
     }
 }
 
