@@ -15,8 +15,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish_spikes::engine::{
-    Brief, Continuity, Engine, Error, Hit, Init, Line, Paths, Preview, Query, Reader, Reads,
-    Reject, Selector, Status, Window,
+    Ask, Brief, Consent, Continuity, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
+    Reader, Reads, Reject, Selector, Status, Window,
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
@@ -59,7 +59,7 @@ fn options(command: &str) -> &'static [&'static str] {
 }
 
 /// Commands that are named but not shipped in this version.
-const UNAVAILABLE: &[&str] = &["pause", "resume", "served"];
+const UNAVAILABLE: &[&str] = &["served"];
 
 /// A command with no help and no "not available" line.
 fn unknown(command: &str) -> bool {
@@ -234,8 +234,10 @@ impl Cli {
                 "Unknown option for context: --json. See fatfish context --help".into(),
             ));
         }
-        if !matches!(command.as_str(), "search" | "context" | "feed-git")
-            && let Some(word) = self.args.words.first()
+        if !matches!(
+            command.as_str(),
+            "search" | "context" | "source" | "feed-git"
+        ) && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
                 "Unknown option for {command}: {word}. See fatfish {command} --help"
@@ -276,18 +278,28 @@ impl Cli {
         let reader = || Reader::open(paths, clock.clone(), wait);
         match command.as_str() {
             "ingest" => self.ingest(&mut Engine::open(paths, clock, wait)?),
+            "source" => {
+                let (ask, feeder) = source_args(&self.args.words)?;
+                self.apply_source(&mut Engine::open(paths, clock, wait)?, feeder, ask)
+            }
             "capture" => self.capture(|| Engine::open(paths, clock, wait)),
             "search" => {
                 let terms = terms.unwrap_or_default();
                 let hits = reader()?
                     .search(&terms, &query)
                     .map_err(|e| self.since_usage(e))?;
-                let exit = self.hits(
-                    &hits,
-                    "Nothing matched. Try fewer terms or a longer --since",
-                )?;
+                if hits.is_empty() {
+                    // Stdout stays empty so a piped agent can read hits only.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Nothing matched. Try fewer terms or a longer --since"
+                    );
+                    self.hits(&hits, "")?;
+                    return Ok(1);
+                }
+                self.hits(&hits, "")?;
                 self.note_bm25();
-                Ok(exit)
+                Ok(0)
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");
@@ -427,6 +439,12 @@ impl Cli {
                 let exit = u8::try_from(error.exit_code()).unwrap_or(2);
                 let lines = match error.newer_format {
                     Some(line) => vec![line],
+                    None if code == "source_disabled" || code == "source_paused" => {
+                        vec![copy::source_line(
+                            error.feeder.as_deref().unwrap_or("source"),
+                            code == "source_paused",
+                        )]
+                    }
                     None => vec![copy::error(code).to_owned()],
                 };
                 (code, retryable, exit, error.feeder, lines)
@@ -502,7 +520,8 @@ impl Cli {
             ]))?,
             (Init::Created, false) => say(&format!(
                 "Key created\n  {}\nJournal created\n  {}\n\nfatfish\nStored on this machine, encrypted\n\
-                 Capture is off until you connect a source\n\nAdd a note\n  \
+                 Capture is off until you connect a source\n\nEnable notes\n  \
+                 fatfish source enable notes\nAdd a note\n  \
                  fatfish ingest --feeder note --text \"...\"",
                 shown(&paths.key, false),
                 shown(&paths.journal, true),
@@ -590,12 +609,16 @@ impl Cli {
         let (mut stored, mut dups, mut rejected, mut gaps) = (0, 0, 0, 0);
         for (n, status) in statuses.iter().enumerate() {
             let line = n + 1;
-            let (status, id, code) = match status {
-                Status::Ok(id) => ("ok", Some(id.as_str()), None),
+            let (status, id, code, refusal) = match status {
+                Status::Ok(id) => ("ok", Some(id.as_str()), None, None),
                 // A dup whose first copy is still in flight has no id yet.
-                Status::Dup(id) => ("dup", id.as_deref(), None),
-                Status::Gap => ("gap", None, None),
-                Status::Rejected(reject) => ("rejected", None, Some(reject)),
+                Status::Dup(id) => ("dup", id.as_deref(), None, None),
+                Status::Gap => ("gap", None, None, None),
+                Status::Rejected(reject) => ("rejected", None, Some(reject), None),
+                Status::Refused { feeder, hold } => {
+                    let paused = matches!(hold, Hold::Paused);
+                    ("rejected", None, None, Some((*feeder, paused)))
+                }
             };
             match status {
                 "ok" => stored += 1,
@@ -611,9 +634,24 @@ impl Cli {
                 ];
                 fields.extend(id.map(|id| ("id", json!(id))));
                 fields.extend(code.map(|r| ("code", json!(r.code))));
+                fields.extend(refusal.map(|(_, paused)| {
+                    let code = if paused {
+                        "source_paused"
+                    } else {
+                        "source_disabled"
+                    };
+                    ("code", json!(code))
+                }));
                 emit(Ordered(&fields))?;
             } else if let Some(reject) = code {
                 eprintln!("Line {line} not stored: {}", copy::rejected(reject));
+            } else if let Some((feeder, paused)) = refusal {
+                let id = match feeder {
+                    Feeder::Git => "git",
+                    Feeder::Note => "note",
+                    Feeder::Window => "window",
+                };
+                eprintln!("Line {line} not stored: {}", copy::source_line(id, paused));
             }
         }
         if !self.json {
@@ -629,13 +667,45 @@ impl Cli {
         Ok(if rejected > 0 { 1 } else { 0 })
     }
 
+    fn apply_source(&self, engine: &mut Engine, feeder: Feeder, ask: Ask) -> Result<u8, Fail> {
+        let set = engine.set_source(feeder, ask)?;
+        let name = match feeder {
+            Feeder::Git => "git",
+            Feeder::Note => "notes",
+            Feeder::Window => "window",
+        };
+        let state = match set.state {
+            Consent::Enabled => "enabled",
+            Consent::Paused => "paused",
+            Consent::Off => "off",
+        };
+        if self.json {
+            emit(Ordered(&[
+                ("v", json!(1)),
+                ("ok", json!(true)),
+                ("source", json!(name)),
+                ("state", json!(state)),
+                ("capture_enabled", json!(set.capture_enabled)),
+            ]))?;
+        } else {
+            let line = match set.changed {
+                true => format!("{name} {state}"),
+                false => format!("{name} is already {state}"),
+            };
+            say(&line)?;
+        }
+        Ok(0)
+    }
+
     fn hits(&self, hits: &[Hit], empty: &str) -> Result<u8, Fail> {
         if self.json {
             for hit in hits {
                 emit(V1 { v: 1, body: hit })?;
             }
         } else if hits.is_empty() {
-            say(empty)?;
+            if !empty.is_empty() {
+                say(empty)?;
+            }
         } else {
             for row in rows::rows(hits, OffsetDateTime::now_utc(), &local_offset) {
                 say(&row)?;
@@ -808,6 +878,35 @@ impl Cli {
 
 /// `fatfish context`'s stdout and exit: the brief, with the gap sentence on line 2 while a
 /// gap is open (exit 4).
+fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
+    let usage = "Usage: fatfish source enable|disable|pause|resume git|notes|window";
+    let [action, source] = words else {
+        return Err(Fail::Usage(usage.into()));
+    };
+    let ask = match action.as_str() {
+        "enable" => Ask::Enable,
+        "disable" => Ask::Disable,
+        "pause" => Ask::Pause,
+        "resume" => Ask::Resume,
+        other => {
+            return Err(Fail::Usage(format!(
+                "Unknown action: {other}. Use enable, disable, pause or resume"
+            )));
+        }
+    };
+    let feeder = match source.as_str() {
+        "git" => Feeder::Git,
+        "notes" => Feeder::Note,
+        "window" => Feeder::Window,
+        other => {
+            return Err(Fail::Usage(format!(
+                "Unknown source: {other}. Use git, notes or window"
+            )));
+        }
+    };
+    Ok((ask, feeder))
+}
+
 fn context(
     reader: &Reader,
     terms: &str,
@@ -1034,6 +1133,8 @@ mod tests {
             Ok(Init::Created)
         ));
         let mut engine = Engine::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+        engine.set_source(Feeder::Note, Ask::Enable).unwrap();
+        engine.set_source(Feeder::Git, Ask::Enable).unwrap();
         let note = br#"{"v":1,"feeder":"note","text":"Release checklist: tag, notes, smoke test","ref":"release-checklist"}"#;
         assert!(matches!(engine.ingest(note).unwrap()[..], [Status::Ok(_)]));
         clock.advance(at("2026-10-08T07:40:00Z") - at("2026-10-08T07:00:00Z"));

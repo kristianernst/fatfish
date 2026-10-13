@@ -1,7 +1,7 @@
 //! `fatfish status` (BRA-183 v1.4, BRA-188 goldens): text on a terminal, one
 //! JSON line when piped or with `--json`.
 
-use fatfish_spikes::engine::{Continuity, Gap, Health, Source, State};
+use fatfish_spikes::engine::{Continuity, Gap, Health, Source, State, upgrade_line};
 use fatfish_spikes::policy::ids::Feeder;
 use serde_json::json;
 use time::format_description::well_known::Rfc3339;
@@ -28,9 +28,15 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
         at.map_or_else(|| "-".into(), |at| rows::when(at, Some(at.date()) == today))
     };
     let mut lines = vec!["fatfish".into(), "Stored on this machine, encrypted".into()];
+    if !health.upgraded.is_empty() {
+        lines.push(upgrade_line(&health.upgraded));
+    }
     let mut journal = Vec::new();
     match &health.continuity {
-        Continuity::FirstRun => lines.push("Capture is off until you connect a source".into()),
+        Continuity::FirstRun if health.sources.is_empty() => {
+            lines.push("Capture is off until you connect a source".into())
+        }
+        Continuity::FirstRun => {}
         Continuity::Healthy { since } => {
             let since = rows::day(since, offset);
             let detail = format!("Continuous since {since}, no gaps");
@@ -63,6 +69,9 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
             State::Live => row(label, Some(("Live", lime)), detail.as_deref()),
             State::Idle => row(label, Some((&idle, None)), detail.as_deref()),
             State::Failed => row(label, None, Some(&failed)),
+            State::Enabled => row(label, Some(("Enabled", None)), detail.as_deref()),
+            State::Paused => row(label, Some(("Paused", None)), detail.as_deref()),
+            State::Off => row(label, Some(("Off", None)), detail.as_deref()),
         });
     }
     lines
@@ -106,12 +115,15 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
                 State::Live => ("live", detail(s)),
                 State::Idle => ("idle", detail(s)),
                 State::Failed => ("failed", detail(s)),
+                State::Enabled => ("enabled", detail(s)),
+                State::Paused => ("paused", detail(s)),
+                State::Off => ("off", detail(s)),
             };
             let (last, failed) = (s.last_event_at.as_deref(), s.failed_at.as_deref());
             source(id(s.feeder), label(s.feeder), state, detail, last, failed)
         })
         .collect();
-    let captured = health.sources.iter().any(|s| s.last_event_at.is_some());
+    let captured = health.capture_enabled;
     let mut fields = vec![
         ("v", "1".to_owned()),
         ("generated_at", at(Some(&health.generated_at))),
@@ -171,7 +183,18 @@ fn label(feeder: Feeder) -> &'static str {
     }
 }
 
+fn cli_name(feeder: Feeder) -> &'static str {
+    match feeder {
+        Feeder::Git => "git",
+        Feeder::Note => "notes",
+        Feeder::Window => "window",
+    }
+}
+
 fn detail(source: &Source) -> Option<String> {
+    if source.state == State::Off {
+        return Some(format!("fatfish source enable {}", cli_name(source.feeder)));
+    }
     match (source.feeder, source.locators) {
         (Feeder::Note | Feeder::Window, _) => Some("This machine".into()),
         (Feeder::Git, 0) => None,
@@ -252,10 +275,13 @@ mod tests {
     }
 
     fn health(at: &str, continuity: Continuity, sources: Vec<Source>) -> Health {
+        let capture_enabled = !matches!(continuity, Continuity::FirstRun);
         Health {
             generated_at: at.into(),
             continuity,
+            capture_enabled,
             sources,
+            upgraded: Vec::new(),
             upgrade_marker: None,
         }
     }
@@ -429,6 +455,96 @@ mod tests {
             assert!(json(&h, &cest).ends_with(r#"],"upgrade_marker_stuck":true}"#));
             assert_eq!(exit(&h), 0);
         }
+    }
+
+    /// Off names the enable command. Paused and enabled stay on the right edge.
+    /// `capture_enabled` is the field, not "this source has an event".
+    #[test]
+    fn off_paused_and_enabled_states() {
+        let mut off = health(
+            "2026-10-08T13:00:00Z",
+            Continuity::FirstRun,
+            vec![source(
+                Feeder::Note,
+                State::Off,
+                0,
+                Some("2026-10-08T12:00:00Z"),
+            )],
+        );
+        off.capture_enabled = false;
+        let off_page = page(&off);
+        let meta = "Off";
+        let row = format!(
+            "Notes{}{meta}\n  fatfish source enable notes\n",
+            " ".repeat(WIDTH - 5 - meta.len())
+        );
+        assert!(off_page.contains(&row), "{off_page}");
+        assert!(!off_page.contains("Capture is off until you connect a source"));
+        assert_eq!(exit(&off), 0);
+        let line = json(&off, &cest);
+        assert!(line.starts_with(r#"{"v":1,"#), "{line}");
+        assert!(line.contains(r#""capture_enabled":false"#), "{line}");
+        assert!(
+            line.contains(r#""state":"off","detail":"fatfish source enable notes""#),
+            "{line}"
+        );
+        assert!(!off_page.contains('\u{1b}'));
+
+        let mut paused = health(
+            "2026-10-08T13:00:00Z",
+            Continuity::FirstRun,
+            vec![
+                source(Feeder::Git, State::Paused, 1, None),
+                source(Feeder::Window, State::Enabled, 0, None),
+            ],
+        );
+        paused.capture_enabled = true;
+        let paused_page = page(&paused);
+        assert!(paused_page.contains(&format!(
+            "Git{}Paused\n  1 repo\n",
+            " ".repeat(WIDTH - 3 - 6)
+        )));
+        assert!(paused_page.contains(&format!(
+            "Window captures{}Enabled\n",
+            " ".repeat(WIDTH - 15 - 7)
+        )));
+        assert!(!paused_page.contains("Off"));
+        assert!(!paused_page.contains("Capture is off until you connect a source"));
+        assert_eq!(exit(&paused), 0);
+        let line = json(&paused, &cest);
+        assert!(
+            line.contains(r#""state":"paused","detail":"1 repo""#),
+            "{line}"
+        );
+        assert!(
+            line.contains(r#""id":"window","label":"Window captures","state":"enabled""#),
+            "{line}"
+        );
+        assert!(line.contains(r#""capture_enabled":true"#), "{line}");
+        let lit = super::text(&paused, &cest, Some("L"));
+        assert!(lit.iter().all(|l| !l.contains('L')), "{lit:?}");
+
+        let mut upgraded = health(
+            "2026-10-08T13:00:00Z",
+            Continuity::Healthy {
+                since: "2026-10-01T07:12:00Z".into(),
+            },
+            vec![source(
+                Feeder::Git,
+                State::Off,
+                1,
+                Some("2026-10-08T12:00:00Z"),
+            )],
+        );
+        upgraded.capture_enabled = false;
+        upgraded.upgraded = vec![Feeder::Git];
+        let page = page(&upgraded);
+        assert!(page.contains(
+            "Sources were turned off by the consent upgrade. Run fatfish source enable git\n"
+        ));
+        assert!(!page.contains("Capture is off until you connect a source"));
+        assert!(json(&upgraded, &cest).contains(r#""capture_enabled":false"#));
+        assert!(!json(&upgraded, &cest).contains("consent upgrade"));
     }
 
     #[test]

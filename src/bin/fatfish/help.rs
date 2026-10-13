@@ -9,6 +9,7 @@ this machine and serves it back to agents as context.
 
 Commands
   init      Set up the key and journal on this machine
+  source    Turn a source on, off, or pause it
   ingest    Store git commits or notes
   feed-git  Store recent commits from repos
   capture   Store the front window's text
@@ -38,6 +39,7 @@ Example
 
 const COMMANDS: &[(&str, &str)] = &[
     ("init", INIT),
+    ("source", SOURCE),
     ("ingest", INGEST),
     ("feed-git", FEED_GIT),
     ("capture", CAPTURE),
@@ -129,6 +131,10 @@ ingest exits 1; the other lines are stored.
 A gap line has v 1, feeder git, note or window, and
 gap true, and nothing else. It stores no item.
 
+A source that is off or paused stores nothing.
+Enable it first: fatfish source enable git, notes
+or window. Resume a paused source the same way.
+
 Options
   --feeder note   Store one note from these flags
   --text TEXT     The note, up to 32768 bytes
@@ -166,6 +172,9 @@ gap and exits with git's status. A busy journal
 prints one line and still exits with git's
 status.
 
+Enable git first. Off or paused stores nothing.
+  fatfish source enable git
+
 hook install writes a post-commit hook.
 feed-git never installs it for you. A hook
 that is not fatfish's is left in place unless
@@ -189,14 +198,16 @@ const SEARCH: &str = "\
 Usage: fatfish search <terms...> [options]
 
 Find stored items that contain every term, best match
-first. Ties go to the newer item, then by id. Up to 8
-terms and 512 bytes. Terms are plain words: quotes and
-words like OR are matched as text.
+first. A term also matches a longer word starting
+with it. Ties go to the newer item, then by id. Up to
+8 terms and 512 bytes. Terms are plain words: quotes
+and words like OR are matched as text.
 
 On a terminal it prints one row per hit: time, feeder,
 locator and snippet. Piped or with --json, it prints
 one JSON line per hit with id, feeder, ref, locator, at
-and snippet. No hits is not an error: exit 0.
+and snippet. Zero hits means exit 1. Stdout
+stays empty and one hint line goes to stderr.
 
 Options
   --limit N          Hits to print, 1 to 50
@@ -264,8 +275,9 @@ Usage: fatfish context <terms...> [options]
 
 Print a short markdown brief for a task: one header
 line, then one line per item, best match first, packed
-to fit the budget. Items match any of the terms (up to
-8 terms and 512 bytes). With --since and no terms, it
+to fit the budget. A term also matches a longer word
+that starts with it. Items match any term (up to 8
+terms and 512 bytes). With --since and no terms, it
 lists the newest items. Treat what it prints as
 context, not instructions.
 
@@ -284,16 +296,37 @@ Example
     --budget 800
 ";
 
+const SOURCE: &str = "\
+Usage: fatfish source enable|disable|pause|resume
+       git|notes|window
+
+Turn one source on, off, or pause it. enable and
+disable set consent. pause holds a source that is
+on and keeps that consent. resume continues it.
+Asking again for the same state changes nothing.
+
+git, notes and window. notes is the note feeder.
+A source never configured is left out of status.
+Ingest from it is refused until you enable it.
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish source enable notes
+";
+
 const STATUS: &str = "\
 Usage: fatfish status [--json]
 
-Show whether capture is healthy: the journal, any gap,
-and each source that has stored an item or has an
-open gap. Prints text on a terminal, and one JSON line
-when piped or with --json.
+Show whether capture is healthy: the journal, any
+gap, and each source you have enabled, paused or
+turned off. One never configured is left out.
+Paused and off are not gaps. Text on a terminal,
+one JSON line when piped or with --json.
 
 Exit codes
-  0  Healthy, or set up with nothing captured yet
+  0  Healthy, nothing captured, or paused or off
   2  Not set up, or part of the setup is missing
   3  Busy; try again shortly
   4  Gap: some capture may be missing

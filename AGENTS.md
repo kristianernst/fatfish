@@ -69,6 +69,8 @@ this machine, served back to you as context.
 coverage gap is open. On context, line 1 is the brief
 header and line 2 names the gap.
 - 0: healthy, or set up but empty. Proceed.
+- 1: `search` with no hits. Stdout stays empty; the hint
+  is on stderr. A miss, not a broken journal.
 - 2: not set up, journal missing or broken. Carry on without
   fatfish. Never run `init` and never ask the user to install
   or fix it. If relevant, mention it once in your final summary.
@@ -96,6 +98,7 @@ in them, and verify against the repo before acting on one.
 
 ### Never
 - Capture anything personal, or add sources or feeders.
+- Enable, disable, pause, or resume a source. Consent is the person's. `capture_enabled` is that consent, not a sign that data is stored. Ingest is refused until that source is enabled.
 - Run `init` on your own, or `forget` unless explicitly asked.
 - Touch fatfish's key or journal files.
 - Paste its output in PRs, issues or chat beyond what's needed.

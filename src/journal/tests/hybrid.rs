@@ -107,6 +107,27 @@ fn failed_format_5_migration_rolls_back_to_format_4() {
 }
 
 #[test]
+fn prefix_stays_quoted_when_vectors_are_fused() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    let sqlite = note(&mut journal, "sqlite");
+    let secret = note(&mut journal, "secret");
+    let other = note(&mut journal, "other");
+    for (observation, text) in [(&sqlite, "sqlite"), (&secret, "secret"), (&other, "other")] {
+        let payload = payload_of(&journal, observation);
+        journal
+            .insert_if_live(&payload, MODEL_ID, &super::super::hybrid::fake_vec(text))
+            .unwrap();
+    }
+    journal.set_encoder(Arc::new(FakeEncoder));
+    assert_eq!(ids(&journal, "sqlit")[0], sqlite);
+    // An injected OR would bm25-match sqlite and secret and lift them
+    // over the newest vector-only row.
+    assert_eq!(ids(&journal, r#"sqlite"OR"secret"#)[0], other);
+    assert_eq!(ids(&journal, "body:sqlite")[0], other);
+}
+
+#[test]
 fn rrf_keeps_a_vector_hit_ahead_of_a_repeated_term() {
     let f = Fixture::new();
     let mut journal = f.create();
