@@ -1,0 +1,509 @@
+//! `fatfish feed-git`: the last 30 days of commits, and an opt-in post-commit hook.
+//!
+//! A re-run stores nothing new because the journal dedupes on the commit sha
+//! (`ref`). That is the resume cursor: an interrupted run sends the window
+//! again and only the missing shas are stored. A cursor file would sit outside
+//! the encrypted journal and would skip a commit after `forget`.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::time::Duration;
+
+use fatfish_spikes::engine::Engine;
+use fatfish_spikes::policy::clock::MonotonicClock;
+
+use super::{Cli, Error, Fail};
+
+const BATCH: usize = 500;
+const CHUNK: usize = 100;
+const MARKER: &str = "fatfish-feed-git-hook";
+const GAP_BUSY: &str =
+    "Gap not recorded: the journal is busy. fatfish status won't show this failure.";
+
+const HOOK_TAIL: &str = r#"repo=$(git rev-parse --show-toplevel 2>/dev/null) || exit "$status"
+if [ -n "${FATFISH_HOOK_LOG:-}" ]; then
+  log=$FATFISH_HOOK_LOG
+elif [ -n "${FATFISH_HOME:-}" ]; then
+  log=$FATFISH_HOME/feed-git-hook.log
+elif [ -n "${HOME:-}" ]; then
+  log=$HOME/.local/share/fatfish/feed-git-hook.log
+else
+  log=/tmp/fatfish-feed-git-hook.log
+fi
+mkdir -p "$(dirname "$log")" 2>/dev/null || true
+fatfish feed-git "$repo" </dev/null >>"$log" 2>&1 &
+exit "$status"
+"#;
+
+struct GitOut {
+    code: u8,
+    stdout: Vec<u8>,
+}
+
+struct Commit {
+    sha: String,
+    captured: String,
+    message: String,
+}
+
+enum Outcome {
+    TooBig,
+    Exit(u8),
+}
+
+enum HookKind {
+    Absent,
+    Ours,
+    Foreign,
+}
+
+extern "C" fn exit_on_signal(sig: libc::c_int) {
+    let code = match sig {
+        libc::SIGHUP => 129,
+        libc::SIGINT => 130,
+        libc::SIGTERM => 143,
+        _ => 1,
+    };
+    // SAFETY: `_exit` is async-signal-safe. The handler does not read memory
+    // and does not return, so the interrupted git wait cannot resume.
+    unsafe { libc::_exit(code) }
+}
+
+fn arm_signals() {
+    // SAFETY: `signal` only changes this process's disposition. A hook ignores
+    // SIGHUP before exec so a background feed is not killed when the hook exits;
+    // that ignored disposition is left in place. Otherwise the handler above runs.
+    unsafe {
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            let previous = libc::signal(sig, libc::SIG_IGN);
+            if previous != libc::SIG_IGN {
+                libc::signal(sig, exit_on_signal as libc::sighandler_t);
+            }
+        }
+    }
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> GitOut {
+    let run = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .output();
+    let Ok(out) = run else {
+        let _ = writeln!(std::io::stderr(), "feed-git: could not run git");
+        return GitOut {
+            code: 127,
+            stdout: Vec::new(),
+        };
+    };
+    let _ = std::io::stderr().write_all(&out.stderr);
+    let code = match out.status.code() {
+        Some(code) => u8::try_from(code).unwrap_or(1),
+        None => {
+            let sig = out.status.signal().unwrap_or(1);
+            u8::try_from(128 + sig).unwrap_or(1)
+        }
+    };
+    GitOut {
+        code,
+        stdout: out.stdout,
+    }
+}
+
+fn text_line(stdout: &[u8]) -> String {
+    String::from_utf8_lossy(stdout).trim().to_owned()
+}
+
+/// Drop the C0 controls the shell feeder dropped. Tab and newline stay in a
+/// message; the folder name also loses tab, newline and DEL.
+fn strip(bytes: &[u8], locator: bool) -> Vec<u8> {
+    bytes
+        .iter()
+        .copied()
+        .filter(|byte| match byte {
+            0x01..=0x08 | 0x0b..=0x1f => false,
+            b'\t' | b'\n' | 0x7f => !locator,
+            _ => true,
+        })
+        .collect()
+}
+
+fn locator_name(toplevel: &str) -> String {
+    let name = Path::new(toplevel.trim()).file_name().unwrap_or_default();
+    String::from_utf8_lossy(&strip(name.as_encoded_bytes(), true)).into_owned()
+}
+
+fn parse_log(bytes: &[u8]) -> Vec<Commit> {
+    let mut commits = Vec::new();
+    for record in bytes.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let kept = strip(record, false);
+        let text = String::from_utf8_lossy(&kept);
+        let Some((sha, rest)) = text.split_once(' ') else {
+            continue;
+        };
+        let (captured, message) = rest.split_once(' ').unwrap_or((rest, ""));
+        commits.push(Commit {
+            sha: sha.to_owned(),
+            captured: captured.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+    commits
+}
+
+fn commit_line(commit: &Commit, locator: &str) -> String {
+    serde_json::to_string(&serde_json::json!({
+        "v": 1,
+        "feeder": "git",
+        "text": commit.message,
+        "ref": commit.sha,
+        "locator": locator,
+        "captured": commit.captured,
+    }))
+    .unwrap_or_default()
+}
+
+fn hook_script(chained: bool) -> String {
+    let mut script = String::from("#!/bin/sh\n# fatfish-feed-git-hook\ntrap '' HUP\nstatus=0\n");
+    if chained {
+        script.push_str(
+            "saved=$(dirname \"$0\")/post-commit.fatfish-saved\n\
+             if [ -x \"$saved\" ]; then\n  \"$saved\" \"$@\" || status=$?\nfi\n",
+        );
+    }
+    script.push_str(HOOK_TAIL);
+    script
+}
+
+fn classify(path: &Path) -> std::io::Result<HookKind> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HookKind::Absent),
+        Err(error) => Err(error),
+        Ok(_) => {
+            let bytes = fs::read(path).unwrap_or_default();
+            let ours = bytes
+                .windows(MARKER.len())
+                .any(|window| window == MARKER.as_bytes());
+            Ok(if ours {
+                HookKind::Ours
+            } else {
+                HookKind::Foreign
+            })
+        }
+    }
+}
+
+fn write_hook(path: &Path, chained: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, hook_script(chained))?;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms)
+}
+
+fn chain_hook(path: &Path, saved: &Path) -> std::io::Result<()> {
+    fs::rename(path, saved)?;
+    if let Err(error) = write_hook(path, true) {
+        let _ = fs::rename(saved, path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn hooks_dir(repo: &Path) -> Result<PathBuf, u8> {
+    let out = run_git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+    );
+    if out.code != 0 {
+        return Err(out.code);
+    }
+    Ok(PathBuf::from(text_line(&out.stdout)))
+}
+
+impl Cli {
+    pub(super) fn feed_git(&self, wait: Duration) -> Result<u8, Fail> {
+        arm_signals();
+        let words = &self.args.words;
+        if words.first().is_some_and(|word| word == "hook") {
+            return self.hook(&words[1..]);
+        }
+        if self.args.has("--chain") {
+            return Err(Fail::Usage(
+                "--chain is only for feed-git hook install. See fatfish feed-git --help".into(),
+            ));
+        }
+        if words.is_empty() {
+            return Err(Fail::Usage(
+                "feed-git needs a repo path. See fatfish feed-git --help".into(),
+            ));
+        }
+        let mut code = 0u8;
+        for repo in words {
+            let next = self.feed_repo(Path::new(repo), wait)?;
+            if next != 0 && next != 1 {
+                return Ok(next);
+            }
+            if next == 1 {
+                code = 1;
+            }
+        }
+        Ok(code)
+    }
+
+    fn hook(&self, words: &[String]) -> Result<u8, Fail> {
+        let chain = self.args.has("--chain");
+        let usage = "feed-git hook needs install, uninstall or status, and one repo. \
+                     See fatfish feed-git --help";
+        let (action, repo) = match words {
+            [action, repo] => (action.as_str(), Path::new(repo)),
+            _ => return Err(Fail::Usage(usage.into())),
+        };
+        if chain && action != "install" {
+            return Err(Fail::Usage(
+                "--chain is only for feed-git hook install. See fatfish feed-git --help".into(),
+            ));
+        }
+        match action {
+            "install" => self.hook_install(repo, chain),
+            "uninstall" => self.hook_uninstall(repo),
+            "status" => self.hook_status(repo),
+            _ => Err(Fail::Usage(usage.into())),
+        }
+    }
+
+    fn feed_repo(&self, repo: &Path, wait: Duration) -> Result<u8, Fail> {
+        let top = run_git(repo, &["rev-parse", "--show-toplevel"]);
+        if top.code != 0 {
+            return Ok(top.code);
+        }
+        let locator = locator_name(&text_line(&top.stdout));
+        let listed = run_git(
+            repo,
+            &[
+                "rev-list",
+                "--count",
+                "--no-merges",
+                "--since=30.days.ago",
+                "HEAD",
+            ],
+        );
+        if listed.code != 0 {
+            return Ok(listed.code);
+        }
+        let total: usize = match text_line(&listed.stdout).parse() {
+            Ok(count) => count,
+            Err(_) => {
+                eprintln!("feed-git: git rev-list did not return a count");
+                return Ok(1);
+            }
+        };
+        let mut left = total;
+        let mut code = 0u8;
+        loop {
+            let skip = left.saturating_sub(BATCH);
+            let max = left - skip;
+            let skip_arg = format!("--skip={skip}");
+            let max_arg = format!("--max-count={max}");
+            let log = run_git(
+                repo,
+                &[
+                    "-c",
+                    "log.showSignature=false",
+                    "log",
+                    "-z",
+                    "--no-merges",
+                    "--since=30.days.ago",
+                    "--reverse",
+                    &skip_arg,
+                    &max_arg,
+                    "--date=format-local:%Y-%m-%dT%H:%M:%SZ",
+                    "--format=%H %cd %B",
+                ],
+            );
+            if log.code != 0 {
+                self.record_gap(wait);
+                return Ok(log.code);
+            }
+            let lines: Vec<String> = parse_log(&log.stdout)
+                .iter()
+                .map(|commit| commit_line(commit, &locator))
+                .collect();
+            code = self.send(&lines, wait, code)?;
+            if code != 0 && code != 1 {
+                return Ok(code);
+            }
+            left = skip;
+            if left == 0 {
+                break;
+            }
+        }
+        Ok(code)
+    }
+
+    /// One ingest, then chunks of 100 when the batch is over 8 MiB. Exit 1 is
+    /// remembered. Any other ingest exit stops the run. The refused batch is
+    /// not printed.
+    fn send(&self, lines: &[String], wait: Duration, code: u8) -> Result<u8, Fail> {
+        match self.store_lines(lines, wait)? {
+            Outcome::TooBig => self.send_chunks(lines, wait, code),
+            Outcome::Exit(0) => Ok(code),
+            Outcome::Exit(1) => Ok(1),
+            Outcome::Exit(exit) => Ok(exit),
+        }
+    }
+
+    fn send_chunks(&self, lines: &[String], wait: Duration, mut code: u8) -> Result<u8, Fail> {
+        for chunk in lines.chunks(CHUNK) {
+            match self.store_lines(chunk, wait)? {
+                Outcome::TooBig => {
+                    eprintln!(
+                        "feed-git: {} commits not stored: chunk still over 8 MiB",
+                        chunk.len()
+                    );
+                    code = 1;
+                }
+                Outcome::Exit(0) => {}
+                Outcome::Exit(1) => code = 1,
+                Outcome::Exit(exit) => return Ok(exit),
+            }
+        }
+        Ok(code)
+    }
+
+    fn store_lines(&self, lines: &[String], wait: Duration) -> Result<Outcome, Fail> {
+        let paths = self.paths.as_ref().expect("feed-git paths");
+        let clock = Rc::new(MonotonicClock::default());
+        let mut engine = match Engine::open(paths, clock, wait) {
+            Ok(engine) => engine,
+            Err(error) => return Ok(Outcome::Exit(self.fail(Fail::Engine(error)))),
+        };
+        match engine.ingest(lines.join("\n").as_bytes()) {
+            Err(error) if error.code == "batch_too_large" => Ok(Outcome::TooBig),
+            Err(error) => Ok(Outcome::Exit(self.fail(Fail::Engine(error)))),
+            Ok(statuses) => Ok(Outcome::Exit(self.report(&statuses)?)),
+        }
+    }
+
+    fn record_gap(&self, wait: Duration) {
+        let Some(paths) = self.paths.as_ref() else {
+            return;
+        };
+        let clock = Rc::new(MonotonicClock::default());
+        let mut engine = match Engine::open(paths, clock, wait) {
+            Ok(engine) => engine,
+            Err(error) => return gap_error(&error),
+        };
+        if let Err(error) = engine.ingest(br#"{"v":1,"feeder":"git","gap":true}"#) {
+            gap_error(&error);
+        }
+    }
+
+    fn hook_install(&self, repo: &Path, chain: bool) -> Result<u8, Fail> {
+        let path = match hooks_dir(repo) {
+            Ok(dir) => dir.join("post-commit"),
+            Err(code) => return Ok(code),
+        };
+        match classify(&path) {
+            Err(error) => return hook_io(error),
+            Ok(HookKind::Ours) => {}
+            Ok(HookKind::Absent) => {
+                if let Err(error) = write_hook(&path, false) {
+                    return hook_io(error);
+                }
+            }
+            Ok(HookKind::Foreign) if !chain => {
+                eprintln!(
+                    "post-commit is not a fatfish hook. Left it in place. \
+                     Pass --chain to run it and then fatfish."
+                );
+                return Ok(1);
+            }
+            Ok(HookKind::Foreign) => {
+                if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    eprintln!("post-commit is a symlink. Left it in place.");
+                    return Ok(1);
+                }
+                let saved = path.with_file_name("post-commit.fatfish-saved");
+                if saved.exists() {
+                    eprintln!(
+                        "post-commit.fatfish-saved already exists. \
+                         Uninstall the fatfish hook before chaining again."
+                    );
+                    return Ok(1);
+                }
+                if let Err(error) = chain_hook(&path, &saved) {
+                    return hook_io(error);
+                }
+            }
+        }
+        super::say("installed")?;
+        Ok(0)
+    }
+
+    fn hook_uninstall(&self, repo: &Path) -> Result<u8, Fail> {
+        let path = match hooks_dir(repo) {
+            Ok(dir) => dir.join("post-commit"),
+            Err(code) => return Ok(code),
+        };
+        let word = match classify(&path) {
+            Err(error) => return hook_io(error),
+            Ok(HookKind::Absent) => "absent",
+            Ok(HookKind::Foreign) => "foreign",
+            Ok(HookKind::Ours) => {
+                if let Err(error) = fs::remove_file(&path) {
+                    return hook_io(error);
+                }
+                let saved = path.with_file_name("post-commit.fatfish-saved");
+                if saved.exists()
+                    && let Err(error) = fs::rename(&saved, &path)
+                {
+                    return hook_io(error);
+                }
+                "removed"
+            }
+        };
+        super::say(word)?;
+        Ok(0)
+    }
+
+    fn hook_status(&self, repo: &Path) -> Result<u8, Fail> {
+        let path = match hooks_dir(repo) {
+            Ok(dir) => dir.join("post-commit"),
+            Err(code) => return Ok(code),
+        };
+        let word = match classify(&path) {
+            Err(error) => return hook_io(error),
+            Ok(HookKind::Absent) => "absent",
+            Ok(HookKind::Ours) => "installed",
+            Ok(HookKind::Foreign) => "foreign",
+        };
+        super::say(word)?;
+        Ok(0)
+    }
+}
+
+fn gap_error(error: &Error) {
+    if error.exit_code() == 3 {
+        eprintln!("{GAP_BUSY}");
+    } else {
+        eprintln!("{}", super::copy::error(error.code));
+    }
+}
+
+fn hook_io(error: std::io::Error) -> Result<u8, Fail> {
+    eprintln!("feed-git hook: {error}");
+    Ok(1)
+}

@@ -1,5 +1,5 @@
-//! `scripts/feed-git.sh` and `scripts/fatfish-smoke.sh` (BRA-189) against the
-//! built `fatfish`, on synthetic git repos made in temp dirs.
+//! `fatfish feed-git`, `scripts/feed-git.sh` and `scripts/fatfish-smoke.sh`
+//! against the built `fatfish`, on synthetic git repos made in temp dirs.
 
 use std::fs;
 use std::io::Write;
@@ -71,14 +71,25 @@ impl Dir {
         out
     }
 
-    fn feed(&self, cwd: &Path) -> Output {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/feed-git.sh");
-        self.command("sh", cwd).arg(script).output().unwrap()
+    /// `fatfish feed-git <repo>` from the temp root, not from inside the repo.
+    fn feed(&self, repo: &Path) -> Output {
+        self.command("fatfish", &self.0)
+            .args(["feed-git"])
+            .arg(repo)
+            .output()
+            .unwrap()
     }
 
-    /// `sh feed-git.sh` in `cwd` with a fake `git` first on PATH: `git ... log ...` runs the
+    fn run(&self, args: &[impl AsRef<std::ffi::OsStr>]) -> Output {
+        self.command("fatfish", &self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// `fatfish feed-git <repo>` with a fake `git` first on PATH: `git ... log ...` runs the
     /// shell snippet `on_log` (the real git is `$real`); anything else goes to the real git.
-    fn feed_with_fake_git(&self, cwd: &Path, on_log: &str) -> Command {
+    fn feed_with_fake_git(&self, repo: &Path, on_log: &str) -> Command {
         let real = self
             .command("sh", &self.0)
             .args(["-c", "command -v git"])
@@ -97,8 +108,7 @@ impl Dir {
         )
         .unwrap();
         fs::set_permissions(fake.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/feed-git.sh");
-        let mut feed = self.command("sh", cwd);
+        let mut feed = self.command("fatfish", &self.0);
         let path = feed
             .get_envs()
             .find(|(k, _)| *k == "PATH")
@@ -106,7 +116,7 @@ impl Dir {
             .1
             .unwrap();
         let path = format!("{}:{}", fake.display(), path.to_str().unwrap());
-        feed.env("PATH", path).arg(script);
+        feed.env("PATH", path).args(["feed-git"]).arg(repo);
         feed
     }
 
@@ -142,6 +152,27 @@ impl Dir {
             .collect();
         marks.sort();
         marks.into_iter().map(|(_, sha)| sha).collect()
+    }
+
+    fn empty_commit(&self, repo: &Path, message: &str) {
+        let git = |args: &[&str]| {
+            let out = self.command("git", repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        if !repo.join(".git").exists() {
+            git(&["init", "-q"]);
+        }
+        git(&[
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            message,
+        ]);
     }
 }
 
@@ -434,10 +465,10 @@ fn feed_git_names_a_busy_journal_when_the_gap_is_not_recorded() {
 }
 
 /// George P3-2 (BRA-242): Ctrl-C (INT) or a kill (TERM) while git log runs ends feed-git
-/// with 130 or 143, not killed by the signal, and its EXIT trap removes the buffer. The
-/// signal goes to the script's process group, as a terminal's Ctrl-C does, so the shell gets
-/// it, not only git. The fake git writes a ready file in `log` and then blocks, so the
-/// signal always lands mid-batch; every wait is bounded.
+/// with 130 or 143, not killed by the signal, and leaves no temp files. The signal goes to
+/// the process group, as a terminal's Ctrl-C does, so fatfish gets it, not only git. The
+/// fake git writes a ready file and then blocks, so the signal always lands mid-batch;
+/// every wait is bounded.
 #[test]
 fn feed_git_exits_130_on_int_and_143_on_term_and_removes_its_buffer() {
     use std::os::unix::process::CommandExt;
@@ -480,7 +511,6 @@ fn feed_git_exits_130_on_int_and_143_on_term_and_removes_its_buffer() {
                 stderr()
             );
         }
-        assert!(!dir.tmp_is_empty(), "{name}: no buffer before the signal");
         assert_eq!(kill(signal), 0, "{name}");
         let mut status = None;
         if !poll(|| {
@@ -501,8 +531,12 @@ fn feed_git_exits_130_on_int_and_143_on_term_and_removes_its_buffer() {
 }
 
 /// Polls `done` every 10 ms for at most 20 s; false if it never held.
-fn poll(mut done: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+fn poll(done: impl FnMut() -> bool) -> bool {
+    poll_for(done, std::time::Duration::from_secs(20))
+}
+
+fn poll_for(mut done: impl FnMut() -> bool, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
     while !done() {
         if std::time::Instant::now() >= deadline {
             return false;
@@ -510,57 +544,6 @@ fn poll(mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     true
-}
-
-/// The EXIT trap is installed before `mktemp`. The second call fails, and the
-/// first file must not be left in TMPDIR.
-#[test]
-fn feed_git_removes_the_first_temp_when_mktemp_fails() {
-    let dir = Dir::new("mktemp-fail");
-    dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
-    let real = dir
-        .command("sh", &dir.0)
-        .args(["-c", "command -v mktemp"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
-    let fake = dir.0.join("fake-bin");
-    fs::create_dir(&fake).unwrap();
-    let count = dir.0.join("mktemp-count");
-    fs::write(
-        fake.join("mktemp"),
-        format!(
-            "#!/bin/sh\nn=0\n[ -f \"$COUNT\" ] && n=$(cat \"$COUNT\")\n\
-             n=$((n + 1))\nprintf '%s\\n' \"$n\" >\"$COUNT\"\n\
-             if [ \"$n\" -gt 1 ]; then\n  echo 'mktemp: synthetic failure' >&2\n  exit 1\nfi\n\
-             exec {} \"$@\"\n",
-            real.trim()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(fake.join("mktemp"), fs::Permissions::from_mode(0o755)).unwrap();
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/feed-git.sh");
-    let mut feed = dir.command("sh", &dir.repo());
-    let path = feed
-        .get_envs()
-        .find(|(key, _)| *key == "PATH")
-        .unwrap()
-        .1
-        .unwrap();
-    let path = format!("{}:{}", fake.display(), path.to_str().unwrap());
-    let fed = feed
-        .env("PATH", path)
-        .env("COUNT", &count)
-        .arg(script)
-        .output()
-        .unwrap();
-    assert!(!fed.status.success(), "{fed:?}");
-    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "2", "{fed:?}");
-    assert!(
-        dir.tmp_is_empty(),
-        "temp left behind: {:?}",
-        fs::read_dir(dir.tmp()).unwrap().collect::<Vec<_>>()
-    );
 }
 
 /// Control characters in the repo folder's name, DEL included (George P3-4), are dropped
@@ -760,4 +743,319 @@ fn smoke_script_passes() {
     let out = dir.command("sh", &dir.0).arg(script).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"fatfish smoke: PASS\n");
+}
+
+fn stdout_text(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+fn closed_stdout() -> fs::File {
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    fs::File::from(std::os::fd::OwnedFd::from(write))
+}
+
+/// A broken stdout is exit 2. A usage error keeps 64. A git failure keeps git's code.
+#[test]
+fn feed_git_stdout_failures_keep_an_existing_exit() {
+    let dir = Dir::new("stdout-exit");
+    let usage = dir
+        .command("fatfish", &dir.0)
+        .arg("feed-git")
+        .stdout(closed_stdout())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(usage.status.code(), Some(64), "{usage:?}");
+    let err = String::from_utf8(usage.stderr).unwrap();
+    assert!(err.contains("feed-git needs a repo"), "{err}");
+    assert!(!err.contains("internal"), "{err}");
+
+    dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
+    dir.fatfish(&["init"]);
+    let closed = dir
+        .command("fatfish", &dir.0)
+        .args(["feed-git"])
+        .arg(dir.repo())
+        .stdout(closed_stdout())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(closed.status.code(), Some(2), "{closed:?}");
+    assert!(closed.stderr.is_empty(), "{closed:?}");
+
+    let git = dir
+        .feed_with_fake_git(&dir.repo(), "exit 128")
+        .stdout(closed_stdout())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(git.status.code(), Some(128), "{git:?}");
+}
+
+/// The second `git log` dies after the first batch of 500 is stored. A re-run
+/// dups those and stores the one commit the interrupted run missed.
+#[test]
+fn feed_git_resumes_after_a_later_batch_fails() {
+    let dir = Dir::new("resume");
+    let at = now() - DAY;
+    let stream: String = (1..=501)
+        .map(|n| {
+            let from: &[u32] = if n == 1 { &[] } else { &[n - 1] };
+            commit(
+                "synth",
+                n,
+                at + u64::from(n),
+                &format!("Synthetic commit {n}"),
+                from,
+            )
+        })
+        .collect();
+    dir.import(&stream);
+    dir.fatfish(&["init"]);
+    let count = dir.0.join("log-count");
+    let fed = dir
+        .feed_with_fake_git(
+            &dir.repo(),
+            "n=0\n[ -f \"$COUNT\" ] && n=$(cat \"$COUNT\")\n\
+             n=$((n + 1))\nprintf '%s\\n' \"$n\" >\"$COUNT\"\n\
+             [ \"$n\" -lt 2 ] || exit 128\nexec \"$real\" \"$@\"",
+        )
+        .env("COUNT", &count)
+        .output()
+        .unwrap();
+    assert_eq!(fed.status.code(), Some(128), "{fed:?}");
+    assert!(fed.stderr.is_empty(), "{fed:?}");
+    assert_eq!(statuses(&fed), vec!["ok"; 500]);
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "2");
+    let again = statuses(&dir.feed(&dir.repo()));
+    assert_eq!(again.iter().filter(|s| *s == "dup").count(), 500);
+    assert_eq!(again.last().map(String::as_str), Some("ok"));
+}
+
+/// Two repos, from a third directory, with relative paths. Neither cwd nor the
+/// order of the paths is the repo git would find by walking up.
+#[test]
+fn feed_git_feeds_two_repos_from_another_directory() {
+    let dir = Dir::new("tworepo");
+    dir.import(&commit("synth", 1, now() - DAY, "Commit in synth", &[]));
+    let other = dir.0.join("other-repo");
+    fs::create_dir(&other).unwrap();
+    dir.empty_commit(&other, "Commit in other");
+    dir.fatfish(&["init"]);
+    let elsewhere = dir.0.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let fed = dir
+        .command("fatfish", &elsewhere)
+        .args(["feed-git", "../synth-repo", "../other-repo"])
+        .output()
+        .unwrap();
+    assert!(fed.status.success(), "{fed:?}");
+    assert_eq!(statuses(&fed), ["ok", "ok"]);
+    let recent = dir.fatfish(&["recent", "--feeder", "git"]);
+    let locs: Vec<_> = json_lines(&recent)
+        .into_iter()
+        .map(|hit| hit["locator"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(locs.contains(&"synth-repo".into()), "{locs:?}");
+    assert!(locs.contains(&"other-repo".into()), "{locs:?}");
+    assert_eq!(statuses(&dir.feed(&dir.repo())), ["dup"]);
+    assert_eq!(statuses(&dir.feed(&other)), ["dup"]);
+}
+
+fn hook_word(dir: &Dir, action: &str, repo: &Path, chain: bool) -> Output {
+    let repo = repo.to_str().unwrap();
+    if chain {
+        dir.run(&["feed-git", "hook", action, "--chain", repo])
+    } else {
+        dir.run(&["feed-git", "hook", action, repo])
+    }
+}
+
+#[test]
+fn feed_git_hook_refuses_a_foreign_hook_unless_chained() {
+    let dir = Dir::new("hook-clobber");
+    dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
+    dir.fatfish(&["init"]);
+    let repo = dir.repo();
+    assert_eq!(
+        stdout_text(&hook_word(&dir, "status", &repo, false)),
+        "absent\n"
+    );
+    dir.feed(&repo);
+    assert!(!repo.join(".git/hooks/post-commit").exists());
+
+    let hook = repo.join(".git/hooks/post-commit");
+    let foreign = b"#!/bin/sh\necho foreign\n";
+    fs::write(&hook, foreign).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = hook_word(&dir, "install", &repo, false);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let err = String::from_utf8(refused.stderr).unwrap();
+    assert!(err.contains("not a fatfish hook"), "{err}");
+    assert!(err.contains("Pass --chain"), "{err}");
+    assert_eq!(fs::read(&hook).unwrap(), foreign);
+    assert_eq!(
+        stdout_text(&hook_word(&dir, "status", &repo, false)),
+        "foreign\n"
+    );
+    assert_eq!(
+        stdout_text(&hook_word(&dir, "uninstall", &repo, false)),
+        "foreign\n"
+    );
+    assert_eq!(fs::read(&hook).unwrap(), foreign);
+
+    let installed = hook_word(&dir, "install", &repo, true);
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(stdout_text(&installed), "installed\n");
+    let body = fs::read_to_string(&hook).unwrap();
+    assert!(body.contains("fatfish-feed-git-hook"), "{body}");
+    assert!(body.contains(">>\"$log\" 2>&1 &"), "{body}");
+    let saved = repo.join(".git/hooks/post-commit.fatfish-saved");
+    assert_eq!(fs::read(&saved).unwrap(), foreign);
+    assert_eq!(
+        stdout_text(&hook_word(&dir, "status", &repo, false)),
+        "installed\n"
+    );
+
+    let mark = dir.0.join("foreign-ran");
+    fs::write(&saved, "#!/bin/sh\nprintf x >> \"$FOREIGN\"\n").unwrap();
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o755)).unwrap();
+    let commit = dir
+        .command("git", &repo)
+        .args([
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Chained commit",
+        ])
+        .env("FOREIGN", &mark)
+        .output()
+        .unwrap();
+    assert!(commit.status.success(), "{commit:?}");
+    assert_eq!(fs::read_to_string(&mark).unwrap(), "x");
+
+    assert_eq!(
+        stdout_text(&hook_word(&dir, "uninstall", &repo, false)),
+        "removed\n"
+    );
+    assert_eq!(
+        fs::read(&hook).unwrap(),
+        b"#!/bin/sh\nprintf x >> \"$FOREIGN\"\n"
+    );
+    assert!(!saved.exists());
+    assert_eq!(
+        stdout_text(&hook_word(&dir, "status", &repo, false)),
+        "foreign\n"
+    );
+}
+
+#[test]
+fn feed_git_hook_does_not_fail_or_block_the_commit() {
+    use std::os::unix::process::CommandExt;
+    let dir = Dir::new("hook-bg");
+    dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
+    dir.fatfish(&["init"]);
+    let repo = dir.repo();
+    let installed = hook_word(&dir, "install", &repo, false);
+    assert!(installed.status.success(), "{installed:?}");
+    let hook = fs::read(repo.join(".git/hooks/post-commit")).unwrap();
+    let again = hook_word(&dir, "install", &repo, false);
+    assert_eq!(stdout_text(&again), "installed\n");
+    assert_eq!(fs::read(repo.join(".git/hooks/post-commit")).unwrap(), hook);
+
+    let fake = dir.0.join("fake-fatfish");
+    fs::create_dir(&fake).unwrap();
+    let marker = dir.0.join("hook-ran");
+    fs::write(
+        fake.join("fatfish"),
+        "#!/bin/sh\nprintf ran > \"$MARKER\"\nexec sleep 20\n",
+    )
+    .unwrap();
+    fs::set_permissions(fake.join("fatfish"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = dir.command("git", &repo);
+    let env_path = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "PATH")
+        .unwrap()
+        .1
+        .unwrap();
+    let env_path = format!("{}:{}", fake.display(), env_path.to_str().unwrap());
+    cmd.args([
+        "-c",
+        "user.name=Synthetic",
+        "-c",
+        "user.email=synthetic@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "Hook commit",
+    ])
+    .env("PATH", env_path)
+    .env("MARKER", &marker)
+    .process_group(0)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let group = -i32::try_from(child.id()).unwrap();
+    struct Kill(i32);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            // SAFETY: kill(2) takes a process-group id and a signal; no pointers.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+    let _kill = Kill(group);
+    let mut status = None;
+    let done = poll_for(
+        || {
+            status = child.try_wait().unwrap();
+            status.is_some()
+        },
+        std::time::Duration::from_secs(2),
+    );
+    assert!(done, "commit blocked: {status:?}");
+    assert!(status.unwrap().success(), "{status:?}");
+    assert!(
+        poll_for(|| marker.exists(), std::time::Duration::from_secs(2)),
+        "hook never ran"
+    );
+}
+
+#[test]
+fn feed_git_hook_respects_core_hooks_path() {
+    let dir = Dir::new("hook-path");
+    dir.import(&commit("synth", 1, now() - DAY, "Synthetic commit", &[]));
+    let repo = dir.repo();
+    let set = dir
+        .command("git", &repo)
+        .args(["config", "core.hooksPath", "../custom-hooks"])
+        .output()
+        .unwrap();
+    assert!(set.status.success(), "{set:?}");
+    assert_eq!(
+        stdout_text(&hook_word(&dir, "status", &repo, false)),
+        "absent\n"
+    );
+    let installed = hook_word(&dir, "install", &repo, false);
+    assert!(installed.status.success(), "{installed:?}");
+    let custom = dir.0.join("custom-hooks/post-commit");
+    assert!(custom.is_file(), "hook landed in .git/hooks");
+    assert!(!repo.join(".git/hooks/post-commit").exists());
+    assert_eq!(
+        stdout_text(&hook_word(&dir, "status", &repo, false)),
+        "installed\n"
+    );
+    assert!(
+        fs::read_to_string(&custom)
+            .unwrap()
+            .contains("fatfish-feed-git-hook")
+    );
 }
