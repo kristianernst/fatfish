@@ -232,8 +232,10 @@ impl Cli {
                 "Unknown option for context: --json. See fatfish context --help".into(),
             ));
         }
-        if !matches!(command.as_str(), "search" | "context" | "source" | "feed-git")
-            && let Some(word) = self.args.words.first()
+        if !matches!(
+            command.as_str(),
+            "search" | "context" | "source" | "feed-git"
+        ) && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
                 "Unknown option for {command}: {word}. See fatfish {command} --help"
