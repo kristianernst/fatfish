@@ -10,6 +10,7 @@ this machine and serves it back to agents as context.
 Commands
   init      Set up the key and journal on this machine
   ingest    Store git commits or notes
+  feed-git  Store recent commits from repos
   capture   Store the front window's text
   search    Find stored items that match every term
   recent    List the newest stored items
@@ -37,6 +38,7 @@ Example
 const COMMANDS: &[(&str, &str)] = &[
     ("init", INIT),
     ("ingest", INGEST),
+    ("feed-git", FEED_GIT),
     ("capture", CAPTURE),
     ("search", SEARCH),
     ("recent", RECENT),
@@ -137,6 +139,48 @@ Example
   fatfish ingest --feeder note --ref auth-test-clock \\
     --locator fatfish \\
     --text \"Swapped the sleep for a clock\"
+";
+
+const FEED_GIT: &str = "\
+Usage: fatfish feed-git <repo>...
+       fatfish feed-git hook install [--chain]
+       <repo>
+       fatfish feed-git hook uninstall <repo>
+       fatfish feed-git hook status <repo>
+
+Store commits from the last 30 days for each
+repo. Oldest first, merges skipped. A re-run
+stores nothing new. An interrupted run stores
+what it missed: each commit is kept once, by
+its sha.
+
+Paths are resolved with git -C, from any
+directory. Commits go up in batches of 500. A
+batch over 8 MiB is sent again in chunks of
+100.
+
+If git log fails, feed-git records a coverage
+gap and exits with git's status. A busy journal
+prints one line and still exits with git's
+status.
+
+hook install writes a post-commit hook.
+feed-git never installs it for you. A hook
+that is not fatfish's is left in place unless
+you pass --chain. The hook runs fatfish in the
+background, logs errors, and does not fail the
+commit. uninstall removes only the fatfish
+hook. status prints installed, absent or
+foreign. core.hooksPath is honored.
+
+Options
+  --chain   With hook install, keep the existing
+            hook and run it before fatfish
+  --json    Print JSON on a terminal too
+
+Example
+  fatfish feed-git ~/src/widgets
+  fatfish feed-git hook status ~/src/widgets
 ";
 
 const SEARCH: &str = "\

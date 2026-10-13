@@ -75,6 +75,25 @@ fatfish context "index search"  # a short markdown brief for an agent
 
 `context` prints one header line, then one line per item, best match first, packed to fit `--budget` (default 800 tokens). With `--since 1d` and no terms, it lists the newest items. Every command has `--help`.
 
+### Feed git commits
+
+`fatfish feed-git` stores the last 30 days of commits from one or more repos. Merge commits are skipped. A re-run stores nothing new. An interrupted run stores the commits it missed: each commit is kept once, by its sha. Paths work from any directory.
+
+```sh
+fatfish feed-git ~/src/widgets ~/src/other
+```
+
+It does not install a git hook. To feed on each commit, install one yourself:
+
+```sh
+fatfish feed-git hook install ~/src/widgets
+fatfish feed-git hook status ~/src/widgets
+```
+
+`status` prints `installed`, `absent`, or `foreign`. If the repo already has a post-commit hook, install leaves it alone. `fatfish feed-git hook install --chain ~/src/widgets` runs that hook, then fatfish. The fatfish hook runs in the background, logs errors, and does not fail the commit. `uninstall` removes only the fatfish hook. A `core.hooksPath` setting is honored.
+
+`scripts/feed-git.sh` feeds the current repo. It calls `fatfish feed-git`.
+
 ### The fatfish window (macOS)
 
 A menu-bar app shows your journal's health, sources and recent items, searches them, and adds notes. It runs the installed `~/.local/bin/fatfish` for everything, so install that first. It can't run `init` or `forget`, and it opens no network port. Build it with the Xcode command line tools and install it into `~/Applications`:
