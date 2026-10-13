@@ -9,7 +9,7 @@ mod status;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use fatfish_spikes::engine::{
 };
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
+use fatfish_spikes::window_source::{self, WindowSource};
 use serde::Serialize;
 use serde_json::json;
 use time::{OffsetDateTime, UtcOffset};
@@ -46,6 +47,7 @@ fn options(command: &str) -> &'static [&'static str] {
     match command {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "capture" => &["--dry-run"],
+        "capture-window" => &["--dry-run", "--grab"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
         "show" => &["--id"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
@@ -267,6 +269,7 @@ impl Cli {
         match command.as_str() {
             "ingest" => self.ingest(&mut Engine::open(paths, clock, wait)?),
             "capture" => self.capture(|| Engine::open(paths, clock, wait)),
+            "capture-window" => self.capture_window(|| Engine::open(paths, clock, wait)),
             "search" => {
                 let terms = terms.unwrap_or_default();
                 let hits = reader()?
@@ -492,6 +495,36 @@ impl Cli {
         self.report(&statuses)
     }
 
+    /// The focused X11 window, via `fatfish-walker`, then the same store as `capture`.
+    fn capture_window(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
+        let journal = &self.paths.as_ref().expect("paths").journal;
+        if let Some(line) = window_gate(journal) {
+            eprintln!("{line}");
+            return Ok(1);
+        }
+        let mut cmd = walker_cmd();
+        if let Some(home) = &self.args.home {
+            cmd.arg("--home").arg(home);
+        }
+        if self.args.has("--grab") {
+            cmd.arg("--grab");
+        }
+        let out = cmd.output().map_err(|_| {
+            Fail::Usage("Could not run fatfish-walker. See fatfish capture-window --help".into())
+        })?;
+        if !out.stderr.is_empty() {
+            let _ = std::io::stderr().write_all(&out.stderr);
+        }
+        if !out.status.success() {
+            return Ok(out.status.code().unwrap_or(1).try_into().unwrap_or(1));
+        }
+        if let Some(line) = window_gate(journal) {
+            eprintln!("{line}");
+            return Ok(1);
+        }
+        self.store_window(&out.stdout, open)
+    }
+
     /// One window capture from the app's accessibility tree on stdin (`engine::Window`).
     fn capture(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
         let mut input = Zeroizing::new(Vec::new());
@@ -503,9 +536,17 @@ impl Cli {
             newer_format: None,
             feeder: None,
         })?;
+        self.store_window(&input, open)
+    }
+
+    fn store_window(
+        &self,
+        input: &[u8],
+        open: impl FnOnce() -> Result<Engine, Error>,
+    ) -> Result<u8, Fail> {
         let window = match input.len() as u64 > MAX_INPUT_BYTES {
             true => Err(Reject::from("batch_too_large")),
-            false => Window::parse(&input),
+            false => Window::parse(input),
         };
         if self.args.has("--dry-run") {
             // The text of a refused capture is not echoed: it may hold what was refused.
@@ -767,6 +808,24 @@ fn context(
         out = status::after_header(&out, &status::gap_context_line(&health, offset));
     }
     Ok((out, status::exit(&health)))
+}
+
+fn window_gate(journal: &Path) -> Option<&'static str> {
+    match window_source::read(journal) {
+        WindowSource::On => None,
+        WindowSource::Paused => Some("Window capture is paused."),
+        WindowSource::Off => Some("Window capture is off on this machine."),
+    }
+}
+
+fn walker_cmd() -> Command {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("fatfish-walker")));
+    match sibling.filter(|path| path.is_file()) {
+        Some(path) => Command::new(path),
+        None => Command::new("fatfish-walker"),
+    }
 }
 
 /// `--home DIR`, else `FATFISH_HOME`, else the XDG config and data homes.

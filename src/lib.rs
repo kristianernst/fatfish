@@ -10,6 +10,7 @@ pub mod runtime;
 pub mod session;
 pub mod storage;
 pub mod window;
+pub mod window_source;
 
 use serde_json::{Value, json};
 use std::cell::RefCell;

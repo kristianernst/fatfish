@@ -1,0 +1,398 @@
+//! One focused window's AT-SPI tree, as the Mac probe's JSON nodes.
+//! Password text is never read. A window with no tree is title-only.
+
+use atspi::proxy::accessible::AccessibleProxy;
+use atspi::proxy::bus::{BusProxy, StatusProxy};
+use atspi::proxy::document::DocumentProxy;
+use atspi::proxy::hyperlink::HyperlinkProxy;
+use atspi::proxy::text::TextProxy;
+use atspi::{Interface, Role, State, StateSet};
+use serde::Serialize;
+use zbus::Connection;
+use zbus::proxy::CacheProperties;
+
+use crate::rules::{self, last_chars};
+use crate::x11::Focus;
+
+const MAX_NODES: usize = 20_000;
+const MAX_CHARS: i32 = 1_000_000;
+const NULL_PATH: &str = "/org/a11y/atspi/null";
+
+pub struct Tree {
+    pub app: String,
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Serialize)]
+pub struct Node {
+    pub depth: usize,
+    pub role: &'static str,
+    #[serde(skip_serializing_if = "empty_str")]
+    pub subrole: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "skip_false")]
+    pub selected: bool,
+    #[serde(skip_serializing_if = "skip_false")]
+    pub focused: bool,
+}
+
+fn empty_str(value: &&str) -> bool {
+    value.is_empty()
+}
+
+fn skip_false(value: &bool) -> bool {
+    !*value
+}
+
+pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
+    let session = connect(session_addr).await?;
+    let status = StatusProxy::builder(&session)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !status.is_enabled().await.unwrap_or(false) {
+        return Err(rules::A11Y.into());
+    }
+    let bus = BusProxy::builder(&session)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|_| rules::A11Y.to_string())?;
+    let addr = bus
+        .get_address()
+        .await
+        .map_err(|_| rules::A11Y.to_string())?;
+    if !rules::unix_only(&addr) {
+        return Err(rules::BUS_REFUSED.into());
+    }
+    let a11y = connect(&addr).await?;
+    let root = proxy(
+        &a11y,
+        "org.a11y.atspi.Registry",
+        "/org/a11y/atspi/accessible/root",
+    )
+    .await?;
+    let apps = root.get_children().await.map_err(|e| e.to_string())?;
+    let mut fallback: Option<(String, String, Frame)> = None;
+    for app in apps {
+        let Some(dest) = app.name_as_str() else {
+            continue;
+        };
+        let path = app.path_as_str();
+        if path.is_empty() || path == NULL_PATH {
+            continue;
+        }
+        let Some(frame) = find_frame(&a11y, dest, path).await else {
+            continue;
+        };
+        let pid = process_id(&a11y, dest).await;
+        if focus.pid != 0 && pid == Some(focus.pid) {
+            return Ok(read_app(&a11y, dest, path, &frame, focus).await);
+        }
+        if frame.active && fallback.is_none() {
+            fallback = Some((dest.to_string(), path.to_string(), frame));
+        }
+    }
+    if let Some((dest, path, frame)) = fallback {
+        return Ok(read_app(&a11y, &dest, &path, &frame, focus).await);
+    }
+    Ok(title_only(focus))
+}
+
+struct Frame {
+    path: String,
+    active: bool,
+    name: String,
+}
+
+struct Job {
+    dest: String,
+    path: String,
+    depth: usize,
+    in_nav: bool,
+}
+
+async fn connect(addr: &str) -> Result<Connection, String> {
+    zbus::connection::Builder::address(addr)
+        .map_err(|e| e.to_string())?
+        .method_timeout(std::time::Duration::from_secs(3))
+        .build()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn proxy<'a>(
+    conn: &'a Connection,
+    dest: &'a str,
+    path: &'a str,
+) -> Result<AccessibleProxy<'a>, String> {
+    AccessibleProxy::builder(conn)
+        .destination(dest)
+        .map_err(|e| e.to_string())?
+        .path(path)
+        .map_err(|e| e.to_string())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn process_id(conn: &Connection, dest: &str) -> Option<u32> {
+    let dbus = zbus::fdo::DBusProxy::builder(conn)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .ok()?;
+    let name = zbus::names::BusName::try_from(dest).ok()?;
+    dbus.get_connection_unix_process_id(name).await.ok()
+}
+
+async fn find_frame(conn: &Connection, dest: &str, path: &str) -> Option<Frame> {
+    let mut queue = vec![(path.to_string(), 0usize)];
+    let mut next = 0;
+    let mut first = None;
+    while next < queue.len() && next < 400 {
+        let (path, depth) = queue[next].clone();
+        next += 1;
+        let Ok(node) = proxy(conn, dest, &path).await else {
+            continue;
+        };
+        let role = node.get_role().await.unwrap_or(Role::Invalid);
+        let state = node.get_state().await.unwrap_or_else(|_| StateSet::empty());
+        if matches!(role, Role::Frame | Role::Window | Role::Dialog) {
+            let frame = Frame {
+                path: path.clone(),
+                active: state.contains(State::Active),
+                name: node.name().await.unwrap_or_default(),
+            };
+            if frame.active {
+                return Some(frame);
+            }
+            if first.is_none() {
+                first = Some(frame);
+            }
+        }
+        if depth >= 8 {
+            continue;
+        }
+        let Ok(children) = node.get_children().await else {
+            continue;
+        };
+        for child in children {
+            let child_path = child.path_as_str();
+            let same_app = child.name_as_str().is_none_or(|name| name == dest);
+            if !child_path.is_empty() && child_path != NULL_PATH && same_app {
+                queue.push((child_path.to_string(), depth + 1));
+            }
+        }
+    }
+    first
+}
+
+async fn read_app(
+    conn: &Connection,
+    dest: &str,
+    app_path: &str,
+    frame: &Frame,
+    focus: &Focus,
+) -> Tree {
+    let app = match proxy(conn, dest, app_path).await {
+        Ok(node) => node.name().await.unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let mut nodes = Vec::new();
+    let mut queue = vec![Job {
+        dest: dest.to_string(),
+        path: frame.path.clone(),
+        depth: 0,
+        in_nav: false,
+    }];
+    while let Some(job) = queue.pop() {
+        if nodes.len() >= MAX_NODES {
+            break;
+        }
+        let Some(children) = read_node(conn, &job, &mut nodes).await else {
+            continue;
+        };
+        queue.extend(children.into_iter().rev());
+    }
+    if nodes.is_empty() {
+        return title_only(focus);
+    }
+    if nodes[0].title.is_empty() {
+        nodes[0].title = if frame.name.is_empty() {
+            focus.title.clone()
+        } else {
+            frame.name.clone()
+        };
+    }
+    Tree { app, nodes }
+}
+
+async fn read_node(conn: &Connection, job: &Job, nodes: &mut Vec<Node>) -> Option<Vec<Job>> {
+    let node = proxy(conn, &job.dest, &job.path).await.ok()?;
+    let role = node.get_role().await.unwrap_or(Role::Invalid);
+    let state = node.get_state().await.unwrap_or_else(|_| StateSet::empty());
+    let attrs = node.get_attributes().await.unwrap_or_default();
+    let mapped = rules::map_node(role, &attrs, state, job.in_nav);
+    if mapped.secret {
+        nodes.push(blank(job.depth, mapped.role, mapped.subrole));
+        return Some(Vec::new());
+    }
+    let mut title = node.name().await.unwrap_or_default();
+    let mut description = node.description().await.unwrap_or_default();
+    let ifaces = node.get_interfaces().await.ok();
+    let has = |iface| ifaces.as_ref().is_some_and(|set| set.contains(iface));
+    let mut value = String::new();
+    if mapped.read_text && has(Interface::Text) {
+        value = text_of(conn, &job.dest, &job.path).await;
+    }
+    if value.is_empty() && mapped.value_from_name {
+        value.clone_from(&title);
+    }
+    // The lens reads a link or heading from its title when it has no static child.
+    if title.is_empty() && !value.is_empty() && matches!(mapped.role, "AXLink" | "AXHeading") {
+        title.clone_from(&value);
+    }
+    let mut url = if mapped.role == "AXLink" || has(Interface::Hyperlink) {
+        uri(conn, &job.dest, &job.path).await
+    } else if has(Interface::Document) {
+        doc_url(conn, &job.dest, &job.path).await
+    } else {
+        String::new()
+    };
+    // GTK 4.14 does not export Hyperlink. A link whose description is an
+    // http(s) URL names its target that way.
+    if url.is_empty()
+        && mapped.role == "AXLink"
+        && let Some(target) = rules::http_url(&description)
+    {
+        url = target;
+        description.clear();
+    }
+    nodes.push(Node {
+        depth: job.depth,
+        role: mapped.role,
+        subrole: mapped.subrole,
+        title,
+        description,
+        value,
+        url,
+        selected: state.contains(State::Selected),
+        focused: state.contains(State::Focused),
+    });
+    if nodes.len() >= MAX_NODES {
+        return Some(Vec::new());
+    }
+    let Ok(list) = node.get_children().await else {
+        return Some(Vec::new());
+    };
+    let in_nav = job.in_nav || mapped.subrole == "AXLandmarkNavigation";
+    let mut children = Vec::new();
+    for child in list {
+        let path = child.path_as_str();
+        if path.is_empty() || path == NULL_PATH {
+            continue;
+        }
+        children.push(Job {
+            dest: child.name_as_str().unwrap_or(&job.dest).to_string(),
+            path: path.to_string(),
+            depth: job.depth + 1,
+            in_nav,
+        });
+    }
+    Some(children)
+}
+
+fn blank(depth: usize, role: &'static str, subrole: &'static str) -> Node {
+    Node {
+        depth,
+        role,
+        subrole,
+        title: String::new(),
+        description: String::new(),
+        value: String::new(),
+        url: String::new(),
+        selected: false,
+        focused: false,
+    }
+}
+
+async fn text_of(conn: &Connection, dest: &str, path: &str) -> String {
+    let Ok(text) = text_proxy(conn, dest, path).await else {
+        return String::new();
+    };
+    // End offset -1 is the end of the string. A positive end offset reads a
+    // hidden entry; -1 does not, so password text stays on the other side.
+    text.get_text(0, -1)
+        .await
+        .map(|value| last_chars(&value, MAX_CHARS as usize).to_string())
+        .unwrap_or_default()
+}
+
+async fn text_proxy<'a>(
+    conn: &'a Connection,
+    dest: &'a str,
+    path: &'a str,
+) -> Result<TextProxy<'a>, ()> {
+    TextProxy::builder(conn)
+        .destination(dest)
+        .map_err(|_| ())?
+        .path(path)
+        .map_err(|_| ())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|_| ())
+}
+
+async fn uri(conn: &Connection, dest: &str, path: &str) -> String {
+    let Ok(link) = HyperlinkProxy::builder(conn)
+        .destination(dest)
+        .and_then(|builder| builder.path(path))
+    else {
+        return String::new();
+    };
+    let Ok(link) = link.cache_properties(CacheProperties::No).build().await else {
+        return String::new();
+    };
+    link.get_uri(0).await.unwrap_or_default()
+}
+
+async fn doc_url(conn: &Connection, dest: &str, path: &str) -> String {
+    let Ok(doc) = DocumentProxy::builder(conn)
+        .destination(dest)
+        .and_then(|builder| builder.path(path))
+    else {
+        return String::new();
+    };
+    let Ok(doc) = doc.cache_properties(CacheProperties::No).build().await else {
+        return String::new();
+    };
+    doc.get_attribute_value("DocURL").await.unwrap_or_default()
+}
+
+fn title_only(focus: &Focus) -> Tree {
+    Tree {
+        app: String::new(),
+        nodes: vec![Node {
+            depth: 0,
+            role: "AXWindow",
+            subrole: "",
+            title: focus.title.clone(),
+            description: String::new(),
+            value: String::new(),
+            url: String::new(),
+            selected: false,
+            focused: true,
+        }],
+    }
+}
