@@ -2378,13 +2378,36 @@ fn source_consent_matches_georges_rulings() {
     for args in [
         &["source"][..],
         &["source", "enable"],
-        &["source", "frob", "notes"],
-        &["source", "enable", "shell"],
-        &["source", "enable", "note"],
         &["source", "enable", "notes", "extra"],
+        &["source", "stop"],
     ] {
         let run = home.raw(args, "", true);
         assert_eq!((run.code, run.err.as_str()), (64, SOURCE_USAGE), "{args:?}");
+    }
+    for (args, err) in [
+        (
+            &["source", "frob", "notes"][..],
+            "Unknown action: frob. Use enable, disable, pause or resume\n",
+        ),
+        (
+            &["source", "stop", "notes"],
+            "Unknown action: stop. Use enable, disable, pause or resume\n",
+        ),
+        (
+            &["source", "stop", "shell"],
+            "Unknown action: stop. Use enable, disable, pause or resume\n",
+        ),
+        (
+            &["source", "enable", "shell"],
+            "Unknown source: shell. Use git, notes or window\n",
+        ),
+        (
+            &["source", "enable", "note"],
+            "Unknown source: note. Use git, notes or window\n",
+        ),
+    ] {
+        let run = home.raw(args, "", true);
+        assert_eq!((run.code, run.err.as_str()), (64, err), "{args:?}");
     }
     assert_eq!(home.raw(&["source", "enable", "notes"], "", true).code, 2);
 

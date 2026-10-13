@@ -1,5 +1,6 @@
-//! Per-source consent. A missing record is not a listed source. Stored ids are
-//! `git`, `note`, and `window`; the CLI says `notes` for the note feeder.
+//! Per-source consent. A missing record is not a listed source, unless that
+//! source still has items: status shows those as off and does not write the row.
+//! Stored ids are `git`, `note`, and `window`; the CLI says `notes` for the note feeder.
 
 use serde_json::{Map, Value, json};
 

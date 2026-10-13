@@ -832,13 +832,21 @@ fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
         "disable" => Ask::Disable,
         "pause" => Ask::Pause,
         "resume" => Ask::Resume,
-        _ => return Err(Fail::Usage(usage.into())),
+        other => {
+            return Err(Fail::Usage(format!(
+                "Unknown action: {other}. Use enable, disable, pause or resume"
+            )));
+        }
     };
     let feeder = match source.as_str() {
         "git" => Feeder::Git,
         "notes" => Feeder::Note,
         "window" => Feeder::Window,
-        _ => return Err(Fail::Usage(usage.into())),
+        other => {
+            return Err(Fail::Usage(format!(
+                "Unknown source: {other}. Use git, notes or window"
+            )));
+        }
     };
     Ok((ask, feeder))
 }

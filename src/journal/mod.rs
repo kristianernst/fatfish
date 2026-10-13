@@ -472,6 +472,15 @@ impl Journal {
         })
     }
 
+    /// Test hook: drop the consent row so status can see an old journal.
+    #[cfg(test)]
+    pub(crate) fn clear_source_consent(&mut self) -> Result<(), String> {
+        transaction(&self.db, || {
+            self.db
+                .execute("DELETE FROM schema_meta WHERE key='source_consent'", &[])
+        })
+    }
+
     pub fn approved_policy(&self) -> Result<String, String> {
         match self.db.scalar(
             "SELECT approved_policy_json FROM control_state WHERE singleton=1",

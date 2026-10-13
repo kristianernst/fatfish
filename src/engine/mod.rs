@@ -14,7 +14,7 @@ pub use crate::runtime::sink::Issue;
 pub use consent::{Ask, Consent, Hold, Set};
 pub use ingest::{Ingested, Line, Reject};
 pub use lens::Window;
-pub use status::{Continuity, Gap, Health, Source, State};
+pub use status::{Continuity, Gap, Health, Source, State, upgrade_line};
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};

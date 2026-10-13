@@ -62,6 +62,8 @@ If `XDG_CONFIG_HOME` is set (an absolute path), the key goes to `$XDG_CONFIG_HOM
 
 Capture stays off until you enable a source. `fatfish source` turns one source on, off, or pauses it. Pause keeps consent; disable revokes it.
 
+A journal that already has items, and no consent row, stays off. `fatfish status` lists those sources as off and names `fatfish source enable` for each one. Opening the journal does not turn them on.
+
 ```sh
 fatfish source enable notes
 fatfish ingest --feeder note --ref first-note \

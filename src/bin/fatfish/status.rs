@@ -1,7 +1,7 @@
 //! `fatfish status` (BRA-183 v1.4, BRA-188 goldens): text on a terminal, one
 //! JSON line when piped or with `--json`.
 
-use fatfish_spikes::engine::{Continuity, Gap, Health, Source, State};
+use fatfish_spikes::engine::{Continuity, Gap, Health, Source, State, upgrade_line};
 use fatfish_spikes::policy::ids::Feeder;
 use serde_json::json;
 use time::format_description::well_known::Rfc3339;
@@ -28,9 +28,15 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
         at.map_or_else(|| "-".into(), |at| rows::when(at, Some(at.date()) == today))
     };
     let mut lines = vec!["fatfish".into(), "Stored on this machine, encrypted".into()];
+    if !health.upgraded.is_empty() {
+        lines.push(upgrade_line(&health.upgraded));
+    }
     let mut journal = Vec::new();
     match &health.continuity {
-        Continuity::FirstRun => lines.push("Capture is off until you connect a source".into()),
+        Continuity::FirstRun if health.sources.is_empty() => {
+            lines.push("Capture is off until you connect a source".into())
+        }
+        Continuity::FirstRun => {}
         Continuity::Healthy { since } => {
             let since = rows::day(since, offset);
             let detail = format!("Continuous since {since}, no gaps");
@@ -275,6 +281,7 @@ mod tests {
             continuity,
             capture_enabled,
             sources,
+            upgraded: Vec::new(),
             upgrade_marker: None,
         }
     }
@@ -472,6 +479,7 @@ mod tests {
             " ".repeat(WIDTH - 5 - meta.len())
         );
         assert!(off_page.contains(&row), "{off_page}");
+        assert!(!off_page.contains("Capture is off until you connect a source"));
         assert_eq!(exit(&off), 0);
         let line = json(&off, &cest);
         assert!(line.starts_with(r#"{"v":1,"#), "{line}");
@@ -501,6 +509,7 @@ mod tests {
             " ".repeat(WIDTH - 15 - 7)
         )));
         assert!(!paused_page.contains("Off"));
+        assert!(!paused_page.contains("Capture is off until you connect a source"));
         assert_eq!(exit(&paused), 0);
         let line = json(&paused, &cest);
         assert!(
@@ -514,6 +523,28 @@ mod tests {
         assert!(line.contains(r#""capture_enabled":true"#), "{line}");
         let lit = super::text(&paused, &cest, Some("L"));
         assert!(lit.iter().all(|l| !l.contains('L')), "{lit:?}");
+
+        let mut upgraded = health(
+            "2026-10-08T13:00:00Z",
+            Continuity::Healthy {
+                since: "2026-10-01T07:12:00Z".into(),
+            },
+            vec![source(
+                Feeder::Git,
+                State::Off,
+                1,
+                Some("2026-10-08T12:00:00Z"),
+            )],
+        );
+        upgraded.capture_enabled = false;
+        upgraded.upgraded = vec![Feeder::Git];
+        let page = page(&upgraded);
+        assert!(page.contains(
+            "Sources were turned off by the consent upgrade. Run fatfish source enable git\n"
+        ));
+        assert!(!page.contains("Capture is off until you connect a source"));
+        assert!(json(&upgraded, &cest).contains(r#""capture_enabled":false"#));
+        assert!(!json(&upgraded, &cest).contains("consent upgrade"));
     }
 
     #[test]
