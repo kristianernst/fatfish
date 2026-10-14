@@ -216,6 +216,15 @@ fn main() -> ExitCode {
 
 impl Cli {
     fn run(&mut self) -> Result<u8, Fail> {
+        if self.args.command == "help" {
+            // `fatfish help [command]`, like `fatfish [command] --help`.
+            let topic = self.args.words.first().map_or("", String::as_str);
+            let Some(text) = help::command(topic).or(topic.is_empty().then_some(help::TOP)) else {
+                return Err(Fail::Usage(unknown_line(topic)));
+            };
+            say(text.trim_end())?;
+            return Ok(0);
+        }
         let command = self.args.command.clone();
         if self.args.help {
             say(help::command(&command).unwrap_or(help::TOP).trim_end())?;
@@ -601,6 +610,7 @@ impl Cli {
                 Err(reject) => Status::Rejected(reject),
             }]
         } else {
+            terminal_stdin("ingest", "JSON lines")?;
             let mut input = Zeroizing::new(Vec::new());
             let read = std::io::stdin()
                 .take(MAX_INPUT_BYTES + 1)
@@ -645,6 +655,7 @@ impl Cli {
 
     /// One window capture from the app's accessibility tree on stdin (`engine::Window`).
     fn capture(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
+        terminal_stdin("capture", "a window as JSON")?;
         let mut input = Zeroizing::new(Vec::new());
         let read = std::io::stdin()
             .take(MAX_INPUT_BYTES + 1)
@@ -965,6 +976,16 @@ impl Cli {
 
 /// `fatfish context`'s stdout and exit: the brief, with the gap sentence on line 2 while a
 /// gap is open (exit 4).
+/// Waiting on a terminal for stdin looks like a hang, so say what to pipe instead.
+fn terminal_stdin(command: &str, reads: &str) -> Result<(), Fail> {
+    match std::io::stdin().is_terminal() {
+        true => Err(Fail::Usage(format!(
+            "{command} reads {reads} on stdin. See fatfish {command} --help"
+        ))),
+        false => Ok(()),
+    }
+}
+
 fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
     let usage = "Usage: fatfish source enable|disable|pause|resume git|notes|window";
     let [action, source] = words else {

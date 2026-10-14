@@ -2060,6 +2060,7 @@ fn help_lines_are_at_most_55() {
         .skip_while(|line| *line != "Commands")
         .skip(1)
         .take_while(|line| line.starts_with("  "))
+        .filter(|line| !line.starts_with("   "))
         .map(|line| line.split_whitespace().next().unwrap().to_owned())
         .collect();
     assert!(!commands.is_empty());
@@ -2630,4 +2631,59 @@ fn source_consent_matches_georges_rulings() {
         home.raw(&["source", "resume", "git"], "", true).out,
         "git is already enabled\n"
     );
+}
+
+/// `fatfish help [command]` prints the same screen as `--help`.
+#[test]
+fn help_word_prints_the_help_screens() {
+    let home = Home::new("help-word");
+    assert_eq!(
+        home.run(&["help"], "", false).out,
+        home.run(&["--help"], "", false).out
+    );
+    let search = home.run(&["help", "search"], "", false);
+    assert_eq!((search.code, search.err.as_str()), (0, ""));
+    assert_eq!(search.out, home.run(&["search", "--help"], "", false).out);
+    let bogus = home.run(&["help", "bogus"], "", false);
+    assert_eq!(bogus.code, 64);
+    assert_eq!(bogus.err, "Unknown command: bogus. See fatfish --help\n");
+}
+
+/// ingest and capture on a terminal stdin say what to pipe, exit 64, and do
+/// not wait for input.
+#[test]
+fn stdin_on_a_terminal_is_a_usage_error() {
+    let home = Home::new("stdin-tty");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    for (cmd, line) in [
+        (
+            "ingest",
+            "ingest reads JSON lines on stdin. See fatfish ingest --help\n",
+        ),
+        (
+            "capture",
+            "capture reads a window as JSON on stdin. See fatfish capture --help\n",
+        ),
+    ] {
+        let (mut m, mut s) = (0, 0);
+        let null = std::ptr::null_mut();
+        // SAFETY: openpty writes two new descriptors; the other pointers may be null.
+        let opened = unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) };
+        assert_eq!(opened, 0);
+        cloexec(m);
+        cloexec(s);
+        // SAFETY: both descriptors were just opened and are owned only here.
+        let (_m, s) = unsafe { (OwnedFd::from_raw_fd(m), File::from_raw_fd(s)) };
+        let mut command = home.command();
+        command
+            .arg("--home")
+            .arg(home.0.join("h"))
+            .arg(cmd)
+            .stdin(s)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(64), "{cmd}: {out:?}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), line);
+    }
 }

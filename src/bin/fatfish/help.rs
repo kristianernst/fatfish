@@ -13,7 +13,8 @@ Commands
   ingest    Store git commits or notes
   feed-git  Store recent commits from repos
   capture   Store the front window's text
-  capture-window Store the focused Linux window
+  capture-window
+            Store the focused Linux window
   search    Find stored items that match every term
   recent    List the newest stored items
   show      Print one stored item in full
@@ -466,6 +467,7 @@ mod tests {
             .skip_while(|line| *line != "Commands")
             .skip(1)
             .take_while(|line| line.starts_with("  "))
+            .filter(|line| !line.starts_with("   "))
             .map(|line| line.split_whitespace().next().unwrap())
             .collect();
         let known: Vec<_> = COMMANDS.iter().map(|(screen, _)| *screen).collect();
