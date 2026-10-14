@@ -28,7 +28,7 @@ time = { version = "=0.3.55", features = ["parsing", "formatting"] }
 zeroize = "=1.9.1"
 
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.189"
+libc = "=0.2.190"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 openssl-sys = { version = "=0.9.117", features = ["vendored"] }
