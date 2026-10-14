@@ -511,7 +511,7 @@ fn ingest_rejects_lines_by_code_and_stores_no_secret() {
             note(r#","v":2"#).replacen(r#""v":1,"#, "", 1),
             "unsupported_version",
         ),
-        (note("").replace("note", "shell"), "unknown_feeder"),
+        (note("").replace("note", "mail"), "unknown_feeder"),
         (note("").replace(r#""x""#, r#""""#), "empty_text"),
         (text(&long(32769)), "text_too_large"),
         (
@@ -778,8 +778,9 @@ fn the_engine_imports_nothing_personal_or_native() {
     }
 }
 
-/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured`, with the
-/// title naming this file, and the reject goldens are Ive's v1.6 files, byte for byte
+/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured` and the shell and
+/// transcript feeders, with the title naming this file, and the reject goldens are Ive's v1.6
+/// files, byte for byte
 /// (pinned here: SHA256SUMS.txt lists frozen files only), and `Line::parse` accepts exactly
 /// the lines the schema accepts. (The schema can't see byte caps or secrets, so no case
 /// here turns on those.)
@@ -790,7 +791,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "4dd33dbe93f75f4cc1574ee6bbcbe52efbf2f164ec920f17c5cca8e47471d0aa",
+            "e8aaefda10606e53dc258da53a3de07c9da30c6fd04ad5d6bca77c508503618b",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),
@@ -863,6 +864,11 @@ fn the_parser_matches_the_ingest_schema() {
             r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#,
             r#"{"v":1,"gap":true}"#,
             r#"{"v":1,"feeder":"git","gap":1}"#,
+            r#"{"v":1,"feeder":"shell","text":"make","captured":"2026-10-01T09:12:00Z"}"#,
+            r#"{"v":1,"feeder":"transcript","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#,
+            r#"{"v":1,"feeder":"transcript","text":"Fix it"}"#,
+            r#"{"v":1,"feeder":"window","text":"x","captured":"2026-10-01T09:12:00Z"}"#,
+            r#"{"v":1,"feeder":"shell","gap":true}"#,
         ]
         .map(str::to_owned),
     );
@@ -873,7 +879,7 @@ fn the_parser_matches_the_ingest_schema() {
         rejected += usize::from(parsed.is_err());
         assert_eq!(schema.is_valid(&value), parsed.is_ok(), "{line}");
     }
-    assert_eq!(rejected, 39);
+    assert_eq!(rejected, 41);
 }
 
 /// A refused ref, locator or item names its field the way the copy does, so

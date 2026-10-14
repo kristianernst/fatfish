@@ -3,6 +3,7 @@
 //! Help screens are CLI copy v1.14 (BRA-248). Text on a terminal, JSON when piped or with `--json`.
 
 mod copy;
+mod feed;
 mod feed_git;
 mod help;
 mod rows;
@@ -248,7 +249,7 @@ impl Cli {
         }
         if !matches!(
             command.as_str(),
-            "search" | "context" | "source" | "feed-git"
+            "search" | "context" | "source" | "feed-git" | "feed-shell" | "feed-transcripts"
         ) && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -273,6 +274,14 @@ impl Cli {
         self.paths = Some(resolve(self.args.home.as_deref())?);
         if command == "feed-git" {
             let exit = self.feed_git(wait);
+            self.embed_later();
+            return exit;
+        }
+        if command == "feed-shell" || command == "feed-transcripts" {
+            let exit = match command.as_str() {
+                "feed-shell" => self.feed_shell(wait),
+                _ => self.feed_transcripts(wait),
+            };
             self.embed_later();
             return exit;
         }
@@ -744,11 +753,7 @@ impl Cli {
             } else if let Some(reject) = code {
                 eprintln!("Line {line} not stored: {}", copy::rejected(reject));
             } else if let Some((feeder, paused)) = refusal {
-                let id = match feeder {
-                    Feeder::Git => "git",
-                    Feeder::Note => "note",
-                    Feeder::Window => "window",
-                };
+                let id = feeder.id();
                 eprintln!("Line {line} not stored: {}", copy::source_line(id, paused));
             }
         }
@@ -767,11 +772,7 @@ impl Cli {
 
     fn apply_source(&self, engine: &mut Engine, feeder: Feeder, ask: Ask) -> Result<u8, Fail> {
         let set = engine.set_source(feeder, ask)?;
-        let name = match feeder {
-            Feeder::Git => "git",
-            Feeder::Note => "notes",
-            Feeder::Window => "window",
-        };
+        let name = status::cli_name(feeder);
         let state = match set.state {
             Consent::Enabled => "enabled",
             Consent::Paused => "paused",
@@ -874,13 +875,14 @@ impl Cli {
     }
 
     fn feeders(&self) -> Result<Vec<Feeder>, Fail> {
-        let feeder = |name: &str| match name {
-            "git" => Ok(Feeder::Git),
-            "note" => Ok(Feeder::Note),
-            "window" => Ok(Feeder::Window),
-            _ => Err(Fail::Usage(
-                "--feeder must be git, note or window, for example --feeder git".into(),
-            )),
+        let feeder = |name: &str| {
+            Feeder::parse(name).ok_or_else(|| {
+                Fail::Usage(
+                    "--feeder must be git, note, window, shell or transcript, \
+                     for example --feeder git"
+                        .into(),
+                )
+            })
         };
         self.args.all("--feeder").into_iter().map(feeder).collect()
     }
@@ -987,7 +989,8 @@ fn terminal_stdin(command: &str, reads: &str) -> Result<(), Fail> {
 }
 
 fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
-    let usage = "Usage: fatfish source enable|disable|pause|resume git|notes|window";
+    let usage =
+        "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts";
     let [action, source] = words else {
         return Err(Fail::Usage(usage.into()));
     };
@@ -1002,15 +1005,13 @@ fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
             )));
         }
     };
-    let feeder = match source.as_str() {
-        "git" => Feeder::Git,
-        "notes" => Feeder::Note,
-        "window" => Feeder::Window,
-        other => {
-            return Err(Fail::Usage(format!(
-                "Unknown source: {other}. Use git, notes or window"
-            )));
-        }
+    let Some(feeder) = Feeder::ALL
+        .into_iter()
+        .find(|feeder| status::cli_name(*feeder) == source)
+    else {
+        return Err(Fail::Usage(format!(
+            "Unknown source: {source}. Use git, notes, window, shell or transcripts"
+        )));
     };
     Ok((ask, feeder))
 }

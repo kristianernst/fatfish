@@ -264,7 +264,7 @@ fn a_bad_consent_row_fails_closed() {
     engine
         .runtime
         .sink_mut()
-        .store_source_consent(r#"{"shell":"enabled"}"#)
+        .store_source_consent(r#"{"mail":"enabled"}"#)
         .unwrap();
     assert_eq!(engine.status().err().expect("refused").code, "internal");
     let line = br#"{"v":1,"feeder":"note","text":"nope"}"#;

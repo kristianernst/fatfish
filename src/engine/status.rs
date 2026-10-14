@@ -72,7 +72,7 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
     let now = time(&wall_utc(journal.wall_now_ns()))?;
     let inspection = journal.inspect(&agents())?;
     let mut last = Vec::new();
-    for feeder in [Feeder::Git, Feeder::Note, Feeder::Window] {
+    for feeder in Feeder::ALL {
         let (at, locators) = journal.activity(&agents(), &source(feeder))?;
         last.push((feeder, at.as_deref().map(time).transpose()?, locators));
     }
@@ -182,6 +182,8 @@ fn cli_name(feeder: Feeder) -> &'static str {
         Feeder::Git => "git",
         Feeder::Note => "notes",
         Feeder::Window => "window",
+        Feeder::Shell => "shell",
+        Feeder::Transcript => "transcripts",
     }
 }
 

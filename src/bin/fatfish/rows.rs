@@ -2,7 +2,6 @@
 //! `<time>  <feeder>  <locator>  <snippet>`, at most 64 columns.
 
 use fatfish_spikes::engine::{Hit, Preview};
-use fatfish_spikes::policy::ids::Feeder;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -20,11 +19,7 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
         .map(|hit| {
             let at = OffsetDateTime::parse(&hit.at, &Rfc3339).map(local);
             let time = at.map_or_else(|_| "-".into(), |at| when(at, at.date() == today));
-            let feeder = match hit.feeder {
-                Feeder::Git => "git",
-                Feeder::Note => "note",
-                Feeder::Window => "window",
-            };
+            let feeder = hit.feeder.id();
             let locator = hit.locator.as_deref().unwrap_or("-");
             let locator = match locator.chars().count() > 16 {
                 true => format!("{}...", locator.chars().take(13).collect::<String>()),
@@ -160,6 +155,7 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fatfish_spikes::policy::ids::Feeder;
 
     fn hit(at: &str, feeder: Feeder, locator: Option<&str>, snippet: &str) -> Hit {
         Hit {

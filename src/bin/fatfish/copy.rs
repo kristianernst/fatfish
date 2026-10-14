@@ -55,6 +55,7 @@ pub fn error(code: &str) -> &'static str {
 pub fn source_line(feeder: &str, paused: bool) -> String {
     let name = match feeder {
         "note" => "notes",
+        "transcript" => "transcripts",
         other => other,
     };
     match paused {
@@ -71,7 +72,7 @@ pub fn rejected(reject: &Reject) -> String {
         "unknown_field" => "unknown field. See fatfish ingest --help",
         "invalid_json" => "not valid JSON. Fix the line and resend",
         "unsupported_version" => "v must be 1. Set v to 1 and resend",
-        "unknown_feeder" => "feeder must be git, note or window",
+        "unknown_feeder" => "feeder must be git, note, window, shell or transcript",
         "empty_text" => "text is empty. Add text and resend",
         _ => return reject.field.map_or_else(|| error("internal").into(), field),
     };

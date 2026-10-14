@@ -296,11 +296,7 @@ impl Journal {
     pub fn ref_submission_id(&self, feeder: Feeder, reference: &str) -> SubmissionId {
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(self.submission_key.as_ref())
             .expect("fixed HMAC key");
-        let feeder = match feeder {
-            Feeder::Git => "git",
-            Feeder::Note => "note",
-            Feeder::Window => "window",
-        };
+        let feeder = feeder.id();
         for part in [feeder.as_bytes(), reference.as_bytes()] {
             mac.update(&(part.len() as u64).to_be_bytes());
             mac.update(part);
