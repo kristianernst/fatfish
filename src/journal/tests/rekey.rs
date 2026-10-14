@@ -144,6 +144,7 @@ fn legacy_journal(f: &Fixture, rows: i64) -> (Cell, std::time::Duration) {
 }
 
 fn downgrade_format_3(db: &Connection) {
+    db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
     db.execute("DROP INDEX observations_by_workspace_sequence", &[])
         .unwrap();
     db.execute("DROP INDEX observations_by_source_locator", &[])
@@ -161,6 +162,7 @@ fn downgrade_format_3(db: &Connection) {
 /// `ADD COLUMN` fails and the upgrade stops after the copy.
 fn seal_format_3(j: &Journal, broken: bool) {
     if broken {
+        j.db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
         j.db.execute("DROP INDEX observations_by_workspace_sequence", &[])
             .unwrap();
         j.db.execute("DROP INDEX observations_by_source_locator", &[])
@@ -943,7 +945,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     f.create()
         .db
         .execute(
-            "UPDATE schema_meta SET value='5' WHERE key='schema_version'",
+            "UPDATE schema_meta SET value='6' WHERE key='schema_version'",
             &[],
         )
         .unwrap();
@@ -960,7 +962,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     assert_eq!(snapshot(&f.directory), before);
     assert_eq!(
         newer_format_line(&stored).as_deref(),
-        Some("Journal format 5 is newer than this build. Upgrade fatfish")
+        Some("Journal format 6 is newer than this build. Upgrade fatfish")
     );
     for other in ["4", "3", "2", "04", "+4", "", "x"] {
         assert_eq!(newer_format_line(other), None, "{other}");
@@ -971,19 +973,64 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     assert_eq!(exit_code("journal_writer_already_open"), None);
 }
 
+#[test]
+fn format_5_upgrade_survives_a_kill_after_the_copy() {
+    let f = Fixture::new();
+    let journal = f.create();
+    journal.db.execute("DROP TABLE embedding", &[]).unwrap();
+    journal
+        .db
+        .execute(
+            "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
+            &[],
+        )
+        .unwrap();
+    assert!(super::super::checkpoint(&journal.db).unwrap());
+    let before = fs::read(f.directory.join("journal.db")).unwrap();
+    drop(journal);
+    crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
+    assert!(f.directory.join("journal.upgrade-pending").exists());
+    assert_eq!(fs::read(copy(&f)).unwrap(), before);
+    assert_eq!(fs::read(f.directory.join("journal.db")).unwrap(), before);
+    let db = raw_open(&f);
+    assert_eq!(scalar(&db, VERSION), Cell::Text("4".into()));
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM sqlite_master WHERE name='embedding'"
+        ),
+        Cell::Integer(0)
+    );
+    drop(db);
+    let journal = f.reopen();
+    assert_eq!(
+        scalar(&journal.db, VERSION),
+        Cell::Text(CURRENT_FORMAT.into())
+    );
+    let fresh = Fixture::new().create();
+    let catalog = |db: &Connection| {
+        db.query(
+            "SELECT type, name, ifnull(sql,'') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2",
+            &[],
+        )
+        .unwrap()
+    };
+    assert_eq!(catalog(&journal.db), catalog(&fresh.db));
+}
+
 /// Guards against KDF stretching coming back. Wall-clock alone is flaky on a
 /// loaded debug host, so this pins the form (new stores refuse the passphrase
 /// form) and compares raw opens against one PBKDF2 open on the same host.
 /// `recover` (`fatfish init`) checks the format read-only first: a newer store with WAL
 /// frames is refused and `journal.db`, `-wal` and `-shm` stay byte-identical. With its index
 /// the format is read through the WAL (here it lives only there); without one, from the main
-/// file (here format 5 is checkpointed, and later frames follow).
+/// file (here format 6 is checkpointed, and later frames follow).
 #[test]
 fn recover_refuses_a_newer_format_before_any_wal_write() {
     for index in [true, false] {
         let live = Fixture::new();
         let j = live.create();
-        let newer = "UPDATE schema_meta SET value='5' WHERE key='schema_version'";
+        let newer = "UPDATE schema_meta SET value='6' WHERE key='schema_version'";
         j.db.execute(newer, &[]).unwrap();
         if !index {
             assert!(checkpoint(&j.db).unwrap());
