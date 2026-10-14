@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "walker"]
+
 [package]
 name = "fatfish-spikes"
 version = "0.1.0"
@@ -12,6 +15,10 @@ default-run = "fatfish-spikes"
 # fatfish-spikes does not link TcpListener/bind. Enable:
 #   cargo run --features owner-ui -- owner-ui serve /path [port]
 owner-ui = []
+# EmbeddingGemma via ort. Loads the vendored ONNX Runtime library at
+# startup. No feature here downloads a binary or a model.
+default = ["embed-ort"]
+embed-ort = ["dep:ort", "dep:tokenizers"]
 
 
 # rlib only: scripts/build-probe.sh builds the Swift probe's staticlib with
@@ -19,22 +26,24 @@ owner-ui = []
 
 [dependencies]
 hmac = { version = "=0.13.0", features = ["zeroize"] }
-jsonschema = { version = "=0.58.5", default-features = false }
+jsonschema = { version = "=0.58.6", default-features = false }
 png = "=0.18.1"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.152"
 sha2 = { version = "=0.11.0", features = ["zeroize"] }
 time = { version = "=0.3.55", features = ["parsing", "formatting"] }
-zeroize = "=1.9.0"
+zeroize = "=1.9.1"
+ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["std", "load-dynamic"] }
+tokenizers = { version = "=0.21.4", optional = true, default-features = false, features = ["fancy-regex"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.189"
+libc = "=0.2.190"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 openssl-sys = { version = "=0.9.117", features = ["vendored"] }
 
 [build-dependencies]
-cc = "=1.6.0"
+cc = "=1.8.0"
 sha2 = "=0.11.0"
 
 # Line tables keep file:line in panics and backtraces without full debuginfo's

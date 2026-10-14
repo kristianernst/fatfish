@@ -1,0 +1,10 @@
+onnxruntime 1.31.0
+The fatfish binary does not download these. scripts/vendor-ort.sh fetches
+them into a directory you pass, then fatfish embed --install-runtime
+checks the library sha256 and copies it under the home directory.
+1.22.0 cannot run EmbeddingGemma's GatherBlockQuantized (attribute bits).
+
+linux-x64 tarball sha256 cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57
+linux-x64 libonnxruntime.so sha256 469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e
+osx-arm64 tarball sha256 1031b36dd3bdaa8d976a6130d9cf2a05e9be320b93ae804f8427b91dc3432afc
+osx-arm64 libonnxruntime.dylib sha256 2a50a63e7f41f8d4d551d3ee47248df3864f6540109fce8ad520ca3b51af4b70

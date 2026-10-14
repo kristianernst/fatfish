@@ -66,7 +66,8 @@ enum Kind {
     Design,
 }
 
-/// Apps by bundle id. Browsers read like any unlisted app; they are here to say so.
+/// Apps by bundle id: the Mac's, then the Linux walker's (Flatpak or Snap id, desktop-file id,
+/// else the lowercased X11 class). Browsers read like any unlisted app; they are here to say so.
 const APPS: [(Kind, &[&str]); 9] = [
     (
         Kind::Page,
@@ -77,6 +78,13 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.microsoft.edgemac",
             "com.brave.Browser",
             "org.mozilla.firefox",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "org.chromium.Chromium",
+            "firefox",
+            "brave-browser",
+            "microsoft-edge",
         ],
     ),
     (
@@ -87,6 +95,17 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.googlecode.iterm2",
             "dev.warp.Warp-Stable",
             "com.github.wez.wezterm",
+            "org.gnome.Terminal",
+            "gnome-terminal",
+            "org.gnome.Console",
+            "kgx",
+            "org.kde.konsole",
+            "konsole",
+            "org.wezfurlong.wezterm",
+            "kitty",
+            "alacritty",
+            "foot",
+            "xterm",
         ],
     ),
     (
@@ -100,6 +119,14 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.apple.dt.Xcode",
             "dev.zed.Zed",
             "com.sublimetext.4",
+            "code",
+            "code-oss",
+            "com.visualstudio.code",
+            "cursor",
+            "codium",
+            "com.vscodium.codium",
+            "dev.zed.zed",
+            "sublime_text",
         ],
     ),
     (
@@ -114,6 +141,19 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.microsoft.Word",
             "com.apple.TextEdit",
             "com.apple.Preview",
+            "obsidian",
+            "md.obsidian.Obsidian",
+            "notion-app",
+            "org.gnome.TextEditor",
+            "gnome-text-editor",
+            "org.kde.kate",
+            "kate",
+            "libreoffice-writer",
+            "org.gnome.Papers",
+            "org.gnome.Evince",
+            "evince",
+            "org.kde.okular",
+            "okular",
         ],
     ),
     (
@@ -125,6 +165,14 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.apple.MobileSMS",
             "net.whatsapp.WhatsApp",
             "ru.keepcoder.Telegram",
+            "slack",
+            "com.slack.Slack",
+            "discord",
+            "com.discordapp.Discord",
+            "org.telegram.desktop",
+            "telegramdesktop",
+            "signal",
+            "org.signal.Signal",
         ],
     ),
     (
@@ -136,7 +184,17 @@ const APPS: [(Kind, &[&str]); 9] = [
             "ai.perplexity.mac",
         ],
     ),
-    (Kind::Mail, &["com.apple.mail", "com.microsoft.Outlook"]),
+    (
+        Kind::Mail,
+        &[
+            "com.apple.mail",
+            "com.microsoft.Outlook",
+            "thunderbird",
+            "org.mozilla.Thunderbird",
+            "org.gnome.Evolution",
+            "evolution",
+        ],
+    ),
     (Kind::Finder, &["com.apple.finder"]),
     (Kind::Design, &["com.figma.Desktop"]),
 ];
@@ -1638,6 +1696,50 @@ mod tests {
             terminal("Ghostty", "com.mitchellh.ghostty", "✳ Claude Code"),
             "Claude Code\n> fix the auth test\n⏺ Done. 726 passed."
         );
+    }
+
+    /// Each Linux id reads exactly like a Mac app of its kind, and unlike a page.
+    #[test]
+    fn linux_ids_read_like_their_mac_kind() {
+        let probe = |bundle: &str| {
+            tree(
+                "App",
+                bundle,
+                r#"
+                {"depth":0,"role":"AXWindow","title":"notes.md - work - claude"},
+                 {"depth":1,"role":"AXOutline"},
+                  {"depth":2,"role":"AXStaticText","value":"Other document"},
+                 {"depth":1,"role":"AXHeading","title":"Subject line"},
+                 {"depth":1,"role":"AXStaticText","value":"Before the text area."},
+                 {"depth":1,"role":"AXTextArea","value":"first line\nlast line"}
+                "#,
+            )
+            .text
+        };
+        let page = probe("com.google.Chrome");
+        let mut checked = 0;
+        for (kind, ids) in APPS {
+            // A Mac app of this kind, and the kind's first Linux id.
+            let (mac, first) = match kind {
+                Kind::Page => ("com.google.Chrome", "google-chrome"),
+                Kind::Terminal => ("com.apple.Terminal", "org.gnome.Terminal"),
+                Kind::Editor => ("com.microsoft.VSCode", "code"),
+                Kind::Document => ("com.apple.TextEdit", "obsidian"),
+                Kind::Chat => ("com.tinyspeck.slackmacgap", "slack"),
+                Kind::Mail => ("com.apple.mail", "thunderbird"),
+                _ => continue,
+            };
+            let expected = probe(mac);
+            assert!(
+                mac == "com.google.Chrome" || expected != page,
+                "{mac} reads like a page"
+            );
+            for id in ids.iter().skip_while(|id| **id != first) {
+                assert_eq!(probe(id), expected, "{id} reads unlike {mac}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 51);
     }
 
     /// An app with no profile reads like a page, as before: its sidebar stays in.

@@ -28,7 +28,7 @@ cd fatfish
 sh scripts/install.sh
 ```
 
-The script builds fatfish from this checkout with cargo (the first build takes a few minutes) and installs one file, the `fatfish` binary, to `~/.local/bin`. The build downloads Rust crates from crates.io; the installed binary itself never uses the network. It doesn't need sudo, doesn't edit your shell files, and never touches your key or journal. To install somewhere else, set `FATFISH_BIN_DIR`, for example `FATFISH_BIN_DIR="$HOME/bin" sh scripts/install.sh`. To upgrade, pull and run it again. A failed install leaves your current fatfish in place.
+The script builds fatfish from this checkout with cargo (the first build takes a few minutes) and installs the `fatfish` binary to `~/.local/bin`. On Linux it also installs `fatfish-walker` beside it, which `fatfish capture-window` runs. The build downloads Rust crates from crates.io; the installed binary itself never uses the network. It doesn't need sudo, doesn't edit your shell files, and never touches your key or journal. To install somewhere else, set `FATFISH_BIN_DIR`, for example `FATFISH_BIN_DIR="$HOME/bin" sh scripts/install.sh`. To upgrade, pull and run it again. A failed install leaves your current fatfish in place.
 
 Without cargo, the script stops with exit 1 and prints:
 
@@ -125,13 +125,13 @@ Pick one selector: `--id ID` (the `id` in `fatfish recent --json` or `fatfish se
 
 ### Uninstall
 
-The install script installs one file, the binary. Remove it:
+The install script installs the binary, and on Linux `fatfish-walker`. Remove them:
 
 ```sh
-rm ~/.local/bin/fatfish
+rm -f ~/.local/bin/fatfish ~/.local/bin/fatfish-walker
 ```
 
-If you installed with `FATFISH_BIN_DIR`, remove `fatfish` from that folder instead. The build itself stays in the clone's `target/` folder (or `$CARGO_TARGET_DIR`, if you set it) until you delete it.
+If you installed with `FATFISH_BIN_DIR`, remove them from that folder instead. The build itself stays in the clone's `target/` folder (or `$CARGO_TARGET_DIR`, if you set it) until you delete it.
 
 Your key and journal stay where `fatfish init` put them: `~/.config/fatfish/agents.key` and `~/.local/share/fatfish/agents/` by default. To delete your stored items as well, run `fatfish forget --all --yes` before you remove the binary. The key and journal files stay either way.
 

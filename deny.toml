@@ -12,7 +12,12 @@ unmaintained = "all"
 unsound = "all"
 yanked = "deny"
 # Any ignore needs an id, a reason and a ticket.
-ignore = []
+ignore = [
+    # paste is a macro crate tokenizers 0.21.4 still depends on. Unmaintained,
+    # not a vulnerability, and there is no upgrade. Drop this when tokenizers
+    # stops pulling it in (BRA-276 follow-up).
+    { id = "RUSTSEC-2024-0436", reason = "tokenizers 0.21.4 depends on unmaintained paste. No vulnerability and no upgrade. BRA-276 follow-up." },
+]
 
 [licenses]
 confidence-threshold = 0.9
@@ -24,6 +29,8 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
+    # libloading (ort load-dynamic). Permissive, same family as MIT.
+    "ISC",
     "MIT",
     "MIT-0",
     "Unicode-3.0",

@@ -13,12 +13,15 @@ Commands
   ingest    Store git commits or notes
   feed-git  Store recent commits from repos
   capture   Store the front window's text
+  capture-window
+            Store the focused Linux window
   search    Find stored items that match every term
   recent    List the newest stored items
   show      Print one stored item in full
   context   Print a short brief for a task
   status    Show whether capture is healthy
   forget    Delete stored items
+  embed     Fill vectors, or install files
   version   Show which release is running
 
 Options for every command
@@ -42,12 +45,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ingest", INGEST),
     ("feed-git", FEED_GIT),
     ("capture", CAPTURE),
+    ("capture-window", CAPTURE_WINDOW),
     ("search", SEARCH),
     ("recent", RECENT),
     ("show", SHOW),
     ("context", CONTEXT),
     ("status", STATUS),
     ("forget", FORGET),
+    ("embed", EMBED),
     ("version", VERSION),
 ];
 
@@ -79,6 +84,30 @@ with --json, it prints one JSON result, like ingest.
 Options
   --dry-run   Print what would be stored, and store
               nothing
+";
+
+const CAPTURE_WINDOW: &str = "\
+Usage: fatfish capture-window [--dry-run] [--grab]
+       [--json]
+
+Store the focused X11 window on this machine.
+The window source is off until you turn it on for
+this journal. Run fatfish source enable window.
+fatfish source pause window pauses it. fatfish
+source disable window turns it off. Nothing is
+stored while it is off or paused.
+
+The walker reads the window. It does not turn
+accessibility on. If accessibility is off, it
+prints how to turn it on and stores nothing.
+Password fields are not read. A terminal stores its
+title only, even when it has an accessibility tree.
+
+Options
+  --dry-run   Print what would be stored, and store
+              nothing
+  --grab      Wait for Control-Alt-Super-F, then
+              store that window once
 ";
 
 const INIT: &str = "\
@@ -373,6 +402,43 @@ Example
     --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15
 ";
 
+const EMBED: &str = "\
+Usage: fatfish embed [--backfill]
+       fatfish embed --install-model DIR
+       fatfish embed --install-runtime FILE
+
+Fill missing vectors, or install the model
+or the ONNX Runtime library. Search uses
+bm25 until both are installed. Capture
+never waits on an embedding: with both
+installed, ingest, capture and feed-git
+start --backfill in the background.
+
+--backfill is safe to repeat. A forgotten
+item is not embedded again.
+
+--install-model checks each file's sha256
+and copies it under the home directory.
+fatfish does not download a model.
+
+--install-runtime checks the library
+sha256 and copies it next to the model.
+Linux and macOS each have their own pin.
+fatfish does not download a runtime.
+
+Options
+  --backfill   Fill vectors for stored text
+  --install-model DIR
+               Copy a checked model into
+               the home directory
+  --install-runtime FILE
+               Copy a checked runtime
+               library into the home
+
+Example
+  fatfish embed --backfill
+";
+
 const VERSION: &str = "\
 Usage: fatfish version [--json]
 
@@ -401,6 +467,7 @@ mod tests {
             .skip_while(|line| *line != "Commands")
             .skip(1)
             .take_while(|line| line.starts_with("  "))
+            .filter(|line| !line.starts_with("   "))
             .map(|line| line.split_whitespace().next().unwrap())
             .collect();
         let known: Vec<_> = COMMANDS.iter().map(|(screen, _)| *screen).collect();

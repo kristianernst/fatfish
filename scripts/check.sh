@@ -14,12 +14,12 @@ sh scripts/test-install.sh
 # cannot silently rot when the allowlisted file moves (BRA-224).
 sh scripts/test-supply-chain.sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 # owner-ui serve is feature-gated (BRA-224); keep clippy clean with it on too.
 cargo clippy --locked --all-targets --features owner-ui -- -D warnings
 # Default-parallel. crash_child raises NOFILE and CLOEXECs inherited fds
 # (BRA-67); do not serialize the suite to hide a child-exit flake.
-cargo test --locked
+cargo test --locked --workspace
 cargo run --locked -- fixtures
 python3 -B scripts/sp03_evidence.py
 python3 -B scripts/linux_fake_lane_reports.py --self-test
@@ -38,3 +38,7 @@ fi
 # BRA-220(c): Linux unshare -rn CLI smoke (byte-identical + optional strace).
 # Offline harness first; the real smoke builds fatfish and runs on Linux only.
 sh scripts/test-unshare-smoke.sh
+# BRA-280: synthetic X11 AT-SPI walker. Opt-in only, never on by default.
+if [ "${FATFISH_LINUX_PROOF:-}" = 1 ]; then
+  sh scripts/linux-capture-proof.sh
+fi
