@@ -10,7 +10,7 @@ mod status;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ fn options(command: &str) -> &'static [&'static str] {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "feed-git" => &["--chain"],
         "capture" => &["--dry-run"],
+        "capture-window" => &["--dry-run", "--grab"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
         "show" => &["--id"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
@@ -284,6 +285,7 @@ impl Cli {
                 self.apply_source(&mut Engine::open(paths, clock, wait)?, feeder, ask)
             }
             "capture" => self.capture(|| Engine::open(paths, clock, wait)),
+            "capture-window" => self.capture_window(|| Engine::open(paths, clock.clone(), wait)),
             "search" => {
                 let terms = terms.unwrap_or_default();
                 let hits = reader()?
@@ -564,6 +566,34 @@ impl Cli {
         self.report(&statuses)
     }
 
+    /// The focused X11 window, via `fatfish-walker`, then the same store as `capture`.
+    fn capture_window(&self, open: impl Fn() -> Result<Engine, Error>) -> Result<u8, Fail> {
+        // Off or paused: do not start a walk.
+        if let Some(line) = journal_window(&open()?)? {
+            eprintln!("{line}");
+            return Ok(1);
+        }
+        let mut cmd = walker_cmd();
+        if self.args.has("--grab") {
+            cmd.arg("--grab");
+        }
+        let out = cmd.output().map_err(|_| {
+            Fail::Usage("Could not run fatfish-walker. See fatfish capture-window --help".into())
+        })?;
+        if !out.stderr.is_empty() {
+            let _ = std::io::stderr().write_all(&out.stderr);
+        }
+        if !out.status.success() {
+            return Ok(out.status.code().unwrap_or(1).try_into().unwrap_or(1));
+        }
+        // Again before ingest, so a pause during the walk stores nothing.
+        if let Some(line) = journal_window(&open()?)? {
+            eprintln!("{line}");
+            return Ok(1);
+        }
+        self.store_window(&out.stdout, open)
+    }
+
     /// One window capture from the app's accessibility tree on stdin (`engine::Window`).
     fn capture(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
         let mut input = Zeroizing::new(Vec::new());
@@ -575,9 +605,17 @@ impl Cli {
             newer_format: None,
             feeder: None,
         })?;
+        self.store_window(&input, open)
+    }
+
+    fn store_window(
+        &self,
+        input: &[u8],
+        open: impl FnOnce() -> Result<Engine, Error>,
+    ) -> Result<u8, Fail> {
         let window = match input.len() as u64 > MAX_INPUT_BYTES {
             true => Err(Reject::from("batch_too_large")),
-            false => Window::parse(&input),
+            false => Window::parse(input),
         };
         if self.args.has("--dry-run") {
             // The text of a refused capture is not echoed: it may hold what was refused.
@@ -921,6 +959,24 @@ fn context(
     Ok((out, status::exit(&health)))
 }
 
+fn journal_window(engine: &Engine) -> Result<Option<String>, Fail> {
+    Ok(match engine.source_hold(Feeder::Window)? {
+        None => None,
+        Some(Hold::Paused) => Some(copy::source_line("window", true)),
+        Some(Hold::Off) => Some(copy::source_line("window", false)),
+    })
+}
+
+fn walker_cmd() -> Command {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("fatfish-walker")));
+    match sibling.filter(|path| path.is_file()) {
+        Some(path) => Command::new(path),
+        None => Command::new("fatfish-walker"),
+    }
+}
+
 /// `--home DIR`, else `FATFISH_HOME`, else the XDG config and data homes.
 fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
     let env = |name| {
@@ -1077,6 +1133,31 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn journal_window_is_closed_unless_the_source_is_on() {
+        use fatfish_spikes::policy::clock::ManualClock;
+        let dir = std::env::temp_dir().join(format!("fatfish-window-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir).unwrap();
+        let clock = Rc::new(ManualClock::new(0));
+        Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
+        let mut engine = Engine::open(&paths, clock, Duration::ZERO).unwrap();
+        let off = "window is off. Run fatfish source enable window";
+        let paused = "window is paused. Run fatfish source resume window";
+        let hold = |engine: &Engine| match journal_window(engine) {
+            Ok(line) => line,
+            Err(_) => panic!("journal read failed"),
+        };
+        assert_eq!(hold(&engine).as_deref(), Some(off));
+        engine.set_source(Feeder::Window, Ask::Enable).unwrap();
+        assert_eq!(hold(&engine), None);
+        engine.set_source(Feeder::Window, Ask::Pause).unwrap();
+        assert_eq!(hold(&engine).as_deref(), Some(paused));
+        engine.set_source(Feeder::Window, Ask::Disable).unwrap();
+        assert_eq!(hold(&engine).as_deref(), Some(off));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_unknown_feeder_is_named_in_json_only() {

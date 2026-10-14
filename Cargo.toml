@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "walker"]
+
 [package]
 name = "fatfish-spikes"
 version = "0.1.0"
