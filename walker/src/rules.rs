@@ -147,6 +147,19 @@ pub fn http_url(description: &str) -> Option<String> {
     }
 }
 
+/// A hypertext value marks each embedded child with U+FFFC. When the
+/// children include text leaves (Chromium), they carry all of the text and
+/// the value is dropped. Otherwise (Firefox) only the marks are dropped.
+pub fn embedded(value: &str, text_children: bool) -> String {
+    if !value.contains('\u{FFFC}') {
+        return value.to_string();
+    }
+    if text_children {
+        return String::new();
+    }
+    value.replace('\u{FFFC}', "").trim().to_string()
+}
+
 /// The last `max` Unicode scalar values of `text`.
 pub fn last_chars(text: &str, max: usize) -> &str {
     if max == 0 {
@@ -307,6 +320,14 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn embedded_marks_never_reach_the_value() {
+        assert_eq!(embedded("Plain text.", true), "Plain text.");
+        assert_eq!(embedded("See \u{FFFC}.", true), "");
+        assert_eq!(embedded("\u{FFFC}\u{FFFC}", false), "");
+        assert_eq!(embedded("See \u{FFFC} here.", false), "See  here.");
     }
 
     #[test]

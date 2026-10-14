@@ -303,6 +303,17 @@ async fn walk(conn: &Connection, root: Job) -> Option<Vec<Node>> {
             }
         }
     }
+    for index in 0..read.len() {
+        let text_children = read[index].1.iter().flatten().any(|&child| {
+            read[child]
+                .0
+                .as_ref()
+                .is_some_and(|n| n.role == "AXStaticText")
+        });
+        if let Some(node) = read[index].0.as_mut() {
+            node.value = rules::embedded(&node.value, text_children);
+        }
+    }
     let mut nodes = Vec::with_capacity(read.len());
     let mut order = if read.is_empty() { vec![] } else { vec![0] };
     while let Some(index) = order.pop() {
