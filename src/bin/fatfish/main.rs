@@ -625,7 +625,7 @@ impl Cli {
         self.report(&statuses)
     }
 
-    /// The focused X11 window, via `fatfish-walker`, then the same store as `capture`.
+    /// The window in front (X11 or Wayland), via `fatfish-walker`, then the same store as `capture`.
     fn capture_window(&self, open: impl Fn() -> Result<Engine, Error>) -> Result<u8, Fail> {
         // Off or paused: do not start a walk.
         if let Some(line) = journal_window(&open()?)? {

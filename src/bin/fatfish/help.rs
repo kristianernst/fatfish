@@ -90,7 +90,8 @@ const CAPTURE_WINDOW: &str = "\
 Usage: fatfish capture-window [--dry-run] [--grab]
        [--json]
 
-Store the focused X11 window on this machine.
+Store the window in front on this machine, on X11
+or Wayland.
 The window source is off until you turn it on for
 this journal. Run fatfish source enable window.
 fatfish source pause window pauses it. fatfish
@@ -102,12 +103,17 @@ accessibility on. If accessibility is off, it
 prints how to turn it on and stores nothing.
 Password fields are not read. A terminal stores its
 title only, even when it has an accessibility tree.
+On Wayland, the window in front is the one
+accessibility says is active. If that window has no
+accessibility tree, nothing is stored.
 
 Options
   --dry-run   Print what would be stored, and store
               nothing
   --grab      Wait for Control-Alt-Super-F, then
-              store that window once
+              store that window once. X11 only. On
+              Wayland, bind capture-window to a
+              shortcut in your desktop's settings
 ";
 
 const INIT: &str = "\

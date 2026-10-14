@@ -1,4 +1,4 @@
-//! `fatfish-walker`: the focused X11 window as the Mac probe's JSON.
+//! `fatfish-walker`: the window in front, on X11 or Wayland, as the Mac probe's JSON.
 //! The core `fatfish` binary does not link this crate.
 
 #[cfg(target_os = "linux")]
@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 #[cfg(target_os = "linux")]
-use walk::tree;
+use walk::{active, tree};
 #[cfg(target_os = "linux")]
 use x11::{focus, is_fatfish, wait_for_chord};
 
@@ -74,15 +74,32 @@ fn linux() -> Result<i32, String> {
             }
         }
     }
+    let wayland = rules::wayland();
+    if grab && wayland {
+        return Err(
+            "The capture chord needs X11. On Wayland, bind fatfish capture-window \
+                    to a shortcut in your desktop's settings."
+                .into(),
+        );
+    }
     if grab {
         wait_for_chord()?;
     }
     let addr = rules::session_bus_address()?;
-    let focused = focus()?;
-    if is_fatfish(&focused.class, &focused.instance) {
-        return Err("The focused window is fatfish.".into());
-    }
-    let walked = zbus::block_on(tree(&addr, &focused))?;
+    let (focused, walked) = if wayland {
+        let (focused, walked) = zbus::block_on(active(&addr))?;
+        if is_fatfish(&focused.class, &focused.instance) {
+            return Err("The focused window is fatfish.".into());
+        }
+        (focused, walked)
+    } else {
+        let focused = focus()?;
+        if is_fatfish(&focused.class, &focused.instance) {
+            return Err("The focused window is fatfish.".into());
+        }
+        let walked = zbus::block_on(tree(&addr, &focused))?;
+        (focused, walked)
+    };
     stall();
     let exists = |id: &str| rules::desktop_file(id).is_some();
     let sandbox = rules::read_sandbox(focused.pid);

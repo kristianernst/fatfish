@@ -20,6 +20,13 @@ pub fn unix_only(addr: &str) -> bool {
     !addr.is_empty() && addr.split(';').all(|one| one.trim().starts_with("unix:"))
 }
 
+/// A Wayland session. XWayland's `_NET_ACTIVE_WINDOW` knows only X11
+/// windows, so there the X11 focus can name a window that is not in front.
+pub fn wayland() -> bool {
+    std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty())
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
+}
+
 pub fn session_bus_address() -> Result<String, String> {
     let raw = match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
         Ok(addr) => addr,

@@ -76,8 +76,13 @@ class App(Gtk.Application):
             ["https://example.com/note"],
         )
         surface = win.get_surface()
-        xid = GdkX11.X11Surface.get_xid(surface)
         path = os.environ["FIXTURE_XID"]
+        # On Wayland the compositor activates the window; there is no xid.
+        if not isinstance(surface, GdkX11.X11Surface):
+            with open(path, "w", encoding="ascii") as handle:
+                handle.write("wayland")
+            return False
+        xid = GdkX11.X11Surface.get_xid(surface)
         with open(path, "w", encoding="ascii") as handle:
             handle.write(str(xid))
         subprocess.check_call(
@@ -96,6 +101,8 @@ class App(Gtk.Application):
 
 
 def main():
+    # As a desktop app's would be, so AT-SPI names the app by its id.
+    GLib.set_prgname("org.fatfish.Fixture")
     app = App()
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: app.quit() or False)
     raise SystemExit(app.run([sys.argv[0]]))
