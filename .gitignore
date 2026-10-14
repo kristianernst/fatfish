@@ -3,3 +3,4 @@
 /probe-output/
 *.dSYM/
 .DS_Store
+/dist/

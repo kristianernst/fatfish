@@ -14,7 +14,15 @@ What you hand an agent with `fatfish context` goes wherever that agent sends it.
 
 ### Install
 
-You need Rust 1.91.1 or newer, installed with [rustup](https://rustup.rs): rustup picks up the version this repo pins in `rust-toolchain.toml`. A distro `cargo` (for example from apt) is usually too old and the install stops. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
+On Linux x86_64 or an Apple silicon Mac you can install a prebuilt release, with no Rust or compiler:
+
+```sh
+curl -fsSL https://github.com/kristianernst/fatfish/releases/latest/download/install-release.sh | sh
+```
+
+It downloads the release for your machine, checks its sha256, and installs it the same way as the build below: `fatfish` in `~/.local/bin`, plus `fatfish-walker` on Linux and `fatfish.app` in `~/Applications` on macOS. Set `FATFISH_VERSION` to a release tag to pick one. The Linux build needs glibc GLIBC_FLOOR or newer. macOS runs it without an Apple developer signature because curl does not mark what it downloads as quarantined; a browser download would be.
+
+To build from source instead, you need Rust 1.91.1 or newer, installed with [rustup](https://rustup.rs): rustup picks up the version this repo pins in `rust-toolchain.toml`. A distro `cargo` (for example from apt) is usually too old and the install stops. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
 
 If your Rust is too old, the install script stops with exit 1 before it builds and prints, for example:
 
@@ -130,6 +138,8 @@ The install script installs the binary, and on Linux `fatfish-walker`. Remove th
 ```sh
 rm -f ~/.local/bin/fatfish ~/.local/bin/fatfish-walker
 ```
+
+A macOS release also installed `~/Applications/fatfish.app`; remove it too.
 
 If you installed with `FATFISH_BIN_DIR`, remove them from that folder instead. The build itself stays in the clone's `target/` folder (or `$CARGO_TARGET_DIR`, if you set it) until you delete it.
 

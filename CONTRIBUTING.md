@@ -14,6 +14,10 @@ Follow [`AGENTS.md`](AGENTS.md) for branching, PRs, review, and merge (Graphite 
 - Check the real exit code (a plain `| tee` hides it):
   `bash -o pipefail -c 'export PATH="$HOME/.cargo/bin:$PATH"; sh scripts/check.sh 2>&1 | tee /tmp/fatfish-check.log'; echo EXIT:$?`
 
+## Releases
+
+`sh scripts/package.sh` builds a prebuilt release for the machine it runs on into `dist/`: `fatfish-linux-x86_64.tar.gz` on a Linux x86_64 box, `fatfish-macos-arm64.tar.gz` (with `fatfish.app`, so it needs the macOS SDK) on an Apple silicon Mac, each with a `.sha256`, plus `install-release.sh`. GitHub Actions is down on billing, so no workflow builds releases: run it on both machines from the same tagged commit, then upload all files from both `dist/` folders to one GitHub release. `install-release.sh` downloads from `releases/latest/download/`, which only works without a login while the repository is public. Build Linux releases on the oldest distro you support: the binary runs only where glibc is at least as new as the symbols it links, and `package.sh` prints that floor.
+
 ## Supply-chain check
 
 `sh scripts/supply-chain.sh` runs `cargo deny` against `deny.toml` (and `cargo audit` when installed). It is **not** part of `check.sh`: it needs network (RustSec DB) and tools that check.sh does not. No workflow runs it, including on `Cargo.lock` changes. `sh scripts/check.sh` is the local merge gate. `.github/workflows/ci.yml` is a partial mirror and triggers on every PR, pushes to main, and workflow_dispatch but fails on billing (GitHub Actions) (`docs/ci/README.md`).
