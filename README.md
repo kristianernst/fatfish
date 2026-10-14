@@ -20,7 +20,7 @@ On Linux x86_64 or an Apple silicon Mac you can install a prebuilt release, with
 curl -fsSL https://github.com/kristianernst/fatfish/releases/latest/download/install-release.sh | sh
 ```
 
-It downloads the release for your machine, checks its sha256, and installs it the same way as the build below: `fatfish` in `~/.local/bin`, plus `fatfish-walker` on Linux and `fatfish.app` in `~/Applications` on macOS. Set `FATFISH_VERSION` to a release tag to pick one. The Linux build needs glibc GLIBC_FLOOR or newer. macOS runs it without an Apple developer signature because curl does not mark what it downloads as quarantined; a browser download would be.
+It downloads the release for your machine, checks its sha256, and installs it the same way as the build below: `fatfish` in `~/.local/bin`, plus `fatfish-walker` on Linux and `fatfish.app` in `~/Applications` on macOS. Set `FATFISH_VERSION` to a release tag to pick one. The Linux build needs glibc 2.30 or newer (Debian 11, Ubuntu 20.04 and later). macOS runs it without an Apple developer signature because curl does not mark what it downloads as quarantined; a browser download would be.
 
 To build from source instead, you need Rust 1.91.1 or newer, installed with [rustup](https://rustup.rs): rustup picks up the version this repo pins in `rust-toolchain.toml`. A distro `cargo` (for example from apt) is usually too old and the install stops. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
 
