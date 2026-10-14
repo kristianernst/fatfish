@@ -143,8 +143,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 .app-back:focus-visible,
 .app-kbd-button:focus-visible,
 .tl-range:focus-visible,
-.tl-range.is-focus,
-.cx-row:focus-visible {
+.tl-range.is-focus {
     outline: none;
     box-shadow: inset 0 0 0 2px var(--color-accent-control);
 }
@@ -152,7 +151,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 /* List rows (ranges, the items in a range, palette options): quiet until hovered; the selected or
    pressed one sits on the panel color. Like native lists, they change state without animating. */
 .tl-range,
-.cx-row,
 .pal-item {
     border: 0;
     border-radius: var(--radius-widget);
@@ -163,15 +161,11 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     cursor: default;
 }
 
-.tl-range:hover,
-.cx-row:hover {
+.tl-range:hover {
     background: var(--color-bg-panel);
 }
 
-.tl-range:active,
-.tl-range.is-selected,
-.cx-row:active,
-.cx-row.is-target {
+.tl-range:active {
     background: var(--color-bg-panel);
 }
 
@@ -180,8 +174,11 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     align-items: center;
     justify-content: center;
     align-self: center;
-    width: 28px;
+    gap: var(--space-1);
     height: 28px;
+    padding: 0 var(--space-3) 0 var(--space-2);
+    font: inherit;
+    font-size: var(--type-ui-size);
     margin-right: var(--space-1);
 }
 
@@ -368,11 +365,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     font-size: var(--type-info-quiet-size);
     line-height: var(--type-info-quiet-leading);
     font-variant-numeric: tabular-nums;
-}
-
-.tl-range.is-selected .tl-time {
-    color: var(--color-text-primary);
-    font-weight: 600;
 }
 
 .tl-cluster {
@@ -703,29 +695,13 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     line-height: var(--type-info-quiet-leading);
 }
 
-/* Context: the timeline shrinks to a rail of start times and icons on the left. */
-.tl-rail {
-    flex: 0 0 160px;
-}
-
-.tl.is-rail {
-    --tl-gap: var(--space-3);
-}
-
-.tl.is-rail .tl-range {
-    grid-template-columns: var(--tl-time) var(--tl-icons);
-    min-height: 44px;
-    padding-block: 6px;
-}
-
-/* The reading column: one centered measure, items one after another under a hairline. */
+/* A range's page: one centered measure, a header, then each item as a card. */
 .cx {
     flex: 1 1 0;
     view-transition-name: reading;
 }
 
-.cx .col-scroll,
-.cx-apps .col-scroll {
+.cx .col-scroll {
     mask-image: linear-gradient(transparent, #000 var(--space-3), #000 calc(100% - var(--space-6)), transparent);
 }
 
@@ -733,17 +709,250 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     padding: var(--space-3) var(--space-5) var(--space-8);
 }
 
-.cx-item {
-    max-width: 36em;
+.bk-head,
+.cx-item,
+.bk-none {
+    max-width: 660px;
     margin: 0 auto;
-    padding-bottom: var(--space-6);
-    font-size: var(--type-info-size);
+}
+
+.bk-head {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+    padding: var(--space-3) 0 var(--space-5);
+}
+
+.bk-day,
+.bk-none {
+    margin: 0;
+    color: var(--color-text-secondary);
+    font-size: var(--type-caption-size);
+}
+
+.bk-title {
+    margin: 0;
+    font-size: var(--type-page-size);
+    font-weight: 600;
+    line-height: var(--type-page-leading);
+    font-variant-numeric: tabular-nums;
+}
+
+.bk-meta {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    color: var(--color-text-secondary);
+    font-size: var(--type-caption-size);
+}
+
+.bk-steps {
+    display: flex;
+    gap: var(--space-2);
+    margin-left: auto;
+}
+
+.cx-item {
+    box-sizing: border-box;
+    margin-bottom: var(--space-3);
+    padding: var(--space-4);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--space-4);
+    background: var(--color-bg-panel);
+    font-size: var(--type-ui-size);
     scroll-margin-top: var(--space-3);
 }
 
-.cx-item + .cx-item {
-    padding-top: var(--space-6);
-    border-top: 1px solid var(--color-border-subtle);
+.cx-item:hover {
+    border-color: var(--color-border-strong);
+}
+
+/* Hover actions: hidden until the card is hovered or holds focus. */
+.cx-actions {
+    display: flex;
+    gap: var(--space-1);
+    margin-left: auto;
+    visibility: hidden;
+}
+
+.cx-item:is(:hover, :focus-within) .cx-actions {
+    visibility: visible;
+}
+
+.cx-actions + .cx-at {
+    margin-left: 0;
+}
+
+.cx-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-full);
+    background: transparent;
+}
+
+.cx-action img {
+    width: 14px;
+    height: 14px;
+}
+
+.cx-action:hover,
+.cx-action.is-done {
+    background: var(--color-bg-elevated);
+}
+
+.cx-action:focus-visible,
+.app-button:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px var(--color-accent-control);
+}
+
+.cx-log {
+    margin: var(--space-3) 0 0;
+    padding: var(--space-3);
+    overflow-x: auto;
+    border-radius: var(--space-2);
+    background: var(--color-bg-canvas);
+    color: var(--color-text-secondary);
+    font: var(--type-mono-size) / var(--type-mono-leading) "Geist Mono", var(--mono);
+    white-space: pre-wrap;
+}
+
+.cx-figure {
+    display: flex;
+    gap: var(--space-3);
+    margin: 0;
+}
+
+.cx-thumb {
+    flex: none;
+    width: 92px;
+    height: 58px;
+    border: 1px solid var(--color-border-default);
+    border-radius: var(--space-2);
+    background: linear-gradient(var(--color-border-default) 0 0) 10px 10px / 60% 6px no-repeat,
+        linear-gradient(var(--color-border-default) 0 0) 10px 24px / 40% 4px no-repeat,
+        linear-gradient(var(--color-border-default) 0 0) 10px 34px / 50% 4px no-repeat, var(--color-bg-canvas);
+}
+
+/* Pill buttons on a range's page and in the preview: secondary by default, one primary. */
+.app-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 var(--space-3);
+    border: 1px solid var(--color-border-default);
+    border-radius: var(--radius-pill);
+    background: var(--color-bg-panel);
+    color: var(--color-text-primary);
+    font: inherit;
+    font-size: var(--type-ui-size);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+}
+
+.app-button img {
+    width: 14px;
+    height: 14px;
+}
+
+.app-button:hover {
+    border-color: var(--color-border-strong);
+}
+
+.app-button:disabled {
+    color: var(--color-text-tertiary);
+    opacity: 0.6;
+}
+
+.app-button.is-primary {
+    border-color: var(--color-text-primary);
+    background: var(--color-text-primary);
+    color: var(--color-text-inverse);
+}
+
+/* The Space preview: a small floating card under (or over) its row. */
+.pv {
+    position: fixed;
+    z-index: 5;
+    box-sizing: border-box;
+    width: 420px;
+    max-width: calc(100vw - 16px);
+    gap: 0;
+    padding: 0;
+    border-color: var(--color-border-default);
+    background: var(--color-bg-panel);
+    box-shadow: 0 16px 48px var(--color-bg-overlay);
+}
+
+.pv-head,
+.pv-item,
+.pv-foot {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+}
+
+.pv-head {
+    border-bottom: 1px solid var(--color-border-default);
+}
+
+.pv-items {
+    padding: var(--space-1) 0;
+}
+
+.pv-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.pv-range,
+.pv-title {
+    font-size: var(--type-ui-size);
+    font-weight: 600;
+    line-height: var(--type-ui-leading);
+}
+
+.pv-range {
+    font-variant-numeric: tabular-nums;
+}
+
+.pv-title,
+.pv-line {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.pv-line,
+.pv-more {
+    color: var(--color-text-secondary);
+    font-size: var(--type-caption-size);
+    line-height: var(--type-caption-leading);
+}
+
+.pv-more {
+    margin: 0;
+    padding: 0 var(--space-4) var(--space-2);
+}
+
+.pv-foot {
+    justify-content: flex-end;
+    gap: var(--space-2);
+    border-top: 1px solid var(--color-border-default);
+}
+
+.app-kbd.is-quiet {
+    border-color: transparent;
 }
 
 .cx-meta {
@@ -779,14 +988,15 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 
 .cx-at {
     margin-left: auto;
+    color: var(--color-text-secondary);
     font-variant-numeric: tabular-nums;
 }
 
 .cx-title {
     margin: 0;
-    font-size: var(--type-body-size);
+    font-size: var(--type-pane-size);
     font-weight: 600;
-    line-height: 26px;
+    line-height: var(--type-pane-leading);
     letter-spacing: -0.012em;
     overflow-wrap: anywhere;
     text-wrap: balance;
@@ -802,9 +1012,10 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 }
 
 .cx-body {
-    margin-top: var(--space-4);
-    font-size: var(--type-info-size);
-    line-height: 24px;
+    margin-top: var(--space-3);
+    color: var(--color-text-secondary);
+    font-size: var(--type-ui-size);
+    line-height: 20px;
     overflow-wrap: anywhere;
 }
 
@@ -841,10 +1052,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 }
 
 .cx-img {
-    padding-left: var(--space-3);
-    border-left: 2px solid var(--color-border-default);
     color: var(--color-text-secondary);
-    font-style: italic;
 }
 
 .cx-link {
@@ -857,44 +1065,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 
 .cx-link:hover {
     text-decoration-color: var(--color-text-secondary);
-}
-
-.cx-apps {
-    flex: 0 0 232px;
-}
-
-.cx-row {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    width: 100%;
-    padding: 6px var(--inset);
-}
-
-.cx-row-text {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-}
-
-.cx-row-title,
-.cx-row-meta {
-    overflow: hidden;
-    font-size: var(--type-info-quiet-size);
-    line-height: var(--type-info-quiet-leading);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.cx-row-meta {
-    color: var(--color-text-secondary);
-    font-variant-numeric: tabular-nums;
-}
-
-@media (max-width: 1000px) {
-    .cx-apps {
-        display: none;
-    }
 }
 
 /* The Cmd-K palette: a panel over a scrim, commands first, then journal matches. It opens and

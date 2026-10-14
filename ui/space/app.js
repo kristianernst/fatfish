@@ -1,7 +1,7 @@
 /* The live fatfish window (native/App.swift): a timeline over the installed fatfish CLI.
-   Browse is one full-width list of fixed 15-minute ranges, filtered by kind; opening one moves the
-   timeline to the left rail and shows the range's items in full. Cmd-K opens a palette of commands
-   and journal matches. */
+   Browse is one full-width list of fixed 15-minute ranges, filtered by kind. Space previews a range in
+   a small floating card; Enter or a click opens it as a full page of cards. Cmd-K opens a palette of
+   commands and journal matches. */
 const cli = message => window.webkit.messageHandlers.fatfish.postMessage(message);
 const jsonLines = out => out.split("\n").filter(Boolean).map(l => JSON.parse(l));
 const errLines = r => r.err.replace(/\n$/, "").split("\n");
@@ -83,23 +83,22 @@ function rangeLabel(range) {
 }
 
 // One section per day under a sticky label; a range after an idle hour or more sits apart.
-function timeline(all, compact) {
-    const el = node("div", `tl${compact ? " is-rail" : ""}`);
+function timeline(all) {
+    const el = node("div", "tl");
     let key = "", group, newer;
     for (const range of all) {
         if (new Date(range.start).toDateString() !== key) {
             key = new Date(range.start).toDateString();
             const [name, date] = day(range.start);
-            group = wrap(node("section", "tl-day"), wrap(node("h2", "tl-day-label", name), ...(date && !compact ? [node("span", "tl-date", date)] : [])));
+            group = wrap(node("section", "tl-day"), wrap(node("h2", "tl-day-label", name), ...(date ? [node("span", "tl-date", date)] : [])));
             el.append(group);
             newer = null;
         }
         const { el: icons, names } = cluster(range);
-        const b = button(`tl-range${range.start === selected ? " is-selected" : ""}${newer - range.start >= 5 * RANGE_MS ? " is-apart" : ""}`);
+        const b = button(`tl-range${newer - range.start >= 5 * RANGE_MS ? " is-apart" : ""}`);
         b.dataset.start = range.start;
-        if (range.start === selected) b.setAttribute("aria-current", "true");
         b.append(node("span", "tl-time", hhmm(new Date(range.start))), icons);
-        if (!compact) {
+        {
             const types = [...new Set(range.items.map(i => i.feeder))].filter(f => TYPES[f]);
             b.title = `${names.join(", ")} · ${count(range.items.length)}`;
             b.append(node("span", "tl-title", lines(range.items[0])[0] || KINDS[range.items[0].feeder]),
@@ -137,7 +136,10 @@ function prose(body) {
     for (const line of body.split("\n")) {
         if (!line.trim()) continue;
         if (line.startsWith("## ")) { el.append(node("h3", "cx-h", line.slice(3))); continue; }
-        if (/^\[image: .*\]$/.test(line)) { el.append(node("p", "cx-img", line.slice(8, -1))); continue; }
+        if (/^\[image: .*\]$/.test(line)) {
+            el.append(wrap(node("figure", "cx-figure"), node("span", "cx-thumb"), node("figcaption", "cx-img", line.slice(8, -1))));
+            continue;
+        }
         const p = node("p", "");
         let at = 0;
         for (const m of line.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)) {
@@ -160,24 +162,77 @@ function detail(item) {
     const el = node("article", "cx-item");
     el.dataset.id = item.id;
     el.append(wrap(node("header", "cx-meta"), icon(item),
-        node("span", "cx-app", appName(item)), node("span", "cx-kind", KINDS[item.feeder]), node("span", "cx-at", hhmm(new Date(item.at)))));
+        node("span", "cx-app", appName(item)), node("span", "cx-kind", KINDS[item.feeder]),
+        wrap(node("span", "cx-actions"), action("copy", "Copy", b => copy(b, text)), action("search", "Find similar", () => setQuery(title))),
+        node("span", "cx-at", hhmm(new Date(item.at)))));
     el.append(node("h2", "cx-title", title));
     if (url) el.append(Object.assign(node("p", "cx-url", url), { title: url }));
-    if (body) el.append(prose(body));
+    // A commit's body reads as a log; everything else as prose.
+    if (body) el.append(item.feeder === "git" ? node("pre", "cx-log", body) : prose(body));
     return el;
 }
 
-function context(range) {
-    const rows = range.items.map(item => {
-        const b = button(`cx-row${item.id === target ? " is-target" : ""}`);
-        b.append(icon(item), wrap(node("span", "cx-row-text"),
-            node("span", "cx-row-title", lines(item)[0] || KINDS[item.feeder]),
-            node("span", "cx-row-meta", `${appName(item)} · ${hhmm(new Date(item.at))}`)));
-        b.addEventListener("click", () => { target = item.id; draw(); reveal(motion()); });
+function action(glyph, label, run) {
+    const b = Object.assign(button("cx-action"), { ariaLabel: label, title: label });
+    b.append(img(glyph));
+    b.addEventListener("click", e => { e.stopPropagation(); run(b); });
+    return b;
+}
+
+// Copies to the clipboard and says so on the button for a moment.
+async function copy(b, text) {
+    const ok = await navigator.clipboard.writeText(text).then(() => true, () => false);
+    b.classList.add(ok ? "is-done" : "is-failed");
+    b.title = ok ? "Copied" : "Couldn't copy";
+    setTimeout(() => (b.classList.remove("is-done", "is-failed"), b.title = b.ariaLabel), 1500);
+}
+
+// What "Copy context" puts on the clipboard: the range, then each item in full as far as it is loaded.
+const contextText = range => [`# ${rangeLabel(range)}, ${day(range.start).filter(Boolean).join(" ")}`,
+    ...range.items.map(i => `## ${lines(i)[0] || KINDS[i.feeder]}\n${appName(i)} · ${hhmm(new Date(i.at))}\n\n${(texts.get(i.id) ?? i.snippet).trim()}`)].join("\n\n");
+
+function pillButton(cls, glyph, text, run) {
+    const b = button(`app-button ${cls}`);
+    b.append(...(glyph ? [img(glyph)] : []), node("span", "", text));
+    b.addEventListener("click", () => run(b));
+    return b;
+}
+
+// The range's header: its sources and count, the slots either side, then every item as a card.
+function bucket(range) {
+    const { el: icons, names } = cluster(range);
+    const step = d => {
+        const b = pillButton("bk-step", d < 0 ? "chevron-left" : "", hhmm(new Date(range.start + d * RANGE_MS)), () => openRange(range.start + d * RANGE_MS));
+        if (d > 0) b.append(img("chevron"));
+        b.ariaLabel = d < 0 ? "Previous 15 minutes" : "Next 15 minutes";
+        b.disabled = d > 0 && range.start + RANGE_MS > Date.now();
         return b;
-    });
-    return [column("context", "cx", null, ...range.items.map(detail)),
-        column("apps", "cx-apps", node("h2", "col-label", "In this range"), ...rows)];
+    };
+    const head = wrap(node("header", "bk-head"),
+        node("p", "bk-day", day(range.start).filter(Boolean).join(" · ")),
+        node("h1", "bk-title", rangeLabel(range)),
+        wrap(node("div", "bk-meta"), icons, node("span", "", `${names.join(", ")} · ${count(range.items.length)} · 15-minute bucket`),
+            wrap(node("span", "bk-steps"), step(-1), step(1))),
+        ...(range.items.length ? [pillButton("", "copy", "Copy context", b => copy(b, contextText(range)))] : []));
+    return [head, ...(range.items.length ? range.items.map(detail) : [node("p", "bk-none", "Nothing was captured in these 15 minutes.")])];
+}
+
+// Space: a small card under the row with the first three items and the two ways on.
+function previewCard(range) {
+    const { el: icons, names } = cluster(range);
+    const items = range.items.slice(0, 3).map(item => wrap(node("div", "pv-item"), icon(item),
+        wrap(node("span", "pv-text"), node("span", "pv-title", lines(item)[0] || KINDS[item.feeder]),
+            node("span", "pv-line", (lines(item)[1] || `${appName(item)} · ${hhmm(new Date(item.at))}`).replace(/^\[image: (.*)\]$/, "$1")))));
+    const more = range.items.length - 3;
+    const el = wrap(node("div", "panel pv"),
+        wrap(node("header", "pv-head"), icons, wrap(node("span", "pv-text"), node("span", "pv-range", rangeLabel(range)),
+            node("span", "pv-line", `${names.join(", ")} · ${count(range.items.length)}`))),
+        wrap(node("div", "pv-items"), ...items, ...(more > 0 ? [node("p", "pv-more", `+${more} more`)] : [])),
+        wrap(node("footer", "pv-foot"), pillButton("", "copy", "Copy context", b => copy(b, contextText(range))),
+            pillButton("is-primary", "", "Open full", () => openRange(range.start))));
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", `Preview of ${rangeLabel(range)}`);
+    return el;
 }
 
 // A fixed head over a body that scrolls on its own; draw() keeps each body's place by name.
@@ -230,18 +285,17 @@ function chips(items) {
     return el;
 }
 
-// Where you are: the timeline (or the matches) in Browse, the range in Context.
-function heading(range, all) {
-    if (range) {
-        const date = new Date(range.start).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
-        return [back, node("h1", "app-title is-time", rangeLabel(range)), node("p", "app-caption", `${date} · ${count(range.items.length)}`)];
-    }
+// Where you are: back to the timeline on a range's page, the query while searching.
+function heading(range) {
+    if (range) return [back];
     return query ? [node("h1", "app-title", `Matches for “${query}”`), node("p", "app-caption", count(state?.items.length || 0))] : [];
 }
 
 let query = "";
 let filter = "all";
 let selected = null;
+let preview = null;
+let opened = null;
 let target = null;
 let state = null;
 const texts = new Map();
@@ -249,14 +303,14 @@ const scrolled = {};
 const notice = node("p", "app-notice");
 const where = node("div", "app-where");
 const back = Object.assign(button("app-back"), { ariaLabel: "Back to the timeline" });
-back.append(img("chevron-left"));
+back.append(img("chevron-left"), "Timeline");
 back.addEventListener("click", home);
 const search = field("search", "Search", input => setQuery(input.value.trim()));
 const searchInput = search.querySelector("input");
 const clear = Object.assign(button("app-clear"), { ariaLabel: "Clear search", tabIndex: -1 });
 clear.append(img("close"));
 clear.addEventListener("click", () => setQuery(""));
-search.append(node("kbd", "app-kbd", "/"), clear);
+search.append(node("kbd", "app-kbd", "/"), node("kbd", "app-kbd is-quiet", /Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"), clear);
 const note = field("notes", "Write a note and press Return", addNote);
 const noteBar = wrap(node("div", "app-note-bar"), note, notice);
 noteBar.hidden = true;
@@ -277,13 +331,15 @@ function draw() {
     const focused = document.activeElement;
     const items = state?.items || [];
     const all = ranges(filter === "all" ? items : items.filter(i => i.feeder === filter));
-    const range = all.find(r => r.start === selected);
-    if (!range) selected = target = null;
-    where.replaceChildren(...heading(range, all));
+    // A range stepped to with no items still opens, as an empty page.
+    const range = selected === null ? null : all.find(r => r.start === selected) || { start: selected, items: [] };
+    const shown = all.find(r => r.start === preview);
+    if (!shown) preview = null;
+    where.replaceChildren(...heading(range));
     pill.replaceWith(pill = statusPill());
-    const columns = range ? [column("rail", "tl-rail", null, timeline(all, true)), ...context(range)] : [
+    const columns = range ? [column("context", "cx", null, ...bucket(range))] : [
         column("timeline", "tl-col", wrap(node("div", "tl-head"), noteBar, ...(state && items.length ? [chips(items)] : [])),
-            !state ? loading() : all.length ? timeline(all, false) : empty()),
+            !state ? loading() : all.length ? timeline(all) : empty()),
     ];
     const frame = app("live", columns, null, bar);
     frame.classList.add("is-live");
@@ -293,7 +349,21 @@ function draw() {
     // A redrawn range keeps keyboard focus by its start time.
     const again = focused?.isConnected ? focused : document.querySelector(`.tl-range[data-start="${focused?.dataset?.start}"]`);
     if (again && again !== document.activeElement) again.focus({ preventScroll: true });
-    document.querySelector(".tl-range.is-selected")?.scrollIntoView({ block: "nearest" });
+    const row = document.querySelector(`.tl-range[data-start="${preview}"]`);
+    if (shown && row) {
+        // The card hangs under its row, or over it when the row is low in the window.
+        const card = previewCard(shown), r = row.getBoundingClientRect();
+        row.classList.add("is-focus");
+        frame.append(card);
+        const below = r.bottom + 6 + card.offsetHeight <= innerHeight;
+        Object.assign(card.style, { left: `${Math.max(8, Math.min(r.left + 140, innerWidth - card.offsetWidth - 8))}px`,
+            top: `${below ? r.bottom + 6 : r.top - 6 - card.offsetHeight}px` });
+    }
+}
+
+function togglePreview(start) {
+    preview = preview === start ? null : start;
+    draw();
 }
 
 // Browse and Context swap at once and the reading column slides in from the right (app.css). A
@@ -313,12 +383,12 @@ const reveal = (behavior = "auto") => target
 
 // A range opens at once with snippets, then shows each item's full text when fill() has it.
 async function openRange(start, id = null) {
-    const entering = selected === null;
+    if (selected === null) opened = start;
+    preview = null;
     selected = start;
     target = id;
     scrolled.context = 0;
     await swap();
-    if (entering) document.querySelector(".tl-range.is-selected")?.scrollIntoView({ block: "center" });
     reveal();
     const range = ranges(state.items).find(r => r.start === start);
     if (range) await fill(range);
@@ -337,12 +407,13 @@ async function fill(range) {
     if (selected === range.start) draw();
 }
 
-// Back to Browse, with focus on the range you came from.
+// Back to Browse where you left it, with focus on the range you opened (or the nearest one).
 async function home() {
-    const from = selected;
-    selected = target = null;
+    const from = opened ?? selected;
+    selected = target = opened = null;
     await swap();
-    document.querySelector(`.tl-range[data-start="${from}"]`)?.focus({ preventScroll: true });
+    const rows = [...document.querySelectorAll(".tl-range")];
+    (rows.find(r => +r.dataset.start <= from) || rows.at(-1))?.focus({ preventScroll: true });
 }
 
 async function latest() {
@@ -516,14 +587,15 @@ searchInput.addEventListener("keydown", e => {
     else searchInput.value = "";
 });
 
-// Up and down move between rows. Space is held for the bucket preview (BRA-282 PR 3), so for now
-// it does nothing rather than open the range; Enter and click open it.
+// Space previews the focused range; up and down move between rows (and put a preview away).
 function rowKey(e) {
-    if (e.key === " ") return e.preventDefault();
+    if (e.key === " ") return e.preventDefault(), togglePreview(+e.target.dataset.start);
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const rows = [...document.querySelectorAll(".tl:not(.is-rail) .tl-range")];
-    rows[rows.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
+    const rows = [...document.querySelectorAll(".tl-range")];
+    const next = rows[rows.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1)];
+    if (preview !== null) togglePreview(preview);
+    document.querySelector(`.tl-range[data-start="${next?.dataset.start}"]`)?.focus();
 }
 
 fixtures({}).then(() => {
@@ -539,8 +611,11 @@ fixtures({}).then(() => {
         if (e.key === "/" && !mod && !e.altKey) {
             e.preventDefault();
             searchInput.focus();
+        } else if (preview !== null && (e.key === "Escape" || (e.key === " " && !e.target.closest?.("button:not(.tl-range)")))) {
+            e.preventDefault();
+            togglePreview(preview);
         } else if (e.key === "Escape" && selected !== null) home();
-        else if (e.target.classList?.contains("tl-range") && !e.target.closest(".is-rail")) rowKey(e);
+        else if (e.target.classList?.contains("tl-range")) rowKey(e);
     });
     draw();
     refresh();

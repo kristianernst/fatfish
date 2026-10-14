@@ -15,9 +15,10 @@
         [13, 15, 2, "git", "fatfish", "Tighten row padding in the sources panel"],
         [13, 15, 6, "note", "Notes", "Try 44px rows with type hints"],
         [13, 14, 52, "note", "Notes", "Ask about search ranking weights"],
-        [13, 14, 31, "window", "Editor", "app.css - Editor"],
-        [13, 14, 38, "git", "fatfish", "Tighten timeline row height to 44px"],
-        [13, 14, 44, "window", "Browser", "Design file: v5 timeline frames - Browser"],
+        [13, 14, 31, "window", "Editor", "app.css - Editor\n.tl-range { min-height: 44px; } Row padding 12 to 8px; tiles stay 24px with 16px icons."],
+        [13, 14, 38, "git", "fatfish", "Tighten timeline row height to 44px\n3 files changed, 18 insertions(+), 11 deletions(-)\n ui/space/app.css | 22 +++++++-----\n ui/space/app.js  |  7 ++--"],
+        [13, 14, 41, "note", "Notes", "Run the proofs\nrender-proofs.py on Linux, then update the sums."],
+        [13, 14, 44, "window", "Browser", "Design file: v5 timeline frames - Browser\n[image: A dark timeline with 44px rows and icon tiles; one row has a steel ring]"],
         [13, 14, 21, "window", "Browser", "Release checklist - Browser"],
         [13, 14, 5, "note", "Notes", "Context budget: try 600 tokens"],
         [13, 13, 50, "git", "fatfish", "Fix gap suffix for idle sources"],
@@ -38,12 +39,18 @@
         : m.cmd === "recent" ? { code: 0, out: items.map(i => JSON.stringify(i)).join("\n") + "\n", err: "" }
         : { code: 1, out: "", err: "not in the plate\n" };
     window.webkit = { messageHandlers: { fatfish: { postMessage: m => Promise.resolve(reply(m)) } } };
-    // ?focus=N marks row N as keyboard-focused once the timeline has drawn.
-    const focus = new URLSearchParams(location.search).get("focus");
+    // A plate is a still: no view transition either.
+    delete Document.prototype.startViewTransition;
+    // ?focus=N marks row N as keyboard-focused once the timeline has drawn; ?preview=N presses Space
+    // on it, ?open=N clicks it.
+    const q = new URLSearchParams(location.search), focus = q.get("focus"), pv = q.get("preview"), open = q.get("open");
     const done = setInterval(() => {
         if (document.documentElement.dataset.ready !== "1") return;
         clearInterval(done);
-        if (focus !== null) document.querySelectorAll(".tl-range")[+focus]?.classList.add("is-focus");
-        document.documentElement.dataset.plate = "1";
+        const row = n => document.querySelectorAll(".tl-range")[+n];
+        if (focus !== null) row(focus).classList.add("is-focus");
+        if (pv !== null) row(pv).dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+        if (open !== null) row(open).click();
+        requestAnimationFrame(() => { document.documentElement.dataset.plate = "1"; });
     }, 20);
 })();
