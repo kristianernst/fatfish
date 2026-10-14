@@ -2668,10 +2668,8 @@ fn stdin_on_a_terminal_is_a_usage_error() {
         let (mut m, mut s) = (0, 0);
         let null = std::ptr::null_mut();
         // SAFETY: openpty writes two new descriptors; the other pointers may be null.
-        assert_eq!(
-            unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) },
-            0
-        );
+        let opened = unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) };
+        assert_eq!(opened, 0);
         cloexec(m);
         cloexec(s);
         // SAFETY: both descriptors were just opened and are owned only here.
