@@ -140,3 +140,4 @@ CREATE INDEX payload_refs_by_expiry ON observation_payloads(expires_at_utc);
 CREATE INDEX payload_refs_by_payload ON observation_payloads(payload_id);
 -- M1 one-text+one-image validator. Identity is representation_id; drop this index to admit more than one per modality.
 CREATE UNIQUE INDEX observation_payloads_m1_one_per_modality ON observation_payloads(observation_id, modality);
+CREATE TABLE embedding (payload_id TEXT PRIMARY KEY REFERENCES payloads(payload_id), model_id TEXT NOT NULL, dim INTEGER NOT NULL CHECK(dim=256), dtype TEXT NOT NULL CHECK(dtype='f32'), vec BLOB NOT NULL CHECK(length(vec)=1024), created_at TEXT NOT NULL) STRICT;

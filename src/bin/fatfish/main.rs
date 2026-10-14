@@ -9,8 +9,9 @@ mod rows;
 mod status;
 
 use std::io::{IsTerminal, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -39,6 +40,8 @@ const VALUES: &[(&str, &str)] = &[
     ("--locator", "NAME"),
     ("--id", "ID"),
     ("--budget", "800"),
+    ("--install-model", "DIR"),
+    ("--install-runtime", "FILE"),
 ];
 
 /// Every option each command takes, besides `--home`, `--wait`, `--json`
@@ -48,10 +51,12 @@ fn options(command: &str) -> &'static [&'static str] {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "feed-git" => &["--chain"],
         "capture" => &["--dry-run"],
+        "capture-window" => &["--dry-run", "--grab"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
         "show" => &["--id"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
+        "embed" => &["--backfill", "--install-model", "--install-runtime"],
         _ => &[],
     }
 }
@@ -211,6 +216,15 @@ fn main() -> ExitCode {
 
 impl Cli {
     fn run(&mut self) -> Result<u8, Fail> {
+        if self.args.command == "help" {
+            // `fatfish help [command]`, like `fatfish [command] --help`.
+            let topic = self.args.words.first().map_or("", String::as_str);
+            let Some(text) = help::command(topic).or(topic.is_empty().then_some(help::TOP)) else {
+                return Err(Fail::Usage(unknown_line(topic)));
+            };
+            say(text.trim_end())?;
+            return Ok(0);
+        }
         let command = self.args.command.clone();
         if self.args.help {
             say(help::command(&command).unwrap_or(help::TOP).trim_end())?;
@@ -258,7 +272,12 @@ impl Cli {
             .transpose()?;
         self.paths = Some(resolve(self.args.home.as_deref())?);
         if command == "feed-git" {
-            return self.feed_git(wait);
+            let exit = self.feed_git(wait);
+            self.embed_later();
+            return exit;
+        }
+        if command == "embed" {
+            return self.embed(wait);
         }
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
@@ -272,12 +291,29 @@ impl Cli {
         // Reads never write the journal (BRA-187); only ingest and forget open it to write.
         let reader = || Reader::open(paths, clock.clone(), wait);
         match command.as_str() {
-            "ingest" => self.ingest(&mut Engine::open(paths, clock, wait)?),
+            "ingest" => {
+                let exit = self.ingest(&mut Engine::open(paths, clock, wait)?);
+                self.embed_later();
+                exit
+            }
             "source" => {
                 let (ask, feeder) = source_args(&self.args.words)?;
                 self.apply_source(&mut Engine::open(paths, clock, wait)?, feeder, ask)
             }
-            "capture" => self.capture(|| Engine::open(paths, clock, wait)),
+            "capture" => {
+                let exit = self.capture(|| Engine::open(paths, clock, wait));
+                if !self.args.has("--dry-run") {
+                    self.embed_later();
+                }
+                exit
+            }
+            "capture-window" => {
+                let exit = self.capture_window(|| Engine::open(paths, clock.clone(), wait));
+                if !self.args.has("--dry-run") {
+                    self.embed_later();
+                }
+                exit
+            }
             "search" => {
                 let terms = terms.unwrap_or_default();
                 let hits = reader()?
@@ -373,6 +409,78 @@ impl Cli {
                 Ok(0)
             }
         }
+    }
+
+    fn embed(&self, wait: Duration) -> Result<u8, Fail> {
+        let paths = self.paths.as_ref().expect("resolved");
+        let dest = fatfish_spikes::journal::model_dir(&paths.key);
+        if let Some(source) = self.args.one("--install-runtime") {
+            let runtime = fatfish_spikes::journal::runtime_dir(&paths.key);
+            match fatfish_spikes::journal::install_runtime(&runtime, Path::new(source)) {
+                Ok(()) => say("Runtime installed.\n")?,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return Ok(2);
+                }
+            }
+            if self.args.one("--install-model").is_none() {
+                return Ok(0);
+            }
+        }
+        if let Some(source) = self.args.one("--install-model") {
+            return match fatfish_spikes::journal::install_model(&dest, Path::new(source)) {
+                Ok(()) => {
+                    say("Model installed.\n")?;
+                    Ok(0)
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    Ok(2)
+                }
+            };
+        }
+        if !fatfish_spikes::journal::model_installed(&dest) {
+            eprintln!("embedding model is not installed; using bm25 only");
+            return Ok(0);
+        }
+        if !fatfish_spikes::journal::embedding_runtime(&dest) {
+            eprintln!("embedding runtime is not installed; using bm25 only");
+            return Ok(0);
+        }
+        let clock = Rc::new(MonotonicClock::default());
+        let stored = Engine::backfill(paths, clock, wait)?;
+        say(&format!("Embedded {stored} items.\n"))?;
+        Ok(0)
+    }
+
+    /// With a model and runtime installed, a detached `embed --backfill`
+    /// encodes what was just stored, so the command returns without waiting.
+    fn embed_later(&self) {
+        let Some(paths) = &self.paths else {
+            return;
+        };
+        let runtime = fatfish_spikes::journal::runtime_dir(&paths.key)
+            .join(fatfish_spikes::journal::runtime_file());
+        if !fatfish_spikes::journal::model_installed(&fatfish_spikes::journal::model_dir(
+            &paths.key,
+        )) || !runtime.is_file()
+        {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut child = Command::new(exe);
+        child.args(["embed", "--backfill"]);
+        if let Some(home) = &self.args.home {
+            child.arg("--home").arg(home);
+        }
+        let _ = child
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
     }
 
     /// One line on stderr (two for a missing journal); the JSON error line on
@@ -502,6 +610,7 @@ impl Cli {
                 Err(reject) => Status::Rejected(reject),
             }]
         } else {
+            terminal_stdin("ingest", "JSON lines")?;
             let mut input = Zeroizing::new(Vec::new());
             let read = std::io::stdin()
                 .take(MAX_INPUT_BYTES + 1)
@@ -516,8 +625,37 @@ impl Cli {
         self.report(&statuses)
     }
 
+    /// The focused X11 window, via `fatfish-walker`, then the same store as `capture`.
+    fn capture_window(&self, open: impl Fn() -> Result<Engine, Error>) -> Result<u8, Fail> {
+        // Off or paused: do not start a walk.
+        if let Some(line) = journal_window(&open()?)? {
+            eprintln!("{line}");
+            return Ok(1);
+        }
+        let mut cmd = walker_cmd();
+        if self.args.has("--grab") {
+            cmd.arg("--grab");
+        }
+        let out = cmd.output().map_err(|_| {
+            Fail::Usage("Could not run fatfish-walker. See fatfish capture-window --help".into())
+        })?;
+        if !out.stderr.is_empty() {
+            let _ = std::io::stderr().write_all(&out.stderr);
+        }
+        if !out.status.success() {
+            return Ok(out.status.code().unwrap_or(1).try_into().unwrap_or(1));
+        }
+        // Again before ingest, so a pause during the walk stores nothing.
+        if let Some(line) = journal_window(&open()?)? {
+            eprintln!("{line}");
+            return Ok(1);
+        }
+        self.store_window(&out.stdout, open)
+    }
+
     /// One window capture from the app's accessibility tree on stdin (`engine::Window`).
     fn capture(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
+        terminal_stdin("capture", "a window as JSON")?;
         let mut input = Zeroizing::new(Vec::new());
         let read = std::io::stdin()
             .take(MAX_INPUT_BYTES + 1)
@@ -527,9 +665,17 @@ impl Cli {
             newer_format: None,
             feeder: None,
         })?;
+        self.store_window(&input, open)
+    }
+
+    fn store_window(
+        &self,
+        input: &[u8],
+        open: impl FnOnce() -> Result<Engine, Error>,
+    ) -> Result<u8, Fail> {
         let window = match input.len() as u64 > MAX_INPUT_BYTES {
             true => Err(Reject::from("batch_too_large")),
-            false => Window::parse(&input),
+            false => Window::parse(input),
         };
         if self.args.has("--dry-run") {
             // The text of a refused capture is not echoed: it may hold what was refused.
@@ -830,6 +976,16 @@ impl Cli {
 
 /// `fatfish context`'s stdout and exit: the brief, with the gap sentence on line 2 while a
 /// gap is open (exit 4).
+/// Waiting on a terminal for stdin looks like a hang, so say what to pipe instead.
+fn terminal_stdin(command: &str, reads: &str) -> Result<(), Fail> {
+    match std::io::stdin().is_terminal() {
+        true => Err(Fail::Usage(format!(
+            "{command} reads {reads} on stdin. See fatfish {command} --help"
+        ))),
+        false => Ok(()),
+    }
+}
+
 fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
     let usage = "Usage: fatfish source enable|disable|pause|resume git|notes|window";
     let [action, source] = words else {
@@ -871,6 +1027,24 @@ fn context(
         out = status::after_header(&out, &status::gap_context_line(&health, offset));
     }
     Ok((out, status::exit(&health)))
+}
+
+fn journal_window(engine: &Engine) -> Result<Option<String>, Fail> {
+    Ok(match engine.source_hold(Feeder::Window)? {
+        None => None,
+        Some(Hold::Paused) => Some(copy::source_line("window", true)),
+        Some(Hold::Off) => Some(copy::source_line("window", false)),
+    })
+}
+
+fn walker_cmd() -> Command {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("fatfish-walker")));
+    match sibling.filter(|path| path.is_file()) {
+        Some(path) => Command::new(path),
+        None => Command::new("fatfish-walker"),
+    }
 }
 
 /// `--home DIR`, else `FATFISH_HOME`, else the XDG config and data homes.
@@ -1029,6 +1203,31 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn journal_window_is_closed_unless_the_source_is_on() {
+        use fatfish_spikes::policy::clock::ManualClock;
+        let dir = std::env::temp_dir().join(format!("fatfish-window-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir).unwrap();
+        let clock = Rc::new(ManualClock::new(0));
+        Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
+        let mut engine = Engine::open(&paths, clock, Duration::ZERO).unwrap();
+        let off = "window is off. Run fatfish source enable window";
+        let paused = "window is paused. Run fatfish source resume window";
+        let hold = |engine: &Engine| match journal_window(engine) {
+            Ok(line) => line,
+            Err(_) => panic!("journal read failed"),
+        };
+        assert_eq!(hold(&engine).as_deref(), Some(off));
+        engine.set_source(Feeder::Window, Ask::Enable).unwrap();
+        assert_eq!(hold(&engine), None);
+        engine.set_source(Feeder::Window, Ask::Pause).unwrap();
+        assert_eq!(hold(&engine).as_deref(), Some(paused));
+        engine.set_source(Feeder::Window, Ask::Disable).unwrap();
+        assert_eq!(hold(&engine).as_deref(), Some(off));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_unknown_feeder_is_named_in_json_only() {

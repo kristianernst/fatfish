@@ -71,6 +71,8 @@ impl Journal {
             .and_then(|()| self.db.execute("COMMIT", &[]));
         if result.is_err() {
             let _ = self.db.execute("ROLLBACK", &[]);
+        } else {
+            self.enqueue_missing();
         }
         self.flush_gaps();
         result

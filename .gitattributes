@@ -1,2 +1,4 @@
 vendor/** linguist-generated=true -diff
 vendor/sqlcipher-4.19.0/PROVENANCE.md linguist-generated=false diff
+vendor/onnxruntime/PIN linguist-generated=false diff
+vendor/onnxruntime/LICENSE linguist-generated=false diff

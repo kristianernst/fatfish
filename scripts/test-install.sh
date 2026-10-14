@@ -7,7 +7,7 @@
 #   - fake rustc older than the rust-toolchain.toml pin: exit 1 before cargo
 #     runs; equal or newer (numeric compare): builds; no rustc: exit 1;
 #   - fake cargo + fake built binary: install.sh installs it atomically into
-#     FATFISH_BIN_DIR and prints its --version; twice (rerun = upgrade, by
+#     FATFISH_BIN_DIR (on Linux with fatfish-walker beside it) and prints its --version; twice (rerun = upgrade, by
 #     rename: the inode changes);
 #   - a binary whose --version prints nothing, installed over a good one:
 #     install.sh fails, the old binary stays, no temp file is left;
@@ -83,6 +83,13 @@ fake xcode-select 'echo /Library/Developer/CommandLineTools'
 mkdir -p "$tmp/target/release"
 printf '#!/bin/sh\necho "fatfish 9.9.9 (test)"\n' >"$tmp/target/release/fatfish"
 chmod +x "$tmp/target/release/fatfish"
+# On Linux the walker is installed beside fatfish.
+printf '#!/bin/sh\n[ "$1" = --help ]\n' >"$tmp/target/release/fatfish-walker"
+chmod +x "$tmp/target/release/fatfish-walker"
+installed=fatfish
+if [ "$(uname -s)" = Linux ]; then
+  installed="$(printf 'fatfish\nfatfish-walker')"
+fi
 inodes=""
 for n in 1 2; do
   install
@@ -95,7 +102,11 @@ done
 set -- $inodes
 [ "$1" != "$2" ] || bad "rerun replaced the binary in place, not by rename"
 [ -x "$tmp/dest/fatfish" ] || bad "fake build: $tmp/dest/fatfish missing"
-[ "$(ls -A "$tmp/dest")" = fatfish ] || bad "fake build: temp file left in $tmp/dest"
+if [ "$(uname -s)" = Linux ]; then
+  [ -x "$tmp/dest/fatfish-walker" ] && grep -qx "Installed $tmp/dest/fatfish-walker" "$tmp/out" ||
+    bad "fake build: want fatfish-walker installed on Linux"
+fi
+[ "$(ls -A "$tmp/dest")" = "$installed" ] || bad "fake build: temp file left in $tmp/dest"
 [ ! -e "$tmp/home/.config" ] && [ ! -e "$tmp/home/.local/share" ] ||
   bad "install.sh wrote under HOME"
 
@@ -147,7 +158,7 @@ rustc_says "rustc $pin (fake 2025-11-07)"
 printf '#!/bin/sh\nexit 0\n' >"$tmp/target/release/fatfish"
 install
 if [ "$st" -eq 0 ] || ! grep -q "printed nothing; $tmp/dest/fatfish left unchanged\$" "$tmp/err" ||
-  [ "$("$tmp/dest/fatfish" --version)" != "fatfish 9.9.9 (test)" ] || [ "$(ls -A "$tmp/dest")" != fatfish ]; then
+  [ "$("$tmp/dest/fatfish" --version)" != "fatfish 9.9.9 (test)" ] || [ "$(ls -A "$tmp/dest")" != "$installed" ]; then
   ls -A "$tmp/dest" | sed 's/^/  dest: /' >>"$tmp/err"
   bad "silent build over a good install: want a failure, the old 9.9.9 kept, no temp file (exit $st)"
 fi
@@ -187,7 +198,7 @@ printf '#!/bin/sh\necho '"'%s'"'\n' '{"v":1,"ok":true}' >"$tmp/target/release/fa
 install
 if [ "$st" -eq 0 ] || grep -q 'Installed' "$tmp/out" ||
   ! grep -q "printed JSON with no version; $tmp/dest/fatfish left unchanged\$" "$tmp/err" ||
-  ! cmp -s "$tmp/prev" "$tmp/dest/fatfish" || [ "$(ls -A "$tmp/dest")" != fatfish ]; then
+  ! cmp -s "$tmp/prev" "$tmp/dest/fatfish" || [ "$(ls -A "$tmp/dest")" != "$installed" ]; then
   sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
   bad "JSON without a version: want a failure and the old binary kept (exit $st)"
 fi
@@ -210,7 +221,7 @@ kill -TERM "$pid" 2>/dev/null || :
 if [ -e "$tmp/started" ]; then echo go >"$tmp/fifo"; fi
 st=0
 wait "$pid" || st=$?
-if [ "$st" -eq 0 ] || [ "$(ls -A "$tmp/dest")" != fatfish ] || ! cmp -s "$tmp/prev" "$tmp/dest/fatfish"; then
+if [ "$st" -eq 0 ] || [ "$(ls -A "$tmp/dest")" != "$installed" ] || ! cmp -s "$tmp/prev" "$tmp/dest/fatfish"; then
   ls -A "$tmp/dest" | sed 's/^/  dest: /' >>"$tmp/err"
   bad "TERM during the check ($shell): want a failure, no temp file, the old binary kept (exit $st)"
 fi

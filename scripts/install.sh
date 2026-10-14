@@ -3,7 +3,8 @@
 # Usage: sh scripts/install.sh
 #   FATFISH_BIN_DIR  where the binary goes (default: ~/.local/bin)
 #   CARGO_TARGET_DIR honoured when locating the built binary
-# Installs one file, the fatfish binary, and nothing else: no sudo, no
+# Installs the fatfish binary, and on Linux fatfish-walker beside it for
+# fatfish capture-window, and nothing else: no sudo, no
 # shell-rc edits, and it never touches the key, the journal, or
 # ~/.config/fatfish / ~/.local/share/fatfish. Rerun it to upgrade. A build
 # that fails the version check leaves the installed binary as it was.
@@ -74,6 +75,12 @@ echo "install: building fatfish (the first build takes a few minutes)" >&2
 cargo build --release --locked --bin fatfish
 built="${CARGO_TARGET_DIR:-target}/release/fatfish"
 [ -x "$built" ] || die "build finished but $built is missing"
+walker=""
+if [ "$os" = Linux ]; then
+  cargo build --release --locked -p fatfish-walker
+  walker="${CARGO_TARGET_DIR:-target}/release/fatfish-walker"
+  [ -x "$walker" ] || die "build finished but $walker is missing"
+fi
 
 bindir="${FATFISH_BIN_DIR:-$HOME/.local/bin}"
 mkdir -p "$bindir"
@@ -119,6 +126,17 @@ case "$version" in
 esac
 mv -f "$tmp" "$bindir/fatfish" || die "could not rename $tmp; $keep"
 echo "Installed $bindir/fatfish: $version"
+
+# fatfish capture-window runs the fatfish-walker beside it. Same temp file,
+# check and rename as above.
+if [ -n "$walker" ]; then
+  keep="$bindir/fatfish-walker left unchanged"
+  tmp="$(mktemp "$bindir/.fatfish-walker.XXXXXX")"
+  cp "$walker" "$tmp" && chmod 755 "$tmp" || die "copy failed; $keep"
+  "$tmp" --help >/dev/null 2>&1 || die "the new fatfish-walker --help failed; $keep"
+  mv -f "$tmp" "$bindir/fatfish-walker" || die "could not rename $tmp; $keep"
+  echo "Installed $bindir/fatfish-walker"
+fi
 
 # PATH hint, only when no PATH entry is the install dir. Compare without
 # trailing slashes and with symlinks resolved (pwd -P), so ~/.local/bin/ or a
