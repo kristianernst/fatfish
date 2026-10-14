@@ -13,6 +13,7 @@ Commands
   ingest    Store git commits or notes
   feed-git  Store recent commits from repos
   capture   Store the front window's text
+  capture-window Store the focused Linux window
   search    Find stored items that match every term
   recent    List the newest stored items
   show      Print one stored item in full
@@ -43,6 +44,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ingest", INGEST),
     ("feed-git", FEED_GIT),
     ("capture", CAPTURE),
+    ("capture-window", CAPTURE_WINDOW),
     ("search", SEARCH),
     ("recent", RECENT),
     ("show", SHOW),
@@ -81,6 +83,30 @@ with --json, it prints one JSON result, like ingest.
 Options
   --dry-run   Print what would be stored, and store
               nothing
+";
+
+const CAPTURE_WINDOW: &str = "\
+Usage: fatfish capture-window [--dry-run] [--grab]
+       [--json]
+
+Store the focused X11 window on this machine.
+The window source is off until you turn it on for
+this journal. Run fatfish source enable window.
+fatfish source pause window pauses it. fatfish
+source disable window turns it off. Nothing is
+stored while it is off or paused.
+
+The walker reads the window. It does not turn
+accessibility on. If accessibility is off, it
+prints how to turn it on and stores nothing.
+Password fields are not read. A terminal stores its
+title only, even when it has an accessibility tree.
+
+Options
+  --dry-run   Print what would be stored, and store
+              nothing
+  --grab      Wait for Control-Alt-Super-F, then
+              store that window once
 ";
 
 const INIT: &str = "\

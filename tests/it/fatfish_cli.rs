@@ -1374,6 +1374,51 @@ fn capture_reads_an_editor_as_code() {
     assert_eq!((tty.code, tty.out), (0, format!("Cursor\n\n{text}\n")));
 }
 
+/// capture-window checks journal consent before it starts the walker and
+/// again before it stores. Off or paused stores nothing.
+#[test]
+fn capture_window_stays_off_until_the_source_is_on() {
+    let home = Home::new("capture-window-gate");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let run_gate = |args: &[&str]| {
+        let mut command = home.command();
+        command
+            .arg("--home")
+            .arg(home.0.join("h"))
+            .args(args)
+            .env_remove("DISPLAY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("FATFISH_WALKER_STALL")
+            .env("XDG_RUNTIME_DIR", &home.0);
+        run(command, "", false)
+    };
+    let off = run_gate(&["capture-window"]);
+    assert_eq!(off.code, 1, "{off:?}");
+    assert_eq!(off.out, "");
+    assert_eq!(off.err, "window is off. Run fatfish source enable window\n");
+    assert_eq!(home.raw(&["source", "enable", "window"], "", false).code, 0);
+    assert_eq!(home.raw(&["source", "pause", "window"], "", false).code, 0);
+    let paused = run_gate(&["capture-window", "--dry-run", "--json"]);
+    assert_eq!(paused.code, 1, "{paused:?}");
+    assert_eq!(paused.out, "");
+    assert_eq!(
+        paused.err,
+        "window is paused. Run fatfish source resume window\n"
+    );
+    assert_eq!(
+        home.raw(&["source", "disable", "window"], "", false).code,
+        0
+    );
+    let disabled = run_gate(&["capture-window", "--grab"]);
+    assert_eq!(disabled.code, 1, "{disabled:?}");
+    assert_eq!(disabled.out, "");
+    assert_eq!(
+        disabled.err,
+        "window is off. Run fatfish source enable window\n"
+    );
+    assert_eq!(home.run(&["recent"], "", false).out, "");
+}
+
 /// `fatfish init` on an intact journal with no rows due leaves the directory byte-identical.
 #[test]
 fn init_on_an_intact_journal_changes_nothing() {

@@ -1,0 +1,366 @@
+#!/bin/sh
+# BRA-280 synthetic X11 AT-SPI proof. A private Xvfb, D-Bus and AT-SPI bus,
+# a temp home, and fixture windows only. Never a real session or journal.
+# check.sh runs this only when FATFISH_LINUX_PROOF=1.
+# The capture commands run under unshare -rn (no network).
+set -eu
+cd "$(dirname "$0")/.."
+
+if [ "$(uname -s)" != Linux ]; then
+  echo "linux-capture-proof: Linux only" >&2
+  exit 1
+fi
+for cmd in Xvfb xterm xprop xdotool dbus-daemon dbus-send python3 unshare; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "linux-capture-proof: missing $cmd" >&2
+    exit 1
+  fi
+done
+if [ ! -x /usr/libexec/at-spi-bus-launcher ]; then
+  echo "linux-capture-proof: missing /usr/libexec/at-spi-bus-launcher" >&2
+  exit 1
+fi
+
+# One namespace for the display, the buses and the walker, so peer
+# credentials match. unshare -rn drops the network.
+if [ "${FATFISH_PROOF_NS:-}" != 1 ]; then
+  if ! unshare -rn true >/dev/null 2>&1; then
+    echo "linux-capture-proof: unshare -rn unavailable" >&2
+    exit 1
+  fi
+  exec unshare -rn env FATFISH_PROOF_NS=1 CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+    PATH="$PATH" HOME="$HOME" sh "$0" "$@"
+fi
+
+tmp="$(mktemp -d)"
+pids=""
+cleanup() {
+  for pid in $pids; do
+    kill -TERM -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+  done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+start() {
+  name="$1"
+  shift
+  setsid "$@" >"$tmp/$name.log" 2>&1 &
+  pids="$pids $!"
+}
+
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export HOME="$tmp/home"
+export XAUTHORITY="$HOME/.Xauthority"
+export XDG_RUNTIME_DIR="$tmp/run"
+export XDG_CONFIG_HOME="$tmp/home/.config"
+export XDG_DATA_HOME="$tmp/home/.local/share"
+export XDG_DATA_DIRS="$tmp/share:/usr/local/share:/usr/share"
+export XDG_CACHE_HOME="$tmp/cache"
+unset WAYLAND_DISPLAY XDG_SESSION_TYPE
+mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME/applications" "$XDG_DATA_DIRS" "$XDG_CACHE_HOME"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+display=17
+while [ -e "/tmp/.X11-unix/X$display" ]; do
+  display=$((display + 1))
+done
+export DISPLAY=":$display"
+start xvfb Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp
+i=0
+while [ ! -e "/tmp/.X11-unix/X$display" ]; do
+  i=$((i + 1))
+  [ "$i" -lt 50 ] || {
+    echo "linux-capture-proof: Xvfb did not start" >&2
+    exit 1
+  }
+  sleep 0.1
+done
+
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+start dbus dbus-daemon --session --nofork --nopidfile --nosyslog --address="$DBUS_SESSION_BUS_ADDRESS"
+i=0
+while ! dbus-send --session --dest=org.freedesktop.DBus --type=method_call --print-reply \
+  /org/freedesktop/DBus org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; do
+  i=$((i + 1))
+  [ "$i" -lt 50 ] || {
+    echo "linux-capture-proof: session bus did not start" >&2
+    exit 1
+  }
+  sleep 0.1
+done
+
+i=0
+while ! xprop -root >/dev/null 2>&1; do
+  i=$((i + 1))
+  [ "$i" -lt 50 ] || {
+    echo "linux-capture-proof: display did not answer" >&2
+    cat "$tmp/xvfb.log" >&2 || true
+    exit 1
+  }
+  sleep 0.1
+done
+start a11y /usr/libexec/at-spi-bus-launcher --launch-immediately --a11y=1
+# A call to org.a11y.Bus before the launcher owns it would D-Bus-activate a
+# second launcher with accessibility off. Wait for the owner first.
+i=0
+while ! dbus-send --session --dest=org.freedesktop.DBus --print-reply \
+  /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+  string:org.a11y.Bus 2>/dev/null | grep -q 'boolean true'; do
+  i=$((i + 1))
+  [ "$i" -lt 100 ] || {
+    echo "linux-capture-proof: accessibility bus did not start" >&2
+    cat "$tmp/a11y.log" >&2 || true
+    exit 1
+  }
+  sleep 0.1
+done
+i=0
+# Get can succeed while IsEnabled is still false. Wait until it is true.
+while ! dbus-send --session --dest=org.a11y.Bus --print-reply \
+  /org/a11y/bus org.freedesktop.DBus.Properties.Get \
+  string:org.a11y.Status string:IsEnabled 2>/dev/null | grep -q 'boolean true'; do
+  i=$((i + 1))
+  [ "$i" -lt 100 ] || {
+    echo "linux-capture-proof: accessibility bus did not start" >&2
+    cat "$tmp/a11y.log" >&2 || true
+    exit 1
+  }
+  sleep 0.1
+done
+
+cargo build --locked --offline --workspace --bins
+target="${CARGO_TARGET_DIR:-target}"
+ff="$target/debug/fatfish"
+wl="$target/debug/fatfish-walker"
+[ -x "$ff" ] && [ -x "$wl" ] || {
+  echo "linux-capture-proof: binaries missing" >&2
+  exit 1
+}
+
+"$ff" init --home "$tmp/ff" >/dev/null
+journal="$tmp/ff/agents"
+cat >"$XDG_DATA_HOME/applications/org.fatfish.Fixture.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Fixture
+Exec=true
+EOF
+cat >"$XDG_DATA_HOME/applications/xterm.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=xterm
+Exec=xterm
+EOF
+
+fail() {
+  echo "linux-capture-proof: FAIL $*" >&2
+  exit 1
+}
+
+# Off or paused: the CLI refuses before it starts the walker.
+off="$("$ff" capture-window --home "$tmp/ff" 2>"$tmp/off.err" || true)"
+[ -z "$off" ] || fail "consent off wrote stdout"
+grep -qx 'window is off. Run fatfish source enable window' "$tmp/off.err" || fail "consent off message"
+"$ff" source enable window --home "$tmp/ff" >/dev/null
+"$ff" source pause window --home "$tmp/ff" >/dev/null
+DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-such-bus" \
+  "$ff" capture-window --home "$tmp/ff" >/dev/null 2>"$tmp/paused.err" || true
+grep -qx 'window is paused. Run fatfish source resume window' "$tmp/paused.err" || fail "paused message"
+"$ff" source resume window --home "$tmp/ff" >/dev/null
+DBUS_SESSION_BUS_ADDRESS="tcp:host=127.0.0.1,port=9" \
+  "$wl" >/dev/null 2>"$tmp/tcp.err" || true
+grep -qx 'Refusing a bus address that is not a local unix socket.' "$tmp/tcp.err" || fail "tcp bus was not refused"
+
+# XWayland's active window can name a window that is not in front.
+WAYLAND_DISPLAY=wayland-0 "$wl" >/dev/null 2>"$tmp/wayland.err" || true
+grep -qx 'Window capture on Wayland is not supported yet.' "$tmp/wayland.err" || fail "wayland was not refused"
+
+python="$PWD/tests/fixtures/linux-capture/window.py"
+fixture() {
+  mode="$1"
+  rm -f "$tmp/xid"
+  FIXTURE="$mode" FIXTURE_XID="$tmp/xid" setsid python3 "$python" >/dev/null 2>"$tmp/gtk.err" &
+  pids="$pids $!"
+  i=0
+  while [ ! -s "$tmp/xid" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 50 ] || {
+      echo "linux-capture-proof: GTK window did not map" >&2
+      cat "$tmp/gtk.err" >&2 || true
+      exit 1
+    }
+    sleep 0.1
+  done
+}
+
+stop_gtk() {
+  for pid in $pids; do
+    case "$(ps -p "$pid" -o comm= 2>/dev/null || true)" in
+      python3 | python) kill -TERM -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true ;;
+    esac
+  done
+  i=0
+  while pgrep -P "$$" python3 >/dev/null 2>&1; do
+    i=$((i + 1))
+    [ "$i" -lt 20 ] || break
+    sleep 0.1
+  done
+}
+
+golden="$PWD/tests/fixtures/linux-capture"
+fixture content
+"$wl" >"$tmp/gtk.walker.json" 2>"$tmp/gtk.walker.err" || {
+  cat "$tmp/gtk.walker.err" >&2
+  fail "walker"
+}
+mkdir -p /opt/cursor/artifacts/linux-proof
+cp "$tmp/gtk.walker.json" "$tmp/gtk.walker.err" /opt/cursor/artifacts/linux-proof/ || true
+grep -q 'pw-canary-bra280-secret' "$tmp/gtk.walker.json" && {
+  echo "--- walker debug ---" >&2
+  cat "$tmp/gtk.walker.err" >&2 || true
+  fail "password was read"
+}
+"$ff" capture-window --dry-run --json --home "$tmp/ff" >"$tmp/gtk.dry-run.json" 2>"$tmp/gtk.dry.err"
+grep -q 'pw-canary-bra280-secret' "$tmp/gtk.dry-run.json" && fail "password reached dry-run"
+grep -q 'Release notes' "$tmp/gtk.dry-run.json" || fail "heading missing"
+grep -q 'the note' "$tmp/gtk.dry-run.json" || {
+  echo "--- dry-run ---" >&2
+  cat "$tmp/gtk.dry-run.json" >&2
+  echo "--- walker ---" >&2
+  cat "$tmp/gtk.walker.json" >&2
+  echo "--- walker debug ---" >&2
+  cat "$tmp/gtk.walker.err" >&2 || true
+  fail "link missing"
+}
+grep -q 'https://example.com/note' "$tmp/gtk.dry-run.json" || fail "link url missing"
+grep -q 'Save' "$tmp/gtk.dry-run.json" && fail "toolbar was stored"
+grep -q 'Close' "$tmp/gtk.dry-run.json" && fail "button was stored"
+"$ff" capture-window --home "$tmp/ff" >"$tmp/stored.json"
+grep -q '"status":"ok"' "$tmp/stored.json" || fail "content was not stored"
+mkdir -p /opt/cursor/artifacts/linux-proof
+cp "$tmp/gtk.walker.json" "$tmp/gtk.dry-run.json" /opt/cursor/artifacts/linux-proof/
+cmp -s "$tmp/gtk.walker.json" "$golden/gtk.walker.json" || {
+  diff -u "$golden/gtk.walker.json" "$tmp/gtk.walker.json" >&2 || true
+  fail "gtk walker golden"
+}
+cmp -s "$tmp/gtk.dry-run.json" "$golden/gtk.dry-run.json" || {
+  diff -u "$golden/gtk.dry-run.json" "$tmp/gtk.dry-run.json" >&2 || true
+  fail "gtk dry-run golden"
+}
+stop_gtk
+
+# A fake key shape is rejected whole. The password canary is still absent.
+fixture secret
+"$wl" >"$tmp/secret.walker.json"
+grep -q 'pw-canary-bra280-secret' "$tmp/secret.walker.json" && fail "password was read beside a key"
+grep -q 'AKIAIOSFODNN7EXAMPLE' "$tmp/secret.walker.json" || fail "key never reached the walker"
+"$ff" capture-window --home "$tmp/ff" >"$tmp/secret.stored.json" 2>"$tmp/secret.err" || true
+grep -q '"status":"rejected"' "$tmp/secret.stored.json" || fail "key was not rejected"
+grep -q 'secret_detected' "$tmp/secret.stored.json" || fail "secret_detected missing"
+grep -q 'AKIAIOSFODNN7EXAMPLE' "$tmp/secret.stored.json" && fail "rejected capture echoed the key"
+stop_gtk
+
+# Pause the window source after the walk, before fatfish ingests.
+# FATFISH_WALKER_STALL is a debug-build test hook, not a user setting.
+before="$("$ff" recent --json --home "$tmp/ff" | wc -l)"
+rm -f "$tmp/stall" "$tmp/stall.done"
+fixture content
+FATFISH_WALKER_STALL="$tmp/stall" "$ff" capture-window --home "$tmp/ff" >"$tmp/pause.out" 2>"$tmp/pause.err" &
+pause_pid=$!
+i=0
+while [ ! -s "$tmp/stall" ]; do
+  i=$((i + 1))
+  [ "$i" -lt 100 ] || fail "walker did not reach the consent re-read"
+  sleep 0.1
+done
+"$ff" source pause window --home "$tmp/ff" >/dev/null
+: >"$tmp/stall.done"
+wait "$pause_pid" || true
+grep -qx 'window is paused. Run fatfish source resume window' "$tmp/pause.err" || fail "pause during walk"
+[ ! -s "$tmp/pause.out" ] || fail "pause during walk wrote a capture"
+after="$("$ff" recent --json --home "$tmp/ff" | wc -l)"
+[ "$before" = "$after" ] || fail "pause during walk stored an item"
+stop_gtk
+"$ff" source resume window --home "$tmp/ff" >/dev/null
+
+# xterm has no accessibility tree. The capture is the title, not the screen.
+# The GTK window stays open behind it, and its active frame is not read.
+fixture content
+printf 'XTERM-SCREEN-CANARY\n' >"$tmp/screen.txt"
+setsid xterm -hold -T "Fixture terminal" -e cat "$tmp/screen.txt" >/dev/null 2>&1 &
+pids="$pids $!"
+i=0
+xid=""
+while [ -z "$xid" ]; do
+  i=$((i + 1))
+  [ "$i" -lt 50 ] || fail "xterm did not map"
+  xid="$(xdotool search --name "Fixture terminal" 2>/dev/null | head -n 1 || true)"
+  sleep 0.1
+done
+xprop -root -f _NET_ACTIVE_WINDOW 32c -set _NET_ACTIVE_WINDOW "$xid"
+"$wl" >"$tmp/xterm.walker.json"
+grep -q 'XTERM-SCREEN-CANARY' "$tmp/xterm.walker.json" && fail "xterm screen was scraped"
+"$ff" capture-window --dry-run --json --home "$tmp/ff" >"$tmp/xterm.dry-run.json"
+grep -q 'XTERM-SCREEN-CANARY' "$tmp/xterm.dry-run.json" && fail "xterm screen was stored"
+grep -q 'Fixture terminal' "$tmp/xterm.dry-run.json" || fail "xterm title missing"
+cp "$tmp/xterm.walker.json" "$tmp/xterm.dry-run.json" /opt/cursor/artifacts/linux-proof/ 2>/dev/null || true
+cmp -s "$tmp/xterm.walker.json" "$golden/xterm.walker.json" || {
+  diff -u "$golden/xterm.walker.json" "$tmp/xterm.walker.json" >&2 || true
+  fail "xterm walker golden"
+}
+cmp -s "$tmp/xterm.dry-run.json" "$golden/xterm.dry-run.json" || {
+  diff -u "$golden/xterm.dry-run.json" "$tmp/xterm.dry-run.json" >&2 || true
+  fail "xterm dry-run golden"
+}
+"$ff" capture-window --home "$tmp/ff" >"$tmp/xterm.stored.json"
+grep -q '"status":"ok"' "$tmp/xterm.stored.json" || fail "xterm title was not stored"
+stop_gtk
+
+# Off before the chord: the CLI returns without starting the walker.
+"$ff" source disable window --home "$tmp/ff" >/dev/null
+DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-such-bus" \
+  "$ff" capture-window --grab --home "$tmp/ff" >"$tmp/grab.out" 2>"$tmp/grab.err" &
+grab_pid=$!
+i=0
+while kill -0 "$grab_pid" 2>/dev/null; do
+  i=$((i + 1))
+  [ "$i" -lt 20 ] || fail "grab with consent off did not return"
+  sleep 0.2
+done
+wait "$grab_pid" || true
+grep -qx 'window is off. Run fatfish source enable window' "$tmp/grab.err" || {
+  cat "$tmp/grab.err" >&2 || true
+  fail "hotkey with consent off"
+}
+[ ! -s "$tmp/grab.out" ] || fail "hotkey wrote a capture"
+
+# Accessibility stays off when it is off. The walker must not enable it.
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+dbus-send --session --dest=org.a11y.Bus --print-reply \
+  /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+  string:org.a11y.Status string:IsEnabled variant:boolean:false >/dev/null
+"$wl" >/dev/null 2>"$tmp/a11y.err" || true
+grep -q 'Accessibility is off on this machine.' "$tmp/a11y.err" || fail "a11y how-to"
+dbus-send --session --dest=org.a11y.Bus --print-reply \
+  /org/a11y/bus org.freedesktop.DBus.Properties.Get \
+  string:org.a11y.Status string:IsEnabled >"$tmp/a11y.get"
+grep -q 'boolean false' "$tmp/a11y.get" || fail "walker enabled accessibility"
+
+# The canary and the key are not in the journal, decrypted or on disk.
+"$ff" search --home "$tmp/ff" --json pw-canary-bra280-secret >"$tmp/search-pw.json" || true
+[ ! -s "$tmp/search-pw.json" ] || fail "password is searchable"
+"$ff" search --home "$tmp/ff" --json AKIAIOSFODNN7EXAMPLE >"$tmp/search-key.json" || true
+[ ! -s "$tmp/search-key.json" ] || fail "rejected key is searchable"
+if grep -a -q 'pw-canary-bra280-secret' "$journal"/* 2>/dev/null; then
+  fail "password bytes are in the journal"
+fi
+if grep -a -q 'AKIAIOSFODNN7EXAMPLE' "$journal"/* 2>/dev/null; then
+  fail "key bytes are in the journal"
+fi
+
+(
+  cd "$golden"
+  sha256sum -c --quiet SHA256SUMS
+)
+echo "linux-capture-proof: ok"
