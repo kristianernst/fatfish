@@ -121,10 +121,11 @@ fn prefix_stays_quoted_when_vectors_are_fused() {
     }
     journal.set_encoder(Arc::new(FakeEncoder));
     assert_eq!(ids(&journal, "sqlit")[0], sqlite);
-    // An injected OR would bm25-match sqlite and secret and lift them
-    // over the newest vector-only row.
-    assert_eq!(ids(&journal, r#"sqlite"OR"secret"#)[0], other);
-    assert_eq!(ids(&journal, "body:sqlite")[0], other);
+    // An injected OR or column filter would bm25-match sqlite and secret.
+    // Quoted, they match nothing, and no vector is close enough to fuse.
+    assert!(ids(&journal, r#"sqlite"OR"secret"#).is_empty());
+    assert!(ids(&journal, "body:sqlite").is_empty());
+    assert_eq!(ids(&journal, "other"), [other]);
 }
 
 #[test]
@@ -334,4 +335,49 @@ fn real_model_smoke() {
         assert_eq!(vec.len(), 256);
         eprintln!("real model smoke: dim {} in {ms:.2} ms", vec.len());
     }
+}
+
+#[test]
+fn an_unrelated_query_misses_with_vectors_fused() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    let alpha = note(&mut journal, "alpha");
+    let payload = payload_of(&journal, &alpha);
+    journal
+        .insert_if_live(&payload, MODEL_ID, &super::super::hybrid::fake_vec("alpha"))
+        .unwrap();
+    journal.set_encoder(Arc::new(FakeEncoder));
+    assert_eq!(ids(&journal, "alpha"), [alpha]);
+    assert!(ids(&journal, "zzqxv").is_empty());
+}
+
+#[test]
+fn a_new_model_replaces_vectors_and_backfill_ends() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    note(&mut journal, "alpha");
+    drop(journal);
+    assert_eq!(
+        backfill(&f.directory, f.key.as_ref(), &FakeEncoder).unwrap(),
+        1
+    );
+    // A loop re-encodes the same row; fail instead of hanging.
+    let calls = std::sync::atomic::AtomicU32::new(0);
+    let next = FnEncoder::new("next-model", move |text: &str| {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 4 {
+            return Err("backfill re-encoded the same row".into());
+        }
+        Ok(super::super::hybrid::fake_vec(text))
+    });
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &next).unwrap(), 1);
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &next).unwrap(), 0);
+    let journal = f.reopen();
+    assert_eq!(count(&journal, "embedding"), 1);
+    assert_eq!(
+        journal
+            .db
+            .scalar("SELECT model_id FROM embedding", &[])
+            .unwrap(),
+        Cell::Text("next-model".into())
+    );
 }

@@ -310,7 +310,6 @@ impl Engine {
         if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
             return Err(Error::of("workspace_mismatch"));
         }
-        journal::attach_installed_model(&journal, &paths.key);
         for feeder in [Feeder::Git, Feeder::Note, Feeder::Window] {
             let approved = json!({"source_id": source(feeder).as_str(), "kind": "agent",
                 "identity_method": "agent_feeder", "agent": {"feeder": feeder},

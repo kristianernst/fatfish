@@ -1,6 +1,6 @@
-//! Embeddings beside bm25. Capture enqueues text and returns; a worker
-//! encodes it. Search fuses the two lists only when a vector exists.
-//! No encoder, or no vectors: the bm25 query is unchanged.
+//! Embeddings beside bm25. `fatfish embed --backfill` encodes stored text;
+//! capture never loads the model. Search fuses the two lists only when a
+//! vector exists. No model, or no vectors: the bm25 query is unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -35,6 +35,9 @@ const DIM: usize = 256;
 const VEC_BYTES: usize = DIM * 4;
 /// k=60, plus +0.05 for rank 0 and +0.02 for ranks 1 and 2 (QMD).
 const RRF_K: f64 = 60.0;
+/// A vector-only row below this cosine is not a hit, so an unrelated query
+/// still misses. Not yet calibrated against EmbeddingGemma.
+const MIN_COSINE: f32 = 0.3;
 const BATCH: i64 = 8;
 
 pub const MODEL_FILES: &[(&str, &str)] = &[
@@ -158,11 +161,13 @@ pub(super) struct Embed {
     inflight: BTreeSet<String>,
     generation: u64,
     cache: Option<Cache>,
+    /// Installed model, loaded on the first query that has vectors to rank.
+    model_dir: Option<PathBuf>,
 }
 
 const MISSING_SQL: &str = "SELECT p.payload_id, p.data FROM payloads p WHERE p.modality='text' AND NOT EXISTS (SELECT 1 FROM embedding e WHERE e.payload_id=p.payload_id AND e.model_id=?1) AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observation_expiry x ON x.observation_id=r.observation_id WHERE r.payload_id=p.payload_id AND r.modality='text' AND r.expires_at_utc>?2 AND x.expires_at_utc>?2) LIMIT ?3";
 
-const INSERT_SQL: &str = "INSERT INTO embedding (payload_id, model_id, dim, dtype, vec, created_at) SELECT ?1, ?2, 256, 'f32', ?3, ?4 WHERE EXISTS (SELECT 1 FROM observation_payloads r JOIN observation_expiry e ON e.observation_id=r.observation_id WHERE r.payload_id=?1 AND r.modality='text' AND r.expires_at_utc>?5 AND e.expires_at_utc>?5) ON CONFLICT(payload_id) DO NOTHING RETURNING payload_id";
+const INSERT_SQL: &str = "INSERT INTO embedding (payload_id, model_id, dim, dtype, vec, created_at) SELECT ?1, ?2, 256, 'f32', ?3, ?4 WHERE EXISTS (SELECT 1 FROM observation_payloads r JOIN observation_expiry e ON e.observation_id=r.observation_id WHERE r.payload_id=?1 AND r.modality='text' AND r.expires_at_utc>?5 AND e.expires_at_utc>?5) ON CONFLICT(payload_id) DO UPDATE SET model_id=excluded.model_id, vec=excluded.vec, created_at=excluded.created_at WHERE embedding.model_id<>excluded.model_id RETURNING payload_id";
 
 const LOAD_SQL: &str = "SELECT r.observation_id, o.workspace_id, o.device_sequence, o.wall_start_utc, coalesce(json_extract(o.envelope_json,'$.source.agent.feeder'),''), e.vec FROM embedding e JOIN observation_payloads r ON r.payload_id=e.payload_id AND r.modality='text' AND r.expires_at_utc>?1 JOIN observation_expiry x ON x.observation_id=r.observation_id AND x.expires_at_utc>?1 JOIN observations o ON o.observation_id=r.observation_id WHERE e.model_id=?2 AND r.observation_id>?3 ORDER BY r.observation_id LIMIT 500";
 
@@ -175,6 +180,17 @@ impl Journal {
         embed.encoder = Some(encoder);
         embed.generation = embed.generation.wrapping_add(1);
         embed.cache = None;
+    }
+
+    /// The attached encoder, or the installed model loaded once on first use.
+    fn query_encoder(&self) -> Option<Arc<dyn Encoder>> {
+        if let Some(encoder) = self.embed.borrow().encoder.clone() {
+            return Some(encoder);
+        }
+        let dir = self.embed.borrow_mut().model_dir.take()?;
+        let encoder = load_installed(&dir)?;
+        self.set_encoder(Arc::clone(&encoder));
+        Some(encoder)
     }
 
     pub fn has_encoder(&self) -> bool {
@@ -363,11 +379,12 @@ impl Journal {
         cap: usize,
     ) -> Result<Option<Vec<String>>, String> {
         let (since, feeders) = super::read::filter_params(filter)?;
-        let encoder = self.embed.borrow().encoder.clone();
-        let Some(encoder) = encoder else {
-            return Ok(None);
-        };
-        let model = encoder.model_id().to_owned();
+        let model = self
+            .embed
+            .borrow()
+            .encoder
+            .as_ref()
+            .map_or(MODEL_ID.to_owned(), |encoder| encoder.model_id().to_owned());
         if self.db.scalar(
             "SELECT 1 FROM embedding WHERE model_id=?1 LIMIT 1",
             &[Param::Text(&model)],
@@ -375,13 +392,16 @@ impl Journal {
         {
             return Ok(None);
         }
+        let Some(encoder) = self.query_encoder() else {
+            return Ok(None);
+        };
         let Ok(query) = encoder.embed_query(raw_query) else {
             return Ok(None);
         };
         if query.len() != DIM {
             return Ok(None);
         }
-        let vectors = self.rank_vectors(&model, &query, workspace.as_str(), filter, &since)?;
+        let vectors = self.rank_vectors(&model, &query, workspace.as_str(), filter, &since, cap)?;
         if vectors.is_empty() {
             return Ok(None);
         }
@@ -448,6 +468,7 @@ impl Journal {
         workspace: &str,
         filter: &Filter,
         since: &str,
+        cap: usize,
     ) -> Result<Vec<(String, i64, f32)>, String> {
         self.ensure_cache(model)?;
         let embed = self.embed.borrow();
@@ -468,10 +489,14 @@ impl Journal {
             {
                 continue;
             }
-            scored.push((row.id.clone(), row.sequence, dot(&row.vec, query)));
+            let score = dot(&row.vec, query);
+            if score >= MIN_COSINE {
+                scored.push((row.id.clone(), row.sequence, score));
+            }
         }
         drop(embed);
         scored.sort_by(|a, b| b.2.total_cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+        scored.truncate(cap);
         Ok(scored)
     }
 
@@ -726,23 +751,26 @@ pub(crate) fn install_pinned(
     Ok(())
 }
 
+/// Search and context load the installed model only when there are vectors
+/// to rank. Nothing is loaded here.
 pub fn attach_installed_model(journal: &Journal, key_file: &Path) {
+    journal.embed.borrow_mut().model_dir = Some(model_dir(key_file));
+}
+
+fn load_installed(dir: &Path) -> Option<Arc<dyn Encoder>> {
     #[cfg(feature = "embed-ort")]
     {
-        let dir = model_dir(key_file);
-        if runtime_library(&dir).is_none() {
-            return;
+        if !model_installed(dir) || runtime_library(dir).is_none() {
+            return None;
         }
-        if !model_installed(&dir) {
-            return;
-        }
-        if let Ok(encoder) = load_gemma(&dir) {
-            journal.set_encoder(Arc::new(encoder));
-        }
+        load_gemma(dir)
+            .ok()
+            .map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)
     }
     #[cfg(not(feature = "embed-ort"))]
     {
-        let _ = (journal, key_file);
+        let _ = dir;
+        None
     }
 }
 

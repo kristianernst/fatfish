@@ -295,19 +295,16 @@ impl Cli {
                         std::io::stderr(),
                         "Nothing matched. Try fewer terms or a longer --since"
                     );
-                    self.hits(&hits, "")?;
-                    return Ok(1);
                 }
                 self.hits(&hits, "")?;
-                self.note_bm25();
-                Ok(0)
+                // Grep convention: a miss is exit 1. Recent keeps exit 0.
+                Ok(if hits.is_empty() { 1 } else { 0 })
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");
                 let (brief, exit) = context(&reader()?, &terms, &brief, &local_offset)
                     .map_err(|e| self.since_usage(e))?;
                 write_all_flushed(std::io::stdout().lock(), brief.as_bytes())?;
-                self.note_bm25();
                 Ok(exit)
             }
             "status" => {
@@ -381,18 +378,6 @@ impl Cli {
                 }
                 Ok(0)
             }
-        }
-    }
-
-    fn note_bm25(&self) {
-        let Some(paths) = &self.paths else {
-            return;
-        };
-        let dir = fatfish_spikes::journal::model_dir(&paths.key);
-        if !fatfish_spikes::journal::model_installed(&dir) {
-            eprintln!("embedding model is not installed; using bm25 only");
-        } else if !fatfish_spikes::journal::embedding_runtime(&dir) {
-            eprintln!("embedding runtime is not installed; using bm25 only");
         }
     }
 

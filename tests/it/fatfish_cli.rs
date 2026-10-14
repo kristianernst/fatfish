@@ -333,10 +333,7 @@ fn search_prefix_matches_and_a_miss_hints_on_stderr() {
     let hit = home.run(&["search", "sqlit"], "", false);
     assert_eq!(hit.code, 0, "{hit:?}");
     assert!(hit.out.contains("sqlite"), "{hit:?}");
-    assert_eq!(
-        hit.err,
-        "embedding model is not installed; using bm25 only\n"
-    );
+    assert_eq!(hit.err, "");
     let ctx = home.run(&["context", "sqlit"], "", false);
     assert_eq!(ctx.code, 0, "{ctx:?}");
     assert!(ctx.out.contains("sqlite"), "{ctx:?}");
@@ -906,11 +903,7 @@ fn empty_journal_context_matches_the_golden() {
     let ctx = home.run(&["context", "--since", "1d"], "", false);
     assert_eq!(
         (ctx.code, ctx.out.as_str(), ctx.err.as_str()),
-        (
-            0,
-            fixture("context-empty-journal.md").as_str(),
-            "embedding model is not installed; using bm25 only\n"
-        )
+        (0, fixture("context-empty-journal.md").as_str(), "")
     );
 }
 
@@ -1553,11 +1546,7 @@ fn context_prints_markdown() {
         let run = home.run(&["context", "auth"], "", tty);
         assert_eq!(
             (run.code, run.out.as_str(), run.err.as_str()),
-            (
-                0,
-                brief,
-                "embedding model is not installed; using bm25 only\n"
-            )
+            (0, brief, "")
         );
     }
     let recent = home.run(&["context", "--since", "1d", "--feeder", "note"], "", false);
