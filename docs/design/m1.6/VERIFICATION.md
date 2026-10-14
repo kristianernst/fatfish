@@ -12,7 +12,7 @@ The current Paper file is **fatfish — Context · M1.6**: **11 artboards**, **1
 | Review area | Evidence |
 |---|---|
 | Product windows | Seven 1440 × 900 context states; 320 × 314 capture menu; two 780 × 720 preferences states; 780 × 810 advanced state |
-| Time groups | Fixed UTC minute ranges; Chrome / Notes / TextEdit +2 represents five recorded apps; gaps expose no source identity |
+| Time groups | Fixed 15-minute ranges (BRA-282; the specimen artifacts predate it); Chrome / Notes / TextEdit +2 represents five recorded apps; gaps expose no source identity |
 | Whole-spine movement | Browse x344 → selected x28; six cluster centers preserve y192/282/372/462/552/642 |
 | Stacked context | Chrome and Notes visible together; complete five-app navigation including Safari and Finder; reviewed local crop |
 | Individual capture | Approved label/locator, local 24 pt app icon, source kind/origin/profile, wall interval and duration, independent modalities; six text roles in Details |
