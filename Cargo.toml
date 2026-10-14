@@ -34,7 +34,7 @@ libc = "=0.2.190"
 openssl-sys = { version = "=0.9.117", features = ["vendored"] }
 
 [build-dependencies]
-cc = "=1.6.0"
+cc = "=1.8.0"
 sha2 = "=0.11.0"
 
 # Line tables keep file:line in panics and backtraces without full debuginfo's
