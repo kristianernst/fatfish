@@ -494,6 +494,7 @@ name = "fatfish-walker"
 version = "0.1.0"
 dependencies = [
  "atspi",
+ "futures-lite",
  "serde",
  "serde_json",
  "x11rb",

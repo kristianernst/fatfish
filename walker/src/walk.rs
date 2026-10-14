@@ -8,6 +8,7 @@ use atspi::proxy::document::DocumentProxy;
 use atspi::proxy::hyperlink::HyperlinkProxy;
 use atspi::proxy::text::TextProxy;
 use atspi::{Interface, Role, State, StateSet};
+use futures_lite::future::zip;
 use serde::Serialize;
 use zbus::Connection;
 use zbus::proxy::CacheProperties;
@@ -264,9 +265,16 @@ async fn read_node(
     terminal: &mut bool,
 ) -> Option<Vec<Job>> {
     let node = proxy(conn, &job.dest, &job.path).await.ok()?;
-    let role = node.get_role().await.unwrap_or(Role::Invalid);
-    let state = node.get_state().await.unwrap_or_else(|_| StateSet::empty());
-    let attrs = node.get_attributes().await.unwrap_or_default();
+    // Calls in one zip go out together, so a node costs three round trips.
+    // Name and text wait until the node is known not to be a secret.
+    let ((role, state), (attrs, list)) = zip(
+        zip(node.get_role(), node.get_state()),
+        zip(node.get_attributes(), node.get_children()),
+    )
+    .await;
+    let role = role.unwrap_or(Role::Invalid);
+    let state = state.unwrap_or_else(|_| StateSet::empty());
+    let attrs = attrs.unwrap_or_default();
     let mapped = rules::map_node(role, &attrs, state, job.in_nav);
     // Scrollback lives on the terminal role and under it. Stop before GetText.
     if mapped.terminal {
@@ -277,14 +285,29 @@ async fn read_node(
         nodes.push(blank(job.depth, mapped.role, mapped.subrole));
         return Some(Vec::new());
     }
-    let mut title = node.name().await.unwrap_or_default();
-    let mut description = node.description().await.unwrap_or_default();
-    let ifaces = node.get_interfaces().await.ok();
+    let ((title, description), ifaces) =
+        zip(zip(node.name(), node.description()), node.get_interfaces()).await;
+    let mut title = title.unwrap_or_default();
+    let mut description = description.unwrap_or_default();
+    let ifaces = ifaces.ok();
     let has = |iface| ifaces.as_ref().is_some_and(|set| set.contains(iface));
-    let mut value = String::new();
-    if mapped.read_text && has(Interface::Text) {
-        value = text_of(conn, &job.dest, &job.path).await;
-    }
+    let text = async {
+        if mapped.read_text && has(Interface::Text) {
+            text_of(conn, &job.dest, &job.path).await
+        } else {
+            String::new()
+        }
+    };
+    let link = async {
+        if mapped.role == "AXLink" || has(Interface::Hyperlink) {
+            uri(conn, &job.dest, &job.path).await
+        } else if has(Interface::Document) {
+            doc_url(conn, &job.dest, &job.path).await
+        } else {
+            String::new()
+        }
+    };
+    let (mut value, mut url) = zip(text, link).await;
     if value.is_empty() && mapped.value_from_name {
         value.clone_from(&title);
     }
@@ -292,13 +315,6 @@ async fn read_node(
     if title.is_empty() && !value.is_empty() && matches!(mapped.role, "AXLink" | "AXHeading") {
         title.clone_from(&value);
     }
-    let mut url = if mapped.role == "AXLink" || has(Interface::Hyperlink) {
-        uri(conn, &job.dest, &job.path).await
-    } else if has(Interface::Document) {
-        doc_url(conn, &job.dest, &job.path).await
-    } else {
-        String::new()
-    };
     // GTK 4.14 does not export Hyperlink. A link whose description is an
     // http(s) URL names its target that way.
     if url.is_empty()
@@ -322,7 +338,7 @@ async fn read_node(
     if nodes.len() >= MAX_NODES {
         return Some(Vec::new());
     }
-    let Ok(list) = node.get_children().await else {
+    let Ok(list) = list else {
         return Some(Vec::new());
     };
     let in_nav = job.in_nav || mapped.subrole == "AXLandmarkNavigation";
