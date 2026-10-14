@@ -17,7 +17,7 @@ mod write;
 pub use hybrid::{
     Encoder, FakeEncoder, FnEncoder, MODEL_ID, attach_installed_model, backfill,
     backfill_installed, embedding_runtime, install_model, install_runtime, model_dir,
-    model_installed, runtime_dir,
+    model_installed, runtime_dir, runtime_file,
 };
 pub use keyed_probe::{exercise as keyed_probe, hold_close, hold_open, hold_sample};
 pub use model::{

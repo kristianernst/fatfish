@@ -383,7 +383,9 @@ Usage: fatfish embed [--backfill]
 Fill missing vectors, or install the model
 or the ONNX Runtime library. Search uses
 bm25 until both are installed. Capture
-never waits on an embedding.
+never waits on an embedding: with both
+installed, ingest, capture and feed-git
+start --backfill in the background.
 
 --backfill is safe to repeat. A forgotten
 item is not embedded again.

@@ -381,3 +381,31 @@ fn a_new_model_replaces_vectors_and_backfill_ends() {
         Cell::Text("next-model".into())
     );
 }
+
+#[test]
+fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    drop(journal);
+    // No model files here: a load would fail, so Ok(0) means it was skipped.
+    let models = std::env::temp_dir().join(format!("fatfish-models-{}", random_id().unwrap()));
+    let model = models.join("embeddinggemma-2");
+    fs::create_dir_all(&model).unwrap();
+    let installed = |f: &Fixture| {
+        super::super::hybrid::backfill_installed(&f.directory, f.key.as_ref(), &model)
+    };
+    assert_eq!(installed(&f), Ok(0));
+    journal = f.reopen();
+    note(&mut journal, "alpha");
+    drop(journal);
+    assert!(installed(&f).is_err());
+    let held = fs::File::open(model.parent().unwrap().join("embed.lock")).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
+    // SAFETY: a valid open fd, unlocked when `held` drops.
+    let locked = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(locked, 0);
+    assert_eq!(installed(&f), Ok(0));
+    drop(held);
+    assert!(installed(&f).is_err());
+    fs::remove_dir_all(&models).unwrap();
+}
