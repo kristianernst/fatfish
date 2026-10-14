@@ -101,6 +101,20 @@ while ! xprop -root >/dev/null 2>&1; do
   sleep 0.1
 done
 start a11y /usr/libexec/at-spi-bus-launcher --launch-immediately --a11y=1
+# A call to org.a11y.Bus before the launcher owns it would D-Bus-activate a
+# second launcher with accessibility off. Wait for the owner first.
+i=0
+while ! dbus-send --session --dest=org.freedesktop.DBus --print-reply \
+  /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+  string:org.a11y.Bus 2>/dev/null | grep -q 'boolean true'; do
+  i=$((i + 1))
+  [ "$i" -lt 100 ] || {
+    echo "linux-capture-proof: accessibility bus did not start" >&2
+    cat "$tmp/a11y.log" >&2 || true
+    exit 1
+  }
+  sleep 0.1
+done
 i=0
 # Get can succeed while IsEnabled is still false. Wait until it is true.
 while ! dbus-send --session --dest=org.a11y.Bus --print-reply \
