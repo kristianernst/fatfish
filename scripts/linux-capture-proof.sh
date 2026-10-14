@@ -172,10 +172,6 @@ DBUS_SESSION_BUS_ADDRESS="tcp:host=127.0.0.1,port=9" \
   "$wl" >/dev/null 2>"$tmp/tcp.err" || true
 grep -qx 'Refusing a bus address that is not a local unix socket.' "$tmp/tcp.err" || fail "tcp bus was not refused"
 
-# XWayland's active window can name a window that is not in front.
-WAYLAND_DISPLAY=wayland-0 "$wl" >/dev/null 2>"$tmp/wayland.err" || true
-grep -qx 'Window capture on Wayland is not supported yet.' "$tmp/wayland.err" || fail "wayland was not refused"
-
 python="$PWD/tests/fixtures/linux-capture/window.py"
 fixture() {
   mode="$1"
@@ -316,6 +312,57 @@ cmp -s "$tmp/xterm.dry-run.json" "$golden/xterm.dry-run.json" || {
 "$ff" capture-window --home "$tmp/ff" >"$tmp/xterm.stored.json"
 grep -q '"status":"ok"' "$tmp/xterm.stored.json" || fail "xterm title was not stored"
 stop_gtk
+
+# Wayland: a headless Sway, no XWayland. The window in front is the one
+# frame AT-SPI calls active, and it reads like the same window on X11.
+if command -v sway >/dev/null 2>&1 && command -v weston-terminal >/dev/null 2>&1 &&
+  command -v wtype >/dev/null 2>&1; then
+  printf 'xwayland disable\noutput HEADLESS-1 resolution 1280x800\n' >"$tmp/sway.conf"
+  WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+    start sway sway -c "$tmp/sway.conf"
+  i=0
+  while [ ! -S "$XDG_RUNTIME_DIR/wayland-1" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 50 ] || fail "sway did not start"
+    sleep 0.1
+  done
+  # A seat with no keyboard never makes a GTK window active. wtype holds a
+  # virtual keyboard while it sleeps and types nothing.
+  start keyboard env WAYLAND_DISPLAY=wayland-1 wtype -s 600000
+  (
+    export WAYLAND_DISPLAY=wayland-1 XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland
+    unset DISPLAY
+    "$wl" --grab >/dev/null 2>"$tmp/wl-grab.err" && fail "grab ran on Wayland"
+    grep -q 'The capture chord needs X11.' "$tmp/wl-grab.err" || fail "grab on Wayland message"
+    fixture content
+    "$wl" >"$tmp/wl.walker.json" 2>"$tmp/wl.walker.err" || {
+      cat "$tmp/wl.walker.err" >&2
+      fail "wayland walker"
+    }
+    cmp -s "$tmp/wl.walker.json" "$golden/gtk.walker.json" || {
+      diff -u "$golden/gtk.walker.json" "$tmp/wl.walker.json" >&2 || true
+      fail "wayland walker golden"
+    }
+    "$ff" capture-window --dry-run --json --home "$tmp/ff" >"$tmp/wl.dry-run.json"
+    cmp -s "$tmp/wl.dry-run.json" "$golden/gtk.dry-run.json" || fail "wayland dry-run golden"
+    # A window with no accessibility tree in front: the GTK window behind it is not read.
+    setsid weston-terminal >/dev/null 2>&1 &
+    i=0
+    while "$wl" >/dev/null 2>"$tmp/wl.front.err"; do
+      i=$((i + 1))
+      [ "$i" -lt 50 ] || fail "the GTK window stayed in front of weston-terminal"
+      sleep 0.1
+    done
+    grep -qx 'No window in front has accessibility. Nothing was read.' "$tmp/wl.front.err" || {
+      cat "$tmp/wl.front.err" >&2
+      fail "wayland refusal"
+    }
+    pkill -f weston-terminal || true
+    stop_gtk
+  )
+else
+  echo "linux-capture-proof: Wayland skipped, needs sway, weston-terminal and wtype" >&2
+fi
 
 # Off before the chord: the CLI returns without starting the walker.
 "$ff" source disable window --home "$tmp/ff" >/dev/null

@@ -8,7 +8,7 @@ use atspi::proxy::bus::{BusProxy, StatusProxy};
 use atspi::proxy::document::DocumentProxy;
 use atspi::proxy::hyperlink::HyperlinkProxy;
 use atspi::proxy::text::TextProxy;
-use atspi::{Interface, Role, State, StateSet};
+use atspi::{Interface, ObjectRefOwned, Role, State, StateSet};
 use futures_lite::future::zip;
 use serde::Serialize;
 use zbus::Connection;
@@ -55,7 +55,8 @@ fn skip_false(value: &bool) -> bool {
     !*value
 }
 
-pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
+/// The a11y bus and its applications. Fails when accessibility is off.
+async fn registry(session_addr: &str) -> Result<(Connection, Vec<ObjectRefOwned>), String> {
     let session = connect(session_addr).await?;
     let status = StatusProxy::builder(&session)
         .cache_properties(CacheProperties::No)
@@ -85,6 +86,11 @@ pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
     )
     .await?;
     let apps = root.get_children().await.map_err(|e| e.to_string())?;
+    Ok((a11y, apps))
+}
+
+pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
+    let (a11y, apps) = registry(session_addr).await?;
     let mut others = Vec::new();
     for app in &apps {
         let Some(dest) = app.name_as_str() else {
@@ -112,6 +118,46 @@ pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
         }
     }
     Ok(title_only(focus))
+}
+
+/// Wayland has no focus API, so the one frame on the a11y bus whose state
+/// is active is the window in front. None or several: nothing is read.
+pub async fn active(session_addr: &str) -> Result<(Focus, Tree), String> {
+    let (a11y, apps) = registry(session_addr).await?;
+    let mut found = None;
+    for app in &apps {
+        let Some(dest) = app.name_as_str() else {
+            continue;
+        };
+        let path = app.path_as_str();
+        if path.is_empty() || path == NULL_PATH {
+            continue;
+        }
+        let Some(frame) = find_frame(&a11y, dest, path, |frame| frame.active).await else {
+            continue;
+        };
+        if found.is_some() {
+            return Err("More than one window says it is in front. Nothing was read.".into());
+        }
+        found = Some((dest, path, frame));
+    }
+    let Some((dest, path, frame)) = found else {
+        return Err("No window in front has accessibility. Nothing was read.".into());
+    };
+    let app = match proxy(&a11y, dest, path).await {
+        Ok(node) => node.name().await.unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let focus = Focus {
+        pid: process_id(&a11y, dest).await.unwrap_or(0),
+        title: frame.name.clone(),
+        instance: String::new(),
+        class: app.clone(),
+        gtk_id: app,
+        kde: String::new(),
+    };
+    let tree = read_app(&a11y, dest, path, &frame, &focus).await;
+    Ok((focus, tree))
 }
 
 fn titled(frame: &Frame, focus: &Focus) -> bool {
