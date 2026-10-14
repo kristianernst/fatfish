@@ -2,6 +2,7 @@
 //! Password text is never read. A window with no tree, or any terminal
 //! role, is title-only. Text under a terminal role is never read.
 
+use async_executor::LocalExecutor;
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::bus::{BusProxy, StatusProxy};
 use atspi::proxy::document::DocumentProxy;
@@ -17,6 +18,7 @@ use crate::rules::{self, last_chars};
 use crate::x11::Focus;
 
 const MAX_NODES: usize = 20_000;
+const BATCH: usize = 32;
 const MAX_CHARS: i32 = 1_000_000;
 const NULL_PATH: &str = "/org/a11y/atspi/null";
 
@@ -225,27 +227,16 @@ async fn read_app(
         Ok(node) => node.name().await.unwrap_or_default(),
         Err(_) => String::new(),
     };
-    let mut nodes = Vec::new();
-    let mut terminal = false;
-    let mut queue = vec![Job {
+    let root = Job {
         dest: dest.to_string(),
         path: frame.path.clone(),
         depth: 0,
         in_nav: false,
-    }];
-    while let Some(job) = queue.pop() {
-        if terminal || nodes.len() >= MAX_NODES {
-            break;
-        }
-        let Some(children) = read_node(conn, &job, &mut nodes, &mut terminal).await else {
-            continue;
-        };
-        if terminal {
-            break;
-        }
-        queue.extend(children.into_iter().rev());
-    }
-    if terminal || nodes.is_empty() {
+    };
+    let Some(mut nodes) = walk(conn, root).await else {
+        return title_only(focus);
+    };
+    if nodes.is_empty() {
         return title_only(focus);
     }
     if nodes[0].title.is_empty() {
@@ -258,12 +249,76 @@ async fn read_app(
     Tree { app, nodes }
 }
 
-async fn read_node(
-    conn: &Connection,
-    job: &Job,
-    nodes: &mut Vec<Node>,
-    terminal: &mut bool,
-) -> Option<Vec<Job>> {
+/// A queued node and where it goes: its parent's record and its place
+/// among that parent's children.
+struct Slot {
+    job: Job,
+    parent: Option<(usize, usize)>,
+}
+
+/// Depth-first walk that reads up to `BATCH` queued nodes at once, then
+/// rebuilds document order from the parent links. `None` when a terminal
+/// role was met: the window is title-only.
+async fn walk(conn: &Connection, root: Job) -> Option<Vec<Node>> {
+    let mut read: Vec<(Option<Node>, Vec<Option<usize>>)> = Vec::new();
+    let mut stack = vec![Slot {
+        job: root,
+        parent: None,
+    }];
+    while !stack.is_empty() && read.len() < MAX_NODES {
+        let take = stack.len().min(BATCH).min(MAX_NODES - read.len());
+        // The stack's top, the next nodes in document order, is its end.
+        let batch = stack.split_off(stack.len() - take);
+        let results = {
+            let ex = LocalExecutor::new();
+            let tasks: Vec<_> = batch
+                .iter()
+                .map(|slot| ex.spawn(read_node(conn, &slot.job)))
+                .collect();
+            ex.run(async {
+                let mut out = Vec::with_capacity(tasks.len());
+                for task in tasks {
+                    out.push(task.await);
+                }
+                out
+            })
+            .await
+        };
+        for (slot, result) in batch.into_iter().zip(results) {
+            let (node, children) = match result {
+                None => continue,
+                Some(Read::Terminal) => return None,
+                Some(Read::Node(node, children)) => (node, children),
+            };
+            let index = read.len();
+            if let Some((parent, place)) = slot.parent {
+                read[parent].1[place] = Some(index);
+            }
+            read.push((Some(node), vec![None; children.len()]));
+            for (place, job) in children.into_iter().enumerate().rev() {
+                stack.push(Slot {
+                    job,
+                    parent: Some((index, place)),
+                });
+            }
+        }
+    }
+    let mut nodes = Vec::with_capacity(read.len());
+    let mut order = if read.is_empty() { vec![] } else { vec![0] };
+    while let Some(index) = order.pop() {
+        let (node, children) = &mut read[index];
+        nodes.extend(node.take());
+        order.extend(children.iter().rev().flatten());
+    }
+    Some(nodes)
+}
+
+enum Read {
+    Terminal,
+    Node(Node, Vec<Job>),
+}
+
+async fn read_node(conn: &Connection, job: &Job) -> Option<Read> {
     let node = proxy(conn, &job.dest, &job.path).await.ok()?;
     // Calls in one zip go out together, so a node costs three round trips.
     // Name and text wait until the node is known not to be a secret.
@@ -278,12 +333,11 @@ async fn read_node(
     let mapped = rules::map_node(role, &attrs, state, job.in_nav);
     // Scrollback lives on the terminal role and under it. Stop before GetText.
     if mapped.terminal {
-        *terminal = true;
-        return Some(Vec::new());
+        return Some(Read::Terminal);
     }
     if mapped.secret {
-        nodes.push(blank(job.depth, mapped.role, mapped.subrole));
-        return Some(Vec::new());
+        let node = blank(job.depth, mapped.role, mapped.subrole);
+        return Some(Read::Node(node, Vec::new()));
     }
     let ((title, description), ifaces) =
         zip(zip(node.name(), node.description()), node.get_interfaces()).await;
@@ -324,7 +378,7 @@ async fn read_node(
         url = target;
         description.clear();
     }
-    nodes.push(Node {
+    let node = Node {
         depth: job.depth,
         role: mapped.role,
         subrole: mapped.subrole,
@@ -334,12 +388,9 @@ async fn read_node(
         url,
         selected: state.contains(State::Selected),
         focused: state.contains(State::Focused),
-    });
-    if nodes.len() >= MAX_NODES {
-        return Some(Vec::new());
-    }
+    };
     let Ok(list) = list else {
-        return Some(Vec::new());
+        return Some(Read::Node(node, Vec::new()));
     };
     let in_nav = job.in_nav || mapped.subrole == "AXLandmarkNavigation";
     let mut children = Vec::new();
@@ -355,7 +406,7 @@ async fn read_node(
             in_nav,
         });
     }
-    Some(children)
+    Some(Read::Node(node, children))
 }
 
 fn blank(depth: usize, role: &'static str, subrole: &'static str) -> Node {
