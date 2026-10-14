@@ -86,6 +86,13 @@ pub fn wait_for_chord() -> Result<(), String> {
 }
 
 fn display() -> Result<(RustConnection, Window), String> {
+    // XWayland's _NET_ACTIVE_WINDOW knows only X11 windows, so it can name
+    // a window that is not in front.
+    let wayland = std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty())
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland");
+    if wayland {
+        return Err("Window capture on Wayland is not supported yet.".into());
+    }
     let Ok(raw) = std::env::var("DISPLAY") else {
         return Err("No display on this machine.".into());
     };

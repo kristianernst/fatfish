@@ -82,8 +82,8 @@ pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
     )
     .await?;
     let apps = root.get_children().await.map_err(|e| e.to_string())?;
-    let mut fallback: Option<(String, String, Frame)> = None;
-    for app in apps {
+    let mut others = Vec::new();
+    for app in &apps {
         let Some(dest) = app.name_as_str() else {
             continue;
         };
@@ -91,21 +91,28 @@ pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
         if path.is_empty() || path == NULL_PATH {
             continue;
         }
-        let Some(frame) = find_frame(&a11y, dest, path).await else {
+        if focus.pid == 0 || process_id(&a11y, dest).await != Some(focus.pid) {
+            others.push((dest, path));
             continue;
-        };
-        let pid = process_id(&a11y, dest).await;
-        if focus.pid != 0 && pid == Some(focus.pid) {
+        }
+        let owned = |frame: &Frame| frame.active || titled(frame, focus);
+        if let Some(frame) = find_frame(&a11y, dest, path, owned).await {
             return Ok(read_app(&a11y, dest, path, &frame, focus).await);
         }
-        if frame.active && fallback.is_none() {
-            fallback = Some((dest.to_string(), path.to_string(), frame));
+    }
+    // A sandboxed app's bus pid is not its window's pid. Its frame must be
+    // active and carry the focused window's title, or nothing is read.
+    for (dest, path) in others {
+        let sandboxed = |frame: &Frame| frame.active && titled(frame, focus);
+        if let Some(frame) = find_frame(&a11y, dest, path, sandboxed).await {
+            return Ok(read_app(&a11y, dest, path, &frame, focus).await);
         }
     }
-    if let Some((dest, path, frame)) = fallback {
-        return Ok(read_app(&a11y, &dest, &path, &frame, focus).await);
-    }
     Ok(title_only(focus))
+}
+
+fn titled(frame: &Frame, focus: &Focus) -> bool {
+    !focus.title.is_empty() && frame.name == focus.title
 }
 
 struct Frame {
@@ -156,7 +163,13 @@ async fn process_id(conn: &Connection, dest: &str) -> Option<u32> {
     dbus.get_connection_unix_process_id(name).await.ok()
 }
 
-async fn find_frame(conn: &Connection, dest: &str, path: &str) -> Option<Frame> {
+/// The app's first frame that `accept` takes, an active one first.
+async fn find_frame(
+    conn: &Connection,
+    dest: &str,
+    path: &str,
+    accept: impl Fn(&Frame) -> bool,
+) -> Option<Frame> {
     let mut queue = vec![(path.to_string(), 0usize)];
     let mut next = 0;
     let mut first = None;
@@ -174,11 +187,13 @@ async fn find_frame(conn: &Connection, dest: &str, path: &str) -> Option<Frame> 
                 active: state.contains(State::Active),
                 name: node.name().await.unwrap_or_default(),
             };
-            if frame.active {
-                return Some(frame);
-            }
-            if first.is_none() {
-                first = Some(frame);
+            if accept(&frame) {
+                if frame.active {
+                    return Some(frame);
+                }
+                if first.is_none() {
+                    first = Some(frame);
+                }
             }
         }
         if depth >= 8 {

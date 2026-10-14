@@ -57,6 +57,7 @@ export XDG_CONFIG_HOME="$tmp/home/.config"
 export XDG_DATA_HOME="$tmp/home/.local/share"
 export XDG_DATA_DIRS="$tmp/share:/usr/local/share:/usr/share"
 export XDG_CACHE_HOME="$tmp/cache"
+unset WAYLAND_DISPLAY XDG_SESSION_TYPE
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME/applications" "$XDG_DATA_DIRS" "$XDG_CACHE_HOME"
 chmod 700 "$XDG_RUNTIME_DIR"
 
@@ -156,6 +157,10 @@ grep -qx 'window is paused. Run fatfish source resume window' "$tmp/paused.err" 
 DBUS_SESSION_BUS_ADDRESS="tcp:host=127.0.0.1,port=9" \
   "$wl" >/dev/null 2>"$tmp/tcp.err" || true
 grep -qx 'Refusing a bus address that is not a local unix socket.' "$tmp/tcp.err" || fail "tcp bus was not refused"
+
+# XWayland's active window can name a window that is not in front.
+WAYLAND_DISPLAY=wayland-0 "$wl" >/dev/null 2>"$tmp/wayland.err" || true
+grep -qx 'Window capture on Wayland is not supported yet.' "$tmp/wayland.err" || fail "wayland was not refused"
 
 python="$PWD/tests/fixtures/linux-capture/window.py"
 fixture() {
@@ -266,6 +271,8 @@ stop_gtk
 "$ff" source resume window --home "$tmp/ff" >/dev/null
 
 # xterm has no accessibility tree. The capture is the title, not the screen.
+# The GTK window stays open behind it, and its active frame is not read.
+fixture content
 printf 'XTERM-SCREEN-CANARY\n' >"$tmp/screen.txt"
 setsid xterm -hold -T "Fixture terminal" -e cat "$tmp/screen.txt" >/dev/null 2>&1 &
 pids="$pids $!"
@@ -294,6 +301,7 @@ cmp -s "$tmp/xterm.dry-run.json" "$golden/xterm.dry-run.json" || {
 }
 "$ff" capture-window --home "$tmp/ff" >"$tmp/xterm.stored.json"
 grep -q '"status":"ok"' "$tmp/xterm.stored.json" || fail "xterm title was not stored"
+stop_gtk
 
 # Off before the chord: the CLI returns without starting the walker.
 "$ff" source disable window --home "$tmp/ff" >/dev/null
