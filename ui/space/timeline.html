@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Timeline (BRA-282 v5)</title>
+    <link rel="stylesheet" href="tokens.css">
+    <style>
+        body {
+            margin: 0;
+            background: var(--color-bg-canvas);
+        }
+
+        .timeline-plate {
+            display: flex;
+            align-items: flex-start;
+            gap: var(--space-5);
+            margin: var(--space-5);
+        }
+
+        iframe {
+            display: block;
+            height: 860px;
+            border: 0;
+        }
+    </style>
+</head>
+<body>
+    <!-- Synthetic data (timeline-fixture.js). Figma 143:6943, 143:7268, 143:8196. -->
+    <main class="timeline-plate">
+        <iframe id="timeline-rest" src="timeline-cell.html" width="1240" title="At rest"></iframe>
+        <iframe id="timeline-selected" src="timeline-cell.html?focus=2" width="1240" title="A row selected"></iframe>
+        <iframe id="timeline-narrow" src="timeline-cell.html?focus=2" width="400" title="Narrow"></iframe>
+    </main>
+</body>
+</html>

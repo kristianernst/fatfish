@@ -150,3 +150,5 @@ Native version 7 records the 15-minute local-time bucket (the live app's `RANGE_
 | switch | 29 × 16 | in rows; on = text/primary, steel only on keyboard focus |
 
 The app background is bg/elevated `#121212`; hover and the palette sit one step up on bg/panel.
+
+In `ui/space/tokens.css`, dark text/tertiary is `#858585` (was `#6b6b6b`, 3.52:1 on bg/elevated): 5.08:1 on bg/elevated and 4.72:1 on bg/panel, so it passes AA on every app surface. The Paper export (`tokens.css` here) is unchanged.

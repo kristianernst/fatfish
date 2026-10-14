@@ -9,7 +9,7 @@ Usage:
              ui/space/proof/SHA256SUMS and run sha256sum -c SHA256SUMS there.
     PROOF    optional proof names (for example install-add-note-build) or job
              names (install, install-copy, status, sources, first-run,
-             status-context). With none, every job runs. Only the named
+             status-context, timeline). With none, every job runs. Only the named
              PNGs are written.
 
 The canonical renderer is headless Chrome or Chromium on Linux (see RENDERING.md
@@ -159,6 +159,9 @@ JOBS = {
                            name=lambda r: f"{r['id']}-{STATUS_CONTEXT_LABEL[int(r['id'].rsplit('-', 1)[1])]}-build",
                            after=lambda crops: {"status-context-overview": overview(
                                [crops[f"status-context-{i}-{n}-build"] for i, n in STATUS_CONTEXT_NAMES.items()])}),
+    "timeline": dict(page="timeline.html", size=(2980, 920),
+                     ready='[...document.querySelectorAll("iframe")].every(f => f.contentDocument?.documentElement.dataset.plate === "1")',
+                     crop="iframe", name=lambda r: f"{r['id']}-build"),
     "postinstall": dict(page="postinstall.html", size=(1860, 16000),
                         ready='document.getElementById("postinstall-plate").dataset.ready === "true"',
                         crop=".app-frame",
@@ -351,7 +354,7 @@ def owner(name):
     if name.startswith("install-copy-"):
         return "install-copy"
     for prefix, key in (("postinstall-", "postinstall"), ("install-", "install"), ("status-context-", "status-context"),
-                        ("status-", "status"), ("sources-", "sources"), ("forget-", "sources"), ("first-run-", "first-run")):
+                        ("status-", "status"), ("timeline-", "timeline"), ("sources-", "sources"), ("forget-", "sources"), ("first-run-", "first-run")):
         if name.startswith(prefix):
             return key
     return None
