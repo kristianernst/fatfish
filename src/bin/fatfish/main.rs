@@ -9,8 +9,9 @@ mod rows;
 mod status;
 
 use std::io::{IsTerminal, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -262,7 +263,9 @@ impl Cli {
             .transpose()?;
         self.paths = Some(resolve(self.args.home.as_deref())?);
         if command == "feed-git" {
-            return self.feed_git(wait);
+            let exit = self.feed_git(wait);
+            self.embed_later();
+            return exit;
         }
         if command == "embed" {
             return self.embed(wait);
@@ -279,13 +282,29 @@ impl Cli {
         // Reads never write the journal (BRA-187); only ingest and forget open it to write.
         let reader = || Reader::open(paths, clock.clone(), wait);
         match command.as_str() {
-            "ingest" => self.ingest(&mut Engine::open(paths, clock, wait)?),
+            "ingest" => {
+                let exit = self.ingest(&mut Engine::open(paths, clock, wait)?);
+                self.embed_later();
+                exit
+            }
             "source" => {
                 let (ask, feeder) = source_args(&self.args.words)?;
                 self.apply_source(&mut Engine::open(paths, clock, wait)?, feeder, ask)
             }
-            "capture" => self.capture(|| Engine::open(paths, clock, wait)),
-            "capture-window" => self.capture_window(|| Engine::open(paths, clock.clone(), wait)),
+            "capture" => {
+                let exit = self.capture(|| Engine::open(paths, clock, wait));
+                if !self.args.has("--dry-run") {
+                    self.embed_later();
+                }
+                exit
+            }
+            "capture-window" => {
+                let exit = self.capture_window(|| Engine::open(paths, clock.clone(), wait));
+                if !self.args.has("--dry-run") {
+                    self.embed_later();
+                }
+                exit
+            }
             "search" => {
                 let terms = terms.unwrap_or_default();
                 let hits = reader()?
@@ -423,6 +442,36 @@ impl Cli {
         let stored = Engine::backfill(paths, clock, wait)?;
         say(&format!("Embedded {stored} items.\n"))?;
         Ok(0)
+    }
+
+    /// With a model and runtime installed, a detached `embed --backfill`
+    /// encodes what was just stored, so the command returns without waiting.
+    fn embed_later(&self) {
+        let Some(paths) = &self.paths else {
+            return;
+        };
+        let runtime = fatfish_spikes::journal::runtime_dir(&paths.key)
+            .join(fatfish_spikes::journal::runtime_file());
+        if !fatfish_spikes::journal::model_installed(&fatfish_spikes::journal::model_dir(
+            &paths.key,
+        )) || !runtime.is_file()
+        {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut child = Command::new(exe);
+        child.args(["embed", "--backfill"]);
+        if let Some(home) = &self.args.home {
+            child.arg("--home").arg(home);
+        }
+        let _ = child
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
     }
 
     /// One line on stderr (two for a missing journal); the JSON error line on

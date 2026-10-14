@@ -579,14 +579,40 @@ impl Journal {
 pub fn backfill_installed(directory: &Path, key: &[u8], model: &Path) -> Result<u64, String> {
     #[cfg(feature = "embed-ort")]
     {
+        let Some(_running) = embed_lock(model) else {
+            return Ok(0);
+        };
+        let cipher = VerifiedCipher::linked()?;
+        let missing =
+            Journal::open_with(&cipher, directory, key, false)?.missing_batch(MODEL_ID)?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
         let encoder = load_gemma(model)?;
-        backfill(directory, key, &encoder)
+        backfill_with(&cipher, directory, key, &encoder)
     }
     #[cfg(not(feature = "embed-ort"))]
     {
         let _ = (directory, key, model);
         Ok(0)
     }
+}
+
+/// One backfill at a time: the flock on `models/embed.lock` is released
+/// when the returned file closes, or the process exits.
+#[cfg(feature = "embed-ort")]
+fn embed_lock(model: &Path) -> Option<fs::File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(model.parent()?.join("embed.lock"))
+        .ok()?;
+    // SAFETY: a valid open fd; the lock lives as long as the file.
+    (unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(lock)
 }
 
 pub fn backfill(directory: &Path, key: &[u8], encoder: &dyn Encoder) -> Result<u64, String> {
