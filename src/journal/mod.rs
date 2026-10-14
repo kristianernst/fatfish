@@ -1,5 +1,8 @@
 //! Single-threaded encrypted journal. Stored provenance never grants capture authority.
 
+#[cfg(feature = "embed-ort")]
+mod gemma;
+mod hybrid;
 mod intake;
 mod keyed_probe;
 mod model;
@@ -11,6 +14,11 @@ mod schema;
 mod tests;
 mod write;
 
+pub use hybrid::{
+    Encoder, FakeEncoder, FnEncoder, MODEL_ID, attach_installed_model, backfill,
+    backfill_installed, embedding_runtime, install_model, install_runtime, model_dir,
+    model_installed, runtime_dir,
+};
 pub use keyed_probe::{exercise as keyed_probe, hold_close, hold_open, hold_sample};
 pub use model::{
     Acceptance, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload, Record,
@@ -18,6 +26,7 @@ pub use model::{
 pub use probe::exercise;
 pub use read::snippet;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
@@ -78,6 +87,7 @@ const SCHEMA: &str = include_str!("../../contracts/m12/001_journal.sql");
 const EXTENSION: &str = include_str!("maintenance.sql");
 const MIGRATE_3: &str = include_str!("migrate_3.sql");
 const MIGRATE_4: &str = include_str!("migrate_4.sql");
+const MIGRATE_5: &str = include_str!("migrate_5.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
 
 pub struct Journal {
@@ -105,6 +115,7 @@ pub struct Journal {
     /// Test hook: a bare ROLLBACK at the nth hit of this fault point.
     #[cfg(test)]
     rollback: Option<(&'static str, u32)>,
+    embed: RefCell<hybrid::Embed>,
 }
 
 impl Journal {
@@ -304,6 +315,7 @@ impl Journal {
             fault: None,
             #[cfg(test)]
             rollback: None,
+            embed: RefCell::new(hybrid::Embed::default()),
         }
     }
 
@@ -623,6 +635,9 @@ impl Journal {
         };
         // `submission` owns zeroizing buffers, including failed/dropped modalities.
         drop(submission);
+        if !self.batch && matches!(outcome, Outcome::Committed { .. }) {
+            self.enqueue_missing();
+        }
         Some(outcome)
     }
 }
@@ -751,8 +766,8 @@ fn transaction<T>(db: &Connection, body: impl FnOnce() -> Result<T, String>) -> 
 type Step = fn(&Connection) -> Result<(), String>;
 /// Ordered schema steps: (stored format, step to the next format). Together with
 /// CURRENT_FORMAT this is the only list of formats a build opens.
-const SCHEMA_STEPS: &[(&str, Step)] = &[("2", migrate_3), ("3", migrate_4)];
-const CURRENT_FORMAT: &str = "4";
+const SCHEMA_STEPS: &[(&str, Step)] = &[("2", migrate_3), ("3", migrate_4), ("4", migrate_5)];
+const CURRENT_FORMAT: &str = "5";
 
 fn supported_format(version: &Cell) -> bool {
     let at = |format: &str| *version == Cell::Text(format.into());
@@ -1197,10 +1212,15 @@ fn migrate_4(db: &Connection) -> Result<(), String> {
     migrate_step(db, MIGRATE_4)
 }
 
+/// Format 4 -> 5. Same transaction boundary: a failure rolls back to format 4.
+fn migrate_5(db: &Connection) -> Result<(), String> {
+    migrate_step(db, MIGRATE_5)
+}
+
 fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
     db.execute("PRAGMA foreign_keys=OFF", &[])?;
     let migrated = transaction(db, || {
-        execute_script(db, sql)?;
+        execute_script(db, sql).map_err(|_| "journal_migration_failed".to_owned())?;
         if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
             Ok(())
         } else {

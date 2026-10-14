@@ -54,19 +54,16 @@ impl Journal {
         self.recent(workspace, &Filter::default(), limit)
     }
 
-    /// Format 4 with no `since` walks commit order. A set `since` ranges by wall time.
-    /// Older stores have no sequence index; reads do not migrate.
+    /// Format 4 and 5 with no `since` walk commit order. A set `since` ranges by wall time.
+    /// Formats 2 and 3 have no sequence index; reads do not migrate.
     pub(super) fn recent_sql(&self, since: Option<&str>) -> Result<&'static str, String> {
-        let current = matches!(
-            self.db.scalar(
-                "SELECT value FROM schema_meta WHERE key='schema_version'",
-                &[],
-            )?,
-            Cell::Text(version) if version == CURRENT_FORMAT
-        );
-        Ok(if current && since.is_none() {
+        let indexed = indexed_store(&self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?)?;
+        Ok(if indexed && since.is_none() {
             RECENT_SQL
-        } else if current {
+        } else if indexed {
             RECENT_SINCE_SQL
         } else {
             RECENT_LEGACY_SQL
@@ -111,20 +108,26 @@ impl Journal {
         filter: &Filter,
         limit: usize,
     ) -> Result<Vec<Record>, String> {
-        let matched = keyword_query(query, " AND ")?;
-        let (since, feeders) = filter_params(filter)?;
-        let Some(query) = matched else {
+        self.drain_embeddings();
+        let limit = read_limit(limit)?;
+        let now = canonical(&self.now())?;
+        // Quoted prefix form. RRF's bm25 side uses this, not the raw text.
+        let Some(fts) = keyword_query(query, " AND ")? else {
             return Ok(Vec::new());
         };
+        if let Some(ids) = self.try_fuse(workspace, &fts, query, filter, &now, limit as usize)? {
+            return self.records_for(workspace, &ids);
+        }
+        let (since, feeders) = filter_params(filter)?;
         let rows = Zeroizing::new(self.db.query(
             SEARCH_SQL,
             &[
-                Param::Text(&query),
+                Param::Text(&fts),
                 Param::Text(workspace.as_str()),
-                Param::Text(&canonical(&self.now())?),
+                Param::Text(&now),
                 Param::Text(&since),
                 Param::Text(&feeders),
-                Param::Integer(read_limit(limit)?),
+                Param::Integer(limit),
             ],
         )?);
         rows.iter()
@@ -155,8 +158,26 @@ impl Journal {
         terms: Option<&str>,
         filter: &Filter,
     ) -> Result<(Vec<Record>, bool), String> {
+        self.drain_embeddings();
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
+        if let Some(terms) = terms {
+            let Some(fts) = keyword_query(terms, " OR ")? else {
+                return Ok((Vec::new(), false));
+            };
+            if let Some(ids) = self.try_fuse(
+                workspace,
+                &fts,
+                terms,
+                filter,
+                &now,
+                (CONTEXT_ROWS + 1) as usize,
+            )? {
+                let more = ids.len() > CONTEXT_ROWS as usize;
+                let ids = &ids[..ids.len().min(CONTEXT_ROWS as usize)];
+                return Ok((self.records_for(workspace, ids)?, more));
+            }
+        }
         let rows = Zeroizing::new(match terms {
             Some(terms) => {
                 let Some(expr) = keyword_query(terms, " OR ")? else {
@@ -204,13 +225,14 @@ impl Journal {
             Param::Text(&now),
         ];
         // Format 2 and 3 have no locator column. Reads do not migrate, so they
-        // still count from the envelope; a writer open runs migrate_4 first.
-        let sql = match self.db.scalar(
+        // still count from the envelope; a writer open runs the schema steps first.
+        let sql = if indexed_store(&self.db.scalar(
             "SELECT value FROM schema_meta WHERE key='schema_version'",
             &[],
-        )? {
-            Cell::Text(version) if version == CURRENT_FORMAT => ACTIVITY_SQL,
-            _ => ACTIVITY_LEGACY_SQL,
+        )?)? {
+            ACTIVITY_SQL
+        } else {
+            ACTIVITY_LEGACY_SQL
         };
         let rows = self.db.query(sql, &params)?;
         let row = rows.first().ok_or("journal_read_failed")?;
@@ -367,6 +389,7 @@ impl Journal {
             }
             collect_orphans(&self.db)
         })?;
+        self.invalidate_vectors();
         if matches!(scope, Forget::All) {
             self.pending_gaps.clear();
         }
@@ -408,6 +431,7 @@ impl Journal {
             return Ok(());
         }
         expire_due(&self.db, &self.directory, &now)?;
+        self.invalidate_vectors();
         let _ = self.checkpoint();
         Ok(())
     }
@@ -492,7 +516,7 @@ impl Snapshot {
             "SELECT value FROM schema_meta WHERE key='schema_version'",
             &[],
         )?;
-        if self.db.legacy_key() || version != Cell::Text(CURRENT_FORMAT.into()) {
+        if self.db.legacy_key() || !indexed_store(&version)? {
             return Ok(matched);
         }
         let now = self.now()?;
@@ -577,7 +601,23 @@ pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
     })
 }
 
+fn indexed_store(version: &Cell) -> Result<bool, String> {
+    match version {
+        Cell::Text(stored) => Ok(stored != "2" && stored != "3"),
+        _ => Err("journal_column_type".into()),
+    }
+}
+
 fn collect_orphans(db: &Connection) -> Result<(), String> {
+    // Formats 2, 3 and 4 have no embedding table. Expiry runs before the
+    // format-5 step, so the DELETE is only there once the table exists.
+    if db.scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='embedding'",
+        &[],
+    )? == Cell::Integer(1)
+    {
+        db.execute("DELETE FROM embedding WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=embedding.payload_id)", &[])?;
+    }
     db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
     db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
     db.execute(
@@ -654,7 +694,7 @@ const GAPS_FORMAT_2_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reaso
 // ?1 observation id, ?2 workspace, ?3 now.
 pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
 
-fn filter_params(filter: &Filter) -> Result<(String, String), String> {
+pub(super) fn filter_params(filter: &Filter) -> Result<(String, String), String> {
     let since = filter.since.as_deref().map(canonical).transpose()?;
     let feeders = serde_json::to_string(&filter.feeders).map_err(|_| "read_filter_invalid")?;
     Ok((since.unwrap_or_default(), feeders))

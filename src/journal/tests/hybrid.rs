@@ -1,0 +1,383 @@
+use super::*;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn payload_of(journal: &Journal, observation: &str) -> String {
+    let rows = journal
+        .db
+        .query(
+            "SELECT payload_id FROM observation_payloads WHERE observation_id=?1 AND modality='text'",
+            &[Param::Text(observation)],
+        )
+        .unwrap();
+    text(&rows[0][0]).unwrap().to_owned()
+}
+
+fn ids(journal: &Journal, query: &str) -> Vec<String> {
+    journal
+        .search(&workspace(), query, 10)
+        .unwrap()
+        .into_iter()
+        .map(|record| {
+            record.envelope["observation_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn note(journal: &mut Journal, text: &str) -> String {
+    let submission = submitted(journal, text, "personal", DATE, false);
+    if journal
+        .db
+        .scalar("SELECT count(*) FROM sources", &[])
+        .unwrap()
+        == Cell::Integer(0)
+    {
+        register(journal, &submission);
+    }
+    commit(journal, submission).0
+}
+
+struct Gate {
+    go: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Encoder for Gate {
+    fn model_id(&self) -> &str {
+        MODEL_ID
+    }
+    fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
+        let mut go = self.go.lock().unwrap();
+        while !*go {
+            go = self.cv.wait(go).unwrap();
+        }
+        Ok(super::super::hybrid::fake_vec(text))
+    }
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+        Ok(super::super::hybrid::fake_vec(text))
+    }
+}
+
+#[test]
+fn a_format_4_build_refuses_format_5() {
+    assert!(!super::super::hybrid::format_4_build_opens("5"));
+    assert!(super::super::hybrid::format_4_build_opens("4"));
+    assert!(super::super::hybrid::format_4_build_opens("3"));
+    assert!(super::super::hybrid::format_4_build_opens("2"));
+    assert!(!super::super::hybrid::format_4_build_opens("6"));
+    assert_eq!(exit_code("journal_schema_version_blocked"), Some(2));
+}
+
+#[test]
+fn failed_format_5_migration_rolls_back_to_format_4() {
+    let f = Fixture::new();
+    let journal = f.create();
+    journal.db.execute("DROP TABLE embedding", &[]).unwrap();
+    journal
+        .db
+        .execute("CREATE TABLE embedding (payload_id TEXT PRIMARY KEY)", &[])
+        .unwrap();
+    journal
+        .db
+        .execute(
+            "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
+            &[],
+        )
+        .unwrap();
+    assert!(super::super::checkpoint(&journal.db).unwrap());
+    drop(journal);
+    let opened = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+    assert_eq!(opened.err().as_deref(), Some("journal_migration_failed"));
+    let db = f
+        .cipher
+        .open(&f.directory.join("journal.db"), f.key.as_ref(), false)
+        .unwrap();
+    assert_eq!(
+        db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[]
+        )
+        .unwrap(),
+        Cell::Text("4".into())
+    );
+}
+
+#[test]
+fn prefix_stays_quoted_when_vectors_are_fused() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    let sqlite = note(&mut journal, "sqlite");
+    let secret = note(&mut journal, "secret");
+    let other = note(&mut journal, "other");
+    for (observation, text) in [(&sqlite, "sqlite"), (&secret, "secret"), (&other, "other")] {
+        let payload = payload_of(&journal, observation);
+        journal
+            .insert_if_live(&payload, MODEL_ID, &super::super::hybrid::fake_vec(text))
+            .unwrap();
+    }
+    journal.set_encoder(Arc::new(FakeEncoder));
+    assert_eq!(ids(&journal, "sqlit")[0], sqlite);
+    // An injected OR or column filter would bm25-match sqlite and secret.
+    // Quoted, they match nothing, and no vector is close enough to fuse.
+    assert!(ids(&journal, r#"sqlite"OR"secret"#).is_empty());
+    assert!(ids(&journal, "body:sqlite").is_empty());
+    assert_eq!(ids(&journal, "other"), [other]);
+}
+
+#[test]
+fn rrf_keeps_a_vector_hit_ahead_of_a_repeated_term() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    let repeated = note(&mut journal, "alpha alpha alpha alpha");
+    let once = note(&mut journal, "alpha");
+    assert_eq!(ids(&journal, "alpha"), vec![repeated.clone(), once.clone()]);
+    let payload = payload_of(&journal, &once);
+    journal
+        .insert_if_live(&payload, MODEL_ID, &super::super::hybrid::fake_vec("alpha"))
+        .unwrap();
+    journal.set_encoder(Arc::new(FakeEncoder));
+    assert_eq!(ids(&journal, "alpha")[0], once);
+}
+
+#[test]
+fn forget_deletes_vectors_before_the_next_query() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    let gone = note(&mut journal, "alpha alpha");
+    let kept = note(&mut journal, "alpha");
+    let gone_payload = payload_of(&journal, &gone);
+    let kept_payload = payload_of(&journal, &kept);
+    journal
+        .insert_if_live(
+            &gone_payload,
+            MODEL_ID,
+            &super::super::hybrid::fake_vec("alpha alpha"),
+        )
+        .unwrap();
+    journal
+        .insert_if_live(
+            &kept_payload,
+            MODEL_ID,
+            &super::super::hybrid::fake_vec("alpha"),
+        )
+        .unwrap();
+    journal.set_encoder(Arc::new(FakeEncoder));
+    assert_eq!(count(&journal, "embedding"), 2);
+    journal
+        .forget(
+            &Forget::Item {
+                workspace: workspace(),
+                observation_id: gone.clone(),
+            },
+            || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        integer(
+            journal
+                .db
+                .scalar(
+                    "SELECT count(*) FROM embedding WHERE payload_id=?1",
+                    &[Param::Text(&gone_payload)],
+                )
+                .unwrap()
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(count(&journal, "embedding"), 1);
+    let found = ids(&journal, "alpha");
+    assert!(!found.contains(&gone));
+    assert!(found.contains(&kept));
+}
+
+#[test]
+fn backfill_does_not_restore_a_forgotten_payload() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    note(&mut journal, "alpha");
+    drop(journal);
+    let directory = f.directory.clone();
+    let key = *f.key;
+    let encoder = FnEncoder::new(MODEL_ID, move |text: &str| {
+        let mut open = Journal::open(&directory, &key).unwrap();
+        open.forget(&Forget::All, || Ok(())).unwrap();
+        Ok(super::super::hybrid::fake_vec(text))
+    });
+    let stored = backfill(&f.directory, f.key.as_ref(), &encoder).unwrap();
+    assert_eq!(stored, 0);
+    let journal = f.reopen();
+    assert_eq!(count(&journal, "observations"), 0);
+    assert_eq!(count(&journal, "embedding"), 0);
+}
+
+#[test]
+fn backfill_is_idempotent() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    note(&mut journal, "alpha");
+    note(&mut journal, "beta");
+    drop(journal);
+    let encoder = FakeEncoder;
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &encoder).unwrap(), 2);
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &encoder).unwrap(), 0);
+    assert_eq!(count(&f.reopen(), "embedding"), 2);
+}
+
+#[test]
+fn commit_does_not_wait_for_the_encoder() {
+    let gate = Arc::new(Gate {
+        go: Mutex::new(false),
+        cv: Condvar::new(),
+    });
+    let f = Fixture::new();
+    let mut journal = f.create();
+    journal.set_encoder(gate.clone());
+    let started = Instant::now();
+    note(&mut journal, "alpha");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "commit waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(count(&journal, "embedding"), 0);
+    *gate.go.lock().unwrap() = true;
+    gate.cv.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count(&journal, "embedding") == 0 {
+        journal.poll_embeddings();
+        assert!(Instant::now() < deadline, "embedding did not land");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn install_model_rejects_a_bad_hash() {
+    let dir = std::env::temp_dir().join(format!("fatfish-model-{}", random_id().unwrap()));
+    fs::create_dir_all(dir.join("onnx")).unwrap();
+    fs::write(dir.join("tokenizer.json"), b"nope").unwrap();
+    fs::write(dir.join("onnx/model_quantized.onnx"), b"nope").unwrap();
+    fs::write(dir.join("onnx/model_quantized.onnx_data"), b"nope").unwrap();
+    let dest = dir.join("dest");
+    let err = install_model(&dest, &dir).unwrap_err();
+    assert!(err.contains("sha256"), "{err}");
+    assert!(!dest.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fake_search_timing() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    journal.set_encoder(Arc::new(FakeEncoder));
+    for n in 0..8 {
+        note(&mut journal, &format!("alpha item {n}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count(&journal, "embedding") < 8 {
+        journal.poll_embeddings();
+        assert!(Instant::now() < deadline, "embeddings did not land");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let hits = journal.search(&workspace(), "alpha", 10).unwrap();
+    eprintln!(
+        "fake hybrid search: {} us, {} hits",
+        started.elapsed().as_micros(),
+        hits.len()
+    );
+    assert_eq!(hits.len(), 8);
+}
+
+#[test]
+fn install_runtime_rejects_a_bad_hash() {
+    let dir = std::env::temp_dir().join(format!("fatfish-runtime-{}", random_id().unwrap()));
+    fs::create_dir_all(&dir).unwrap();
+    let foreign = if cfg!(target_os = "macos") {
+        "libonnxruntime.so"
+    } else {
+        "libonnxruntime.dylib"
+    };
+    let dest = dir.join("dest");
+    fs::write(dir.join(foreign), b"nope").unwrap();
+    let err = install_runtime(&dest, &dir.join(foreign)).unwrap_err();
+    assert!(err.contains("named"), "{err}");
+    let own = super::super::hybrid::runtime_file();
+    fs::write(dir.join(own), b"nope").unwrap();
+    let err = install_runtime(&dest, &dir.join(own)).unwrap_err();
+    assert!(err.contains("sha256"), "{err}");
+    assert!(!dest.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn real_model_smoke() {
+    let Some(dir) = std::env::var_os("FATFISH_MODEL_DIR").map(std::path::PathBuf::from) else {
+        eprintln!("real model smoke skipped: FATFISH_MODEL_DIR is unset");
+        return;
+    };
+    if !model_installed(&dir) || !embedding_runtime(&dir) {
+        eprintln!("real model smoke skipped: model or runtime missing");
+        return;
+    }
+    #[cfg(feature = "embed-ort")]
+    {
+        let encoder = super::super::gemma::load(&dir).unwrap();
+        let _ = encoder.embed_query("warmup").unwrap();
+        let started = Instant::now();
+        let vec = encoder.embed_query("alpha").unwrap();
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(vec.len(), 256);
+        eprintln!("real model smoke: dim {} in {ms:.2} ms", vec.len());
+    }
+}
+
+#[test]
+fn an_unrelated_query_misses_with_vectors_fused() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    let alpha = note(&mut journal, "alpha");
+    let payload = payload_of(&journal, &alpha);
+    journal
+        .insert_if_live(&payload, MODEL_ID, &super::super::hybrid::fake_vec("alpha"))
+        .unwrap();
+    journal.set_encoder(Arc::new(FakeEncoder));
+    assert_eq!(ids(&journal, "alpha"), [alpha]);
+    assert!(ids(&journal, "zzqxv").is_empty());
+}
+
+#[test]
+fn a_new_model_replaces_vectors_and_backfill_ends() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    note(&mut journal, "alpha");
+    drop(journal);
+    assert_eq!(
+        backfill(&f.directory, f.key.as_ref(), &FakeEncoder).unwrap(),
+        1
+    );
+    // A loop re-encodes the same row; fail instead of hanging.
+    let calls = std::sync::atomic::AtomicU32::new(0);
+    let next = FnEncoder::new("next-model", move |text: &str| {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 4 {
+            return Err("backfill re-encoded the same row".into());
+        }
+        Ok(super::super::hybrid::fake_vec(text))
+    });
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &next).unwrap(), 1);
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &next).unwrap(), 0);
+    let journal = f.reopen();
+    assert_eq!(count(&journal, "embedding"), 1);
+    assert_eq!(
+        journal
+            .db
+            .scalar("SELECT model_id FROM embedding", &[])
+            .unwrap(),
+        Cell::Text("next-model".into())
+    );
+}

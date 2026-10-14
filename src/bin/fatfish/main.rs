@@ -39,6 +39,8 @@ const VALUES: &[(&str, &str)] = &[
     ("--locator", "NAME"),
     ("--id", "ID"),
     ("--budget", "800"),
+    ("--install-model", "DIR"),
+    ("--install-runtime", "FILE"),
 ];
 
 /// Every option each command takes, besides `--home`, `--wait`, `--json`
@@ -52,6 +54,7 @@ fn options(command: &str) -> &'static [&'static str] {
         "show" => &["--id"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
+        "embed" => &["--backfill", "--install-model", "--install-runtime"],
         _ => &[],
     }
 }
@@ -260,6 +263,9 @@ impl Cli {
         if command == "feed-git" {
             return self.feed_git(wait);
         }
+        if command == "embed" {
+            return self.embed(wait);
+        }
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
         if command == "init" {
@@ -373,6 +379,48 @@ impl Cli {
                 Ok(0)
             }
         }
+    }
+
+    fn embed(&self, wait: Duration) -> Result<u8, Fail> {
+        let paths = self.paths.as_ref().expect("resolved");
+        let dest = fatfish_spikes::journal::model_dir(&paths.key);
+        if let Some(source) = self.args.one("--install-runtime") {
+            let runtime = fatfish_spikes::journal::runtime_dir(&paths.key);
+            match fatfish_spikes::journal::install_runtime(&runtime, Path::new(source)) {
+                Ok(()) => say("Runtime installed.\n")?,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return Ok(2);
+                }
+            }
+            if self.args.one("--install-model").is_none() {
+                return Ok(0);
+            }
+        }
+        if let Some(source) = self.args.one("--install-model") {
+            return match fatfish_spikes::journal::install_model(&dest, Path::new(source)) {
+                Ok(()) => {
+                    say("Model installed.\n")?;
+                    Ok(0)
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    Ok(2)
+                }
+            };
+        }
+        if !fatfish_spikes::journal::model_installed(&dest) {
+            eprintln!("embedding model is not installed; using bm25 only");
+            return Ok(0);
+        }
+        if !fatfish_spikes::journal::embedding_runtime(&dest) {
+            eprintln!("embedding runtime is not installed; using bm25 only");
+            return Ok(0);
+        }
+        let clock = Rc::new(MonotonicClock::default());
+        let stored = Engine::backfill(paths, clock, wait)?;
+        say(&format!("Embedded {stored} items.\n"))?;
+        Ok(0)
     }
 
     /// One line on stderr (two for a missing journal); the JSON error line on
