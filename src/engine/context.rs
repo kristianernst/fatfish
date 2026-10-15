@@ -37,7 +37,7 @@ pub(super) fn pack(
     let unique: Vec<_> = items
         .iter()
         .map(|item| (item, window(&collapse(item.text), terms, SNIPPET)))
-        .filter(|(item, snippet)| seen.insert((name(item.feeder), snippet.clone())))
+        .filter(|(item, snippet)| seen.insert((item.feeder.id(), snippet.clone())))
         .collect();
     let what = what(terms, since);
     if unique.is_empty() {
@@ -55,7 +55,7 @@ pub(super) fn pack(
             true => trailer(left, more).len() as isize + 1,
             false => 0,
         };
-        let prefix = format!("- [{} {}] ", name(item.feeder), reference(item));
+        let prefix = format!("- [{} {}] ", item.feeder.id(), reference(item));
         let line = format!("{prefix}{snippet}");
         if used + line.len() as isize + 1 + reserve <= limit {
             used += line.len() as isize + 1;
@@ -76,14 +76,6 @@ pub(super) fn pack(
         out.push(trailer(unique.len() - shown, more));
     }
     out.join("\n") + "\n"
-}
-
-fn name(feeder: Feeder) -> &'static str {
-    match feeder {
-        Feeder::Git => "git",
-        Feeder::Note => "note",
-        Feeder::Window => "window",
-    }
 }
 
 /// A commit's short sha, a note's ref cut to 24 bytes, else the item id's start.

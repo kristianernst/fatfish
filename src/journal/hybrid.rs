@@ -485,7 +485,7 @@ impl Journal {
                 && !filter
                     .feeders
                     .iter()
-                    .any(|feeder| feeder_name(*feeder) == row.feeder)
+                    .any(|feeder| feeder.id() == row.feeder)
             {
                 continue;
             }
@@ -822,14 +822,6 @@ fn unpack_vec(bytes: &[u8]) -> Option<Vec<f32>> {
 
 fn dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter().zip(right).map(|(a, b)| a * b).sum()
-}
-
-fn feeder_name(feeder: Feeder) -> &'static str {
-    match feeder {
-        Feeder::Git => "git",
-        Feeder::Note => "note",
-        Feeder::Window => "window",
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {

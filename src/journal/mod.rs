@@ -398,11 +398,7 @@ impl Journal {
     /// One coverage gap at the journal clock: the feeder failed, so nothing was stored.
     pub(crate) fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<(), String> {
         let now = canonical(&self.now())?;
-        let feeder = match feeder {
-            Feeder::Git => "git",
-            Feeder::Note => "note",
-            Feeder::Window => "window",
-        };
+        let feeder = feeder.id();
         let id = random_id()?;
         let insert = || {
             self.db.execute(

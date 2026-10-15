@@ -92,7 +92,7 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
             object(&[
                 ("gap_id", json!(gap.gap_id).to_string()),
                 ("since", at(Some(&gap.since))),
-                ("feeder", json!(gap.feeder.map(id)).to_string()),
+                ("feeder", json!(gap.feeder.map(Feeder::id)).to_string()),
                 ("reason", json!(gap.reason).to_string()),
             ]),
         ),
@@ -120,7 +120,7 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
                 State::Off => ("off", detail(s)),
             };
             let (last, failed) = (s.last_event_at.as_deref(), s.failed_at.as_deref());
-            source(id(s.feeder), label(s.feeder), state, detail, last, failed)
+            source(s.feeder.id(), label(s.feeder), state, detail, last, failed)
         })
         .collect();
     let captured = health.capture_enabled;
@@ -167,27 +167,23 @@ fn row(label: &str, meta: Option<(&str, Option<&str>)>, detail: Option<&str>) ->
     lines
 }
 
-fn id(feeder: Feeder) -> &'static str {
-    match feeder {
-        Feeder::Git => "git",
-        Feeder::Note => "note",
-        Feeder::Window => "window",
-    }
-}
-
 fn label(feeder: Feeder) -> &'static str {
     match feeder {
         Feeder::Git => "Git",
         Feeder::Note => "Notes",
         Feeder::Window => "Window captures",
+        Feeder::Shell => "Shell history",
+        Feeder::Transcript => "Agent transcripts",
     }
 }
 
-fn cli_name(feeder: Feeder) -> &'static str {
+pub(super) fn cli_name(feeder: Feeder) -> &'static str {
     match feeder {
         Feeder::Git => "git",
         Feeder::Note => "notes",
         Feeder::Window => "window",
+        Feeder::Shell => "shell",
+        Feeder::Transcript => "transcripts",
     }
 }
 
@@ -196,7 +192,9 @@ fn detail(source: &Source) -> Option<String> {
         return Some(format!("fatfish source enable {}", cli_name(source.feeder)));
     }
     match (source.feeder, source.locators) {
-        (Feeder::Note | Feeder::Window, _) => Some("This machine".into()),
+        (Feeder::Note | Feeder::Window | Feeder::Shell | Feeder::Transcript, _) => {
+            Some("This machine".into())
+        }
         (Feeder::Git, 0) => None,
         (Feeder::Git, 1) => Some("1 repo".into()),
         (Feeder::Git, n) => Some(format!("{n} repos")),
@@ -210,7 +208,7 @@ pub fn gap_since(gap: &Gap, generated_at: &str, offset: &dyn Fn(i64) -> UtcOffse
         .map_or_else(|| "-".into(), |at| rows::when(at, Some(at.date()) == today));
     let mut detail = format!("Gap since {when}");
     if let (Some(feeder), "adapter_unavailable") = (gap.feeder, gap.reason.as_str()) {
-        detail.push_str(&format!(", {} feeder failed", id(feeder)));
+        detail.push_str(&format!(", {} feeder failed", feeder.id()));
     }
     detail
 }

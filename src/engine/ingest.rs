@@ -1,6 +1,7 @@
 //! One ingest line (schema v1, BRA-188): `v`, `feeder`, `text`, and an
 //! optional `ref` and `locator`, at the top level or inside `item`, not both.
-//! A git line may also carry `captured` at the top level (BRA-238). A line
+//! A git, shell or transcript line may also carry `captured` at the top level
+//! (BRA-238): a backfilled item keeps the time it happened. A line
 //! with `gap: true` and only `v` and `feeder` records a coverage gap.
 
 use serde_json::{Map, Value};
@@ -72,16 +73,19 @@ impl Line {
         if line.get("v") != Some(&Value::from(1)) {
             return Err("unsupported_version".into());
         }
-        let feeder = match line.get("feeder").and_then(Value::as_str) {
-            Some("git") => Feeder::Git,
-            Some("note") => Feeder::Note,
-            Some("window") => Feeder::Window,
-            _ => return Err("unknown_feeder".into()),
+        let Some(feeder) = line
+            .get("feeder")
+            .and_then(Value::as_str)
+            .and_then(Feeder::parse)
+        else {
+            return Err("unknown_feeder".into());
         };
-        // RFC 3339 in UTC, as the contract writes times; only git lines carry one.
+        // RFC 3339 in UTC, as the contract writes times; notes and windows are stored now.
         let captured = match line.get("captured") {
             None => None,
-            Some(_) if feeder != Feeder::Git => return Err("unknown_field".into()),
+            Some(_) if matches!(feeder, Feeder::Note | Feeder::Window) => {
+                return Err("unknown_field".into());
+            }
             Some(Value::String(at)) => match OffsetDateTime::parse(at, &Rfc3339) {
                 Ok(at_utc) if at.ends_with('Z') && at.as_bytes()[10] == b'T' => Some(at_utc),
                 _ => {
@@ -172,17 +176,19 @@ fn gap_line(mut line: Map<String, Value>) -> Result<Ingested, Reject> {
     if line.get("v") != Some(&Value::from(1)) {
         return Err("unsupported_version".into());
     }
-    let feeder = match line.get("feeder").and_then(Value::as_str) {
-        Some("git") => Feeder::Git,
-        Some("note") => Feeder::Note,
-        Some("window") => Feeder::Window,
-        _ => return Err("unknown_feeder".into()),
-    };
-    Ok(Ingested::Gap(feeder))
+    // Shell and transcript feeders record no gaps.
+    match line
+        .get("feeder")
+        .and_then(Value::as_str)
+        .and_then(Feeder::parse)
+    {
+        Some(feeder @ (Feeder::Git | Feeder::Note | Feeder::Window)) => Ok(Ingested::Gap(feeder)),
+        _ => Err("unknown_feeder".into()),
+    }
 }
 
 /// The plan's secret gate: such a line is rejected, never redacted.
-fn looks_secret(text: &str) -> bool {
+pub fn looks_secret(text: &str) -> bool {
     let bytes = text.as_bytes();
     let after = |prefix: &'static str| {
         text.match_indices(prefix)

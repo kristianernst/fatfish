@@ -113,6 +113,33 @@ pub enum Feeder {
     Git,
     Note,
     Window,
+    Shell,
+    Transcript,
+}
+
+impl Feeder {
+    pub const ALL: [Self; 5] = [
+        Self::Git,
+        Self::Note,
+        Self::Window,
+        Self::Shell,
+        Self::Transcript,
+    ];
+
+    /// The stored id, as ingest lines and the journal name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::Note => "note",
+            Self::Window => "window",
+            Self::Shell => "shell",
+            Self::Transcript => "transcript",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|feeder| feeder.id() == id)
+    }
 }
 
 /// Text and images are separately authorized (INV-07).

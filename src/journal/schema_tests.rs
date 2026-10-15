@@ -490,7 +490,7 @@ fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
     for (field, bad) in [
         ("application", json!({"bundle_id": "b"})),
         ("source_token", json!("w1")),
-        ("agent", json!({"feeder": "shell"})),
+        ("agent", json!({"feeder": "mail"})),
         ("identity_method", json!("native_process_window")),
     ] {
         let mut wrong = value.clone();

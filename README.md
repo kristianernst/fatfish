@@ -99,6 +99,21 @@ fatfish feed-git hook status ~/src/widgets
 
 `scripts/feed-git.sh` feeds the current repo. It calls `fatfish feed-git`.
 
+### Feed shell history and agent transcripts
+
+Both are off until you enable them, and both keep the last 30 days. A re-run stores nothing new.
+
+```sh
+fatfish source enable shell
+fatfish feed-shell
+fatfish source enable transcripts
+fatfish feed-transcripts
+```
+
+`feed-shell` reads `$HISTFILE`, else `~/.zsh_history` and `~/.bash_history`, or the files you name. It skips commands that may hold a secret (a token, key, password or auth word, a `user:password@` URL, a mysql `-p` password) and ones like `ls` and `cd`, and says how many secrets it skipped. Don't rely on that filter alone: start a command with a space to keep it out of your history.
+
+`feed-transcripts` reads Claude Code's transcripts in `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`, or the folder you name) and stores only the prompts you typed, one item per prompt, under the project's folder name. Claude's replies, tool output and subagent turns are left out.
+
 ### The fatfish window (macOS)
 
 A menu-bar app shows your journal's health, sources and recent items, searches them, and adds notes. It runs the installed `~/.local/bin/fatfish` for everything, so install that first. It can't run `init` or `forget`, and it opens no network port. Build it with the Xcode command line tools and install it into `~/Applications`:
