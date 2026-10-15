@@ -8,6 +8,7 @@
 # shell-rc edits, and it never touches the key, the journal, or
 # ~/.config/fatfish / ~/.local/share/fatfish. Rerun it to upgrade. A build
 # that fails the version check leaves the installed binary as it was.
+# scripts/install-bin.sh does the install step.
 set -eu
 cd "$(dirname "$0")/.."
 die() {
@@ -73,105 +74,7 @@ fi
 
 echo "install: building fatfish (the first build takes a few minutes)" >&2
 cargo build --release --locked --bin fatfish
-built="${CARGO_TARGET_DIR:-target}/release/fatfish"
-[ -x "$built" ] || die "build finished but $built is missing"
-walker=""
 if [ "$os" = Linux ]; then
   cargo build --release --locked -p fatfish-walker
-  walker="${CARGO_TARGET_DIR:-target}/release/fatfish-walker"
-  [ -x "$walker" ] || die "build finished but $walker is missing"
 fi
-
-bindir="${FATFISH_BIN_DIR:-$HOME/.local/bin}"
-mkdir -p "$bindir"
-# Copy to a temp file in the same dir, check the copy, and only then rename
-# it over the old binary, so a build that fails the check never replaces a
-# working install. Never overwrite in place: macOS can SIGKILL a signed
-# Mach-O changed under it. The EXIT trap removes the temp file on any failure;
-# the INT/TERM trap makes dash run it on an interrupt too.
-keep="$bindir/fatfish left unchanged"
-tmp="$(mktemp "$bindir/.fatfish.XXXXXX")"
-trap 'rm -f "$tmp"' EXIT
-trap 'exit 130' INT TERM
-cp "$built" "$tmp" || die "copy failed; $keep"
-chmod 755 "$tmp" || die "copy failed; $keep"
-[ -s "$tmp" ] && [ -x "$tmp" ] || die "copy failed; $keep"
-
-# An empty --version is a broken build (the silent Mac binary): fail.
-# A build from before --version existed rejects it as usage (exit 64); for
-# that one case only, ask the version command instead.
-ask=--version
-status=0
-version="$("$tmp" --version 2>/dev/null)" || status=$?
-if [ "$status" -eq 64 ]; then
-  ask=version
-  status=0
-  version="$("$tmp" version)" || status=$?
-fi
-[ "$status" -eq 0 ] || die "the new build's $ask exited $status; $keep"
-[ -n "$version" ] || die "the new build's $ask printed nothing; $keep"
-# stdout is a pipe here, so the CLI answers in JSON (it has no flag to force
-# text). Rebuild its terminal line, "fatfish 0.1.0 (bae07250)", with sed.
-case "$version" in
-  *"{"*)
-    v="$(printf '%s\n' "$version" | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | sed -n 1p)"
-    sha="$(printf '%s\n' "$version" | sed -n 's/.*"git_sha": *"\([^"]\{1,8\}\)[^"]*".*/\1/p' | sed -n 1p)"
-    [ -n "$v" ] || die "the new build's $ask printed JSON with no version; $keep"
-    if [ -n "$sha" ]; then
-      version="fatfish $v ($sha)"
-    else
-      version="fatfish $v"
-    fi
-    ;;
-esac
-mv -f "$tmp" "$bindir/fatfish" || die "could not rename $tmp; $keep"
-echo "Installed $bindir/fatfish: $version"
-
-# fatfish capture-window runs the fatfish-walker beside it. Same temp file,
-# check and rename as above.
-if [ -n "$walker" ]; then
-  keep="$bindir/fatfish-walker left unchanged"
-  tmp="$(mktemp "$bindir/.fatfish-walker.XXXXXX")"
-  cp "$walker" "$tmp" && chmod 755 "$tmp" || die "copy failed; $keep"
-  "$tmp" --help >/dev/null 2>&1 || die "the new fatfish-walker --help failed; $keep"
-  mv -f "$tmp" "$bindir/fatfish-walker" || die "could not rename $tmp; $keep"
-  echo "Installed $bindir/fatfish-walker"
-fi
-
-# PATH hint, only when no PATH entry is the install dir. Compare without
-# trailing slashes and with symlinks resolved (pwd -P), so ~/.local/bin/ or a
-# symlink to it counts as on PATH.
-canon() {
-  c="$1"
-  while :; do
-    case "$c" in
-      / | "") break ;;
-      */) c="${c%/}" ;;
-      *) break ;;
-    esac
-  done
-  if [ -d "$c" ]; then
-    r="$(CDPATH='' cd "$c" 2>/dev/null && pwd -P)" && c="$r"
-  fi
-  printf '%s\n' "$c"
-}
-want="$(canon "$bindir")"
-onpath=no
-oldifs="$IFS"
-IFS=:
-set -f
-for p in $PATH; do
-  [ -n "$p" ] && [ "$(canon "$p")" = "$want" ] && onpath=yes && break
-done
-set +f
-IFS="$oldifs"
-if [ "$onpath" = no ]; then
-  [ -n "${FATFISH_BIN_DIR:-}" ] && show="$bindir" || show='$HOME/.local/bin'
-  if [ "$os" = Darwin ]; then
-    where="~/.zshrc (zsh is the macOS default) or your shell's rc file (~/.bash_profile, ~/.profile)"
-  else
-    where="~/.profile or your shell's rc file (~/.bashrc, ~/.zshrc)"
-  fi
-  echo "$bindir is not on your PATH. Add this line to $where, then open a new terminal:"
-  echo "  export PATH=\"$show:\$PATH\""
-fi
+exec sh scripts/install-bin.sh "${CARGO_TARGET_DIR:-target}/release"
