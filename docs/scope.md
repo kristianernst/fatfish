@@ -6,7 +6,7 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
 
 - Keeps one journal per machine, encrypted with a key that `fatfish init` creates. Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.
 - Stores three kinds of item, each only when you or an agent asks:
-  - Git commits: `fatfish source enable git`, then `fatfish feed-git <repo>` (or `sh <fatfish clone>/scripts/feed-git.sh` inside a repo) for the last 30 days. Run it again to add new ones. Ingest is refused until git is enabled.
+  - Git commits: `fatfish source enable git`, then `fatfish feed-git <repo>` (or `sh <fatfish clone>/scripts/feed-git.sh` inside a repo) for the last 30 days. Run it again to add new ones. `fatfish feed-git hook install --global` feeds every repo on each commit, through git's global `core.hooksPath`. Ingest is refused until git is enabled.
   - Notes: `fatfish source enable notes`, then `fatfish ingest --feeder note --text "..."`, from you or from an agent. Ingest is refused until that source is enabled.
   - Window captures (macOS): the fatfish menu bar app stores the front window's title and text, up to 30 KB, when you press Control-Option-Command-F or choose Capture front window. Browsers, terminals, editors, document, chat and agent apps, Mail, Finder and Figma each have their own rule for what is kept. Password fields are skipped.
   - Window captures (Linux): `fatfish source enable window`, then `fatfish capture-window` stores the window in front, on X11 or Wayland. It is off until then. `fatfish source pause window` pauses it and `fatfish source disable window` turns it off. Nothing is stored while it is off or paused. Browsers, terminals, editors, document, chat and mail apps get the same per-app rules as on macOS, found by their Flatpak or desktop-file id or X11 class; file managers read like a page. A terminal stores its title only. On Wayland the window in front is the one AT-SPI marks active; if it has no accessibility tree, nothing is stored, and `--grab` is X11 only, so bind `capture-window` to a desktop shortcut. The walker is a separate program and does not turn accessibility on.
@@ -18,7 +18,7 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
 ## What it doesn't do yet
 
 - No background or continuous capture. Nothing is recorded unless you or an agent asks.
-- Git commits aren't fed automatically. You run `feed-git.sh` in each repo.
+- Git commits are fed automatically only after `fatfish feed-git hook install --global`, or a per-repo hook. A repo with its own `core.hooksPath` needs `fatfish feed-git <repo>`.
 - No other sources: no shell history, agent transcripts, editor extension or browser extension.
 - No Linux menu bar app. Linux capture is the `capture-window` command only, one window at a time.
 - The per-app capture rules are checked on synthetic accessibility trees, not yet on real dumps from each app.

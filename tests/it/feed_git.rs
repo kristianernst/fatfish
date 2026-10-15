@@ -1077,3 +1077,110 @@ fn feed_git_hook_respects_core_hooks_path() {
             .contains("fatfish-feed-git-hook")
     );
 }
+
+#[test]
+fn feed_git_global_hook_feeds_every_repo_and_keeps_its_own_hooks() {
+    let dir = Dir::new("hook-global");
+    let config = dir.0.join("gitconfig");
+    fs::write(&config, "").unwrap();
+    let run = |program: &str, cwd: &Path, args: &[&str]| {
+        dir.command(program, cwd)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let hook = |action: &str| {
+        let out = run("fatfish", &dir.0, &["feed-git", "hook", action, "--global"]);
+        assert!(out.status.success(), "{out:?}");
+        stdout_text(&out)
+    };
+    dir.start();
+    assert_eq!(hook("status"), "absent\n");
+    assert_eq!(hook("install"), "installed\n");
+    assert_eq!(hook("install"), "installed\n");
+    assert_eq!(hook("status"), "installed\n");
+    let hooks = dir.0.join("home/git-hooks");
+    let set = run("git", &dir.0, &["config", "--global", "core.hooksPath"]);
+    assert_eq!(stdout_text(&set).trim(), hooks.to_str().unwrap());
+
+    // A repo with its own pre-commit and post-commit, and one with none.
+    let repo = dir.repo();
+    let other = dir.0.join("other-repo");
+    fs::create_dir(&other).unwrap();
+    for r in [&repo, &other] {
+        assert!(run("git", r, &["init", "-q"]).status.success());
+    }
+    let own = |name: &str, body: &str| {
+        let path = repo.join(".git/hooks").join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    own("pre-commit", "touch \"$(git rev-parse --git-dir)/pre-ran\"");
+    own(
+        "post-commit",
+        "touch \"$(git rev-parse --git-dir)/post-ran\"",
+    );
+    let commit = |r: &Path, message: &str| {
+        run(
+            "git",
+            r,
+            &[
+                "-c",
+                "user.name=Synthetic",
+                "-c",
+                "user.email=synthetic@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        )
+    };
+    assert!(commit(&repo, "Global hook commit").status.success());
+    assert!(commit(&other, "Other repo commit").status.success());
+    assert!(repo.join(".git/pre-ran").exists());
+    assert!(repo.join(".git/post-ran").exists());
+    let fed = |text: &str| {
+        let recent = run("fatfish", &dir.0, &["recent", "--feeder", "git"]);
+        String::from_utf8_lossy(&recent.stdout).contains(text)
+    };
+    assert!(
+        poll(|| fed("Global hook commit") && fed("Other repo commit")),
+        "commits never fed"
+    );
+
+    // The repo's own failing pre-commit still blocks the commit.
+    own("pre-commit", "exit 1");
+    assert!(!commit(&repo, "Blocked commit").status.success());
+
+    assert_eq!(hook("uninstall"), "removed\n");
+    assert!(!hooks.exists());
+    let unset = run("git", &dir.0, &["config", "--global", "core.hooksPath"]);
+    assert!(!unset.status.success(), "{unset:?}");
+    assert_eq!(hook("uninstall"), "absent\n");
+
+    // Someone else's global hooksPath is left in place.
+    assert!(
+        run(
+            "git",
+            &dir.0,
+            &["config", "--global", "core.hooksPath", "/elsewhere"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(hook("status"), "foreign\n");
+    let refused = run(
+        "fatfish",
+        &dir.0,
+        &["feed-git", "hook", "install", "--global"],
+    );
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("/elsewhere"));
+    assert_eq!(hook("uninstall"), "foreign\n");
+    let kept = run("git", &dir.0, &["config", "--global", "core.hooksPath"]);
+    assert_eq!(stdout_text(&kept), "/elsewhere\n");
+}
