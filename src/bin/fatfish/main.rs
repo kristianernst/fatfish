@@ -1130,12 +1130,18 @@ fn quoted(title: &str) -> String {
     }
 }
 
-/// C0/C1 controls, plus the bidi overrides and marks that can spoof a title.
+/// C0/C1 controls, plus bidi marks and the line and paragraph separators.
 fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+            '\u{061C}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
         )
 }
 
@@ -1429,6 +1435,9 @@ mod tests {
         assert_eq!(sentence, "Captured “safe txt.exe” from Firefox.");
         let marks = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}ok";
         assert_eq!(quoted(marks), "           ok");
+        assert_eq!(quoted("\u{061C}ok"), " ok");
+        assert_eq!(quoted("\u{2028}ok"), " ok");
+        assert_eq!(quoted("\u{2029}ok"), " ok");
     }
 
     #[test]
