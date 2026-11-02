@@ -4,14 +4,46 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
-## 2026-10-14: shell history and Claude Code prompts
+## 2026-11-02: global git hook, Linux capture notification, window design fixes
 
-- Two new opt-in sources. `fatfish source enable shell` then `fatfish feed-shell` stores the last 30 days of zsh or bash commands, skipping ones that may hold a secret. `fatfish source enable transcripts` then `fatfish feed-transcripts` stores the prompts typed to Claude Code, one item per prompt. Ingest lines for both may carry `captured`.
+- `fatfish feed-git hook install --global` feeds every commit in every repo through git's global `core.hooksPath`, forwarding to each repo's own hooks. A repo's first commit after install stores its last 30 days. `hook status --global` and `hook uninstall --global` check and undo it (#252).
+- Linux `fatfish capture-window` posts a desktop notification when stdout is not a terminal, as from a desktop shortcut: captured, nothing captured, or window capture off. The window title is not in it; cards are transient and low urgency. Without a notification service, output and exit codes are unchanged (FAT-7, #260).
+- Window design fixes: selected timeline rows use the soft control fill with the focus ring only for keyboard focus, keyboard hints are gone from rows, search and the palette, the timeline is a centered 720 px column, and the empty state shows the fish (FAT-7, #261).
+- The rekey tests no longer depend on today's date; `sh scripts/check.sh` had started failing on main once the wall clock passed mid-October 2026 (FAT-2, #259, #260).
+- Dependencies: sha2, libc, tokenizers 0.23.2 and ort 2.0.0-rc.13 in one lockfile update (FAT-2, #262, superseding #254, #255, #256, #258); serde_json 1.0.154 (#253); Swatinem/rust-cache 2.9.3 (#257).
 
-## 2026-10-13: consent upgrade is loud
+## 2026-10-15: prebuilt release, Wayland capture, background embedding, timeline redesign
 
+- Prebuilt release: on Linux x86_64 (glibc 2.30 or newer) or an Apple silicon Mac, `curl -fsSL https://github.com/kristianernst/fatfish/releases/latest/download/install-release.sh | sh` installs `fatfish`, plus `fatfish-walker` on Linux and `fatfish.app` on macOS, after a sha256 check. Building from a clone still works (#250).
+- `fatfish capture-window` works on Wayland: the walker reads the one window AT-SPI marks active, and stores nothing when none or several are (#249).
+- With the embedding model and runtime installed, `ingest`, `capture` and `feed-git` start `fatfish embed --backfill` in the background. With no model installed nothing is spawned (#244).
+- CLI: `fatfish help [command]` prints the `--help` screen; `ingest` and `capture` with a terminal on stdin exit 64 with a hint instead of waiting (#248).
+- Window redesign (BRA-282): app type scale, row heights, background and switch tokens (#235); one full-width timeline of 15-minute buckets with a "Capturing · N sources" pill (#236); a full-screen bucket page with Copy context, and the Space preview (#237).
+
+## 2026-10-14: Linux window capture, hybrid search, shell history and Claude Code prompts
+
+- Linux window capture: `fatfish-walker` reads the focused X11 window's AT-SPI tree and `fatfish capture-window` stores it through the same lens as the Mac. Consent is `fatfish source enable window` (BRA-281, #233). `scripts/install.sh` installs the walker beside fatfish on Linux (#246). Linux app ids get the Mac's per-app rules (#247). Chromium's U+FFFC marks are dropped (#245).
+- Hybrid search, journal format 5: an `embedding` table inside the encrypted journal, and search and context fuse bm25 with cosine by RRF. The EmbeddingGemma model and ONNX Runtime are optional, installed by hand with `fatfish embed --install-model` and `--install-runtime`; fatfish never downloads them (BRA-276c, #234).
+- Two new opt-in sources. `fatfish source enable shell` then `fatfish feed-shell` stores the last 30 days of zsh or bash commands, skipping ones that may hold a secret. `fatfish source enable transcripts` then `fatfish feed-transcripts` stores the prompts typed to Claude Code, one item per prompt. Ingest lines for both may carry `captured` (#251).
+- Dependencies: serde_json 1.0.152, zeroize 1.9.1, jsonschema 0.58.6, libc 0.2.190, cc 1.8.0 (#238–#242).
+
+## 2026-10-13: git feeder, search ranking, per-app captures, consent upgrade is loud
+
+- `fatfish feed-git` stores the last 30 days of commits from one or more repos, from any directory, deduped by sha. `fatfish feed-git hook install` adds an opt-in post-commit hook; feed-git never installs one by itself (BRA-275, #227).
+- Search and context rank by bm25, then newest (BRA-276, #230; design note #228). A term matches words that start with it, and no hits is exit 1 with a hint on stderr (BRA-276b, #232).
+- Per-app window captures: browsers, terminals, editors, documents, chat and mail each have their own rule; a native window design; the fish as app icon and menu bar mark; and stable code signing so the Accessibility grant survives rebuilds (#225).
+- Docs and status truth: a new README header and `docs/scope.md`; `fatfish status` lists only sources that are configured (BRA-278, #226).
 - An existing journal with items and no consent row stays off. `fatfish status` lists those sources as off and names `fatfish source enable` for each one. Opening the journal does not enable them.
-- `Capture is off until you connect a source` shows only when nothing is consented.
+- `Capture is off until you connect a source` shows only when nothing is consented (BRA-277, #231).
+
+## 2026-10-11: agent plugin, the fatfish window, window captures
+
+- The fatfish agent skill ships as a Claude Code and Codex plugin (`plugins/fatfish`), replacing the pasted agent snippet (#217).
+- Read commands work when the journal directory is read-only, as in agent sandboxes (#218).
+- The fatfish window: a macOS menu bar app showing journal health, sources, recent items, search and adding a note, through the installed CLI (#219).
+- Window captures: Control-Option-Command-F or the menu's Capture front window stores the front window's title and text as a `window` item, plus the timeline and context view (#220, #221). `fatfish capture` reads the accessibility tree like a page, per app (#222). `fatfish show --id` prints one item in full (#223).
+- The window redesigned: columns that scroll on their own, a small search field, and a ⌘K palette (#224).
+- Tests: raw-key journal fixtures and one integration test binary (#215, #216).
 
 ## 2026-10-09: SPACE source rows match the CLI
 
