@@ -655,10 +655,17 @@ impl Cli {
             let _ = std::io::stderr().write_all(&out.stderr);
         }
         if !out.status.success() {
-            if no_window_in_front(&out.stderr) {
+            let code = out.status.code();
+            if no_window_in_front(code) {
                 notice("Nothing captured", "No window in front");
             }
-            return Ok(out.status.code().unwrap_or(1).try_into().unwrap_or(1));
+            // The walker's no-window exit is 2. This process uses 2 for engine errors.
+            let code = match code {
+                Some(2) => 1,
+                Some(code) => u8::try_from(code).unwrap_or(1),
+                None => 1,
+            };
+            return Ok(code);
         }
         // Again before ingest, so a pause during the walk stores nothing.
         if let Some(line) = journal_window(&open()?)? {
@@ -716,10 +723,28 @@ impl Cli {
                 Err(reject) => self.report(&[Status::Rejected(reject)]),
             };
         }
+        let spoken = match self.json {
+            true => None,
+            false => window.as_ref().ok().and_then(|w| {
+                window_title(&w.text).map(|title| captured_sentence(&w.locator, title))
+            }),
+        };
+        if !self.json
+            && window
+                .as_ref()
+                .is_ok_and(|w| window_title(&w.text).is_none())
+        {
+            say("Nothing captured. The window has no text.")?;
+            return Ok(1);
+        }
         let status = match window.and_then(Window::line) {
             Ok(line) => open()?.store(&line)?,
             Err(reject) => Status::Rejected(reject),
         };
+        if let (false, Status::Ok(_), Some(line)) = (self.json, &status, spoken) {
+            say(&line)?;
+            return Ok(0);
+        }
         self.report(&[status])
     }
 
@@ -1054,16 +1079,29 @@ fn notice(summary: &str, body: &str) {
 }
 
 fn notice_hold(line: &str) {
-    if line == copy::source_line("window", false) {
+    if off_notice(line) {
         notice("Window capture is off", "Turn it on in fatfish sources");
     }
 }
 
-fn no_window_in_front(stderr: &[u8]) -> bool {
-    matches!(
-        String::from_utf8_lossy(stderr).trim(),
-        "No focused window." | "No window in front has accessibility. Nothing was read."
-    )
+fn off_notice(line: &str) -> bool {
+    line == copy::source_line("window", false)
+}
+
+fn no_window_in_front(code: Option<i32>) -> bool {
+    code == Some(2)
+}
+
+/// First non-empty line of a window's text, which is what the terminal sentence quotes.
+fn window_title(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn captured_sentence(locator: &str, title: &str) -> String {
+    match locator.is_empty() {
+        true => format!("Captured “{title}”."),
+        false => format!("Captured “{title}” from {locator}."),
+    }
 }
 
 /// The app name only. The window title stays in the journal.
@@ -1270,11 +1308,50 @@ mod tests {
             ""
         );
         assert_eq!(body("not json"), "");
-        assert!(no_window_in_front(b"No focused window.\n"));
-        assert!(no_window_in_front(
-            b"No window in front has accessibility. Nothing was read.\n"
-        ));
-        assert!(!no_window_in_front(b"No display on this machine.\n"));
+        let focused = fatfish_walker::exit_for(fatfish_walker::NO_FOCUSED_WINDOW);
+        let unread = fatfish_walker::exit_for(fatfish_walker::NO_WINDOW_ACCESSIBILITY);
+        assert_eq!(focused, 2);
+        assert_eq!(unread, 2);
+        assert!(no_window_in_front(Some(focused)));
+        assert!(no_window_in_front(Some(unread)));
+        assert!(!no_window_in_front(Some(fatfish_walker::exit_for(
+            "No display on this machine."
+        ))));
+        assert_eq!(fatfish_walker::exit_for("Unknown option: --nope"), 64);
+        let firefox =
+            Window::parse(br#"{"v":1,"app":"Firefox","nodes":[{"title":"Release notes"}]}"#)
+                .unwrap();
+        let title = window_title(&firefox.text).unwrap();
+        assert_eq!(title, "Release notes");
+        assert_eq!(
+            captured_sentence(&firefox.locator, title),
+            "Captured “Release notes” from Firefox."
+        );
+        assert_eq!(
+            captured_sentence("", "Release notes"),
+            "Captured “Release notes”."
+        );
+        assert!(window_title("").is_none());
+        assert!(window_title("\n  \n").is_none());
+    }
+
+    #[test]
+    fn the_window_off_line_is_the_off_notice() {
+        let off = copy::source_line("window", false);
+        assert_eq!(
+            off,
+            "Window capture is off. Run fatfish source enable window."
+        );
+        assert!(off_notice(&off));
+        assert!(!off_notice(&copy::source_line("window", true)));
+        assert_eq!(
+            copy::source_line("window", true),
+            "Window capture is paused. Run fatfish source resume window."
+        );
+        for feeder in ["note", "git", "shell", "transcript"] {
+            assert!(!off_notice(&copy::source_line(feeder, false)));
+            assert!(!off_notice(&copy::source_line(feeder, true)));
+        }
     }
 
     #[test]
@@ -1286,8 +1363,8 @@ mod tests {
         let clock = Rc::new(ManualClock::new(0));
         Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
         let mut engine = Engine::open(&paths, clock, Duration::ZERO).unwrap();
-        let off = "window is off. Run fatfish source enable window";
-        let paused = "window is paused. Run fatfish source resume window";
+        let off = "Window capture is off. Run fatfish source enable window.";
+        let paused = "Window capture is paused. Run fatfish source resume window.";
         let hold = |engine: &Engine| match journal_window(engine) {
             Ok(line) => line,
             Err(_) => panic!("journal read failed"),

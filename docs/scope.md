@@ -24,7 +24,7 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
 - No background or continuous capture. Nothing is recorded unless you or an agent asks.
 - Git commits are fed automatically only after `fatfish feed-git hook install --global`, or a per-repo hook. A repo with its own `core.hooksPath` needs `fatfish feed-git <repo>`. Shell history and transcripts aren't fed automatically: you run `feed-shell` and `feed-transcripts`.
 - No other sources: no fish history, no transcripts from agents other than Claude Code, no editor extension or browser extension.
-- No Linux menu bar app or window. Linux capture is the `capture-window` command only, one window at a time.
+- No Linux menu bar app or window. Linux capture is the `capture-window` command only, one window at a time. Later: `fatfish open` serves the same page in the default browser.
 - The per-app capture rules are checked on synthetic accessibility trees, not yet on real dumps from each app.
 - No sync between machines, no sharing and no MCP server. No model ships with fatfish or is downloaded by it; the embedding model is optional and installed by hand.
 

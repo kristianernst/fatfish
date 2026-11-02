@@ -630,6 +630,7 @@ name = "fatfish-spikes"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "fatfish-walker",
  "hmac",
  "jsonschema",
  "libc",

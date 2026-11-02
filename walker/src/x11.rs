@@ -28,7 +28,7 @@ pub fn focus() -> Result<Focus, String> {
     let (conn, root) = display()?;
     let window = cardinal(&conn, root, atom(&conn, b"_NET_ACTIVE_WINDOW")?).unwrap_or(0);
     if window == 0 {
-        return Err("No focused window.".into());
+        return Err(fatfish_walker::NO_FOCUSED_WINDOW.into());
     }
     let (instance, class) = wm_class(&conn, window);
     let title = text(&conn, window, b"_NET_WM_NAME");

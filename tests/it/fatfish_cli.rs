@@ -1358,6 +1358,53 @@ fn capture_stores_a_browser_page_only() {
     );
 }
 
+/// A terminal hears one sentence. JSON stays the machine status. Empty text is not stored.
+#[test]
+fn capture_on_a_terminal_names_the_window() {
+    let home = Home::new("capture-tty");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let tree = r#"{"v":1,"app":"Firefox","nodes":[{"title":"Release notes"}]}"#;
+    let tty = home.run(&["capture"], tree, true);
+    assert_eq!(
+        (tty.code, tty.out.as_str(), tty.err.as_str()),
+        (0, "Captured “Release notes” from Firefox.\n", "")
+    );
+    let recent = || {
+        home.run(&["recent", "--feeder", "window"], "", false)
+            .json()
+    };
+    assert_eq!(recent().len(), 1);
+    assert_eq!(recent()[0]["locator"].as_str(), Some("Firefox"));
+    let empty = r#"{"v":1,"app":"Firefox","nodes":[]}"#;
+    let none = home.run(&["capture"], empty, true);
+    assert_eq!(
+        (none.code, none.out.as_str(), none.err.as_str()),
+        (1, "Nothing captured. The window has no text.\n", "")
+    );
+    let empty_json = home.run(&["capture"], empty, false);
+    assert_eq!(empty_json.json()[0]["code"].as_str(), Some("empty_text"));
+    assert_eq!(recent().len(), 1);
+    let bare = home.run(
+        &["capture"],
+        r#"{"v":1,"app":"","nodes":[{"title":"Release notes"}]}"#,
+        true,
+    );
+    assert_eq!(
+        (bare.code, bare.out.as_str()),
+        (0, "Captured “Release notes”.\n")
+    );
+    assert!(recent().iter().any(|hit| hit["locator"].is_null()));
+    let piped = home.run(
+        &["capture"],
+        r#"{"v":1,"app":"Firefox","nodes":[{"title":"Other notes"}]}"#,
+        false,
+    );
+    assert_eq!(
+        (piped.code, piped.json()[0]["status"].as_str()),
+        (0, Some("ok"))
+    );
+}
+
 /// capture reads an editor's open file as code under its file and project; the file tree
 /// stays out. A dry run on a terminal prints the app, a blank line, then the text.
 #[test]
@@ -1395,7 +1442,10 @@ fn capture_window_stays_off_until_the_source_is_on() {
     let off = run_gate(&["capture-window"]);
     assert_eq!(off.code, 1, "{off:?}");
     assert_eq!(off.out, "");
-    assert_eq!(off.err, "window is off. Run fatfish source enable window\n");
+    assert_eq!(
+        off.err,
+        "Window capture is off. Run fatfish source enable window.\n"
+    );
     assert_eq!(home.raw(&["source", "enable", "window"], "", false).code, 0);
     assert_eq!(home.raw(&["source", "pause", "window"], "", false).code, 0);
     let paused = run_gate(&["capture-window", "--dry-run", "--json"]);
@@ -1403,7 +1453,7 @@ fn capture_window_stays_off_until_the_source_is_on() {
     assert_eq!(paused.out, "");
     assert_eq!(
         paused.err,
-        "window is paused. Run fatfish source resume window\n"
+        "Window capture is paused. Run fatfish source resume window.\n"
     );
     assert_eq!(
         home.raw(&["source", "disable", "window"], "", false).code,
@@ -1414,7 +1464,7 @@ fn capture_window_stays_off_until_the_source_is_on() {
     assert_eq!(disabled.out, "");
     assert_eq!(
         disabled.err,
-        "window is off. Run fatfish source enable window\n"
+        "Window capture is off. Run fatfish source enable window.\n"
     );
     assert_eq!(home.run(&["recent"], "", false).out, "");
 }
@@ -1439,7 +1489,10 @@ fn capture_window_without_a_notification_daemon_keeps_stdout_and_exit() {
     let off = run(command, "", false);
     assert_eq!(off.code, 1, "{off:?}");
     assert_eq!(off.out, "");
-    assert_eq!(off.err, "window is off. Run fatfish source enable window\n");
+    assert_eq!(
+        off.err,
+        "Window capture is off. Run fatfish source enable window.\n"
+    );
 }
 
 /// A session bus with no `org.freedesktop.Notifications` owner, and a peer
@@ -1533,7 +1586,10 @@ mod capture_window_bus {
         let off = run(off_command(&home, &bus.address), "", false);
         assert_eq!(off.code, 1, "{off:?}");
         assert_eq!(off.out, "");
-        assert_eq!(off.err, "window is off. Run fatfish source enable window\n");
+        assert_eq!(
+            off.err,
+            "Window capture is off. Run fatfish source enable window.\n"
+        );
     }
 
     #[test]
@@ -1595,7 +1651,10 @@ mod capture_window_bus {
         );
         assert_eq!(status.code(), Some(1), "{err}");
         assert_eq!(out, "");
-        assert_eq!(err, "window is off. Run fatfish source enable window\n");
+        assert_eq!(
+            err,
+            "Window capture is off. Run fatfish source enable window.\n"
+        );
     }
 }
 

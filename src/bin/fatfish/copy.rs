@@ -53,6 +53,12 @@ pub fn error(code: &str) -> &'static str {
 
 /// TTY line when a source is off or paused. `feeder` is the stored id (`note`, not `notes`).
 pub fn source_line(feeder: &str, paused: bool) -> String {
+    if feeder == "window" {
+        return match paused {
+            true => "Window capture is paused. Run fatfish source resume window.".into(),
+            false => "Window capture is off. Run fatfish source enable window.".into(),
+        };
+    }
     let name = match feeder {
         "note" => "notes",
         "transcript" => "transcripts",
