@@ -1419,6 +1419,29 @@ fn capture_window_stays_off_until_the_source_is_on() {
     assert_eq!(home.run(&["recent"], "", false).out, "");
 }
 
+/// A desktop shortcut has nowhere to print. With no notification daemon, the
+/// off path still exits 1 and writes the same line it wrote before.
+#[test]
+fn capture_window_without_a_notification_daemon_keeps_stdout_and_exit() {
+    let home = Home::new("capture-window-notify");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let mut command = home.command();
+    command
+        .arg("--home")
+        .arg(home.0.join("h"))
+        .arg("capture-window")
+        .env_remove("DISPLAY")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", home.0.join("no-bus").display()),
+        )
+        .env("XDG_RUNTIME_DIR", &home.0);
+    let off = run(command, "", false);
+    assert_eq!(off.code, 1, "{off:?}");
+    assert_eq!(off.out, "");
+    assert_eq!(off.err, "window is off. Run fatfish source enable window\n");
+}
+
 /// `fatfish init` on an intact journal with no rows due leaves the directory byte-identical.
 #[test]
 fn init_on_an_intact_journal_changes_nothing() {

@@ -3,6 +3,8 @@
 //! Help screens are CLI copy v1.14 (BRA-248). Text on a terminal, JSON when piped or with `--json`.
 
 mod copy;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod feed;
 mod feed_git;
 mod help;
@@ -639,6 +641,7 @@ impl Cli {
         // Off or paused: do not start a walk.
         if let Some(line) = journal_window(&open()?)? {
             eprintln!("{line}");
+            notice_hold(&line);
             return Ok(1);
         }
         let mut cmd = walker_cmd();
@@ -652,14 +655,22 @@ impl Cli {
             let _ = std::io::stderr().write_all(&out.stderr);
         }
         if !out.status.success() {
+            if no_window_in_front(&out.stderr) {
+                notice("Nothing captured", "No window in front");
+            }
             return Ok(out.status.code().unwrap_or(1).try_into().unwrap_or(1));
         }
         // Again before ingest, so a pause during the walk stores nothing.
         if let Some(line) = journal_window(&open()?)? {
             eprintln!("{line}");
+            notice_hold(&line);
             return Ok(1);
         }
-        self.store_window(&out.stdout, open)
+        let code = self.store_window(&out.stdout, open)?;
+        if code == 0 && !self.args.has("--dry-run") {
+            notice("Captured", &captured_body(&out.stdout));
+        }
+        Ok(code)
     }
 
     /// One window capture from the app's accessibility tree on stdin (`engine::Window`).
@@ -1030,6 +1041,69 @@ fn context(
     Ok((out, status::exit(&health)))
 }
 
+/// A desktop shortcut has no terminal, so stdout never reaches anyone.
+/// The notification is extra: it does not replace the line or the exit.
+fn notice(summary: &str, body: &str) {
+    if std::io::stdout().is_terminal() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    desktop::notify(summary, body);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (summary, body);
+}
+
+fn notice_hold(line: &str) {
+    if line == copy::source_line("window", false) {
+        notice("Window capture is off", "Turn it on in fatfish sources");
+    }
+}
+
+fn no_window_in_front(stderr: &[u8]) -> bool {
+    matches!(
+        String::from_utf8_lossy(stderr).trim(),
+        "No focused window." | "No window in front has accessibility. Nothing was read."
+    )
+}
+
+/// "Release notes — Firefox": the window title, then the app, without repeating it.
+fn captured_body(raw: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return String::new();
+    };
+    let app = flat(value.get("app").and_then(|v| v.as_str()).unwrap_or(""));
+    let title = flat(
+        value
+            .pointer("/nodes/0/title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
+    if title.is_empty() {
+        return app;
+    }
+    if app.is_empty() || title == app {
+        return title;
+    }
+    let bare = [" — ", " – ", " - "]
+        .iter()
+        .find_map(|sep| {
+            title
+                .strip_suffix(&format!("{sep}{app}"))
+                .map(str::trim)
+                .filter(|bare| !bare.is_empty())
+        })
+        .unwrap_or(&title);
+    if bare == app {
+        app
+    } else {
+        format!("{bare} — {app}")
+    }
+}
+
+fn flat(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn journal_window(engine: &Engine) -> Result<Option<String>, Fail> {
     Ok(match engine.source_hold(Feeder::Window)? {
         None => None,
@@ -1204,6 +1278,29 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn captured_notice_names_the_window_and_the_app() {
+        let body = |raw: &str| captured_body(raw.as_bytes());
+        assert_eq!(
+            body(r#"{"v":1,"app":"Firefox","nodes":[{"title":"Release notes"}]}"#),
+            "Release notes — Firefox"
+        );
+        assert_eq!(
+            body(r#"{"app":"Firefox","nodes":[{"title":"Release notes — Firefox"}]}"#),
+            "Release notes — Firefox"
+        );
+        assert_eq!(
+            body(r#"{"app":"Firefox","nodes":[{"title":"Release notes - Firefox"}]}"#),
+            "Release notes — Firefox"
+        );
+        assert_eq!(body(r#"{"app":"Firefox","nodes":[]}"#), "Firefox");
+        assert!(no_window_in_front(b"No focused window.\n"));
+        assert!(no_window_in_front(
+            b"No window in front has accessibility. Nothing was read.\n"
+        ));
+        assert!(!no_window_in_front(b"No display on this machine.\n"));
+    }
 
     #[test]
     fn journal_window_is_closed_unless_the_source_is_on() {
