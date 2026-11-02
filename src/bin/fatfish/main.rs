@@ -50,7 +50,7 @@ const VALUES: &[(&str, &str)] = &[
 fn options(command: &str) -> &'static [&'static str] {
     match command {
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
-        "feed-git" => &["--chain"],
+        "feed-git" => &["--chain", "--global"],
         "capture" => &["--dry-run"],
         "capture-window" => &["--dry-run", "--grab"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],

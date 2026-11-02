@@ -105,6 +105,14 @@ fatfish feed-git hook status ~/src/widgets
 
 `status` prints `installed`, `absent`, or `foreign`. If the repo already has a post-commit hook, install leaves it alone. `fatfish feed-git hook install --chain ~/src/widgets` runs that hook, then fatfish. The fatfish hook runs in the background, logs errors, and does not fail the commit. `uninstall` removes only the fatfish hook. A `core.hooksPath` setting is honored.
 
+To feed every repo on this machine without setting each one up:
+
+```sh
+fatfish feed-git hook install --global
+```
+
+It sets git's global `core.hooksPath` to fatfish's hooks, which run each repo's own hooks first and then feed the commit. A repo's first commit after install stores its last 30 days. A repo that sets its own `core.hooksPath` (husky, for example) is skipped. If a global `core.hooksPath` is already set, install leaves it alone. `fatfish feed-git hook uninstall --global` unsets it. Nothing is stored until git is enabled.
+
 `scripts/feed-git.sh` feeds the current repo. It calls `fatfish feed-git`.
 
 ### Feed shell history and agent transcripts

@@ -6,7 +6,7 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
 
 - Keeps one journal per machine, encrypted with a key that `fatfish init` creates. Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.
 - Stores five kinds of item, each only when you or an agent asks:
-  - Git commits: `fatfish source enable git`, then `fatfish feed-git <repo>` (or `sh <fatfish clone>/scripts/feed-git.sh` inside a repo) for the last 30 days. Run it again to add new ones. Ingest is refused until git is enabled.
+  - Git commits: `fatfish source enable git`, then `fatfish feed-git <repo>` (or `sh <fatfish clone>/scripts/feed-git.sh` inside a repo) for the last 30 days. Run it again to add new ones. `fatfish feed-git hook install --global` feeds every repo on each commit, through git's global `core.hooksPath`. Ingest is refused until git is enabled.
   - Shell commands: `fatfish source enable shell`, then `fatfish feed-shell` for the last 30 days of zsh or bash history. Commands that may hold a secret are skipped, and so are ones like `ls` and `cd`.
   - Prompts typed to Claude Code: `fatfish source enable transcripts`, then `fatfish feed-transcripts` for the last 30 days of `~/.claude/projects`. Only the prompts are kept: not Claude's replies, tool output or subagent turns.
   - Notes: `fatfish source enable notes`, then `fatfish ingest --feeder note --text "..."`, from you or from an agent. Ingest is refused until that source is enabled.
@@ -20,7 +20,7 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
 ## What it doesn't do yet
 
 - No background or continuous capture. Nothing is recorded unless you or an agent asks.
-- Git commits aren't fed automatically. You run `feed-git.sh` in each repo. Shell history and transcripts aren't either: you run `feed-shell` and `feed-transcripts`.
+- Git commits are fed automatically only after `fatfish feed-git hook install --global`, or a per-repo hook. A repo with its own `core.hooksPath` needs `fatfish feed-git <repo>`. Shell history and transcripts aren't fed automatically: you run `feed-shell` and `feed-transcripts`.
 - No other sources: no fish history, no transcripts from agents other than Claude Code, no editor extension or browser extension.
 - No Linux menu bar app. Linux capture is the `capture-window` command only, one window at a time.
 - The per-app capture rules are checked on synthetic accessibility trees, not yet on real dumps from each app.

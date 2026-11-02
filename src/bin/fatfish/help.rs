@@ -194,6 +194,7 @@ Usage: fatfish feed-git <repo>...
        <repo>
        fatfish feed-git hook uninstall <repo>
        fatfish feed-git hook status <repo>
+       fatfish feed-git hook install --global
 
 Store commits from the last 30 days for each
 repo. Oldest first, merges skipped. A re-run
@@ -223,9 +224,19 @@ commit. uninstall removes only the fatfish
 hook. status prints installed, absent or
 foreign. core.hooksPath is honored.
 
+hook install --global feeds every repo: it
+sets git's global core.hooksPath to fatfish's
+hooks, which run each repo's own hooks first.
+A repo's first commit stores its last 30 days.
+A repo that sets its own core.hooksPath is
+skipped. A global core.hooksPath that is not
+fatfish's is left in place. uninstall --global
+unsets it.
+
 Options
   --chain   With hook install, keep the existing
             hook and run it before fatfish
+  --global  With hook, every repo on this machine
   --json    Print JSON on a terminal too
 
 Example

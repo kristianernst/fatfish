@@ -1,4 +1,5 @@
-//! `fatfish feed-git`: the last 30 days of commits, and an opt-in post-commit hook.
+//! `fatfish feed-git`: the last 30 days of commits, and an opt-in post-commit hook,
+//! for one repo or, with `--global`, every repo through git's global `core.hooksPath`.
 //!
 //! A re-run stores nothing new because the journal dedupes on the commit sha
 //! (`ref`). That is the resume cursor: an interrupted run sends the window
@@ -38,6 +39,43 @@ fi
 mkdir -p "$(dirname "$log")" 2>/dev/null || true
 fatfish feed-git "$repo" </dev/null >>"$log" 2>&1 &
 exit "$status"
+"#;
+
+/// Every hook git runs from `core.hooksPath` (githooks(5)). The global dir
+/// forwards each one to the repo's own `hooks/`, which that setting hides.
+const HOOK_NAMES: &[&str] = &[
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+];
+
+// `--git-common-dir`, not `--git-path hooks`: the latter resolves to the global dir.
+const REPO_HOOK: &str = r#"own=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks/$(basename "$0")
 "#;
 
 struct GitOut {
@@ -185,6 +223,42 @@ fn hook_script(chained: bool) -> String {
     script
 }
 
+fn global_hook_script(name: &str) -> String {
+    let mut script = format!("#!/bin/sh\n# {MARKER}\n{REPO_HOOK}");
+    if name != "post-commit" {
+        script.push_str("[ -x \"$own\" ] && exec \"$own\" \"$@\"\nexit 0\n");
+        return script;
+    }
+    script.push_str(
+        "trap '' HUP\nstatus=0\nif [ -x \"$own\" ]; then\n  \"$own\" \"$@\" || status=$?\nfi\n",
+    );
+    script.push_str(HOOK_TAIL);
+    script
+}
+
+fn write_global_hooks(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    for name in HOOK_NAMES {
+        let path = dir.join(name);
+        fs::write(&path, global_hook_script(name))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// The global `core.hooksPath`, or `None` when it is unset.
+fn global_hooks_path() -> Result<Option<PathBuf>, u8> {
+    let out = run_git(
+        Path::new("."),
+        &["config", "--global", "--get", "core.hooksPath"],
+    );
+    match out.code {
+        0 => Ok(Some(PathBuf::from(text_line(&out.stdout)))),
+        1 => Ok(None),
+        code => Err(code),
+    }
+}
+
 fn classify(path: &Path) -> std::io::Result<HookKind> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HookKind::Absent),
@@ -240,9 +314,10 @@ impl Cli {
         if words.first().is_some_and(|word| word == "hook") {
             return self.hook(&words[1..]);
         }
-        if self.args.has("--chain") {
+        if self.args.has("--chain") || self.args.has("--global") {
             return Err(Fail::Usage(
-                "--chain is only for feed-git hook install. See fatfish feed-git --help".into(),
+                "--chain and --global are only for feed-git hook. See fatfish feed-git --help"
+                    .into(),
             ));
         }
         if words.is_empty() {
@@ -265,6 +340,25 @@ impl Cli {
 
     fn hook(&self, words: &[String]) -> Result<u8, Fail> {
         let chain = self.args.has("--chain");
+        if self.args.has("--global") {
+            if chain {
+                return Err(Fail::Usage(
+                    "--chain is not for --global: each repo's own hook runs first. \
+                     See fatfish feed-git --help"
+                        .into(),
+                ));
+            }
+            return match words {
+                [action] if action == "install" => self.global_install(),
+                [action] if action == "uninstall" => self.global_uninstall(),
+                [action] if action == "status" => self.global_status(),
+                _ => Err(Fail::Usage(
+                    "feed-git hook --global needs install, uninstall or status, and no repo. \
+                     See fatfish feed-git --help"
+                        .into(),
+                )),
+            };
+        }
         let usage = "feed-git hook needs install, uninstall or status, and one repo. \
                      See fatfish feed-git --help";
         let (action, repo) = match words {
@@ -489,6 +583,78 @@ impl Cli {
             Ok(HookKind::Absent) => "absent",
             Ok(HookKind::Ours) => "installed",
             Ok(HookKind::Foreign) => "foreign",
+        };
+        super::say(word)?;
+        Ok(0)
+    }
+
+    fn global_dir(&self) -> PathBuf {
+        let paths = self.paths.as_ref().expect("feed-git paths");
+        paths.journal.with_file_name("git-hooks")
+    }
+
+    fn global_install(&self) -> Result<u8, Fail> {
+        let dir = self.global_dir();
+        match global_hooks_path() {
+            Err(code) => return Ok(code),
+            Ok(Some(set)) if set != dir => {
+                eprintln!(
+                    "core.hooksPath is already set globally to {}. Left it in place.",
+                    set.display()
+                );
+                return Ok(1);
+            }
+            Ok(_) => {}
+        }
+        if let Err(error) = write_global_hooks(&dir) {
+            return hook_io(error);
+        }
+        let set = run_git(
+            Path::new("."),
+            &[
+                "config",
+                "--global",
+                "core.hooksPath",
+                &dir.to_string_lossy(),
+            ],
+        );
+        if set.code != 0 {
+            return Ok(set.code);
+        }
+        super::say("installed")?;
+        Ok(0)
+    }
+
+    fn global_uninstall(&self) -> Result<u8, Fail> {
+        let dir = self.global_dir();
+        let word = match global_hooks_path() {
+            Err(code) => return Ok(code),
+            Ok(None) => "absent",
+            Ok(Some(set)) if set != dir => "foreign",
+            Ok(Some(_)) => {
+                let unset = run_git(
+                    Path::new("."),
+                    &["config", "--global", "--unset", "core.hooksPath"],
+                );
+                if unset.code != 0 {
+                    return Ok(unset.code);
+                }
+                if let Err(error) = fs::remove_dir_all(&dir) {
+                    return hook_io(error);
+                }
+                "removed"
+            }
+        };
+        super::say(word)?;
+        Ok(0)
+    }
+
+    fn global_status(&self) -> Result<u8, Fail> {
+        let word = match global_hooks_path() {
+            Err(code) => return Ok(code),
+            Ok(None) => "absent",
+            Ok(Some(set)) if set == self.global_dir() => "installed",
+            Ok(Some(_)) => "foreign",
         };
         super::say(word)?;
         Ok(0)
