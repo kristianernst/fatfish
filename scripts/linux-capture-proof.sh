@@ -161,12 +161,12 @@ fail() {
 # Off or paused: the CLI refuses before it starts the walker.
 off="$("$ff" capture-window --home "$tmp/ff" 2>"$tmp/off.err" || true)"
 [ -z "$off" ] || fail "consent off wrote stdout"
-grep -qx 'window is off. Run fatfish source enable window' "$tmp/off.err" || fail "consent off message"
+grep -qx 'Window capture is off. Run fatfish source enable window.' "$tmp/off.err" || fail "consent off message"
 "$ff" source enable window --home "$tmp/ff" >/dev/null
 "$ff" source pause window --home "$tmp/ff" >/dev/null
 DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-such-bus" \
   "$ff" capture-window --home "$tmp/ff" >/dev/null 2>"$tmp/paused.err" || true
-grep -qx 'window is paused. Run fatfish source resume window' "$tmp/paused.err" || fail "paused message"
+grep -qx 'Window capture is paused. Run fatfish source resume window.' "$tmp/paused.err" || fail "paused message"
 "$ff" source resume window --home "$tmp/ff" >/dev/null
 DBUS_SESSION_BUS_ADDRESS="tcp:host=127.0.0.1,port=9" \
   "$wl" >/dev/null 2>"$tmp/tcp.err" || true
@@ -273,7 +273,7 @@ done
 "$ff" source pause window --home "$tmp/ff" >/dev/null
 : >"$tmp/stall.done"
 wait "$pause_pid" || true
-grep -qx 'window is paused. Run fatfish source resume window' "$tmp/pause.err" || fail "pause during walk"
+grep -qx 'Window capture is paused. Run fatfish source resume window.' "$tmp/pause.err" || fail "pause during walk"
 [ ! -s "$tmp/pause.out" ] || fail "pause during walk wrote a capture"
 after="$("$ff" recent --json --home "$tmp/ff" | wc -l)"
 [ "$before" = "$after" ] || fail "pause during walk stored an item"
@@ -376,7 +376,7 @@ while kill -0 "$grab_pid" 2>/dev/null; do
   sleep 0.2
 done
 wait "$grab_pid" || true
-grep -qx 'window is off. Run fatfish source enable window' "$tmp/grab.err" || {
+grep -qx 'Window capture is off. Run fatfish source enable window.' "$tmp/grab.err" || {
   cat "$tmp/grab.err" >&2 || true
   fail "hotkey with consent off"
 }

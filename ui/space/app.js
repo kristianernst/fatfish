@@ -81,7 +81,7 @@ function rangeLabel(range) {
     return `${hhmm(new Date(range.start))}–${hhmm(new Date(range.start + RANGE_MS))}`;
 }
 
-// One section per day under a sticky label; a range after an idle hour or more sits apart.
+// One section per day under a sticky label; a range after five buckets (75 minutes) or more sits apart.
 function timeline(all) {
     const el = node("div", "tl");
     let key = "", group, newer;
@@ -204,38 +204,39 @@ function pillButton(cls, glyph, text, run) {
     return b;
 }
 
-// The range's header: its sources and count, the slots either side, then every item as a card.
+// The range's header: quiet steps beside the time, sources and count, then every item as a card.
 function bucket(range) {
     const { el: icons, names } = cluster(range);
-    const step = d => {
-        const b = pillButton("bk-step", d < 0 ? "chevron-left" : "", hhmm(new Date(range.start + d * RANGE_MS)), () => openRange(range.start + d * RANGE_MS));
-        if (d > 0) b.append(img("chevron"));
-        b.ariaLabel = d < 0 ? "Previous 15 minutes" : "Next 15 minutes";
-        b.disabled = d > 0 && range.start + RANGE_MS > Date.now();
+    const step = (dir, glyph) => {
+        const b = button("bk-step");
+        b.append(img(glyph));
+        b.ariaLabel = dir < 0 ? "Previous 15 minutes" : "Next 15 minutes";
+        b.disabled = dir > 0 && range.start + RANGE_MS > Date.now();
+        b.addEventListener("click", () => openRange(range.start + dir * RANGE_MS));
         return b;
     };
     const head = wrap(node("header", "bk-head"),
         node("p", "bk-day", day(range.start).filter(Boolean).join(" · ")),
-        node("h1", "bk-title", rangeLabel(range)),
-        wrap(node("div", "bk-meta"), icons, node("span", "", `${names.join(", ")} · ${count(range.items.length)} · 15-minute bucket`),
-            wrap(node("span", "bk-steps"), step(-1), step(1))),
-        ...(range.items.length ? [pillButton("", "copy", "Copy context", b => copy(b, contextText(range)))] : []));
+        wrap(node("div", "bk-title-row"), node("h1", "bk-title", rangeLabel(range)), step(-1, "chevron-left-muted"), step(1, "chevron-muted")),
+        wrap(node("div", "bk-meta"), icons, node("span", "bk-sources", `${names.join(", ")} · ${count(range.items.length)}`),
+            ...(range.items.length ? [pillButton("", "copy", "Copy context", b => copy(b, contextText(range)))] : [])));
     return [head, ...(range.items.length ? range.items.map(detail) : [node("p", "bk-none", "Nothing was captured in these 15 minutes.")])];
 }
 
-// Space: a small card under the row with the first three items and the two ways on.
+// Space: a card under the title with the first three items and the two ways on.
 function previewCard(range) {
-    const { el: icons, names } = cluster(range);
+    const { names } = cluster(range);
     const items = range.items.slice(0, 3).map(item => wrap(node("div", "pv-item"), icon(item),
         wrap(node("span", "pv-text"), node("span", "pv-title", lines(item)[0] || KINDS[item.feeder]),
             node("span", "pv-line", (lines(item)[1] || `${appName(item)} · ${hhmm(new Date(item.at))}`).replace(/^\[image: (.*)\]$/, "$1")))));
     const more = range.items.length - 3;
     const el = wrap(node("div", "panel pv"),
-        wrap(node("header", "pv-head"), icons, wrap(node("span", "pv-text"), node("span", "pv-range", rangeLabel(range)),
+        wrap(node("header", "pv-head"), wrap(node("span", "pv-text"), node("span", "pv-range", rangeLabel(range)),
             node("span", "pv-line", `${names.join(", ")} · ${count(range.items.length)}`))),
-        wrap(node("div", "pv-items"), ...items, ...(more > 0 ? [node("p", "pv-more", `+${more} more`)] : [])),
-        wrap(node("footer", "pv-foot"), pillButton("", "copy", "Copy context", b => copy(b, contextText(range))),
-            pillButton("is-primary", "", "Open full", () => openRange(range.start))));
+        ...items,
+        wrap(node("footer", "pv-foot"), node("span", "pv-more", more > 0 ? `${more} more` : ""),
+            pillButton("", "copy", "Copy context", b => copy(b, contextText(range))),
+            pillButton("is-primary", "", "Open", () => openRange(range.start))));
     el.setAttribute("role", "dialog");
     el.setAttribute("aria-label", `Preview of ${rangeLabel(range)}`);
     return el;
@@ -363,10 +364,12 @@ function draw() {
     if (shown && row) {
         // The card hangs under its row, or over it when the row is low in the window.
         const card = previewCard(shown), r = row.getBoundingClientRect();
+        const title = row.querySelector(".tl-title");
+        const x = (title || row).getBoundingClientRect().left;
         row.classList.add("is-focus");
         frame.append(card);
         const below = r.bottom + 6 + card.offsetHeight <= innerHeight;
-        Object.assign(card.style, { left: `${Math.max(8, Math.min(r.left + 140, innerWidth - card.offsetWidth - 8))}px`,
+        Object.assign(card.style, { left: `${Math.max(8, Math.min(x, innerWidth - card.offsetWidth - 8))}px`,
             top: `${below ? r.bottom + 6 : r.top - 6 - card.offsetHeight}px` });
     }
 }

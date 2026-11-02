@@ -46,6 +46,11 @@ zbus = { version = "=5.19.0", default-features = false, features = ["async-io", 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 openssl-sys = { version = "=0.9.117", features = ["vendored"] }
 
+# Tests only, so a copy edit in the walker cannot drop the capture-window notice.
+# The fatfish binary does not link this crate.
+[dev-dependencies]
+fatfish-walker = { path = "walker" }
+
 [build-dependencies]
 cc = "=1.8.0"
 sha2 = "=0.11.1"
