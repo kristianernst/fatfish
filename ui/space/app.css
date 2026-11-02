@@ -409,7 +409,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 }
 
 .tl-suffix {
-    color: var(--color-text-secondary);
+    color: var(--color-text-tertiary);
 }
 
 .tl-range:is(:focus, .is-focus) .tl-suffix {
@@ -451,8 +451,8 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     gap: 6px;
     height: 28px;
     padding: 0 var(--space-3);
-    border: 1px solid var(--color-border-default);
-    border-radius: var(--radius-pill);
+    border: 0;
+    border-radius: var(--radius-md);
     background: transparent;
     color: var(--color-text-secondary);
     font: inherit;
@@ -460,15 +460,10 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     cursor: default;
 }
 
-.tl-chip:hover {
+.tl-chip:hover,
+.tl-chip.is-on {
     background: var(--color-bg-panel);
     color: var(--color-text-primary);
-}
-
-.tl-chip.is-on {
-    border-color: var(--color-text-primary);
-    background: var(--color-text-primary);
-    color: var(--color-text-inverse);
 }
 
 .tl-chip:focus-visible {
@@ -477,7 +472,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 }
 
 .tl-chip-n {
-    font-size: var(--type-caption-size);
+    color: var(--color-text-tertiary);
     font-variant-numeric: tabular-nums;
 }
 
@@ -691,12 +686,52 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     font-size: var(--type-caption-size);
 }
 
+.bk-title-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    width: 100%;
+}
+
 .bk-title {
+    flex: 1 1 auto;
+    min-width: 0;
     margin: 0;
     font-size: var(--type-page-size);
     font-weight: 600;
     line-height: var(--type-page-leading);
     font-variant-numeric: tabular-nums;
+}
+
+.bk-step {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-md);
+    background: transparent;
+}
+
+.bk-step img {
+    width: 16px;
+    height: 16px;
+}
+
+.bk-step:hover:not(:disabled) {
+    background: var(--color-bg-panel);
+}
+
+.bk-step:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--color-accent-control);
+}
+
+.bk-step:disabled {
+    opacity: 0.4;
 }
 
 .bk-meta {
@@ -708,9 +743,14 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     font-size: var(--type-caption-size);
 }
 
-.bk-steps {
-    display: flex;
-    gap: var(--space-2);
+.bk-sources {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.bk-meta .app-button {
     margin-left: auto;
 }
 
@@ -719,14 +759,10 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     margin-bottom: var(--space-3);
     padding: var(--space-4);
     border: 1px solid var(--color-border-subtle);
-    border-radius: var(--space-4);
+    border-radius: var(--radius-2xl);
     background: var(--color-bg-panel);
     font-size: var(--type-ui-size);
     scroll-margin-top: var(--space-3);
-}
-
-.cx-item:hover {
-    border-color: var(--color-border-strong);
 }
 
 /* Hover actions: hidden until the card is hovered or holds focus. */
@@ -777,7 +813,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     margin: var(--space-3) 0 0;
     padding: var(--space-3);
     overflow-x: auto;
-    border-radius: var(--space-2);
+    border-radius: var(--radius-lg);
     background: var(--color-bg-elevated);
     color: var(--color-text-secondary);
     font: var(--type-mono-size) / var(--type-mono-leading) "Geist Mono", var(--mono);
@@ -794,7 +830,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     flex: none;
     width: 92px;
     height: 58px;
-    border-radius: var(--space-2);
+    border-radius: var(--radius-lg);
     background: linear-gradient(var(--color-border-default) 0 0) 10px 10px / 60% 6px no-repeat,
         linear-gradient(var(--color-border-default) 0 0) 10px 24px / 40% 4px no-repeat,
         linear-gradient(var(--color-border-default) 0 0) 10px 34px / 50% 4px no-repeat, var(--color-bg-elevated);
@@ -805,9 +841,9 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 28px;
+    height: 32px;
     padding: 0 var(--space-3);
-    border: 1px solid var(--color-border-default);
+    border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-pill);
     background: var(--color-bg-panel);
     color: var(--color-text-primary);
@@ -831,41 +867,46 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     opacity: 0.6;
 }
 
-.app-button.is-primary {
-    border-color: var(--color-text-primary);
-    background: var(--color-text-primary);
+.app-button.is-primary,
+.app-button.is-primary:hover {
+    border-color: transparent;
+    background: var(--color-accent-control);
     color: var(--color-text-inverse);
 }
 
-/* The Space preview: a small floating card under (or over) its row. */
+/* The Space preview: a card under the row's title, at most 420px wide. */
 .pv {
     position: fixed;
     z-index: 5;
     box-sizing: border-box;
     width: 420px;
     max-width: calc(100vw - 16px);
-    gap: 0;
-    padding: 0;
-    border-color: var(--color-border-default);
+    gap: var(--space-4);
+    padding: var(--space-4);
+    border-color: transparent;
+    border-radius: var(--radius-2xl);
     background: var(--color-bg-panel);
-    box-shadow: 0 16px 48px var(--color-bg-overlay);
+    /* Shadow/Menu: 1px ring and a 16/48 drop, black at 45%. */
+    box-shadow: 0 0 0 1px rgb(0 0 0 / 45%), 0 16px 48px rgb(0 0 0 / 45%);
 }
 
 .pv-head,
-.pv-item,
 .pv-foot {
     display: flex;
     align-items: center;
-    gap: var(--space-3);
-    padding: var(--space-3) var(--space-4);
+    gap: var(--space-2);
+    padding: 0;
 }
 
 .pv-head {
-    border-bottom: 1px solid var(--color-border-default);
+    align-items: flex-start;
 }
 
-.pv-items {
-    padding: var(--space-1) 0;
+.pv-item {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: 0;
 }
 
 .pv-text {
@@ -877,7 +918,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 .pv-range,
 .pv-title {
     font-size: var(--type-ui-size);
-    font-weight: 600;
+    font-weight: 500;
     line-height: var(--type-ui-leading);
 }
 
@@ -901,13 +942,19 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 
 .pv-more {
     margin: 0;
-    padding: 0 var(--space-4) var(--space-2);
 }
 
-.pv-foot {
-    justify-content: flex-end;
-    gap: var(--space-2);
-    border-top: 1px solid var(--color-border-default);
+.pv-more:empty {
+    display: none;
+}
+
+.pv-foot .app-button:first-of-type {
+    margin-left: auto;
+}
+
+/* On a panel card the secondary fill matches the card, so the edge has to show. */
+.pv .app-button:not(.is-primary) {
+    border-color: var(--color-border-default);
 }
 
 .cx-meta {
