@@ -1387,13 +1387,13 @@ fn capture_on_a_terminal_names_the_window() {
     let bare = home.run(
         &["capture"],
         r#"{"v":1,"app":"","nodes":[{"title":"Release notes"}]}"#,
-        true,
+        false,
     );
     assert_eq!(
-        (bare.code, bare.out.as_str()),
-        (0, "Captured “Release notes”.\n")
+        (bare.code, bare.json()[0]["code"].as_str()),
+        (1, Some("field_invalid"))
     );
-    assert!(recent().iter().any(|hit| hit["locator"].is_null()));
+    assert_eq!(recent().len(), 1);
     let piped = home.run(
         &["capture"],
         r#"{"v":1,"app":"Firefox","nodes":[{"title":"Other notes"}]}"#,

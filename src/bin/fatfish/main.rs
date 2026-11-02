@@ -659,9 +659,9 @@ impl Cli {
             if no_window_in_front(code) {
                 notice("Nothing captured", "No window in front");
             }
-            // The walker's no-window exit is 2. This process uses 2 for engine errors.
+            // This process uses 2 for engine errors, so the walker's code is not forwarded.
             let code = match code {
-                Some(2) => 1,
+                Some(WALKER_NO_WINDOW) => 1,
                 Some(code) => u8::try_from(code).unwrap_or(1),
                 None => 1,
             };
@@ -1088,8 +1088,11 @@ fn off_notice(line: &str) -> bool {
     line == copy::source_line("window", false)
 }
 
+/// The walker's exit when nothing is in front.
+const WALKER_NO_WINDOW: i32 = 2;
+
 fn no_window_in_front(code: Option<i32>) -> bool {
-    code == Some(2)
+    code == Some(WALKER_NO_WINDOW)
 }
 
 /// First non-empty line of a window's text, which is what the terminal sentence quotes.
@@ -1098,9 +1101,26 @@ fn window_title(text: &str) -> Option<&str> {
 }
 
 fn captured_sentence(locator: &str, title: &str) -> String {
+    let title = quoted(title);
     match locator.is_empty() {
         true => format!("Captured “{title}”."),
         false => format!("Captured “{title}” from {locator}."),
+    }
+}
+
+/// The quoted line: controls become spaces, and a line past 80 chars ends in "...".
+fn quoted(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    match clean.chars().count() > 80 {
+        true => {
+            let mut cut: String = clean.chars().take(77).collect();
+            cut.push_str("...");
+            cut
+        }
+        false => clean,
     }
 }
 
@@ -1308,10 +1328,11 @@ mod tests {
             ""
         );
         assert_eq!(body("not json"), "");
+        assert_eq!(WALKER_NO_WINDOW, fatfish_walker::EXIT_NO_WINDOW);
         let focused = fatfish_walker::exit_for(fatfish_walker::NO_FOCUSED_WINDOW);
         let unread = fatfish_walker::exit_for(fatfish_walker::NO_WINDOW_ACCESSIBILITY);
-        assert_eq!(focused, 2);
-        assert_eq!(unread, 2);
+        assert_eq!(focused, WALKER_NO_WINDOW);
+        assert_eq!(unread, WALKER_NO_WINDOW);
         assert!(no_window_in_front(Some(focused)));
         assert!(no_window_in_front(Some(unread)));
         assert!(!no_window_in_front(Some(fatfish_walker::exit_for(
@@ -1333,6 +1354,32 @@ mod tests {
         );
         assert!(window_title("").is_none());
         assert!(window_title("\n  \n").is_none());
+    }
+
+    #[test]
+    fn a_quoted_title_drops_controls_and_stays_within_80_chars() {
+        let title = "\u{1b}]0;pwn\u{7}Release \u{1b}[31mnotes";
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "app": "Firefox",
+            "nodes": [{"title": title}],
+        }))
+        .unwrap();
+        let window = Window::parse(&raw).unwrap();
+        let line = window_title(&window.text).unwrap();
+        let sentence = captured_sentence(&window.locator, line);
+        assert!(sentence.chars().all(|c| !c.is_control()));
+        assert_eq!(
+            sentence,
+            "Captured “ ]0;pwn Release  [31mnotes” from Firefox."
+        );
+        let long = "æ".repeat(81);
+        let cut = quoted(&long);
+        assert_eq!(cut.chars().count(), 80);
+        assert!(cut.ends_with("..."));
+        assert_eq!(cut.chars().filter(|c| *c == 'æ').count(), 77);
+        assert_eq!(quoted(&"æ".repeat(80)).chars().count(), 80);
+        assert!(!quoted(&"æ".repeat(80)).contains("..."));
     }
 
     #[test]

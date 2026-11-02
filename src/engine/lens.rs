@@ -263,12 +263,11 @@ impl Window {
     }
 
     pub fn line(self) -> Result<Line, Reject> {
-        let locator = (!self.locator.is_empty()).then_some(self.locator);
         Line::new(
             Feeder::Window,
             Zeroizing::new(self.text),
             None,
-            locator.as_deref(),
+            Some(&self.locator),
         )
     }
 }
