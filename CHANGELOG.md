@@ -7,6 +7,7 @@ No generator. Only record what shipped.
 ## 2026-11-02: global git hook, Linux capture notification, window design fixes
 
 - `fatfish feed-git hook install --global` feeds every commit in every repo through git's global `core.hooksPath`, forwarding to each repo's own hooks. A repo's first commit after install stores its last 30 days. `hook status --global` and `hook uninstall --global` check and undo it (#252).
+- The global hook no longer loops when a repo's `.git/hooks` links to fatfish's hooks or holds a copy of them: a forwarder skips a repo hook that is itself or lives in its dir, and `FATFISH_HOOK_FORWARDED` stops a chain that comes back. Repo hooks keep their exit codes. Install warns while git is off, and `fatfish status` shows the hook while it is installed (FAT-4).
 - Linux `fatfish capture-window` posts a desktop notification when stdout is not a terminal, as from a desktop shortcut: captured, nothing captured, or window capture off. The window title is not in it; cards are transient and low urgency. Without a notification service, output and exit codes are unchanged (FAT-7, #260).
 - Window design fixes: selected timeline rows use the soft control fill with the focus ring only for keyboard focus, keyboard hints are gone from rows, search and the palette, the timeline is a centered 720 px column, and the empty state shows the fish (FAT-7, #261).
 - The rekey tests no longer depend on today's date; `sh scripts/check.sh` had started failing on main once the wall clock passed mid-October 2026 (FAT-2, #259, #260).

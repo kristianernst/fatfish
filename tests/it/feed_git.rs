@@ -1184,3 +1184,197 @@ fn feed_git_global_hook_feeds_every_repo_and_keeps_its_own_hooks() {
     let kept = run("git", &dir.0, &["config", "--global", "core.hooksPath"]);
     assert_eq!(stdout_text(&kept), "/elsewhere\n");
 }
+
+/// Runs `command` in its own process group, killing the group after `limit`: a hook
+/// that loops must fail the test, not hang it or leave a shell behind.
+fn within(mut command: Command, limit: Duration) -> Option<std::process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: kill(2) on the child's own process group; no memory is shared.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn feed_git_global_hook_does_not_loop_on_itself_and_keeps_exit_codes() {
+    let dir = Dir::new("hook-loop");
+    let config = dir.0.join("gitconfig");
+    fs::write(&config, "").unwrap();
+    let cmd = |program: &str, cwd: &Path, args: &[&str]| {
+        let mut command = dir.command(program, cwd);
+        command.env("GIT_CONFIG_GLOBAL", &config).args(args);
+        command
+    };
+    let limit = Duration::from_secs(10);
+    let git = |r: &Path, args: &[&str]| {
+        let mut all = vec![
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.invalid",
+        ];
+        all.extend(args);
+        within(cmd("git", r, &all), limit)
+            .unwrap_or_else(|| panic!("git {args:?} in {} hung", r.display()))
+            .code()
+    };
+    let commit =
+        |r: &Path, message: &str| git(r, &["commit", "-q", "--allow-empty", "-m", message]);
+    dir.start();
+    let out = cmd(
+        "fatfish",
+        &dir.0,
+        &["feed-git", "hook", "install", "--global"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    // Git is enabled, so install says nothing about consent.
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let hooks = dir.0.join("home/git-hooks");
+    let init = |name: &str| {
+        let r = dir.0.join(name);
+        fs::create_dir(&r).unwrap();
+        assert_eq!(git(&r, &["init", "-q"]), Some(0));
+        r
+    };
+    let fed = |text: &str| {
+        let recent = cmd("fatfish", &dir.0, &["recent", "--feeder", "git"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&recent.stdout).contains(text)
+    };
+
+    // .git/hooks symlinked to the global dir: every forwarder finds itself.
+    let sym = init("sym-repo");
+    fs::remove_dir_all(sym.join(".git/hooks")).unwrap();
+    std::os::unix::fs::symlink(&hooks, sym.join(".git/hooks")).unwrap();
+    fs::write(sym.join("a.txt"), "synthetic\n").unwrap();
+    assert_eq!(git(&sym, &["add", "a.txt"]), Some(0));
+    assert_eq!(commit(&sym, "Symlinked hooks commit"), Some(0));
+    assert!(
+        poll(|| fed("Symlinked hooks commit")),
+        "symlinked commit never fed"
+    );
+
+    // A copy of the forwarders in .git/hooks: each would exec itself.
+    let copy = init("copy-repo");
+    for name in [
+        "pre-commit",
+        "commit-msg",
+        "post-commit",
+        "post-index-change",
+    ] {
+        fs::copy(hooks.join(name), copy.join(".git/hooks").join(name)).unwrap();
+    }
+    fs::write(copy.join("b.txt"), "synthetic\n").unwrap();
+    assert_eq!(git(&copy, &["add", "b.txt"]), Some(0));
+    assert_eq!(commit(&copy, "Copied forwarder commit"), Some(0));
+    assert!(
+        poll(|| fed("Copied forwarder commit")),
+        "copied commit never fed"
+    );
+
+    // The repo's own hooks keep their exit codes: pre-commit and commit-msg block,
+    // a failing post-commit does not undo the commit.
+    let own = init("own-repo");
+    let hook = |name: &str, body: &str| {
+        let path = own.join(".git/hooks").join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let count = || {
+        let out = cmd("git", &own, &["rev-list", "--count", "--all"])
+            .output()
+            .unwrap();
+        stdout_text(&out).trim().to_owned()
+    };
+    hook("pre-commit", "exit 7");
+    assert_eq!(commit(&own, "Blocked by pre-commit"), Some(1));
+    fs::remove_file(own.join(".git/hooks/pre-commit")).unwrap();
+    hook("commit-msg", "exit 3");
+    assert_eq!(commit(&own, "Blocked by commit-msg"), Some(1));
+    fs::remove_file(own.join(".git/hooks/commit-msg")).unwrap();
+    assert_eq!(count(), "0");
+    hook("post-commit", "exit 5");
+    assert_eq!(commit(&own, "Kept despite post-commit"), Some(0));
+    assert_eq!(count(), "1");
+    assert!(
+        poll(|| fed("Kept despite post-commit")),
+        "own commit never fed"
+    );
+
+    // A forwarder reached through a copied one feeds the commit once, not twice.
+    let recent = cmd("fatfish", &dir.0, &["recent", "--feeder", "git", "--json"])
+        .output()
+        .unwrap();
+    let copies = String::from_utf8_lossy(&recent.stdout)
+        .matches("Copied forwarder commit")
+        .count();
+    assert_eq!(copies, 1, "{recent:?}");
+}
+
+#[test]
+fn feed_git_global_install_warns_while_git_is_off_and_status_shows_it() {
+    let dir = Dir::new("hook-consent");
+    let config = dir.0.join("gitconfig");
+    fs::write(&config, "").unwrap();
+    let run = |args: &[&str]| {
+        dir.command("fatfish", &dir.0)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    dir.fatfish(&["init"]);
+    let status = run(&["status", "--json"]);
+    assert!(
+        !stdout_text(&status).contains("global_git_hook"),
+        "{status:?}"
+    );
+    let out = run(&["feed-git", "hook", "install", "--global"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout_text(&out), "installed\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Git is off, so the hook stores nothing yet. To store commits: fatfish source enable git\n"
+    );
+    let status = run(&["status", "--json"]);
+    assert!(
+        stdout_text(&status).contains(r#","global_git_hook":"installed"}"#),
+        "{status:?}"
+    );
+    dir.fatfish(&["source", "enable", "git"]);
+    let again = run(&["feed-git", "hook", "install", "--global"]);
+    assert!(
+        again.status.success() && again.stderr.is_empty(),
+        "{again:?}"
+    );
+    assert!(
+        run(&["feed-git", "hook", "uninstall", "--global"])
+            .status
+            .success()
+    );
+    let status = run(&["status", "--json"]);
+    assert!(
+        !stdout_text(&status).contains("global_git_hook"),
+        "{status:?}"
+    );
+}

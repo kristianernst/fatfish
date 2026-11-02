@@ -350,8 +350,9 @@ impl Cli {
             }
             "status" => {
                 let health = reader()?.status()?;
+                let hook = feed_git::global_hook_installed(paths);
                 if self.json {
-                    say(&status::json(&health, &local_offset))?;
+                    say(&status::json(&health, &local_offset, hook))?;
                 } else {
                     let lime = color().then_some(match std::env::var("COLORTERM").as_deref() {
                         Ok("truecolor" | "24bit") => "\x1b[38;2;184;204;122m",
@@ -359,6 +360,11 @@ impl Cli {
                     });
                     for line in status::text(&health, &local_offset, lime) {
                         say(&line)?;
+                    }
+                    if hook {
+                        for line in status::global_hook(&health) {
+                            say(&line)?;
+                        }
                     }
                 }
                 Ok(status::exit(&health))
