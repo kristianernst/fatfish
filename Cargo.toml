@@ -39,6 +39,10 @@ tokenizers = { version = "=0.23.2", optional = true, default-features = false, f
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
+# Same pin as fatfish-walker. Linux capture-window only; macOS does not link it.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 openssl-sys = { version = "=0.9.117", features = ["vendored"] }
 

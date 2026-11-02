@@ -641,6 +641,7 @@ dependencies = [
  "sha2",
  "time",
  "tokenizers",
+ "zbus",
  "zeroize",
 ]
 
