@@ -1442,6 +1442,163 @@ fn capture_window_without_a_notification_daemon_keeps_stdout_and_exit() {
     assert_eq!(off.err, "window is off. Run fatfish source enable window\n");
 }
 
+/// A session bus with no `org.freedesktop.Notifications` owner, and a peer
+/// that accepts the socket and never finishes the handshake.
+#[cfg(target_os = "linux")]
+mod capture_window_bus {
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    struct Bus {
+        child: Child,
+        address: String,
+        _stdout: BufReader<std::process::ChildStdout>,
+    }
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// `None` when `dbus-daemon` is not installed. Anything else that fails is a test failure.
+    fn session_bus() -> Option<Bus> {
+        let spawned = Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--nofork",
+                "--nopidfile",
+                "--nosyslog",
+                "--print-address",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => panic!("dbus-daemon: {err}"),
+        };
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut address = String::new();
+        stdout.read_line(&mut address).unwrap();
+        let address = address.trim().to_string();
+        assert!(!address.is_empty(), "dbus-daemon printed no address");
+        if let Some(path) = address.strip_prefix("unix:path=") {
+            let path = path.split(',').next().unwrap_or(path);
+            let mut up = false;
+            for _ in 0..50 {
+                if UnixStream::connect(path).is_ok() {
+                    up = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(up, "session bus did not accept connections at {address}");
+        }
+        Some(Bus {
+            child,
+            address,
+            _stdout: stdout,
+        })
+    }
+
+    fn off_command(home: &Home, address: &str) -> Command {
+        let mut command = home.command();
+        command
+            .arg("--home")
+            .arg(home.0.join("h"))
+            .arg("capture-window")
+            .env_remove("DISPLAY")
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .env("XDG_RUNTIME_DIR", &home.0);
+        command
+    }
+
+    #[test]
+    fn capture_window_without_a_notification_service_keeps_stdout_and_exit() {
+        let Some(bus) = session_bus() else {
+            eprintln!("dbus-daemon is not installed; skipping");
+            return;
+        };
+        let home = Home::new("capture-window-no-service");
+        assert_eq!(home.run(&["init"], "", false).code, 0);
+        let off = run(off_command(&home, &bus.address), "", false);
+        assert_eq!(off.code, 1, "{off:?}");
+        assert_eq!(off.out, "");
+        assert_eq!(off.err, "window is off. Run fatfish source enable window\n");
+    }
+
+    #[test]
+    fn capture_window_stops_waiting_when_the_bus_never_answers() {
+        let home = Home::new("capture-window-silent-bus");
+        assert_eq!(home.run(&["init"], "", false).code, 0);
+        let socket = home.0.join("silent-bus");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = format!("unix:path={}", socket.display());
+        let mut command = off_command(&home, &address);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = Instant::now();
+        let mut child = command.spawn().unwrap();
+        let mut held = None;
+        let status = loop {
+            if held.is_none() {
+                match listener.accept() {
+                    Ok(pair) => held = Some(pair),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(err) => panic!("{err}"),
+                }
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "capture-window waited {:?} on a bus that never answers",
+                    started.elapsed()
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        drop(held);
+        let elapsed = started.elapsed();
+        let mut out = String::new();
+        let mut err = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "waited {elapsed:?} for a silent bus"
+        );
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert_eq!(out, "");
+        assert_eq!(err, "window is off. Run fatfish source enable window\n");
+    }
+}
+
 /// `fatfish init` on an intact journal with no rows due leaves the directory byte-identical.
 #[test]
 fn init_on_an_intact_journal_changes_nothing() {

@@ -1066,38 +1066,12 @@ fn no_window_in_front(stderr: &[u8]) -> bool {
     )
 }
 
-/// "Release notes — Firefox": the window title, then the app, without repeating it.
+/// The app name only. The window title stays in the journal.
 fn captured_body(raw: &[u8]) -> String {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
         return String::new();
     };
-    let app = flat(value.get("app").and_then(|v| v.as_str()).unwrap_or(""));
-    let title = flat(
-        value
-            .pointer("/nodes/0/title")
-            .and_then(|v| v.as_str())
-            .unwrap_or(""),
-    );
-    if title.is_empty() {
-        return app;
-    }
-    if app.is_empty() || title == app {
-        return title;
-    }
-    let bare = [" — ", " – ", " - "]
-        .iter()
-        .find_map(|sep| {
-            title
-                .strip_suffix(&format!("{sep}{app}"))
-                .map(str::trim)
-                .filter(|bare| !bare.is_empty())
-        })
-        .unwrap_or(&title);
-    if bare == app {
-        app
-    } else {
-        format!("{bare} — {app}")
-    }
+    flat(value.get("app").and_then(|v| v.as_str()).unwrap_or(""))
 }
 
 fn flat(s: &str) -> String {
@@ -1280,21 +1254,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn captured_notice_names_the_window_and_the_app() {
+    fn captured_notice_names_the_app_only() {
         let body = |raw: &str| captured_body(raw.as_bytes());
-        assert_eq!(
-            body(r#"{"v":1,"app":"Firefox","nodes":[{"title":"Release notes"}]}"#),
-            "Release notes — Firefox"
-        );
+        let titled = r#"{"v":1,"app":"Firefox","nodes":[{"title":"Release notes"}]}"#;
+        assert_eq!(body(titled), "Firefox");
+        assert!(!body(titled).contains("Release"));
         assert_eq!(
             body(r#"{"app":"Firefox","nodes":[{"title":"Release notes — Firefox"}]}"#),
-            "Release notes — Firefox"
+            "Firefox"
         );
+        assert_eq!(body(r#"{"app":"  Firefox  ","nodes":[]}"#), "Firefox");
+        assert_eq!(body(r#"{"nodes":[{"title":"Release notes"}]}"#), "");
         assert_eq!(
-            body(r#"{"app":"Firefox","nodes":[{"title":"Release notes - Firefox"}]}"#),
-            "Release notes — Firefox"
+            body(r#"{"app":"   ","nodes":[{"title":"Release notes"}]}"#),
+            ""
         );
-        assert_eq!(body(r#"{"app":"Firefox","nodes":[]}"#), "Firefox");
+        assert_eq!(body("not json"), "");
         assert!(no_window_in_front(b"No focused window.\n"));
         assert!(no_window_in_front(
             b"No window in front has accessibility. Nothing was read.\n"
