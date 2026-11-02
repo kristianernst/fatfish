@@ -1,6 +1,6 @@
 # fatfish
 
-fatfish keeps an encrypted journal of your work on this machine and serves it back to your agents as context. It stores git commits you feed it, notes you or your agents add, and, on macOS, captures of the front window that you take from the menu bar app. It records nothing in the background: an item is stored only when you or an agent asks.
+fatfish keeps an encrypted journal of your work on this machine and serves it back to your agents as context. It stores git commits you feed it, shell history and Claude Code prompts when you run their feeders, notes you or your agents add, and captures of the front window that you take from the macOS menu bar app or with `fatfish capture-window` on Linux. It records nothing in the background: an item is stored only when you or an agent asks.
 
 What fatfish does now, what it doesn't do yet, and the platforms it runs on: [docs/scope.md](docs/scope.md).
 
@@ -96,7 +96,7 @@ Enable git first (`fatfish source enable git`). `fatfish feed-git` stores the la
 fatfish feed-git ~/src/widgets ~/src/other
 ```
 
-It does not install a git hook. To feed on each commit, install one yourself:
+`feed-git` never installs a git hook on its own. To feed one repo on each commit, install its hook:
 
 ```sh
 fatfish feed-git hook install ~/src/widgets

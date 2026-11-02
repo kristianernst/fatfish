@@ -4,7 +4,7 @@ Fill **one copy per qualifying run**. Leave other classes `NOT_RUN`.
 Do not promote a class because a nearby class is green.
 
 Store a filled copy as `docs/acceptance/YYYY-MM-DD-<class>-<shortsha>.md`
-or attach the same fields on the owning Fleet issue.
+or attach the same fields on the owning ticket.
 
 **No keys, no captured personal content, no canary plaintext.** Counts,
 booleans, hashes, command lines, and skip lists only.
@@ -111,7 +111,7 @@ recording, or M1 release.
 | Field | Record |
 |---|---|
 | `run_class` | exactly one class above |
-| `fleet_issue` | owning Linear id |
+| `fleet_issue` | owning ticket id |
 | `recorded_utc` | ISO-8601 |
 | `source_commit` | full SHA (`git rev-parse HEAD`) |
 | `working_tree` | `clean` or `dirty` + `git status --short` |

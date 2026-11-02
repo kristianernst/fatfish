@@ -1,6 +1,6 @@
 # CI notes (fatfish)
 
-`sh scripts/check.sh` is the local merge gate. `.github/workflows/ci.yml` is a partial mirror of that script and triggers on every PR, pushes to main, and workflow_dispatch but fails on billing (GitHub Actions). Tracked as BRA-55. Its job names are not a merge gate.
+`sh scripts/check.sh` exit 0 on the PR's head is the only merge gate. `.github/workflows/ci.yml` is an advisory partial mirror of that script. It runs only when started by hand (workflow_dispatch): GitHub Actions fails on billing within seconds, before any step runs, so running it on every PR and push only produced red runs (BRA-55, FAT-2). Its job names and results are not a merge gate.
 
 What `ci.yml` lists:
 
@@ -22,4 +22,4 @@ On Darwin, `check.sh` runs `scripts/build-probe.sh` as well (the `ci.yml` probes
 
 `scripts/supply-chain.sh` (`cargo deny`, and `cargo audit` when installed) is not in `check.sh`, and no workflow runs it.
 
-Do not enable force-push to `main`. George merges small / ordinary PRs; Kristian merges large / critical-path. While the Astra/Codex tip-review gate is paused (2026-10-02), hand off Ready with proofs and `sh scripts/check.sh` exit 0 and merge without Astra CLEAR.
+Do not enable force-push to `main`. George merges small / ordinary PRs; Kristian merges large / critical-path. A PR is ready with its proofs and `sh scripts/check.sh` exit 0 on its head.
