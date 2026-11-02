@@ -347,6 +347,7 @@ if command -v sway >/dev/null 2>&1 && command -v weston-terminal >/dev/null 2>&1
     cmp -s "$tmp/wl.dry-run.json" "$golden/gtk.dry-run.json" || fail "wayland dry-run golden"
     # A window with no accessibility tree in front: the GTK window behind it is not read.
     setsid weston-terminal >/dev/null 2>&1 &
+    weston=$!
     i=0
     while "$wl" >/dev/null 2>"$tmp/wl.front.err"; do
       i=$((i + 1))
@@ -357,7 +358,7 @@ if command -v sway >/dev/null 2>&1 && command -v weston-terminal >/dev/null 2>&1
       cat "$tmp/wl.front.err" >&2
       fail "wayland refusal"
     }
-    pkill -f weston-terminal || true
+    kill -TERM -"$weston" 2>/dev/null || kill "$weston" 2>/dev/null || true
     stop_gtk
   )
 else
