@@ -141,15 +141,13 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 }
 
 .app-back:focus-visible,
-.app-kbd-button:focus-visible,
-.tl-range:focus-visible,
-.tl-range.is-focus {
+.app-kbd-button:focus-visible {
     outline: none;
     box-shadow: inset 0 0 0 2px var(--color-accent-control);
 }
 
-/* List rows (ranges, the items in a range, palette options): quiet until hovered; the selected or
-   pressed one sits on the panel color. Like native lists, they change state without animating. */
+/* List rows: quiet until hovered. A selected timeline row uses the soft fill below; palette
+   options use the panel color. Like native lists, they change state without animating. */
 .tl-range,
 .pal-item {
     border: 0;
@@ -161,8 +159,19 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     cursor: default;
 }
 
-.tl-range:hover {
+.tl-range:is(:hover, .is-hover) {
     background: var(--color-bg-panel);
+}
+
+/* Arrow and preview selection is the soft fill. The steel ring is Tab focus only. */
+.tl-range:is(:focus, .is-focus) {
+    outline: none;
+    background: var(--color-accent-control-soft);
+}
+
+.tl-range:focus-visible:not(.is-focus) {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--color-accent-control);
 }
 
 .tl-range:active {
@@ -200,7 +209,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     line-height: var(--type-info-quiet-leading);
 }
 
-/* Search: a small pill with a / hint while idle and a clear button once it holds text. */
+/* Search: a small pill, with a clear button once it holds text. */
 .app-top .text-field {
     width: 220px;
     height: 30px;
@@ -220,21 +229,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     height: 14px;
 }
 
-.app-kbd,
-.pal-key {
-    box-sizing: border-box;
-    flex: none;
-    min-width: 18px;
-    height: 18px;
-    padding: 0 5px;
-    border: 1px solid var(--color-border-default);
-    border-radius: var(--radius-pill);
-    color: var(--color-text-secondary);
-    font-size: 12px;
-    line-height: 16px;
-    text-align: center;
-}
-
 .app-clear {
     display: none;
     align-items: center;
@@ -248,11 +242,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 .app-clear img {
     width: 12px;
     height: 12px;
-}
-
-.text-field:focus-within .app-kbd,
-.text-field:has(.text-field-input:not(:placeholder-shown)) .app-kbd {
-    display: none;
 }
 
 .text-field:has(.text-field-input:not(:placeholder-shown)) .app-clear {
@@ -310,12 +299,18 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
 /* Timeline: time, then the spine threading each range's app icons, then what happened. */
 .tl-col {
     flex: 1 1 0;
+    align-items: center;
+}
+
+.tl-head,
+.tl-col .col-scroll {
+    width: min(720px, 100%);
 }
 
 .tl {
-    --tl-time: 40px;
+    --tl-time: 44px;
     --tl-icons: 80px;
-    --tl-gap: var(--space-4);
+    --tl-gap: var(--space-3);
 }
 
 .tl-day + .tl-day {
@@ -353,6 +348,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     width: 100%;
     min-height: var(--row-height-timeline);
     padding: 0 var(--inset);
+    border-radius: var(--radius-lg);
     scroll-margin: 52px 0 var(--space-2);
 }
 
@@ -384,6 +380,10 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     background: var(--color-bg-panel);
 }
 
+.tl-cluster .tl-icon {
+    border-radius: var(--radius-md);
+}
+
 .tl-icon img {
     display: block;
     width: 16px;
@@ -400,19 +400,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     height: 24px;
 }
 
-.tl-more {
-    box-sizing: border-box;
-    min-width: 24px;
-    padding: 0 6px;
-    border-radius: var(--radius-pill);
-    background: var(--color-bg-panel);
-    color: var(--color-text-secondary);
-    font-size: 12px;
-    line-height: 24px;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
-}
-
 .tl-title {
     overflow: hidden;
     font-size: var(--type-ui-size);
@@ -421,56 +408,29 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     white-space: nowrap;
 }
 
-/* The row's end: its kinds and count at rest; on keyboard focus, the keys instead. */
-.tl-end,
-.tl-types,
-.tl-type,
-.tl-hint {
-    display: flex;
-    align-items: center;
+.tl-suffix {
+    color: var(--color-text-secondary);
 }
 
+.tl-range:is(:focus, .is-focus) .tl-suffix {
+    color: var(--color-icon-default);
+}
+
+/* Kinds sit at the end, and only while the row is hovered or selected. */
 .tl-end {
-    gap: var(--space-3);
+    display: none;
     color: var(--color-text-secondary);
     font-size: var(--type-caption-size);
     line-height: var(--type-caption-leading);
     white-space: nowrap;
 }
 
-.tl-types {
-    gap: var(--space-2);
+.tl-range:is(:hover, :focus, .is-focus, .is-hover) .tl-end {
+    display: block;
 }
 
-.tl-type {
-    gap: var(--space-1);
-}
-
-.tl-type img,
-.tl-chip img {
-    width: 14px;
-    height: 14px;
-}
-
-.tl-count {
-    min-width: 16px;
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-}
-
-.tl-hint {
-    display: none;
-    gap: var(--space-1);
-}
-
-.tl-range:focus-visible .tl-hint,
-.tl-range.is-focus .tl-hint {
-    display: flex;
-}
-
-.tl-range:focus-visible :is(.tl-types, .tl-count),
-.tl-range.is-focus :is(.tl-types, .tl-count) {
-    display: none;
+.tl-range:is(:focus, .is-focus) :is(.tl-time, .tl-end) {
+    color: var(--color-text-primary);
 }
 
 /* Filter chips over the timeline: All, then one per kind, each with its count. */
@@ -509,10 +469,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     border-color: var(--color-text-primary);
     background: var(--color-text-primary);
     color: var(--color-text-inverse);
-}
-
-.tl-chip.is-on img {
-    filter: brightness(0);
 }
 
 .tl-chip:focus-visible {
@@ -598,17 +554,10 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     font-size: var(--type-ui-size);
 }
 
-/* Narrow: the kind labels go, the kind icons stay. */
+/* Narrow: the search pill gives the status room. */
 @media (max-width: 520px) {
     .tl {
         --tl-gap: var(--space-2);
-    }
-
-    .tl-type-label,
-    .tl-hint-word,
-    .tl-chip:has(img) .tl-chip-label,
-    .app-top .app-kbd {
-        display: none;
     }
 
     .app-top .text-field {
@@ -661,8 +610,8 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: var(--space-1);
-    padding: 16vh var(--space-5) 0;
+    gap: var(--space-3);
+    padding: 140px var(--space-5) 0;
     text-align: center;
 }
 
@@ -677,10 +626,21 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     justify-content: center;
     width: 40px;
     height: 40px;
-    margin-bottom: var(--space-3);
     border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-full);
     background: var(--color-bg-panel);
+}
+
+.tl-empty-mark.is-fish {
+    width: 48px;
+    height: 48px;
+    border: 0;
+    border-radius: 0;
+    background: url("icons/fatfish-turn.png") 0 0 / 1000% 100% no-repeat;
+}
+
+.tl-empty .app-button {
+    margin-top: var(--space-1);
 }
 
 .tl-empty-title {
@@ -818,7 +778,7 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     padding: var(--space-3);
     overflow-x: auto;
     border-radius: var(--space-2);
-    background: var(--color-bg-canvas);
+    background: var(--color-bg-elevated);
     color: var(--color-text-secondary);
     font: var(--type-mono-size) / var(--type-mono-leading) "Geist Mono", var(--mono);
     white-space: pre-wrap;
@@ -834,11 +794,10 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     flex: none;
     width: 92px;
     height: 58px;
-    border: 1px solid var(--color-border-default);
     border-radius: var(--space-2);
     background: linear-gradient(var(--color-border-default) 0 0) 10px 10px / 60% 6px no-repeat,
         linear-gradient(var(--color-border-default) 0 0) 10px 24px / 40% 4px no-repeat,
-        linear-gradient(var(--color-border-default) 0 0) 10px 34px / 50% 4px no-repeat, var(--color-bg-canvas);
+        linear-gradient(var(--color-border-default) 0 0) 10px 34px / 50% 4px no-repeat, var(--color-bg-elevated);
 }
 
 /* Pill buttons on a range's page and in the preview: secondary by default, one primary. */
@@ -949,10 +908,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     justify-content: flex-end;
     gap: var(--space-2);
     border-top: 1px solid var(--color-border-default);
-}
-
-.app-kbd.is-quiet {
-    border-color: transparent;
 }
 
 .cx-meta {
@@ -1193,27 +1148,6 @@ body :is(button, input, kbd, .row, .section-label, .text-field) {
     text-overflow: ellipsis;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
-}
-
-.pal-foot {
-    display: flex;
-    flex: none;
-    align-items: center;
-    height: 40px;
-    margin: 0;
-    padding: 0 var(--space-5);
-    border-top: 1px solid var(--color-border-subtle);
-    color: var(--color-text-secondary);
-    font-size: var(--type-info-quiet-size);
-    line-height: var(--type-info-quiet-leading);
-}
-
-.pal-key {
-    margin: 0 6px 0 var(--space-4);
-}
-
-.pal-key:first-child {
-    margin-left: 0;
 }
 
 /* Browse and Context swap at once while the reading column slides in from the right, and leaves
