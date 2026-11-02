@@ -188,26 +188,16 @@ fn format3_journal(f: &Fixture, broken: bool) {
 }
 
 fn format3_rows(f: &Fixture, days: &[i64]) {
-    let stamps: Vec<_> = days
-        .iter()
-        .map(|day| format_utc(OffsetDateTime::now_utc() + Duration::days(*day)))
-        .collect();
-    format3_stamped(f, &stamps);
-}
-
-/// Same rows as `format3_rows`, with absolute expiry stamps. The crash child
-/// reads the wall clock as 2026-09-15, so a stamp taken from `now` only
-/// lands on the intended side of that instant for a few weeks.
-fn format3_stamped(f: &Fixture, stamps: &[String]) {
     let mut j = f.create();
-    for (i, at) in stamps.iter().enumerate() {
+    for (i, day) in days.iter().enumerate() {
         let s = submitted(&j, &format!("{CANARY}{i}"), "personal", DATE, false);
         register(&mut j, &s);
         let (id, _) = commit(&mut j, s);
+        let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*day));
         for table in ["observation_expiry", "observation_payloads"] {
             j.db.execute(
                 &format!("UPDATE {table} SET expires_at_utc=?1 WHERE observation_id=?2"),
-                &[Param::Text(at), Param::Text(&id)],
+                &[Param::Text(&at), Param::Text(&id)],
             )
             .unwrap();
         }
@@ -314,12 +304,28 @@ fn rekey_crash_child() {
             .unwrap();
         kill_test_process();
     }
-    let _ = Journal::open_with(&cipher, Path::new(&directory), key.as_ref(), false);
+    // On the parent's day, when it passed one; otherwise on the cfg(test) system clock.
+    let day = std::env::var("FATFISH_REKEY_DAY").map(|d| d.parse().unwrap());
+    let _ = Journal::open_clocked(
+        &cipher,
+        Path::new(&directory),
+        key.as_ref(),
+        false,
+        day.ok().and_then(days),
+    );
     kill_test_process();
 }
 
 fn crash_upgrade_at(f: &Fixture, point: &str, window: std::time::Duration) {
+    crash_upgrade_on(f, point, window, None);
+}
+
+/// Like `crash_upgrade_at`, with the child's journal on `days(day)`, the clock `open_on` uses.
+fn crash_upgrade_on(f: &Fixture, point: &str, window: std::time::Duration, day: Option<u64>) {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
+    if let Some(day) = day {
+        cmd.env("FATFISH_REKEY_DAY", day.to_string());
+    }
     cmd.args([
         "--exact",
         "journal::tests::rekey::rekey_crash_child",
@@ -1344,18 +1350,10 @@ fn a_retry_before_the_rekey_replaces_the_older_copy() {
     for case in ["copied", "rekey_failed"] {
         let f = Fixture::new();
         let retry = if case == "copied" {
-            // The crash child reads 2026-09-15. One row is already due then,
-            // one falls due on the retry, and one stays.
-            format3_stamped(
-                &f,
-                &[
-                    "2026-08-16T00:00:00.000000000Z".into(),
-                    "2026-09-16T00:00:00.000000000Z".into(),
-                    "2099-01-01T00:00:00.000000000Z".into(),
-                ],
-            );
-            crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
-            0
+            // Rows and both opens on one clock: the crash child on day 0, the retry on day 5.
+            format3_rows(&f, &[-30, 4, 10]);
+            crash_upgrade_on(&f, "copied", std::time::Duration::ZERO, Some(0));
+            5
         } else {
             legacy_rows(&f, &[-30, 4, 10]);
             // A directory in the rekey marker's place cannot be created as a file.
@@ -1539,13 +1537,16 @@ fn a_dry_run_reads_without_writing() {
         register(&mut j, &s);
         ids.push(commit(&mut j, s).0);
     }
-    // The untouched row would expire 30 days after 2026-09-15. Keep it, and
-    // leave the other one already due, whatever the wall clock is.
-    never_expire(&j.db);
     for table in ["observation_expiry", "observation_payloads"] {
         j.db.execute(
             &format!("UPDATE {table} SET expires_at_utc='2026-01-01T00:00:00.000000000Z' WHERE observation_id=?1"),
             &[Param::Text(&ids[0])],
+        )
+        .unwrap();
+        // The other row's 30 days from DATE ran out on 2026-10-15; keep it past days(0).
+        j.db.execute(
+            &format!("UPDATE {table} SET expires_at_utc='2099-01-01T00:00:00.000000000Z' WHERE observation_id=?1"),
+            &[Param::Text(&ids[1])],
         )
         .unwrap();
     }
@@ -1759,8 +1760,7 @@ fn a_dry_run_reads_a_journal_under_an_odd_path() {
     let s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
     commit(&mut j, s);
-    // A row captured on 2026-09-15 is due once the wall clock passes its
-    // retention. This test is about the path, so the row stays readable.
+    // Its 30 days from DATE ran out on 2026-10-15; the views below read on days(0).
     never_expire(&j.db);
     drop(j);
     let all = Forget::Workspace(workspace());
