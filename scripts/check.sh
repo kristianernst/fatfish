@@ -21,7 +21,6 @@ cargo clippy --locked --all-targets --features owner-ui -- -D warnings
 # (BRA-67); do not serialize the suite to hide a child-exit flake.
 cargo test --locked --workspace
 cargo run --locked -- fixtures
-python3 -B scripts/sp03_evidence.py
 python3 -B scripts/linux_fake_lane_reports.py --self-test
 # The BRA-188 goldens are pinned by hash (BRA-272). macOS without sha256sum has shasum.
 if command -v sha256sum >/dev/null 2>&1; then
@@ -32,7 +31,6 @@ fi
 # ui/space fixture copies and inlined context goldens must match tests/fixtures (BRA-268).
 python3 -B scripts/space-golden-guard.py
 if [ "$(uname -s)" = Darwin ]; then
-  sh scripts/build-probe.sh
   sh scripts/build-app.sh
 fi
 # BRA-220(c): Linux unshare -rn CLI smoke (byte-identical + optional strace).

@@ -118,8 +118,8 @@ impl StorageProbe {
 
     /// Cipher round trip under a key that exists only for this process.
     ///
-    /// It exercises the pinned library, not the key lifecycle: no OS key store
-    /// is involved, so it cannot stand in for the macOS Keychain gate.
+    /// It exercises the pinned library, not the key lifecycle: the CLI's key
+    /// lives in `agents.key` (see `engine::Paths`).
     pub fn exercise_ephemeral(directory: &str) -> Result<Value, String> {
         let key = Self::random_key()?;
         let mut report = Self::exercise(directory, key.as_slice(), true)?;

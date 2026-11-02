@@ -5,10 +5,9 @@
 What `ci.yml` lists:
 
 - `rustfmt` / `clippy` on `ubuntu-24.04`: `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`
-- `sp03 evidence`: `python3 -B scripts/sp03_evidence.py`
 - `fake lane report self-test`: `python3 -B scripts/linux_fake_lane_reports.py --self-test`
 - `test` on `macos-14`: `cargo test --locked`
-- `probes` on `macos-14`: `cargo run --locked -- fixtures`, `sh scripts/build-probe.sh`, `shasum -a 256 -c SHA256SUMS.txt`
+- `probes` on `macos-14`: `cargo run --locked -- fixtures`, `sh scripts/build-app.sh`, `shasum -a 256 -c SHA256SUMS.txt`
 
 `check.sh` also runs these, which `ci.yml` does not:
 
@@ -18,7 +17,7 @@ What `ci.yml` lists:
 - `cargo clippy --locked --all-targets --features owner-ui -- -D warnings`
 - `scripts/test-unshare-smoke.sh`
 
-On Darwin, `check.sh` runs `scripts/build-probe.sh` as well (the `ci.yml` probes job lists that script). `shasum -a 256 -c SHA256SUMS.txt` is only in that probes job, not in `check.sh`.
+On Darwin, `check.sh` runs `scripts/build-app.sh` as well (the `ci.yml` probes job lists that script). The SP-03 Keychain probe (`build-probe.sh`) and its evidence check (`sp03_evidence.py`) were removed in FAT-1. `shasum -a 256 -c SHA256SUMS.txt` is only in that probes job, not in `check.sh`.
 
 `scripts/supply-chain.sh` (`cargo deny`, and `cargo audit` when installed) is not in `check.sh`, and no workflow runs it.
 

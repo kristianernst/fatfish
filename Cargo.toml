@@ -21,8 +21,8 @@ default = ["embed-ort"]
 embed-ort = ["dep:ort", "dep:tokenizers"]
 
 
-# rlib only: scripts/build-probe.sh builds the Swift probe's staticlib with
-# `cargo rustc --crate-type staticlib`, so dev/test builds skip it (BRA-213).
+# rlib only (BRA-213). The Swift SP-03 probe that linked it as a staticlib is
+# gone (FAT-1).
 
 [dependencies]
 hmac = { version = "=0.13.0", features = ["zeroize"] }
@@ -69,7 +69,7 @@ debug = "line-tables-only"
 
 [profile.release]
 panic = "abort"
-# Drop the symbol table (-2 MB). build-probe.sh keeps strip=none for macOS (rust-lang/rust#157750).
+# Drop the symbol table (-2 MB).
 strip = true
 
 # Keep host proc-macros and build scripts unstripped (rust-lang/rust#157750).

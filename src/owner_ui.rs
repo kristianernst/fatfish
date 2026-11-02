@@ -893,11 +893,6 @@ impl OwnerPanel {
         Self::open_with(&cipher, directory, key.as_ref(), true)
     }
 
-    pub fn open_with_key(directory: &Path, key: &[u8], create: bool) -> Result<Self, String> {
-        let cipher = VerifiedCipher::linked()?;
-        Self::open_with(&cipher, directory, key, create)
-    }
-
     pub fn open_rehearsal(
         directory: &Path,
         key: &[u8],
@@ -15261,76 +15256,6 @@ mod tests {
         assert_eq!(session.command("start", ""), Err("session_closed".into()));
         drop(session);
         let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn native_session_event_closes_owner_until_explicit_keyed_reopen() {
-        let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
-        let cipher = VerifiedCipher::test_fixture().unwrap();
-        let directory = temp("native-session-block");
-        let _ = fs::remove_dir_all(&directory);
-        let key = random_key().unwrap();
-        let mut panel = OwnerPanel::open_with(&cipher, &directory, key.as_ref(), true).unwrap();
-        panel.command("enroll", "").unwrap();
-        panel.command("start", "").unwrap();
-        panel.command("record", "beforeblockmarker").unwrap();
-        panel.command("inspect", "").unwrap();
-        assert_eq!(panel.hits.len(), 1);
-        crate::OWNER.with(|slot| *slot.borrow_mut() = Some(panel));
-
-        crate::ff_session_event(3);
-        let blocked_bytes = fs::read(directory.join("journal.db")).unwrap();
-        crate::ff_session_event(4); // Apparent wake must not reopen or resume.
-        crate::OWNER.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let panel = slot.as_mut().unwrap();
-            assert!(panel.stop_completed);
-            assert!(panel.controls.is_none());
-            assert!(panel.hits.is_empty());
-            assert_eq!(panel.view().happening, "Blocked");
-            for command in [
-                "enroll", "start", "record", "inspect", "revoke", "forget", "poll", "stop",
-            ] {
-                assert_eq!(
-                    panel.command(command, "forbiddenmarker"),
-                    Err("session_blocked".into())
-                );
-            }
-        });
-        assert_eq!(
-            fs::read(directory.join("journal.db")).unwrap(),
-            blocked_bytes
-        );
-        assert!(OwnerPanel::open_with(&cipher, &directory, &[], false).is_err());
-        assert_eq!(
-            fs::read(directory.join("journal.db")).unwrap(),
-            blocked_bytes
-        );
-
-        // The blocked panel still exists: successful reopen proves its writer was released.
-        let mut reopened = OwnerPanel::open_with(&cipher, &directory, key.as_ref(), false).unwrap();
-        assert_eq!(reopened.view().happening, "Paused");
-        reopened.command("inspect", "beforeblockmarker").unwrap();
-        assert_eq!(reopened.hits.len(), 1);
-        assert!(reopened.command("record", "beforestartmarker").is_err());
-        reopened.command("start", "").unwrap();
-        reopened.command("record", "afterblockmarker").unwrap();
-        crate::OWNER.with(|slot| *slot.borrow_mut() = Some(reopened));
-        crate::ff_session_event(99); // Unknown state also closes the new session.
-        let mut reopened = OwnerPanel::open_with(&cipher, &directory, key.as_ref(), false).unwrap();
-        reopened.command("inspect", "").unwrap();
-        assert_eq!(reopened.hits.len(), 2);
-        assert_eq!(reopened.hits[0].text.as_str(), "afterblockmarker");
-        assert_eq!(reopened.hits[1].text.as_str(), "beforeblockmarker");
-        drop(reopened);
-        crate::OWNER.with(|slot| *slot.borrow_mut() = None);
-        fs::remove_dir_all(directory).unwrap();
-        crate::Report::emit(json!({
-            "status":"NATIVE_OWNER_SESSION_BLOCK_PASS", "barrier_confirmed":true,
-            "writer_released":true, "views_cleared":true, "reopens_paused":true,
-            "retained_markers":2, "capture_enabled":false, "live_ax":false,
-            "physical_lifecycle":"NOT_RUN", "release_approved":false
-        }));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 # M1.0 probe boundary — 2026-09-14
 
+> **Superseded in part (FAT-1, 2026-11-02).** The Swift harness, its Keychain path and the Rust FFI it linked are deleted. The journal is keyed from an owner-only key file ([docs/scope.md](../docs/scope.md#key-file-and-threat-model)).
+
 > **Superseded by** the static SQLCipher 4.19.0 link and the raw-key format: [`native/sqlcipher-build.json`](../native/sqlcipher-build.json), [`build.rs`](../build.rs), [`vendor/sqlcipher-4.19.0/PROVENANCE.md`](../vendor/sqlcipher-4.19.0/PROVENANCE.md), and `raw_key` in [`src/storage/connection.rs`](../src/storage/connection.rs) (BRA-177). The notes below are the 2026-09-14 record.
 
 Status: implemented experiment; all affected native release gates remain blocked.
