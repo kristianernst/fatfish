@@ -1101,18 +1101,14 @@ fn window_title(text: &str) -> Option<&str> {
 }
 
 fn captured_sentence(locator: &str, title: &str) -> String {
-    let title = quoted(title);
-    match locator.is_empty() {
-        true => format!("Captured “{title}”."),
-        false => format!("Captured “{title}” from {locator}."),
-    }
+    format!("Captured “{}” from {locator}.", quoted(title))
 }
 
-/// The quoted line: controls become spaces, and a line past 80 chars ends in "...".
+/// The quoted line: controls and bidi marks become spaces, and a line past 80 chars ends in "...".
 fn quoted(title: &str) -> String {
     let clean: String = title
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if hidden(c) { ' ' } else { c })
         .collect();
     match clean.chars().count() > 80 {
         true => {
@@ -1122,6 +1118,15 @@ fn quoted(title: &str) -> String {
         }
         false => clean,
     }
+}
+
+/// C0/C1 controls, plus the bidi overrides and marks that can spoof a title.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        )
 }
 
 /// The app name only. The window title stays in the journal.
@@ -1348,10 +1353,6 @@ mod tests {
             captured_sentence(&firefox.locator, title),
             "Captured “Release notes” from Firefox."
         );
-        assert_eq!(
-            captured_sentence("", "Release notes"),
-            "Captured “Release notes”."
-        );
         assert!(window_title("").is_none());
         assert!(window_title("\n  \n").is_none());
     }
@@ -1380,6 +1381,18 @@ mod tests {
         assert_eq!(cut.chars().filter(|c| *c == 'æ').count(), 77);
         assert_eq!(quoted(&"æ".repeat(80)).chars().count(), 80);
         assert!(!quoted(&"æ".repeat(80)).contains("..."));
+        let rlo = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "app": "Firefox",
+            "nodes": [{"title": "safe\u{202E}txt.exe"}],
+        }))
+        .unwrap();
+        let spoofed = Window::parse(&rlo).unwrap();
+        let sentence = captured_sentence("Firefox", window_title(&spoofed.text).unwrap());
+        assert!(!sentence.contains('\u{202E}'));
+        assert_eq!(sentence, "Captured “safe txt.exe” from Firefox.");
+        let marks = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}ok";
+        assert_eq!(quoted(marks), "           ok");
     }
 
     #[test]
