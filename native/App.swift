@@ -4,7 +4,7 @@ import Carbon
 import WebKit
 
 // The fatfish window: ui/space/app.html over the installed fatfish CLI. The page asks for one of
-// a fixed set of commands; init and forget stay in the terminal. Nothing listens on a port.
+// five fixed commands; init and forget stay in the terminal. Nothing listens on a port.
 // Control-Option-Command-F (or --capture) stores the front window as a window capture through
 // fatfish capture, only when pressed.
 
@@ -299,21 +299,6 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
         _: WKUserContentController, didReceive message: WKScriptMessage,
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
-        if let body = message.body as? [String: String], body["cmd"] == "capture" {
-            guard trusted(prompt: true) else {
-                let err = "Allow fatfish in System Settings, Privacy & Security, Accessibility"
-                flash(err)
-                return replyHandler(["code": 1, "out": "", "err": err], nil)
-            }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let said = captureAndStore()
-                DispatchQueue.main.async {
-                    self.flash(said)
-                    replyHandler(["code": said == "Captured" ? 0 : 1, "out": said, "err": ""], nil)
-                }
-            }
-            return
-        }
         guard let args = arguments(message.body) else { return replyHandler(nil, "unknown command") }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = run(args)
