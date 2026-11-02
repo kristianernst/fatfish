@@ -124,7 +124,7 @@ function empty() {
     const mark = bare ? node("span", "tl-empty-mark is-fish") : wrap(node("span", "tl-empty-mark"), img(query ? "search" : "archive"));
     return wrap(node("div", "tl-empty"), mark, node("p", "tl-empty-title", title),
         ...(detail ? [node("p", "tl-empty-detail", detail)] : []),
-        ...(bare ? [pillButton("", "", "Capture front window", captureFront)] : []));
+        ...(bare && canCapture ? [pillButton("", "", "Capture front window", captureFront)] : []));
 }
 
 // The menu-bar capture, asked for from the empty journal. The native app flashes what happened.
@@ -304,6 +304,10 @@ let preview = null;
 let opened = null;
 let target = null;
 let state = null;
+// The host advertises capture by answering {cmd:"capabilities"} with {"capture":true}.
+// A window that does not answer leaves the empty state as the fish and the two lines.
+let canCapture = false;
+let hostCaps = null;
 const texts = new Map();
 const scrolled = {};
 const notice = node("p", "app-notice");
@@ -434,7 +438,16 @@ function setQuery(q) {
     refresh();
 }
 
+function hostCapture() {
+    hostCaps ??= cli({ cmd: "capabilities" }).catch(() => null).then(caps => {
+        try { canCapture = !!caps && !caps.code && JSON.parse(caps.out).capture === true; }
+        catch { canCapture = false; }
+    });
+    return hostCaps;
+}
+
 async function refresh() {
+    await hostCapture();
     const [st, found] = await Promise.all([cli({ cmd: "status" }), cli(query ? { cmd: "search", terms: query } : { cmd: "recent" })]);
     const status = st.out ? JSON.parse(st.out) : null;
     state = {

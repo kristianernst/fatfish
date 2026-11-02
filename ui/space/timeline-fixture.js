@@ -38,12 +38,14 @@
     const q = new URLSearchParams(location.search);
     const reply = m => m.cmd === "status" ? { code: 0, out: JSON.stringify(status), err: "" }
         : m.cmd === "recent" || m.cmd === "search" ? { code: 0, out: q.has("empty") ? "" : items.map(i => JSON.stringify(i)).join("\n") + "\n", err: "" }
+        : m.cmd === "capabilities" && q.has("bridge") ? { code: 0, out: JSON.stringify({ capture: true }), err: "" }
         : { code: 1, out: "", err: "not in the plate\n" };
     window.webkit = { messageHandlers: { fatfish: { postMessage: m => Promise.resolve(reply(m)) } } };
     // A plate is a still: no view transition either.
     delete Document.prototype.startViewTransition;
     // ?focus=N selects row N; ?hover=N reveals its type labels; ?preview=N presses Space;
     // ?open=N clicks it; ?empty and ?palette are the empty journal and the command palette.
+    // ?bridge advertises capture, so the empty state keeps Capture front window.
     const focus = q.get("focus"), pv = q.get("preview"), open = q.get("open"), hover = q.get("hover");
     const done = setInterval(() => {
         if (document.documentElement.dataset.ready !== "1") return;
