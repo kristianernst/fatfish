@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -237,7 +237,11 @@ fn global_hook_script(name: &str) -> String {
 }
 
 fn write_global_hooks(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
+    // 0700, like `init`: with `--home DIR` this can be the first thing to create DIR (FAT-1).
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
     for name in HOOK_NAMES {
         let path = dir.join(name);
         fs::write(&path, global_hook_script(name))?;

@@ -10,6 +10,10 @@ them, encrypted.";
 /// TTY line when `journal.db` is a symlink. The code stays `journal_missing`.
 pub const JOURNAL_SYMLINK: &str = "Journal file is a symlink. Replace it with the real file";
 
+/// TTY lines when `key_permissions_too_open` is about the key's folder, not the file (FAT-1).
+pub const KEY_DIR_OPEN: &str = "Key folder is open to others";
+pub const KEY_DIR_NOT_YOURS: &str = "Key folder belongs to another user";
+
 /// The TTY line for a v1 code. `journal_missing` and a newer journal have
 /// their own lines in main.
 pub fn error(code: &str) -> &'static str {

@@ -181,7 +181,7 @@
         const copy = Promise.all(["status-empty.txt", "status-not-initialized.txt", "status-journal-missing.txt", "status-broken-key.txt"].map(text))
             .then(([empty, notInit, missing, brokenKey]) => {
                 [, STORED, CAPTURE_OFF] = lines(empty);
-                Object.assign(ERRORS, { not_initialized: lines(notInit), key_permissions_too_open: lines(brokenKey),
+                Object.assign(ERRORS, { not_initialized: lines(notInit), key_permissions_too_open: lines(brokenKey.replace("@KEY@", "~/.config/fatfish/agents.key")),
                     journal_missing: lines(missing.replace("@JOURNAL@", "~/.local/share/fatfish/agents/")) });
             });
         copy.then(() => Promise.allSettled(STATES.map(load))).then(all => {

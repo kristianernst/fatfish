@@ -924,7 +924,10 @@ fn a_too_open_key_wins_over_a_symlinked_journal() {
     let opened = home.run(&["recent"], "", true);
     assert_eq!(
         (opened.code, opened.err.as_str()),
-        (2, "Key file is readable by others\n")
+        (
+            2,
+            "Key file is readable by others\nFix it with: chmod 600 ~/h/agents.key\n"
+        )
     );
 }
 
@@ -1690,7 +1693,9 @@ fn status_goldens() {
     let home = Home::new("status");
     let check = |name: &str, run: Run, tty: bool| {
         // HOME is the temp dir, so the journal shows as ~/h/agents/.
-        let err = fixture(&format!("{name}.txt")).replace("@JOURNAL@", "~/h/agents/");
+        let err = fixture(&format!("{name}.txt"))
+            .replace("@JOURNAL@", "~/h/agents/")
+            .replace("@KEY@", "~/h/agents.key");
         let out = if tty {
             String::new()
         } else {
@@ -3003,4 +3008,163 @@ fn feed_shell_and_transcripts_store_once_after_consent() {
     let status = home.raw(&["status"], "", true);
     assert!(status.out.contains("Shell history"), "{status:?}");
     assert!(status.out.contains("Agent transcripts"), "{status:?}");
+}
+
+/// FAT-1 fresh device: a new HOME with default XDG paths gets a 0600 key in a 0700
+/// folder, and a note goes in and comes back out after the process ends.
+#[test]
+fn fresh_home_gets_a_private_key_and_round_trips() {
+    use std::os::unix::fs::MetadataExt;
+    let home = Home::new("fresh-device");
+    let fatfish = |args: &[&str], stdin: &str| {
+        let mut c = home.command();
+        c.args(args);
+        run(c, stdin, false)
+    };
+    let init = fatfish(&["init"], "");
+    assert_eq!(init.code, 0, "{init:?}");
+    let key = home.0.join(".config/fatfish/agents.key");
+    let (file, dir) = (
+        fs::symlink_metadata(&key).unwrap(),
+        fs::metadata(key.parent().unwrap()).unwrap(),
+    );
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    assert_eq!(
+        (file.is_file(), file.mode() & 0o7777, file.len(), file.uid()),
+        (true, 0o600, 32, euid)
+    );
+    assert_eq!((dir.mode() & 0o7777, dir.uid()), (0o700, euid));
+    assert!(
+        home.0
+            .join(".local/share/fatfish/agents/journal.db")
+            .is_file()
+    );
+    assert_eq!(fatfish(&["source", "enable", "notes"], "").code, 0);
+    let note = fatfish(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--text",
+            "Rotated the synthetic fixture",
+        ],
+        "",
+    );
+    assert_eq!(note.code, 0, "{note:?}");
+    let found = fatfish(&["search", "rotated", "--json"], "");
+    assert_eq!(found.code, 0, "{found:?}");
+    assert!(
+        found.out.contains("Rotated the synthetic fixture"),
+        "{found:?}"
+    );
+    let status = fatfish(&["status"], "");
+    assert_eq!(status.code, 0, "{status:?}");
+}
+
+/// FAT-1: a key folder open to group or others is refused on every command, as OpenSSH does,
+/// naming the folder and the chmod. Nothing is chmodded for you.
+#[test]
+fn an_open_key_folder_is_refused_with_its_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("open-key-dir");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let dir = home.0.join("h");
+    for mode in [0o755, 0o750, 0o710, 0o701] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        let status = home.run(&["status"], "", false);
+        assert_eq!(
+            (status.code, status.out.as_str(), status.err.as_str()),
+            (
+                2,
+                "{\"v\":1,\"ok\":false,\"code\":\"key_permissions_too_open\",\"retryable\":false}\n",
+                "Key folder is open to others\nFix it with: chmod 700 ~/h\n"
+            ),
+            "{mode:o}"
+        );
+        let init = home.run(&["init"], "", true);
+        assert_eq!(
+            (init.code, init.err.as_str()),
+            (
+                2,
+                "Key folder is open to others, nothing changed\nFix it with: chmod 700 ~/h\n"
+            ),
+            "{mode:o}"
+        );
+        let search = home.run(&["search", "anything"], "", true);
+        assert_eq!(search.code, 2, "{mode:o}");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+            mode,
+            "never chmodded"
+        );
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(home.run(&["status"], "", false).code, 0);
+}
+
+/// FAT-1: a 0644, 0640 or 0604 key is refused on every command, not only init, with the
+/// path and the chmod; the mode is left as it was.
+#[test]
+fn a_readable_key_file_is_refused_with_its_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("open-key-file");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let key = home.0.join("h/agents.key");
+    for mode in [0o644, 0o640, 0o604, 0o660] {
+        fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+        let recent = home.run(&["recent"], "", true);
+        assert_eq!(
+            (recent.code, recent.err.as_str()),
+            (
+                2,
+                "Key file is readable by others\nFix it with: chmod 600 ~/h/agents.key\n"
+            ),
+            "{mode:o}"
+        );
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o7777,
+            mode,
+            "never chmodded"
+        );
+    }
+    // A loose file and a loose folder: the file is named first, then the folder.
+    fs::set_permissions(home.0.join("h"), fs::Permissions::from_mode(0o755)).unwrap();
+    let both = home.run(&["status"], "", true);
+    assert_eq!(
+        both.err,
+        "Key file is readable by others\nFix it with: chmod 600 ~/h/agents.key\n"
+    );
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let dir_only = home.run(&["status"], "", true);
+    assert_eq!(
+        dir_only.err,
+        "Key folder is open to others\nFix it with: chmod 700 ~/h\n"
+    );
+}
+
+/// FAT-1: `init` into a folder that already exists open to others writes no key.
+#[test]
+fn init_into_an_open_folder_writes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("init-open-dir");
+    let dir = home.0.join("h");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let init = home.run(&["init"], "", true);
+    assert_eq!(
+        (init.code, init.err.as_str()),
+        (
+            2,
+            "Key folder is open to others, nothing changed\nFix it with: chmod 700 ~/h\n"
+        )
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "no key, no journal");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        fs::metadata(dir.join("agents.key")).unwrap().mode() & 0o7777,
+        0o600
+    );
 }

@@ -534,6 +534,18 @@ impl Cli {
         {
             lines[0] = copy::JOURNAL_SYMLINK.to_owned();
         }
+        // `key_permissions_too_open` covers the key file and its folder; say which, with
+        // the path and the fix, as OpenSSH does for its keys. Nothing is chmodded (FAT-1).
+        let key_fix = match (code, self.paths.as_ref()) {
+            ("key_permissions_too_open", Some(paths)) => {
+                let (headline, fix) = key_fix(paths);
+                if let Some(headline) = headline {
+                    lines[0] = headline.to_owned();
+                }
+                Some(fix)
+            }
+            _ => None,
+        };
         if init
             && matches!(
                 code,
@@ -547,10 +559,8 @@ impl Cli {
                 "Expected the journal at {}",
                 journal.unwrap_or_default()
             )),
-            "key_permissions_too_open" if init => lines.push(format!(
-                "Fix it with: chmod 600 {}",
-                key.unwrap_or_default()
-            )),
+            "key_permissions_too_open" => lines.extend(key_fix),
+            "key_invalid" => lines.push(format!("Key file: {}", key.unwrap_or_default())),
             "key_missing" if init => lines.push("To start fresh: fatfish init --home DIR".into()),
             _ => {}
         }
@@ -1189,6 +1199,32 @@ fn journal_dir(path: &Path) -> String {
 }
 
 /// A path for a person: `~` for the home directory, a journal with its `/`.
+/// The headline to use instead of the key file's, when it is the folder that is refused,
+/// and the fix line naming the path.
+fn key_fix(paths: &Paths) -> (Option<&'static str>, String) {
+    use std::os::unix::fs::MetadataExt;
+    let file_open = std::fs::symlink_metadata(&paths.key).is_ok_and(|m| m.mode() & 0o077 != 0);
+    let dir = paths.key.parent().unwrap_or(Path::new("/"));
+    if file_open {
+        return (
+            None,
+            format!("Fix it with: chmod 600 {}", shown(&paths.key, false)),
+        );
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if std::fs::metadata(dir).is_ok_and(|m| m.uid() != euid) {
+        return (
+            Some(copy::KEY_DIR_NOT_YOURS),
+            "Move your key and journal to a folder you own: fatfish init --home DIR".to_owned(),
+        );
+    }
+    (
+        Some(copy::KEY_DIR_OPEN),
+        format!("Fix it with: chmod 700 {}", shown(dir, false)),
+    )
+}
+
 fn shown(path: &Path, dir: bool) -> String {
     // The journal reports canonical paths (macOS /var -> /private/var); HOME may be a link.
     let home = std::env::var_os("HOME").map(PathBuf::from);

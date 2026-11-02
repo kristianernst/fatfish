@@ -3,9 +3,9 @@
 //! vector exists. No model, or no vectors: the bm25 query is unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -713,7 +713,7 @@ pub fn install_runtime(dest_dir: &Path, source: &Path) -> Result<(), String> {
             "runtime file {name} does not match the pinned sha256"
         ));
     }
-    fs::create_dir_all(dest_dir).map_err(|_| "runtime_install_failed".to_owned())?;
+    private_dirs(dest_dir).map_err(|_| "runtime_install_failed".to_owned())?;
     let to = dest_dir.join(name);
     let mut file = OpenOptions::new()
         .write(true)
@@ -742,6 +742,12 @@ fn file_matches_pin(path: &Path, pin: &str) -> bool {
     hex(&Sha256::digest(&bytes)) == pin
 }
 
+/// Missing dirs are made 0700: these live under the key's folder, and an install before
+/// `fatfish init` must not leave that folder open to others (FAT-1).
+fn private_dirs(dir: &Path) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
 pub fn install_model(dest: &Path, source: &Path) -> Result<(), String> {
     install_pinned(dest, source, MODEL_FILES)
 }
@@ -761,7 +767,7 @@ pub(crate) fn install_pinned(
         }
         let to = dest.join(name);
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(|_| "model_install_failed".to_owned())?;
+            private_dirs(parent).map_err(|_| "model_install_failed".to_owned())?;
         }
         let mut file = OpenOptions::new()
             .write(true)

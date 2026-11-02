@@ -19,6 +19,22 @@ What fatfish does on main today, what it doesn't do yet, and where it runs.
 - Ships an agent skill (`plugins/fatfish`) for Claude Code, Codex and other agents.
 - The macOS menu bar app also opens a window over the CLI: journal health and sources, a timeline of recent items, search, and adding a note.
 
+## Key file and threat model
+
+The journal is SQLCipher, keyed by 32 random bytes in `agents.key` (`~/.config/fatfish/agents.key` by default). There is no OS key store: no released build ever keyed a journal via Keychain; only the retired SP-03 test harness did (FAT-1).
+
+- `fatfish init` creates the key with `O_EXCL` and mode 0600 at creation, never a chmod afterwards, in a folder it makes 0700. An existing folder that group or others can open is refused before the key is written.
+- Every command refuses a key file that is not a regular file, is a symlink, is not owned by you, is not 32 bytes, or has any group or other bits; and a key folder (symlinks followed) that is not yours or has any group or other bits. The error names the path and the `chmod 600` or `chmod 700` fix. fatfish never chmods it for you.
+- Backups: on macOS `init` marks the key excluded from Time Machine (the attribute `tmutil addexclusion` sets), best effort. A key made before this change isn't marked; run `tmutil addexclusion ~/.config/fatfish/agents.key` once. Linux has no standard flag: exclude `~/.config/fatfish/agents.key` in your backup tool (for example restic or borg `--exclude`, or Déjà Dup's ignore list). The journal can be backed up; it is unreadable without the key. Keep a copy of the key yourself (a password manager) if you want to restore from a backup.
+
+It protects against other local users: they can't read your key, so they can't open your journal. It does **not** protect against:
+
+- malware or any process running as your user, which can read the key like fatfish does;
+- root or an administrator;
+- a stolen or imaged disk that isn't encrypted, since the key sits on it in the clear.
+
+Use full-disk encryption: FileVault on macOS, LUKS on Linux.
+
 ## What it doesn't do yet
 
 - No background or continuous capture. Nothing is recorded unless you or an agent asks.

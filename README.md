@@ -66,6 +66,8 @@ This creates your key and your journal, and prints where they are:
 
 If `XDG_CONFIG_HOME` is set (an absolute path), the key goes to `$XDG_CONFIG_HOME/fatfish/agents.key`; if `XDG_DATA_HOME` is set, the journal goes to `$XDG_DATA_HOME/fatfish/agents/`. With `--home DIR` or `FATFISH_HOME`, both live under DIR. Running `fatfish init` again changes nothing. `fatfish status` exits 0 once you're set up.
 
+The key file is yours alone: mode 0600, in a folder that is 0700. Like ssh, fatfish refuses to use a key file or key folder that group or others can open, and tells you the fix (`chmod 600` for the file, `chmod 700` for the folder); it never changes the mode itself. On macOS the key is excluded from Time Machine. Keep your own copy somewhere safe: a backup of the journal is unreadable without it. What this does and doesn't protect against is in [docs/scope.md](docs/scope.md#key-file-and-threat-model).
+
 ### Add a note and read it back
 
 Capture stays off until you enable a source. `fatfish source` turns one source on, off, or pauses it. Pause keeps consent; disable revokes it.

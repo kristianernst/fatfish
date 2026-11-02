@@ -4,7 +4,10 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
-## 2026-11-02: global git hook, Linux capture notification, window design fixes
+## 2026-11-02: global git hook, Linux capture notification, window design fixes, owner-only key
+
+- Key file (FAT-1): every command now refuses a key folder that group or others can open, or that isn't yours, as well as a loose key file, like ssh. The message names the path and the fix (`chmod 700 <folder>` or `chmod 600 <key>`) on every command, not only `init`; nothing is chmodded for you. `init` refuses such a folder before writing the key. On macOS `init` excludes the key from Time Machine; for a key made earlier, run `tmutil addexclusion ~/.config/fatfish/agents.key`. Model and runtime installs and the global git hook folder no longer create the key folder 0755. Threat model in [docs/scope.md](docs/scope.md#key-file-and-threat-model).
+- The Keychain / Personal Team continuity path is retired (FAT-1): the SP-03 Swift probe (`FatFishProbe.app`), its Keychain isolation fixture, the Personal Team provisioning and re-sign checks, the Rust FFI behind them and their evidence scripts are deleted. No migration: no released build keyed a journal via Keychain; SP-03 harness only. `fatfish.app` signing is unchanged.
 
 - `fatfish feed-git hook install --global` feeds every commit in every repo through git's global `core.hooksPath`, forwarding to each repo's own hooks. A repo's first commit after install stores its last 30 days. `hook status --global` and `hook uninstall --global` check and undo it (#252).
 - Linux `fatfish capture-window` posts a desktop notification when stdout is not a terminal, as from a desktop shortcut: captured, nothing captured, or window capture off. The window title is not in it; cards are transient and low urgency. Without a notification service, output and exit codes are unchanged (FAT-7, #260).
