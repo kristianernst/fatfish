@@ -1,0 +1,30 @@
+#!/bin/sh
+# Download the pinned EmbeddingGemma 2 files into DEST and check their
+# sha256 against MODEL_FILES in src/journal/hybrid.rs. Does not write into
+# the repo. fatfish does not run this script and does not download a model:
+# you run it, then `fatfish embed --install-model DEST` checks the pins again
+# and copies the files under the fatfish home. About 330 MB.
+# Source: huggingface.co/onnx-community/embeddinggemma-2-ONNX at a fixed
+# revision (the text model, int8). License: Apache 2.0, see
+# docs/design/hybrid-search.md.
+# Usage: sh scripts/fetch-model.sh DEST
+set -eu
+if [ $# -ne 1 ]; then
+    echo "usage: sh scripts/fetch-model.sh DEST" >&2
+    exit 64
+fi
+dest=$1
+base=https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/daa72c51243991dfcaf9f9137d2c573d8f7790c0
+mkdir -p "$dest/onnx"
+
+fetch() {
+    name=$1
+    pin=$2
+    curl -fsSL -o "$dest/$name.part" "$base/$name"
+    echo "$pin  $dest/$name.part" | sha256sum -c -
+    mv "$dest/$name.part" "$dest/$name"
+}
+
+fetch tokenizer.json 4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4
+fetch onnx/model_quantized.onnx d06edd601f851c633a2519304cbeb8dc6170d7ceb61b436625c17fb9b6e74953
+fetch onnx/model_quantized.onnx_data 278a7ff1248c3618e4bd11a607fc54f7bdc7778854230f3956d3f86bd9db4f3b

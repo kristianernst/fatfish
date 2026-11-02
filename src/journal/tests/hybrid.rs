@@ -327,13 +327,42 @@ fn real_model_smoke() {
     }
     #[cfg(feature = "embed-ort")]
     {
+        let loading = Instant::now();
         let encoder = super::super::gemma::load(&dir).unwrap();
+        let load_ms = loading.elapsed().as_secs_f64() * 1000.0;
         let _ = encoder.embed_query("warmup").unwrap();
         let started = Instant::now();
         let vec = encoder.embed_query("alpha").unwrap();
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(vec.len(), 256);
         eprintln!("real model smoke: dim {} in {ms:.2} ms", vec.len());
+        // scripts/bench-quality.py passes its queries and documents here to
+        // time the embed path in process, without the per-call model load.
+        if let Some(path) = std::env::var_os("FATFISH_BENCH_TEXTS") {
+            let texts: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let time = |key: &str, embed: &dyn Fn(&str) -> Vec<f32>| {
+                let mut ms: Vec<f64> = texts[key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|text| {
+                        let started = Instant::now();
+                        assert_eq!(embed(text.as_str().unwrap()).len(), 256);
+                        started.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                ms.sort_by(f64::total_cmp);
+                let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
+                serde_json::json!({"n": ms.len(), "p50_ms": at(0.5), "p95_ms": at(0.95)})
+            };
+            let query = time("queries", &|text| encoder.embed_query(text).unwrap());
+            let document = time("documents", &|text| encoder.embed_document(text).unwrap());
+            println!(
+                "bench-embed {}",
+                serde_json::json!({"load_ms": load_ms, "query": query, "document": document})
+            );
+        }
     }
 }
 

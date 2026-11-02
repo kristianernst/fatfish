@@ -1,0 +1,323 @@
+[
+ {
+  "q": "stripe webhook signature",
+  "kind": "keyword",
+  "relevant": [
+   "stripe-0",
+   "stripe-1",
+   "stripe-2"
+  ]
+ },
+ {
+  "q": "payment provider callbacks rejected as forged",
+  "kind": "paraphrase",
+  "relevant": [
+   "stripe-0",
+   "stripe-1",
+   "stripe-2"
+  ]
+ },
+ {
+  "q": "session cookie max-age",
+  "kind": "keyword",
+  "relevant": [
+   "session-0",
+   "session-1",
+   "session-2"
+  ]
+ },
+ {
+  "q": "people get logged out too quickly",
+  "kind": "paraphrase",
+  "relevant": [
+   "session-0",
+   "session-1",
+   "session-2"
+  ]
+ },
+ {
+  "q": "invoice pdf",
+  "kind": "keyword",
+  "relevant": [
+   "invoice-0",
+   "invoice-1",
+   "invoice-2"
+  ]
+ },
+ {
+  "q": "billing documents show numbers in the wrong columns",
+  "kind": "paraphrase",
+  "relevant": [
+   "invoice-0",
+   "invoice-1",
+   "invoice-2"
+  ]
+ },
+ {
+  "q": "dark mode toggle",
+  "kind": "keyword",
+  "relevant": [
+   "darkmode-0",
+   "darkmode-1",
+   "darkmode-2"
+  ]
+ },
+ {
+  "q": "follow the operating system appearance for colours",
+  "kind": "paraphrase",
+  "relevant": [
+   "darkmode-0",
+   "darkmode-1",
+   "darkmode-2"
+  ]
+ },
+ {
+  "q": "autovacuum orders",
+  "kind": "keyword",
+  "relevant": [
+   "vacuum-0",
+   "vacuum-1",
+   "vacuum-2"
+  ]
+ },
+ {
+  "q": "table keeps growing with dead rows",
+  "kind": "paraphrase",
+  "relevant": [
+   "vacuum-0",
+   "vacuum-1",
+   "vacuum-2"
+  ]
+ },
+ {
+  "q": "retry test manual clock",
+  "kind": "keyword",
+  "relevant": [
+   "flaky-0",
+   "flaky-1",
+   "flaky-2"
+  ]
+ },
+ {
+  "q": "intermittent failures on the build machines",
+  "kind": "paraphrase",
+  "relevant": [
+   "flaky-0",
+   "flaky-1",
+   "flaky-2"
+  ]
+ },
+ {
+  "q": "distroless dockerfile",
+  "kind": "keyword",
+  "relevant": [
+   "docker-0",
+   "docker-1",
+   "docker-2"
+  ]
+ },
+ {
+  "q": "shrink the container so deploys pull faster",
+  "kind": "paraphrase",
+  "relevant": [
+   "docker-0",
+   "docker-1",
+   "docker-2"
+  ]
+ },
+ {
+  "q": "thumbnail cache leak",
+  "kind": "keyword",
+  "relevant": [
+   "leak-0",
+   "leak-1",
+   "leak-2"
+  ]
+ },
+ {
+  "q": "process uses more and more RAM overnight",
+  "kind": "paraphrase",
+  "relevant": [
+   "leak-0",
+   "leak-1",
+   "leak-2"
+  ]
+ },
+ {
+  "q": "meeting times utc",
+  "kind": "keyword",
+  "relevant": [
+   "timezone-0",
+   "timezone-1",
+   "timezone-2"
+  ]
+ },
+ {
+  "q": "events show one hour off after clocks change",
+  "kind": "paraphrase",
+  "relevant": [
+   "timezone-0",
+   "timezone-1",
+   "timezone-2"
+  ]
+ },
+ {
+  "q": "rate limiter search endpoint",
+  "kind": "keyword",
+  "relevant": [
+   "ratelimit-0",
+   "ratelimit-1",
+   "ratelimit-2"
+  ]
+ },
+ {
+  "q": "stop one client from overwhelming the API",
+  "kind": "paraphrase",
+  "relevant": [
+   "ratelimit-0",
+   "ratelimit-1",
+   "ratelimit-2"
+  ]
+ },
+ {
+  "q": "dkim spf",
+  "kind": "keyword",
+  "relevant": [
+   "email-0",
+   "email-1",
+   "email-2"
+  ]
+ },
+ {
+  "q": "messages to customers end up as junk",
+  "kind": "paraphrase",
+  "relevant": [
+   "email-0",
+   "email-1",
+   "email-2"
+  ]
+ },
+ {
+  "q": "locale catalog german",
+  "kind": "keyword",
+  "relevant": [
+   "i18n-0",
+   "i18n-1",
+   "i18n-2"
+  ]
+ },
+ {
+  "q": "shop pages still English for foreign visitors",
+  "kind": "paraphrase",
+  "relevant": [
+   "i18n-0",
+   "i18n-1",
+   "i18n-2"
+  ]
+ },
+ {
+  "q": "reindex products",
+  "kind": "keyword",
+  "relevant": [
+   "reindex-0",
+   "reindex-1",
+   "reindex-2"
+  ]
+ },
+ {
+  "q": "catalog lookup shows outdated prices",
+  "kind": "paraphrase",
+  "relevant": [
+   "reindex-0",
+   "reindex-1",
+   "reindex-2"
+  ]
+ },
+ {
+  "q": "apns device tokens",
+  "kind": "keyword",
+  "relevant": [
+   "push-0",
+   "push-1",
+   "push-2"
+  ]
+ },
+ {
+  "q": "phone alerts stopped arriving for apple users",
+  "kind": "paraphrase",
+  "relevant": [
+   "push-0",
+   "push-1",
+   "push-2"
+  ]
+ },
+ {
+  "q": "csv export stream",
+  "kind": "keyword",
+  "relevant": [
+   "csv-0",
+   "csv-1",
+   "csv-2"
+  ]
+ },
+ {
+  "q": "large spreadsheet download times out",
+  "kind": "paraphrase",
+  "relevant": [
+   "csv-0",
+   "csv-1",
+   "csv-2"
+  ]
+ },
+ {
+  "q": "onboarding_v2 flag",
+  "kind": "keyword",
+  "relevant": [
+   "flags-0",
+   "flags-1",
+   "flags-2"
+  ]
+ },
+ {
+  "q": "gradually release the new signup experience",
+  "kind": "paraphrase",
+  "relevant": [
+   "flags-0",
+   "flags-1",
+   "flags-2"
+  ]
+ },
+ {
+  "q": "certbot renew",
+  "kind": "keyword",
+  "relevant": [
+   "tls-0",
+   "tls-1",
+   "tls-2"
+  ]
+ },
+ {
+  "q": "https stops working when the cert runs out",
+  "kind": "paraphrase",
+  "relevant": [
+   "tls-0",
+   "tls-1",
+   "tls-2"
+  ]
+ },
+ {
+  "q": "kubernetes helm chart upgrade",
+  "kind": "negative",
+  "relevant": []
+ },
+ {
+  "q": "quarterly sales forecast spreadsheet",
+  "kind": "negative",
+  "relevant": []
+ },
+ {
+  "q": "bluetooth headphones pairing",
+  "kind": "negative",
+  "relevant": []
+ }
+]

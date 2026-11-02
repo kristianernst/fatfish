@@ -2,6 +2,8 @@
 
 Status: proposal, conditionally signed off (George), 2026-10-13. Scope: journal format 4 → 5. Docs only.
 
+Shipped in #234. Measured recall, MRR and latency on a synthetic corpus: [search-quality.md](search-quality.md). Getting the model: [../embeddings.md](../embeddings.md).
+
 ## Recommendation
 1. **Keep FTS5 BM25 as the primary path.** Today that is `text_search` (fts5, `unicode61`, secure-delete) in `contracts/001_journal.sql`.
 2. **Add dense retrieval with EmbeddingGemma 2, text-only (270M), stored at 256d** inside the SQLCipher journal. Search it brute-force in Rust at first. Fuse with BM25 using **RRF (k=60)** plus QMD's top-rank bonus.

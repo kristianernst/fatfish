@@ -1,0 +1,51 @@
+{"key": "stripe-0", "feeder": "git", "text": "Verify Stripe webhook signatures before parsing the event body. Rejects replays older than five minutes."}
+{"key": "stripe-1", "feeder": "note", "text": "Stripe webhook secret rotated in staging; the signature check reads STRIPE_WEBHOOK_SECRET now."}
+{"key": "stripe-2", "feeder": "transcript", "text": "How do I test the Stripe webhook locally with the CLI forwarding events to my machine?"}
+{"key": "session-0", "feeder": "git", "text": "Extend the refresh window: session cookies were dropped after 15 minutes instead of 12 hours."}
+{"key": "session-1", "feeder": "transcript", "text": "Users keep getting signed out of the dashboard after a few minutes, can you find out why?"}
+{"key": "session-2", "feeder": "note", "text": "Session cookie max-age was set in seconds but read as minutes."}
+{"key": "invoice-0", "feeder": "git", "text": "Render invoice PDFs with embedded fonts so the totals line up."}
+{"key": "invoice-1", "feeder": "shell", "text": "python tools/render_invoice.py --pdf --out /tmp/invoice-4471.pdf"}
+{"key": "invoice-2", "feeder": "note", "text": "Invoice PDF totals were misaligned because the fallback font has different digit widths."}
+{"key": "darkmode-0", "feeder": "git", "text": "Add a dark mode toggle that defaults to prefers-color-scheme."}
+{"key": "darkmode-1", "feeder": "note", "text": "Dark mode: keep the toggle but start from the OS appearance setting."}
+{"key": "darkmode-2", "feeder": "transcript", "text": "Can the settings page remember whether I picked the light or the dark theme?"}
+{"key": "vacuum-0", "feeder": "shell", "text": "psql -c 'VACUUM (VERBOSE, ANALYZE) orders;'"}
+{"key": "vacuum-1", "feeder": "note", "text": "Postgres autovacuum is falling behind on the orders table; bloat is at 40%."}
+{"key": "vacuum-2", "feeder": "git", "text": "Tune autovacuum_vacuum_scale_factor for the orders table."}
+{"key": "flaky-0", "feeder": "git", "text": "Replace the sleep with a manual clock in the retry test so it stops failing on slow runners."}
+{"key": "flaky-1", "feeder": "note", "text": "The retry test fails about one run in twenty on CI; suspect timing."}
+{"key": "flaky-2", "feeder": "transcript", "text": "This test passes on my laptop but sometimes fails on the CI server, can you make it deterministic?"}
+{"key": "docker-0", "feeder": "git", "text": "Use a multi-stage Dockerfile and a distroless base to cut the image from 1.2 GB to 180 MB."}
+{"key": "docker-1", "feeder": "shell", "text": "docker build -t api:slim --target runtime ."}
+{"key": "docker-2", "feeder": "note", "text": "Image pulls take minutes on the edge nodes because the container is over a gigabyte."}
+{"key": "leak-0", "feeder": "git", "text": "Fix a leak in the image thumbnail cache: entries were never evicted."}
+{"key": "leak-1", "feeder": "note", "text": "Worker RSS climbs to 3 GB by morning; the heap profile points at the thumbnail cache."}
+{"key": "leak-2", "feeder": "shell", "text": "heaptrack ./target/release/thumbd --serve"}
+{"key": "timezone-0", "feeder": "git", "text": "Store meeting times in UTC and convert them at render time."}
+{"key": "timezone-1", "feeder": "transcript", "text": "Calendar invites show the wrong hour for people in Sydney, what is going on?"}
+{"key": "timezone-2", "feeder": "note", "text": "The DST switch moved every recurring event by one hour for EU users."}
+{"key": "ratelimit-0", "feeder": "git", "text": "Add a token bucket rate limiter to the public search endpoint: 20 requests per second per key."}
+{"key": "ratelimit-1", "feeder": "note", "text": "One customer script hammered /search at 900 rps and starved everyone else."}
+{"key": "ratelimit-2", "feeder": "shell", "text": "wrk -t4 -c64 -d30s http://localhost:8080/search?q=test"}
+{"key": "email-0", "feeder": "git", "text": "Sign outgoing mail with DKIM and publish the SPF record."}
+{"key": "email-1", "feeder": "note", "text": "Password reset emails land in spam for Outlook users."}
+{"key": "email-2", "feeder": "transcript", "text": "Why are our reset emails going to junk folders?"}
+{"key": "i18n-0", "feeder": "git", "text": "Extract German and French strings into the locale catalog."}
+{"key": "i18n-1", "feeder": "note", "text": "The checkout button still says 'Pay now' in the German build."}
+{"key": "i18n-2", "feeder": "transcript", "text": "Can you find untranslated text in the checkout flow?"}
+{"key": "reindex-0", "feeder": "shell", "text": "esctl reindex products --batch 500"}
+{"key": "reindex-1", "feeder": "git", "text": "Rebuild the product search index nightly instead of on every write."}
+{"key": "reindex-2", "feeder": "note", "text": "Product search returned stale prices because the index lagged by hours."}
+{"key": "push-0", "feeder": "git", "text": "Register APNs device tokens on login and drop them on logout."}
+{"key": "push-1", "feeder": "note", "text": "iOS users stopped getting push notifications after the certificate expired."}
+{"key": "push-2", "feeder": "transcript", "text": "Why don't notifications arrive on iPhones anymore?"}
+{"key": "csv-0", "feeder": "git", "text": "Stream the CSV export instead of building it in memory."}
+{"key": "csv-1", "feeder": "note", "text": "Exporting 2 million rows to CSV times out after 30 seconds."}
+{"key": "csv-2", "feeder": "shell", "text": "time ./bin/export --format csv --account 812 > /tmp/acct-812.csv"}
+{"key": "flags-0", "feeder": "git", "text": "Gate the new onboarding wizard behind the onboarding_v2 feature flag."}
+{"key": "flags-1", "feeder": "note", "text": "Roll out onboarding_v2 to 10% of new signups first."}
+{"key": "flags-2", "feeder": "transcript", "text": "How do I turn the new signup flow on just for internal staff?"}
+{"key": "tls-0", "feeder": "shell", "text": "certbot renew --dry-run"}
+{"key": "tls-1", "feeder": "note", "text": "The staging certificate expires on Friday; the auto-renew cron is missing."}
+{"key": "tls-2", "feeder": "git", "text": "Add a systemd timer that renews certificates weekly."}

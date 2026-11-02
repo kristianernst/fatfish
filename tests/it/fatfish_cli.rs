@@ -1741,6 +1741,62 @@ fn status_goldens() {
     assert!(!home.0.join("h/agents").exists(), "never recreated");
 }
 
+/// The BRA-188 corpus ranks to the context-fix, context-release and
+/// context-empty goldens. Git commit times keep their offsets from frozen_now,
+/// shifted to today so they stay inside retention. Notes are dated when stored,
+/// which these goldens don't depend on (pickup and recent do, so they stay out).
+#[test]
+fn context_ranking_matches_the_bra188_goldens() {
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+    let home = Home::new("context-goldens");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let frozen = OffsetDateTime::parse("2026-10-08T07:30:00Z", &Rfc3339).unwrap();
+    let shift = OffsetDateTime::now_utc() - frozen;
+    let captured = fixture("corpus.captured_at.txt");
+    let mut lines = String::new();
+    for (line, at) in fixture("corpus.jsonl")
+        .lines()
+        .zip(captured.split_whitespace())
+    {
+        let mut item: Value = serde_json::from_str(line).unwrap();
+        if item["feeder"] == "git" {
+            let at = OffsetDateTime::parse(at, &Rfc3339).unwrap() + shift;
+            item["captured"] =
+                Value::from(at.replace_millisecond(0).unwrap().format(&Rfc3339).unwrap());
+        }
+        lines.push_str(&format!("{item}\n"));
+    }
+    let ingest = home.run(&["ingest"], &lines, false);
+    assert_eq!(ingest.code, 0, "{ingest:?}");
+    for (task, terms) in [
+        ("fix", "fix auth token refresh test"),
+        ("release", "release notes v0.4"),
+    ] {
+        for budget in ["200", "800", "4000"] {
+            let run = home.run(&["context", terms, "--budget", budget], "", false);
+            assert_eq!(
+                (run.code, run.out.as_str(), run.err.as_str()),
+                (
+                    0,
+                    fixture(&format!("context-{task}-{budget}.md")).as_str(),
+                    ""
+                ),
+                "context-{task}-{budget}"
+            );
+        }
+    }
+    let empty = home.run(
+        &["context", "deploy kubernetes", "--budget", "800"],
+        "",
+        false,
+    );
+    assert_eq!(
+        (empty.code, empty.out.as_str()),
+        (0, fixture("context-empty-800.md").as_str())
+    );
+}
+
 /// context end to end: markdown on a pipe and on a terminal, the budget golden, no --json.
 #[test]
 fn context_prints_markdown() {

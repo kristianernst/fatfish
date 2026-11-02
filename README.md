@@ -130,6 +130,20 @@ fatfish feed-transcripts
 
 `feed-transcripts` reads Claude Code's transcripts in `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`, or the folder you name) and stores only the prompts you typed, one item per prompt, under the project's folder name. Claude's replies, tool output and subagent turns are left out.
 
+### Optional: local embeddings
+
+Search and context use bm25 until you install a model and ONNX Runtime. With both, they also match by meaning. fatfish never downloads either one: you fetch them, and fatfish checks every file's sha256 before it copies it under its home.
+
+```sh
+sh scripts/fetch-model.sh ~/Downloads/embeddinggemma-2   # ~330 MB, Hugging Face
+sh scripts/vendor-ort.sh ~/Downloads/onnxruntime          # ONNX Runtime 1.31.0, GitHub
+fatfish embed --install-model ~/Downloads/embeddinggemma-2
+fatfish embed --install-runtime ~/Downloads/onnxruntime/libonnxruntime.so   # .dylib on macOS
+fatfish embed --backfill
+```
+
+See [docs/embeddings.md](docs/embeddings.md) for the pins, the cost and a known ONNX Runtime telemetry issue.
+
 ### The fatfish window (macOS)
 
 A menu-bar app shows your journal's health, sources and recent items, searches them, and adds notes. It runs the installed `~/.local/bin/fatfish` for everything, so install that first. It can't run `init` or `forget`, and it opens no network port. Build it with the Xcode command line tools and install it into `~/Applications`:
