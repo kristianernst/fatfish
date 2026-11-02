@@ -13,10 +13,10 @@ unsound = "all"
 yanked = "deny"
 # Any ignore needs an id, a reason and a ticket.
 ignore = [
-    # paste is a macro crate tokenizers 0.21.4 still depends on. Unmaintained,
+    # paste is a macro crate tokenizers 0.23.2 still depends on. Unmaintained,
     # not a vulnerability, and there is no upgrade. Drop this when tokenizers
     # stops pulling it in (BRA-276 follow-up).
-    { id = "RUSTSEC-2024-0436", reason = "tokenizers 0.21.4 depends on unmaintained paste. No vulnerability and no upgrade. BRA-276 follow-up." },
+    { id = "RUSTSEC-2024-0436", reason = "tokenizers 0.23.2 depends on unmaintained paste. No vulnerability and no upgrade. BRA-276 follow-up." },
 ]
 
 [licenses]
