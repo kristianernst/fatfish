@@ -54,8 +54,9 @@ fn init_runtime(lib: &Path) -> Result<(), String> {
             let path = lib.display().to_string();
             match catch_unwind(AssertUnwindSafe(|| {
                 ort::init_from(path)
-                    .with_telemetry(false)
-                    .commit()
+                    .map(|builder| {
+                        builder.with_telemetry(false).commit();
+                    })
                     .map_err(|err| err.to_string())
             })) {
                 Ok(result) => result.map(|_| ()),
