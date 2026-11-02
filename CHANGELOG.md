@@ -6,6 +6,7 @@ No generator. Only record what shipped.
 
 ## 2026-11-02: global git hook, Linux capture notification, window design fixes
 
+- Privacy fix: with the optional embedding model installed, the ONNX Runtime 1.31 library queued telemetry under `~/.cache/Microsoft/DeveloperTools/.onnxruntime/` and tried to send it to Microsoft despite `with_telemetry(false)`. fatfish now sets `ORT_DISABLE_TELEMETRY=1` at the top of `main` and on the background `embed --backfill`, refuses to load the runtime without it, and `scripts/check.sh` proves the model path makes no network call under `unshare -rn` when the model is present (FAT-5).
 - `fatfish feed-git hook install --global` feeds every commit in every repo through git's global `core.hooksPath`, forwarding to each repo's own hooks. A repo's first commit after install stores its last 30 days. `hook status --global` and `hook uninstall --global` check and undo it (#252).
 - Linux `fatfish capture-window` posts a desktop notification when stdout is not a terminal, as from a desktop shortcut: captured, nothing captured, or window capture off. The window title is not in it; cards are transient and low urgency. Without a notification service, output and exit codes are unchanged (FAT-7, #260).
 - Window design fixes: selected timeline rows use the soft control fill with the focus ring only for keyboard focus, keyboard hints are gone from rows, search and the palette, the timeline is a centered 720 px column, and the empty state shows the fish (FAT-7, #261).

@@ -38,6 +38,10 @@ fi
 # BRA-220(c): Linux unshare -rn CLI smoke (byte-identical + optional strace).
 # Offline harness first; the real smoke builds fatfish and runs on Linux only.
 sh scripts/test-unshare-smoke.sh
+# FAT-5: the embedding model path makes no network call (ONNX Runtime has
+# its own telemetry). Runs whenever the model and runtime are present
+# (FATFISH_MODEL_DIR, FATFISH_ORT_LIB); skips with a message otherwise.
+sh scripts/ort-no-network.sh
 # BRA-280: synthetic X11 AT-SPI walker. Opt-in only, never on by default.
 if [ "${FATFISH_LINUX_PROOF:-}" = 1 ]; then
   sh scripts/linux-capture-proof.sh

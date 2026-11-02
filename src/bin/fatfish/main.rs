@@ -22,6 +22,7 @@ use fatfish_spikes::engine::{
     Ask, Brief, Consent, Continuity, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
     Reader, Reads, Reject, Selector, Status, Window,
 };
+use fatfish_spikes::journal::RUNTIME_TELEMETRY_OFF;
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
 use serde::Serialize;
@@ -202,6 +203,13 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // FAT-5: ONNX Runtime reads ORT_DISABLE_TELEMETRY when it starts, which is
+    // later and on demand (ort's load-dynamic), possibly on another thread.
+    // SAFETY: this is the first statement of main, so this process has one
+    // thread: std starts none before main, nothing linked here starts one
+    // from a static constructor, and ONNX Runtime is not loaded yet. No
+    // other thread can read or write the environment while it is set.
+    unsafe { std::env::set_var(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1) };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let json = !std::io::stdout().is_terminal() || raw.iter().any(|a| a == "--json");
     let (args, parsed) = match Args::parse(&raw) {
@@ -215,6 +223,19 @@ fn main() -> ExitCode {
     };
     let result = parsed.and_then(|()| cli.run());
     ExitCode::from(result.unwrap_or_else(|fail| cli.fail(fail)))
+}
+
+/// The background `embed --backfill`. It sets ORT_DISABLE_TELEMETRY itself
+/// too, so the child that loads ONNX Runtime has it from its first
+/// instruction, whatever its own `main` does (FAT-5).
+fn backfill_command(exe: &Path, home: Option<&Path>) -> Command {
+    let mut child = Command::new(exe);
+    child.args(["embed", "--backfill"]);
+    if let Some(home) = home {
+        child.arg("--home").arg(home);
+    }
+    child.env(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1);
+    child
 }
 
 impl Cli {
@@ -481,12 +502,7 @@ impl Cli {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        let mut child = Command::new(exe);
-        child.args(["embed", "--backfill"]);
-        if let Some(home) = &self.args.home {
-            child.arg("--home").arg(home);
-        }
-        let _ = child
+        let _ = backfill_command(&exe, self.args.home.as_deref())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1315,6 +1331,27 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    /// FAT-5: the background child that loads ONNX Runtime is started with
+    /// ORT_DISABLE_TELEMETRY=1 in its own environment.
+    #[test]
+    fn the_backfill_child_turns_runtime_telemetry_off() {
+        for home in [None, Some(std::path::Path::new("/tmp/fatfish-home"))] {
+            let child = backfill_command(std::path::Path::new("/bin/fatfish"), home);
+            let envs: Vec<_> = child.get_envs().collect();
+            assert!(
+                envs.contains(&(
+                    std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.0),
+                    Some(std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.1))
+                )),
+                "{envs:?}"
+            );
+            assert_eq!(RUNTIME_TELEMETRY_OFF, ("ORT_DISABLE_TELEMETRY", "1"));
+            let args: Vec<_> = child.get_args().collect();
+            assert_eq!(&args[..2], ["embed", "--backfill"]);
+            assert_eq!(args.len(), if home.is_some() { 4 } else { 2 });
+        }
+    }
 
     #[test]
     fn captured_notice_names_the_app_only() {
