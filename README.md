@@ -14,7 +14,15 @@ What you hand an agent with `fatfish context` goes wherever that agent sends it.
 
 ### Install
 
-You need Rust 1.91.1 or newer, installed with [rustup](https://rustup.rs): rustup picks up the version this repo pins in `rust-toolchain.toml`. A distro `cargo` (for example from apt) is usually too old and the install stops. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
+On Linux x86_64 or an Apple silicon Mac you can install a prebuilt release, with no Rust or compiler:
+
+```sh
+curl -fsSL https://github.com/kristianernst/fatfish/releases/latest/download/install-release.sh | sh
+```
+
+It downloads the release for your machine, checks its sha256, and installs it the same way as the build below: `fatfish` in `~/.local/bin`, plus `fatfish-walker` on Linux and `fatfish.app` in `~/Applications` on macOS. Set `FATFISH_VERSION` to a release tag to pick one. The Linux build needs glibc 2.30 or newer (Debian 11, Ubuntu 20.04 and later). macOS runs it without an Apple developer signature because curl does not mark what it downloads as quarantined; a browser download would be.
+
+To build from source instead, you need Rust 1.91.1 or newer, installed with [rustup](https://rustup.rs): rustup picks up the version this repo pins in `rust-toolchain.toml`. A distro `cargo` (for example from apt) is usually too old and the install stops. On Linux you also need `cc`, `make` and `perl` (Debian/Ubuntu: `sudo apt install build-essential perl`). On macOS you need the Xcode command line tools (`xcode-select --install`).
 
 If your Rust is too old, the install script stops with exit 1 before it builds and prints, for example:
 
@@ -107,6 +115,21 @@ It sets git's global `core.hooksPath` to fatfish's hooks, which run each repo's 
 
 `scripts/feed-git.sh` feeds the current repo. It calls `fatfish feed-git`.
 
+### Feed shell history and agent transcripts
+
+Both are off until you enable them, and both keep the last 30 days. A re-run stores nothing new.
+
+```sh
+fatfish source enable shell
+fatfish feed-shell
+fatfish source enable transcripts
+fatfish feed-transcripts
+```
+
+`feed-shell` reads `$HISTFILE`, else `~/.zsh_history` and `~/.bash_history`, or the files you name. It skips commands that may hold a secret (a token, key, password or auth word, a `user:password@` URL, a mysql `-p` password) and ones like `ls` and `cd`, and says how many secrets it skipped. Don't rely on that filter alone: start a command with a space to keep it out of your history.
+
+`feed-transcripts` reads Claude Code's transcripts in `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`, or the folder you name) and stores only the prompts you typed, one item per prompt, under the project's folder name. Claude's replies, tool output and subagent turns are left out.
+
 ### The fatfish window (macOS)
 
 A menu-bar app shows your journal's health, sources and recent items, searches them, and adds notes. It runs the installed `~/.local/bin/fatfish` for everything, so install that first. It can't run `init` or `forget`, and it opens no network port. Build it with the Xcode command line tools and install it into `~/Applications`:
@@ -138,6 +161,8 @@ The install script installs the binary, and on Linux `fatfish-walker`. Remove th
 ```sh
 rm -f ~/.local/bin/fatfish ~/.local/bin/fatfish-walker
 ```
+
+A macOS release also installed `~/Applications/fatfish.app`; remove it too.
 
 If you installed with `FATFISH_BIN_DIR`, remove them from that folder instead. The build itself stays in the clone's `target/` folder (or `$CARGO_TARGET_DIR`, if you set it) until you delete it.
 

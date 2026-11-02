@@ -12,7 +12,7 @@ mod tests;
 
 pub use crate::runtime::sink::Issue;
 pub use consent::{Ask, Consent, Hold, Set};
-pub use ingest::{Ingested, Line, Reject};
+pub use ingest::{Ingested, Line, Reject, looks_secret};
 pub use lens::Window;
 pub use status::{Continuity, Gap, Health, Source, State, upgrade_line};
 
@@ -40,7 +40,7 @@ use crate::storage::StorageProbe;
 use crate::storage::host::{fill_random, random_key};
 
 const WORKSPACE: &str = "agents";
-const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true},{"id":"agents-window-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"window"},"text":true}]}"#;
+const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true},{"id":"agents-window-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"window"},"text":true},{"id":"agents-shell-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"shell"},"text":true},{"id":"agents-transcript-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"transcript"},"text":true}]}"#;
 const MAX_LINES: usize = 500;
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -310,7 +310,7 @@ impl Engine {
         if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
             return Err(Error::of("workspace_mismatch"));
         }
-        for feeder in [Feeder::Git, Feeder::Note, Feeder::Window] {
+        for feeder in Feeder::ALL {
             let approved = json!({"source_id": source(feeder).as_str(), "kind": "agent",
                 "identity_method": "agent_feeder", "agent": {"feeder": feeder},
                 "approved_label": null, "approved_locator": null});
@@ -746,6 +746,8 @@ fn source(feeder: Feeder) -> SourceId {
         Feeder::Git => "fa7f1500-0000-4000-8000-000000000001",
         Feeder::Note => "fa7f1500-0000-4000-8000-000000000002",
         Feeder::Window => "fa7f1500-0000-4000-8000-000000000003",
+        Feeder::Shell => "fa7f1500-0000-4000-8000-000000000004",
+        Feeder::Transcript => "fa7f1500-0000-4000-8000-000000000005",
     };
     SourceId::parse(id).expect("fixed source")
 }
@@ -754,7 +756,7 @@ fn source_off(feeder: Feeder) -> Error {
     Error {
         code: "source_disabled",
         newer_format: None,
-        feeder: Some(consent::feeder_id(feeder).to_owned()),
+        feeder: Some(feeder.id().to_owned()),
     }
 }
 

@@ -4,6 +4,10 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-10-14: shell history and Claude Code prompts
+
+- Two new opt-in sources. `fatfish source enable shell` then `fatfish feed-shell` stores the last 30 days of zsh or bash commands, skipping ones that may hold a secret. `fatfish source enable transcripts` then `fatfish feed-transcripts` stores the prompts typed to Claude Code, one item per prompt. Ingest lines for both may carry `captured`.
+
 ## 2026-10-13: consent upgrade is loud
 
 - An existing journal with items and no consent row stays off. `fatfish status` lists those sources as off and names `fatfish source enable` for each one. Opening the journal does not enable them.

@@ -12,6 +12,10 @@ Commands
   source    Turn a source on, off, or pause it
   ingest    Store git commits or notes
   feed-git  Store recent commits from repos
+  feed-shell
+            Store recent shell commands
+  feed-transcripts
+            Store prompts you typed to Claude Code
   capture   Store the front window's text
   capture-window
             Store the focused Linux window
@@ -44,6 +48,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("source", SOURCE),
     ("ingest", INGEST),
     ("feed-git", FEED_GIT),
+    ("feed-shell", FEED_SHELL),
+    ("feed-transcripts", FEED_TRANSCRIPTS),
     ("capture", CAPTURE),
     ("capture-window", CAPTURE_WINDOW),
     ("search", SEARCH),
@@ -238,6 +244,64 @@ Example
   fatfish feed-git hook status ~/src/widgets
 ";
 
+const FEED_SHELL: &str = "\
+Usage: fatfish feed-shell [<history-file>...]
+
+Store shell commands from the last 30 days, oldest
+first. With no file, it reads $HISTFILE, else
+~/.zsh_history and ~/.bash_history. zsh and bash
+histories are read. A history without times keeps
+its newest 500 commands, dated when they're stored.
+A re-run stores nothing new: each command is kept
+once, by its time and text.
+
+Commands that may hold a secret are skipped, never
+sent: a token, key, password or auth word, a
+user:password@ URL, or a mysql -p password. So are
+ls, cd, pwd and other commands that say nothing
+about the work. One line on stderr counts the
+skipped secrets. Don't rely on this filter alone:
+start a command with a space to keep it out of your
+history.
+
+Enable shell first. Off or paused stores nothing.
+  fatfish source enable shell
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish feed-shell
+";
+
+const FEED_TRANSCRIPTS: &str = "\
+Usage: fatfish feed-transcripts [<folder>]
+
+Store the prompts you typed to Claude Code in the
+last 30 days, oldest first, one item per prompt,
+dated when you sent it. With no folder, it reads
+$CLAUDE_CONFIG_DIR/projects, else
+~/.claude/projects. The locator is the project's
+folder name. Claude's replies, tool output,
+subagent turns and slash commands are left out. A
+prompt over 32 KB is cut. A re-run stores nothing
+new: each prompt is kept once, by its id.
+
+A prompt that looks like it holds a key or token is
+skipped, never sent. One line on stderr counts
+them.
+
+Enable transcripts first. Off or paused stores
+nothing.
+  fatfish source enable transcripts
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish feed-transcripts
+";
+
 const SEARCH: &str = "\
 Usage: fatfish search <terms...> [options]
 
@@ -258,8 +322,8 @@ Options
                      (default 10)
   --since T          Only items since T:
                      2h, 1d or RFC3339
-  --feeder F         Only git, note or window; repeat
-                     for more
+  --feeder F         Only git, note, window, shell or
+                     transcript; repeat for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
   --json             Print JSON on a terminal too
@@ -283,8 +347,8 @@ Options
                      (default 10)
   --since T          Only items since T:
                      2h, 1d or RFC3339
-  --feeder F         Only git, note or window; repeat
-                     for more
+  --feeder F         Only git, note, window, shell or
+                     transcript; repeat for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
   --json             Print JSON on a terminal too
@@ -332,8 +396,8 @@ Options
   --budget N   Size in tokens, 100 to 4000
                (default 800)
   --since T    Only items since T: 2h, 1d or RFC3339
-  --feeder F   Only git, note or window; repeat for
-               more
+  --feeder F   Only git, note, window, shell or
+               transcript; repeat for more
 
 Example
   fatfish context \"fix auth token refresh test\" \\
@@ -342,14 +406,15 @@ Example
 
 const SOURCE: &str = "\
 Usage: fatfish source enable|disable|pause|resume
-       git|notes|window
+       git|notes|window|shell|transcripts
 
 Turn one source on, off, or pause it. enable and
 disable set consent. pause holds a source that is
 on and keeps that consent. resume continues it.
 Asking again for the same state changes nothing.
 
-git, notes and window. notes is the note feeder.
+git, notes, window, shell and transcripts. notes is
+the note feeder, transcripts the transcript feeder.
 A source never configured is left out of status.
 Ingest from it is refused until you enable it.
 

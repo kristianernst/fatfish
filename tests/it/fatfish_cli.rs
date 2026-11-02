@@ -2171,7 +2171,7 @@ fn a_gap_line_shows_on_context_line_two_and_exits_4() {
     for (line, err) in [
         (
             r#"{"v":1,"feeder":"mail","gap":true}"#,
-            "feeder must be git, note or window",
+            "feeder must be git, note, window, shell or transcript",
         ),
         (
             r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#,
@@ -2483,7 +2483,8 @@ fn closed_pipe() -> File {
     File::from(OwnedFd::from(write))
 }
 
-const SOURCE_USAGE: &str = "Usage: fatfish source enable|disable|pause|resume git|notes|window\n";
+const SOURCE_USAGE: &str =
+    "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts\n";
 
 /// George's BRA-277 rulings: the source command, Off with its hint, omitted
 /// sources, and paused/off leaving status and context at exit 0.
@@ -2513,12 +2514,12 @@ fn source_consent_matches_georges_rulings() {
             "Unknown action: stop. Use enable, disable, pause or resume\n",
         ),
         (
-            &["source", "enable", "shell"],
-            "Unknown source: shell. Use git, notes or window\n",
+            &["source", "enable", "mail"],
+            "Unknown source: mail. Use git, notes, window, shell or transcripts\n",
         ),
         (
             &["source", "enable", "note"],
-            "Unknown source: note. Use git, notes or window\n",
+            "Unknown source: note. Use git, notes, window, shell or transcripts\n",
         ),
     ] {
         let run = home.raw(args, "", true);
@@ -2686,4 +2687,81 @@ fn stdin_on_a_terminal_is_a_usage_error() {
         assert_eq!(out.status.code(), Some(64), "{cmd}: {out:?}");
         assert_eq!(String::from_utf8(out.stderr).unwrap(), line);
     }
+}
+
+/// feed-shell and feed-transcripts store nothing while their source is off, then
+/// once each, skipping lines that look like secrets, and status names both sources.
+#[test]
+fn feed_shell_and_transcripts_store_once_after_consent() {
+    use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+    let home = Home::new("feed-sources");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let at = (now - Duration::hours(2)).unix_timestamp();
+    let history = home.0.join(".zsh_history");
+    fs::write(
+        &history,
+        format!(
+            ": {at}:0;cargo build --release\n: {at}:0;ls\n: {at}:0;export GITHUB_TOKEN=abc\n\
+             : {}:0;gh pr view 12\n",
+            at + 60
+        ),
+    )
+    .unwrap();
+    let file = history.to_str().unwrap();
+
+    let off = home.raw(&["feed-shell", file], "", false);
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+    assert_eq!(home.raw(&["source", "enable", "shell"], "", false).code, 0);
+    let fed = home.raw(&["feed-shell", file], "", false);
+    assert_eq!(fed.code, 0, "{fed:?}");
+    assert_eq!(fed.err, "Skipped 1 command that may hold a secret.\n");
+    let statuses: Vec<_> = fed.json().iter().map(|l| l["status"].clone()).collect();
+    assert_eq!(statuses, ["ok", "ok"]);
+    let again = home.raw(&["feed-shell", file], "", false);
+    let statuses: Vec<_> = again.json().iter().map(|l| l["status"].clone()).collect();
+    assert_eq!(statuses, ["dup", "dup"]);
+    let stored = home.raw(&["recent", "--feeder", "shell"], "", false).json();
+    let texts: Vec<_> = stored.iter().map(|h| h["snippet"].clone()).collect();
+    assert_eq!(texts, ["gh pr view 12", "cargo build --release"]);
+    assert_eq!(stored[1]["locator"], "zsh_history");
+
+    let project = home.0.join("projects").join("-home-k-src-widgets");
+    fs::create_dir_all(&project).unwrap();
+    let sent = (now - Duration::hours(1)).format(&Rfc3339).unwrap();
+    fs::write(
+        project.join("s1.jsonl"),
+        format!(
+            "{{\"type\":\"user\",\"uuid\":\"p1\",\"timestamp\":\"{sent}\",\"cwd\":\"/home/k/src/widgets\",\"message\":{{\"role\":\"user\",\"content\":\"Fix the flaky footer test\"}}}}\n\
+             {{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"{sent}\",\"message\":{{\"role\":\"assistant\",\"content\":\"Done\"}}}}\n"
+        ),
+    )
+    .unwrap();
+    let dir = home.0.join("projects");
+    let dir = dir.to_str().unwrap();
+    assert_eq!(
+        home.raw(&["source", "enable", "transcripts"], "", false)
+            .code,
+        0
+    );
+    let fed = home.raw(&["feed-transcripts", dir], "", false);
+    assert_eq!((fed.code, fed.err.as_str()), (0, ""), "{fed:?}");
+    assert_eq!(fed.json().len(), 1);
+    let brief = home.raw(&["context", "flaky footer"], "", false);
+    assert!(brief.out.contains("Fix the flaky footer test"), "{brief:?}");
+    let hit = &home
+        .raw(&["recent", "--feeder", "transcript"], "", false)
+        .json()[0];
+    assert_eq!(
+        (hit["locator"].as_str(), hit["at"].as_str()),
+        (Some("widgets"), Some(sent.as_str()))
+    );
+
+    let status = home.raw(&["status"], "", true);
+    assert!(status.out.contains("Shell history"), "{status:?}");
+    assert!(status.out.contains("Agent transcripts"), "{status:?}");
 }

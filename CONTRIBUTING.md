@@ -14,6 +14,16 @@ Follow [`AGENTS.md`](AGENTS.md) for branching, PRs, review, and merge (Graphite 
 - Check the real exit code (a plain `| tee` hides it):
   `bash -o pipefail -c 'export PATH="$HOME/.cargo/bin:$PATH"; sh scripts/check.sh 2>&1 | tee /tmp/fatfish-check.log'; echo EXIT:$?`
 
+## Releases
+
+`sh scripts/package.sh` builds a prebuilt release for the machine it runs on into `dist/`: `fatfish-linux-x86_64.tar.gz` on a Linux x86_64 box, `fatfish-macos-arm64.tar.gz` (with `fatfish.app`, so it needs the macOS SDK) on an Apple silicon Mac, each with a `.sha256`, plus `install-release.sh`. GitHub Actions is down on billing, so no workflow builds releases: run it on both machines from the same tagged commit, then upload all files from both `dist/` folders to one GitHub release. `install-release.sh` downloads from `releases/latest/download/`, which only works without a login while the repository is public. A Linux binary runs only on glibc at least as new as the one it was built against, and `package.sh` prints that floor. Build the Linux release in Debian 11 so it needs only glibc 2.30 (built on Ubuntu 24.04 it needs 2.39):
+
+```sh
+docker run --rm -v "$PWD":/src -v "$HOME/.cargo/registry":/usr/local/cargo/registry -w /src \
+  -e CARGO_TARGET_DIR=/src/target/bullseye -e RUSTUP_TOOLCHAIN=1.91.1-x86_64-unknown-linux-gnu \
+  rust:1.91.1-bullseye sh -c 'git config --global --add safe.directory /src; sh scripts/package.sh'
+```
+
 ## Supply-chain check
 
 `sh scripts/supply-chain.sh` runs `cargo deny` against `deny.toml` (and `cargo audit` when installed). It is **not** part of `check.sh`: it needs network (RustSec DB) and tools that check.sh does not. No workflow runs it, including on `Cargo.lock` changes. `sh scripts/check.sh` is the local merge gate. `.github/workflows/ci.yml` is a partial mirror and triggers on every PR, pushes to main, and workflow_dispatch but fails on billing (GitHub Actions) (`docs/ci/README.md`).

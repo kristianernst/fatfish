@@ -1,6 +1,6 @@
 //! Per-source consent. A missing record is not a listed source, unless that
 //! source still has items: status shows those as off and does not write the row.
-//! Stored ids are `git`, `note`, and `window`; the CLI says `notes` for the note feeder.
+//! Stored ids are `Feeder::id`; the CLI says `notes` and `transcripts` for those feeders.
 
 use serde_json::{Map, Value, json};
 
@@ -35,31 +35,17 @@ pub struct Set {
     pub capture_enabled: bool,
 }
 
-/// Slots in feeder order: git, note, window. `None` was never configured.
+/// Slots in `Feeder::ALL` order. `None` was never configured.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Book([Option<Consent>; 3]);
-
-const FEEDERS: [Feeder; 3] = [Feeder::Git, Feeder::Note, Feeder::Window];
+pub struct Book([Option<Consent>; Feeder::ALL.len()]);
 
 fn ix(feeder: Feeder) -> usize {
-    match feeder {
-        Feeder::Git => 0,
-        Feeder::Note => 1,
-        Feeder::Window => 2,
-    }
-}
-
-pub fn feeder_id(feeder: Feeder) -> &'static str {
-    match feeder {
-        Feeder::Git => "git",
-        Feeder::Note => "note",
-        Feeder::Window => "window",
-    }
+    feeder as usize
 }
 
 impl Book {
     pub fn empty() -> Self {
-        Self([None; 3])
+        Self([None; Feeder::ALL.len()])
     }
 
     /// Fail closed: an unknown key or value is an error, not a silent off.
@@ -71,12 +57,7 @@ impl Book {
         let obj = value.as_object().ok_or(())?;
         let mut book = Self::empty();
         for (key, value) in obj {
-            let feeder = match key.as_str() {
-                "git" => Feeder::Git,
-                "note" => Feeder::Note,
-                "window" => Feeder::Window,
-                _ => return Err(()),
-            };
+            let feeder = Feeder::parse(key).ok_or(())?;
             let consent = match value.as_str() {
                 Some("enabled") => Consent::Enabled,
                 Some("paused") => Consent::Paused,
@@ -88,17 +69,17 @@ impl Book {
         Ok(book)
     }
 
-    /// Only sources the person has set, in git, note, window order.
+    /// Only sources the person has set, in `Feeder::ALL` order.
     pub fn encode(&self) -> String {
         let mut map = Map::new();
-        for feeder in FEEDERS {
+        for feeder in Feeder::ALL {
             if let Some(consent) = self.0[ix(feeder)] {
                 let word = match consent {
                     Consent::Enabled => "enabled",
                     Consent::Paused => "paused",
                     Consent::Off => "off",
                 };
-                map.insert(feeder_id(feeder).to_owned(), json!(word));
+                map.insert(feeder.id().to_owned(), json!(word));
             }
         }
         Value::Object(map).to_string()

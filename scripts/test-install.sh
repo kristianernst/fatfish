@@ -20,6 +20,9 @@
 #   - PATH hint: none when the dir is on PATH with a trailing slash or through
 #     a symlink; otherwise it names ~/.profile (Linux) or ~/.zshrc (Darwin)
 #     first, and the export line;
+#   - install-release.sh (file:// release, fake uname): installs a tarball
+#     whose sha256 matches, with fatfish.app into ~/Applications on macOS;
+#     a sha256 mismatch installs nothing; an unsupported machine is refused;
 #   - smoke.sh runs fatfish with XDG_RUNTIME_DIR in its temp dir, mode 700.
 set -eu
 cd "$(dirname "$0")/.."
@@ -33,7 +36,7 @@ bad() {
   fails=$((fails + 1))
 }
 
-for s in scripts/install.sh scripts/smoke.sh; do
+for s in scripts/install.sh scripts/install-bin.sh scripts/install-release.sh scripts/package.sh scripts/smoke.sh; do
   sh -n "$s" || bad "sh -n $s"
   if command -v dash >/dev/null 2>&1; then
     dash -n "$s" || bad "dash -n $s"
@@ -43,7 +46,7 @@ done
 # A PATH dir with only the tools install.sh uses, plus fakes.
 bin="$tmp/bin"
 mkdir -p "$bin"
-for tool in dirname uname sed mkdir mktemp cp chmod mv rm; do
+for tool in sh dirname uname sed mkdir mktemp cp chmod mv rm; do
   ln -s "$(command -v "$tool")" "$bin/$tool"
 done
 fake() {
@@ -273,6 +276,59 @@ if [ "$st" -ne 0 ] || [ ! -x "$tmp/home/.local/bin/fatfish" ] ||
   sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
   bad "default dir: want ~/.local/bin and the \$HOME/.local/bin hint (exit $st)"
 fi
+
+# install-release.sh against a file:// release, as package.sh lays it out.
+# uname is faked so every case runs on any host.
+rel="$tmp/rel"
+mkdir -p "$rel/fatfish-linux-x86_64" "$rel/fatfish-macos-arm64/fatfish.app/Contents" "$tmp/relbin"
+for t in linux-x86_64 macos-arm64; do
+  printf '#!/bin/sh\necho "fatfish 9.9.5 (release)"\n' >"$rel/fatfish-$t/fatfish"
+  cp "$root/scripts/install-bin.sh" "$rel/fatfish-$t/install.sh"
+done
+printf '#!/bin/sh\n[ "$1" = --help ]\n' >"$rel/fatfish-linux-x86_64/fatfish-walker"
+chmod +x "$rel"/fatfish-*/fatfish*
+: >"$rel/fatfish-macos-arm64/fatfish.app/Contents/Info.plist"
+for t in linux-x86_64 macos-arm64; do
+  tar -czf "$rel/fatfish-$t.tar.gz" -C "$rel" "fatfish-$t"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$rel" && sha256sum "fatfish-$t.tar.gz" >"fatfish-$t.tar.gz.sha256")
+  else
+    (cd "$rel" && shasum -a 256 "fatfish-$t.tar.gz" >"fatfish-$t.tar.gz.sha256")
+  fi
+done
+# release OS ARCH [ENV...]: run install-release.sh as uname -s OS, uname -m ARCH.
+release() {
+  printf '#!/bin/sh\ncase "$1" in -m) echo %s ;; *) echo %s ;; esac\n' "$2" "$1" >"$tmp/relbin/uname"
+  chmod +x "$tmp/relbin/uname"
+  shift 2
+  rm -rf "$tmp/rhome"
+  st=0
+  env -i HOME="$tmp/rhome" PATH="$tmp/relbin:$PATH" FATFISH_RELEASE_URL="file://$rel" \
+    FATFISH_BIN_DIR="$tmp/rdest" "$@" /bin/sh "$root/scripts/install-release.sh" >"$tmp/out" 2>"$tmp/err" || st=$?
+}
+rm -rf "$tmp/rdest"
+release Linux x86_64
+if [ "$st" -ne 0 ] || ! grep -q "Installed $tmp/rdest/fatfish: fatfish 9.9.5 (release)" "$tmp/out" ||
+  [ ! -x "$tmp/rdest/fatfish-walker" ] || [ -e "$tmp/rhome/Applications" ]; then
+  sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+  bad "release, Linux: want fatfish and fatfish-walker installed, no app (exit $st)"
+fi
+rm -rf "$tmp/rdest"
+release Darwin arm64
+if [ "$st" -ne 0 ] || ! grep -q "fatfish 9.9.5 (release)" "$tmp/out" ||
+  [ ! -f "$tmp/rhome/Applications/fatfish.app/Contents/Info.plist" ] || [ -e "$tmp/rdest/fatfish-walker" ]; then
+  sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
+  bad "release, macOS: want fatfish and fatfish.app installed, no walker (exit $st)"
+fi
+rm -rf "$tmp/rdest"
+echo "0000000000000000000000000000000000000000000000000000000000000000  fatfish-linux-x86_64.tar.gz" \
+  >"$rel/fatfish-linux-x86_64.tar.gz.sha256"
+release Linux x86_64
+[ "$st" -ne 0 ] && grep -q 'sha256 mismatch' "$tmp/err" && [ ! -e "$tmp/rdest" ] ||
+  bad "release, bad sha256: want a refusal and nothing installed (exit $st)"
+release Linux aarch64
+[ "$st" -ne 0 ] && grep -q 'no prebuilt fatfish for Linux aarch64' "$tmp/err" ||
+  bad "release, Linux aarch64: want a refusal (exit $st)"
 
 # smoke.sh gives fatfish its own XDG_RUNTIME_DIR, mode 700, inside its temp
 # dir (not the caller's). The fake records its env and fails init, so smoke
