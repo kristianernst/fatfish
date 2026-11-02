@@ -1334,8 +1334,21 @@ fn a_retry_before_the_rekey_replaces_the_older_copy() {
     for case in ["copied", "rekey_failed"] {
         let f = Fixture::new();
         let retry = if case == "copied" {
-            // The crash child's clock is 2026-09-15, when the -10 day row is not due yet.
-            format3_rows(&f, &[-30, -10, 4]);
+            // The crash child's clock is frozen at 2026-09-15. Stamp the rows against that
+            // instant, not the wall clock: the first is already due, the second becomes due
+            // only on the retry, and the third stays.
+            let stamp = |at: &str| {
+                let target = OffsetDateTime::parse(at, &Rfc3339).unwrap();
+                (target - OffsetDateTime::now_utc()).whole_days()
+            };
+            format3_rows(
+                &f,
+                &[
+                    stamp("2026-09-01T00:00:00Z"),
+                    stamp("2026-09-16T00:00:00Z"),
+                    stamp("2099-01-01T00:00:00Z"),
+                ],
+            );
             crash_upgrade_at(&f, "copied", std::time::Duration::ZERO);
             0
         } else {
@@ -1521,6 +1534,9 @@ fn a_dry_run_reads_without_writing() {
         register(&mut j, &s);
         ids.push(commit(&mut j, s).0);
     }
+    // The surviving row's natural expiry is the fixture date plus text retention.
+    // Pin it past any wall clock; the other row is already due.
+    never_expire(&j.db);
     for table in ["observation_expiry", "observation_payloads"] {
         j.db.execute(
             &format!("UPDATE {table} SET expires_at_utc='2026-01-01T00:00:00.000000000Z' WHERE observation_id=?1"),
@@ -1738,6 +1754,8 @@ fn a_dry_run_reads_a_journal_under_an_odd_path() {
     let s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
     commit(&mut j, s);
+    // Natural expiry is the fixture date plus text retention; keep the row past any wall clock.
+    never_expire(&j.db);
     drop(j);
     let all = Forget::Workspace(workspace());
     let main = f.directory.join("journal.db").to_str().unwrap().to_owned();
