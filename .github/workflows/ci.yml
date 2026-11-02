@@ -1,8 +1,9 @@
-name: CI
+# Advisory only. `sh scripts/check.sh` exit 0 on the PR's head is the merge gate
+# (AGENTS.md, docs/ci/README.md). This is a partial mirror of check.sh. GitHub
+# Actions fails on billing within seconds, before any step runs, so this runs only
+# when started by hand; a red, missing or green run neither blocks nor clears a merge.
+name: CI (advisory)
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
