@@ -16,6 +16,8 @@
     --color-icon-default: #b0b0b0;
     --color-icon-muted: #6b6b6b;
     --color-accent-control: #a8b0b8;
+    /* Selection fill. text/secondary on it is 3.87:1, so a selected row's quiet suffix uses icon/default (6.16:1). */
+    --color-accent-control-soft: #2a3036;
     --color-status-live: #b8cc7a;
     --space-0: 0;
     --space-1: 4px;
@@ -27,6 +29,8 @@
     --space-7: 48px;
     --space-8: 64px;
     --radius-widget: 28px;
+    --radius-md: 6px;
+    --radius-lg: 8px;
     --radius-full: 9999px;
     --radius-button: 9999px;
     --radius-pill: 9999px;

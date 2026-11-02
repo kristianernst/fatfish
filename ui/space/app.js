@@ -1,16 +1,14 @@
 /* The live fatfish window (native/App.swift): a timeline over the installed fatfish CLI.
-   Browse is one full-width list of fixed 15-minute ranges, filtered by kind. Space previews a range in
+   Browse is a centered list of fixed 15-minute ranges, filtered by kind. Space previews a range in
    a small floating card; Enter or a click opens it as a full page of cards. Cmd-K opens a palette of
    commands and journal matches. */
 const cli = message => window.webkit.messageHandlers.fatfish.postMessage(message);
 const jsonLines = out => out.split("\n").filter(Boolean).map(l => JSON.parse(l));
 const errLines = r => r.err.replace(/\n$/, "").split("\n");
 const RANGE_MS = 15 * 60 * 1000;
-const KINDS = { git: "Commit", note: "Note", window: "Window capture" };
-const GLYPHS = { git: "git", note: "notes", window: "archive" };
-// The type hint on a row and the filter chips: what kind of thing each source stores.
-const TYPES = { note: ["Text", "notes"], git: ["Log", "terminal"], window: ["Image", "archive"] };
-const FILTERS = [["all", "All"], ["note", "Text"], ["git", "Logs"], ["window", "Images"]];
+const KINDS = { git: "Commit", note: "Note", window: "Window" };
+const GLYPHS = { git: "git", note: "notes", window: "window" };
+const FILTERS = [["all", "All"], ["note", "Notes"], ["window", "Windows"], ["git", "Commits"]];
 
 const hhmm = d => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const count = n => `${n} item${n === 1 ? "" : "s"}`;
@@ -66,16 +64,17 @@ function ranges(items) {
     return out;
 }
 
-// At most `max` tiles: past that, the last tile counts the rest.
-function cluster(range, max = 3) {
-    const seen = new Map();
-    for (const item of range.items) seen.set(appName(item), seen.get(appName(item)) || item);
-    const apps = [...seen.values()];
-    const shown = apps.length > max ? max - 1 : max;
+// One glyph per kind, in the order the kinds first appear. Names stay one per app.
+function cluster(range) {
+    const names = [], feeders = [];
+    for (const item of range.items) {
+        const name = appName(item);
+        if (!names.includes(name)) names.push(name);
+        if (GLYPHS[item.feeder] && !feeders.includes(item.feeder)) feeders.push(item.feeder);
+    }
     const el = node("span", "tl-cluster");
-    el.append(...apps.slice(0, shown).map(icon));
-    if (apps.length > shown) el.append(node("span", "tl-more", `+${apps.length - shown}`));
-    return { el, names: [...seen.keys()] };
+    el.append(...feeders.map(f => wrap(node("span", "tl-icon"), img(GLYPHS[f]))));
+    return { el, names };
 }
 
 function rangeLabel(range) {
@@ -96,17 +95,14 @@ function timeline(all) {
         }
         const { el: icons, names } = cluster(range);
         const b = button(`tl-range${newer - range.start >= 5 * RANGE_MS ? " is-apart" : ""}`);
+        const title = node("span", "tl-title");
+        const feeders = [...new Set(range.items.map(i => i.feeder))].filter(f => KINDS[f]);
         b.dataset.start = range.start;
-        b.append(node("span", "tl-time", hhmm(new Date(range.start))), icons);
-        {
-            const types = [...new Set(range.items.map(i => i.feeder))].filter(f => TYPES[f]);
-            b.title = `${names.join(", ")} · ${count(range.items.length)}`;
-            b.append(node("span", "tl-title", lines(range.items[0])[0] || KINDS[range.items[0].feeder]),
-                wrap(node("span", "tl-end"),
-                    wrap(node("span", "tl-hint"), node("kbd", "app-kbd", "Space"), node("span", "tl-hint-word", "to preview ·"), node("kbd", "app-kbd", "Enter"), node("span", "tl-hint-word", "to open")),
-                    wrap(node("span", "tl-types"), ...types.map(f => wrap(node("span", "tl-type"), img(TYPES[f][1]), node("span", "tl-type-label", TYPES[f][0])))),
-                    node("span", "tl-count", String(range.items.length))));
-        }
+        b.title = `${names.join(", ")} · ${count(range.items.length)}`;
+        title.append(document.createTextNode(lines(range.items[0])[0] || KINDS[range.items[0].feeder]));
+        if (range.items.length > 1) title.append(node("span", "tl-suffix", ` · ${range.items.length - 1} more`));
+        b.append(node("span", "tl-time", hhmm(new Date(range.start))), icons, title,
+            node("span", "tl-end", feeders.map(f => KINDS[f]).join(" · ")));
         b.addEventListener("click", () => openRange(range.start));
         group.append(b);
         newer = range.start;
@@ -122,11 +118,21 @@ function loading() {
 }
 
 function empty() {
-    const [title, detail] = state.listErr ? [state.listErr, ""]
-        : query ? [`No matches for “${query}”`, "Try fewer or different words."]
-        : ["Nothing yet", "Notes, commits and window captures show up here. ⌃⌥⌘F captures the front window."];
-    return wrap(node("div", "tl-empty"), wrap(node("span", "tl-empty-mark"), img(query ? "search" : "archive")),
-        node("p", "tl-empty-title", title), ...(detail ? [node("p", "tl-empty-detail", detail)] : []));
+    const bare = !state.listErr && !query;
+    const title = state.listErr || (query ? `No matches for “${query}”` : "Nothing captured yet");
+    const detail = state.listErr ? "" : query ? "Try fewer or different words." : "Notes, commits and windows you capture land here.";
+    const mark = bare ? node("span", "tl-empty-mark is-fish") : wrap(node("span", "tl-empty-mark"), img(query ? "search" : "archive"));
+    return wrap(node("div", "tl-empty"), mark, node("p", "tl-empty-title", title),
+        ...(detail ? [node("p", "tl-empty-detail", detail)] : []),
+        ...(bare && canCapture ? [pillButton("", "", "Capture front window", captureFront)] : []));
+}
+
+// The menu-bar capture, asked for from the empty journal. The native app flashes what happened.
+async function captureFront(b) {
+    b.disabled = true;
+    await cli({ cmd: "capture" }).catch(() => null);
+    if (b.isConnected) b.disabled = false;
+    refresh();
 }
 
 // A capture's markdown-like text as blocks: "## " lines as subheadings, "[image: ...]" muted, and
@@ -278,7 +284,7 @@ function chips(items) {
         const b = button(`tl-chip${filter === k ? " is-on" : ""}`);
         b.setAttribute("aria-pressed", String(filter === k));
         b.setAttribute("aria-label", `${name}, ${count(n)}`);
-        b.append(...(k === "all" ? [] : [img(TYPES[k][1])]), node("span", "tl-chip-label", name), node("span", "tl-chip-n", String(n)));
+        b.append(node("span", "tl-chip-label", name), node("span", "tl-chip-n", String(n)));
         b.addEventListener("click", () => { filter = k; scrolled.timeline = 0; draw(); });
         el.append(b);
     }
@@ -298,6 +304,10 @@ let preview = null;
 let opened = null;
 let target = null;
 let state = null;
+// The host advertises capture by answering {cmd:"capabilities"} with {"capture":true}.
+// A window that does not answer leaves the empty state as the fish and the two lines.
+let canCapture = false;
+let hostCaps = null;
 const texts = new Map();
 const scrolled = {};
 const notice = node("p", "app-notice");
@@ -310,7 +320,7 @@ const searchInput = search.querySelector("input");
 const clear = Object.assign(button("app-clear"), { ariaLabel: "Clear search", tabIndex: -1 });
 clear.append(img("close"));
 clear.addEventListener("click", () => setQuery(""));
-search.append(node("kbd", "app-kbd", "/"), node("kbd", "app-kbd is-quiet", /Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"), clear);
+search.append(clear);
 const note = field("notes", "Write a note and press Return", addNote);
 const noteBar = wrap(node("div", "app-note-bar"), note, notice);
 noteBar.hidden = true;
@@ -428,7 +438,16 @@ function setQuery(q) {
     refresh();
 }
 
+function hostCapture() {
+    hostCaps ??= cli({ cmd: "capabilities" }).catch(() => null).then(caps => {
+        try { canCapture = !!caps && !caps.code && JSON.parse(caps.out).capture === true; }
+        catch { canCapture = false; }
+    });
+    return hostCaps;
+}
+
 async function refresh() {
+    await hostCapture();
     const [st, found] = await Promise.all([cli({ cmd: "status" }), cli(query ? { cmd: "search", terms: query } : { cmd: "recent" })]);
     const status = st.out ? JSON.parse(st.out) : null;
     state = {
@@ -476,10 +495,8 @@ palInput.setAttribute("aria-label", "Command palette");
 const palList = node("div", "pal-list");
 palList.setAttribute("role", "listbox");
 const palScrim = node("div", "app-scrim");
-const hint = (k, what) => [node("kbd", "pal-key", k), what];
 const palette = wrap(node("div", "pal-layer"), palScrim, wrap(node("div", "panel pal"),
-    wrap(node("label", "pal-field"), img("search"), palInput), palList,
-    wrap(node("p", "pal-foot"), ...hint("↑↓", "Move"), ...hint("↵", "Open"), ...hint("esc", "Close"))));
+    wrap(node("label", "pal-field"), img("search"), palInput), palList));
 palette.hidden = true;
 palScrim.addEventListener("click", closePalette);
 let palFound = [], palQ = "", palOpts = [], palActive = 0, palSeq = 0, palFrom = null;
@@ -595,7 +612,7 @@ function rowKey(e) {
     const rows = [...document.querySelectorAll(".tl-range")];
     const next = rows[rows.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1)];
     if (preview !== null) togglePreview(preview);
-    document.querySelector(`.tl-range[data-start="${next?.dataset.start}"]`)?.focus();
+    document.querySelector(`.tl-range[data-start="${next?.dataset.start}"]`)?.focus({ preventScroll: true, focusVisible: false });
 }
 
 fixtures({}).then(() => {
