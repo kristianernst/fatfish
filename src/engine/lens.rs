@@ -824,15 +824,24 @@ fn parts<'a>(title: &'a str, app: &str) -> Vec<&'a str> {
         .map(|p| p.trim().trim_start_matches('●').trim())
         .filter(|p| !p.is_empty() && *p != "Edited" && !size(p))
         .collect();
-    // Trailing app name only: "Visual Studio Code" for Code, "Obsidian v1.9.12"
-    // for Obsidian. A single title that merely mentions the app (xterm in
-    // "FAT6 xterm synth") stays.
-    if !app.is_empty()
-        && parts
-            .last()
-            .is_some_and(|p| *p == app || (parts.len() > 1 && p.contains(app)))
-    {
-        parts.pop();
+    // Several parts: drop the last if it contains the app ("Visual Studio Code"
+    // for Code, "Obsidian v1.9.12" for Obsidian). One part: drop it if it equals,
+    // starts with or ends with the app; keep it when the name sits in the middle
+    // ("FAT6 xterm synth").
+    if !app.is_empty() {
+        let drop = match parts.as_slice() {
+            [] => false,
+            [p] => {
+                *p == app
+                    || p.strip_prefix(app)
+                        .is_some_and(|rest| rest.starts_with(' '))
+                    || p.strip_suffix(app).is_some_and(|rest| rest.ends_with(' '))
+            }
+            [.., p] => p.contains(app),
+        };
+        if drop {
+            parts.pop();
+        }
     }
     parts
 }
@@ -1123,6 +1132,8 @@ mod tests {
             ["fatfish", "-zsh"]
         );
         assert_eq!(parts("Notes", "Notes"), none);
+        assert_eq!(parts("Visual Studio Code", "Code"), none);
+        assert_eq!(parts("Obsidian v1.9.12", "Obsidian"), none);
         assert_eq!(parts("FAT6 xterm synth", "xterm"), ["FAT6 xterm synth"]);
         assert_eq!(parts("hello — xterm", "xterm"), ["hello"]);
     }
@@ -1708,6 +1719,22 @@ mod tests {
             terminal("Ghostty", "com.mitchellh.ghostty", "✳ Claude Code"),
             "Claude Code\n> fix the auth test\n⏺ Done. 726 passed."
         );
+    }
+
+    /// A one-part Obsidian title that is only the app name (with version) is
+    /// dropped, so the note body leads and "Obsidian v1.9.12" is not a heading.
+    #[test]
+    fn obsidian_title_alone_is_not_the_heading() {
+        let w = tree(
+            "Obsidian",
+            "md.obsidian",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Obsidian v1.9.12"},
+             {"depth":1,"role":"AXTextArea","value":"Ship the lens.\nThen real dumps."}
+            "#,
+        );
+        assert_eq!(w.text, "Ship the lens.\nThen real dumps.");
+        assert!(!w.text.contains("Obsidian v1.9.12"));
     }
 
     /// gedit (Linux): the open file's text, not the language list beside it.
