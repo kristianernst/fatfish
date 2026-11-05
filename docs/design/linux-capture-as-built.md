@@ -22,7 +22,7 @@ There is no global focus API. When `WAYLAND_DISPLAY` is set or `XDG_SESSION_TYPE
 
 1. Do not use X11 `_NET_ACTIVE_WINDOW` (XWayland would lie).
 2. Scan every a11y app for frames with state `ACTIVE`.
-3. Exactly one active accessible frame → that is the window in front. None → exit 2, "No window in front has accessibility. Nothing was read." Several → refuse, "More than one window says it is in front."
+3. Exactly one active accessible frame → that is the window in front. None → exit 2, "No window in front has accessibility. Nothing was read." Several active frames from different apps → refuse, "More than one window says it is in front." Within one app, `find_frame` takes the first active frame.
 4. `--grab` refuses: bind `fatfish capture-window` to a desktop shortcut instead.
 
 No GNOME Shell extension, KWin script, or wlroots foreign-toplevel. AT-SPI `ACTIVE` only.
@@ -31,7 +31,7 @@ No GNOME Shell extension, KWin script, or wlroots foreign-toplevel. AT-SPI `ACTI
 
 - Roles map to Mac AX names (`AXWindow`, `AXTextArea`, `AXLink`, …) in `walker/src/rules.rs`.
 - Password / protected nodes: never call `GetText`. Emit blank with subrole `AXSecureTextField`.
-- `Role::Terminal`: stop the walk; the capture is title-only. Scrollback is never read.
+- `Role::Terminal`: the walker stops and returns title-only (`walk` → `title_only`); the lens never sees terminal scrollback. Scrollback is never read.
 - Text values: last 1,000,000 characters. U+FFFC embedded-object marks are dropped (Chromium keeps child text; Firefox keeps the de-marked value) (#245).
 - Links: `Hyperlink.GetURI`, else an http(s) description (GTK 4.14), else `Document` `DocURL`.
 - The walker never turns accessibility on. If it is off, it prints the gsettings how-to and stores nothing.
@@ -40,7 +40,7 @@ No GNOME Shell extension, KWin script, or wlroots foreign-toplevel. AT-SPI `ACTI
 
 `bundle` resolution order: Flatpak/Snap id → GTK / KDE desktop-file id when that `.desktop` exists → lowercased X11 class. `app` is desktop `Name`, else a11y name, else instance, else class.
 
-`lens.rs` `APPS` keys those ids beside the Mac ones. Unlisted apps read as Page. File managers are not listed, so they read as Page (see differences). Terminals without a text area store the title only.
+`lens.rs` `APPS` keys those ids beside the Mac ones. Unlisted apps read as Page. File managers are not listed, so they read as Page (see differences). Terminals are title-only because the walker drops the tree on a terminal role, not because of the lens. A Document app (gedit) with an empty text area falls back to the whole window, so sidebar labels like "Plain Text" can survive in that case.
 
 ### Consent and refusal
 
@@ -61,6 +61,7 @@ Ingest still runs `looks_secret`: a key-shaped capture is rejected whole (`secre
 | Success | 0 | 0 (or 1 if dry-run/ingest rejects / empty text) |
 | No focused window (X11) / no accessible window (Wayland) | 2 (`EXIT_NO_WINDOW`) | 1 (2 is reserved for engine errors) |
 | Unknown option | 64 | 64 |
+| Could not run fatfish-walker (binary missing / spawn failed) | — | 64 (`Fail::Usage`) |
 | Other errors (a11y off, tcp bus, chord in use, …) | 1 | 1 |
 
 From a non-terminal stdout (desktop shortcut), Linux also posts a transient notification: captured, nothing captured, or capture off. The window title is not in it (#260).
