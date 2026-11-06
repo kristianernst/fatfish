@@ -15,10 +15,19 @@
 #
 # Expected callers: already `cd` to the repo root; `set -eu` is fine.
 
-# Commit time in UTC seconds. Override with SOURCE_DATE_EPOCH already set.
+# Commit time in UTC seconds. A preset SOURCE_DATE_EPOCH wins and needs no git.
+# Outside a checkout, fail clearly rather than falling back to wall-clock time
+# (that would break reproducibility under package.sh's set -e).
 if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
-  SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
-  export SOURCE_DATE_EPOCH
+  if _epoch="$(git log -1 --pretty=%ct 2>/dev/null)" && [ -n "$_epoch" ]; then
+    SOURCE_DATE_EPOCH="$_epoch"
+    export SOURCE_DATE_EPOCH
+  else
+    echo "package: set SOURCE_DATE_EPOCH or run inside a git checkout" >&2
+    unset _epoch
+    exit 2
+  fi
+  unset _epoch
 fi
 
 _cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
