@@ -1038,13 +1038,9 @@ fn cursor_lines(
     let first_parsed = prompts
         .iter()
         .find_map(|(p, bad)| if *bad { None } else { p.own_at });
-    if first_parsed.is_none() {
-        if let Some(birth) = file_birth {
-            if birth <= since {
-                skip.old_session += prompts.len();
-                return (Vec::new(), 0, skip);
-            }
-        }
+    if first_parsed.is_none() && file_birth.is_some_and(|birth| birth <= since) {
+        skip.old_session += prompts.len();
+        return (Vec::new(), 0, skip);
     }
 
     let mut lines = Vec::new();
@@ -2294,9 +2290,7 @@ mod tests {
         assert_eq!(texts(&lines), ["old work", "more"]);
         assert_eq!(skip.old_session, 0);
         // Parsed tag present → birth gate does not apply (even if birth is old).
-        let tagged = format!(
-            r#"{{"role":"user","message":{{"content":[{{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>tagged</user_query>"}}]}}}}"#
-        );
+        let tagged = "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>tagged</user_query>\"}]}}";
         let (lines, _, skip) =
             cursor_lines(tagged.as_bytes(), session, "p", now(), Some(birth), now());
         assert_eq!(texts(&lines), ["tagged"]);
