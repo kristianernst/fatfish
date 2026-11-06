@@ -6,7 +6,11 @@
 #
 # Usage: sh scripts/repro-release.sh
 # Env:
-#   REPRO_WORKDIR  scratch dir (default: $TMPDIR/fatfish-repro-$$)
+#   REPRO_WORKDIR  scratch dir. Default: a mktemp dir this script owns and
+#                  removes on exit. If set: must not exist, or be an empty
+#                  directory (refuses exit 2 otherwise; never rm -rf a
+#                  user-supplied non-empty path). Target dir is always
+#                  $REPRO_WORKDIR/target (not separately user-settable).
 #   CARGO_HOME     shared registry (default: ~/.cargo); remapped in flags
 set -eu
 cd "$(dirname "$0")/.."
@@ -26,12 +30,43 @@ case "$(uname -s)/$(uname -m)" in
     ;;
 esac
 
-workdir="${REPRO_WORKDIR:-${TMPDIR:-/tmp}/fatfish-repro-$$}"
+# Workdir: prefer a script-owned mktemp. Never rm -rf a user-supplied path.
+workdir_owned=0
+if [ -n "${REPRO_WORKDIR:-}" ]; then
+  workdir="$REPRO_WORKDIR"
+  if [ -e "$workdir" ]; then
+    if [ ! -d "$workdir" ]; then
+      echo "repro-release: REPRO_WORKDIR exists and is not a directory: $workdir" >&2
+      exit 2
+    fi
+    # Any entry (including hidden) means non-empty: refuse.
+    if [ -n "$(ls -A "$workdir" 2>/dev/null || true)" ]; then
+      echo "repro-release: REPRO_WORKDIR is not empty: $workdir (refusing to delete its contents)" >&2
+      exit 2
+    fi
+  else
+    mkdir -p "$workdir"
+  fi
+else
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/fatfish-repro.XXXXXX")"
+  workdir_owned=1
+fi
+
 # One absolute target dir for both builds so OpenSSL ENGINESDIR/MODULESDIR match.
+# Always under workdir (not a separate user knobs), so the workdir guard covers it.
 target_dir="$workdir/target"
 out_dir="$workdir/out"
-rm -rf "$workdir"
-mkdir -p "$workdir" "$out_dir"
+mkdir -p "$out_dir"
+
+cleanup() {
+  if [ "$workdir_owned" -eq 1 ]; then
+    rm -rf "$workdir"
+  else
+    # User-supplied empty dir: only remove what this script created.
+    rm -rf "$workdir/tree-a" "$workdir/tree-b" "$workdir/target" "$workdir/out"
+  fi
+}
+trap cleanup EXIT
 
 echo "repro-release: commit $commit"
 echo "repro-release: workdir $workdir"

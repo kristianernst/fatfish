@@ -15,6 +15,7 @@ sh scripts/test-install.sh
 # The guard's own self-test (offline, fake cargo tools, a few seconds), so it
 # cannot silently rot when the allowlisted file moves (BRA-224).
 sh scripts/test-supply-chain.sh
+sh scripts/test-repro-release.sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 # owner-ui serve is feature-gated (BRA-224); keep clippy clean with it on too.

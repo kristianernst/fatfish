@@ -18,7 +18,10 @@ From a clean checkout of the commit you are releasing:
 sh scripts/repro-release.sh
 ```
 
-Optional: `REPRO_WORKDIR=/tmp/fatfish-repro sh scripts/repro-release.sh`.
+Optional: `REPRO_WORKDIR=/path/to/empty-dir sh scripts/repro-release.sh`.
+The default is a `mktemp` directory the script owns and removes on exit. If
+`REPRO_WORKDIR` is set, it must not exist yet or must be an empty directory:
+a non-empty path is refused (exit 2) and never deleted.
 
 The script clones the current commit into two different paths under the workdir, builds each with its own wall-clock time, and compares `sha256` of `fatfish` and (on Linux) `fatfish-walker`. Exit 0 on a match, exit 1 listing which files differ. It is a manual / release step: a cold pair of builds is several minutes, so it is not part of `scripts/check.sh`.
 
