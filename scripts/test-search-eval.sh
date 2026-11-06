@@ -102,12 +102,24 @@ FATFISH_SEARCH_EVAL_TEMP="$fresh" cargo run --locked --quiet --example search-ev
   >"$tmp/out-ok" 2>"$tmp/err-ok"
 ec=$?
 set -e
-if [ "$ec" -eq 0 ] && grep -q 'search-eval v1' "$tmp/out-ok"; then
-  ok "fresh-temp: eval ok with exclusive empty path"
+if [ "$ec" -eq 0 ] && grep -q 'search-eval v1 mode=lexical model=none' "$tmp/out-ok"; then
+  ok "fresh-temp: eval ok with exclusive empty path + lexical header"
 else
-  fail "fresh-temp" "expected exit 0 and v1 header, got $ec"
+  fail "fresh-temp" "expected exit 0 and 'search-eval v1 mode=lexical model=none', got $ec"
   sed 's/^/  err: /' "$tmp/err-ok" >&2
   sed 's/^/  out: /' "$tmp/out-ok" >&2
+fi
+
+# Hybrid without an on-disk model must fail clearly (never downloads).
+set +e
+FATFISH_SEARCH_EVAL_TEMP="$tmp/hybrid-missing"   FATFISH_EVAL_MODEL="$tmp/no-such-model"   FATFISH_EVAL_RUNTIME="$tmp/no-such-runtime.so"   cargo run --locked --quiet --example search-eval -- --mode hybrid   >"$tmp/out-hyb" 2>"$tmp/err-hyb"
+ec=$?
+set -e
+if [ "$ec" -ne 0 ] && grep -qiE 'hybrid model missing|not a directory|never downloads' "$tmp/err-hyb"; then
+  ok "hybrid-missing-model: clear refuse, no download"
+else
+  fail "hybrid-missing-model" "expected non-zero and missing-model message, got $ec"
+  sed 's/^/  err: /' "$tmp/err-hyb" >&2
 fi
 if [ -f "$old_style/marker.txt" ] && [ "$(cat "$old_style/marker.txt")" = "keep-me" ]; then
   ok "old-style-name: sibling fatfish-search-eval-\$\$ untouched"
