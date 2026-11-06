@@ -706,7 +706,8 @@ struct CursorSkip {
     unknown_role: usize,
     unknown_shape: usize,
     bad_timestamp: usize,
-    /// Session has no parsed harness timestamps and birth time is outside the window.
+    /// Birth older than the 30-day window: whole session (no parsed times), or
+    /// the leading untagged run before the first harness tag.
     old_session: usize,
 }
 
@@ -869,8 +870,14 @@ fn cursor_parse_harness_time(raw: &str) -> Option<OffsetDateTime> {
 }
 
 /// Parse `<timestamp>…</timestamp>` when it matches the exact harness shape.
+/// Only the harness prefix before the first `<user_query>` is searched — a
+/// typed or pasted prompt that quotes this shape must not set its own time.
 fn cursor_tagged_time(text: &str) -> Option<OffsetDateTime> {
-    cursor_parse_harness_time(cursor_tag(text, "timestamp")?)
+    let prefix = match text.find("<user_query>") {
+        Some(i) => &text[..i],
+        None => text,
+    };
+    cursor_parse_harness_time(cursor_tag(prefix, "timestamp")?)
 }
 
 /// Join every `<user_query>…</user_query>` body (CursorDump extract_user_query).
@@ -983,13 +990,17 @@ fn cursor_prompt(entry: &Value) -> Result<Option<CursorPrompt>, ()> {
 /// path is identity; ids alone are not unique once subagents reuse them).
 /// Out-of-window and secret prompts still advance `n`.
 ///
-/// Times: exact `<timestamp>` harness tag (or RFC3339 JSON field) when present.
-/// Prompts with no own time: if any prompt in the file has a parsed time, use
-/// the last parsed time before them, or the first parsed time for prompts that
-/// appear before any tag. If the file has no parsed times at all, use
-/// `file_mtime`, but when `file_birth` is present and older than the 30-day
-/// window skip every prompt as `old session` (mtime alone must not revive an
-/// old session still being written).
+/// Times: exact `<timestamp>` harness tag (or RFC3339 JSON field) when present,
+/// looked up only in the harness prefix before `<user_query>`. Prompts with no
+/// own time: if any prompt in the file has a parsed time, use the last parsed
+/// time before them, or the first parsed time for prompts that appear before
+/// any tag — unless `file_birth` is present and older than the 30-day window,
+/// in which case that leading untagged run is skipped as `old session` (a
+/// later tag must not make early prompts look newer than the session birth).
+/// If the file has no parsed times at all, use `file_mtime`, but when
+/// `file_birth` is present and older than the window skip every prompt as
+/// `old session`. When birth is young or unavailable, keep the prior carry /
+/// mtime behaviour.
 fn cursor_lines(
     bytes: &[u8],
     session_id: &str,
@@ -1038,7 +1049,8 @@ fn cursor_lines(
     let first_parsed = prompts
         .iter()
         .find_map(|(p, bad)| if *bad { None } else { p.own_at });
-    if first_parsed.is_none() && file_birth.is_some_and(|birth| birth <= since) {
+    let birth_old = file_birth.is_some_and(|birth| birth <= since);
+    if first_parsed.is_none() && birth_old {
         skip.old_session += prompts.len();
         return (Vec::new(), 0, skip);
     }
@@ -1056,6 +1068,11 @@ fn cursor_lines(
             last_parsed = Some(own);
             own
         } else if let Some(first) = first_parsed {
+            // Leading untagged with an old birth: do not borrow a later tag.
+            if last_parsed.is_none() && birth_old {
+                skip.old_session += 1;
+                continue;
+            }
             // Before the first parsed tag: first parsed. After: last parsed before.
             last_parsed.unwrap_or(first)
         } else {
@@ -2295,5 +2312,111 @@ mod tests {
             cursor_lines(tagged.as_bytes(), session, "p", now(), Some(birth), now());
         assert_eq!(texts(&lines), ["tagged"], "{lines:?} skip={skip:?}");
         assert_eq!(skip.old_session, 0);
+    }
+
+    #[test]
+    fn cursor_timestamp_inside_user_query_does_not_set_time() {
+        let session = "56565656-5656-4565-8565-565656565656";
+        // A typed/pasted prompt that quotes a valid-looking harness timestamp
+        // must keep that text and must not take its time (mtime fallback).
+        let quoted = "<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>";
+        let query = format!("please compare {quoted} with wall clock");
+        let file = cursor_user_line(&query);
+        let mtime = now();
+        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "p", mtime, None, now());
+        assert_eq!(secret, 0);
+        assert_eq!(skip.total(), 0);
+        assert_eq!(texts(&lines), std::slice::from_ref(&query));
+        let captured = serde_json::from_str::<Value>(&lines[0]).unwrap()["captured"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            captured, "2026-10-14T12:00:00Z",
+            "must use mtime, not quoted tag"
+        );
+        assert!(
+            texts(&lines)[0].contains(quoted),
+            "quoted tag must stay verbatim in stored text: {}",
+            texts(&lines)[0]
+        );
+        // Harness prefix still wins when present; quoted copy inside user_query
+        // stays in the stored text and does not override the prefix time.
+        let with_prefix = format!(
+            r#"{{"role":"user","message":{{"content":[{{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 10:00 AM (UTC+0)</timestamp>\n<user_query>{query}</user_query>"}}]}}}}"#
+        );
+        let (lines, _, skip) =
+            cursor_lines(with_prefix.as_bytes(), session, "p", mtime, None, now());
+        assert_eq!(skip.total(), 0);
+        assert_eq!(texts(&lines), [query]);
+        let captured = serde_json::from_str::<Value>(&lines[0]).unwrap()["captured"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(captured, "2026-10-14T10:00:00Z");
+        assert!(texts(&lines)[0].contains(quoted));
+    }
+
+    #[test]
+    fn cursor_old_birth_skips_leading_untagged_keeps_tagged() {
+        let session = "78787878-7878-4787-8787-787878787878";
+        let file = [
+            cursor_user_line("early"),
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>tagged</user_query>"}]}}"#.to_string(),
+            cursor_user_line("after"),
+        ]
+        .join("\n");
+        // Old birth: leading untagged skipped as old session; tagged + after kept.
+        let birth = OffsetDateTime::parse("2026-08-01T00:00:00Z", &Rfc3339).unwrap();
+        let (lines, secret, skip) =
+            cursor_lines(file.as_bytes(), session, "p", now(), Some(birth), now());
+        assert_eq!(secret, 0);
+        assert_eq!(texts(&lines), ["tagged", "after"], "{lines:?}");
+        assert_eq!(skip.old_session, 1, "{skip:?}");
+        let times: Vec<_> = lines
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["captured"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(times, ["2026-10-14T09:00:00Z", "2026-10-14T09:00:00Z"]);
+        // Refs still count the skipped leading prompt.
+        let refs: Vec<_> = lines
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["ref"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(refs, [format!("{session}:2"), format!("{session}:3")]);
+
+        // Young birth: leading run kept with first-parsed carry.
+        let young = OffsetDateTime::parse("2026-10-10T00:00:00Z", &Rfc3339).unwrap();
+        let (lines, _, skip) =
+            cursor_lines(file.as_bytes(), session, "p", now(), Some(young), now());
+        assert_eq!(skip.old_session, 0, "{skip:?}");
+        assert_eq!(texts(&lines), ["early", "tagged", "after"]);
+        let times: Vec<_> = lines
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["captured"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            times,
+            [
+                "2026-10-14T09:00:00Z",
+                "2026-10-14T09:00:00Z",
+                "2026-10-14T09:00:00Z",
+            ]
+        );
     }
 }
