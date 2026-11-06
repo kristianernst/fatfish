@@ -2290,10 +2290,10 @@ mod tests {
         assert_eq!(texts(&lines), ["old work", "more"]);
         assert_eq!(skip.old_session, 0);
         // Parsed tag present → birth gate does not apply (even if birth is old).
-        let tagged = "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>tagged</user_query>\"}]}}";
+        let tagged = r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>tagged</user_query>"}]}}"#;
         let (lines, _, skip) =
             cursor_lines(tagged.as_bytes(), session, "p", now(), Some(birth), now());
-        assert_eq!(texts(&lines), ["tagged"]);
+        assert_eq!(texts(&lines), ["tagged"], "{lines:?} skip={skip:?}");
         assert_eq!(skip.old_session, 0);
     }
 }
