@@ -34,6 +34,8 @@ else
 fi
 # ui/space fixture copies and inlined context goldens must match tests/fixtures (BRA-268).
 python3 -B scripts/space-golden-guard.py
+# FAT-5 search-quality eval: prints recall/MRR; never fails on scores.
+sh scripts/search-eval.sh
 if [ "$(uname -s)" = Darwin ]; then
   sh scripts/build-probe.sh
   sh scripts/build-app.sh

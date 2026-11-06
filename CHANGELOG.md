@@ -4,6 +4,10 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-11-06: search-quality eval harness (FAT-5)
+
+- Fixed synthetic search eval: `tests/fixtures/search-eval/` corpus and 40 labelled queries (exact-term, paraphrase, typo, recency, no-answer), ingested through the real ingest path under a pinned clock. `scripts/search-eval.sh` / `cargo run --bin search-eval` prints recall@5, recall@10 and MRR (report only in `check.sh`). Docs in `docs/design/search-eval.md` (FAT-5).
+
 ## 2026-11-06: Codex CLI prompts feeder (FAT-10)
 
 - Opt-in Codex source: `fatfish source enable codex` then `fatfish feed-codex` stores the last 30 days of user prompts from plain `~/.codex/sessions/**/rollout-*.jsonl` (or `$CODEX_HOME`). Assistant, tool, reasoning, images, injected context and sub-agent rollouts are dropped. Compressed `.jsonl.zst` rollouts are a known gap and are not read. Off by default; `forget --feeder codex` clears only that feeder (FAT-10).

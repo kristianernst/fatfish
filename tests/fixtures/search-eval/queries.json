@@ -1,0 +1,325 @@
+[
+  {
+    "id": "exact-oauth",
+    "type": "exact-term",
+    "query": "oauth token refresh",
+    "expected": [
+      "note-oauth-refresh",
+      "git-oauth-helper",
+      "shell-oauth-curl"
+    ]
+  },
+  {
+    "id": "exact-stripe",
+    "type": "exact-term",
+    "query": "stripe webhook signature",
+    "expected": [
+      "git-stripe-webhook",
+      "note-stripe-callback"
+    ]
+  },
+  {
+    "id": "exact-kubectl",
+    "type": "exact-term",
+    "query": "kubectl rollout status",
+    "expected": [
+      "shell-kubectl-rollout"
+    ]
+  },
+  {
+    "id": "exact-sqlcipher",
+    "type": "exact-term",
+    "query": "sqlcipher amalgamation",
+    "expected": [
+      "git-sqlcipher-pin",
+      "codex-sqlcipher-q"
+    ]
+  },
+  {
+    "id": "exact-hybrid",
+    "type": "exact-term",
+    "query": "hybrid search RRF",
+    "expected": [
+      "git-hybrid-rrf"
+    ]
+  },
+  {
+    "id": "exact-wayland",
+    "type": "exact-term",
+    "query": "Wayland AT-SPI ACTIVE",
+    "expected": [
+      "git-wayland-active"
+    ]
+  },
+  {
+    "id": "exact-feed-cursor",
+    "type": "exact-term",
+    "query": "feed-cursor agent-transcripts",
+    "expected": [
+      "note-feed-cursor"
+    ]
+  },
+  {
+    "id": "exact-feed-codex",
+    "type": "exact-term",
+    "query": "feed-codex rollout jsonl",
+    "expected": [
+      "git-feed-codex"
+    ]
+  },
+  {
+    "id": "exact-calendar",
+    "type": "exact-term",
+    "query": "calendar sync timezone",
+    "expected": [
+      "note-calendar-sync"
+    ]
+  },
+  {
+    "id": "exact-protobuf",
+    "type": "exact-term",
+    "query": "protobuf schema capture envelope",
+    "expected": [
+      "git-protobuf-schema"
+    ]
+  },
+  {
+    "id": "exact-rsync",
+    "type": "exact-term",
+    "query": "rsync backup fatfish",
+    "expected": [
+      "shell-rsync-backup"
+    ]
+  },
+  {
+    "id": "exact-embed",
+    "type": "exact-term",
+    "query": "EmbeddingGemma 256d vectors",
+    "expected": [
+      "note-embed-gemma"
+    ]
+  },
+  {
+    "id": "para-oauth",
+    "type": "paraphrase",
+    "query": "renew the login credential quietly",
+    "expected": [
+      "note-oauth-refresh",
+      "git-oauth-helper"
+    ]
+  },
+  {
+    "id": "para-stripe",
+    "type": "paraphrase",
+    "query": "payment provider callbacks rejected as forged",
+    "expected": [
+      "git-stripe-webhook",
+      "note-stripe-callback",
+      "transcript-stripe-debug"
+    ]
+  },
+  {
+    "id": "para-k8s",
+    "type": "paraphrase",
+    "query": "check whether production deploy finished",
+    "expected": [
+      "shell-kubectl-rollout",
+      "git-k8s-probe"
+    ]
+  },
+  {
+    "id": "para-privacy",
+    "type": "paraphrase",
+    "query": "does capture leave the laptop over internet",
+    "expected": [
+      "note-privacy-local",
+      "git-no-network-guard",
+      "codex-privacy-q"
+    ]
+  },
+  {
+    "id": "para-pause",
+    "type": "paraphrase",
+    "query": "stop recording before I share screen",
+    "expected": [
+      "note-capture-pause"
+    ]
+  },
+  {
+    "id": "para-prompts",
+    "type": "paraphrase",
+    "query": "where CLI assistant user messages get stored",
+    "expected": [
+      "note-feed-cursor",
+      "git-feed-codex",
+      "transcript-feeders"
+    ]
+  },
+  {
+    "id": "para-cipher",
+    "type": "paraphrase",
+    "query": "how encrypted journal build artifact checked",
+    "expected": [
+      "git-sqlcipher-pin",
+      "note-sqlcipher-key",
+      "codex-sqlcipher-q"
+    ]
+  },
+  {
+    "id": "para-dense",
+    "type": "paraphrase",
+    "query": "combine keyword scores with on-device vectors",
+    "expected": [
+      "git-hybrid-rrf",
+      "note-embed-gemma",
+      "cursor-embed-prompt"
+    ]
+  },
+  {
+    "id": "typo-oauth",
+    "type": "typo",
+    "query": "oath token refesh",
+    "expected": [
+      "note-oauth-refresh",
+      "git-oauth-helper"
+    ]
+  },
+  {
+    "id": "typo-stripe",
+    "type": "typo",
+    "query": "stirpe webhoook signature",
+    "expected": [
+      "git-stripe-webhook"
+    ]
+  },
+  {
+    "id": "typo-kubectl",
+    "type": "typo",
+    "query": "kubctl rollot status",
+    "expected": [
+      "shell-kubectl-rollout"
+    ]
+  },
+  {
+    "id": "typo-sqlcipher",
+    "type": "typo",
+    "query": "sqlcypher amalgamation",
+    "expected": [
+      "git-sqlcipher-pin"
+    ]
+  },
+  {
+    "id": "typo-calendar",
+    "type": "typo",
+    "query": "calender sync timezon",
+    "expected": [
+      "note-calendar-sync"
+    ]
+  },
+  {
+    "id": "typo-protobuf",
+    "type": "typo",
+    "query": "protobuff shema envelope",
+    "expected": [
+      "git-protobuf-schema"
+    ]
+  },
+  {
+    "id": "typo-rsync",
+    "type": "typo",
+    "query": "rysnc bakup fatfish",
+    "expected": [
+      "shell-rsync-backup"
+    ]
+  },
+  {
+    "id": "recency-deadline",
+    "type": "recency",
+    "query": "search eval harness Friday deadline",
+    "expected": [
+      "note-deadline-recent"
+    ]
+  },
+  {
+    "id": "recency-rate-limit",
+    "type": "recency",
+    "query": "rate limit ingest endpoint",
+    "expected": [
+      "git-rate-limit-recent"
+    ]
+  },
+  {
+    "id": "recency-oauth-note",
+    "type": "recency",
+    "query": "oauth token refresh",
+    "expected": [
+      "note-oauth-refresh"
+    ]
+  },
+  {
+    "id": "recency-kubectl-today",
+    "type": "recency",
+    "query": "kubectl rollout",
+    "expected": [
+      "shell-kubectl-rollout"
+    ]
+  },
+  {
+    "id": "recency-feed-cursor",
+    "type": "recency",
+    "query": "feed-cursor prompts",
+    "expected": [
+      "note-feed-cursor"
+    ]
+  },
+  {
+    "id": "recency-capture-pause",
+    "type": "recency",
+    "query": "pause capture screen share",
+    "expected": [
+      "note-capture-pause"
+    ]
+  },
+  {
+    "id": "none-mars",
+    "type": "no-answer",
+    "query": "mars colony water recycling",
+    "expected": []
+  },
+  {
+    "id": "none-violin",
+    "type": "no-answer",
+    "query": "violin bow rehair appointment",
+    "expected": []
+  },
+  {
+    "id": "none-quantum",
+    "type": "no-answer",
+    "query": "quantum annealing scheduler proofs",
+    "expected": []
+  },
+  {
+    "id": "none-scuba",
+    "type": "no-answer",
+    "query": "scuba nitrox fill pressure",
+    "expected": []
+  },
+  {
+    "id": "none-beekeeping",
+    "type": "no-answer",
+    "query": "beekeeping varroa mite treatment",
+    "expected": []
+  },
+  {
+    "id": "none-chess",
+    "type": "no-answer",
+    "query": "chess endgame tablebase syzygy",
+    "expected": []
+  },
+  {
+    "id": "none-pottery",
+    "type": "no-answer",
+    "query": "pottery kiln cone six firing",
+    "expected": []
+  }
+]
