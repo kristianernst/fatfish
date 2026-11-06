@@ -40,7 +40,7 @@ use crate::storage::StorageProbe;
 use crate::storage::host::{fill_random, random_key};
 
 const WORKSPACE: &str = "agents";
-const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true},{"id":"agents-window-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"window"},"text":true},{"id":"agents-shell-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"shell"},"text":true},{"id":"agents-transcript-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"transcript"},"text":true}]}"#;
+const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true},{"id":"agents-window-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"window"},"text":true},{"id":"agents-shell-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"shell"},"text":true},{"id":"agents-transcript-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"transcript"},"text":true},{"id":"agents-codex-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"codex"},"text":true},{"id":"agents-cursor-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"cursor"},"text":true}]}"#;
 const MAX_LINES: usize = 500;
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -60,7 +60,7 @@ const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_
 const OTHER: &str = "journal_writer_already_open usage budget_invalid";
 
 /// A content-free v1 code. Anything off the lists above becomes `internal`.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct Error {
     pub code: &'static str,
     /// `Journal format N is newer than this build. Upgrade fatfish`, when that
@@ -69,10 +69,21 @@ pub struct Error {
     /// The feeder a stored gap names that this build doesn't know
     /// (`journal_gap_feeder_unknown`), for the JSON line only.
     pub feeder: Option<String>,
+    /// Raw journal/SQLite token for diagnostics. Never line text. Ignored by Eq.
+    pub detail: Option<String>,
 }
 
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.newer_format == other.newer_format
+            && self.feeder == other.feeder
+    }
+}
+impl Eq for Error {}
+
 impl Error {
-    fn of(code: &str) -> Self {
+    pub fn of(code: &str) -> Self {
         let code = match code {
             "sqlite_query_26" => "wrong_key",
             "journal_missing_no_reset" => "journal_missing",
@@ -87,7 +98,14 @@ impl Error {
             code,
             newer_format: None,
             feeder: None,
+            detail: None,
         }
+    }
+
+    fn with_detail(code: &str, detail: Option<String>) -> Self {
+        let mut err = Self::of(code);
+        err.detail = detail;
+        err
     }
 
     pub fn exit_code(&self) -> i32 {
@@ -110,7 +128,10 @@ impl Error {
 
 impl From<String> for Error {
     fn from(code: String) -> Self {
-        Self::of(&code)
+        // Keep the raw journal/SQLite token when of() collapses it to `internal`.
+        let mut err = Self::of(&code);
+        err.detail = Some(code);
+        err
     }
 }
 
@@ -257,6 +278,18 @@ pub struct Engine {
     pub runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
 }
 
+fn storage_write_error(journal: &mut Journal) -> Error {
+    Error::with_detail("internal", journal.take_last_storage_error())
+}
+
+/// Content-free mid-batch failure note: kind + line number, never line text.
+fn ingest_diag(line: usize, error: &Error) {
+    let kind = error.detail.as_deref().unwrap_or(error.code);
+    let _ = writeln!(std::io::stderr(), "ingest: line {line}: {kind}");
+    #[cfg(test)]
+    tests::record_ingest_diag(line, kind);
+}
+
 impl Engine {
     /// Creates the key and the journal when neither exists. Otherwise it only
     /// finishes interrupted writes (WAL recovery) and checks: a working setup is
@@ -329,7 +362,10 @@ impl Engine {
     /// One result per stdin line, in order. Over 500 lines or 8 MiB, nothing
     /// is stored (`batch_too_large`). The lines commit in one transaction and no
     /// result is returned before it does. A line that fails to store rolls back
-    /// alone: the others still commit, then the call returns its error.
+    /// alone (BRA-221): the others still commit, and that line is
+    /// `Status::Rejected` with `write_failed` (BRA-251). If SQLite rolls the
+    /// whole batch back by itself, nothing is acked and the call returns
+    /// `internal`.
     pub fn ingest(&mut self, input: &[u8]) -> Result<Vec<Status>, Error> {
         let mut lines: Vec<&[u8]> = input.split(|b| *b == b'\n').collect();
         if lines.last().is_some_and(|line| line.is_empty()) {
@@ -339,7 +375,8 @@ impl Engine {
             return Err(Error::of("batch_too_large"));
         }
         let (mut statuses, mut failed, mut batch) = (Vec::new(), None, false);
-        for raw in lines {
+        for (index, raw) in lines.into_iter().enumerate() {
+            let line_no = index + 1;
             let line = match Line::parse(raw) {
                 Ok(line) => line,
                 Err(code) => {
@@ -354,10 +391,14 @@ impl Engine {
             let hold = match self.admit(feeder) {
                 Ok(hold) => hold,
                 Err(error) => {
-                    failed.get_or_insert(error);
+                    // Admit is a consent read. Once a batch is open, a later admit
+                    // failure must not drop neighbours' statuses (BRA-251 P2).
                     if !self.runtime.sink().batch_open() {
+                        failed.get_or_insert(error);
                         break;
                     }
+                    ingest_diag(line_no, &error);
+                    statuses.push(Status::Rejected(Reject::from("source_state_unreadable")));
                     continue;
                 }
             };
@@ -378,12 +419,16 @@ impl Engine {
             match stored {
                 Ok(status) => statuses.push(status),
                 Err(error) => {
-                    failed.get_or_insert(error);
                     // SQLite rolled the whole batch back by itself: write nothing
-                    // more, and the COMMIT below fails.
+                    // more, nothing is acked, and the COMMIT below fails (BRA-221).
                     if !self.runtime.sink().batch_open() {
+                        failed.get_or_insert(error);
                         break;
                     }
+                    // Savepoint rolled back alone: report this line, keep going
+                    // (BRA-251). The others still commit.
+                    ingest_diag(line_no, &error);
+                    statuses.push(Status::Rejected(Reject::from("write_failed")));
                 }
             }
         }
@@ -447,9 +492,15 @@ impl Engine {
         {
             CaptureOutcome::Accepted(id) => match self.runtime.complete_accepted(&id) {
                 CaptureOutcome::Submitted(id) => id,
+                CaptureOutcome::WriteFailed(_) => {
+                    return Err(storage_write_error(self.runtime.sink_mut()));
+                }
                 _ => return Err(Error::of("internal")),
             },
             CaptureOutcome::Submitted(id) => id,
+            CaptureOutcome::WriteFailed(_) => {
+                return Err(storage_write_error(self.runtime.sink_mut()));
+            }
             _ => return Err(Error::of("internal")),
         };
         let stored = self
@@ -748,6 +799,8 @@ fn source(feeder: Feeder) -> SourceId {
         Feeder::Window => "fa7f1500-0000-4000-8000-000000000003",
         Feeder::Shell => "fa7f1500-0000-4000-8000-000000000004",
         Feeder::Transcript => "fa7f1500-0000-4000-8000-000000000005",
+        Feeder::Codex => "fa7f1500-0000-4000-8000-000000000006",
+        Feeder::Cursor => "fa7f1500-0000-4000-8000-000000000007",
     };
     SourceId::parse(id).expect("fixed source")
 }
@@ -757,6 +810,7 @@ fn source_off(feeder: Feeder) -> Error {
         code: "source_disabled",
         newer_format: None,
         feeder: Some(feeder.id().to_owned()),
+        detail: None,
     }
 }
 

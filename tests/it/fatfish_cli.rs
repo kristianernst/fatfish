@@ -2410,7 +2410,7 @@ fn a_gap_line_shows_on_context_line_two_and_exits_4() {
     for (line, err) in [
         (
             r#"{"v":1,"feeder":"mail","gap":true}"#,
-            "feeder must be git, note, window, shell or transcript",
+            "feeder must be git, note, window, shell, transcript, codex or cursor",
         ),
         (
             r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#,
@@ -2722,8 +2722,7 @@ fn closed_pipe() -> File {
     File::from(OwnedFd::from(write))
 }
 
-const SOURCE_USAGE: &str =
-    "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts\n";
+const SOURCE_USAGE: &str = "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts|codex|cursor\n";
 
 /// George's BRA-277 rulings: the source command, Off with its hint, omitted
 /// sources, and paused/off leaving status and context at exit 0.
@@ -2754,11 +2753,11 @@ fn source_consent_matches_georges_rulings() {
         ),
         (
             &["source", "enable", "mail"],
-            "Unknown source: mail. Use git, notes, window, shell or transcripts\n",
+            "Unknown source: mail. Use git, notes, window, shell, transcripts, codex or cursor\n",
         ),
         (
             &["source", "enable", "note"],
-            "Unknown source: note. Use git, notes, window, shell or transcripts\n",
+            "Unknown source: note. Use git, notes, window, shell, transcripts, codex or cursor\n",
         ),
     ] {
         let run = home.raw(args, "", true);
@@ -3003,4 +3002,363 @@ fn feed_shell_and_transcripts_store_once_after_consent() {
     let status = home.raw(&["status"], "", true);
     assert!(status.out.contains("Shell history"), "{status:?}");
     assert!(status.out.contains("Agent transcripts"), "{status:?}");
+}
+
+/// feed-codex refuses while off, stores user prompts once after enable, and
+/// forget --feeder codex removes only those rows.
+#[test]
+fn feed_codex_consent_dedupe_and_forget() {
+    use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+    let home = Home::new("feed-codex");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let sent = (now - Duration::hours(1)).format(&Rfc3339).unwrap();
+    let thread = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let sessions = home
+        .0
+        .join("codex-home")
+        .join("sessions")
+        .join("2026")
+        .join("11")
+        .join("06");
+    fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join(format!("rollout-2026-11-06T00-00-00-{thread}.jsonl"));
+    let body = format!(
+        concat!(
+            r#"{{"timestamp":"{sent}","type":"session_meta","payload":{{"id":"{thread}","session_id":"{thread}","parent_thread_id":null,"cwd":"/home/k/src/widgets"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"{sent}","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Fix the Codex footer test"}}]}}}}"#,
+            "\n",
+            r#"{{"timestamp":"{sent}","type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"Done"}}]}}}}"#,
+            "\n",
+            r#"{{"timestamp":"{sent}","type":"future_record","payload":{{}}}}"#,
+            "\n",
+        ),
+        sent = sent,
+        thread = thread
+    );
+    fs::write(&rollout, body).unwrap();
+    fs::write(sessions.join("rollout-ignored.jsonl.zst"), "not-read").unwrap();
+
+    assert_eq!(home.raw(&["source", "enable", "notes"], "", false).code, 0);
+    assert_eq!(
+        home.raw(
+            &["ingest", "--feeder", "note", "--text", "keep this note"],
+            "",
+            false
+        )
+        .code,
+        0
+    );
+
+    let root = home.0.join("codex-home");
+    let root = root.to_str().unwrap();
+    let off = home.raw(&["feed-codex", root], "", false);
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+
+    assert_eq!(home.raw(&["source", "enable", "codex"], "", false).code, 0);
+    let fed = home.raw(&["feed-codex", root], "", false);
+    assert_eq!(fed.code, 0, "{fed:?}");
+    assert!(
+        fed.err.contains("skipped 1 line (unknown shape)"),
+        "{fed:?}"
+    );
+    assert_eq!(fed.json().len(), 1, "{fed:?}");
+    let again = home.raw(&["feed-codex", root], "", false);
+    assert_eq!(again.json()[0]["status"], "dup", "{again:?}");
+
+    let stored = home.raw(&["recent", "--feeder", "codex"], "", false).json();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["snippet"], "Fix the Codex footer test");
+    assert_eq!(stored[0]["locator"], "widgets");
+
+    let status = home.raw(&["status"], "", true);
+    assert!(status.out.contains("Codex prompts"), "{status:?}");
+
+    let forgotten = home.raw(&["forget", "--feeder", "codex"], "", false);
+    assert_eq!(forgotten.code, 0, "{forgotten:?}");
+    let gone = home.raw(&["recent", "--feeder", "codex"], "", true);
+    assert!(
+        gone.out.contains("Nothing matched") || gone.json().is_empty(),
+        "{gone:?}"
+    );
+    let notes = home.raw(&["recent", "--feeder", "note"], "", false).json();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["snippet"], "keep this note");
+}
+
+/// Off must refuse before opening the sessions tree: chmod 000 would error on
+/// read, but source-off must still be the only outcome (no read-error text).
+/// Box and GitHub Actions runners are non-root (uid 1000 / runner); chmod 000
+/// is effective. If a future root environment makes chmod ineffective, fall
+/// back to a missing sessions path and the same no-read-error assertions.
+#[test]
+fn feed_codex_off_does_not_read_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("feed-codex-off-noread");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let sessions = home
+        .0
+        .join("codex-home")
+        .join("sessions")
+        .join("2026")
+        .join("11")
+        .join("06");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("rollout-secret.jsonl"),
+        "{\"type\":\"session_meta\"}\n",
+    )
+    .unwrap();
+    let root = home.0.join("codex-home");
+    let root_s = root.to_str().unwrap();
+
+    let sessions_root = home.0.join("codex-home").join("sessions");
+    let original = fs::metadata(&sessions_root).unwrap().permissions();
+    let mut blocked = original.clone();
+    blocked.set_mode(0o000);
+    fs::set_permissions(&sessions_root, blocked).unwrap();
+    let off = home.raw(&["feed-codex", root_s], "", false);
+    let still_readable = fs::read_dir(&sessions_root).is_ok();
+    fs::set_permissions(&sessions_root, original).unwrap();
+
+    if still_readable {
+        // chmod 000 ineffective (likely root): prove with a path that does not exist.
+        let missing = home.0.join("no-such-codex-sessions");
+        let off2 = home.raw(&["feed-codex", missing.to_str().unwrap()], "", false);
+        assert_eq!(off2.code, 1, "{off2:?}");
+        assert!(
+            off2.out.lines().all(|l| l.contains("source_disabled")),
+            "{off2:?}"
+        );
+        let blob = format!("{}{}", off2.out, off2.err).to_lowercase();
+        assert!(
+            !blob.contains("could not read")
+                && !blob.contains("permission")
+                && !blob.contains("no codex sessions"),
+            "must not touch disk when off: {off2:?}"
+        );
+        return;
+    }
+
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+    let blob = format!("{}{}", off.out, off.err).to_lowercase();
+    assert!(
+        !blob.contains("could not read")
+            && !blob.contains("permission denied")
+            && !blob.contains("no codex sessions"),
+        "must not open sessions when off: {off:?}"
+    );
+}
+
+/// Same consent-before-read ordering for the Claude feeder.
+#[test]
+fn feed_transcripts_off_does_not_read_projects() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("feed-transcripts-off-noread");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let project = home.0.join("projects").join("-home-k-src-widgets");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("s1.jsonl"), "{\"type\":\"user\"}\n").unwrap();
+    let dir = home.0.join("projects");
+    let dir_s = dir.to_str().unwrap();
+
+    let original = fs::metadata(&dir).unwrap().permissions();
+    let mut blocked = original.clone();
+    blocked.set_mode(0o000);
+    fs::set_permissions(&dir, blocked).unwrap();
+    let off = home.raw(&["feed-transcripts", dir_s], "", false);
+    let still_readable = fs::read_dir(&dir).is_ok();
+    fs::set_permissions(&dir, original).unwrap();
+
+    if still_readable {
+        let missing = home.0.join("no-such-claude-projects");
+        let off2 = home.raw(&["feed-transcripts", missing.to_str().unwrap()], "", false);
+        assert_eq!(off2.code, 1, "{off2:?}");
+        assert!(
+            off2.out.lines().all(|l| l.contains("source_disabled")),
+            "{off2:?}"
+        );
+        let blob = format!("{}{}", off2.out, off2.err).to_lowercase();
+        assert!(
+            !blob.contains("could not read")
+                && !blob.contains("permission")
+                && !blob.contains("no claude code transcripts"),
+            "must not touch disk when off: {off2:?}"
+        );
+        return;
+    }
+
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+    let blob = format!("{}{}", off.out, off.err).to_lowercase();
+    assert!(
+        !blob.contains("could not read")
+            && !blob.contains("permission denied")
+            && !blob.contains("no claude code transcripts"),
+        "must not open projects when off: {off:?}"
+    );
+}
+
+/// feed-cursor refuses while off, stores user prompts once after enable, and
+/// forget --feeder cursor removes only those rows.
+#[test]
+fn feed_cursor_consent_dedupe_and_forget() {
+    let home = Home::new("feed-cursor");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let transcripts = home
+        .0
+        .join("cursor-home")
+        .join("projects")
+        .join("-home-k-src-widgets")
+        .join("agent-transcripts")
+        .join(session);
+    fs::create_dir_all(&transcripts).unwrap();
+    // Touch mtime into the 30-day window by writing now.
+    let body = concat!(
+        r#"{"role":"user","message":{"content":[{"type":"text","text":"<user_query>Fix the Cursor footer test</user_query>"}]}}"#,
+        "\n",
+        r#"{"role":"assistant","message":{"content":[{"type":"text","text":"Done"}]}}"#,
+        "\n",
+        r#"{"role":"alien","message":{"content":[]}}"#,
+        "\n",
+    );
+    fs::write(transcripts.join(format!("{session}.jsonl")), body).unwrap();
+    // Subagent tree must stay unread.
+    fs::create_dir_all(transcripts.join("subagents")).unwrap();
+    fs::write(
+        transcripts.join("subagents").join("child.jsonl"),
+        concat!(
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<user_query>secret subagent</user_query>"}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(home.raw(&["source", "enable", "notes"], "", false).code, 0);
+    assert_eq!(
+        home.raw(
+            &["ingest", "--feeder", "note", "--text", "keep this note"],
+            "",
+            false
+        )
+        .code,
+        0
+    );
+
+    let root = home.0.join("cursor-home");
+    let root = root.to_str().unwrap();
+    let off = home.raw(&["feed-cursor", root], "", false);
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+
+    assert_eq!(home.raw(&["source", "enable", "cursor"], "", false).code, 0);
+    let fed = home.raw(&["feed-cursor", root], "", false);
+    assert_eq!(fed.code, 0, "{fed:?}");
+    assert!(
+        fed.err.contains("skipped 1 line (unknown shape)"),
+        "{fed:?}"
+    );
+    assert_eq!(fed.json().len(), 1, "{fed:?}");
+    let again = home.raw(&["feed-cursor", root], "", false);
+    assert_eq!(again.json()[0]["status"], "dup", "{again:?}");
+
+    let stored = home
+        .raw(&["recent", "--feeder", "cursor"], "", false)
+        .json();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["snippet"], "Fix the Cursor footer test");
+    assert_eq!(stored[0]["locator"], "-home-k-src-widgets");
+
+    let status = home.raw(&["status"], "", true);
+    assert!(status.out.contains("Cursor CLI prompts"), "{status:?}");
+
+    let forgotten = home.raw(&["forget", "--feeder", "cursor"], "", false);
+    assert_eq!(forgotten.code, 0, "{forgotten:?}");
+    let gone = home.raw(&["recent", "--feeder", "cursor"], "", true);
+    assert!(
+        gone.out.contains("Nothing matched") || gone.json().is_empty(),
+        "{gone:?}"
+    );
+    let notes = home.raw(&["recent", "--feeder", "note"], "", false).json();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["snippet"], "keep this note");
+}
+
+/// Off must refuse before opening the projects tree: chmod 000 would error on
+/// read, but source-off must still be the only outcome (no read-error text).
+/// Box and GitHub Actions runners are non-root; chmod 000 is effective. If a
+/// future root environment makes chmod ineffective, fall back to a missing
+/// projects path and the same no-read-error assertions.
+#[test]
+fn feed_cursor_off_does_not_read_projects() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("feed-cursor-off-noread");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let project = home
+        .0
+        .join("cursor-home")
+        .join("projects")
+        .join("-home-k-src-widgets")
+        .join("agent-transcripts")
+        .join("sess");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("sess.jsonl"), "{\"role\":\"user\"}\n").unwrap();
+    let root = home.0.join("cursor-home");
+    let root_s = root.to_str().unwrap();
+
+    let projects = home.0.join("cursor-home").join("projects");
+    let original = fs::metadata(&projects).unwrap().permissions();
+    let mut blocked = original.clone();
+    blocked.set_mode(0o000);
+    fs::set_permissions(&projects, blocked).unwrap();
+    let off = home.raw(&["feed-cursor", root_s], "", false);
+    let still_readable = fs::read_dir(&projects).is_ok();
+    fs::set_permissions(&projects, original).unwrap();
+
+    if still_readable {
+        let missing = home.0.join("no-such-cursor-projects");
+        let off2 = home.raw(&["feed-cursor", missing.to_str().unwrap()], "", false);
+        assert_eq!(off2.code, 1, "{off2:?}");
+        assert!(
+            off2.out.lines().all(|l| l.contains("source_disabled")),
+            "{off2:?}"
+        );
+        let blob = format!("{}{}", off2.out, off2.err).to_lowercase();
+        assert!(
+            !blob.contains("could not read")
+                && !blob.contains("permission")
+                && !blob.contains("no cursor"),
+            "must not touch disk when off: {off2:?}"
+        );
+        return;
+    }
+
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+    let blob = format!("{}{}", off.out, off.err).to_lowercase();
+    assert!(
+        !blob.contains("could not read")
+            && !blob.contains("permission denied")
+            && !blob.contains("no cursor"),
+        "must not open projects when off: {off:?}"
+    );
 }

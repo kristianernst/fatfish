@@ -115,15 +115,19 @@ pub enum Feeder {
     Window,
     Shell,
     Transcript,
+    Codex,
+    Cursor,
 }
 
 impl Feeder {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Git,
         Self::Note,
         Self::Window,
         Self::Shell,
         Self::Transcript,
+        Self::Codex,
+        Self::Cursor,
     ];
 
     /// The stored id, as ingest lines and the journal name it.
@@ -134,6 +138,8 @@ impl Feeder {
             Self::Window => "window",
             Self::Shell => "shell",
             Self::Transcript => "transcript",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
         }
     }
 

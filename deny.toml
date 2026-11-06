@@ -15,8 +15,15 @@ yanked = "deny"
 ignore = [
     # paste is a macro crate tokenizers 0.23.2 still depends on. Unmaintained,
     # not a vulnerability, and there is no upgrade. Drop this when tokenizers
-    # stops pulling it in (BRA-276 follow-up).
-    { id = "RUSTSEC-2024-0436", reason = "tokenizers 0.23.2 depends on unmaintained paste. No vulnerability and no upgrade. BRA-276 follow-up." },
+    # stops pulling it in (BRA-276 follow-up). Held: Dependabot #255/#256
+    # (tokenizers/ort majors) wait on Ryan's telemetry PR #269.
+    { id = "RUSTSEC-2024-0436", reason = "tokenizers 0.23.2 depends on unmaintained paste. No vulnerability and no upgrade without a tokenizers major. Held with Dependabot #255/#256 until Ryan's telemetry PR #269. BRA-276 follow-up. (2026-11-06)" },
+    # zbus 5.x still ships standalone zvariant / zvariant_derive / zbus_names.
+    # Safe upgrade is zbus 6; blocked on an atspi release that pins zbus ^6
+    # (atspi 0.30.0 still pins zbus ^5.5). Tracked in FAT-12.
+    { id = "RUSTSEC-2026-0370", reason = "blocked on atspi zbus 6 release (atspi 0.30.0 pins zbus ^5.5); tracked in FAT-12" },
+    { id = "RUSTSEC-2026-0371", reason = "blocked on atspi zbus 6 release (atspi 0.30.0 pins zbus ^5.5); tracked in FAT-12" },
+    { id = "RUSTSEC-2026-0372", reason = "blocked on atspi zbus 6 release (atspi 0.30.0 pins zbus ^5.5); tracked in FAT-12" },
 ]
 
 [licenses]
@@ -59,7 +66,9 @@ highlight = "all"
 #
 # openssl-sys and openssl-src are NOT banned: openssl-sys (vendored, non-macOS)
 # is SQLCipher's crypto provider (AES/HMAC/PBKDF2/RAND only) and openssl-src is
-# its build-dependency. No TLS or socket use. Pin plan: BRA-211.
+# its build-dependency. No TLS or socket use. openssl-src is pinned to ~300.5
+# (OpenSSL 3.5 LTS) in Cargo.toml; scripts/check-openssl-lts.sh fails if
+# Cargo.lock drifts off 300.5.x (BRA-211).
 deny = [
     # HTTP clients and servers
     { crate = "reqwest", reason = "reqwest is an HTTP client. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },

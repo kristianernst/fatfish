@@ -46,10 +46,16 @@ zbus = { version = "=5.19.0", default-features = false, features = ["async-io", 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 openssl-sys = { version = "=0.9.117", features = ["vendored"] }
 
+# openssl-src 300.5.x builds OpenSSL 3.5.x (LTS). SQLCipher crypto only via
+# openssl-sys's vendored feature — not TLS (BRA-211). Constrains the transitive
+# build-dep openssl-sys pulls in; keep features = ["legacy"] to match it.
+[target.'cfg(not(target_os = "macos"))'.build-dependencies]
+openssl-src = { version = "~300.5", features = ["legacy"] }
+
 # Tests only, so a copy edit in the walker cannot drop the capture-window notice.
 # The fatfish binary does not link this crate.
 [dev-dependencies]
-fatfish-walker = { path = "walker" }
+fatfish-walker = { path = "walker", version = "0.1.0" }
 
 [build-dependencies]
 cc = "=1.8.0"

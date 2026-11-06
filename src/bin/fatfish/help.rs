@@ -16,6 +16,10 @@ Commands
             Store recent shell commands
   feed-transcripts
             Store prompts you typed to Claude Code
+  feed-codex
+            Store prompts you typed to Codex CLI
+  feed-cursor
+            Store prompts you typed to Cursor CLI
   capture   Store the front window's text
   capture-window
             Store the focused Linux window
@@ -50,6 +54,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("feed-git", FEED_GIT),
     ("feed-shell", FEED_SHELL),
     ("feed-transcripts", FEED_TRANSCRIPTS),
+    ("feed-codex", FEED_CODEX),
+    ("feed-cursor", FEED_CURSOR),
     ("capture", CAPTURE),
     ("capture-window", CAPTURE_WINDOW),
     ("search", SEARCH),
@@ -305,6 +311,70 @@ Example
   fatfish feed-transcripts
 ";
 
+const FEED_CODEX: &str = "\
+Usage: fatfish feed-codex [<folder>]
+
+Store the prompts you typed to the Codex CLI in the
+last 30 days, oldest first, one item per prompt,
+dated when you sent it. With no folder, it reads
+$CODEX_HOME/sessions, else ~/.codex/sessions. Plain
+.jsonl rollouts only; compressed .jsonl.zst files
+are a known gap and are left unread. Only user
+input_text is kept: not assistant, developer, tool,
+reasoning, images, injected AGENTS.md or
+environment_context blocks, or sub-agent rollouts.
+A prompt over 32 KB is cut. A re-run stores nothing
+new: each prompt is kept once, by thread id and
+prompt index in the file.
+
+A prompt that looks like it holds a key or token is
+skipped, never sent. Unknown record shapes are
+skipped and counted on stderr, with no content.
+
+Enable codex first. Off or paused stores nothing.
+  fatfish source enable codex
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish feed-codex
+";
+
+const FEED_CURSOR: &str = "\
+Usage: fatfish feed-cursor [<folder>]
+
+Store the prompts you typed to the Cursor CLI in
+the last 30 days, oldest first, one item per
+prompt. With no folder, it reads
+$CURSOR_CONFIG_DIR/projects, else
+~/.cursor/projects. Reads
+<project>/agent-transcripts/<session>/<session>.jsonl
+(and the older flat agent-transcripts/*.jsonl
+layout). Only role=user text inside
+<user_query> is kept: not assistant, tool_use,
+turn_ended, attachment-only lines, harness
+notifications, or subagents/ trees. A prompt
+over 32 KB is cut. A re-run stores nothing new:
+each prompt is kept once, by session id and
+prompt index in the file.
+
+A prompt that looks like it holds a key or token
+is skipped, never sent. Unknown record shapes
+are skipped and counted on stderr, with no
+content.
+
+Enable cursor first. Off or paused stores
+nothing.
+  fatfish source enable cursor
+
+Options
+  --json   Print JSON on a terminal too
+
+Example
+  fatfish feed-cursor
+";
+
 const SEARCH: &str = "\
 Usage: fatfish search <terms...> [options]
 
@@ -325,8 +395,10 @@ Options
                      (default 10)
   --since T          Only items since T:
                      2h, 1d or RFC3339
-  --feeder F         Only git, note, window, shell or
-                     transcript; repeat for more
+  --feeder F         Only git, note, window, shell,
+                     transcript, codex or cursor;
+                     repeat
+                     for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
   --json             Print JSON on a terminal too
@@ -350,8 +422,10 @@ Options
                      (default 10)
   --since T          Only items since T:
                      2h, 1d or RFC3339
-  --feeder F         Only git, note, window, shell or
-                     transcript; repeat for more
+  --feeder F         Only git, note, window, shell,
+                     transcript, codex or cursor;
+                     repeat
+                     for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
   --json             Print JSON on a terminal too
@@ -399,8 +473,9 @@ Options
   --budget N   Size in tokens, 100 to 4000
                (default 800)
   --since T    Only items since T: 2h, 1d or RFC3339
-  --feeder F   Only git, note, window, shell or
-               transcript; repeat for more
+  --feeder F   Only git, note, window, shell,
+               transcript, codex or cursor;
+               repeat for more
 
 Example
   fatfish context \"fix auth token refresh test\" \\
@@ -409,15 +484,17 @@ Example
 
 const SOURCE: &str = "\
 Usage: fatfish source enable|disable|pause|resume
-       git|notes|window|shell|transcripts
+       git|notes|window|shell|transcripts|codex|cursor
 
 Turn one source on, off, or pause it. enable and
 disable set consent. pause holds a source that is
 on and keeps that consent. resume continues it.
 Asking again for the same state changes nothing.
 
-git, notes, window, shell and transcripts. notes is
-the note feeder, transcripts the transcript feeder.
+git, notes, window, shell, transcripts, codex
+and cursor. notes is the note feeder,
+transcripts the transcript feeder, codex the
+codex feeder, and cursor the cursor feeder.
 A source never configured is left out of status.
 Ingest from it is refused until you enable it.
 
@@ -472,8 +549,9 @@ contain them, encrypted.
 Options
   --id ID      One item, by its id in search or
                recent JSON
-  --feeder F   Every item from one feeder: git, note
-               or window
+  --feeder F   Every item from one feeder: git,
+               note, window, shell, transcript,
+               codex or cursor
   --all        Every item in the journal
   --yes        Confirm --all
   --dry-run    Show how many items and coverage gaps
