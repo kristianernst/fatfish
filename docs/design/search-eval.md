@@ -2,30 +2,67 @@
 
 Measurement only. A fixed synthetic corpus is ingested through the real
 `Engine::ingest` path into a temp journal under a pinned clock, then the
-current `fatfish` search (bm25 on main; hybrid when a model is installed) is
-scored for recall@5, recall@10 and MRR. Scores never fail `check.sh`; a
-broken harness does.
+current `fatfish` search is scored for recall@5, recall@10 and MRR. Scores
+never fail `check.sh`; a broken harness does.
 
-This is separate from Ryan's #265 `bench-quality.py` (lexical vs hybrid with
-EmbeddingGemma). Keep both: this one is the cheap check.sh baseline; that one
-is the hybrid quality lane.
+Default mode is **lexical** (bm25). **Hybrid** (bm25 + local EmbeddingGemma
+via ORT) is opt-in and uses only an on-disk model + runtime — it never
+downloads. `check.sh` stays on lexical until #269 lands a decision to wire
+hybrid in.
+
+This is separate from Ryan's #265 `bench-quality.py`. Keep both: this one is
+the cheap check.sh baseline (and optional hybrid lane); that one is the
+heavier quality bench.
 
 ## Run
 
 ```sh
+# Lexical (what check.sh runs)
 sh scripts/search-eval.sh
 # or: cargo run --locked --quiet --example search-eval
+
+# Hybrid (opt-in; model + ORT already on disk)
+ORT_DISABLE_TELEMETRY=1 \
+  FATFISH_EVAL_MODEL=/path/to/embeddinggemma-2 \
+  FATFISH_EVAL_RUNTIME=/path/to/libonnxruntime.so \
+  unshare -rn sh scripts/search-eval.sh --mode hybrid
 ```
+
+`scripts/search-eval.sh` always exports `ORT_DISABLE_TELEMETRY=1`. The example
+also sets it before any ORT init. Prefer `unshare -rn` for the network-free
+proof on Linux (`scripts/no-network.sh` must still pass for the tree).
+
+Mode selection:
+
+| Trigger | Mode |
+|---|---|
+| (default) | lexical |
+| `--mode lexical` or `FATFISH_EVAL_MODE=lexical` | lexical |
+| `--mode hybrid` or `FATFISH_EVAL_MODE=hybrid` | hybrid (needs model+runtime env) |
+| both `FATFISH_EVAL_MODEL` and `FATFISH_EVAL_RUNTIME` set | hybrid |
+
+Missing model/runtime → clear error, exit non-zero. Never downloads.
 
 The harness is a Cargo **example** (`examples/search-eval.rs`), not a product
 `[[bin]]`, so `cargo install`, `package.sh` and `repro-release.sh` do not ship it.
-
 
 Pinned clock after ingest: `2026-11-06T12:00:00Z`. Corpus times are within the
 30-day window ending there. Notes have no `captured` field (ingest forbids
 it); `corpus.captured_at.json` tells the harness when to advance the
 `ManualClock` before each note line. Git / shell / transcript / codex / cursor
 lines carry `captured` on the ingest JSON itself.
+
+## Report header
+
+```
+search-eval v1 mode=lexical model=none
+search-eval v1 mode=hybrid model=<MODEL_ID>+<12-hex of onnx> backfill=<n>
+```
+
+Eval version stays **v1** while corpus and labels are unchanged. Lexical
+prints `model=none`. Hybrid adds `backfill=<n>` (payloads encoded by
+`Engine::backfill`; Ryan saw 36 of 38). Optional `FATFISH_EVAL_DUMP=path`
+writes per-query JSONL (`id`, `type`, `query`, `expected`, `got`).
 
 ## Fixtures
 
@@ -35,10 +72,10 @@ lines carry `captured` on the ingest JSON itself.
 | `tests/fixtures/search-eval/corpus.captured_at.json` | `ref` → RFC 3339 time for the pinned clock |
 | `tests/fixtures/search-eval/queries.json` | Cases with `id`, `type`, `query`, `expected` (refs) |
 
-Case types: `exact-term`, `paraphrase`, `typo`, `recency`, `no-answer`. The labels and corpus are frozen; any change bumps an eval version
-printed at the top of the report (currently `search-eval v1`).
- Queries
-must be at most 8 whitespace terms (`inspector_query_invalid` otherwise).
+Case types: `exact-term`, `paraphrase`, `typo`, `recency`, `no-answer`. The
+labels and corpus are frozen; any change bumps the eval version in the header.
+Queries must be at most 8 whitespace terms (`inspector_query_invalid`
+otherwise).
 
 ## Scoring
 
@@ -54,7 +91,8 @@ For `no-answer` (`expected: []`):
 - **empty_rate** = share of queries that return zero hits
 - **clean_rate** = share whose top 10 contains no labelled corpus `ref`
 
-Those queries are excluded from recall/MRR averages.
+Those queries are excluded from recall/MRR averages. Both rates are printed
+for every mode.
 
 ## Add a case
 
@@ -63,24 +101,20 @@ Those queries are excluded from recall/MRR averages.
    JSONL line. For other feeders, set `captured` to the same time.
 2. Add a query object in `queries.json` with `type` and `expected` refs.
 3. Keep the query ≤ 8 terms. Use synthetic text only.
-4. Re-run `sh scripts/search-eval.sh` and update the baseline table in the PR
-   or in this note if the numbers are meant to move.
+4. Bump `EVAL_VERSION` in `examples/search-eval.rs` when corpus/labels change.
+5. Re-run `sh scripts/search-eval.sh` and update the baseline table below if
+   the lexical numbers are meant to move.
 
-## Ryan: run against #265
+## Hybrid plumbing (main API)
 
-On a checkout of `ryan/fat-5-search-quality` (or with that branch merged):
+On main today the example calls public APIs only:
 
-```sh
-git fetch origin ryan/fat-5-search-quality
-git checkout -B try-search-eval origin/ryan/fat-5-search-quality
-# cherry-pick or merge kristian/fat-5-search-eval if it is not on the branch yet
-sh scripts/search-eval.sh
-```
+- `journal::install_model` / `journal::install_runtime`
+- `Engine::backfill`
+- `journal::attach_installed_model` on the reopened engine's journal
 
-Compare the printed table to the main baseline in the FAT-5 search-eval PR.
-Hybrid on #265 may lift `paraphrase` / `typo` without changing this harness.
-For the heavier lexical-vs-hybrid bench with the real model, use
-`python3 scripts/bench-quality.py` from #265 instead.
+No edits under `src/journal/*`. If a future build ships without `embed-ort`,
+hybrid exits with `hybrid mode unavailable on this build`.
 
 ## Baseline (main @ a2d5ba6, Linux x86_64, lexical bm25)
 
@@ -94,5 +128,6 @@ For the heavier lexical-vs-hybrid bench with the real model, use
 
 no-answer (n=7): empty_rate=1.00, clean_rate=1.00.
 
-Paraphrase and typo stay at zero under lexical search; that is the gap hybrid
-(#265) is meant to move.
+Paraphrase and typo stay at zero under lexical search; hybrid (local model) is
+meant to move those. Ryan's #265 eval report also saw hybrid no-answer
+clean_rate collapse to 0.00 — track that when comparing modes.
