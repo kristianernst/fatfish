@@ -1360,8 +1360,7 @@ mod tests {
         std::os::unix::fs::symlink(&other, tmp.join("-escaped-project")).unwrap();
 
         // Symlink file inside a real project.
-        std::os::unix::fs::symlink(&other.join("secret.jsonl"), project.join("link.jsonl"))
-            .unwrap();
+        std::os::unix::fs::symlink(other.join("secret.jsonl"), project.join("link.jsonl")).unwrap();
 
         let found = transcript_files(&tmp);
         assert_eq!(found.len(), 1, "{found:?}");
