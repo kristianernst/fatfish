@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:fatfish:agents:ingest-line:1",
   "title": "fatfish ingest line v1",
-  "$comment": "CLI copy v1.3 (George, 2026-10-08): ref and locator go at the top level or inside the optional item envelope, never both. agent is not a field (ruling 9). CLI copy v1.4: a locator is a basename (no / or \\), 1 to 512 bytes; maxLength counts characters, x-byte-limits holds the byte bound. George ruling 2026-10-08: an empty item is rejected (field_invalid); leave item out to send none. BRA-188 v1.5 (George ruling 2026-10-08): the same rules as the engine (PR #133 at ad6be246, m12 item patterns verbatim): ref and locator refuse control characters (C0, DEL, C1), and a locator is never . or ..; all are field_invalid. Patterns use ECMA-262 semantics: $ is end of string only. BRA-238 (George ruling 2026-10-08): a git line may carry captured at the top level (with or without item), the commit time as RFC 3339 UTC ending in Z, as the observation schema writes times; it becomes the item's capture time. captured on any other feeder is unknown_field. Shell and transcript lines (fatfish feed-shell, feed-transcripts) may carry captured too, by the same rules. The engine also refuses (field_invalid) a captured the pattern lets through but RFC 3339 does not (month 13, Feb 30), one in the future, and one already past the 30-day retention, by its clock; like the byte caps, a schema cannot see those. A gap line is v 1, feeder git, note or window, and gap true, and nothing else. It records that the feeder failed and stores no item.",
+  "$comment": "CLI copy v1.3 (George, 2026-10-08): ref and locator go at the top level or inside the optional item envelope, never both. agent is not a field (ruling 9). CLI copy v1.4: a locator is a basename (no / or \\), 1 to 512 bytes; maxLength counts characters, x-byte-limits holds the byte bound. George ruling 2026-10-08: an empty item is rejected (field_invalid); leave item out to send none. BRA-188 v1.5 (George ruling 2026-10-08): the same rules as the engine (PR #133 at ad6be246, m12 item patterns verbatim): ref and locator refuse control characters (C0, DEL, C1), and a locator is never . or ..; all are field_invalid. Patterns use ECMA-262 semantics: $ is end of string only. BRA-238 (George ruling 2026-10-08): a git line may carry captured at the top level (with or without item), the commit time as RFC 3339 UTC ending in Z, as the observation schema writes times; it becomes the item's capture time. captured on any other feeder is unknown_field. Shell, transcript and codex lines (fatfish feed-shell, feed-transcripts, feed-codex) may carry captured too, by the same rules. The engine also refuses (field_invalid) a captured the pattern lets through but RFC 3339 does not (month 13, Feb 30), one in the future, and one already past the 30-day retention, by its clock; like the byte caps, a schema cannot see those. A gap line is v 1, feeder git, note or window, and gap true, and nothing else. It records that the feeder failed and stores no item.",
   "oneOf": [
     {
       "type": "object",
@@ -22,7 +22,8 @@
             "note",
             "window",
             "shell",
-            "transcript"
+            "transcript",
+            "codex"
           ]
         },
         "text": {
@@ -90,7 +91,8 @@
               "enum": [
                 "git",
                 "shell",
-                "transcript"
+                "transcript",
+                "codex"
               ]
             }
           }

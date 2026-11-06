@@ -174,6 +174,7 @@ fn label(feeder: Feeder) -> &'static str {
         Feeder::Window => "Window captures",
         Feeder::Shell => "Shell history",
         Feeder::Transcript => "Agent transcripts",
+        Feeder::Codex => "Codex prompts",
     }
 }
 
@@ -184,6 +185,7 @@ pub(super) fn cli_name(feeder: Feeder) -> &'static str {
         Feeder::Window => "window",
         Feeder::Shell => "shell",
         Feeder::Transcript => "transcripts",
+        Feeder::Codex => "codex",
     }
 }
 
@@ -192,7 +194,7 @@ fn detail(source: &Source) -> Option<String> {
         return Some(format!("fatfish source enable {}", cli_name(source.feeder)));
     }
     match (source.feeder, source.locators) {
-        (Feeder::Note | Feeder::Window | Feeder::Shell | Feeder::Transcript, _) => {
+        (Feeder::Note | Feeder::Window | Feeder::Shell | Feeder::Transcript | Feeder::Codex, _) => {
             Some("This machine".into())
         }
         (Feeder::Git, 0) => None,

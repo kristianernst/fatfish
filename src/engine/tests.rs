@@ -917,8 +917,8 @@ fn the_engine_imports_nothing_personal_or_native() {
     }
 }
 
-/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured` and the shell and
-/// transcript feeders, with the title naming this file, and the reject goldens are Ive's v1.6
+/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured` and the shell,
+/// transcript and codex feeders, with the title naming this file, and the reject goldens are Ive's v1.6
 /// files, byte for byte
 /// (pinned here: SHA256SUMS.txt lists frozen files only), and `Line::parse` accepts exactly
 /// the lines the schema accepts. (The schema can't see byte caps or secrets, so no case
@@ -930,7 +930,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "e8aaefda10606e53dc258da53a3de07c9da30c6fd04ad5d6bca77c508503618b",
+            "9a312a09ffa7649a998f252b54110b8b14c75bc95914b69eb837ec502c830ba9",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),
@@ -1006,6 +1006,8 @@ fn the_parser_matches_the_ingest_schema() {
             r#"{"v":1,"feeder":"shell","text":"make","captured":"2026-10-01T09:12:00Z"}"#,
             r#"{"v":1,"feeder":"transcript","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#,
             r#"{"v":1,"feeder":"transcript","text":"Fix it"}"#,
+            r#"{"v":1,"feeder":"codex","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#,
+            r#"{"v":1,"feeder":"codex","gap":true}"#,
             r#"{"v":1,"feeder":"window","text":"x","captured":"2026-10-01T09:12:00Z"}"#,
             r#"{"v":1,"feeder":"shell","gap":true}"#,
         ]
@@ -1018,7 +1020,7 @@ fn the_parser_matches_the_ingest_schema() {
         rejected += usize::from(parsed.is_err());
         assert_eq!(schema.is_valid(&value), parsed.is_ok(), "{line}");
     }
-    assert_eq!(rejected, 41);
+    assert_eq!(rejected, 42);
 }
 
 /// A refused ref, locator or item names its field the way the copy does, so

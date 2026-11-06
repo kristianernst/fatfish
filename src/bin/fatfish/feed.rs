@@ -1,8 +1,8 @@
-//! `fatfish feed-shell` and `fatfish feed-transcripts`: the last 30 days of
-//! shell commands and of prompts typed to Claude Code, read from files on this
-//! machine. Like feed-git, a re-run stores nothing new: each item is kept once,
-//! by its ref. Anything that looks like it holds a secret is skipped here, not
-//! sent.
+//! `fatfish feed-shell`, `feed-transcripts` and `feed-codex`: the last 30 days
+//! of shell commands and of prompts typed to Claude Code or the Codex CLI,
+//! read from files on this machine. Like feed-git, a re-run stores nothing new:
+//! each item is kept once, by its ref. Anything that looks like it holds a
+//! secret is skipped here, not sent.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -340,6 +340,309 @@ fn transcript_files(root: &Path) -> Vec<(PathBuf, String)> {
     files
 }
 
+/// Known Codex rollout outer `type` values. Anything else is an unknown shape.
+const CODEX_OUTER: &[&str] = &[
+    "session_meta",
+    "turn_context",
+    "response_item",
+    "event_msg",
+    "token_usage_record",
+    "world_state",
+];
+
+/// Injected context markers from openai/codex contextual_user_message.rs /
+/// protocol.rs. A whole input_text part that starts with one is dropped.
+const CODEX_INJECTED: &[&str] = &[
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<environments_instructions>",
+    "<apps_instructions>",
+    "<skills_instructions>",
+    "<plugins_instructions>",
+    "<user_instructions>",
+    "<user_shell_command>",
+    "<subagent_notification>",
+    "<tools>",
+    "<collaboration_mode>",
+    "<multi_agent_mode>",
+    "<realtime_conversation>",
+    "<context_window>",
+    "<context_window_guidance>",
+];
+
+const CODEX_USER_BEGIN: &str = "## My request for Codex:";
+
+#[derive(Default, Debug, PartialEq)]
+struct CodexSkip {
+    unknown_outer: usize,
+    unknown_payload: usize,
+    unknown_role: usize,
+    unknown_shape: usize,
+}
+
+impl CodexSkip {
+    fn total(&self) -> usize {
+        self.unknown_outer + self.unknown_payload + self.unknown_role + self.unknown_shape
+    }
+
+    fn report(&self) {
+        let n = self.total();
+        if n == 0 {
+            return;
+        }
+        let s = if n == 1 { "" } else { "s" };
+        eprintln!("skipped {n} line{s} (unknown shape)");
+        let parts = [
+            ("unknown outer type", self.unknown_outer),
+            ("unknown payload type", self.unknown_payload),
+            ("unknown role", self.unknown_role),
+            ("unknown shape", self.unknown_shape),
+        ];
+        let detail: Vec<String> = parts
+            .into_iter()
+            .filter(|(_, c)| *c > 0)
+            .map(|(name, c)| format!("{c} {name}"))
+            .collect();
+        if detail.len() > 1 {
+            eprintln!("  ({})", detail.join(", "));
+        }
+    }
+}
+
+fn injected_context(text: &str) -> bool {
+    let text = text.trim_start();
+    CODEX_INJECTED.iter().any(|m| text.starts_with(m))
+}
+
+/// Drop the Codex harness prefix; keep what the person typed after it.
+fn strip_codex_prefix(text: &str) -> &str {
+    match text.find(CODEX_USER_BEGIN) {
+        Some(i) => text[i + CODEX_USER_BEGIN.len()..].trim(),
+        None => text.trim(),
+    }
+}
+
+/// User prompt text from one Codex response_item payload, or None to skip
+/// quietly (injected / empty / non-user). Err means unknown shape to count.
+fn codex_prompt(payload: &Value) -> Result<Option<String>, ()> {
+    let Some(kind) = payload.get("type").and_then(Value::as_str) else {
+        return Err(());
+    };
+    match kind {
+        "message" => {}
+        // Known non-prompt response_item kinds: skip quietly.
+        "reasoning"
+        | "function_call"
+        | "function_call_output"
+        | "custom_tool_call"
+        | "custom_tool_call_output"
+        | "agent_message"
+        | "web_search_call"
+        | "image_generation_call"
+        | "local_shell_call"
+        | "local_shell_call_output"
+        | "compaction" => return Ok(None),
+        _ => return Err(()),
+    }
+    let Some(role) = payload.get("role").and_then(Value::as_str) else {
+        return Err(());
+    };
+    match role {
+        "user" => {}
+        "assistant" | "developer" | "system" | "tool" => return Ok(None),
+        _ => return Err(()),
+    }
+    let Some(Value::Array(parts)) = payload.get("content") else {
+        return Err(());
+    };
+    let mut texts = Vec::new();
+    for part in parts {
+        let Some(ptype) = part.get("type").and_then(Value::as_str) else {
+            return Err(());
+        };
+        // Only input_text is a typed prompt part; images and other attachments drop.
+        if ptype != "input_text" {
+            continue;
+        }
+        let Some(text) = part.get("text").and_then(Value::as_str) else {
+            return Err(());
+        };
+        if injected_context(text) {
+            continue;
+        }
+        let text = strip_codex_prefix(text);
+        if !text.is_empty() {
+            texts.push(text);
+        }
+    }
+    let text = texts.join("\n");
+    let text = text.trim();
+    // Strip injected context before the empty check (and before secret skip).
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(clean(cut(text, MAX_TEXT))))
+}
+
+/// Ingest lines for one Codex rollout. `thread_id` is SessionMeta.id, stable
+/// across resume/revert (openai/codex keeps id; forked_from_id marks a fork).
+/// Ref is `{thread_id}:{ordinal}` — never prompt text. Resume rewrites earlier
+/// turns into a new rollout file under the same id and ordinals, so the same
+/// refs dedupe across files.
+fn codex_lines(
+    bytes: &[u8],
+    thread_id: &str,
+    locator: &str,
+    now: OffsetDateTime,
+) -> (Vec<String>, usize, CodexSkip) {
+    let since = now - time::Duration::days(DAYS);
+    let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CodexSkip::default());
+    for raw in bytes.split(|b| *b == b'\n') {
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(raw) else {
+            skip.unknown_shape += 1;
+            continue;
+        };
+        let Some(outer) = entry.get("type").and_then(Value::as_str) else {
+            skip.unknown_shape += 1;
+            continue;
+        };
+        if !CODEX_OUTER.contains(&outer) {
+            skip.unknown_outer += 1;
+            continue;
+        }
+        if outer != "response_item" {
+            continue;
+        }
+        let Some(payload) = entry.get("payload") else {
+            skip.unknown_shape += 1;
+            continue;
+        };
+        let text = match codex_prompt(payload) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(()) => {
+                // Distinguish unknown payload type vs role when we can.
+                match payload.get("type").and_then(Value::as_str) {
+                    Some("message") => match payload.get("role").and_then(Value::as_str) {
+                        Some("user") | None => skip.unknown_shape += 1,
+                        Some(_) => skip.unknown_role += 1,
+                    },
+                    Some(_) => skip.unknown_payload += 1,
+                    None => skip.unknown_shape += 1,
+                }
+                continue;
+            }
+        };
+        let Some(ordinal) = entry.get("ordinal").and_then(Value::as_u64) else {
+            skip.unknown_shape += 1;
+            continue;
+        };
+        let Some(at) = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+        else {
+            skip.unknown_shape += 1;
+            continue;
+        };
+        if at <= since || at > now {
+            continue;
+        }
+        if looks_secret(&text) {
+            secret += 1;
+            continue;
+        }
+        // Content-free ref: thread id + ordinal. No prompt text, even hashed.
+        let reference = cut(&format!("{thread_id}:{ordinal}"), 200).to_owned();
+        lines.push(
+            json!({"v": 1, "feeder": "codex", "text": text, "ref": reference,
+                "locator": locator, "captured": rfc3339(at.to_offset(time::UtcOffset::UTC))})
+            .to_string(),
+        );
+    }
+    (lines, secret, skip)
+}
+
+/// `$CODEX_HOME`, else `~/.codex`. Tests point both at a temp dir.
+fn codex_home() -> Option<PathBuf> {
+    match std::env::var_os("CODEX_HOME") {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => Some(home()?.join(".codex")),
+    }
+}
+
+fn codex_sessions_dir() -> Option<PathBuf> {
+    Some(codex_home()?.join("sessions"))
+}
+
+/// Read session_meta from a rollout: thread id, optional parent_thread_id, cwd.
+fn codex_meta(bytes: &[u8]) -> Option<(String, bool, String)> {
+    for raw in bytes.split(|b| *b == b'\n') {
+        let Ok(entry) = serde_json::from_slice::<Value>(raw) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("session_meta") {
+            continue;
+        }
+        let payload = entry.get("payload")?;
+        let id = payload
+            .get("id")
+            .or_else(|| payload.get("session_id"))
+            .and_then(Value::as_str)?;
+        let sub = payload
+            .get("parent_thread_id")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        let locator = payload
+            .get("cwd")
+            .and_then(Value::as_str)
+            .and_then(|cwd| Path::new(cwd).file_name()?.to_str())
+            .map(clean)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "codex".into());
+        return Some((id.to_owned(), sub, locator));
+    }
+    None
+}
+
+/// Plain `*.jsonl` under `sessions/YYYY/MM/DD/`. `.jsonl.zst` is a documented
+/// gap and is never opened. Sub-agent rollouts (parent_thread_id set) are
+/// skipped after a meta peek.
+fn codex_files(root: &Path) -> Vec<PathBuf> {
+    let since = SystemTime::now() - Duration::from_secs(DAYS as u64 * 86_400);
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // Plain .jsonl only — never .jsonl.zst.
+            if !name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
+                continue;
+            }
+            let recent = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at >= since);
+            if recent && path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 impl Cli {
     pub(super) fn feed_shell(&self, wait: Duration) -> Result<u8, Fail> {
         let files = match self.args.words.is_empty() {
@@ -393,6 +696,55 @@ impl Cli {
             lines.extend(more);
             secret += skipped;
         }
+        self.feed(&lines, secret, "prompt", wait)
+    }
+
+    pub(super) fn feed_codex(&self, wait: Duration) -> Result<u8, Fail> {
+        let root = match self.args.words.as_slice() {
+            [] => codex_sessions_dir(),
+            [dir] => {
+                let path = PathBuf::from(dir);
+                // Accept CODEX_HOME or its sessions/ folder.
+                if path.join("sessions").is_dir() {
+                    Some(path.join("sessions"))
+                } else {
+                    Some(path)
+                }
+            }
+            _ => {
+                return Err(Fail::Usage(
+                    "feed-codex takes at most one folder. See fatfish feed-codex --help".into(),
+                ));
+            }
+        };
+        let Some(root) = root.filter(|root| root.is_dir()) else {
+            eprintln!("No Codex sessions found. Pass the folder, for example ~/.codex/sessions");
+            return Ok(1);
+        };
+        // Capture-sensitive: never resolve under a real home agent dir in tests.
+        // Production callers pass an explicit root or CODEX_HOME / HOME.
+        let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CodexSkip::default());
+        let now = OffsetDateTime::now_utc();
+        for file in codex_files(&root) {
+            let Ok(bytes) = fs::read(&file) else {
+                continue;
+            };
+            let Some((thread_id, is_sub, locator)) = codex_meta(&bytes) else {
+                skip.unknown_shape += 1;
+                continue;
+            };
+            if is_sub {
+                continue;
+            }
+            let (more, skipped, more_skip) = codex_lines(&bytes, &thread_id, &locator, now);
+            lines.extend(more);
+            secret += skipped;
+            skip.unknown_outer += more_skip.unknown_outer;
+            skip.unknown_payload += more_skip.unknown_payload;
+            skip.unknown_role += more_skip.unknown_role;
+            skip.unknown_shape += more_skip.unknown_shape;
+        }
+        skip.report();
         self.feed(&lines, secret, "prompt", wait)
     }
 
@@ -543,6 +895,240 @@ mod tests {
         let first: Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(first["locator"], "widgets");
         assert_eq!(first["captured"], "2026-10-14T09:00:00Z");
+
         assert_eq!(first["feeder"], "transcript");
+    }
+
+    fn codex_user(ordinal: u64, text: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-10-14T09:00:00.123Z","ordinal":{ordinal},"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":{text}}}]}}}}"#
+        )
+    }
+
+    fn codex_meta_line(id: &str, parent: Option<&str>, cwd: &str) -> String {
+        let parent = match parent {
+            Some(p) => format!(r#""{p}""#),
+            None => "null".into(),
+        };
+        format!(
+            r#"{{"timestamp":"2026-10-14T08:00:00Z","ordinal":0,"type":"session_meta","payload":{{"id":"{id}","session_id":"{id}","parent_thread_id":{parent},"cwd":"{cwd}"}}}}"#
+        )
+    }
+
+    #[test]
+    fn keeps_typed_codex_prompts_only() {
+        let thread = "11111111-1111-4111-8111-111111111111";
+        let file = [
+            codex_meta_line(thread, None, "/home/k/src/widgets"),
+            codex_user(1, r#""Fix the flaky auth refresh test""#),
+            // Mixed content: keep input_text, drop image.
+            r#"{"timestamp":"2026-10-14T09:01:00Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Then open a PR"},{"type":"input_image","image_url":"file://x.png"}]}}"#.to_string(),
+            // Injected AGENTS.md then real prompt in one message.
+            r###"{"timestamp":"2026-10-14T09:02:00Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /home/k/src/widgets\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>"},{"type":"input_text","text":"## My request for Codex:\nShip the fix"}]}}"###.to_string(),
+            // Assistant / developer / tool / reasoning — skip.
+            r#"{"timestamp":"2026-10-14T09:03:00Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:03:01Z","ordinal":5,"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:03:02Z","ordinal":6,"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}"}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:03:03Z","ordinal":7,"type":"response_item","payload":{"type":"reasoning","summary":[]}}"#.into(),
+            // Secret after strip.
+            codex_user(8, r#""use key sk-ant-abc123""#),
+            // Known non-prompt outer types — quiet skip.
+            r#"{"timestamp":"2026-10-14T09:04:00Z","ordinal":9,"type":"event_msg","payload":{"type":"token_count"}}"#.into(),
+        ]
+        .join("\n");
+        let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "widgets", now());
+        assert_eq!(
+            texts(&lines),
+            [
+                "Fix the flaky auth refresh test",
+                "Then open a PR",
+                "Ship the fix"
+            ]
+        );
+        assert_eq!(secret, 1);
+        assert_eq!(skip.total(), 0);
+        let first: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["feeder"], "codex");
+        assert_eq!(first["ref"], format!("{thread}:1"));
+        assert_eq!(first["locator"], "widgets");
+        assert_eq!(first["captured"], "2026-10-14T09:00:00Z");
+        // Ref never holds prompt text.
+        for line in &lines {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let r = v["ref"].as_str().unwrap();
+            assert!(!r.contains("Fix"), "{r}");
+            assert!(!r.contains("Ship"), "{r}");
+            assert!(!r.contains("flaky"), "{r}");
+        }
+    }
+
+    #[test]
+    fn codex_injected_only_ingests_nothing() {
+        let thread = "22222222-2222-4222-8222-222222222222";
+        let file = [
+            codex_meta_line(thread, None, "/tmp/proj"),
+            r###"{"timestamp":"2026-10-14T09:00:00Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /tmp\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>"},{"type":"input_text","text":"<environment_context><cwd>/tmp</cwd></environment_context>"},{"type":"input_text","text":"<user_shell_command>\nls\n</user_shell_command>"}]}}"###.to_string(),
+        ]
+        .join("\n");
+        let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "proj", now());
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!((secret, skip.total()), (0, 0));
+    }
+
+    #[test]
+    fn codex_unknown_shapes_are_counted_without_content() {
+        let thread = "33333333-3333-4333-8333-333333333333";
+        let file = [
+            codex_meta_line(thread, None, "/tmp/p"),
+            r#"{"timestamp":"2026-10-14T09:00:00Z","ordinal":1,"type":"future_record","payload":{}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:00:01Z","ordinal":2,"type":"response_item","payload":{"type":"brand_new_item"}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:00:02Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"alien","content":[{"type":"input_text","text":"x"}]}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:00:03Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"user","content":"not-an-array"}}"#.into(),
+            "not-json".into(),
+            codex_user(5, r#""real prompt""#),
+        ]
+        .join("\n");
+        let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "p", now());
+        assert_eq!(texts(&lines), ["real prompt"]);
+        assert_eq!(secret, 0);
+        assert_eq!(skip.unknown_outer, 1);
+        assert_eq!(skip.unknown_payload, 1);
+        assert_eq!(skip.unknown_role, 1);
+        assert!(skip.unknown_shape >= 2, "{skip:?}");
+        // Summary must stay content-free.
+        assert!(!format!("{skip:?}").contains("real prompt"));
+    }
+
+    #[test]
+    fn codex_resume_rewritten_rollout_same_refs() {
+        // openai/codex: SessionMeta.id stays stable across resume/revert; a
+        // new rollout file replays earlier turns under the same id + ordinals.
+        // Fork would set forked_from_id and a new id — not this case.
+        let thread = "44444444-4444-4444-8444-444444444444";
+        let first = [
+            codex_meta_line(thread, None, "/home/k/app"),
+            codex_user(1, r#""first prompt""#),
+            codex_user(2, r#""second prompt""#),
+        ]
+        .join("\n");
+        let resumed = [
+            codex_meta_line(thread, None, "/home/k/app"),
+            codex_user(1, r#""first prompt""#),
+            codex_user(2, r#""second prompt""#),
+            codex_user(3, r#""after resume""#),
+        ]
+        .join("\n");
+        let (a, _, _) = codex_lines(first.as_bytes(), thread, "app", now());
+        let (b, _, _) = codex_lines(resumed.as_bytes(), thread, "app", now());
+        let refs = |lines: &[String]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| {
+                    serde_json::from_str::<Value>(l).unwrap()["ref"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(refs(&a), [format!("{thread}:1"), format!("{thread}:2")]);
+        assert_eq!(
+            refs(&b),
+            [
+                format!("{thread}:1"),
+                format!("{thread}:2"),
+                format!("{thread}:3")
+            ]
+        );
+        assert_eq!(refs(&a)[0], refs(&b)[0]);
+        assert_eq!(refs(&a)[1], refs(&b)[1]);
+    }
+
+    #[test]
+    fn codex_subagent_meta_is_detected() {
+        let parent = "55555555-5555-4555-8555-555555555555";
+        let child = "66666666-6666-4666-8666-666666666666";
+        let bytes = codex_meta_line(child, Some(parent), "/tmp/x").into_bytes();
+        let (id, is_sub, loc) = codex_meta(&bytes).unwrap();
+        assert_eq!(id, child);
+        assert!(is_sub);
+        assert_eq!(loc, "x");
+        let parent_bytes = codex_meta_line(parent, None, "/tmp/x").into_bytes();
+        assert!(!codex_meta(&parent_bytes).unwrap().1);
+    }
+
+    #[test]
+    fn codex_home_uses_temp_env_never_real_agent_dirs() {
+        let real_home = std::env::var_os("HOME");
+        let real_codex = std::env::var_os("CODEX_HOME");
+        let tmp = std::env::temp_dir().join(format!("fatfish-codex-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".codex").join("sessions")).unwrap();
+        // SAFETY: test-only env mutation for this process; restored before return.
+        unsafe {
+            std::env::set_var("HOME", &tmp);
+            std::env::remove_var("CODEX_HOME");
+        }
+        let home_path = codex_home().unwrap();
+        let sessions = codex_sessions_dir().unwrap();
+        assert_eq!(home_path, tmp.join(".codex"));
+        assert_eq!(sessions, tmp.join(".codex").join("sessions"));
+        if let Some(real) = &real_home {
+            let forbidden = Path::new(real).join(".codex");
+            assert!(
+                !home_path.starts_with(&forbidden),
+                "resolved {home_path:?} under real {forbidden:?}"
+            );
+            assert!(
+                !sessions.starts_with(&forbidden),
+                "resolved {sessions:?} under real {forbidden:?}"
+            );
+            let cursor = Path::new(real).join(".cursor");
+            assert!(!home_path.starts_with(&cursor));
+            assert!(!sessions.starts_with(&cursor));
+        }
+        let override_dir = tmp.join("override");
+        fs::create_dir_all(override_dir.join("sessions")).unwrap();
+        // SAFETY: test-only env mutation for this process; restored before return.
+        unsafe {
+            std::env::set_var("CODEX_HOME", &override_dir);
+        }
+        assert_eq!(codex_home().unwrap(), override_dir);
+        assert_eq!(codex_sessions_dir().unwrap(), override_dir.join("sessions"));
+        // Restore.
+        // SAFETY: test-only env mutation for this process; restored before return.
+        unsafe {
+            match real_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match real_codex {
+                Some(v) => std::env::set_var("CODEX_HOME", v),
+                None => std::env::remove_var("CODEX_HOME"),
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_files_skip_zst_and_read_jsonl_under_temp() {
+        let tmp = std::env::temp_dir().join(format!("fatfish-codex-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let day = tmp.join("2026").join("10").join("14");
+        fs::create_dir_all(&day).unwrap();
+        fs::write(day.join("rollout-a.jsonl"), "{}\n").unwrap();
+        fs::write(day.join("rollout-a.jsonl.zst"), "fake").unwrap();
+        let found = codex_files(&tmp);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("rollout-a.jsonl"));
+        // Must not resolve under the real home agent dirs.
+        if let Some(real) = std::env::var_os("HOME") {
+            let real = PathBuf::from(real);
+            for f in &found {
+                assert!(!f.starts_with(real.join(".codex")));
+                assert!(!f.starts_with(real.join(".cursor")));
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

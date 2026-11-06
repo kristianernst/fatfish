@@ -19,8 +19,9 @@ contain them, encrypted.
 Options
   --id ID      One item, by its id in search or
                recent JSON
-  --feeder F   Every item from one feeder: git, note
-               or window
+  --feeder F   Every item from one feeder: git,
+               note, window, shell, transcript or
+               codex
   --all        Every item in the journal
   --yes        Confirm --all
   --dry-run    Show how many items and coverage gaps

@@ -78,7 +78,7 @@ pub fn rejected(reject: &Reject) -> String {
         "unknown_field" => "unknown field. See fatfish ingest --help",
         "invalid_json" => "not valid JSON. Fix the line and resend",
         "unsupported_version" => "v must be 1. Set v to 1 and resend",
-        "unknown_feeder" => "feeder must be git, note, window, shell or transcript",
+        "unknown_feeder" => "feeder must be git, note, window, shell, transcript or codex",
         "empty_text" => "text is empty. Add text and resend",
         "write_failed" => "the journal couldn't store it. Retry this line",
         "source_state_unreadable" => "couldn't read whether that source is on. Retry this line",

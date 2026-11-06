@@ -2410,7 +2410,7 @@ fn a_gap_line_shows_on_context_line_two_and_exits_4() {
     for (line, err) in [
         (
             r#"{"v":1,"feeder":"mail","gap":true}"#,
-            "feeder must be git, note, window, shell or transcript",
+            "feeder must be git, note, window, shell, transcript or codex",
         ),
         (
             r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#,
@@ -2723,7 +2723,7 @@ fn closed_pipe() -> File {
 }
 
 const SOURCE_USAGE: &str =
-    "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts\n";
+    "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts|codex\n";
 
 /// George's BRA-277 rulings: the source command, Off with its hint, omitted
 /// sources, and paused/off leaving status and context at exit 0.
@@ -2754,11 +2754,11 @@ fn source_consent_matches_georges_rulings() {
         ),
         (
             &["source", "enable", "mail"],
-            "Unknown source: mail. Use git, notes, window, shell or transcripts\n",
+            "Unknown source: mail. Use git, notes, window, shell, transcripts or codex\n",
         ),
         (
             &["source", "enable", "note"],
-            "Unknown source: note. Use git, notes, window, shell or transcripts\n",
+            "Unknown source: note. Use git, notes, window, shell, transcripts or codex\n",
         ),
     ] {
         let run = home.raw(args, "", true);
@@ -3003,4 +3003,91 @@ fn feed_shell_and_transcripts_store_once_after_consent() {
     let status = home.raw(&["status"], "", true);
     assert!(status.out.contains("Shell history"), "{status:?}");
     assert!(status.out.contains("Agent transcripts"), "{status:?}");
+}
+
+/// feed-codex refuses while off, stores user prompts once after enable, and
+/// forget --feeder codex removes only those rows.
+#[test]
+fn feed_codex_consent_dedupe_and_forget() {
+    use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+    let home = Home::new("feed-codex");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let sent = (now - Duration::hours(1)).format(&Rfc3339).unwrap();
+    let thread = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let sessions = home
+        .0
+        .join("codex-home")
+        .join("sessions")
+        .join("2026")
+        .join("11")
+        .join("06");
+    fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join(format!("rollout-2026-11-06T00-00-00-{thread}.jsonl"));
+    let body = format!(
+        concat!(
+            r#"{{"timestamp":"{sent}","ordinal":0,"type":"session_meta","payload":{{"id":"{thread}","session_id":"{thread}","parent_thread_id":null,"cwd":"/home/k/src/widgets"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"{sent}","ordinal":1,"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Fix the Codex footer test"}}]}}}}"#,
+            "\n",
+            r#"{{"timestamp":"{sent}","ordinal":2,"type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"Done"}}]}}}}"#,
+            "\n",
+            r#"{{"timestamp":"{sent}","ordinal":3,"type":"future_record","payload":{{}}}}"#,
+            "\n",
+        ),
+        sent = sent,
+        thread = thread
+    );
+    fs::write(&rollout, body).unwrap();
+    fs::write(sessions.join("rollout-ignored.jsonl.zst"), "not-read").unwrap();
+
+    assert_eq!(home.raw(&["source", "enable", "notes"], "", false).code, 0);
+    assert_eq!(
+        home.raw(
+            &["ingest", "--feeder", "note", "--text", "keep this note"],
+            "",
+            false
+        )
+        .code,
+        0
+    );
+
+    let root = home.0.join("codex-home");
+    let root = root.to_str().unwrap();
+    let off = home.raw(&["feed-codex", root], "", false);
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+
+    assert_eq!(home.raw(&["source", "enable", "codex"], "", false).code, 0);
+    let fed = home.raw(&["feed-codex", root], "", false);
+    assert_eq!(fed.code, 0, "{fed:?}");
+    assert!(
+        fed.err.contains("skipped 1 line (unknown shape)"),
+        "{fed:?}"
+    );
+    assert_eq!(fed.json().len(), 1, "{fed:?}");
+    let again = home.raw(&["feed-codex", root], "", false);
+    assert_eq!(again.json()[0]["status"], "dup", "{again:?}");
+
+    let stored = home.raw(&["recent", "--feeder", "codex"], "", false).json();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["snippet"], "Fix the Codex footer test");
+    assert_eq!(stored[0]["locator"], "widgets");
+
+    let status = home.raw(&["status"], "", true);
+    assert!(status.out.contains("Codex prompts"), "{status:?}");
+
+    let forgotten = home.raw(&["forget", "--feeder", "codex"], "", false);
+    assert_eq!(forgotten.code, 0, "{forgotten:?}");
+    let gone = home.raw(&["recent", "--feeder", "codex"], "", true);
+    assert!(
+        gone.out.contains("Nothing matched") || gone.json().is_empty(),
+        "{gone:?}"
+    );
+    let notes = home.raw(&["recent", "--feeder", "note"], "", false).json();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["snippet"], "keep this note");
 }
