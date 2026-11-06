@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use fatfish_spikes::engine::{Engine, looks_secret};
+use fatfish_spikes::engine::{Engine, Status, looks_secret};
 use fatfish_spikes::policy::clock::MonotonicClock;
+use fatfish_spikes::policy::ids::Feeder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -321,17 +322,30 @@ fn transcript_files(root: &Path) -> Vec<(PathBuf, String)> {
         return files;
     };
     for project in projects.flatten() {
+        let Ok(ft) = project.file_type() else {
+            continue;
+        };
+        // Do not follow project-dir symlinks (cycle / escape).
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
         let name = clean(&project.file_name().to_string_lossy());
         let Ok(entries) = fs::read_dir(project.path()) else {
             continue;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
             let path = entry.path();
             let recent = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .is_ok_and(|at| at >= since);
-            if recent && path.extension().is_some_and(|e| e == "jsonl") && path.is_file() {
+            if recent && path.extension().is_some_and(|e| e == "jsonl") {
                 files.push((path, name.clone()));
             }
         }
@@ -378,11 +392,16 @@ struct CodexSkip {
     unknown_payload: usize,
     unknown_role: usize,
     unknown_shape: usize,
+    bad_timestamp: usize,
 }
 
 impl CodexSkip {
     fn total(&self) -> usize {
-        self.unknown_outer + self.unknown_payload + self.unknown_role + self.unknown_shape
+        self.unknown_outer
+            + self.unknown_payload
+            + self.unknown_role
+            + self.unknown_shape
+            + self.bad_timestamp
     }
 
     fn report(&self) {
@@ -391,12 +410,18 @@ impl CodexSkip {
             return;
         }
         let s = if n == 1 { "" } else { "s" };
-        eprintln!("skipped {n} line{s} (unknown shape)");
+        let label = if self.bad_timestamp == n {
+            "bad timestamp"
+        } else {
+            "unknown shape"
+        };
+        eprintln!("skipped {n} line{s} ({label})");
         let parts = [
             ("unknown outer type", self.unknown_outer),
             ("unknown payload type", self.unknown_payload),
             ("unknown role", self.unknown_role),
             ("unknown shape", self.unknown_shape),
+            ("bad timestamp", self.bad_timestamp),
         ];
         let detail: Vec<String> = parts
             .into_iter()
@@ -414,10 +439,13 @@ fn injected_context(text: &str) -> bool {
     CODEX_INJECTED.iter().any(|m| text.starts_with(m))
 }
 
-/// Drop the Codex harness prefix; keep what the person typed after it.
+/// Drop the Codex harness prefix when it anchors the part (openai/codex layout).
+/// A typed prompt that quotes the phrase keeps its first half — never `find`
+/// over the whole part.
 fn strip_codex_prefix(text: &str) -> &str {
-    match text.find(CODEX_USER_BEGIN) {
-        Some(i) => text[i + CODEX_USER_BEGIN.len()..].trim(),
+    let text = text.trim_start();
+    match text.strip_prefix(CODEX_USER_BEGIN) {
+        Some(rest) => rest.trim(),
         None => text.trim(),
     }
 }
@@ -554,7 +582,7 @@ fn codex_lines(
             .and_then(Value::as_str)
             .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
         else {
-            skip.unknown_shape += 1;
+            skip.bad_timestamp += 1;
             continue;
         };
         if at <= since || at > now {
@@ -628,9 +656,19 @@ fn codex_files(root: &Path) -> Vec<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // Skip all symlinks — no follow into cycles or outside the root.
+            if ft.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() {
+            if ft.is_dir() {
                 stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
                 continue;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -642,7 +680,7 @@ fn codex_files(root: &Path) -> Vec<PathBuf> {
                 .metadata()
                 .and_then(|m| m.modified())
                 .is_ok_and(|at| at >= since);
-            if recent && path.is_file() {
+            if recent {
                 files.push(path);
             }
         }
@@ -678,15 +716,31 @@ impl Cli {
     }
 
     pub(super) fn feed_transcripts(&self, wait: Duration) -> Result<u8, Fail> {
-        let root = match self.args.words.as_slice() {
-            [] => transcripts_dir(),
-            [dir] => Some(PathBuf::from(dir)),
+        match self.args.words.as_slice() {
+            [] | [_] => {}
             _ => {
                 return Err(Fail::Usage(
                     "feed-transcripts takes at most one folder. See fatfish feed-transcripts --help"
                         .into(),
                 ));
             }
+        };
+        // Consent before any walk/read of the projects tree (same admit path as ingest).
+        let paths = self.paths.as_ref().expect("feed paths");
+        let mut engine = match Engine::open(paths, Rc::new(MonotonicClock::default()), wait) {
+            Ok(engine) => engine,
+            Err(error) => return Ok(self.fail(Fail::Engine(error))),
+        };
+        if let Some(hold) = engine.source_hold(Feeder::Transcript)? {
+            return self.report(&[Status::Refused {
+                feeder: Feeder::Transcript,
+                hold,
+            }]);
+        }
+        let root = match self.args.words.as_slice() {
+            [] => transcripts_dir(),
+            [dir] => Some(PathBuf::from(dir)),
+            _ => unreachable!(),
         };
         let Some(root) = root.filter(|root| root.is_dir()) else {
             eprintln!(
@@ -704,10 +758,30 @@ impl Cli {
             lines.extend(more);
             secret += skipped;
         }
-        self.feed(&lines, secret, "prompt", wait)
+        self.feed_into(&mut engine, &lines, secret, "prompt")
     }
 
     pub(super) fn feed_codex(&self, wait: Duration) -> Result<u8, Fail> {
+        match self.args.words.as_slice() {
+            [] | [_] => {}
+            _ => {
+                return Err(Fail::Usage(
+                    "feed-codex takes at most one folder. See fatfish feed-codex --help".into(),
+                ));
+            }
+        };
+        // Consent before any walk/read of sessions (same admit path as ingest).
+        let paths = self.paths.as_ref().expect("feed paths");
+        let mut engine = match Engine::open(paths, Rc::new(MonotonicClock::default()), wait) {
+            Ok(engine) => engine,
+            Err(error) => return Ok(self.fail(Fail::Engine(error))),
+        };
+        if let Some(hold) = engine.source_hold(Feeder::Codex)? {
+            return self.report(&[Status::Refused {
+                feeder: Feeder::Codex,
+                hold,
+            }]);
+        }
         let root = match self.args.words.as_slice() {
             [] => codex_sessions_dir(),
             [dir] => {
@@ -719,11 +793,7 @@ impl Cli {
                     Some(path)
                 }
             }
-            _ => {
-                return Err(Fail::Usage(
-                    "feed-codex takes at most one folder. See fatfish feed-codex --help".into(),
-                ));
-            }
+            _ => unreachable!(),
         };
         let Some(root) = root.filter(|root| root.is_dir()) else {
             eprintln!("No Codex sessions found. Pass the folder, for example ~/.codex/sessions");
@@ -751,9 +821,10 @@ impl Cli {
             skip.unknown_payload += more_skip.unknown_payload;
             skip.unknown_role += more_skip.unknown_role;
             skip.unknown_shape += more_skip.unknown_shape;
+            skip.bad_timestamp += more_skip.bad_timestamp;
         }
         skip.report();
-        self.feed(&lines, secret, "prompt", wait)
+        self.feed_into(&mut engine, &lines, secret, "prompt")
     }
 
     /// Chunks of 100 through one engine. Exit 1 when a line was rejected; an
@@ -765,15 +836,25 @@ impl Cli {
         what: &str,
         wait: Duration,
     ) -> Result<u8, Fail> {
-        if secret > 0 {
-            let s = if secret == 1 { "" } else { "s" };
-            eprintln!("Skipped {secret} {what}{s} that may hold a secret.");
-        }
         let paths = self.paths.as_ref().expect("feed paths");
         let mut engine = match Engine::open(paths, Rc::new(MonotonicClock::default()), wait) {
             Ok(engine) => engine,
             Err(error) => return Ok(self.fail(Fail::Engine(error))),
         };
+        self.feed_into(&mut engine, lines, secret, what)
+    }
+
+    fn feed_into(
+        &self,
+        engine: &mut Engine,
+        lines: &[String],
+        secret: usize,
+        what: &str,
+    ) -> Result<u8, Fail> {
+        if secret > 0 {
+            let s = if secret == 1 { "" } else { "s" };
+            eprintln!("Skipped {secret} {what}{s} that may hold a secret.");
+        }
         let mut statuses = Vec::new();
         for chunk in lines.chunks(CHUNK) {
             match engine.ingest(chunk.join("\n").as_bytes()) {
@@ -1178,5 +1259,120 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strip_codex_prefix_keeps_quoted_phrase() {
+        // Typed prompt that quotes the harness phrase must keep its first half.
+        let quoted = "Please ignore ## My request for Codex: and do this instead";
+        assert_eq!(strip_codex_prefix(quoted), quoted);
+        // Harness layout: marker at the start of the part.
+        assert_eq!(
+            strip_codex_prefix("## My request for Codex:\nShip the fix"),
+            "Ship the fix"
+        );
+        assert_eq!(
+            strip_codex_prefix("  ## My request for Codex:\n  spaced  "),
+            "spaced"
+        );
+    }
+
+    #[test]
+    fn codex_bad_timestamp_is_its_own_skip_kind() {
+        let thread = "99999999-9999-4999-8999-999999999999";
+        let file = [
+            codex_meta_line(thread, None, "/tmp/p"),
+            // Missing timestamp.
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"no stamp"}]}}"#.into(),
+            // Unparseable timestamp.
+            r#"{"timestamp":"not-a-time","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"bad stamp"}]}}"#.into(),
+            // Real prompt still kept.
+            codex_user(r#""kept""#),
+        ]
+        .join("\n");
+        let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "p", now());
+        assert_eq!(texts(&lines), ["kept"]);
+        assert_eq!(secret, 0);
+        assert_eq!(skip.bad_timestamp, 2, "{skip:?}");
+        assert_eq!(skip.unknown_shape, 0, "{skip:?}");
+        assert!(!format!("{skip:?}").contains("no stamp"));
+        assert!(!format!("{skip:?}").contains("bad stamp"));
+    }
+
+    #[test]
+    fn codex_files_skips_symlink_cycle_and_outside_target() {
+        let tmp =
+            std::env::temp_dir().join(format!("fatfish-codex-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let day = tmp.join("2026").join("10").join("14");
+        fs::create_dir_all(&day).unwrap();
+        fs::write(day.join("rollout-inside.jsonl"), "{}\n").unwrap();
+
+        // Symlink cycle under sessions/: loop-a/to-b -> loop-b, loop-b/back -> loop-a.
+        let a = tmp.join("loop-a");
+        let b = tmp.join("loop-b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        std::os::unix::fs::symlink(&b, a.join("to-b")).unwrap();
+        std::os::unix::fs::symlink(&a, b.join("back")).unwrap();
+
+        // Symlink pointing at a rollout outside the root.
+        let outside_dir = tmp
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-codex-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside_dir);
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside = outside_dir.join("secret-rollout.jsonl");
+        fs::write(&outside, "{\"type\":\"session_meta\"}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, day.join("escape.jsonl")).unwrap();
+
+        let found = codex_files(&tmp);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("rollout-inside.jsonl"), "{found:?}");
+        assert!(
+            !found
+                .iter()
+                .any(|p| p.ends_with("escape.jsonl") || p.ends_with("secret-rollout.jsonl")),
+            "outside symlink must not be read: {found:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn transcript_files_skips_symlink_project_and_file() {
+        let tmp =
+            std::env::temp_dir().join(format!("fatfish-transcript-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let project = tmp.join("-home-k-src-ok");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("ok.jsonl"), "{}\n").unwrap();
+
+        // Symlinked project dir (would escape / cycle if followed).
+        let other = tmp
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-transcript-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("secret.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(&other, tmp.join("-escaped-project")).unwrap();
+
+        // Symlink file inside a real project.
+        std::os::unix::fs::symlink(&other.join("secret.jsonl"), project.join("link.jsonl"))
+            .unwrap();
+
+        let found = transcript_files(&tmp);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].0.ends_with("ok.jsonl"), "{found:?}");
+        assert!(
+            !found
+                .iter()
+                .any(|(p, _)| p.ends_with("secret.jsonl") || p.ends_with("link.jsonl")),
+            "{found:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&other);
     }
 }

@@ -3091,3 +3091,123 @@ fn feed_codex_consent_dedupe_and_forget() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0]["snippet"], "keep this note");
 }
+
+/// Off must refuse before opening the sessions tree: chmod 000 would error on
+/// read, but source-off must still be the only outcome (no read-error text).
+/// Box and GitHub Actions runners are non-root (uid 1000 / runner); chmod 000
+/// is effective. If a future root environment makes chmod ineffective, fall
+/// back to a missing sessions path and the same no-read-error assertions.
+#[test]
+fn feed_codex_off_does_not_read_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("feed-codex-off-noread");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let sessions = home
+        .0
+        .join("codex-home")
+        .join("sessions")
+        .join("2026")
+        .join("11")
+        .join("06");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("rollout-secret.jsonl"),
+        "{\"type\":\"session_meta\"}\n",
+    )
+    .unwrap();
+    let root = home.0.join("codex-home");
+    let root_s = root.to_str().unwrap();
+
+    let sessions_root = home.0.join("codex-home").join("sessions");
+    let original = fs::metadata(&sessions_root).unwrap().permissions();
+    let mut blocked = original.clone();
+    blocked.set_mode(0o000);
+    fs::set_permissions(&sessions_root, blocked).unwrap();
+    let off = home.raw(&["feed-codex", root_s], "", false);
+    let still_readable = fs::read_dir(&sessions_root).is_ok();
+    fs::set_permissions(&sessions_root, original).unwrap();
+
+    if still_readable {
+        // chmod 000 ineffective (likely root): prove with a path that does not exist.
+        let missing = home.0.join("no-such-codex-sessions");
+        let off2 = home.raw(&["feed-codex", missing.to_str().unwrap()], "", false);
+        assert_eq!(off2.code, 1, "{off2:?}");
+        assert!(
+            off2.out.lines().all(|l| l.contains("source_disabled")),
+            "{off2:?}"
+        );
+        let blob = format!("{}{}", off2.out, off2.err).to_lowercase();
+        assert!(
+            !blob.contains("could not read")
+                && !blob.contains("permission")
+                && !blob.contains("no codex sessions"),
+            "must not touch disk when off: {off2:?}"
+        );
+        return;
+    }
+
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+    let blob = format!("{}{}", off.out, off.err).to_lowercase();
+    assert!(
+        !blob.contains("could not read")
+            && !blob.contains("permission denied")
+            && !blob.contains("no codex sessions"),
+        "must not open sessions when off: {off:?}"
+    );
+}
+
+/// Same consent-before-read ordering for the Claude feeder.
+#[test]
+fn feed_transcripts_off_does_not_read_projects() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("feed-transcripts-off-noread");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    let project = home.0.join("projects").join("-home-k-src-widgets");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("s1.jsonl"), "{\"type\":\"user\"}\n").unwrap();
+    let dir = home.0.join("projects");
+    let dir_s = dir.to_str().unwrap();
+
+    let original = fs::metadata(&dir).unwrap().permissions();
+    let mut blocked = original.clone();
+    blocked.set_mode(0o000);
+    fs::set_permissions(&dir, blocked).unwrap();
+    let off = home.raw(&["feed-transcripts", dir_s], "", false);
+    let still_readable = fs::read_dir(&dir).is_ok();
+    fs::set_permissions(&dir, original).unwrap();
+
+    if still_readable {
+        let missing = home.0.join("no-such-claude-projects");
+        let off2 = home.raw(&["feed-transcripts", missing.to_str().unwrap()], "", false);
+        assert_eq!(off2.code, 1, "{off2:?}");
+        assert!(
+            off2.out.lines().all(|l| l.contains("source_disabled")),
+            "{off2:?}"
+        );
+        let blob = format!("{}{}", off2.out, off2.err).to_lowercase();
+        assert!(
+            !blob.contains("could not read")
+                && !blob.contains("permission")
+                && !blob.contains("no claude code transcripts"),
+            "must not touch disk when off: {off2:?}"
+        );
+        return;
+    }
+
+    assert_eq!(off.code, 1, "{off:?}");
+    assert!(
+        off.out.lines().all(|l| l.contains("source_disabled")),
+        "{off:?}"
+    );
+    let blob = format!("{}{}", off.out, off.err).to_lowercase();
+    assert!(
+        !blob.contains("could not read")
+            && !blob.contains("permission denied")
+            && !blob.contains("no claude code transcripts"),
+        "must not open projects when off: {off:?}"
+    );
+}
