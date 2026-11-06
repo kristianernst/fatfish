@@ -486,9 +486,19 @@ fn codex_prompt(payload: &Value) -> Result<Option<String>, ()> {
 
 /// Ingest lines for one Codex rollout. `thread_id` is SessionMeta.id, stable
 /// across resume/revert (openai/codex keeps id; forked_from_id marks a fork).
-/// Ref is `{thread_id}:{ordinal}` — never prompt text. Resume rewrites earlier
-/// turns into a new rollout file under the same id and ordinals, so the same
-/// refs dedupe across files.
+///
+/// Ref is `{thread_id}:{n}` where `n` is the 1-based count of user-typed
+/// prompts in this file (after injected-context strip). Never prompt text.
+///
+/// Line `ordinal` is NOT used: openai/codex `RolloutOrdinalState::Legacy`
+/// writes `None` and `RolloutLineRef` skips serializing it
+/// (`codex-rs/rollout/src/ordinal.rs`, `recorder.rs` RolloutLineRef). Only
+/// paginated history carries ordinals. Fake CLI rollouts in
+/// `codex-rs/app-server/tests/common/rollout.rs` have timestamp/type/payload
+/// only. Counting user prompts in file order stays stable when a resume
+/// rewrites earlier turns into a new file under the same id; a fork gets a
+/// new id so refs cannot collide. Out-of-window and secret prompts still
+/// advance `n` so aging out of the 30-day window does not renumber later refs.
 fn codex_lines(
     bytes: &[u8],
     thread_id: &str,
@@ -497,6 +507,7 @@ fn codex_lines(
 ) -> (Vec<String>, usize, CodexSkip) {
     let since = now - time::Duration::days(DAYS);
     let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CodexSkip::default());
+    let mut prompt_n: u64 = 0;
     for raw in bytes.split(|b| *b == b'\n') {
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
@@ -536,10 +547,8 @@ fn codex_lines(
                 continue;
             }
         };
-        let Some(ordinal) = entry.get("ordinal").and_then(Value::as_u64) else {
-            skip.unknown_shape += 1;
-            continue;
-        };
+        // Advance before time/secret filters so refs stay fixed as prompts age out.
+        prompt_n += 1;
         let Some(at) = entry
             .get("timestamp")
             .and_then(Value::as_str)
@@ -555,8 +564,7 @@ fn codex_lines(
             secret += 1;
             continue;
         }
-        // Content-free ref: thread id + ordinal. No prompt text, even hashed.
-        let reference = cut(&format!("{thread_id}:{ordinal}"), 200).to_owned();
+        let reference = cut(&format!("{thread_id}:{prompt_n}"), 200).to_owned();
         lines.push(
             json!({"v": 1, "feeder": "codex", "text": text, "ref": reference,
                 "locator": locator, "captured": rfc3339(at.to_offset(time::UtcOffset::UTC))})
@@ -899,9 +907,9 @@ mod tests {
         assert_eq!(first["feeder"], "transcript");
     }
 
-    fn codex_user(ordinal: u64, text: &str) -> String {
+    fn codex_user(text: &str) -> String {
         format!(
-            r#"{{"timestamp":"2026-10-14T09:00:00.123Z","ordinal":{ordinal},"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":{text}}}]}}}}"#
+            r#"{{"timestamp":"2026-10-14T09:00:00.123Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":{text}}}]}}}}"#
         )
     }
 
@@ -911,7 +919,7 @@ mod tests {
             None => "null".into(),
         };
         format!(
-            r#"{{"timestamp":"2026-10-14T08:00:00Z","ordinal":0,"type":"session_meta","payload":{{"id":"{id}","session_id":"{id}","parent_thread_id":{parent},"cwd":"{cwd}"}}}}"#
+            r#"{{"timestamp":"2026-10-14T08:00:00Z","type":"session_meta","payload":{{"id":"{id}","session_id":"{id}","parent_thread_id":{parent},"cwd":"{cwd}"}}}}"#
         )
     }
 
@@ -920,20 +928,20 @@ mod tests {
         let thread = "11111111-1111-4111-8111-111111111111";
         let file = [
             codex_meta_line(thread, None, "/home/k/src/widgets"),
-            codex_user(1, r#""Fix the flaky auth refresh test""#),
+            codex_user(r#""Fix the flaky auth refresh test""#),
             // Mixed content: keep input_text, drop image.
-            r#"{"timestamp":"2026-10-14T09:01:00Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Then open a PR"},{"type":"input_image","image_url":"file://x.png"}]}}"#.to_string(),
+            r#"{"timestamp":"2026-10-14T09:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Then open a PR"},{"type":"input_image","image_url":"file://x.png"}]}}"#.to_string(),
             // Injected AGENTS.md then real prompt in one message.
-            r###"{"timestamp":"2026-10-14T09:02:00Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /home/k/src/widgets\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>"},{"type":"input_text","text":"## My request for Codex:\nShip the fix"}]}}"###.to_string(),
+            r###"{"timestamp":"2026-10-14T09:02:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /home/k/src/widgets\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>"},{"type":"input_text","text":"## My request for Codex:\nShip the fix"}]}}"###.to_string(),
             // Assistant / developer / tool / reasoning — skip.
-            r#"{"timestamp":"2026-10-14T09:03:00Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#.into(),
-            r#"{"timestamp":"2026-10-14T09:03:01Z","ordinal":5,"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]}}"#.into(),
-            r#"{"timestamp":"2026-10-14T09:03:02Z","ordinal":6,"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}"}}"#.into(),
-            r#"{"timestamp":"2026-10-14T09:03:03Z","ordinal":7,"type":"response_item","payload":{"type":"reasoning","summary":[]}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:03:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:03:01Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:03:02Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}"}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:03:03Z","type":"response_item","payload":{"type":"reasoning","summary":[]}}"#.into(),
             // Secret after strip.
-            codex_user(8, r#""use key sk-ant-abc123""#),
+            codex_user(r#""use key sk-ant-abc123""#),
             // Known non-prompt outer types — quiet skip.
-            r#"{"timestamp":"2026-10-14T09:04:00Z","ordinal":9,"type":"event_msg","payload":{"type":"token_count"}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:04:00Z","type":"event_msg","payload":{"type":"token_count"}}"#.into(),
         ]
         .join("\n");
         let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "widgets", now());
@@ -967,7 +975,7 @@ mod tests {
         let thread = "22222222-2222-4222-8222-222222222222";
         let file = [
             codex_meta_line(thread, None, "/tmp/proj"),
-            r###"{"timestamp":"2026-10-14T09:00:00Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /tmp\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>"},{"type":"input_text","text":"<environment_context><cwd>/tmp</cwd></environment_context>"},{"type":"input_text","text":"<user_shell_command>\nls\n</user_shell_command>"}]}}"###.to_string(),
+            r###"{"timestamp":"2026-10-14T09:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /tmp\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>"},{"type":"input_text","text":"<environment_context><cwd>/tmp</cwd></environment_context>"},{"type":"input_text","text":"<user_shell_command>\nls\n</user_shell_command>"}]}}"###.to_string(),
         ]
         .join("\n");
         let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "proj", now());
@@ -980,12 +988,12 @@ mod tests {
         let thread = "33333333-3333-4333-8333-333333333333";
         let file = [
             codex_meta_line(thread, None, "/tmp/p"),
-            r#"{"timestamp":"2026-10-14T09:00:00Z","ordinal":1,"type":"future_record","payload":{}}"#.into(),
-            r#"{"timestamp":"2026-10-14T09:00:01Z","ordinal":2,"type":"response_item","payload":{"type":"brand_new_item"}}"#.into(),
-            r#"{"timestamp":"2026-10-14T09:00:02Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"alien","content":[{"type":"input_text","text":"x"}]}}"#.into(),
-            r#"{"timestamp":"2026-10-14T09:00:03Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"user","content":"not-an-array"}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:00:00Z","type":"future_record","payload":{}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:00:01Z","type":"response_item","payload":{"type":"brand_new_item"}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:00:02Z","type":"response_item","payload":{"type":"message","role":"alien","content":[{"type":"input_text","text":"x"}]}}"#.into(),
+            r#"{"timestamp":"2026-10-14T09:00:03Z","type":"response_item","payload":{"type":"message","role":"user","content":"not-an-array"}}"#.into(),
             "not-json".into(),
-            codex_user(5, r#""real prompt""#),
+            codex_user(r#""real prompt""#),
         ]
         .join("\n");
         let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "p", now());
@@ -1002,20 +1010,21 @@ mod tests {
     #[test]
     fn codex_resume_rewritten_rollout_same_refs() {
         // openai/codex: SessionMeta.id stays stable across resume/revert; a
-        // new rollout file replays earlier turns under the same id + ordinals.
+        // new rollout file replays earlier turns under the same id; prompt
+        // index in file order yields the same refs without a line ordinal.
         // Fork would set forked_from_id and a new id — not this case.
         let thread = "44444444-4444-4444-8444-444444444444";
         let first = [
             codex_meta_line(thread, None, "/home/k/app"),
-            codex_user(1, r#""first prompt""#),
-            codex_user(2, r#""second prompt""#),
+            codex_user(r#""first prompt""#),
+            codex_user(r#""second prompt""#),
         ]
         .join("\n");
         let resumed = [
             codex_meta_line(thread, None, "/home/k/app"),
-            codex_user(1, r#""first prompt""#),
-            codex_user(2, r#""second prompt""#),
-            codex_user(3, r#""after resume""#),
+            codex_user(r#""first prompt""#),
+            codex_user(r#""second prompt""#),
+            codex_user(r#""after resume""#),
         ]
         .join("\n");
         let (a, _, _) = codex_lines(first.as_bytes(), thread, "app", now());
@@ -1042,6 +1051,16 @@ mod tests {
         );
         assert_eq!(refs(&a)[0], refs(&b)[0]);
         assert_eq!(refs(&a)[1], refs(&b)[1]);
+        // Fork: new thread id → different refs even for the same prompt text.
+        let fork = "88888888-8888-4888-8888-888888888888";
+        let forked = [
+            codex_meta_line(fork, None, "/home/k/app"),
+            codex_user(r#""first prompt""#),
+        ]
+        .join("\n");
+        let (c, _, _) = codex_lines(forked.as_bytes(), fork, "app", now());
+        assert_eq!(refs(&c), [format!("{fork}:1")]);
+        assert_ne!(refs(&c)[0], refs(&a)[0]);
     }
 
     #[test]
@@ -1108,6 +1127,36 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+
+    /// Mirror openai/codex `create_fake_rollout` line shape exactly: timestamp,
+    /// type, payload only — no invented `ordinal` (Legacy history_mode omits it).
+    #[test]
+    fn codex_upstream_legacy_shape_without_ordinal() {
+        let thread = "77777777-7777-4777-8777-777777777777";
+        // From codex-rs/app-server/tests/common/rollout.rs create_fake_rollout.
+        let file = format!(
+            concat!(
+                r#"{{"timestamp":"2026-10-14T09:00:00.000Z","type":"session_meta","payload":{{"id":"{id}","session_id":"{id}","cwd":"/","originator":"codex","cli_version":"0.0.0","source":"cli"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-14T09:00:00.000Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"preview prompt"}}]}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-14T09:00:00.000Z","type":"event_msg","payload":{{"type":"user_message","message":"preview prompt","kind":"plain"}}}}"#,
+                "\n",
+            ),
+            id = thread
+        );
+        assert!(
+            !file.contains("ordinal"),
+            "fixture must match upstream legacy shape"
+        );
+        let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "codex", now());
+        assert_eq!(texts(&lines), ["preview prompt"]);
+        assert_eq!((secret, skip.total()), (0, 0));
+        let first: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["ref"], format!("{thread}:1"));
+        assert!(!first["ref"].as_str().unwrap().contains("preview"));
     }
 
     #[test]

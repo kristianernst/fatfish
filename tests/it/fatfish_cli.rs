@@ -3026,13 +3026,13 @@ fn feed_codex_consent_dedupe_and_forget() {
     let rollout = sessions.join(format!("rollout-2026-11-06T00-00-00-{thread}.jsonl"));
     let body = format!(
         concat!(
-            r#"{{"timestamp":"{sent}","ordinal":0,"type":"session_meta","payload":{{"id":"{thread}","session_id":"{thread}","parent_thread_id":null,"cwd":"/home/k/src/widgets"}}}}"#,
+            r#"{{"timestamp":"{sent}","type":"session_meta","payload":{{"id":"{thread}","session_id":"{thread}","parent_thread_id":null,"cwd":"/home/k/src/widgets"}}}}"#,
             "\n",
-            r#"{{"timestamp":"{sent}","ordinal":1,"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Fix the Codex footer test"}}]}}}}"#,
+            r#"{{"timestamp":"{sent}","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Fix the Codex footer test"}}]}}}}"#,
             "\n",
-            r#"{{"timestamp":"{sent}","ordinal":2,"type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"Done"}}]}}}}"#,
+            r#"{{"timestamp":"{sent}","type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"Done"}}]}}}}"#,
             "\n",
-            r#"{{"timestamp":"{sent}","ordinal":3,"type":"future_record","payload":{{}}}}"#,
+            r#"{{"timestamp":"{sent}","type":"future_record","payload":{{}}}}"#,
             "\n",
         ),
         sent = sent,

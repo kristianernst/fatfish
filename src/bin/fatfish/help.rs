@@ -319,7 +319,7 @@ reasoning, images, injected AGENTS.md or
 environment_context blocks, or sub-agent rollouts.
 A prompt over 32 KB is cut. A re-run stores nothing
 new: each prompt is kept once, by thread id and
-ordinal.
+prompt index in the file.
 
 A prompt that looks like it holds a key or token is
 skipped, never sent. Unknown record shapes are
