@@ -1818,3 +1818,320 @@ fn copy_check_helpers_leave_no_sidecars() {
         assert!(!PathBuf::from(&side).exists(), "sibling {suffix}");
     }
 }
+
+/// BRA-190: SIGKILL at every schema step (2→3, 3→4, 4→5) and every seam leaves the
+/// store at the pre-step format or that step's target, never a half-applied schema;
+/// reopen finishes at CURRENT_FORMAT with data and foreign_keys intact.
+#[test]
+fn sigkill_during_each_schema_step_is_safe() {
+    /// One kill case: start at `from`, crash at `point` (optional mid-rebuild after stmt `n`).
+    struct Case {
+        from: &'static str,
+        to: &'static str,
+        point: &'static str,
+        after: Option<&'static str>,
+    }
+    // mid_rebuild N is 1-based over statements after comment-stripping / `;`-split.
+    // Include after DROP and before the version bump where those exist.
+    const CASES: &[Case] = &[
+        // 2 → 3 (6 stmts: CREATE, INSERT, DROP, RENAME, ALTER gaps, version)
+        Case {
+            from: "2",
+            to: "3",
+            point: "fk_off",
+            after: None,
+        },
+        Case {
+            from: "2",
+            to: "3",
+            point: "before_script",
+            after: None,
+        },
+        Case {
+            from: "2",
+            to: "3",
+            point: "mid_rebuild",
+            after: Some("3"),
+        }, // after DROP
+        Case {
+            from: "2",
+            to: "3",
+            point: "mid_rebuild",
+            after: Some("5"),
+        }, // before version
+        Case {
+            from: "2",
+            to: "3",
+            point: "after_commit",
+            after: None,
+        },
+        // 3 → 4 (5 stmts: ADD COLUMN, UPDATE, INDEX, INDEX, version)
+        Case {
+            from: "3",
+            to: "4",
+            point: "fk_off",
+            after: None,
+        },
+        Case {
+            from: "3",
+            to: "4",
+            point: "before_script",
+            after: None,
+        },
+        Case {
+            from: "3",
+            to: "4",
+            point: "mid_rebuild",
+            after: Some("1"),
+        }, // after ADD COLUMN
+        Case {
+            from: "3",
+            to: "4",
+            point: "mid_rebuild",
+            after: Some("4"),
+        }, // before version
+        Case {
+            from: "3",
+            to: "4",
+            point: "after_commit",
+            after: None,
+        },
+        // 4 → 5 (2 stmts: CREATE embedding, version)
+        Case {
+            from: "4",
+            to: "5",
+            point: "fk_off",
+            after: None,
+        },
+        Case {
+            from: "4",
+            to: "5",
+            point: "before_script",
+            after: None,
+        },
+        Case {
+            from: "4",
+            to: "5",
+            point: "mid_rebuild",
+            after: Some("1"),
+        }, // before version
+        Case {
+            from: "4",
+            to: "5",
+            point: "after_commit",
+            after: None,
+        },
+    ];
+
+    let content = |db: &Connection| {
+        db.scalar(
+            "SELECT (SELECT count(*) FROM observations) || ':' || (SELECT count(*) FROM text_search) || ':' || (SELECT ifnull(group_concat(hex(substr(data,1,16)),''),'') FROM payloads)",
+            &[],
+        )
+        .unwrap()
+    };
+    let fmt = |db: &Connection| match scalar(db, VERSION) {
+        Cell::Text(t) => t,
+        other => panic!("format cell {other:?}"),
+    };
+
+    let mut table = Vec::new();
+    for case in CASES {
+        let (f, expected) = seal_at(case.from);
+        let original = fs::read(f.directory.join("journal.db")).unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "journal::tests::rekey::rekey_crash_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FATFISH_REKEY_DIRECTORY", &f.directory)
+        .env("FATFISH_REKEY_CRASH", case.point)
+        .env("FATFISH_REKEY_WINDOW_US", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        if let Some(n) = case.after {
+            cmd.env("FATFISH_MIGRATE_AFTER", n);
+        }
+        close_inherited(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(f.key.as_ref())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGKILL),
+            "from={} point={} after={:?} stderr={}",
+            case.from,
+            case.point,
+            case.after,
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // On-disk format at death: pre-step or this step's target — never a half-applied
+        // schema (wrong version with partial DDL). Fully current is also fine if the kill
+        // landed after the whole upgrade (should not for these seams).
+        let path = f.directory.join("journal.db");
+        let at_death = f
+            .cipher
+            .open_as(&path, f.key.as_ref(), false, true)
+            .unwrap();
+        let death_fmt = fmt(&at_death);
+        assert!(
+            death_fmt == case.from || death_fmt == case.to || death_fmt == CURRENT_FORMAT,
+            "from={} point={} after={:?}: death format {death_fmt} not in {{{}, {}, {}}}",
+            case.from,
+            case.point,
+            case.after,
+            case.from,
+            case.to,
+            CURRENT_FORMAT
+        );
+        // Mid-rebuild / before commit must not have advanced the version.
+        if case.point != "after_commit" {
+            assert_eq!(
+                death_fmt, case.from,
+                "from={} point={} after={:?}: expected still {}",
+                case.from, case.point, case.after, case.from
+            );
+            assert_eq!(content(&at_death), expected);
+        } else {
+            assert_eq!(
+                death_fmt, case.to,
+                "from={} point={}: after_commit should leave step target {}",
+                case.from, case.point, case.to
+            );
+        }
+        drop(at_death);
+
+        let marker = f.directory.join("journal.upgrade-pending");
+        let partial = f.directory.join("journal.pre-upgrade.db.partial");
+        // Schema upgrade always copies first; kill after that leaves the marker.
+        assert!(marker.exists(), "from={} point={}", case.from, case.point);
+        assert!(!partial.exists(), "from={} point={}", case.from, case.point);
+        assert_eq!(
+            fs::read(copy(&f)).unwrap(),
+            original,
+            "from={} point={}",
+            case.from,
+            case.point
+        );
+
+        let j = f.reopen();
+        assert_eq!(fmt(&j.db), CURRENT_FORMAT);
+        assert_eq!(content(&j.db), expected);
+        assert_eq!(scalar(&j.db, "PRAGMA foreign_keys"), Cell::Integer(1));
+        assert!(!j.db.legacy_key());
+        assert!(
+            !marker.exists() && !partial.exists(),
+            "from={} point={}: marker/partial must clear on reopen",
+            case.from,
+            case.point
+        );
+        // Pre-upgrade copy is kept (same as rekey kill tests).
+        assert_eq!(
+            fs::read(copy(&f)).unwrap(),
+            original,
+            "from={} point={}",
+            case.from,
+            case.point
+        );
+        table.push(format!(
+            "{}→{}  {:<14} after={:<4}  death={}  reopen={}",
+            case.from,
+            case.to,
+            case.point,
+            case.after.unwrap_or("-"),
+            death_fmt,
+            CURRENT_FORMAT
+        ));
+        drop(j);
+    }
+    let report = table.join("\n");
+    eprintln!("BRA-190 proof table:\n{report}");
+    std::fs::write("/tmp/bra190-proof-table.txt", format!("{report}\n")).unwrap();
+}
+
+/// Quiescent raw-key store at `from` ("2", "3", or "4") with one CANARY observation.
+fn seal_at(from: &str) -> (Fixture, Cell) {
+    let content = |db: &Connection| {
+        db.scalar(
+            "SELECT (SELECT count(*) FROM observations) || ':' || (SELECT count(*) FROM text_search) || ':' || (SELECT ifnull(group_concat(hex(substr(data,1,16)),''),'') FROM payloads)",
+            &[],
+        )
+        .unwrap()
+    };
+    match from {
+        "2" => {
+            let frozen = Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/journal-format2-passphrase.db"
+            ));
+            let mut f = Fixture::new();
+            f.key = Zeroizing::new([0x42; 32]);
+            fs::create_dir(&f.directory).unwrap();
+            File::create(f.directory.join("writer.lock")).unwrap();
+            let path = f.directory.join("journal.db");
+            fs::copy(frozen, &path).unwrap();
+            let db = f.cipher.open(&path, f.key.as_ref(), false).unwrap();
+            assert!(db.legacy_key());
+            assert_eq!(scalar(&db, VERSION), Cell::Text("2".into()));
+            // Pin expiry so the upgrade's pre-copy expire does not delete the canary.
+            for sql in [
+                "UPDATE observation_expiry SET expires_at_utc='2099-01-01T00:00:00.000000000Z'",
+                "UPDATE observation_payloads SET expires_at_utc='2099-01-01T00:00:00.000000000Z'",
+            ] {
+                db.execute(sql, &[]).unwrap();
+            }
+            let expected = content(&db);
+            db.rekey(f.key.as_ref(), true).unwrap();
+            assert!(super::super::checkpoint(&db).unwrap());
+            drop(db);
+            let db = raw_open(&f);
+            assert!(!db.legacy_key());
+            assert_eq!(scalar(&db, VERSION), Cell::Text("2".into()));
+            assert_eq!(content(&db), expected);
+            drop(db);
+            (f, expected)
+        }
+        "3" => {
+            let f = Fixture::new();
+            format3_journal(&f, false);
+            let db = raw_open(&f);
+            assert!(!db.legacy_key());
+            assert_eq!(scalar(&db, VERSION), Cell::Text("3".into()));
+            let expected = content(&db);
+            drop(db);
+            (f, expected)
+        }
+        "4" => {
+            let f = Fixture::new();
+            let mut j = f.create();
+            let s = submitted(&j, CANARY, "personal", DATE, false);
+            register(&mut j, &s);
+            commit(&mut j, s);
+            never_expire(&j.db);
+            j.db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
+            j.db.execute(
+                "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
+                &[],
+            )
+            .unwrap();
+            assert!(super::super::checkpoint(&j.db).unwrap());
+            let expected = content(&j.db);
+            drop(j);
+            let db = raw_open(&f);
+            assert_eq!(scalar(&db, VERSION), Cell::Text("4".into()));
+            assert_eq!(content(&db), expected);
+            drop(db);
+            (f, expected)
+        }
+        other => panic!("unknown format {other}"),
+    }
+}
