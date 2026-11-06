@@ -388,8 +388,8 @@ fn a_gap_line_commits_inside_a_batch_with_items() {
     assert_eq!(gap.feeder, Some(Feeder::Git));
 }
 
-/// BRA-258: a `coverage_gaps` insert that `RAISE(ABORT)`s mid-batch keeps the
-/// batch alive. The gap line returns `internal`, the later note is stored, and
+/// BRA-258 + BRA-251: a `coverage_gaps` insert that `RAISE(ABORT)`s mid-batch keeps
+/// the batch alive. The gap line is `write_failed`, the later note is stored, and
 /// a following ingest still runs. This pins batch survival, not the savepoint.
 #[test]
 fn a_gap_insert_that_aborts_mid_batch_keeps_the_batch_alive() {
@@ -413,8 +413,21 @@ fn a_gap_insert_that_aborts_mid_batch_keeps_the_batch_alive() {
         "\n",
         r#"{"v":1,"feeder":"note","text":"after the gap"}"#,
     );
-    let error = engine.ingest(batch.as_bytes()).unwrap_err();
-    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            statuses[..],
+            [
+                Status::Ok(_),
+                Status::Rejected(Reject {
+                    code: "write_failed",
+                    field: None
+                }),
+                Status::Ok(_),
+            ]
+        ),
+        "{statuses:?}"
+    );
     let snippets = |engine: &Engine| -> Vec<String> {
         engine
             .recent(&Query::default())
