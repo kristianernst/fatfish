@@ -626,11 +626,7 @@ impl Cli {
             let read = std::io::stdin()
                 .take(MAX_INPUT_BYTES + 1)
                 .read_to_end(&mut input);
-            read.map_err(|_| Error {
-                code: "internal",
-                newer_format: None,
-                feeder: None,
-            })?;
+            read.map_err(|_| Error::of("internal"))?;
             engine.ingest(&input)?
         };
         self.report(&statuses)
@@ -687,11 +683,7 @@ impl Cli {
         let read = std::io::stdin()
             .take(MAX_INPUT_BYTES + 1)
             .read_to_end(&mut input);
-        read.map_err(|_| Error {
-            code: "internal",
-            newer_format: None,
-            feeder: None,
-        })?;
+        read.map_err(|_| Error::of("internal"))?;
         self.store_window(&input, open)
     }
 
@@ -987,11 +979,7 @@ impl Cli {
                 .parse()
                 .ok()
                 .filter(|n| (100..=4000).contains(n))
-                .ok_or(Fail::Engine(Error {
-                    code: "budget_invalid",
-                    newer_format: None,
-                    feeder: None,
-                }))?,
+                .ok_or(Fail::Engine(Error::of("budget_invalid")))?,
         };
         let brief = Brief {
             budget,
@@ -1178,11 +1166,7 @@ fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
     let xdg = |name, fallback| {
         let dir = env(name).filter(|p| p.is_absolute());
         dir.or_else(|| env("HOME").map(|home| home.join(fallback)))
-            .ok_or(Fail::Engine(Error {
-                code: "internal",
-                newer_format: None,
-                feeder: None,
-            }))
+            .ok_or(Fail::Engine(Error::of("internal")))
     };
     Ok(Paths {
         key: xdg("XDG_CONFIG_HOME", ".config")?.join("fatfish/agents.key"),

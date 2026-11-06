@@ -110,11 +110,16 @@ pub struct Journal {
     copy_seen: bool,
     /// Inside `begin_batch`..`commit_batch`: items commit as savepoints.
     batch: bool,
+    /// Last SQLite/journal cause for a per-item storage failure (content-free).
+    last_storage_error: Option<String>,
     #[cfg(test)]
     fault: Option<Fault>,
     /// Test hook: a bare ROLLBACK at the nth hit of this fault point.
     #[cfg(test)]
     rollback: Option<(&'static str, u32)>,
+    /// Test hook: fail `read_source_consent` on the Nth call (1-based), then clear.
+    #[cfg(test)]
+    consent_read_fault_in: std::cell::Cell<u32>,
     embed: RefCell<hybrid::Embed>,
 }
 
@@ -311,10 +316,13 @@ impl Journal {
             clock,
             copy_seen: false,
             batch: false,
+            last_storage_error: None,
             #[cfg(test)]
             fault: None,
             #[cfg(test)]
             rollback: None,
+            #[cfg(test)]
+            consent_read_fault_in: std::cell::Cell::new(0),
             embed: RefCell::new(hybrid::Embed::default()),
         }
     }
@@ -458,8 +466,29 @@ impl Journal {
         self.rollback = Some((point, hit));
     }
 
+    /// Content-free cause of the last per-item storage failure, if any.
+    pub(crate) fn take_last_storage_error(&mut self) -> Option<String> {
+        self.last_storage_error.take()
+    }
+
+    /// Test hook: `read_source_consent` fails on the Nth call (1-based), then clears.
+    #[cfg(test)]
+    pub(crate) fn inject_consent_read_fault_on(&self, nth: u32) {
+        self.consent_read_fault_in.set(nth);
+    }
+
     /// Consent JSON, or none if no source was ever set. Open does not write this row.
     pub(crate) fn read_source_consent(&self) -> Result<Option<String>, String> {
+        #[cfg(test)]
+        {
+            let left = self.consent_read_fault_in.get();
+            if left > 0 {
+                self.consent_read_fault_in.set(left - 1);
+                if left == 1 {
+                    return Err("injected_consent_read_fault".into());
+                }
+            }
+        }
         match self.db.scalar(
             "SELECT value FROM schema_meta WHERE key='source_consent'",
             &[],
@@ -628,6 +657,12 @@ impl Journal {
                 self.record_gap(&submission, GapReason::StorageBlocked);
                 Outcome::WriteFailed
             }
+            Err(CommitError::StorageCause(cause)) => {
+                self.write_failed += 1;
+                self.last_storage_error = Some(cause);
+                self.record_gap(&submission, GapReason::StorageBlocked);
+                Outcome::WriteFailed
+            }
         };
         // `submission` owns zeroizing buffers, including failed/dropped modalities.
         drop(submission);
@@ -708,11 +743,14 @@ pub(crate) fn force_snapshot_probe_error(reason: Option<&'static str>) -> Option
 
 enum CommitError {
     Revoked(GapReason),
+    /// Structural failure with no SQLite/journal string (validation, missing fields).
     Storage,
+    /// A journal/SQLite string cause; kept for ingest diagnostics (BRA-251 P3).
+    StorageCause(String),
 }
 impl From<String> for CommitError {
-    fn from(_: String) -> Self {
-        Self::Storage
+    fn from(cause: String) -> Self {
+        Self::StorageCause(cause)
     }
 }
 
