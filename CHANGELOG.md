@@ -8,6 +8,11 @@ No generator. Only record what shipped.
 
 - Opt-in Codex source: `fatfish source enable codex` then `fatfish feed-codex` stores the last 30 days of user prompts from plain `~/.codex/sessions/**/rollout-*.jsonl` (or `$CODEX_HOME`). Assistant, tool, reasoning, images, injected context and sub-agent rollouts are dropped. Compressed `.jsonl.zst` rollouts are a known gap and are not read. Off by default; `forget --feeder codex` clears only that feeder (FAT-10).
 
+
+## 2026-11-06: Cursor CLI prompts feeder (FAT-10)
+
+- Opt-in Cursor CLI source: `fatfish source enable cursor` then `fatfish feed-cursor` stores the last 30 days of user prompts from `~/.cursor/projects/**/agent-transcripts/**/*.jsonl` (or `$CURSOR_CONFIG_DIR`). Assistant, tool_use, turn_ended, harness notifications, attachment-only lines and `subagents/` trees are dropped. IDE SQLite (`state.vscdb`, `chats/**/store.db`) is a known gap and is not read. Off by default; `forget --feeder cursor` clears only that feeder (FAT-10).
+
 ## 2026-11-06: recent follows captured time (BRA-241)
 
 - `recent` and the context newest-first fallback now follow captured time (BRA-241, #275). A wall-clock rollback reorders recent. That is intended: a backfill should not bury newer notes. A future `captured` is still refused at intake by the journal clock (BRA-238), so a future commit date cannot pin a row to the top.

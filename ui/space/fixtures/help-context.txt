@@ -17,8 +17,8 @@ Options
                (default 800)
   --since T    Only items since T: 2h, 1d or RFC3339
   --feeder F   Only git, note, window, shell,
-               transcript or codex; repeat for
-               more
+               transcript, codex or cursor;
+               repeat for more
 
 Example
   fatfish context "fix auth token refresh test" \

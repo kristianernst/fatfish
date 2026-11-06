@@ -1,8 +1,8 @@
-//! `fatfish feed-shell`, `feed-transcripts` and `feed-codex`: the last 30 days
-//! of shell commands and of prompts typed to Claude Code or the Codex CLI,
-//! read from files on this machine. Like feed-git, a re-run stores nothing new:
-//! each item is kept once, by its ref. Anything that looks like it holds a
-//! secret is skipped here, not sent.
+//! `fatfish feed-shell`, `feed-transcripts`, `feed-codex` and `feed-cursor`:
+//! the last 30 days of shell commands and of prompts typed to Claude Code,
+//! the Codex CLI or the Cursor CLI, read from files on this machine. Like
+//! feed-git, a re-run stores nothing new: each item is kept once, by its ref.
+//! Anything that looks like it holds a secret is skipped here, not sent.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -689,6 +689,302 @@ fn codex_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Harness-injected `<user_query>` prefixes (CursorDump parser.rs INJECTED_QUERY_PREFIXES,
+/// observed July 2026 — UNVERIFIED against an official Cursor schema).
+const CURSOR_INJECTED_QUERY_PREFIXES: &[&str] = &[
+    "The beginning of the above subagent result",
+    "The above subagent result",
+    "A subagent has completed",
+    "The background shell command",
+    "Briefly inform the user about the task result",
+];
+
+#[derive(Default, Debug, PartialEq)]
+struct CursorSkip {
+    unknown_role: usize,
+    unknown_shape: usize,
+    bad_timestamp: usize,
+}
+
+impl CursorSkip {
+    fn total(&self) -> usize {
+        self.unknown_role + self.unknown_shape + self.bad_timestamp
+    }
+
+    fn report(&self) {
+        let n = self.total();
+        if n == 0 {
+            return;
+        }
+        let s = if n == 1 { "" } else { "s" };
+        let label = if self.bad_timestamp == n {
+            "bad timestamp"
+        } else {
+            "unknown shape"
+        };
+        eprintln!("skipped {n} line{s} ({label})");
+        let parts = [
+            ("unknown role", self.unknown_role),
+            ("unknown shape", self.unknown_shape),
+            ("bad timestamp", self.bad_timestamp),
+        ];
+        let detail: Vec<String> = parts
+            .into_iter()
+            .filter(|(_, c)| *c > 0)
+            .map(|(name, c)| format!("{c} {name}"))
+            .collect();
+        if detail.len() > 1 {
+            eprintln!("  ({})", detail.join(", "));
+        }
+    }
+}
+
+/// Join every `<user_query>…</user_query>` body (CursorDump extract_user_query).
+fn cursor_user_query(text: &str) -> Option<String> {
+    let mut queries = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<user_query>") {
+        let after = &rest[start + "<user_query>".len()..];
+        if let Some(end) = after.find("</user_query>") {
+            let q = after[..end].trim();
+            if !q.is_empty() {
+                queries.push(q.to_owned());
+            }
+            rest = &after[end + "</user_query>".len()..];
+        } else {
+            let q = after.trim();
+            if !q.is_empty() {
+                queries.push(q.to_owned());
+            }
+            break;
+        }
+    }
+    if queries.is_empty() {
+        None
+    } else {
+        Some(queries.join("\n\n"))
+    }
+}
+
+fn cursor_injected_query(query: &str) -> bool {
+    let q = query.trim_start();
+    CURSOR_INJECTED_QUERY_PREFIXES
+        .iter()
+        .any(|p| q.starts_with(p))
+}
+
+/// Typed prompt from one Cursor JSONL record, or None to skip quietly.
+/// Err means unknown shape to count. Strip injected context before secret/empty.
+fn cursor_prompt(entry: &Value) -> Result<Option<String>, ()> {
+    // Control records: {"type":"turn_ended",…} — quiet skip (CursorDump).
+    if entry.get("type").and_then(Value::as_str) == Some("turn_ended") {
+        return Ok(None);
+    }
+    let Some(role) = entry.get("role").and_then(Value::as_str) else {
+        return Err(());
+    };
+    match role {
+        "user" => {}
+        "assistant" => return Ok(None),
+        _ => return Err(()),
+    }
+    let Some(content) = entry.get("message").and_then(|m| m.get("content")) else {
+        return Err(());
+    };
+    let mut texts = Vec::new();
+    match content {
+        Value::Array(parts) => {
+            for part in parts {
+                let Some(ptype) = part.get("type").and_then(Value::as_str) else {
+                    return Err(());
+                };
+                match ptype {
+                    "text" => {
+                        let Some(text) = part.get("text").and_then(Value::as_str) else {
+                            return Err(());
+                        };
+                        texts.push(text);
+                    }
+                    // tool_use and other attachments: drop quietly for user rows.
+                    "tool_use" => continue,
+                    _ => continue,
+                }
+            }
+        }
+        Value::String(s) => texts.push(s.as_str()),
+        _ => return Err(()),
+    }
+    let joined = texts.join("\n");
+    // Strip to <user_query> before secret/empty (no tag => harness context only).
+    let Some(query) = cursor_user_query(&joined) else {
+        return Ok(None);
+    };
+    if cursor_injected_query(&query) {
+        return Ok(None);
+    }
+    let text = query.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(clean(cut(text, MAX_TEXT))))
+}
+
+/// Ingest lines for one Cursor agent-transcript JSONL.
+///
+/// Ref is `{session_id}:{n}` where `n` is the 1-based count of typed user
+/// prompts in this file (after injected strip), matching the Codex feeder.
+/// Session id is the transcript directory / file stem (CursorDump / agf:
+/// path is identity; ids alone are not unique once subagents reuse them).
+/// Out-of-window and secret prompts still advance `n`.
+///
+/// `file_mtime` stands in when a line has no usable timestamp field: Cursor
+/// JSONL often has none (forum / CursorDump); dates then come from mtime.
+fn cursor_lines(
+    bytes: &[u8],
+    session_id: &str,
+    locator: &str,
+    file_mtime: OffsetDateTime,
+    now: OffsetDateTime,
+) -> (Vec<String>, usize, CursorSkip) {
+    let since = now - time::Duration::days(DAYS);
+    let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CursorSkip::default());
+    let mut prompt_n: u64 = 0;
+    for raw in bytes.split(|b| *b == b'\n') {
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(raw) else {
+            skip.unknown_shape += 1;
+            continue;
+        };
+        let text = match cursor_prompt(&entry) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(()) => {
+                match entry.get("role").and_then(Value::as_str) {
+                    Some("user") | None => skip.unknown_shape += 1,
+                    Some("assistant") => skip.unknown_shape += 1,
+                    Some(_) => skip.unknown_role += 1,
+                }
+                continue;
+            }
+        };
+        prompt_n += 1;
+        let at = match entry.get("timestamp") {
+            None => file_mtime,
+            Some(Value::String(s)) => match OffsetDateTime::parse(s, &Rfc3339) {
+                Ok(at) => at,
+                Err(_) => {
+                    skip.bad_timestamp += 1;
+                    continue;
+                }
+            },
+            Some(_) => {
+                skip.bad_timestamp += 1;
+                continue;
+            }
+        };
+        if at <= since || at > now {
+            continue;
+        }
+        if looks_secret(&text) {
+            secret += 1;
+            continue;
+        }
+        let reference = cut(&format!("{session_id}:{prompt_n}"), 200).to_owned();
+        lines.push(
+            json!({"v": 1, "feeder": "cursor", "text": text, "ref": reference,
+                "locator": locator, "captured": rfc3339(at.to_offset(time::UtcOffset::UTC))})
+            .to_string(),
+        );
+    }
+    (lines, secret, skip)
+}
+
+/// `$CURSOR_CONFIG_DIR`, else `~/.cursor`. Third-party readers (deja-vu) use
+/// CURSOR_CONFIG_DIR; official Cursor docs for this env are UNVERIFIED.
+fn cursor_home() -> Option<PathBuf> {
+    match std::env::var_os("CURSOR_CONFIG_DIR") {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => Some(home()?.join(".cursor")),
+    }
+}
+
+fn cursor_projects_dir() -> Option<PathBuf> {
+    Some(cursor_home()?.join("projects"))
+}
+
+/// `*.jsonl` under each project's `agent-transcripts/`: nested
+/// `<session>/<session>.jsonl` (current) or flat `*.jsonl` (older). Never
+/// opens `subagents/`. Symlinks are skipped (no follow).
+fn cursor_files(root: &Path) -> Vec<(PathBuf, String, String)> {
+    let since = SystemTime::now() - Duration::from_secs(DAYS as u64 * 86_400);
+    let mut files = Vec::new();
+    let Ok(projects) = fs::read_dir(root) else {
+        return files;
+    };
+    for project in projects.flatten() {
+        let Ok(ft) = project.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let locator = clean(&project.file_name().to_string_lossy());
+        let transcripts = project.path().join("agent-transcripts");
+        let Ok(tmeta) = fs::symlink_metadata(&transcripts) else {
+            continue;
+        };
+        if tmeta.file_type().is_symlink() || !tmeta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&transcripts) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "subagents" {
+                    continue;
+                }
+                let nested = path.join(format!("{name}.jsonl"));
+                let Ok(meta) = fs::symlink_metadata(&nested) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let recent = meta.modified().is_ok_and(|at| at >= since);
+                if recent {
+                    files.push((nested, name, locator.clone()));
+                }
+            } else if ft.is_file() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.ends_with(".jsonl") {
+                    continue;
+                }
+                let session = name.trim_end_matches(".jsonl").to_owned();
+                let recent = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at >= since);
+                if recent {
+                    files.push((path, session, locator.clone()));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
 impl Cli {
     pub(super) fn feed_shell(&self, wait: Duration) -> Result<u8, Fail> {
         let files = match self.args.words.is_empty() {
@@ -819,6 +1115,73 @@ impl Cli {
             secret += skipped;
             skip.unknown_outer += more_skip.unknown_outer;
             skip.unknown_payload += more_skip.unknown_payload;
+            skip.unknown_role += more_skip.unknown_role;
+            skip.unknown_shape += more_skip.unknown_shape;
+            skip.bad_timestamp += more_skip.bad_timestamp;
+        }
+        skip.report();
+
+        self.feed_into(&mut engine, &lines, secret, "prompt")
+    }
+
+    pub(super) fn feed_cursor(&self, wait: Duration) -> Result<u8, Fail> {
+        match self.args.words.as_slice() {
+            [] | [_] => {}
+            _ => {
+                return Err(Fail::Usage(
+                    "feed-cursor takes at most one folder. See fatfish feed-cursor --help".into(),
+                ));
+            }
+        };
+        // Consent before any walk/read of projects (same admit path as ingest).
+        let paths = self.paths.as_ref().expect("feed paths");
+        let mut engine = match Engine::open(paths, Rc::new(MonotonicClock::default()), wait) {
+            Ok(engine) => engine,
+            Err(error) => return Ok(self.fail(Fail::Engine(error))),
+        };
+        if let Some(hold) = engine.source_hold(Feeder::Cursor)? {
+            return self.report(&[Status::Refused {
+                feeder: Feeder::Cursor,
+                hold,
+            }]);
+        }
+        let root = match self.args.words.as_slice() {
+            [] => cursor_projects_dir(),
+            [dir] => {
+                let path = PathBuf::from(dir);
+                // Accept CURSOR_CONFIG_DIR / ~/.cursor or its projects/ folder.
+                if path.join("projects").is_dir() {
+                    Some(path.join("projects"))
+                } else {
+                    Some(path)
+                }
+            }
+            _ => unreachable!(),
+        };
+        let Some(root) = root.filter(|root| root.is_dir()) else {
+            eprintln!(
+                "No Cursor CLI transcripts found. Pass the folder, for example ~/.cursor/projects"
+            );
+            return Ok(1);
+        };
+        let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CursorSkip::default());
+        let now = OffsetDateTime::now_utc();
+        for (file, session_id, locator) in cursor_files(&root) {
+            let Ok(bytes) = fs::read(&file) else {
+                continue;
+            };
+            let file_mtime = fs::metadata(&file)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|st| {
+                    let secs = st.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+                    OffsetDateTime::from_unix_timestamp(secs).ok()
+                })
+                .unwrap_or(now);
+            let (more, skipped, more_skip) =
+                cursor_lines(&bytes, &session_id, &locator, file_mtime, now);
+            lines.extend(more);
+            secret += skipped;
             skip.unknown_role += more_skip.unknown_role;
             skip.unknown_shape += more_skip.unknown_shape;
             skip.bad_timestamp += more_skip.bad_timestamp;
@@ -1083,7 +1446,7 @@ mod tests {
         assert_eq!(skip.unknown_outer, 1);
         assert_eq!(skip.unknown_payload, 1);
         assert_eq!(skip.unknown_role, 1);
-        assert!(skip.unknown_shape >= 2, "{skip:?}");
+        assert!(skip.unknown_shape >= 2, "{skip:?}"); // not-json + bad content
         // Summary must stay content-free.
         assert!(!format!("{skip:?}").contains("real prompt"));
     }
@@ -1373,5 +1736,227 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&other);
+    }
+
+    fn cursor_user_line(query: &str) -> String {
+        let text = format!("<user_query>{query}</user_query>");
+        let escaped = serde_json::to_string(&text).unwrap();
+        format!(r#"{{"role":"user","message":{{"content":[{{"type":"text","text":{escaped}}}]}}}}"#)
+    }
+
+    #[test]
+    fn keeps_typed_cursor_prompts_only() {
+        let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let file = [
+            // Typed prompt with harness wrapper.
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Tuesday, Jul 7, 2026, 2:35 PM (UTC+2)</timestamp>\n<user_query>Fix the flaky auth refresh test</user_query>"}]}}"#.to_string(),
+            // Assistant + tool_use — skip.
+            r#"{"role":"assistant","message":{"content":[{"type":"text","text":"Done"},{"type":"tool_use","name":"Read","input":{"path":"/x"}}]}}"#.to_string(),
+            // Injected harness notification — skip.
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<user_query>A subagent has completed its task</user_query>"}]}}"#.to_string(),
+            // Attachment-ish context with no user_query — skip.
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<attached_files>x</attached_files>"}]}}"#.to_string(),
+            // turn_ended — quiet skip.
+            r#"{"type":"turn_ended","status":"success"}"#.to_string(),
+            // Secret after strip.
+            cursor_user_line("use key sk-ant-abc123"),
+            // Real second prompt.
+            cursor_user_line("Then open a PR"),
+        ]
+        .join("\n");
+        let mtime = now();
+        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "widgets", mtime, now());
+        assert_eq!(
+            texts(&lines),
+            ["Fix the flaky auth refresh test", "Then open a PR"]
+        );
+        assert_eq!(secret, 1);
+        assert_eq!(skip.total(), 0, "{skip:?}");
+        let first: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["feeder"], "cursor");
+        assert_eq!(first["ref"], format!("{session}:1"));
+        assert_eq!(first["locator"], "widgets");
+        for line in &lines {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let r = v["ref"].as_str().unwrap();
+            assert!(!r.contains("Fix"), "{r}");
+            assert!(!r.contains("flaky"), "{r}");
+            assert!(!r.contains("PR"), "{r}");
+        }
+    }
+
+    #[test]
+    fn cursor_injected_only_ingests_nothing() {
+        let session = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let file = [
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<user_query>The above subagent result is ready</user_query>"}]}}"#.to_string(),
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<environment_context>only</environment_context>"}]}}"#.to_string(),
+            r#"{"role":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#.to_string(),
+        ]
+        .join("\n");
+        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "proj", now(), now());
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!((secret, skip.total()), (0, 0));
+    }
+
+    #[test]
+    fn cursor_unknown_shapes_and_bad_timestamp_are_content_free() {
+        let session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let file = [
+            r#"{"role":"alien","message":{"content":[{"type":"text","text":"x"}]}}"#.to_string(),
+            r#"{"role":"user","message":{"content":42}}"#.to_string(),
+            "not-json".to_string(),
+            // Explicit bad timestamp field.
+            r#"{"timestamp":"not-a-time","role":"user","message":{"content":[{"type":"text","text":"<user_query>bad stamp</user_query>"}]}}"#.to_string(),
+            cursor_user_line("kept"),
+        ]
+        .join("\n");
+        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "p", now(), now());
+        assert_eq!(texts(&lines), ["kept"]);
+        assert_eq!(secret, 0);
+        assert_eq!(skip.unknown_role, 1, "{skip:?}");
+        assert!(skip.unknown_shape >= 2, "{skip:?}"); // not-json + bad content
+        assert_eq!(skip.bad_timestamp, 1, "{skip:?}");
+        assert!(!format!("{skip:?}").contains("bad stamp"));
+        assert!(!format!("{skip:?}").contains("kept"));
+    }
+
+    #[test]
+    fn cursor_resume_rewritten_transcript_same_refs() {
+        let session = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let first = [
+            cursor_user_line("first prompt"),
+            cursor_user_line("second prompt"),
+        ]
+        .join("\n");
+        let resumed = [
+            cursor_user_line("first prompt"),
+            cursor_user_line("second prompt"),
+            cursor_user_line("after resume"),
+        ]
+        .join("\n");
+        let (a, _, _) = cursor_lines(first.as_bytes(), session, "app", now(), now());
+        let (b, _, _) = cursor_lines(resumed.as_bytes(), session, "app", now(), now());
+        let refs = |lines: &[String]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| {
+                    serde_json::from_str::<Value>(l).unwrap()["ref"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(refs(&a), [format!("{session}:1"), format!("{session}:2")]);
+        assert_eq!(
+            refs(&b),
+            [
+                format!("{session}:1"),
+                format!("{session}:2"),
+                format!("{session}:3")
+            ]
+        );
+        assert_eq!(refs(&a)[0], refs(&b)[0]);
+        assert_eq!(refs(&a)[1], refs(&b)[1]);
+    }
+
+    #[test]
+    fn cursor_home_uses_temp_env_never_real_agent_dirs() {
+        let real_home = std::env::var_os("HOME");
+        let real_cursor = std::env::var_os("CURSOR_CONFIG_DIR");
+        let tmp = std::env::temp_dir().join(format!("fatfish-cursor-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".cursor").join("projects")).unwrap();
+        // SAFETY: test-only env mutation for this process; restored before return.
+        unsafe {
+            std::env::set_var("HOME", &tmp);
+            std::env::remove_var("CURSOR_CONFIG_DIR");
+        }
+        let home_path = cursor_home().unwrap();
+        let projects = cursor_projects_dir().unwrap();
+        assert_eq!(home_path, tmp.join(".cursor"));
+        assert_eq!(projects, tmp.join(".cursor").join("projects"));
+        if let Some(real) = &real_home {
+            let forbidden = Path::new(real).join(".cursor");
+            assert!(!home_path.starts_with(&forbidden));
+            assert!(!projects.starts_with(&forbidden));
+            let codex = Path::new(real).join(".codex");
+            assert!(!home_path.starts_with(&codex));
+            assert!(!projects.starts_with(&codex));
+        }
+        let override_dir = tmp.join("override");
+        fs::create_dir_all(override_dir.join("projects")).unwrap();
+        unsafe {
+            std::env::set_var("CURSOR_CONFIG_DIR", &override_dir);
+        }
+        assert_eq!(cursor_home().unwrap(), override_dir);
+        assert_eq!(
+            cursor_projects_dir().unwrap(),
+            override_dir.join("projects")
+        );
+        unsafe {
+            match real_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match real_cursor {
+                Some(v) => std::env::set_var("CURSOR_CONFIG_DIR", v),
+                None => std::env::remove_var("CURSOR_CONFIG_DIR"),
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cursor_files_skips_symlink_cycle_outside_and_subagents() {
+        let tmp =
+            std::env::temp_dir().join(format!("fatfish-cursor-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let project = tmp.join("-home-k-src-widgets");
+        let session = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let transcripts = project.join("agent-transcripts");
+        let session_dir = transcripts.join(session);
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(session_dir.join(format!("{session}.jsonl")), "{}\n").unwrap();
+        // Subagent tree — must not be opened.
+        let sub = session_dir.join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("child.jsonl"), "{\"role\":\"user\"}\n").unwrap();
+
+        // Symlink cycle under projects/.
+        let a = tmp.join("loop-a");
+        let b = tmp.join("loop-b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        std::os::unix::fs::symlink(&b, a.join("to-b")).unwrap();
+        std::os::unix::fs::symlink(&a, b.join("back")).unwrap();
+
+        // Outside symlink masquerading as a session file.
+        let outside_dir = tmp
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-cursor-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside_dir);
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside = outside_dir.join("secret.jsonl");
+        fs::write(&outside, "{\"role\":\"user\"}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, transcripts.join("escape.jsonl")).unwrap();
+
+        let found = cursor_files(&tmp);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].0.ends_with(format!("{session}.jsonl")),
+            "{found:?}"
+        );
+        assert_eq!(found[0].1, session);
+        assert!(
+            !found.iter().any(|(p, _, _)| p.ends_with("child.jsonl")
+                || p.ends_with("escape.jsonl")
+                || p.ends_with("secret.jsonl")),
+            "{found:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&outside_dir);
     }
 }

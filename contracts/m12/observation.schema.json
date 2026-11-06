@@ -178,7 +178,8 @@
                 "window",
                 "shell",
                 "transcript",
-                "codex"
+                "codex",
+                "cursor"
               ]
             }
           },
