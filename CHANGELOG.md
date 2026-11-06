@@ -4,6 +4,10 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-11-06: FAT-1 migration CLI test coverage
+
+- Fixtures and CLI behaviour tests for the owner-only keyfile path (FAT-1): Keychain-era refuse, loose/symlink/truncated keys, O_EXCL non-overwrite, mid-init SIGKILL invariant (never `journal.db` without `agents.key`). Ryan-only folder-mode cases stay `#[ignore]` until `ryan/fat-1-keyfile` merges. Plan: `docs/design/fat1-migration-test-plan.md`.
+
 ## 2026-11-06: search-quality eval harness (FAT-5)
 
 - Fixed synthetic search eval: `tests/fixtures/search-eval/` corpus and 40 labelled queries (exact-term, paraphrase, typo, recency, no-answer), ingested through the real ingest path under a pinned clock. `scripts/search-eval.sh` / `cargo run --example search-eval` prints recall@5, recall@10 and MRR (report only in `check.sh`). Docs in `docs/design/search-eval.md` (FAT-5).
