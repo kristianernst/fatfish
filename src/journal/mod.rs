@@ -1251,9 +1251,25 @@ fn migrate_5(db: &Connection) -> Result<(), String> {
     migrate_step(db, MIGRATE_5)
 }
 
+/// One schema step. `foreign_keys` OFF/ON sits outside the transaction because
+/// SQLite ignores that pragma inside a txn (it is a no-op until commit/rollback).
+/// That is not a durability window: the setting is per-connection, every open
+/// sets `foreign_keys=ON`, and a SIGKILL ends the process so no later work runs
+/// on this handle with FKs off (BRA-190).
 fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
     db.execute("PRAGMA foreign_keys=OFF", &[])?;
+    #[cfg(test)]
+    tests::rekey::crash_point("fk_off");
     let migrated = transaction(db, || {
+        #[cfg(test)]
+        tests::rekey::crash_point("before_script");
+        #[cfg(test)]
+        if let Ok(after) = std::env::var("FATFISH_MIGRATE_AFTER") {
+            let n: usize = after
+                .parse()
+                .map_err(|_| "journal_migration_failed".to_owned())?;
+            return migrate_script_killable(db, sql, n);
+        }
         execute_script(db, sql).map_err(|_| "journal_migration_failed".to_owned())?;
         if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
             Ok(())
@@ -1261,11 +1277,40 @@ fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
             Err("journal_migration_failed".into())
         }
     });
+    #[cfg(test)]
+    tests::rekey::crash_point("after_commit");
     db.execute("PRAGMA foreign_keys=ON", &[])?;
     if db.scalar("PRAGMA foreign_keys", &[])? != Cell::Integer(1) {
         return Err("journal_migration_failed".into());
     }
     migrated
+}
+
+/// Test-only: run the step statement-by-statement and SIGKILL after statement `n`
+/// (1-based) when `FATFISH_REKEY_CRASH=mid_rebuild`. Release builds never compile this.
+#[cfg(test)]
+fn migrate_script_killable(db: &Connection, sql: &str, n: usize) -> Result<(), String> {
+    let sql = sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stmts: Vec<_> = sql
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (i, statement) in stmts.iter().enumerate() {
+        db.execute(statement, &[])?;
+        if i + 1 == n {
+            tests::rekey::crash_point("mid_rebuild");
+        }
+    }
+    if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
+        Ok(())
+    } else {
+        Err("journal_migration_failed".into())
+    }
 }
 
 fn execute_script(db: &Connection, sql: &str) -> Result<(), String> {
