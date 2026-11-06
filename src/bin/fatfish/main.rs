@@ -22,7 +22,7 @@ use fatfish_spikes::engine::{
     Ask, Brief, Consent, Continuity, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
     Reader, Reads, Reject, Selector, Status, Window,
 };
-use fatfish_spikes::policy::clock::MonotonicClock;
+use fatfish_spikes::policy::clock::{ManualClock, MonotonicClock, WallClock};
 use fatfish_spikes::policy::ids::Feeder;
 use serde::Serialize;
 use serde_json::json;
@@ -291,7 +291,7 @@ impl Cli {
             return self.embed(wait);
         }
         let paths = self.paths.as_ref().expect("resolved");
-        let clock = Rc::new(MonotonicClock::default());
+        let clock = wall_clock();
         if command == "init" {
             return self.init(Engine::init(paths, clock, wait));
         }
@@ -458,7 +458,7 @@ impl Cli {
             eprintln!("embedding runtime is not installed; using bm25 only");
             return Ok(0);
         }
-        let clock = Rc::new(MonotonicClock::default());
+        let clock = wall_clock();
         let stored = Engine::backfill(paths, clock, wait)?;
         say(&format!("Embedded {stored} items.\n"))?;
         Ok(0)
@@ -1214,6 +1214,18 @@ fn shown(path: &Path, dir: bool) -> String {
 unsafe extern "C" {
     /// POSIX: loads the time zone; localtime_r need not do it itself.
     fn tzset();
+}
+
+/// Wall clock for the journal. `FATFISH_NOW` (RFC 3339) pins it for tests
+/// (BRA-270 / status_goldens); otherwise the system clock.
+fn wall_clock() -> Rc<dyn WallClock> {
+    if let Ok(raw) = std::env::var("FATFISH_NOW")
+        && let Ok(at) = OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339)
+        && let Ok(ns) = u64::try_from(at.unix_timestamp_nanos())
+    {
+        return Rc::new(ManualClock::new(ns));
+    }
+    Rc::new(MonotonicClock::default())
 }
 
 /// The local UTC offset at a Unix time, by the system's time zone.

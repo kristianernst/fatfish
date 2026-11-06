@@ -74,6 +74,7 @@ impl Home {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fatfish"));
         command.current_dir(&self.0).env("HOME", &self.0);
         command.env_remove("FATFISH_HOME");
+        command.env_remove("FATFISH_NOW");
         command
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME");
@@ -1683,8 +1684,8 @@ fn init_on_an_intact_journal_changes_nothing() {
     assert_eq!(files(&agents), before);
 }
 
-/// BRA-188's status error goldens, piped and on a terminal, and status-empty, whose text has
-/// no times (its JSON is compared without generated_at).
+/// BRA-188's status error goldens, piped and on a terminal, and status-empty. Empty JSON
+/// is pinned with FATFISH_NOW so generated_at matches the golden (BRA-270).
 #[test]
 fn status_goldens() {
     let home = Home::new("status");
@@ -1726,25 +1727,25 @@ fn status_goldens() {
         (tty.code, tty.out.as_str(), tty.err.as_str()),
         (0, fixture("status-empty.txt").as_str(), "")
     );
-    let piped = home.run(&["status"], "", false);
-    let flag = home.run(&["status", "--json"], "", true);
-    // Both stamp generated_at from the wall clock. Drop it, as the golden does,
-    // so a second boundary between the two runs is not a mismatch.
-    let without_stamp = |run: &Run| {
-        let mut json = run.json().remove(0);
-        let at = json["generated_at"].as_str().unwrap();
-        assert_eq!(at.len(), 25, "{at}");
-        json["generated_at"] = Value::Null;
-        json
+    // BRA-270: pipe and --json each stamp generated_at from the wall clock, so a
+    // raw string compare flakes on a second boundary. Pin the clock (and +02:00,
+    // as the bra188 goldens) so both runs and the golden agree byte for byte.
+    let status_json = |tty: bool| {
+        let mut c = home.command();
+        c.env("FATFISH_NOW", "2026-10-08T13:00:00Z")
+            .env("TZ", "UTC-2")
+            .arg("--home")
+            .arg(home.0.join("h"))
+            .arg("status");
+        if tty {
+            c.arg("--json");
+        }
+        run(c, "", tty)
     };
-    assert_eq!(
-        (piped.code, without_stamp(&piped)),
-        (flag.code, without_stamp(&flag))
-    );
-    let json = without_stamp(&piped);
-    let mut golden: Value = serde_json::from_str(&fixture("status-empty.json")).unwrap();
-    golden["generated_at"] = Value::Null;
-    assert_eq!((piped.code, json), (0, golden));
+    let piped = status_json(false);
+    let flag = status_json(true);
+    assert_eq!((piped.code, piped.out.as_str()), (0, flag.out.as_str()));
+    assert_eq!(piped.out, fixture("status-empty.json"));
     // One note: healthy, with the note live.
     let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
     assert_eq!(home.run(&note, "", false).code, 0);
