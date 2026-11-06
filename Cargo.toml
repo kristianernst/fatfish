@@ -55,7 +55,7 @@ openssl-src = { version = "~300.5", features = ["legacy"] }
 # Tests only, so a copy edit in the walker cannot drop the capture-window notice.
 # The fatfish binary does not link this crate.
 [dev-dependencies]
-fatfish-walker = { path = "walker" }
+fatfish-walker = { path = "walker", version = "0.1.0" }
 
 [build-dependencies]
 cc = "=1.8.0"

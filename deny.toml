@@ -15,8 +15,16 @@ yanked = "deny"
 ignore = [
     # paste is a macro crate tokenizers 0.23.2 still depends on. Unmaintained,
     # not a vulnerability, and there is no upgrade. Drop this when tokenizers
-    # stops pulling it in (BRA-276 follow-up).
-    { id = "RUSTSEC-2024-0436", reason = "tokenizers 0.23.2 depends on unmaintained paste. No vulnerability and no upgrade. BRA-276 follow-up." },
+    # stops pulling it in (BRA-276 follow-up). Held: Dependabot #255/#256
+    # (tokenizers/ort majors) wait on Ryan's telemetry PR #269.
+    { id = "RUSTSEC-2024-0436", reason = "tokenizers 0.23.2 depends on unmaintained paste. No vulnerability and no upgrade without a tokenizers major. Held with Dependabot #255/#256 until Ryan's telemetry PR #269. BRA-276 follow-up. (2026-11-06)" },
+    # zbus 5.x still ships standalone zvariant / zvariant_derive / zbus_names.
+    # Safe upgrade is zbus 6 (merged those crates). Fatfish pins zbus = 5.19.0
+    # for Linux AT-SPI (walker + capture-window); a zbus 6 bump is out of
+    # scope for this audit pass. (2026-11-06)
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5.x is unmaintained as a standalone crate; safe upgrade is zbus 6. Fatfish pins zbus = 5.19.0 for Linux AT-SPI. No zbus 6 bump in this pass. (2026-11-06)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.x is unmaintained as a standalone crate; safe upgrade is zbus 6. Fatfish pins zbus = 5.19.0 for Linux AT-SPI. No zbus 6 bump in this pass. (2026-11-06)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.x is unmaintained as a standalone crate; safe upgrade is zbus 6. Fatfish pins zbus = 5.19.0 for Linux AT-SPI. No zbus 6 bump in this pass. (2026-11-06)" },
 ]
 
 [licenses]
