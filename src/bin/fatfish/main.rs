@@ -251,7 +251,14 @@ impl Cli {
         }
         if !matches!(
             command.as_str(),
-            "search" | "context" | "source" | "feed-git" | "feed-shell" | "feed-transcripts"
+            "search"
+                | "context"
+                | "source"
+                | "feed-git"
+                | "feed-shell"
+                | "feed-transcripts"
+                | "feed-codex"
+                | "feed-cursor"
         ) && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -279,10 +286,16 @@ impl Cli {
             self.embed_later();
             return exit;
         }
-        if command == "feed-shell" || command == "feed-transcripts" {
+        if command == "feed-shell"
+            || command == "feed-transcripts"
+            || command == "feed-codex"
+            || command == "feed-cursor"
+        {
             let exit = match command.as_str() {
                 "feed-shell" => self.feed_shell(wait),
-                _ => self.feed_transcripts(wait),
+                "feed-transcripts" => self.feed_transcripts(wait),
+                "feed-codex" => self.feed_codex(wait),
+                _ => self.feed_cursor(wait),
             };
             self.embed_later();
             return exit;
@@ -636,11 +649,7 @@ impl Cli {
             let read = std::io::stdin()
                 .take(MAX_INPUT_BYTES + 1)
                 .read_to_end(&mut input);
-            read.map_err(|_| Error {
-                code: "internal",
-                newer_format: None,
-                feeder: None,
-            })?;
+            read.map_err(|_| Error::of("internal"))?;
             engine.ingest(&input)?
         };
         self.report(&statuses)
@@ -697,11 +706,7 @@ impl Cli {
         let read = std::io::stdin()
             .take(MAX_INPUT_BYTES + 1)
             .read_to_end(&mut input);
-        read.map_err(|_| Error {
-            code: "internal",
-            newer_format: None,
-            feeder: None,
-        })?;
+        read.map_err(|_| Error::of("internal"))?;
         self.store_window(&input, open)
     }
 
@@ -924,7 +929,7 @@ impl Cli {
         let feeder = |name: &str| {
             Feeder::parse(name).ok_or_else(|| {
                 Fail::Usage(
-                    "--feeder must be git, note, window, shell or transcript, \
+                    "--feeder must be git, note, window, shell, transcript or codex, \
                      for example --feeder git"
                         .into(),
                 )
@@ -997,11 +1002,7 @@ impl Cli {
                 .parse()
                 .ok()
                 .filter(|n| (100..=4000).contains(n))
-                .ok_or(Fail::Engine(Error {
-                    code: "budget_invalid",
-                    newer_format: None,
-                    feeder: None,
-                }))?,
+                .ok_or(Fail::Engine(Error::of("budget_invalid")))?,
         };
         let brief = Brief {
             budget,
@@ -1035,8 +1036,7 @@ fn terminal_stdin(command: &str, reads: &str) -> Result<(), Fail> {
 }
 
 fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
-    let usage =
-        "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts";
+    let usage = "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts|codex|cursor";
     let [action, source] = words else {
         return Err(Fail::Usage(usage.into()));
     };
@@ -1056,7 +1056,7 @@ fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
         .find(|feeder| status::cli_name(*feeder) == source)
     else {
         return Err(Fail::Usage(format!(
-            "Unknown source: {source}. Use git, notes, window, shell or transcripts"
+            "Unknown source: {source}. Use git, notes, window, shell, transcripts, codex or cursor"
         )));
     };
     Ok((ask, feeder))
@@ -1188,11 +1188,7 @@ fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
     let xdg = |name, fallback| {
         let dir = env(name).filter(|p| p.is_absolute());
         dir.or_else(|| env("HOME").map(|home| home.join(fallback)))
-            .ok_or(Fail::Engine(Error {
-                code: "internal",
-                newer_format: None,
-                feeder: None,
-            }))
+            .ok_or(Fail::Engine(Error::of("internal")))
     };
     Ok(Paths {
         key: xdg("XDG_CONFIG_HOME", ".config")?.join("fatfish/agents.key"),
@@ -1453,7 +1449,7 @@ mod tests {
             copy::source_line("window", true),
             "Window capture is paused. Run fatfish source resume window."
         );
-        for feeder in ["note", "git", "shell", "transcript"] {
+        for feeder in ["note", "git", "shell", "transcript", "codex", "cursor"] {
             assert!(!off_notice(&copy::source_line(feeder, false)));
             assert!(!off_notice(&copy::source_line(feeder, true)));
         }

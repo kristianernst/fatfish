@@ -3,12 +3,25 @@ use crate::policy::clock::ManualClock;
 use crate::runtime::sink::Item;
 use crate::storage::host::{TempDir, random_uuid};
 use crate::storage::{Cell, VerifiedCipher};
+use std::cell::RefCell;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// PR3b (BRA-187): context, status and the read path.
 mod reads;
 mod source_consent;
+
+thread_local! {
+    static INGEST_DIAG: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn record_ingest_diag(line: usize, kind: &str) {
+    INGEST_DIAG.with(|d| d.borrow_mut().push((line, kind.to_owned())));
+}
+
+fn take_ingest_diag() -> Vec<(usize, String)> {
+    INGEST_DIAG.with(|d| std::mem::take(&mut *d.borrow_mut()))
+}
 
 /// 2026-10-01T00:00:00Z in Unix nanoseconds.
 const OCT_1: u64 = 1_790_812_800_000_000_000;
@@ -180,7 +193,120 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
     );
 }
 
-/// BRA-221: a line that fails to store mid-batch rolls back alone; the lines around it commit.
+/// BRA-251: a mid-batch storage error is a per-line `write_failed`; neighbours still commit.
+#[test]
+fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
+    // Pre-store so line 1 reuses its payload and the fault hits line 2's new text.
+    assert!(matches!(
+        engine.ingest(note("beforeline").as_bytes()).unwrap()[..],
+        [Status::Ok(_)]
+    ));
+    engine.runtime.sink_mut().inject_storage_fault("index");
+    let _ = take_ingest_diag();
+    let batch = [note("beforeline"), note("faultline"), note("afterline")].join("\n");
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            statuses[..],
+            [
+                Status::Ok(_),
+                Status::Rejected(Reject {
+                    code: "write_failed",
+                    field: None
+                }),
+                Status::Ok(_),
+            ]
+        ),
+        "{statuses:?}"
+    );
+    let diag = take_ingest_diag();
+    assert_eq!(diag, [(2, "injected_storage_fault".into())], "{diag:?}");
+    assert!(
+        diag.iter().all(|(_, kind)| !kind.contains("faultline")),
+        "diagnostic must not carry line text: {diag:?}"
+    );
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["afterline", "beforeline", "beforeline"]);
+    assert_eq!(engine.runtime.sink().page_hits("faultline"), 0);
+    drop(engine);
+    let engine = home.open().unwrap();
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["afterline", "beforeline", "beforeline"]);
+    assert_eq!(engine.runtime.sink().page_hits("faultline"), 0);
+}
+
+/// BRA-251 P2: an admit (consent-read) fault mid-batch is a per-line
+/// `source_state_unreadable`; neighbours still commit. Disk matches statuses.
+#[test]
+fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
+    // Line 1: outer admit + store's inner admit = 2 consent reads. Fail on the 3rd
+    // (line 2's outer admit), after the batch is already open.
+    engine.runtime.sink().inject_consent_read_fault_on(3);
+    let _ = take_ingest_diag();
+    let batch = [note("keep_a"), note("drop_b"), note("keep_c")].join("\n");
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            statuses[..],
+            [
+                Status::Ok(_),
+                Status::Rejected(Reject {
+                    code: "source_state_unreadable",
+                    field: None
+                }),
+                Status::Ok(_),
+            ]
+        ),
+        "{statuses:?}"
+    );
+    let diag = take_ingest_diag();
+    assert_eq!(
+        diag,
+        [(2, "injected_consent_read_fault".into())],
+        "{diag:?}"
+    );
+    assert!(
+        diag.iter().all(|(_, kind)| !kind.contains("drop_b")),
+        "diagnostic must not carry line text: {diag:?}"
+    );
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["keep_c", "keep_a"]);
+    assert_eq!(engine.runtime.sink().page_hits("drop_b"), 0);
+    drop(engine);
+    let engine = home.open().unwrap();
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["keep_c", "keep_a"]);
+    assert_eq!(engine.runtime.sink().page_hits("drop_b"), 0);
+}
+
+/// BRA-221 + BRA-251: a line that fails to store mid-batch rolls back alone; the lines
+/// around it commit, and the failed line is `write_failed` (not a whole-call `internal`).
 #[test]
 fn a_line_that_fails_to_store_rolls_back_alone() {
     let home = Home::new();
@@ -194,8 +320,21 @@ fn a_line_that_fails_to_store_rolls_back_alone() {
     // it stores, and line 2 fails with its payload and FTS rows already written.
     engine.runtime.sink_mut().inject_storage_fault("index");
     let batch = [note("batchalpha"), note("batchbeta"), note("batchgamma")].join("\n");
-    let error = engine.ingest(batch.as_bytes()).unwrap_err();
-    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            statuses[..],
+            [
+                Status::Ok(_),
+                Status::Rejected(Reject {
+                    code: "write_failed",
+                    field: None
+                }),
+                Status::Ok(_),
+            ]
+        ),
+        "{statuses:?}"
+    );
     let snippets = |engine: &Engine| -> Vec<String> {
         let hits = engine.recent(&Query::default()).unwrap();
         hits.into_iter().map(|hit| hit.snippet).collect()
@@ -882,8 +1021,8 @@ fn the_engine_imports_nothing_personal_or_native() {
     }
 }
 
-/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured` and the shell and
-/// transcript feeders, with the title naming this file, and the reject goldens are Ive's v1.6
+/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured` and the shell,
+/// transcript, codex and cursor feeders, with the title naming this file, and the reject goldens are Ive's v1.6
 /// files, byte for byte
 /// (pinned here: SHA256SUMS.txt lists frozen files only), and `Line::parse` accepts exactly
 /// the lines the schema accepts. (The schema can't see byte caps or secrets, so no case
@@ -895,7 +1034,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "e8aaefda10606e53dc258da53a3de07c9da30c6fd04ad5d6bca77c508503618b",
+            "2afdba1d26e0f8ca926c124bb16ea27ed88878a30b62f9e44279298248fd839d",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),
@@ -971,6 +1110,8 @@ fn the_parser_matches_the_ingest_schema() {
             r#"{"v":1,"feeder":"shell","text":"make","captured":"2026-10-01T09:12:00Z"}"#,
             r#"{"v":1,"feeder":"transcript","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#,
             r#"{"v":1,"feeder":"transcript","text":"Fix it"}"#,
+            r#"{"v":1,"feeder":"codex","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#,
+            r#"{"v":1,"feeder":"codex","gap":true}"#,
             r#"{"v":1,"feeder":"window","text":"x","captured":"2026-10-01T09:12:00Z"}"#,
             r#"{"v":1,"feeder":"shell","gap":true}"#,
         ]
@@ -983,7 +1124,7 @@ fn the_parser_matches_the_ingest_schema() {
         rejected += usize::from(parsed.is_err());
         assert_eq!(schema.is_valid(&value), parsed.is_ok(), "{line}");
     }
-    assert_eq!(rejected, 41);
+    assert_eq!(rejected, 42);
 }
 
 /// A refused ref, locator or item names its field the way the copy does, so
@@ -1321,9 +1462,8 @@ fn git_captured(reference: &str, at: &str) -> String {
 }
 
 /// BRA-238: a git line's `captured` is its capture time, so `at`, `--since` and expiry use it.
-/// The order stays commit order (M1.2 FAIL-10), so feed-git sends the oldest first. A line
-/// without one is stamped now, as before, and a ref is still its identity: re-sent, with or
-/// without `captured`, it is a dup.
+/// recent orders by that time (BRA-241). A line without one is stamped now, as before, and a
+/// ref is still its identity: re-sent, with or without `captured`, it is a dup.
 #[test]
 fn captured_is_the_capture_time() {
     let home = Home::new();
@@ -1392,6 +1532,92 @@ fn captured_is_the_capture_time() {
     );
 }
 
+/// BRA-241: recent and the context newest-first fallback order by captured time, not store
+/// order. A note fed before a git backfill stays above those older commits.
+#[test]
+fn recent_and_context_order_by_captured_time() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = br#"{"v":1,"feeder":"note","text":"Note before backfill","ref":"n1"}"#;
+    assert!(matches!(engine.ingest(note).unwrap()[..], [Status::Ok(_)]));
+    // Oldest commits first, as feed-git sends them; both older than the note's wall time.
+    let backfill = [
+        git_captured("c_old", "2026-09-20T00:00:00Z"),
+        git_captured("c_mid", "2026-09-28T00:00:00Z"),
+    ]
+    .join("\n");
+    let results = engine.ingest(backfill.as_bytes()).unwrap();
+    assert!(
+        results.iter().all(|r| matches!(r, Status::Ok(_))),
+        "{results:?}"
+    );
+    let refs = |engine: &Engine| -> Vec<String> {
+        engine
+            .recent(&Query::default())
+            .unwrap()
+            .into_iter()
+            .map(|h| h.reference.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        refs(&engine),
+        vec!["n1".to_owned(), "c_mid".to_owned(), "c_old".to_owned()],
+        "recent must be newest captured first, not last-ingested first"
+    );
+    let day = Brief {
+        budget: 800,
+        since: Some("30d".into()),
+        ..Brief::default()
+    };
+    let brief = engine.context("", &day).unwrap();
+    let at = |needle: &str| brief.find(needle).expect(needle);
+    assert!(
+        at("Note before backfill") < at("Backfilled commit c_mid")
+            && at("Backfilled commit c_mid") < at("Backfilled commit c_old"),
+        "{brief}"
+    );
+}
+
+/// A future-dated git commit is refused at intake (BRA-238 Issue::Future), so under BRA-241's
+/// captured-time order it cannot outrank a fresh note in recent or the context fallback.
+#[test]
+fn a_future_dated_commit_cannot_outrank_a_fresh_note() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = br#"{"v":1,"feeder":"note","text":"Fresh note","ref":"n1"}"#;
+    assert!(matches!(engine.ingest(note).unwrap()[..], [Status::Ok(_)]));
+    let results = engine
+        .ingest(git_captured("c_future", "2099-01-01T00:00:00Z").as_bytes())
+        .unwrap();
+    assert_eq!(
+        results,
+        [Status::Rejected(Reject {
+            code: "field_invalid",
+            field: Some(("captured", Issue::Future)),
+        })]
+    );
+    let recent = engine.recent(&Query::default()).unwrap();
+    assert_eq!(recent[0].reference.as_deref(), Some("n1"));
+    let refs: Vec<_> = recent.iter().map(|h| h.reference.as_deref()).collect();
+    assert_eq!(refs, [Some("n1")]);
+    assert!(
+        recent
+            .iter()
+            .all(|h| !h.snippet.contains("Backfilled commit c_future"))
+    );
+    let day = Brief {
+        budget: 800,
+        since: Some("30d".into()),
+        ..Brief::default()
+    };
+    let brief = engine.context("", &day).unwrap();
+    assert!(brief.contains("Fresh note"), "{brief}");
+    assert!(
+        !brief.contains("c_future") && !brief.contains("Backfilled commit c_future"),
+        "{brief}"
+    );
+}
+
 /// BRA-238: `captured` in the future or already past the 30-day retention, by the engine's
 /// clock, is `field_invalid`, and so is one not in UTC; on a note it is an unknown field.
 /// Nothing of a refused line is stored.
@@ -1427,7 +1653,8 @@ fn captured_out_of_window_or_off_git_is_rejected() {
         .iter()
         .map(|h| h.reference.as_deref().unwrap())
         .collect();
-    assert_eq!(stored, ["inside", "now"]);
+    // BRA-241: newest captured first ("now" is Oct 1; "inside" is Sep 1).
+    assert_eq!(stored, ["now", "inside"]);
 }
 
 /// George P2-1 (BRA-242): the window check comes before the dup check, so an already-stored

@@ -18,6 +18,9 @@ name="fatfish-$target"
 stage="dist/$name"
 rm -rf "$stage" "dist/$name.tar.gz" "dist/$name.tar.gz.sha256"
 mkdir -p "$stage"
+# BRA-203: deterministic release flags (SOURCE_DATE_EPOCH + path remaps).
+# shellcheck disable=SC1091
+. "$PWD/scripts/repro-release-flags.sh"
 cargo build --release --locked --bin fatfish
 cp "${CARGO_TARGET_DIR:-target}/release/fatfish" "$stage/"
 if [ "$target" = linux-x86_64 ]; then

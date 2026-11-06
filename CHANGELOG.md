@@ -4,10 +4,43 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
-## 2026-11-02: global git hook, Linux capture notification, window design fixes, owner-only key
+## 2026-11-06: owner-only key file (FAT-1)
 
 - Key file (FAT-1): every command now refuses a key folder that group or others can open, or that isn't yours, as well as a loose key file, like ssh. The message names the path and the fix (`chmod 700 <folder>` or `chmod 600 <key>`) on every command, not only `init`; nothing is chmodded for you. `init` refuses such a folder before writing the key. On macOS `init` excludes the key from Time Machine; for a key made earlier, run `tmutil addexclusion ~/.config/fatfish/agents.key`. Model and runtime installs and the global git hook folder no longer create the key folder 0755. Threat model in [docs/scope.md](docs/scope.md#key-file-and-threat-model).
 - The Keychain / Personal Team continuity path is retired (FAT-1): the SP-03 Swift probe (`FatFishProbe.app`), its Keychain isolation fixture, the Personal Team provisioning and re-sign checks, the Rust FFI behind them and their evidence scripts are deleted. No migration: no released build keyed a journal via Keychain; SP-03 harness only. `fatfish.app` signing is unchanged.
+
+## 2026-11-06: FAT-1 migration CLI test coverage
+
+- Fixtures and CLI behaviour tests for the owner-only keyfile path (FAT-1): Keychain-era refuse, loose/symlink/truncated keys, O_EXCL non-overwrite, mid-init SIGKILL invariant (never `journal.db` without `agents.key`). Ryan-only folder-mode cases stay `#[ignore]` until `ryan/fat-1-keyfile` merges. Plan: `docs/design/fat1-migration-test-plan.md`.
+
+## 2026-11-06: search-quality eval harness (FAT-5)
+
+- Fixed synthetic search eval: `tests/fixtures/search-eval/` corpus and 40 labelled queries (exact-term, paraphrase, typo, recency, no-answer), ingested through the real ingest path under a pinned clock. `scripts/search-eval.sh` / `cargo run --example search-eval` prints recall@5, recall@10 and MRR (report only in `check.sh`). Docs in `docs/design/search-eval.md` (FAT-5).
+
+## 2026-11-06: Cursor timestamp P3s and zbus deny reasons (FAT-10 / FAT-12)
+
+- `feed-cursor` only reads `<timestamp>` from the harness prefix before the first `<user_query>` (a quoted tag inside the typed prompt no longer sets its time and stays in the stored text). Leading untagged prompts before the first tag are skipped as `old session` when birth time is older than the 30-day window; young or unavailable birth keeps the prior first-parsed carry (FAT-10).
+- `deny.toml` RUSTSEC-2026-0370/0371/0372 ignore reasons now point at the atspi zbus 6 block, tracked in FAT-12.
+
+## 2026-11-06: Codex CLI prompts feeder (FAT-10)
+
+- Opt-in Codex source: `fatfish source enable codex` then `fatfish feed-codex` stores the last 30 days of user prompts from plain `~/.codex/sessions/**/rollout-*.jsonl` (or `$CODEX_HOME`). Assistant, tool, reasoning, images, injected context and sub-agent rollouts are dropped. Compressed `.jsonl.zst` rollouts are a known gap and are not read. Off by default; `forget --feeder codex` clears only that feeder (FAT-10).
+
+
+## 2026-11-06: Cursor CLI prompts feeder (FAT-10)
+
+- Opt-in Cursor CLI source: `fatfish source enable cursor` then `fatfish feed-cursor` stores the last 30 days of user prompts from `~/.cursor/projects/**/agent-transcripts/**/*.jsonl` (or `$CURSOR_CONFIG_DIR`). Assistant, tool_use, turn_ended, harness notifications, attachment-only lines and `subagents/` trees are dropped. IDE SQLite (`state.vscdb`, `chats/**/store.db`) is a known gap and is not read. Off by default; `forget --feeder cursor` clears only that feeder (FAT-10).
+
+
+## 2026-11-06: Cursor CLI timestamp parse and birth-time gate (FAT-10)
+
+- `feed-cursor` parses the exact English `<timestamp>…(UTC±H[:MM])</timestamp>` harness prefix when present (weekday must match the date; mismatch rejects the tag). Prompts without their own time take the last parsed time before them, or the first parsed time if they appear before any tag. Sessions with no parsed times keep mtime, but when birth time is available and older than the 30-day window the session's prompts are skipped as `old session` so a still-written file cannot revive older prompts (FAT-10).
+
+## 2026-11-06: recent follows captured time (BRA-241)
+
+- `recent` and the context newest-first fallback now follow captured time (BRA-241, #275). A wall-clock rollback reorders recent. That is intended: a backfill should not bury newer notes. A future `captured` is still refused at intake by the journal clock (BRA-238), so a future commit date cannot pin a row to the top.
+
+## 2026-11-02: global git hook, Linux capture notification, window design fixes
 
 - `fatfish feed-git hook install --global` feeds every commit in every repo through git's global `core.hooksPath`, forwarding to each repo's own hooks. A repo's first commit after install stores its last 30 days. `hook status --global` and `hook uninstall --global` check and undo it (#252).
 - Linux `fatfish capture-window` posts a desktop notification when stdout is not a terminal, as from a desktop shortcut: captured, nothing captured, or window capture off. The window title is not in it; cards are transient and low urgency. Without a notification service, output and exit codes are unchanged (FAT-7, #260).
