@@ -4,6 +4,10 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-11-06: recent follows captured time (BRA-241)
+
+- `recent` and the context newest-first fallback now follow captured time (BRA-241, #275). A wall-clock rollback reorders recent. That is intended: a backfill should not bury newer notes. A future `captured` is still refused at intake by the journal clock (BRA-238), so a future commit date cannot pin a row to the top.
+
 ## 2026-11-02: global git hook, Linux capture notification, window design fixes
 
 - `fatfish feed-git hook install --global` feeds every commit in every repo through git's global `core.hooksPath`, forwarding to each repo's own hooks. A repo's first commit after install stores its last 30 days. `hook status --global` and `hook uninstall --global` check and undo it (#252).

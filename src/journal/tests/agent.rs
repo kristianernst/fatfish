@@ -440,8 +440,9 @@ fn format_3_round_trip_keeps_recent_and_status_and_backfills_locators() {
     let recent = recent_rows(&j);
     let status = j.activity(&workspace(), &source).unwrap();
     assert_eq!(status.1, 2);
-    // Last commit is earlier on the wall clock and still first: commit order.
-    assert_eq!(recent[0], "4 2026-09-14T08:00:00Z");
+    // BRA-241: among equal wall times, higher device_sequence wins; the Sep 14 row is last.
+    assert_eq!(recent[0], "3 2026-09-15T08:00:00.000000000Z");
+    assert_eq!(recent[3], "4 2026-09-14T08:00:00Z");
     strip_to_format_3(&j);
     assert_eq!(scalar(&j, VERSION), Cell::Text("3".into()));
     assert!(!has_index(&j.db, "observations_by_workspace_sequence"));

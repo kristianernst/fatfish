@@ -1,8 +1,8 @@
 //! `fatfish context` packing, BRA-185 v1.2: one header line, then
 //! `- [<feeder> <ref>] <snippet>` bullets packed greedily to `budget` x 4
 //! bytes, then the trailer. Deterministic; the journal ranks: best bm25 first, and items
-//! tied on bm25 go newest first (device sequence), then by observation id (George,
-//! 2026-10-08, BRA-187). With no terms, newest first.
+//! tied on bm25 go newest captured first, then device_sequence, then observation id
+//! (George, 2026-10-08, BRA-187; BRA-241). With no terms, newest captured first.
 
 use std::collections::HashSet;
 
