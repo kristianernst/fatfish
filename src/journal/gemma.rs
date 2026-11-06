@@ -11,7 +11,9 @@ use ort::session::Session;
 use ort::value::Tensor;
 use tokenizers::{Tokenizer, TruncationParams};
 
-use super::hybrid::{Encoder, MODEL_ID, runtime_library};
+use super::hybrid::{
+    Encoder, MODEL_ID, RUNTIME_TELEMETRY_OFF, runtime_library, runtime_telemetry_off,
+};
 
 const DIM: usize = 256;
 const WIDE: usize = 768;
@@ -47,7 +49,12 @@ pub fn load(dir: &Path) -> Result<Gemma, String> {
     })
 }
 
-fn init_runtime(lib: &Path) -> Result<(), String> {
+/// Refuses before the library is opened unless `ORT_DISABLE_TELEMETRY=1`
+/// is already in the environment (FAT-5). `with_telemetry(false)` stays: it
+/// is ONNX Runtime's API switch (`DisableTelemetryEvents`), but on 1.31 it
+/// does not stop the runtime's own telemetry, which reads the variable.
+pub(super) fn init_runtime(lib: &Path) -> Result<(), String> {
+    runtime_telemetry_off(std::env::var_os(RUNTIME_TELEMETRY_OFF.0).as_deref())?;
     static READY: OnceLock<Result<(), String>> = OnceLock::new();
     READY
         .get_or_init(|| {

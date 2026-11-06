@@ -325,6 +325,11 @@ fn real_model_smoke() {
         eprintln!("real model smoke skipped: model or runtime missing");
         return;
     }
+    // The harness is multi-threaded, so it cannot set this itself (FAT-5).
+    if std::env::var_os("ORT_DISABLE_TELEMETRY").is_none_or(|value| value != "1") {
+        eprintln!("real model smoke skipped: run it with ORT_DISABLE_TELEMETRY=1");
+        return;
+    }
     #[cfg(feature = "embed-ort")]
     {
         let encoder = super::super::gemma::load(&dir).unwrap();
@@ -408,4 +413,32 @@ fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() 
     drop(held);
     assert!(installed(&f).is_err());
     fs::remove_dir_all(&models).unwrap();
+}
+
+/// FAT-5: ONNX Runtime is only started with its telemetry off.
+#[test]
+fn runtime_telemetry_must_be_off_to_load() {
+    use super::super::hybrid::{RUNTIME_TELEMETRY_OFF, runtime_telemetry_off};
+    use std::ffi::OsStr;
+    assert_eq!(RUNTIME_TELEMETRY_OFF, ("ORT_DISABLE_TELEMETRY", "1"));
+    assert!(runtime_telemetry_off(Some(OsStr::new("1"))).is_ok());
+    for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+        let err = runtime_telemetry_off(value.map(OsStr::new)).unwrap_err();
+        assert!(err.contains("ORT_DISABLE_TELEMETRY=1"), "{err}");
+    }
+}
+
+/// FAT-5: the check runs before the library is opened. The test harness does
+/// not set ORT_DISABLE_TELEMETRY, so the runtime init path refuses here
+/// without ever loading anything (the path does not exist either).
+#[cfg(feature = "embed-ort")]
+#[test]
+fn runtime_init_refuses_before_loading_without_telemetry_off() {
+    if std::env::var_os("ORT_DISABLE_TELEMETRY").is_some() {
+        eprintln!("skipped: ORT_DISABLE_TELEMETRY is set in the test environment");
+        return;
+    }
+    let missing = std::path::Path::new("/nonexistent/fatfish/libonnxruntime.so");
+    let err = super::super::gemma::init_runtime(missing).unwrap_err();
+    assert!(err.contains("telemetry is not off"), "{err}");
 }

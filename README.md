@@ -8,7 +8,7 @@ What fatfish does now, what it doesn't do yet, and the platforms it runs on: [do
 
 fatfish keeps a local, encrypted journal of your work on this machine and serves it back to your agents as context. You add notes; an agent reads them back with `fatfish context`.
 
-Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.
+Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network. (Until FAT-5, the optional ONNX Runtime used for embeddings had its own telemetry; see [docs/scope.md](docs/scope.md).)
 
 What you hand an agent with `fatfish context` goes wherever that agent sends it.
 
