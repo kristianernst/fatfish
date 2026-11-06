@@ -40,7 +40,7 @@ use crate::storage::StorageProbe;
 use crate::storage::host::{fill_random, random_key};
 
 const WORKSPACE: &str = "agents";
-const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true},{"id":"agents-window-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"window"},"text":true},{"id":"agents-shell-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"shell"},"text":true},{"id":"agents-transcript-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"transcript"},"text":true},{"id":"agents-codex-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"codex"},"text":true}]}"#;
+const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true},{"id":"agents-window-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"window"},"text":true},{"id":"agents-shell-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"shell"},"text":true},{"id":"agents-transcript-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"transcript"},"text":true},{"id":"agents-codex-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"codex"},"text":true},{"id":"agents-cursor-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"cursor"},"text":true}]}"#;
 const MAX_LINES: usize = 500;
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -800,6 +800,7 @@ fn source(feeder: Feeder) -> SourceId {
         Feeder::Shell => "fa7f1500-0000-4000-8000-000000000004",
         Feeder::Transcript => "fa7f1500-0000-4000-8000-000000000005",
         Feeder::Codex => "fa7f1500-0000-4000-8000-000000000006",
+        Feeder::Cursor => "fa7f1500-0000-4000-8000-000000000007",
     };
     SourceId::parse(id).expect("fixed source")
 }

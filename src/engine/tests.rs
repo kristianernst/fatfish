@@ -918,7 +918,7 @@ fn the_engine_imports_nothing_personal_or_native() {
 }
 
 /// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured` and the shell,
-/// transcript and codex feeders, with the title naming this file, and the reject goldens are Ive's v1.6
+/// transcript, codex and cursor feeders, with the title naming this file, and the reject goldens are Ive's v1.6
 /// files, byte for byte
 /// (pinned here: SHA256SUMS.txt lists frozen files only), and `Line::parse` accepts exactly
 /// the lines the schema accepts. (The schema can't see byte caps or secrets, so no case
@@ -930,7 +930,7 @@ fn the_parser_matches_the_ingest_schema() {
     let ive: [(&[u8], &str); 3] = [
         (
             raw,
-            "9a312a09ffa7649a998f252b54110b8b14c75bc95914b69eb837ec502c830ba9",
+            "2afdba1d26e0f8ca926c124bb16ea27ed88878a30b62f9e44279298248fd839d",
         ),
         (
             include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),

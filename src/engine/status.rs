@@ -185,6 +185,7 @@ fn cli_name(feeder: Feeder) -> &'static str {
         Feeder::Shell => "shell",
         Feeder::Transcript => "transcripts",
         Feeder::Codex => "codex",
+        Feeder::Cursor => "cursor",
     }
 }
 
