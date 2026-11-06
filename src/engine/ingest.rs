@@ -1,6 +1,6 @@
 //! One ingest line (schema v1, BRA-188): `v`, `feeder`, `text`, and an
 //! optional `ref` and `locator`, at the top level or inside `item`, not both.
-//! A git, shell or transcript line may also carry `captured` at the top level
+//! A git, shell, transcript or codex line may also carry `captured` at the top level
 //! (BRA-238): a backfilled item keeps the time it happened. A line
 //! with `gap: true` and only `v` and `feeder` records a coverage gap.
 
@@ -176,7 +176,7 @@ fn gap_line(mut line: Map<String, Value>) -> Result<Ingested, Reject> {
     if line.get("v") != Some(&Value::from(1)) {
         return Err("unsupported_version".into());
     }
-    // Shell and transcript feeders record no gaps.
+    // Shell, transcript and codex feeders record no gaps.
     match line
         .get("feeder")
         .and_then(Value::as_str)

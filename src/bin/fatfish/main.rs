@@ -251,7 +251,13 @@ impl Cli {
         }
         if !matches!(
             command.as_str(),
-            "search" | "context" | "source" | "feed-git" | "feed-shell" | "feed-transcripts"
+            "search"
+                | "context"
+                | "source"
+                | "feed-git"
+                | "feed-shell"
+                | "feed-transcripts"
+                | "feed-codex"
         ) && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -279,10 +285,11 @@ impl Cli {
             self.embed_later();
             return exit;
         }
-        if command == "feed-shell" || command == "feed-transcripts" {
+        if command == "feed-shell" || command == "feed-transcripts" || command == "feed-codex" {
             let exit = match command.as_str() {
                 "feed-shell" => self.feed_shell(wait),
-                _ => self.feed_transcripts(wait),
+                "feed-transcripts" => self.feed_transcripts(wait),
+                _ => self.feed_codex(wait),
             };
             self.embed_later();
             return exit;
@@ -906,7 +913,7 @@ impl Cli {
         let feeder = |name: &str| {
             Feeder::parse(name).ok_or_else(|| {
                 Fail::Usage(
-                    "--feeder must be git, note, window, shell or transcript, \
+                    "--feeder must be git, note, window, shell, transcript or codex, \
                      for example --feeder git"
                         .into(),
                 )
@@ -1013,8 +1020,7 @@ fn terminal_stdin(command: &str, reads: &str) -> Result<(), Fail> {
 }
 
 fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
-    let usage =
-        "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts";
+    let usage = "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts|codex";
     let [action, source] = words else {
         return Err(Fail::Usage(usage.into()));
     };
@@ -1034,7 +1040,7 @@ fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
         .find(|feeder| status::cli_name(*feeder) == source)
     else {
         return Err(Fail::Usage(format!(
-            "Unknown source: {source}. Use git, notes, window, shell or transcripts"
+            "Unknown source: {source}. Use git, notes, window, shell, transcripts or codex"
         )));
     };
     Ok((ask, feeder))
@@ -1401,7 +1407,7 @@ mod tests {
             copy::source_line("window", true),
             "Window capture is paused. Run fatfish source resume window."
         );
-        for feeder in ["note", "git", "shell", "transcript"] {
+        for feeder in ["note", "git", "shell", "transcript", "codex"] {
             assert!(!off_notice(&copy::source_line(feeder, false)));
             assert!(!off_notice(&copy::source_line(feeder, true)));
         }
