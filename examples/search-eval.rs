@@ -5,19 +5,24 @@
 //! and per case type. Exit 0 when the harness finishes scoring; non-zero only
 //! if ingest/search/fixture loading breaks. Scores never fail the build.
 //!
+//! Default mode is lexical (bm25). Opt into hybrid with `--mode hybrid` and
+//! on-disk `FATFISH_EVAL_MODEL` + `FATFISH_EVAL_RUNTIME` (never downloads).
 //! Eval corpus/labels are frozen as **v1**; bump the version string when they
 //! change (see docs/design/search-eval.md).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish_spikes::engine::{Ask, Engine, Paths, Query, Reads, Status};
+use fatfish_spikes::journal::{self, MODEL_ID, attach_installed_model};
 use fatfish_spikes::policy::clock::{ManualClock, WallClock};
 use fatfish_spikes::policy::ids::Feeder;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// Pinned "now" after ingest. All corpus times sit inside the 30-day window
@@ -33,6 +38,12 @@ impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Lexical,
+    Hybrid,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +67,8 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    let mode = parse_mode(env::args().skip(1))?;
+
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search-eval");
     let corpus =
         fs::read_to_string(fixtures.join("corpus.jsonl")).map_err(|e| format!("corpus: {e}"))?;
@@ -81,7 +94,8 @@ fn run() -> Result<(), String> {
     let clock = Rc::new(ManualClock::new(earliest));
     let wall: Rc<dyn WallClock> = clock.clone();
     Engine::init(&paths, wall.clone(), Duration::ZERO).map_err(|e| e.code.to_owned())?;
-    let mut engine = Engine::open(&paths, wall, Duration::ZERO).map_err(|e| e.code.to_owned())?;
+    let mut engine =
+        Engine::open(&paths, wall.clone(), Duration::ZERO).map_err(|e| e.code.to_owned())?;
     for feeder in Feeder::ALL {
         engine
             .set_source(feeder, Ask::Enable)
@@ -90,6 +104,16 @@ fn run() -> Result<(), String> {
 
     ingest_corpus(&mut engine, &clock, &corpus, &times)?;
     set_clock(&clock, NOW)?;
+
+    let model_label = match mode {
+        Mode::Lexical => "none".to_owned(),
+        Mode::Hybrid => {
+            drop(engine);
+            let (next, label) = enable_hybrid(&paths, wall.clone())?;
+            engine = next;
+            label
+        }
+    };
 
     let query = Query {
         limit: LIMIT,
@@ -101,7 +125,11 @@ fn run() -> Result<(), String> {
     let mut no_answer_clean = 0usize;
     let mut no_answer_n = 0usize;
 
-    println!("search-eval {EVAL_VERSION}");
+    let mode_name = match mode {
+        Mode::Lexical => "lexical",
+        Mode::Hybrid => "hybrid",
+    };
+    println!("search-eval {EVAL_VERSION} mode={mode_name} model={model_label}");
     println!(
         "search-eval: corpus={} queries={} now={NOW} limit={LIMIT}",
         corpus.lines().filter(|l| !l.is_empty()).count(),
@@ -155,6 +183,119 @@ fn run() -> Result<(), String> {
     println!("search-eval: ok (report only; scores do not fail the build)");
     let _ = temp;
     Ok(())
+}
+
+/// `--mode lexical|hybrid`, or env `FATFISH_EVAL_MODE`, or both
+/// `FATFISH_EVAL_MODEL`+`FATFISH_EVAL_RUNTIME` (implies hybrid). Default lexical.
+fn parse_mode(args: impl IntoIterator<Item = String>) -> Result<Mode, String> {
+    let mut chosen: Option<Mode> = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            continue;
+        } else if arg == "--mode" {
+            let value = args
+                .next()
+                .ok_or_else(|| "search-eval: --mode needs lexical or hybrid".to_owned())?;
+            chosen = Some(parse_mode_value(&value)?);
+        } else if let Some(value) = arg.strip_prefix("--mode=") {
+            chosen = Some(parse_mode_value(value)?);
+        } else {
+            return Err(format!(
+                "search-eval: unknown argument {arg} (want --mode lexical|hybrid)"
+            ));
+        }
+    }
+    if let Some(mode) = chosen {
+        return Ok(mode);
+    }
+    if let Ok(value) = env::var("FATFISH_EVAL_MODE") {
+        return parse_mode_value(&value);
+    }
+    if env::var_os("FATFISH_EVAL_MODEL").is_some() && env::var_os("FATFISH_EVAL_RUNTIME").is_some()
+    {
+        return Ok(Mode::Hybrid);
+    }
+    Ok(Mode::Lexical)
+}
+
+fn parse_mode_value(value: &str) -> Result<Mode, String> {
+    match value {
+        "lexical" => Ok(Mode::Lexical),
+        "hybrid" => Ok(Mode::Hybrid),
+        other => Err(format!(
+            "search-eval: mode must be lexical or hybrid, got {other}"
+        )),
+    }
+}
+
+fn enable_hybrid(paths: &Paths, wall: Rc<dyn WallClock>) -> Result<(Engine, String), String> {
+    if !cfg!(feature = "embed-ort") {
+        return Err(
+            "hybrid mode unavailable on this build (rebuild with --features embed-ort)".into(),
+        );
+    }
+
+    // Before any ORT / Gemma init: never phone home (George / no-network).
+    // SAFETY: single-threaded eval process; set before load_gemma / backfill.
+    unsafe {
+        env::set_var("ORT_DISABLE_TELEMETRY", "1");
+    }
+
+    let model = env::var_os("FATFISH_EVAL_MODEL")
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "hybrid mode needs FATFISH_EVAL_MODEL (on-disk model dir); never downloads".to_owned()
+        })?;
+    let runtime = env::var_os("FATFISH_EVAL_RUNTIME")
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "hybrid mode needs FATFISH_EVAL_RUNTIME (on-disk ORT library); never downloads"
+                .to_owned()
+        })?;
+
+    if !model.is_dir() {
+        return Err(format!(
+            "hybrid model missing or not a directory: {}",
+            model.display()
+        ));
+    }
+    if !runtime.is_file() {
+        return Err(format!(
+            "hybrid runtime library missing: {}",
+            runtime.display()
+        ));
+    }
+
+    let label = model_label(&model)?;
+    journal::install_model(&journal::model_dir(&paths.key), &model)
+        .map_err(|e| format!("install-model: {e}"))?;
+    journal::install_runtime(&journal::runtime_dir(&paths.key), &runtime)
+        .map_err(|e| format!("install-runtime: {e}"))?;
+
+    let n = Engine::backfill(paths, wall.clone(), Duration::ZERO)
+        .map_err(|e| format!("backfill: {}", e.code))?;
+    eprintln!("search-eval: hybrid backfill encoded {n} payloads");
+
+    let engine = Engine::open(paths, wall, Duration::ZERO).map_err(|e| e.code.to_owned())?;
+    attach_installed_model(engine.journal(), &paths.key);
+    Ok((engine, label))
+}
+
+fn model_label(source: &Path) -> Result<String, String> {
+    let onnx = source.join("onnx/model_quantized.onnx");
+    let bytes = fs::read(&onnx).map_err(|e| {
+        format!(
+            "hybrid model missing onnx/model_quantized.onnx at {}: {e}",
+            source.display()
+        )
+    })?;
+    let hash = hex(&Sha256::digest(&bytes));
+    Ok(format!("{MODEL_ID}+{}", &hash[..12.min(hash.len())]))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Exclusive temp dir for the eval journal. Never `remove_dir_all` a
