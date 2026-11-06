@@ -27,7 +27,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 root="$(pwd -P)"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fails=0
 bad() {

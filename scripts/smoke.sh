@@ -30,7 +30,7 @@ snapshot() {
 }
 before="$(snapshot)"
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/fatfish-smoke.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 tmp="$(cd "$tmp" && pwd -P)" # macOS: /var is a symlink to /private/var

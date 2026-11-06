@@ -78,7 +78,7 @@ if [ ! -x "$bin" ]; then
   exit 2
 fi
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/unshare-smoke.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 # Capture stdout+stderr+exit for CMD. Writes $1.out $1.err $1.ec

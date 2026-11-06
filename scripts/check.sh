@@ -8,6 +8,8 @@ if ! command -v rg >/dev/null 2>&1; then
   exit 2
 fi
 sh scripts/no-network.sh
+# macOS / BSD: refuse GNU-only shell idioms before fmt/clippy (lint-portable-sh).
+sh scripts/lint-portable-sh.sh
 # BRA-211: openssl-src must stay on OpenSSL 3.5 LTS (300.5.x). Offline lock check.
 sh scripts/check-openssl-lts.sh
 # install.sh / smoke.sh: parse + fake-toolchain cases, no build (BRA-235).

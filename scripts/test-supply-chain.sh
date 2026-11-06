@@ -7,7 +7,7 @@ set -eu
 cd "$(dirname "$0")/.."
 script="${1:-scripts/supply-chain.sh}"
 case "$script" in /*) ;; *) script="$PWD/$script" ;; esac
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-supply-chain.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 log="$tmp/log"
 fails=0
@@ -336,7 +336,10 @@ else
 fi
 # Drift: a lock on 300.6.x must fail (scratch file, not committed).
 cp "$PWD/Cargo.lock" "$tmp/openssl-drift.lock"
-sed -i 's/version = "300\.5\.[^"]*"/version = "300.6.1+3.6.3"/' "$tmp/openssl-drift.lock"
+# Portable edit: GNU in-place sed breaks BSD sed ("invalid command code").
+_sed_tmp="$(mktemp "${TMPDIR:-/tmp}/openssl-drift.XXXXXX")"
+sed 's/version = "300\.5\.[^"]*"/version = "300.6.1+3.6.3"/' "$tmp/openssl-drift.lock" >"$_sed_tmp"
+mv "$_sed_tmp" "$tmp/openssl-drift.lock"
 if sh "$openssl_lts" "$tmp/openssl-drift.lock" >"$tmp/out" 2>"$tmp/err"; then
   echo "FAIL openssl-lts-drift: non-3.5 lock was accepted" >&2
   fails=$((fails + 1))

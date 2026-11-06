@@ -94,7 +94,7 @@ tool='"\s*(?:[^"\s]*/)?(?:curl|wget|nc|ssh|scp)(?:\.exe)?(?:[\s"\\]|$)'
 # walk NAME RG-ARGS...: start rg over the Rust sources in the background,
 # output in $tmp/NAME, exit status in $tmp/NAME.status. The three walks and
 # the $allow checks run at the same time (BRA-225: guard wall time).
-tmp="$(mktemp -d)" || exit 2
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/no-network.XXXXXX")" || exit 2
 trap 'wait; rm -rf "$tmp"' EXIT
 walk() {
   name="$1"

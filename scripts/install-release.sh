@@ -27,7 +27,7 @@ fi
 base="${FATFISH_RELEASE_URL:-$base}"
 name="fatfish-$target"
 command -v curl >/dev/null 2>&1 || die "curl not found"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/install-release.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 echo "install: downloading $base/$name.tar.gz" >&2

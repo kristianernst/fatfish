@@ -8,7 +8,7 @@
 # Usage: PATH="<dir with fatfish>:$PATH" sh scripts/fatfish-smoke.sh
 set -eu
 feed="$(cd "$(dirname "$0")" && pwd)/feed-git.sh"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/fatfish-smoke.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export FATFISH_HOME="$tmp/home" LC_ALL=C
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1

@@ -22,7 +22,7 @@ mkdir -p target/sqlcipher-test
   echo "BLOCKED: SQLCipher source checksum mismatch" >&2
   exit 2
 }
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/vendor-sqlcipher.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 tar xzf "$tarball" -C "$work"
 source=$work/sqlcipher-$version

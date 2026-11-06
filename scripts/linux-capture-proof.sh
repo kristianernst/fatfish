@@ -32,7 +32,7 @@ if [ "${FATFISH_PROOF_NS:-}" != 1 ]; then
     PATH="$PATH" HOME="$HOME" sh "$0" "$@"
 fi
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/linux-capture-proof.XXXXXX")"
 pids=""
 cleanup() {
   for pid in $pids; do
@@ -415,6 +415,10 @@ fi
 
 (
   cd "$golden"
-  sha256sum -c --quiet SHA256SUMS
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c --quiet SHA256SUMS
+  else
+    shasum -a 256 -c --quiet SHA256SUMS
+  fi
 )
 echo "linux-capture-proof: ok"

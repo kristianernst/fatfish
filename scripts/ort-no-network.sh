@@ -51,7 +51,7 @@ for tool in cc pgrep; do
   fi
 done
 
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ort-no-network.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 # The shim is built here, from the repo source, every run.

@@ -10,8 +10,14 @@ if [ $# -ne 1 ]; then
 fi
 dest=$1
 mkdir -p "$dest"
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/vendor-ort.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+# macOS has shasum; Linux has sha256sum.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256_check() { sha256sum -c -; }
+else
+    sha256_check() { shasum -a 256 -c -; }
+fi
 
 fetch() {
     name=$1
@@ -21,10 +27,10 @@ fetch() {
     out=$5
     outpin=$6
     curl -fsSL -o "$tmp/$name.tgz" "$url"
-    echo "$pin  $tmp/$name.tgz" | sha256sum -c -
+    echo "$pin  $tmp/$name.tgz" | sha256_check
     tar -xzf "$tmp/$name.tgz" -C "$tmp"
     cp -L "$tmp/$inner" "$dest/$out"
-    echo "$outpin  $dest/$out" | sha256sum -c -
+    echo "$outpin  $dest/$out" | sha256_check
 }
 
 fetch linux \

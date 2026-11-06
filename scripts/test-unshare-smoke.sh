@@ -62,7 +62,7 @@ classify reject '::1111' 'connect(5, {sa_family=AF_INET6, sin6_port=htons(9), si
 classify reject 'fe80::1' 'connect(5, {sa_family=AF_INET6, sin6_port=htons(9), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "fe80::1", &sin6_addr), sin6_scope_id=if_nametoindex("enp0s3")}, 28) = -1 ETIMEDOUT (Connection timed out)'
 classify reject '2606:4700:4700::1111' 'connect(5, {sa_family=AF_INET6, sin6_port=htons(9), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:4700:4700::1111", &sin6_addr), sin6_scope_id=0}, 28) = -1 ENETUNREACH (Network is unreachable)'
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-unshare-smoke.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 # 2. Non-Linux: fake uname → skip exit 0.

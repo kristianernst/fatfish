@@ -25,10 +25,10 @@ case "$(uname -s)" in
     ;;
 esac
 
-log=$(mktemp)
+log=$(mktemp "${TMPDIR:-/tmp}/linux-fake-lane.XXXXXX")
 trap 'rm -f "$log"' EXIT
 run() {
-  tmp=$(mktemp)
+  tmp=$(mktemp "${TMPDIR:-/tmp}/linux-fake-lane.XXXXXX")
   set +e
   "$@" >"$tmp" 2>&1
   status=$?
