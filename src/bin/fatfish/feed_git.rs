@@ -76,10 +76,17 @@ const HOOK_NAMES: &[&str] = &[
 ];
 
 // `--git-common-dir`, not `--git-path hooks`: the latter resolves to the global dir.
-// The repo's hook is skipped when it is this forwarder: the same file, a file in
-// this dir (`.git/hooks` symlinked here), or a hook already on the forward chain
-// (a copied forwarder). FATFISH_HOOK_FORWARDED holds that chain, by real path,
-// so a commit in another repo from inside a hook still forwards.
+// The repo's hook is skipped when it is this forwarder: the same file or a file in
+// this dir (`.git/hooks` symlinked here). FATFISH_HOOK_FORWARDED holds the chain of
+// fatfish forwarders (files with the marker) forwarded to, by real path. A forwarder
+// that finds itself on it was reached through another (a copied forwarder) and stops
+// there. Any other repo hook is never put on the chain and always runs: it is often
+// one user script shared by many repos, and a commit made in another repo from
+// inside it must meet that repo's hooks.
+// The chain is `:`-separated, so a hook path containing `:` can match a longer
+// entry by mistake; the only effect is that a forwarder at such a path stops early.
+// With `here` empty (no real path), the dir and chain checks are skipped: an empty
+// `here` would match every hook as "in this dir".
 const REPO_HOOK: &str = r#"own=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks/$(basename "$0")
 real() {
   if command -v realpath >/dev/null 2>&1; then
@@ -92,16 +99,18 @@ real() {
 here=$(real "$0")
 there=$(real "$own")
 nested=
-case ":${FATFISH_HOOK_FORWARDED:-}:" in
-  *":$here:"*) nested=1 ;;
-esac
 case "$there" in
-  ""|"$here"|"${here%/*}"/*) own= ;;
+  ""|"$here") own= ;;
 esac
-case ":${FATFISH_HOOK_FORWARDED:-}:" in
-  *":$there:"*) own= ;;
-esac
-if [ -n "$own" ]; then
+if [ -n "$here" ]; then
+  case ":${FATFISH_HOOK_FORWARDED:-}:" in
+    *":$here:"*) nested=1 ;;
+  esac
+  case "$there" in
+    "${here%/*}"/*) own= ;;
+  esac
+fi
+if [ -n "$own" ] && grep -q @MARKER@ "$there" 2>/dev/null; then
   FATFISH_HOOK_FORWARDED=${FATFISH_HOOK_FORWARDED:-}:$there
   export FATFISH_HOOK_FORWARDED
 fi
@@ -253,7 +262,10 @@ fn hook_script(chained: bool) -> String {
 }
 
 fn global_hook_script(name: &str) -> String {
-    let mut script = format!("#!/bin/sh\n# {MARKER}\n{REPO_HOOK}");
+    let mut script = format!(
+        "#!/bin/sh\n# {MARKER}\n{}",
+        REPO_HOOK.replace("@MARKER@", MARKER)
+    );
     if name != "post-commit" {
         script.push_str("[ -x \"$own\" ] && exec \"$own\" \"$@\"\nexit 0\n");
         return script;
@@ -663,14 +675,16 @@ impl Cli {
     fn consent_warning(&self) -> Option<&'static str> {
         let paths = self.paths.as_ref().expect("feed-git paths");
         let clock = Rc::new(MonotonicClock::default());
-        let state = match Reader::open(paths, clock, Duration::ZERO).and_then(|r| r.status()) {
-            Ok(health) => health
-                .sources
-                .iter()
-                .find(|s| s.feeder == Feeder::Git)
-                .map(|s| s.state),
-            Err(_) => None,
+        let Ok(health) = Reader::open(paths, clock, Duration::ZERO).and_then(|r| r.status()) else {
+            return Some(
+                "Git capture is unknown: the journal is unreadable, so the hook may store nothing. Check with: fatfish status",
+            );
         };
+        let state = health
+            .sources
+            .iter()
+            .find(|s| s.feeder == Feeder::Git)
+            .map(|s| s.state);
         match state {
             None | Some(State::Off) => Some(
                 "Git is off, so the hook stores nothing yet. To store commits: fatfish source enable git",

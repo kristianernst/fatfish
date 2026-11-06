@@ -1285,11 +1285,51 @@ fn feed_git_global_hook_does_not_loop_on_itself_and_keeps_exit_codes() {
     }
     fs::write(copy.join("b.txt"), "synthetic\n").unwrap();
     assert_eq!(git(&copy, &["add", "b.txt"]), Some(0));
-    assert_eq!(commit(&copy, "Copied forwarder commit"), Some(0));
+    // A `fatfish` first on PATH counts the feeds the hooks start: the journal dedupes
+    // on sha, so only the count shows a forwarder reached through the copy feeding too.
+    let counter = dir.0.join("counting-bin");
+    fs::create_dir(&counter).unwrap();
+    let feeds = dir.0.join("feeds.log");
+    let wrapper = counter.join("fatfish");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = feed-git ] && echo feed >> '{}'\nexec '{}' \"$@\"\n",
+            feeds.display(),
+            env!("CARGO_BIN_EXE_fatfish")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut counted = cmd(
+        "git",
+        &copy,
+        &[
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "Copied forwarder commit",
+        ],
+    );
+    let bin = Path::new(env!("CARGO_BIN_EXE_fatfish")).parent().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    counted.env(
+        "PATH",
+        format!("{}:{}:{path}", counter.display(), bin.display()),
+    );
+    let status = within(counted, limit).expect("copied forwarder commit hung");
+    assert_eq!(status.code(), Some(0));
     assert!(
         poll(|| fed("Copied forwarder commit")),
         "copied commit never fed"
     );
+    std::thread::sleep(Duration::from_millis(300));
+    let started = fs::read_to_string(&feeds).unwrap_or_default();
+    assert_eq!(started.lines().count(), 1, "feeds started: {started:?}");
 
     // The repo's own hooks keep their exit codes: pre-commit and commit-msg block,
     // a failing post-commit does not undo the commit.
@@ -1319,15 +1359,94 @@ fn feed_git_global_hook_does_not_loop_on_itself_and_keeps_exit_codes() {
         poll(|| fed("Kept despite post-commit")),
         "own commit never fed"
     );
+}
 
-    // A forwarder reached through a copied one feeds the commit once, not twice.
-    let recent = cmd("fatfish", &dir.0, &["recent", "--feeder", "git", "--json"])
+/// One user script symlinked in as every hook of two repos (a common dotfiles setup).
+/// A's post-commit commits in B; B's pre-commit, the same script, still runs and its
+/// exit 1 still blocks that commit, as it does without the global hook.
+#[test]
+fn feed_git_global_hook_runs_a_shared_hook_again_in_a_nested_commit() {
+    let dir = Dir::new("hook-shared");
+    let config = dir.0.join("gitconfig");
+    fs::write(&config, "").unwrap();
+    let log = dir.0.join("shared.log");
+    let cmd = |program: &str, cwd: &Path, args: &[&str]| {
+        let mut command = dir.command(program, cwd);
+        command
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("SHARED_LOG", &log)
+            .env_remove("FATFISH_HOOK_FORWARDED")
+            .args(args);
+        command
+    };
+    dir.start();
+    let out = cmd(
+        "fatfish",
+        &dir.0,
+        &["feed-git", "hook", "install", "--global"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let shared = dir.0.join("dotfiles-hook");
+    fs::write(
+        &shared,
+        r#"#!/bin/sh
+case "$(basename "$0")" in
+  pre-commit)
+    echo "pre-commit $(basename "$PWD")" >> "$SHARED_LOG"
+    [ -f BLOCK ] && exit 1 ;;
+  post-commit)
+    if [ -n "${NESTED_INTO:-}" ]; then
+      (cd "$NESTED_INTO" && NESTED_INTO= git -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -q --allow-empty -m nested)
+      echo "nested exit $?" >> "$SHARED_LOG"
+    fi ;;
+esac
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    let init = |name: &str| {
+        let r = dir.0.join(name);
+        fs::create_dir(&r).unwrap();
+        assert!(cmd("git", &r, &["init", "-q"]).status().unwrap().success());
+        for hook in ["pre-commit", "post-commit"] {
+            std::os::unix::fs::symlink(&shared, r.join(".git/hooks").join(hook)).unwrap();
+        }
+        r
+    };
+    let a = init("repo-a");
+    let b = init("repo-b");
+    fs::write(b.join("BLOCK"), "").unwrap();
+
+    let mut commit = cmd(
+        "git",
+        &a,
+        &[
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Shared hook commit",
+        ],
+    );
+    commit.env("NESTED_INTO", &b);
+    let status = within(commit, Duration::from_secs(10)).expect("nested commit hung");
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "pre-commit repo-a\npre-commit repo-b\nnested exit 1\n"
+    );
+    let b_commits = cmd("git", &b, &["rev-list", "--count", "--all"])
         .output()
         .unwrap();
-    let copies = String::from_utf8_lossy(&recent.stdout)
-        .matches("Copied forwarder commit")
-        .count();
-    assert_eq!(copies, 1, "{recent:?}");
+    assert_eq!(stdout_text(&b_commits).trim(), "0", "{b_commits:?}");
 }
 
 #[test]
@@ -1376,5 +1495,27 @@ fn feed_git_global_install_warns_while_git_is_off_and_status_shows_it() {
     assert!(
         !stdout_text(&status).contains("global_git_hook"),
         "{status:?}"
+    );
+}
+
+/// Install while the journal can't be read (here: never initialized) says the git
+/// state is unknown rather than claiming git is off.
+#[test]
+fn feed_git_global_install_says_unknown_when_the_journal_is_unreadable() {
+    let dir = Dir::new("hook-consent-unknown");
+    let config = dir.0.join("gitconfig");
+    fs::write(&config, "").unwrap();
+    let out = dir
+        .command("fatfish", &dir.0)
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .args(["feed-git", "hook", "install", "--global"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout_text(&out), "installed\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Git capture is unknown: the journal is unreadable, so the hook may store nothing. Check with: fatfish status\n"
     );
 }
