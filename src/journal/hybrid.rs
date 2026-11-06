@@ -19,6 +19,28 @@ use super::*;
 
 pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
 
+/// ONNX Runtime 1.31 has its own telemetry: at startup it writes a device id
+/// and a ProcessInfo event (with this program's path) to
+/// `~/.cache/Microsoft/DeveloperTools/.onnxruntime` and later tries to upload
+/// them to Microsoft. `with_telemetry(false)` does not stop that; this
+/// variable, set before the runtime starts, does (FAT-5). The `fatfish`
+/// binary sets it first thing in `main`, and on the `embed --backfill` child.
+pub const RUNTIME_TELEMETRY_OFF: (&str, &str) = ("ORT_DISABLE_TELEMETRY", "1");
+
+/// Ok only when `value`, the current `ORT_DISABLE_TELEMETRY`, turns ONNX
+/// Runtime telemetry off. The runtime is never loaded otherwise, so a caller
+/// that forgot to set it gets bm25 only, not telemetry.
+pub fn runtime_telemetry_off(value: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    let (name, off) = RUNTIME_TELEMETRY_OFF;
+    if value.is_some_and(|value| value == off) {
+        Ok(())
+    } else {
+        Err(format!(
+            "onnx runtime telemetry is not off: set {name}={off} before fatfish starts"
+        ))
+    }
+}
+
 /// ONNX Runtime 1.31.0. 1.22 rejects EmbeddingGemma's GatherBlockQuantized.
 /// Not stored in the repo.
 pub const RUNTIME_PINS: &[(&str, &str)] = &[

@@ -235,9 +235,12 @@ sets git's global core.hooksPath to fatfish's
 hooks, which run each repo's own hooks first.
 A repo's first commit stores its last 30 days.
 A repo that sets its own core.hooksPath is
-skipped. A global core.hooksPath that is not
-fatfish's is left in place. uninstall --global
-unsets it.
+skipped, and so is a repo hook that is
+fatfish's own (a copy, or .git/hooks linked to
+fatfish's hooks). A global core.hooksPath that
+is not fatfish's is left in place. Install
+warns while git is off. status shows the hook.
+uninstall --global unsets it.
 
 Options
   --chain   With hook install, keep the existing

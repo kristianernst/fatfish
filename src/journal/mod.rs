@@ -14,9 +14,9 @@ mod tests;
 mod write;
 
 pub use hybrid::{
-    Encoder, FakeEncoder, FnEncoder, MODEL_ID, attach_installed_model, backfill,
-    backfill_installed, embedding_runtime, install_model, install_runtime, model_dir,
-    model_installed, runtime_dir, runtime_file,
+    Encoder, FakeEncoder, FnEncoder, MODEL_ID, RUNTIME_TELEMETRY_OFF, attach_installed_model,
+    backfill, backfill_installed, embedding_runtime, install_model, install_runtime, model_dir,
+    model_installed, runtime_dir, runtime_file, runtime_telemetry_off,
 };
 pub use model::{
     Acceptance, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload, Record,

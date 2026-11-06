@@ -95,3 +95,12 @@ Status: proposal, conditionally signed off (George), 2026-10-13. Scope: journal 
 | Vector index | Rust brute-force over the BLOB table. `sqlite-vec` (MIT/Apache) only if the corpus outgrows ~100k rows. It would have to be compiled into our pinned SQLCipher build, which is extra audit surface. |
 | Fusion, chunking, eval | Write ourselves, porting QMD's RRF/bonus/blend constants and its bench-fixture idea (MIT). |
 | Reranker (phase 2) | Qwen3-Reranker-0.6B, Q8 GGUF ~640 MB via llama.cpp. License: Apache 2.0, from the front-matter `license: apache-2.0` at https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/blob/main/README.md. The official repo has no LICENSE file, so we must ship the Apache-2.0 text ourselves. |
+
+## ONNX Runtime telemetry (FAT-5)
+
+ONNX Runtime 1.31 on Linux and macOS ships Microsoft's 1DS telemetry. At startup it writes a device id and a ProcessInfo event to `~/.cache/Microsoft/DeveloperTools/.onnxruntime/` (`deviceid`, `onnxruntime.db`), and about 11 s later starts trying to upload to `https://mobile.events.data.microsoft.com/OneCollector/1.0/`. `ort`'s `with_telemetry(false)` calls `DisableTelemetryEvents` on the environment, which does not stop it. The `ORT_DISABLE_TELEMETRY=1` environment variable does, if it is set before the runtime starts; `ort` has no other API or environment option for it.
+
+- The `fatfish` binary sets it as the first statement of `main`, while the process has one thread, so `set_var` cannot race a reader. The detached `embed --backfill` child also gets it on its `Command`.
+- `gemma::init_runtime` refuses to open the library unless it is set, so any other caller gets bm25 only, not telemetry. `with_telemetry(false)` stays.
+- `scripts/ort-no-network.sh` (run by `scripts/check.sh` when the model and runtime are present, see the script for `FATFISH_MODEL_DIR` and `FATFISH_ORT_LIB`) runs init, `embed --backfill`, the background child and search under `unshare -rn` with an `LD_PRELOAD` shim (`scripts/netshim/netshim.c`) and the variable removed, and fails on any socket, connect or name lookup, or if the telemetry queue appears.
+

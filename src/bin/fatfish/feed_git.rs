@@ -15,8 +15,9 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
-use fatfish_spikes::engine::Engine;
+use fatfish_spikes::engine::{Engine, Paths, Reader, Reads, State};
 use fatfish_spikes::policy::clock::MonotonicClock;
+use fatfish_spikes::policy::ids::Feeder;
 
 use super::{Cli, Error, Fail};
 
@@ -75,7 +76,44 @@ const HOOK_NAMES: &[&str] = &[
 ];
 
 // `--git-common-dir`, not `--git-path hooks`: the latter resolves to the global dir.
+// The repo's hook is skipped when it is this forwarder: the same file or a file in
+// this dir (`.git/hooks` symlinked here). FATFISH_HOOK_FORWARDED holds the chain of
+// fatfish forwarders (files with the marker) forwarded to, by real path. A forwarder
+// that finds itself on it was reached through another (a copied forwarder) and stops
+// there. Any other repo hook is never put on the chain and always runs: it is often
+// one user script shared by many repos, and a commit made in another repo from
+// inside it must meet that repo's hooks.
+// The chain is `:`-separated, so a hook path containing `:` can match a longer
+// entry by mistake; the only effect is that a forwarder at such a path stops early.
+// With `here` empty (no real path), the dir and chain checks are skipped: an empty
+// `here` would match every hook as "in this dir".
 const REPO_HOOK: &str = r#"own=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks/$(basename "$0")
+real() {
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$1" 2>/dev/null
+  else
+    real_dir=$(cd -P "$(dirname "$1")" 2>/dev/null && pwd -P) &&
+      printf '%s/%s\n' "$real_dir" "$(basename "$1")"
+  fi
+}
+here=$(real "$0")
+there=$(real "$own")
+nested=
+case "$there" in
+  ""|"$here") own= ;;
+esac
+if [ -n "$here" ]; then
+  case ":${FATFISH_HOOK_FORWARDED:-}:" in
+    *":$here:"*) nested=1 ;;
+  esac
+  case "$there" in
+    "${here%/*}"/*) own= ;;
+  esac
+fi
+if [ -n "$own" ] && grep -q @MARKER@ "$there" 2>/dev/null; then
+  FATFISH_HOOK_FORWARDED=${FATFISH_HOOK_FORWARDED:-}:$there
+  export FATFISH_HOOK_FORWARDED
+fi
 "#;
 
 struct GitOut {
@@ -224,13 +262,18 @@ fn hook_script(chained: bool) -> String {
 }
 
 fn global_hook_script(name: &str) -> String {
-    let mut script = format!("#!/bin/sh\n# {MARKER}\n{REPO_HOOK}");
+    let mut script = format!(
+        "#!/bin/sh\n# {MARKER}\n{}",
+        REPO_HOOK.replace("@MARKER@", MARKER)
+    );
     if name != "post-commit" {
         script.push_str("[ -x \"$own\" ] && exec \"$own\" \"$@\"\nexit 0\n");
         return script;
     }
+    // A forwarder reached through another one leaves the feed to the first.
     script.push_str(
-        "trap '' HUP\nstatus=0\nif [ -x \"$own\" ]; then\n  \"$own\" \"$@\" || status=$?\nfi\n",
+        "trap '' HUP\nstatus=0\nif [ -x \"$own\" ]; then\n  \"$own\" \"$@\" || status=$?\nfi\n\
+         [ -n \"$nested\" ] && exit \"$status\"\n",
     );
     script.push_str(HOOK_TAIL);
     script
@@ -626,7 +669,35 @@ impl Cli {
             return Ok(set.code);
         }
         super::say("installed")?;
+        if let Some(warning) = self.consent_warning() {
+            eprintln!("{warning}");
+        }
         Ok(0)
+    }
+
+    /// The hook stores nothing while git is off or paused; say so at install.
+    fn consent_warning(&self) -> Option<&'static str> {
+        let paths = self.paths.as_ref().expect("feed-git paths");
+        let clock = Rc::new(MonotonicClock::default());
+        let Ok(health) = Reader::open(paths, clock, Duration::ZERO).and_then(|r| r.status()) else {
+            return Some(
+                "Git capture is unknown: the journal is unreadable, so the hook may store nothing. Check with: fatfish status",
+            );
+        };
+        let state = health
+            .sources
+            .iter()
+            .find(|s| s.feeder == Feeder::Git)
+            .map(|s| s.state);
+        match state {
+            None | Some(State::Off) => Some(
+                "Git is off, so the hook stores nothing yet. To store commits: fatfish source enable git",
+            ),
+            Some(State::Paused) => Some(
+                "Git is paused, so the hook stores nothing yet. To store commits: fatfish source resume git",
+            ),
+            Some(_) => None,
+        }
     }
 
     fn global_uninstall(&self) -> Result<u8, Fail> {
@@ -663,6 +734,17 @@ impl Cli {
         super::say(word)?;
         Ok(0)
     }
+}
+
+/// True while git's global `core.hooksPath` is fatfish's hooks dir.
+pub(super) fn global_hook_installed(paths: &Paths) -> bool {
+    // Quiet: status runs this on every call, and git may be missing.
+    let out = Command::new("git")
+        .args(["config", "--global", "--get", "core.hooksPath"])
+        .stderr(std::process::Stdio::null())
+        .output();
+    let dir = paths.journal.with_file_name("git-hooks");
+    matches!(out, Ok(out) if out.status.success() && Path::new(&text_line(&out.stdout)) == dir)
 }
 
 fn gap_error(error: &Error) {
