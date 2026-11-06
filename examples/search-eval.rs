@@ -105,13 +105,13 @@ fn run() -> Result<(), String> {
     ingest_corpus(&mut engine, &clock, &corpus, &times)?;
     set_clock(&clock, NOW)?;
 
-    let model_label = match mode {
-        Mode::Lexical => "none".to_owned(),
+    let (model_label, backfill_n) = match mode {
+        Mode::Lexical => ("none".to_owned(), None),
         Mode::Hybrid => {
             drop(engine);
-            let (next, label) = enable_hybrid(&paths, wall.clone())?;
+            let (next, label, n) = enable_hybrid(&paths, wall.clone())?;
             engine = next;
-            label
+            (label, Some(n))
         }
     };
 
@@ -124,12 +124,18 @@ fn run() -> Result<(), String> {
     let mut no_answer_empty = 0usize;
     let mut no_answer_clean = 0usize;
     let mut no_answer_n = 0usize;
+    let mut dump: Vec<String> = Vec::new();
 
     let mode_name = match mode {
         Mode::Lexical => "lexical",
         Mode::Hybrid => "hybrid",
     };
-    println!("search-eval {EVAL_VERSION} mode={mode_name} model={model_label}");
+    match backfill_n {
+        Some(n) => {
+            println!("search-eval {EVAL_VERSION} mode={mode_name} model={model_label} backfill={n}")
+        }
+        None => println!("search-eval {EVAL_VERSION} mode={mode_name} model={model_label}"),
+    }
     println!(
         "search-eval: corpus={} queries={} now={NOW} limit={LIMIT}",
         corpus.lines().filter(|l| !l.is_empty()).count(),
@@ -144,6 +150,16 @@ fn run() -> Result<(), String> {
             .iter()
             .filter_map(|h| h.reference.as_deref().map(str::to_owned))
             .collect();
+        dump.push(
+            serde_json::json!({
+                "id": case.id,
+                "type": case.case_type,
+                "query": case.query,
+                "expected": case.expected,
+                "got": ranked,
+            })
+            .to_string(),
+        );
         if case.case_type == "no-answer" {
             no_answer_n += 1;
             if ranked.is_empty() {
@@ -157,6 +173,15 @@ fn run() -> Result<(), String> {
         let got = score(&case.expected, &ranked);
         overall.add(&got);
         by_type.entry(case.case_type.clone()).or_default().add(&got);
+    }
+
+    if let Some(path) = env::var_os("FATFISH_EVAL_DUMP") {
+        fs::write(&path, dump.join("\n") + "\n")
+            .map_err(|e| format!("dump {}: {e}", PathBuf::from(&path).display()))?;
+        eprintln!(
+            "search-eval: wrote per-query dump to {}",
+            PathBuf::from(path).display()
+        );
     }
 
     println!();
@@ -229,7 +254,7 @@ fn parse_mode_value(value: &str) -> Result<Mode, String> {
     }
 }
 
-fn enable_hybrid(paths: &Paths, wall: Rc<dyn WallClock>) -> Result<(Engine, String), String> {
+fn enable_hybrid(paths: &Paths, wall: Rc<dyn WallClock>) -> Result<(Engine, String, u64), String> {
     if !cfg!(feature = "embed-ort") {
         return Err(
             "hybrid mode unavailable on this build (rebuild with --features embed-ort)".into(),
@@ -279,7 +304,7 @@ fn enable_hybrid(paths: &Paths, wall: Rc<dyn WallClock>) -> Result<(Engine, Stri
 
     let engine = Engine::open(paths, wall, Duration::ZERO).map_err(|e| e.code.to_owned())?;
     attach_installed_model(engine.journal(), &paths.key);
-    Ok((engine, label))
+    Ok((engine, label, n))
 }
 
 fn model_label(source: &Path) -> Result<String, String> {

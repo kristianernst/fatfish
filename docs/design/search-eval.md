@@ -55,11 +55,14 @@ lines carry `captured` on the ingest JSON itself.
 ## Report header
 
 ```
-search-eval v1 mode=<lexical|hybrid> model=<name+hash|none>
+search-eval v1 mode=lexical model=none
+search-eval v1 mode=hybrid model=<MODEL_ID>+<12-hex of onnx> backfill=<n>
 ```
 
 Eval version stays **v1** while corpus and labels are unchanged. Lexical
-prints `model=none`. Hybrid prints `model=<MODEL_ID>+<12-hex of onnx>`.
+prints `model=none`. Hybrid adds `backfill=<n>` (payloads encoded by
+`Engine::backfill`; Ryan saw 36 of 38). Optional `FATFISH_EVAL_DUMP=path`
+writes per-query JSONL (`id`, `type`, `query`, `expected`, `got`).
 
 ## Fixtures
 
