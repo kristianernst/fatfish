@@ -80,7 +80,9 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
 /// The status line, fields in the contract's order (serde_json's maps sort
 /// their keys). `upgrade_marker_stuck` is added only when the marker is
 /// stuck, so the goldens stand.
-pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
+/// `global_git_hook` is added only while `feed-git hook install --global` is in
+/// place, for the same reason.
+pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, global_hook: bool) -> String {
     let at = |at: Option<&str>| json!(at.and_then(|at| iso(at, offset))).to_string();
     let null = || "null".to_owned();
     let (continuity, since, gap) = match &health.continuity {
@@ -139,7 +141,32 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
     if health.upgrade_marker.is_some() {
         fields.push(("upgrade_marker_stuck", "true".to_owned()));
     }
+    if global_hook {
+        fields.push(("global_git_hook", json!("installed").to_string()));
+    }
     object(&fields)
+}
+
+/// The rows for git's global hook, shown only while it is installed. The
+/// detail says when git is off or paused, because then the hook stores nothing.
+pub fn global_hook(health: &Health) -> Vec<String> {
+    let git = health.sources.iter().find(|s| s.feeder == Feeder::Git);
+    let detail = match git.map(|s| s.state) {
+        None | Some(State::Off) => {
+            "Git is off, so commits are not stored. fatfish source enable git"
+        }
+        Some(State::Paused) => {
+            "Git is paused, so commits are not stored. fatfish source resume git"
+        }
+        Some(_) => "Every repo. To remove: fatfish feed-git hook uninstall --global",
+    };
+    let mut lines = vec![String::new()];
+    lines.extend(row(
+        "Global git hook",
+        Some(("Installed", None)),
+        Some(detail),
+    ));
+    lines
 }
 
 /// A JSON object from names and already-encoded values, in this order.
@@ -367,7 +394,7 @@ mod tests {
         ];
         for (health, text, json_line, code) in cases {
             assert_eq!(page(&health), text);
-            assert_eq!(json(&health, &cest) + "\n", json_line);
+            assert_eq!(json(&health, &cest, false) + "\n", json_line);
             assert_eq!(exit(&health), code);
             assert!(page(&health).lines().all(|l| l.len() <= WIDTH));
         }
@@ -387,7 +414,7 @@ mod tests {
         );
         assert!(idle.contains(&row), "{idle}");
         assert!(idle.contains("\n  1 repo\n"), "{idle}");
-        let line = json(&h, &cest);
+        let line = json(&h, &cest, false);
         assert!(line.contains(r#""state":"idle","detail":"This machine","last_event_at":"2026-10-07T14:02:00+02:00""#), "{line}");
         // A gap that opened yesterday, local time.
         let mut g = gap(Some(Feeder::Git));
@@ -407,7 +434,7 @@ mod tests {
             gap.reason = "timeout".into();
         }
         assert!(text(&g, &cest, None).contains(&"  Gap since Oct 7 22:15".to_owned()));
-        assert!(json(&g, &cest).contains(r#""feeder":"git","reason":"timeout""#));
+        assert!(json(&g, &cest, false).contains(r#""feeder":"git","reason":"timeout""#));
         assert_eq!(
             gap_context_line(&g, &cest),
             "Gap since Oct 7 22:15. Some history may be missing."
@@ -450,7 +477,7 @@ mod tests {
     #[test]
     fn a_stuck_marker_is_surfaced() {
         for (mut h, at) in [(healthy(), 5), (empty(), 4)] {
-            assert!(!json(&h, &cest).contains("upgrade_marker_stuck"));
+            assert!(!json(&h, &cest, false).contains("upgrade_marker_stuck"));
             h.upgrade_marker = Some("/var/fatfish/agents/journal.upgrade-pending".into());
             let lines = text(&h, &cest, None);
             assert_eq!(
@@ -460,7 +487,7 @@ mod tests {
                     "  /var/fatfish/agents/journal.upgrade-pending is left from an unfinished upgrade. Remove it so the pre-upgrade copy can expire."
                 ]
             );
-            assert!(json(&h, &cest).ends_with(r#"],"upgrade_marker_stuck":true}"#));
+            assert!(json(&h, &cest, false).ends_with(r#"],"upgrade_marker_stuck":true}"#));
             assert_eq!(exit(&h), 0);
         }
     }
@@ -489,7 +516,7 @@ mod tests {
         assert!(off_page.contains(&row), "{off_page}");
         assert!(!off_page.contains("Capture is off until you connect a source"));
         assert_eq!(exit(&off), 0);
-        let line = json(&off, &cest);
+        let line = json(&off, &cest, false);
         assert!(line.starts_with(r#"{"v":1,"#), "{line}");
         assert!(line.contains(r#""capture_enabled":false"#), "{line}");
         assert!(
@@ -519,7 +546,7 @@ mod tests {
         assert!(!paused_page.contains("Off"));
         assert!(!paused_page.contains("Capture is off until you connect a source"));
         assert_eq!(exit(&paused), 0);
-        let line = json(&paused, &cest);
+        let line = json(&paused, &cest, false);
         assert!(
             line.contains(r#""state":"paused","detail":"1 repo""#),
             "{line}"
@@ -551,8 +578,8 @@ mod tests {
             "Sources were turned off by the consent upgrade. Run fatfish source enable git\n"
         ));
         assert!(!page.contains("Capture is off until you connect a source"));
-        assert!(json(&upgraded, &cest).contains(r#""capture_enabled":false"#));
-        assert!(!json(&upgraded, &cest).contains("consent upgrade"));
+        assert!(json(&upgraded, &cest, false).contains(r#""capture_enabled":false"#));
+        assert!(!json(&upgraded, &cest, false).contains("consent upgrade"));
     }
 
     #[test]
@@ -563,5 +590,34 @@ mod tests {
         assert!(lit[0].starts_with("Notes") && lit[0].ends_with("\x1b[38;5;150mLive\x1b[0m"));
         let lines = text(&healthy(), &cest, Some("L"));
         assert!(lines.contains(&format!("Journal{}LHealthy\x1b[0m", " ".repeat(50))));
+    }
+
+    #[test]
+    fn global_hook_shows_only_while_installed_and_says_when_git_is_off() {
+        let live = healthy();
+        let line = json(&live, &cest, true);
+        assert!(
+            line.ends_with(r#"],"global_git_hook":"installed"}"#),
+            "{line}"
+        );
+        assert!(!json(&live, &cest, false).contains("global_git_hook"));
+        let rows = global_hook(&live);
+        assert_eq!(rows[0], "");
+        assert_eq!(
+            rows[1],
+            format!("Global git hook{}Installed", " ".repeat(40))
+        );
+        assert_eq!(
+            rows[2],
+            "  Every repo. To remove: fatfish feed-git hook uninstall --global"
+        );
+        let off = health("2026-10-08T13:00:00Z", Continuity::FirstRun, Vec::new());
+        assert_eq!(
+            global_hook(&off)[2],
+            "  Git is off, so commits are not stored. fatfish source enable git"
+        );
+        let mut paused = healthy();
+        paused.sources[0].state = State::Paused;
+        assert!(global_hook(&paused)[2].starts_with("  Git is paused"));
     }
 }
