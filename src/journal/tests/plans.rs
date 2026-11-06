@@ -260,8 +260,8 @@ fn search_join_order_holds_whatever_the_statistics() {
 }
 
 /// The workspace's observations drive; expiry is a keyed lookup and the feeder filter's
-/// json_each is the only other loop. Unset `since` walks commit order. A set `since` ranges
-/// the wall index and sorts that window.
+/// json_each is the only other loop. Both unset and set `since` walk the wall index
+/// (BRA-241 captured-time order).
 fn assert_recent_plan(journal: &Journal, since: Option<&str>, feeders: &str) {
     let sql = journal.recent_sql(since).unwrap();
     let params = [
@@ -289,28 +289,15 @@ fn assert_recent_plan(journal: &Journal, since: Option<&str>, feeders: &str) {
         "{all:?}"
     );
     let details = details(journal, sql, &params);
-    if since.is_none() {
-        assert!(
-            details
-                .iter()
-                .any(|d| d.contains("USING INDEX observations_by_workspace_sequence")),
-            "{details:?}"
-        );
-        assert!(
-            details.iter().all(|d| !d.contains("TEMP B-TREE")),
-            "{details:?}"
-        );
-    } else {
-        assert!(
-            detail.contains("USING INDEX observations_by_scope_time")
-                && detail.contains("wall_start_utc"),
-            "{details:?}"
-        );
-        assert!(
-            details.iter().any(|d| d.contains("TEMP B-TREE")),
-            "{details:?}"
-        );
-    }
+    assert!(
+        detail.contains("USING INDEX observations_by_scope_time")
+            && detail.contains("wall_start_utc"),
+        "{details:?}"
+    );
+    assert!(
+        details.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "{details:?}"
+    );
 }
 
 #[test]

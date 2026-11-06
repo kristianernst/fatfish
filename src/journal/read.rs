@@ -54,8 +54,8 @@ impl Journal {
         self.recent(workspace, &Filter::default(), limit)
     }
 
-    /// Format 4 and 5 with no `since` walk commit order. A set `since` ranges by wall time.
-    /// Formats 2 and 3 have no sequence index; reads do not migrate.
+    /// Format 4 and 5 walk captured time (`wall_start_utc`), newest first (BRA-241).
+    /// Formats 2 and 3 have no wall index; reads do not migrate.
     pub(super) fn recent_sql(&self, since: Option<&str>) -> Result<&'static str, String> {
         let indexed = indexed_store(&self.db.scalar(
             "SELECT value FROM schema_meta WHERE key='schema_version'",
@@ -633,42 +633,37 @@ macro_rules! filter {
     };
 }
 
-// Format 4, `since` unset: observations_by_workspace_sequence is commit order, so the
-// ORDER BY does not sort. INDEXED BY keeps that scan. A set `since` must not use it:
-// the walk reads the whole workspace when the window holds fewer than LIMIT rows.
-// CROSS JOIN keeps o ahead of expiry. Plan pinned by journal::tests::plans.
+// Format 4/5: observations_by_scope_time is (workspace, wall_start, device_sequence), so
+// ORDER BY wall time does not sort. INDEXED BY keeps that walk whether `since` is set
+// (range) or empty (whole workspace, still wall order). CROSS JOIN keeps o ahead of
+// expiry. Plan pinned by journal::tests::plans.
 // ?1 workspace, ?2 limit, ?3 now, ?4 since, ?5 feeders.
 pub(super) const RECENT_SQL: &str = concat!(
-    "SELECT envelope_json FROM observations o INDEXED BY observations_by_workspace_sequence CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
-    filter!(),
-    " ORDER BY o.device_sequence DESC LIMIT ?2"
-);
-// Format 4, `since` set: range observations_by_scope_time, then sort that window by
-// commit order. INDEXED BY keeps the range when statistics would rather walk the
-// sequence index. Same ORDER BY, so a clock rollback still does not reorder recent.
-pub(super) const RECENT_SINCE_SQL: &str = concat!(
     "SELECT envelope_json FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
     filter!(),
-    " ORDER BY o.device_sequence DESC LIMIT ?2"
+    " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
 );
+// Same statement; kept so recent_sql can name the since path.
+pub(super) const RECENT_SINCE_SQL: &str = RECENT_SQL;
 const RECENT_LEGACY_SQL: &str = concat!(
     "SELECT envelope_json FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
     filter!(),
-    " ORDER BY o.device_sequence DESC LIMIT ?2"
+    " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
 );
 
 // CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive, every other
 // table is a keyed lookup, and the feeder filter's json_each is the only other scan. The
 // planner's own order scanned the workspace first. Plans pinned by journal::tests::plans.
 // One text payload per observation, so the join does not repeat a row.
-// Rank: best bm25 (SQLite's score is lower for a closer match), then newest, then id.
+// Rank: best bm25 (SQLite's score is lower for a closer match), then newest captured,
+// then device_sequence, then id (BRA-241).
 // ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders. Search passes the limit as ?6.
 macro_rules! ranked_match {
     ($limit:literal) => {
         concat!(
             "SELECT o.envelope_json FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
             filter!(),
-            " ORDER BY bm25(text_search),o.device_sequence DESC,o.observation_id LIMIT ",
+            " ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
             $limit
         )
     };
