@@ -516,6 +516,144 @@ fn forget_reports_the_copy_only_when_this_engine_deleted_it() {
     assert_eq!(engine.forget(&Selector::All), gone(0, 0));
 }
 
+/// FAT-1: `init` makes the key 0600 in a 0700 folder, and refuses
+/// a folder or file that is opened up later without changing either.
+#[test]
+fn the_key_and_its_folder_stay_owner_only() {
+    let home = Home::new();
+    drop(home.init());
+    let key = &home.paths.key;
+    let dir = key.parent().unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+    assert_eq!((mode(key), mode(dir)), (0o600, 0o700));
+    for loose in [0o755, 0o750, 0o705, 0o770, 0o711] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(loose)).unwrap();
+        assert_eq!(code(home.open()), "key_permissions_too_open", "{loose:o}");
+        let again = Engine::init(&home.paths, home.clock(), Duration::ZERO);
+        assert_eq!(code(again), "key_permissions_too_open", "{loose:o}");
+        assert_eq!(mode(dir), loose, "never chmodded");
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    for loose in [0o644, 0o640, 0o604, 0o620, 0o602] {
+        fs::set_permissions(key, fs::Permissions::from_mode(loose)).unwrap();
+        assert_eq!(code(home.open()), "key_permissions_too_open", "{loose:o}");
+        assert_eq!(mode(key), loose, "never chmodded");
+    }
+    fs::set_permissions(key, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(home.open().is_ok(), "owner read-only is fine");
+}
+
+/// FAT-1: the key is published whole by link(2) from an O_EXCL temp file: one link,
+/// no temp file left behind, and a second write never replaces the first key.
+#[test]
+fn the_key_is_published_whole_and_never_replaced() {
+    let home = Home::new();
+    let dir = home.paths.key.parent().unwrap();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .unwrap();
+    write_key(&home.paths.key, &[7u8; 32]).unwrap();
+    let meta = fs::symlink_metadata(&home.paths.key).unwrap();
+    assert_eq!(
+        (
+            meta.is_file(),
+            meta.len(),
+            meta.mode() & 0o7777,
+            meta.nlink()
+        ),
+        (true, 32, 0o600, 1)
+    );
+    let names = || -> Vec<_> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
+    assert_eq!(names(), ["agents.key"]);
+    assert_eq!(code(write_key(&home.paths.key, &[9u8; 32])), "internal");
+    assert_eq!(fs::read(&home.paths.key).unwrap(), [7u8; 32]);
+    assert_eq!(names(), ["agents.key"], "temp file removed on refusal too");
+}
+
+/// FAT-1: an existing open folder is refused before the key is written.
+#[test]
+fn init_refuses_an_open_folder_before_writing_the_key() {
+    let home = Home::new();
+    let dir = home.paths.key.parent().unwrap();
+    DirBuilder::new().mode(0o755).create(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let init = Engine::init(&home.paths, home.clock(), Duration::ZERO);
+    assert_eq!(code(init), "key_permissions_too_open");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0, "no key, no journal");
+}
+
+/// FAT-1: a key folder reached through a symlink is judged by the folder it names
+/// (dotfile managers link `~/.config`); the key file itself may not be a symlink.
+#[test]
+fn a_symlinked_key_folder_is_judged_by_its_target() {
+    let home = Home::new();
+    drop(home.init());
+    let dir = home.paths.key.parent().unwrap().to_path_buf();
+    let real = dir.with_extension("real");
+    fs::rename(&dir, &real).unwrap();
+    symlink(&real, &dir).unwrap();
+    assert!(home.open().is_ok());
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o750)).unwrap();
+    assert_eq!(code(home.open()), "key_permissions_too_open");
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&real, &dir).unwrap();
+}
+
+/// FAT-1: a key folder owned by someone else is refused. `/root` (root, 0700) stands in
+/// for it when this runs unprivileged; a foreign-owned key file needs root to make.
+#[test]
+fn a_key_folder_owned_by_another_user_is_refused() {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let foreign = Path::new("/root");
+    let Ok(meta) = fs::metadata(foreign) else {
+        return;
+    };
+    if euid == 0 || meta.uid() == euid || meta.mode() & 0o077 != 0 {
+        return;
+    }
+    let home = Home::new();
+    let paths = Paths {
+        key: foreign.join("agents.key"),
+        journal: home.paths.journal.clone(),
+    };
+    let init = Engine::init(&paths, home.clock(), Duration::ZERO);
+    assert_eq!(code(init), "key_permissions_too_open");
+    assert!(!home.paths.journal.exists());
+}
+
+/// FAT-1: the Time Machine exclusion value is the binary plist `tmutil addexclusion`
+/// writes for the string `com.apple.backupd`.
+#[test]
+fn backup_exclusion_value_is_the_tmutil_plist() {
+    let v = &BACKUP_EXCLUDE_VALUE;
+    assert_eq!(&v[..8], b"bplist00");
+    assert_eq!(&v[8..11], &[0x5f, 0x10, 17]);
+    assert_eq!(&v[11..28], b"com.apple.backupd");
+    assert_eq!(v[28], 8, "offset table: object 0 at byte 8");
+    assert_eq!(&v[29..35], &[0; 6]);
+    assert_eq!((v[35], v[36]), (1, 1), "offset and ref sizes");
+    assert_eq!(
+        u64::from_be_bytes(v[37..45].try_into().unwrap()),
+        1,
+        "objects"
+    );
+    assert_eq!(u64::from_be_bytes(v[45..53].try_into().unwrap()), 0, "top");
+    assert_eq!(
+        u64::from_be_bytes(v[53..61].try_into().unwrap()),
+        28,
+        "table offset"
+    );
+}
+
 #[test]
 fn key_and_journal_states_refuse_with_their_codes() {
     let home = Home::new();

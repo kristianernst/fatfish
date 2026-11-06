@@ -351,31 +351,6 @@ fn rehearsal_missing_or_duplicate_window_never_falls_back_to_frontmost() {
 }
 
 #[test]
-fn rehearsal_native_session_event_clears_views_without_wake_resume() {
-    let _epoch_guard = crate::NATIVE_EPOCH_TEST_LOCK.lock().unwrap();
-    let fixture = Fixture::new("session");
-    let mut panel = fixture.panel(true, clock(), 600, fixture.tree());
-    start(&mut panel);
-    panel.rehearsal_tick(|| true);
-    panel.command("inspect", ALLOWED).unwrap();
-    assert_eq!(panel.hits.len(), 1);
-    crate::OWNER.with(|slot| *slot.borrow_mut() = Some(panel));
-    crate::ff_session_event(3);
-    crate::ff_session_event(4);
-    crate::OWNER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let panel = slot.as_mut().unwrap();
-        assert!(panel.blocked && panel.controls.is_none() && panel.hits.is_empty());
-        assert!(panel.rehearsal_tick(|| true).is_null());
-    });
-    let mut reopened = fixture.panel(false, clock(), 600, fixture.tree());
-    reopened.command("inspect", ALLOWED).unwrap();
-    assert_eq!(reopened.hits.len(), 1);
-    assert_eq!(reopened.view().happening, "Paused");
-    crate::OWNER.with(|slot| *slot.borrow_mut() = None);
-}
-
-#[test]
 fn rehearsal_large_escaped_previews_fit_native_snapshot_and_search_full_text() {
     let fixture = Fixture::new("preview");
     let text = format!(
@@ -404,12 +379,4 @@ fn rehearsal_large_escaped_previews_fit_native_snapshot_and_search_full_text() {
     );
     assert!(!panel.hits[0].text.contains("bra73tailmarker"));
     assert!(serde_json::to_vec(&panel.view_json()).unwrap().len() < 65_536);
-    crate::OWNER.with(|slot| *slot.borrow_mut() = Some(panel));
-    let mut buffer = vec![0; 65_536];
-    // SAFETY: buffer is writable and owned for this synchronous view call.
-    let len = unsafe { crate::ff_owner_view(buffer.as_mut_ptr(), buffer.len()) };
-    assert!(len > 0);
-    let view: Value = serde_json::from_slice(&buffer[..len as usize]).unwrap();
-    assert_eq!(view["hits"].as_array().unwrap().len(), 10);
-    crate::OWNER.with(|slot| *slot.borrow_mut() = None);
 }

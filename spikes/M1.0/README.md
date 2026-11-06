@@ -18,11 +18,13 @@ The local owner-ui HTTP inspector (`owner-ui serve`) is behind the cargo feature
 cargo run --locked --features owner-ui -- owner-ui serve /absolute/new/fixture-directory [port]
 ```
 
-Rust 1.91.1 is pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (with rustfmt and Clippy), which rustup selects automatically. The original M1.0 machine had that compiler only under the `stable` toolchain name; on such a machine use `RUSTUP_TOOLCHAIN=stable` after confirming `rustc +stable --version` is exactly 1.91.1. Dependencies are pinned by `Cargo.lock`. `CARGO_NET_OFFLINE=true` works with the already populated Cargo cache. `sh scripts/check.sh` requires `python3` (`scripts/sp03_evidence.py` and `scripts/linux_fake_lane_reports.py`); its tests use the statically linked SQLCipher in-process, with no separate SQLCipher test build (BRA-170).
+Rust 1.91.1 is pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (with rustfmt and Clippy), which rustup selects automatically. The original M1.0 machine had that compiler only under the `stable` toolchain name; on such a machine use `RUSTUP_TOOLCHAIN=stable` after confirming `rustc +stable --version` is exactly 1.91.1. Dependencies are pinned by `Cargo.lock`. `CARGO_NET_OFFLINE=true` works with the already populated Cargo cache. `sh scripts/check.sh` requires `python3` (`scripts/linux_fake_lane_reports.py` and `scripts/space-golden-guard.py`); its tests use the statically linked SQLCipher in-process, with no separate SQLCipher test build (BRA-170).
 
 `fixtures` reports 13 synthetic session transitions, eight geometry cases, and A→B→A rejection. Tests include a late worker released only after the block acknowledgment. These are ordering and geometry experiments, **not observations of OS lock or capture behavior**.
 
 ## Build and run the signed native probe
+
+> **Retired (FAT-1, 2026-11-02).** The signed Swift probe (`FatFishProbe.app`: `native/Probe.swift`, `native/Owner.swift`, `scripts/build-probe.sh`), the Keychain isolation fixture, the Personal Team provisioning scripts and the SP-03 evidence checks are deleted. fatfish keys its journal from an owner-only `agents.key` file instead (see [docs/scope.md](../../docs/scope.md)). No released build ever keyed a journal from the Keychain; only this harness did. The sections below are the historical record; the code is at `git show 6cf37eb:native/Probe.swift` and siblings.
 
 On an Apple Silicon Mac with Xcode and the Rust compiler:
 
@@ -56,6 +58,8 @@ Every invocation is a bounded one-shot fixture. It creates its own borderless gr
 `multiple-monitors` requires a second physical display. Run `scaling` once at each actual display scale; it does not simulate a hardware change. Mixed-display overlap, fractional pixel dimensions, missing identity, oversized images and unavailable callbacks are blocked. `aba` injects two source-generation changes after acquisition to test rejection; it does **not** establish detection of a real intervening source switch. Native A→B→A timing, child windows, cross-process occlusion and changing display geometry remain manual gates. See the [fixture matrix](window-fixtures.csv).
 
 ## SP-03 Keychain and SQLCipher
+
+> **Retired (FAT-1).** Historical only; see the note above. The Keychain path was never wired into the `fatfish` CLI or app.
 
 The current signed macOS journal flow, provisioning commands and remaining gates
 are in [BRA-48's evidence/runbook](../../acceptance/sp03-macos-signed-harness.md).
@@ -128,4 +132,4 @@ The parent of the new directory must exist. Creation uses exclusive directory/fi
 - [Collected content-free evidence](evidence/)
 - [Implementation decision](../../decisions/ADR-M1.0-probe-boundary.md)
 
-Before distribution Kristian must select a consistent signing identity and verify the Keychain access policy, and arrange the owner's physical macOS build plus a second tested build (BRA-60). The SQLCipher pin is recorded. No supported build can be declared from sandbox observations.
+Before distribution Kristian must select a consistent signing identity and arrange the owner's physical macOS build plus a second tested build (BRA-60). The SQLCipher pin is recorded. No supported build can be declared from sandbox observations.

@@ -1,5 +1,8 @@
 # SP-03 physical lifecycle, Keychain isolation, profile renewal — BRA-60
 
+> **Retired (FAT-1, 2026-11-02).** The Keychain / Personal Team continuity path is retired; fatfish keys its journal from an owner-only `agents.key` file. The harness, fixture and scripts named here are deleted (last present at `6cf37eb`). Kept as a historical record; nothing here is runnable.
+
+
 Harness/evidence scaffolding for Kristian’s Mac. Software checks in this repo do
 **not** pass physical gates. Do not record PASS without an operator timestamp.
 

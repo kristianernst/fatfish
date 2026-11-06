@@ -84,12 +84,3 @@ fn malformed_pixels_and_unknown_geometry_are_denied() {
         );
     }
 }
-
-#[test]
-fn native_epoch_discards_callback_after_transition() {
-    let pixels = [0, 255, 0, 255];
-    let epoch = fatfish_spikes::ff_epoch();
-    fatfish_spikes::ff_session_event(3);
-    // SAFETY: pixels is initialized immutable RGBA and lives through the call.
-    assert!(!unsafe { fatfish_spikes::ff_check_pixels(pixels.as_ptr(), 4, 1, 1, 1, epoch) });
-}

@@ -11,7 +11,8 @@
   "harness": {
     "home": "Run every command with --home <fresh temp dir> (or FATFISH_HOME).",
     "substitutions": {
-      "@JOURNAL@": "the journal directory as fatfish prints it"
+      "@JOURNAL@": "the journal directory as fatfish prints it",
+      "@KEY@": "the key file as fatfish prints it"
     },
     "env": {
       "NO_COLOR": "1"
@@ -161,7 +162,7 @@
       "state": "broken-key",
       "exit": 2,
       "frozen_now": null,
-      "setup": "Key file mode 0644 (init, then chmod 644). TTY: stdout empty, text on stderr. Piped: the JSON line on stdout, the same text on stderr.",
+      "setup": "Key file mode 0644 (init, then chmod 644). @KEY@ is the key file as printed (DIR/agents.key with --home DIR; ~/.config/fatfish/agents.key by default). TTY: stdout empty, text on stderr. Piped: the JSON line on stdout, the same text on stderr.",
       "tty": {
         "argv": [
           "status"

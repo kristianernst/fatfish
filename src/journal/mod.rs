@@ -4,7 +4,6 @@
 mod gemma;
 mod hybrid;
 mod intake;
-mod keyed_probe;
 mod model;
 mod probe;
 mod read;
@@ -19,7 +18,6 @@ pub use hybrid::{
     backfill, backfill_installed, embedding_runtime, install_model, install_runtime, model_dir,
     model_installed, runtime_dir, runtime_file, runtime_telemetry_off,
 };
-pub use keyed_probe::{exercise as keyed_probe, hold_close, hold_open, hold_sample};
 pub use model::{
     Acceptance, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload, Record,
 };

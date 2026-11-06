@@ -1,8 +1,7 @@
 //! FAT-1 keyfile / migration CLI coverage.
 //!
-//! Live cases hold on main today. Cases that need Ryan's `key_dir_private` (and
-//! related TTY copy) are `#[ignore = "needs FAT-1 keyfile (ryan/fat-1-keyfile)"]`
-//! until that branch merges. Keychain-era state is fixture files only — never a
+//! All cases run. The key-folder cases were `#[ignore]`d until the FAT-1 key-file
+//! branch landed and are on now. Keychain-era state is fixture files only, never a
 //! real Keychain or `security` CLI.
 
 use std::fs::{self, OpenOptions};
@@ -15,7 +14,6 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-const IGNORE_RYAN: &str = "needs FAT-1 keyfile (ryan/fat-1-keyfile)";
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fat1-migration");
 
 struct Home(PathBuf);
@@ -190,7 +188,7 @@ fn assert_no_journal_db_without_key(home: &Home) {
     );
 }
 
-// --- Live on main -----------------------------------------------------------
+// --- Key file and journal pre-states ------------------------------------------
 
 #[test]
 fn fresh_init_creates_0600_key_in_0700_dirs() {
@@ -257,12 +255,7 @@ fn keychain_era_fixture_is_refused_with_key_missing() {
     let recent = home.run(&["recent"]);
     assert_eq!(recent.code, 2, "out={} err={}", recent.out, recent.err);
     assert_eq!(recent.json_code().as_deref(), Some("key_missing"));
-    // TODO(pin after ryan/fat-1-keyfile head): exact TTY line if copy changes.
-    assert!(
-        recent.err.contains("Journal found but no key") || recent.err.is_empty(),
-        "unexpected TTY: {}",
-        recent.err
-    );
+    assert_eq!(recent.err, "Journal found but no key\n");
     let init = home.run(&["init"]);
     assert_eq!(init.code, 2, "out={} err={}", init.out, init.err);
     assert_eq!(init.json_code().as_deref(), Some("key_missing"));
@@ -483,12 +476,10 @@ fn half_written_zero_byte_key_is_refused() {
     assert_eq!(open.json_code().as_deref(), Some("key_invalid"));
 }
 
-// --- Needs ryan/fat-1-keyfile ------------------------------------------------
+// --- Key folder (FAT-1 key file) ---------------------------------------------
 
 #[test]
-#[ignore = "needs FAT-1 keyfile (ryan/fat-1-keyfile)"]
 fn refuse_0755_key_directory() {
-    let _ = IGNORE_RYAN;
     let home = Home::new("dir-0755");
     assert_eq!(home.run(&["init"]).code, 0);
     fs::set_permissions(
@@ -502,18 +493,14 @@ fn refuse_0755_key_directory() {
         open.json_code().as_deref(),
         Some("key_permissions_too_open")
     );
-    assert!(
-        open.err.contains("Key folder is open to others")
-            || open.err.contains("chmod 700")
-            || !open.err.is_empty(),
-        "TTY should name the folder: {}",
-        open.err
+    assert_eq!(
+        open.err,
+        "Key folder is open to others\nFix it with: chmod 700 ~/h\n"
     );
     assert_eq!(mode(home.key().parent().unwrap()), 0o755, "never chmodded");
 }
 
 #[test]
-#[ignore = "needs FAT-1 keyfile (ryan/fat-1-keyfile)"]
 fn init_refuses_open_folder_before_writing_key() {
     let home = Home::new("open-folder-init");
     std::fs::DirBuilder::new()
@@ -528,12 +515,16 @@ fn init_refuses_open_folder_before_writing_key() {
         init.json_code().as_deref(),
         Some("key_permissions_too_open")
     );
+    assert_eq!(
+        init.err,
+        "Key folder is open to others, nothing changed\nFix it with: chmod 700 ~/h\n"
+    );
+    assert_eq!(mode(&home.home()), 0o755, "never chmodded");
     assert!(!home.key().exists(), "no key written");
     assert!(!home.journal_db().exists(), "no journal written");
 }
 
 #[test]
-#[ignore = "needs FAT-1 keyfile (ryan/fat-1-keyfile)"]
 fn refuse_loose_key_dir_modes() {
     let home = Home::new("loose-dirs");
     assert_eq!(home.run(&["init"]).code, 0);
@@ -551,7 +542,6 @@ fn refuse_loose_key_dir_modes() {
 }
 
 #[test]
-#[ignore = "needs FAT-1 keyfile (ryan/fat-1-keyfile)"]
 fn symlinked_key_folder_is_judged_by_target() {
     let home = Home::new("symlink-folder");
     assert_eq!(home.run(&["init"]).code, 0);
@@ -568,7 +558,6 @@ fn symlinked_key_folder_is_judged_by_target() {
 }
 
 #[test]
-#[ignore = "needs FAT-1 keyfile (ryan/fat-1-keyfile)"]
 fn key_folder_owned_by_another_user_is_refused() {
     // CLI `--home DIR` owns both key and journal parents, so a foreign-owned
     // key folder cannot be aimed at without writing under that folder. Ryan's

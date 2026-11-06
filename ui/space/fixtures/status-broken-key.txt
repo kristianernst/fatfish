@@ -1,1 +1,2 @@
 Key file is readable by others
+Fix it with: chmod 600 @KEY@

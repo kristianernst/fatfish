@@ -4,6 +4,11 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-11-06: owner-only key file (FAT-1)
+
+- Key file (FAT-1): every command now refuses a key folder that group or others can open, or that isn't yours, as well as a loose key file, like ssh. The message names the path and the fix (`chmod 700 <folder>` or `chmod 600 <key>`) on every command, not only `init`; nothing is chmodded for you. `init` refuses such a folder before writing the key, and writes the key whole or not at all (an `O_EXCL` 0600 temp file, fsynced, then `link(2)`, which never replaces an existing key). On macOS `init` excludes the key from Time Machine; for a key made earlier, run `tmutil addexclusion ~/.config/fatfish/agents.key`. Model and runtime installs and the global git hook folder no longer create the key folder 0755. Threat model in [docs/scope.md](docs/scope.md#key-file-and-threat-model).
+- The Keychain / Personal Team continuity path is retired (FAT-1): the SP-03 Swift probe (`FatFishProbe.app`), its Keychain isolation fixture, the Personal Team provisioning and re-sign checks, the Rust FFI behind them and their evidence scripts are deleted. No migration: no released build keyed a journal via Keychain; SP-03 harness only. `fatfish.app` signing is unchanged.
+
 ## 2026-11-06: search-eval opt-in hybrid mode (FAT-5)
 
 - `examples/search-eval.rs` / `scripts/search-eval.sh`: opt-in `--mode hybrid` (or `FATFISH_EVAL_MODEL`+`FATFISH_EVAL_RUNTIME`) installs an on-disk EmbeddingGemma + ORT, backfills, and scores hybrid search. Default stays lexical for `check.sh`. Report header is `search-eval v1 mode=<lexical|hybrid> model=<name+hash|none>`. `ORT_DISABLE_TELEMETRY=1` in the script and before ORT init. Docs: `docs/design/search-eval.md`.
