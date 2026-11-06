@@ -58,7 +58,7 @@ openssl-src = { version = "~300.5", features = ["legacy"] }
 fatfish-walker = { path = "walker", version = "0.1.0" }
 
 [build-dependencies]
-cc = "=1.8.0"
+cc = "=1.11.0"
 sha2 = "=0.11.1"
 
 # Line tables keep file:line in panics and backtraces without full debuginfo's
