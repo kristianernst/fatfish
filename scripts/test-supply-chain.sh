@@ -209,6 +209,13 @@ guard include-bytes-ssh 1 src/lib.rs 'const C: &[u8] = include_bytes!("../payloa
 guard include-str-missing 1 src/lib.rs 'const C: &str = include_str!("gone.txt");'
 guard include-str-var 1 src/lib.rs 'const C: &str = include_str!(concat!(env!("OUT_DIR"), "/c.txt"));'
 guard include-str-data 0 src/lib.rs 'const C: &str = include_str!("../data.json");' data.json '{"ncat": "sshd"}'
+# BRA-234: include_str!/include_bytes! targets get the whole-file $net scan too,
+# so a #![doc = include_str!("../R.md")] README doctest cannot open a socket.
+guard include-str-tcp 1 src/lib.rs 'const C: &str = include_str!("net.txt");' src/net.txt 'use std::net::TcpStream;'
+guard docinc-tcp 1 src/lib.rs '#![doc = include_str!("../R.md")]' R.md "$(printf '# x\n\n```rust\nlet _ = std::net::TcpStream::connect("127.0.0.1:1");\n```\n')"
+guard docinc-indent 1 src/lib.rs '#![doc = include_str!("../R.md")]' R.md "$(printf 'A doctest:\n\n    let _ = std::net::TcpStream::connect("127.0.0.1:1");\n')"
+guard docinc-cfg-attr 1 src/lib.rs '#[cfg_attr(all(), doc = include_str!("../R.md"))] pub struct X;' R.md "$(printf '```rust\nuse std::net::UdpSocket;\n```\n')"
+guard docinc-clean 0 src/lib.rs '#![doc = include_str!("../R.md")]' R.md "$(printf '```sh\necho hi\n```\n')"
 # BRA-225 (#164 P3s). #[path] loads code too: an in-tree "*.rs" file only.
 guard path-txt 1 src/lib.rs '#[path = "net.txt"] mod net;' src/net.txt 'fn f() {}'
 guard path-cfg-attr 1 src/lib.rs "$(printf '#[cfg_attr(\n    unix,\n    path = "net.txt"\n)]\nmod net;')" src/net.txt 'fn f() {}'
