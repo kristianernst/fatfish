@@ -313,17 +313,7 @@ impl Engine {
         }
         // A folder that already existed keeps its mode; refuse before writing the key.
         key_dir_private(paths)?;
-        // O_EXCL with 0600 at creation, never a chmod after (umask can only narrow it).
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&paths.key)
-            .map_err(|_| Error::of("internal"))?;
-        file.write_all(key.as_ref())
-            .and_then(|()| file.sync_all())
-            .map_err(|_| Error::of("internal"))?;
+        write_key(&paths.key, &key)?;
         exclude_from_backup(&paths.key);
         drop(Journal::open_at(
             &paths.journal,
@@ -816,6 +806,40 @@ fn source_off(feeder: Feeder) -> Error {
         feeder: Some(feeder.id().to_owned()),
         detail: None,
     }
+}
+
+/// Writes the key so it appears whole or not at all (FAT-1). The bytes go to a
+/// temp file made `O_EXCL` 0600 (never a chmod after; umask can only narrow it) in
+/// the key's folder and are fsynced; `link(2)` then publishes it under the real name,
+/// failing if anything is already there, so a crash never leaves a short key and an
+/// existing key is never replaced. The temp name is unlinked either way and the folder
+/// fsynced. A crash between link and unlink leaves an unused 0600 temp file.
+fn write_key(path: &Path, key: &[u8; 32]) -> Result<(), Error> {
+    let internal = |_| Error::of("internal");
+    let dir = path.parent().ok_or_else(|| Error::of("internal"))?;
+    let mut nonce = [0u8; 8];
+    fill_random(&mut nonce).map_err(internal)?;
+    let tmp = dir.join(format!(
+        ".agents.key.{}.{}",
+        std::process::id(),
+        u64::from_ne_bytes(nonce)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .map_err(|_| Error::of("internal"))?;
+    let linked = file
+        .write_all(key)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::hard_link(&tmp, path));
+    let _ = fs::remove_file(&tmp);
+    linked.map_err(|_| Error::of("internal"))?;
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| Error::of("internal"))
 }
 
 /// The key must be a 32-byte regular file this user owns, readable by no one

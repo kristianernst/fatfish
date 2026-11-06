@@ -543,6 +543,40 @@ fn the_key_and_its_folder_stay_owner_only() {
     assert!(home.open().is_ok(), "owner read-only is fine");
 }
 
+/// FAT-1: the key is published whole by link(2) from an O_EXCL temp file: one link,
+/// no temp file left behind, and a second write never replaces the first key.
+#[test]
+fn the_key_is_published_whole_and_never_replaced() {
+    let home = Home::new();
+    let dir = home.paths.key.parent().unwrap();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .unwrap();
+    write_key(&home.paths.key, &[7u8; 32]).unwrap();
+    let meta = fs::symlink_metadata(&home.paths.key).unwrap();
+    assert_eq!(
+        (
+            meta.is_file(),
+            meta.len(),
+            meta.mode() & 0o7777,
+            meta.nlink()
+        ),
+        (true, 32, 0o600, 1)
+    );
+    let names = || -> Vec<_> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
+    assert_eq!(names(), ["agents.key"]);
+    assert_eq!(code(write_key(&home.paths.key, &[9u8; 32])), "internal");
+    assert_eq!(fs::read(&home.paths.key).unwrap(), [7u8; 32]);
+    assert_eq!(names(), ["agents.key"], "temp file removed on refusal too");
+}
+
 /// FAT-1: an existing open folder is refused before the key is written.
 #[test]
 fn init_refuses_an_open_folder_before_writing_the_key() {
