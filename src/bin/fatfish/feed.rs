@@ -14,7 +14,9 @@ use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{
+    Date, Month, OffsetDateTime, Time, UtcOffset, Weekday, format_description::well_known::Rfc3339,
+};
 
 use super::{Cli, Fail};
 
@@ -704,11 +706,13 @@ struct CursorSkip {
     unknown_role: usize,
     unknown_shape: usize,
     bad_timestamp: usize,
+    /// Session has no parsed harness timestamps and birth time is outside the window.
+    old_session: usize,
 }
 
 impl CursorSkip {
     fn total(&self) -> usize {
-        self.unknown_role + self.unknown_shape + self.bad_timestamp
+        self.unknown_role + self.unknown_shape + self.bad_timestamp + self.old_session
     }
 
     fn report(&self) {
@@ -717,7 +721,9 @@ impl CursorSkip {
             return;
         }
         let s = if n == 1 { "" } else { "s" };
-        let label = if self.bad_timestamp == n {
+        let label = if self.old_session == n {
+            "old session"
+        } else if self.bad_timestamp == n {
             "bad timestamp"
         } else {
             "unknown shape"
@@ -727,6 +733,7 @@ impl CursorSkip {
             ("unknown role", self.unknown_role),
             ("unknown shape", self.unknown_shape),
             ("bad timestamp", self.bad_timestamp),
+            ("old session", self.old_session),
         ];
         let detail: Vec<String> = parts
             .into_iter()
@@ -737,6 +744,133 @@ impl CursorSkip {
             eprintln!("  ({})", detail.join(", "));
         }
     }
+}
+
+/// Inner text of the first `<tag>…</tag>` pair, if any.
+fn cursor_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    let inner = text[start..end].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// Exact harness shape (UNVERIFIED): `Weekday, Mon D, YYYY, H:MM AM/PM (UTC±H[:MM])`.
+/// Weekday must match the calendar date; a mismatch rejects the parse (fall back).
+fn cursor_parse_harness_time(raw: &str) -> Option<OffsetDateTime> {
+    let s = raw.trim();
+    // Weekday,
+    let (weekday_s, rest) = s.split_once(", ")?;
+    let want_weekday = match weekday_s {
+        "Monday" => Weekday::Monday,
+        "Tuesday" => Weekday::Tuesday,
+        "Wednesday" => Weekday::Wednesday,
+        "Thursday" => Weekday::Thursday,
+        "Friday" => Weekday::Friday,
+        "Saturday" => Weekday::Saturday,
+        "Sunday" => Weekday::Sunday,
+        _ => return None,
+    };
+    // Mon D, YYYY, H:MM AM/PM (UTC±…)
+    let (month_s, rest) = rest.split_once(' ')?;
+    let month = match month_s {
+        "Jan" => Month::January,
+        "Feb" => Month::February,
+        "Mar" => Month::March,
+        "Apr" => Month::April,
+        "May" => Month::May,
+        "Jun" => Month::June,
+        "Jul" => Month::July,
+        "Aug" => Month::August,
+        "Sep" => Month::September,
+        "Oct" => Month::October,
+        "Nov" => Month::November,
+        "Dec" => Month::December,
+        _ => return None,
+    };
+    let (day_s, rest) = rest.split_once(", ")?;
+    if day_s.is_empty() || !day_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: u8 = day_s.parse().ok()?;
+    let (year_s, rest) = rest.split_once(", ")?;
+    if year_s.len() != 4 || !year_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i32 = year_s.parse().ok()?;
+    let (time_s, rest) = rest.split_once(' ')?;
+    let (hour_s, minute_s) = time_s.split_once(':')?;
+    if hour_s.is_empty()
+        || minute_s.len() != 2
+        || !hour_s.bytes().all(|b| b.is_ascii_digit())
+        || !minute_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour12: u8 = hour_s.parse().ok()?;
+    let minute: u8 = minute_s.parse().ok()?;
+    if !(1..=12).contains(&hour12) || minute > 59 {
+        return None;
+    }
+    let (ampm, rest) = rest.split_once(' ')?;
+    let hour24 = match ampm {
+        "AM" => {
+            if hour12 == 12 {
+                0
+            } else {
+                hour12
+            }
+        }
+        "PM" => {
+            if hour12 == 12 {
+                12
+            } else {
+                hour12 + 12
+            }
+        }
+        _ => return None,
+    };
+    let offset_s = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let offset_body = offset_s.strip_prefix("UTC")?;
+    let (sign, body) = match offset_body.chars().next()? {
+        '+' => (1i8, &offset_body[1..]),
+        '-' => (-1i8, &offset_body[1..]),
+        _ => return None,
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let (oh_s, om_s) = match body.split_once(':') {
+        Some((h, m)) => {
+            if m.len() != 2 || !m.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, m)
+        }
+        None => (body, "00"),
+    };
+    if oh_s.is_empty() || oh_s.len() > 2 || !oh_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let oh: i8 = oh_s.parse().ok()?;
+    let om: i8 = om_s.parse().ok()?;
+    if om > 59 {
+        return None;
+    }
+    let offset = UtcOffset::from_hms(sign * oh, sign * om, 0).ok()?;
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    // Reject weekday mismatch — fall back rather than trust a corrupted tag.
+    if date.weekday() != want_weekday {
+        return None;
+    }
+    let time = Time::from_hms(hour24, minute, 0).ok()?;
+    Some(OffsetDateTime::new_in_offset(date, time, offset))
+}
+
+/// Parse `<timestamp>…</timestamp>` when it matches the exact harness shape.
+fn cursor_tagged_time(text: &str) -> Option<OffsetDateTime> {
+    cursor_parse_harness_time(cursor_tag(text, "timestamp")?)
 }
 
 /// Join every `<user_query>…</user_query>` body (CursorDump extract_user_query).
@@ -773,9 +907,16 @@ fn cursor_injected_query(query: &str) -> bool {
         .any(|p| q.starts_with(p))
 }
 
+struct CursorPrompt {
+    text: String,
+    /// Own time from an exact `<timestamp>` tag (JSON RFC3339 filled in by caller).
+    own_at: Option<OffsetDateTime>,
+}
+
 /// Typed prompt from one Cursor JSONL record, or None to skip quietly.
 /// Err means unknown shape to count. Strip injected context before secret/empty.
-fn cursor_prompt(entry: &Value) -> Result<Option<String>, ()> {
+/// The `<timestamp>` prefix is never part of the stored text (only `<user_query>` is kept).
+fn cursor_prompt(entry: &Value) -> Result<Option<CursorPrompt>, ()> {
     // Control records: {"type":"turn_ended",…} — quiet skip (CursorDump).
     if entry.get("type").and_then(Value::as_str) == Some("turn_ended") {
         return Ok(None);
@@ -815,6 +956,8 @@ fn cursor_prompt(entry: &Value) -> Result<Option<String>, ()> {
         _ => return Err(()),
     }
     let joined = texts.join("\n");
+    // Tag parse before stripping to user_query; malformed tags fall back (not an error).
+    let tagged = cursor_tagged_time(&joined);
     // Strip to <user_query> before secret/empty (no tag => harness context only).
     let Some(query) = cursor_user_query(&joined) else {
         return Ok(None);
@@ -826,7 +969,10 @@ fn cursor_prompt(entry: &Value) -> Result<Option<String>, ()> {
     if text.is_empty() {
         return Ok(None);
     }
-    Ok(Some(clean(cut(text, MAX_TEXT))))
+    Ok(Some(CursorPrompt {
+        text: clean(cut(text, MAX_TEXT)),
+        own_at: tagged,
+    }))
 }
 
 /// Ingest lines for one Cursor agent-transcript JSONL.
@@ -837,18 +983,24 @@ fn cursor_prompt(entry: &Value) -> Result<Option<String>, ()> {
 /// path is identity; ids alone are not unique once subagents reuse them).
 /// Out-of-window and secret prompts still advance `n`.
 ///
-/// `file_mtime` stands in when a line has no usable timestamp field: Cursor
-/// JSONL often has none (forum / CursorDump); dates then come from mtime.
+/// Times: exact `<timestamp>` harness tag (or RFC3339 JSON field) when present.
+/// Prompts with no own time: if any prompt in the file has a parsed time, use
+/// the last parsed time before them, or the first parsed time for prompts that
+/// appear before any tag. If the file has no parsed times at all, use
+/// `file_mtime`, but when `file_birth` is present and older than the 30-day
+/// window skip every prompt as `old session` (mtime alone must not revive an
+/// old session still being written).
 fn cursor_lines(
     bytes: &[u8],
     session_id: &str,
     locator: &str,
     file_mtime: OffsetDateTime,
+    file_birth: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> (Vec<String>, usize, CursorSkip) {
     let since = now - time::Duration::days(DAYS);
-    let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CursorSkip::default());
-    let mut prompt_n: u64 = 0;
+    let (mut secret, mut skip) = (0, CursorSkip::default());
+    let mut prompts: Vec<(CursorPrompt, bool)> = Vec::new();
     for raw in bytes.split(|b| *b == b'\n') {
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
@@ -857,44 +1009,73 @@ fn cursor_lines(
             skip.unknown_shape += 1;
             continue;
         };
-        let text = match cursor_prompt(&entry) {
-            Ok(Some(text)) => text,
+        match cursor_prompt(&entry) {
+            Ok(Some(mut prompt)) => {
+                let mut bad_time = false;
+                match entry.get("timestamp") {
+                    None => {}
+                    Some(Value::String(s)) => match OffsetDateTime::parse(s, &Rfc3339) {
+                        Ok(at) => {
+                            if prompt.own_at.is_none() {
+                                prompt.own_at = Some(at);
+                            }
+                        }
+                        Err(_) => bad_time = true,
+                    },
+                    Some(_) => bad_time = true,
+                }
+                prompts.push((prompt, bad_time));
+            }
             Ok(None) => continue,
-            Err(()) => {
-                match entry.get("role").and_then(Value::as_str) {
-                    Some("user") | None => skip.unknown_shape += 1,
-                    Some("assistant") => skip.unknown_shape += 1,
-                    Some(_) => skip.unknown_role += 1,
-                }
-                continue;
-            }
-        };
-        prompt_n += 1;
-        let at = match entry.get("timestamp") {
-            None => file_mtime,
-            Some(Value::String(s)) => match OffsetDateTime::parse(s, &Rfc3339) {
-                Ok(at) => at,
-                Err(_) => {
-                    skip.bad_timestamp += 1;
-                    continue;
-                }
+            Err(()) => match entry.get("role").and_then(Value::as_str) {
+                Some("user") | None => skip.unknown_shape += 1,
+                Some("assistant") => skip.unknown_shape += 1,
+                Some(_) => skip.unknown_role += 1,
             },
-            Some(_) => {
-                skip.bad_timestamp += 1;
-                continue;
+        }
+    }
+
+    let first_parsed = prompts
+        .iter()
+        .find_map(|(p, bad)| if *bad { None } else { p.own_at });
+    if first_parsed.is_none() {
+        if let Some(birth) = file_birth {
+            if birth <= since {
+                skip.old_session += prompts.len();
+                return (Vec::new(), 0, skip);
             }
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut prompt_n: u64 = 0;
+    let mut last_parsed: Option<OffsetDateTime> = None;
+    for (prompt, bad_time) in prompts {
+        prompt_n += 1;
+        if bad_time {
+            skip.bad_timestamp += 1;
+            continue;
+        }
+        let at = if let Some(own) = prompt.own_at {
+            last_parsed = Some(own);
+            own
+        } else if let Some(first) = first_parsed {
+            // Before the first parsed tag: first parsed. After: last parsed before.
+            last_parsed.unwrap_or(first)
+        } else {
+            file_mtime
         };
         if at <= since || at > now {
             continue;
         }
-        if looks_secret(&text) {
+        if looks_secret(&prompt.text) {
             secret += 1;
             continue;
         }
         let reference = cut(&format!("{session_id}:{prompt_n}"), 200).to_owned();
         lines.push(
-            json!({"v": 1, "feeder": "cursor", "text": text, "ref": reference,
-                "locator": locator, "captured": rfc3339(at.to_offset(time::UtcOffset::UTC))})
+            json!({"v": 1, "feeder": "cursor", "text": prompt.text, "ref": reference,
+                "locator": locator, "captured": rfc3339(at.to_offset(UtcOffset::UTC))})
             .to_string(),
         );
     }
@@ -1170,21 +1351,29 @@ impl Cli {
             let Ok(bytes) = fs::read(&file) else {
                 continue;
             };
-            let file_mtime = fs::metadata(&file)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|st| {
-                    let secs = st.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-                    OffsetDateTime::from_unix_timestamp(secs).ok()
-                })
+            let meta = fs::metadata(&file).ok();
+            let system_to_odt = |st: SystemTime| {
+                let secs = st.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+                OffsetDateTime::from_unix_timestamp(secs).ok()
+            };
+            let file_mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(system_to_odt)
                 .unwrap_or(now);
+            // Birth time (statx btime / macOS creation): gates mtime-only sessions.
+            let file_birth = meta
+                .as_ref()
+                .and_then(|m| m.created().ok())
+                .and_then(system_to_odt);
             let (more, skipped, more_skip) =
-                cursor_lines(&bytes, &session_id, &locator, file_mtime, now);
+                cursor_lines(&bytes, &session_id, &locator, file_mtime, file_birth, now);
             lines.extend(more);
             secret += skipped;
             skip.unknown_role += more_skip.unknown_role;
             skip.unknown_shape += more_skip.unknown_shape;
             skip.bad_timestamp += more_skip.bad_timestamp;
+            skip.old_session += more_skip.old_session;
         }
         skip.report();
         self.feed_into(&mut engine, &lines, secret, "prompt")
@@ -1749,7 +1938,7 @@ mod tests {
         let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let file = [
             // Typed prompt with harness wrapper.
-            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Tuesday, Jul 7, 2026, 2:35 PM (UTC+2)</timestamp>\n<user_query>Fix the flaky auth refresh test</user_query>"}]}}"#.to_string(),
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>Fix the flaky auth refresh test</user_query>"}]}}"#.to_string(),
             // Assistant + tool_use — skip.
             r#"{"role":"assistant","message":{"content":[{"type":"text","text":"Done"},{"type":"tool_use","name":"Read","input":{"path":"/x"}}]}}"#.to_string(),
             // Injected harness notification — skip.
@@ -1765,7 +1954,8 @@ mod tests {
         ]
         .join("\n");
         let mtime = now();
-        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "widgets", mtime, now());
+        let (lines, secret, skip) =
+            cursor_lines(file.as_bytes(), session, "widgets", mtime, None, now());
         assert_eq!(
             texts(&lines),
             ["Fix the flaky auth refresh test", "Then open a PR"]
@@ -1776,6 +1966,9 @@ mod tests {
         assert_eq!(first["feeder"], "cursor");
         assert_eq!(first["ref"], format!("{session}:1"));
         assert_eq!(first["locator"], "widgets");
+        assert_eq!(first["captured"], "2026-10-14T09:00:00Z");
+        assert!(!first["text"].as_str().unwrap().contains("<timestamp>"));
+        assert!(!first["text"].as_str().unwrap().contains("Wednesday"));
         for line in &lines {
             let v: Value = serde_json::from_str(line).unwrap();
             let r = v["ref"].as_str().unwrap();
@@ -1794,7 +1987,8 @@ mod tests {
             r#"{"role":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#.to_string(),
         ]
         .join("\n");
-        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "proj", now(), now());
+        let (lines, secret, skip) =
+            cursor_lines(file.as_bytes(), session, "proj", now(), None, now());
         assert!(lines.is_empty(), "{lines:?}");
         assert_eq!((secret, skip.total()), (0, 0));
     }
@@ -1811,7 +2005,7 @@ mod tests {
             cursor_user_line("kept"),
         ]
         .join("\n");
-        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "p", now(), now());
+        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "p", now(), None, now());
         assert_eq!(texts(&lines), ["kept"]);
         assert_eq!(secret, 0);
         assert_eq!(skip.unknown_role, 1, "{skip:?}");
@@ -1835,8 +2029,8 @@ mod tests {
             cursor_user_line("after resume"),
         ]
         .join("\n");
-        let (a, _, _) = cursor_lines(first.as_bytes(), session, "app", now(), now());
-        let (b, _, _) = cursor_lines(resumed.as_bytes(), session, "app", now(), now());
+        let (a, _, _) = cursor_lines(first.as_bytes(), session, "app", now(), None, now());
+        let (b, _, _) = cursor_lines(resumed.as_bytes(), session, "app", now(), None, now());
         let refs = |lines: &[String]| -> Vec<String> {
             lines
                 .iter()
@@ -1960,5 +2154,152 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn cursor_parse_harness_time_accepts_offset_minutes_and_rejects_weekday_mismatch() {
+        let ist = cursor_parse_harness_time("Wednesday, Oct 14, 2026, 2:30 PM (UTC+5:30)").unwrap();
+        assert_eq!(ist.offset(), time::UtcOffset::from_hms(5, 30, 0).unwrap());
+        assert_eq!(
+            rfc3339(ist.to_offset(UtcOffset::UTC)),
+            "2026-10-14T09:00:00Z"
+        );
+        let west = cursor_parse_harness_time("Wednesday, Oct 14, 2026, 9:00 AM (UTC-3)").unwrap();
+        assert_eq!(
+            rfc3339(west.to_offset(UtcOffset::UTC)),
+            "2026-10-14T12:00:00Z"
+        );
+        // Wrong weekday → reject (fall back), do not trust the tag.
+        assert_eq!(
+            cursor_parse_harness_time("Tuesday, Oct 14, 2026, 9:00 AM (UTC+0)"),
+            None
+        );
+        // Malformed → reject.
+        assert_eq!(cursor_parse_harness_time("2026-10-14T09:00:00Z"), None);
+        assert_eq!(
+            cursor_parse_harness_time("Wed, Oct 14, 2026, 9:00 AM (UTC+0)"),
+            None
+        );
+    }
+
+    #[test]
+    fn cursor_malformed_timestamp_tag_falls_back_without_entering_text() {
+        let session = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        // Malformed tag on first prompt; second has a good tag. First takes the
+        // first parsed time (carry-from-first / last-before rule).
+        let file = [
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>not a real stamp</timestamp>\n<user_query>first</user_query>"}]}}"#.to_string(),
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 10:00 AM (UTC+0)</timestamp>\n<user_query>second</user_query>"}]}}"#.to_string(),
+        ]
+        .join("\n");
+        let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "p", now(), None, now());
+        assert_eq!(texts(&lines), ["first", "second"]);
+        assert_eq!((secret, skip.total()), (0, 0));
+        let times: Vec<_> = lines
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["captured"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(times, ["2026-10-14T10:00:00Z", "2026-10-14T10:00:00Z"]);
+        for line in &lines {
+            let text = serde_json::from_str::<Value>(line).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(!text.contains("timestamp"), "{text}");
+            assert!(!text.contains("not a real"), "{text}");
+        }
+    }
+
+    #[test]
+    fn cursor_mixed_session_uses_last_parsed_before_or_first() {
+        let session = "12121212-1212-4121-8121-121212121212";
+        let file = [
+            // No tag — before first parsed → first parsed (09:00).
+            cursor_user_line("early"),
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>mid</user_query>"}]}}"#.to_string(),
+            // No tag — after mid → last parsed before = 09:00.
+            cursor_user_line("after-mid"),
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 11:00 AM (UTC+0)</timestamp>\n<user_query>late</user_query>"}]}}"#.to_string(),
+            // No tag — last parsed before = 11:00.
+            cursor_user_line("after-late"),
+        ]
+        .join("\n");
+        let (lines, _, skip) = cursor_lines(file.as_bytes(), session, "p", now(), None, now());
+        assert_eq!(skip.total(), 0);
+        assert_eq!(
+            texts(&lines),
+            ["early", "mid", "after-mid", "late", "after-late"]
+        );
+        let times: Vec<_> = lines
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["captured"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            times,
+            [
+                "2026-10-14T09:00:00Z",
+                "2026-10-14T09:00:00Z",
+                "2026-10-14T09:00:00Z",
+                "2026-10-14T11:00:00Z",
+                "2026-10-14T11:00:00Z",
+            ]
+        );
+        let refs: Vec<_> = lines
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["ref"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                format!("{session}:1"),
+                format!("{session}:2"),
+                format!("{session}:3"),
+                format!("{session}:4"),
+                format!("{session}:5"),
+            ]
+        );
+    }
+
+    #[test]
+    fn cursor_old_birth_skips_session_when_no_parsed_times() {
+        let session = "34343434-3434-4343-8343-343434343434";
+        let file = [cursor_user_line("old work"), cursor_user_line("more")].join("\n");
+        // Birth older than the 30-day window relative to now() (2026-10-14).
+        let birth = OffsetDateTime::parse("2026-08-01T00:00:00Z", &Rfc3339).unwrap();
+        let (lines, secret, skip) =
+            cursor_lines(file.as_bytes(), session, "p", now(), Some(birth), now());
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(secret, 0);
+        assert_eq!(skip.old_session, 2, "{skip:?}");
+        assert_eq!(skip.total(), 2);
+        // Fresh birth + mtime still ingest.
+        let young = OffsetDateTime::parse("2026-10-10T00:00:00Z", &Rfc3339).unwrap();
+        let (lines, _, skip) =
+            cursor_lines(file.as_bytes(), session, "p", now(), Some(young), now());
+        assert_eq!(texts(&lines), ["old work", "more"]);
+        assert_eq!(skip.old_session, 0);
+        // Parsed tag present → birth gate does not apply (even if birth is old).
+        let tagged = format!(
+            r#"{{"role":"user","message":{{"content":[{{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>tagged</user_query>"}}]}}}}"#
+        );
+        let (lines, _, skip) =
+            cursor_lines(tagged.as_bytes(), session, "p", now(), Some(birth), now());
+        assert_eq!(texts(&lines), ["tagged"]);
+        assert_eq!(skip.old_session, 0);
     }
 }

@@ -13,6 +13,11 @@ No generator. Only record what shipped.
 
 - Opt-in Cursor CLI source: `fatfish source enable cursor` then `fatfish feed-cursor` stores the last 30 days of user prompts from `~/.cursor/projects/**/agent-transcripts/**/*.jsonl` (or `$CURSOR_CONFIG_DIR`). Assistant, tool_use, turn_ended, harness notifications, attachment-only lines and `subagents/` trees are dropped. IDE SQLite (`state.vscdb`, `chats/**/store.db`) is a known gap and is not read. Off by default; `forget --feeder cursor` clears only that feeder (FAT-10).
 
+
+## 2026-11-06: Cursor CLI timestamp parse and birth-time gate (FAT-10)
+
+- `feed-cursor` parses the exact English `<timestamp>…(UTC±H[:MM])</timestamp>` harness prefix when present (weekday must match the date; mismatch rejects the tag). Prompts without their own time take the last parsed time before them, or the first parsed time if they appear before any tag. Sessions with no parsed times keep mtime, but when birth time is available and older than the 30-day window the session's prompts are skipped as `old session` so a still-written file cannot revive older prompts (FAT-10).
+
 ## 2026-11-06: recent follows captured time (BRA-241)
 
 - `recent` and the context newest-first fallback now follow captured time (BRA-241, #275). A wall-clock rollback reorders recent. That is intended: a backfill should not bury newer notes. A future `captured` is still refused at intake by the journal clock (BRA-238), so a future commit date cannot pin a row to the top.
