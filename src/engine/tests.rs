@@ -1333,6 +1333,46 @@ fn recent_and_context_order_by_captured_time() {
     );
 }
 
+/// A future-dated git commit is refused at intake (BRA-238 Issue::Future), so under BRA-241's
+/// captured-time order it cannot outrank a fresh note in recent or the context fallback.
+#[test]
+fn a_future_dated_commit_cannot_outrank_a_fresh_note() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = br#"{"v":1,"feeder":"note","text":"Fresh note","ref":"n1"}"#;
+    assert!(matches!(engine.ingest(note).unwrap()[..], [Status::Ok(_)]));
+    let results = engine
+        .ingest(git_captured("c_future", "2099-01-01T00:00:00Z").as_bytes())
+        .unwrap();
+    assert_eq!(
+        results,
+        [Status::Rejected(Reject {
+            code: "field_invalid",
+            field: Some(("captured", Issue::Future)),
+        })]
+    );
+    let recent = engine.recent(&Query::default()).unwrap();
+    assert_eq!(recent[0].reference.as_deref(), Some("n1"));
+    let refs: Vec<_> = recent.iter().map(|h| h.reference.as_deref()).collect();
+    assert_eq!(refs, [Some("n1")]);
+    assert!(
+        recent
+            .iter()
+            .all(|h| !h.snippet.contains("Backfilled commit c_future"))
+    );
+    let day = Brief {
+        budget: 800,
+        since: Some("30d".into()),
+        ..Brief::default()
+    };
+    let brief = engine.context("", &day).unwrap();
+    assert!(brief.contains("Fresh note"), "{brief}");
+    assert!(
+        !brief.contains("c_future") && !brief.contains("Backfilled commit c_future"),
+        "{brief}"
+    );
+}
+
 /// BRA-238: `captured` in the future or already past the 30-day retention, by the engine's
 /// clock, is `field_invalid`, and so is one not in UTC; on a note it is an unknown field.
 /// Nothing of a refused line is stored.

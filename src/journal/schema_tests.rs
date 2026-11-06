@@ -245,6 +245,8 @@ fn checked_integer_ranges_and_monotonic_domains_are_enforced() {
     }
 }
 
+/// FAIL-10: wall time may go backwards; monotonic bounds and schema checks still hold.
+/// Recent order is a separate concern (BRA-241 captured-time order in journal::tests).
 #[test]
 fn wall_clock_rollback_does_not_change_monotonic_order() {
     let mut value = submitted(persisted());

@@ -1032,7 +1032,9 @@ fn wall_clock_rollback_orders_recent_by_captured_time() {
     s.metadata["representations"][0]["time"] = s.metadata["time"].clone();
     commit(&mut j, s);
     let rows = j.timeline(&workspace(), 10).unwrap();
-    // BRA-241: newest captured first. The later commit has an earlier wall time.
+    // FAIL-10 / BRA-241: recent follows captured wall time, so a wall-clock rollback reorders
+    // it. Intended: a backfill must not bury a newer note. Boot/monotonic/device_sequence stay
+    // consistent; a future captured is still refused at intake (BRA-238).
     assert!(rows[0].envelope["device_sequence"] == "1");
     assert!(rows[0].envelope["time"]["wall_start"] == DATE);
     assert!(rows[1].envelope["device_sequence"] == "2");
