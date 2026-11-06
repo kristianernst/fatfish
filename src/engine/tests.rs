@@ -3,12 +3,25 @@ use crate::policy::clock::ManualClock;
 use crate::runtime::sink::Item;
 use crate::storage::host::{TempDir, random_uuid};
 use crate::storage::{Cell, VerifiedCipher};
+use std::cell::RefCell;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// PR3b (BRA-187): context, status and the read path.
 mod reads;
 mod source_consent;
+
+thread_local! {
+    static INGEST_DIAG: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn record_ingest_diag(line: usize, kind: &str) {
+    INGEST_DIAG.with(|d| d.borrow_mut().push((line, kind.to_owned())));
+}
+
+fn take_ingest_diag() -> Vec<(usize, String)> {
+    INGEST_DIAG.with(|d| std::mem::take(&mut *d.borrow_mut()))
+}
 
 /// 2026-10-01T00:00:00Z in Unix nanoseconds.
 const OCT_1: u64 = 1_790_812_800_000_000_000;
@@ -192,6 +205,7 @@ fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
         [Status::Ok(_)]
     ));
     engine.runtime.sink_mut().inject_storage_fault("index");
+    let _ = take_ingest_diag();
     let batch = [note("beforeline"), note("faultline"), note("afterline")].join("\n");
     let statuses = engine.ingest(batch.as_bytes()).unwrap();
     assert!(
@@ -207,6 +221,12 @@ fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
             ]
         ),
         "{statuses:?}"
+    );
+    let diag = take_ingest_diag();
+    assert_eq!(diag, [(2, "injected_storage_fault".into())], "{diag:?}");
+    assert!(
+        diag.iter().all(|(_, kind)| !kind.contains("faultline")),
+        "diagnostic must not carry line text: {diag:?}"
     );
     let snippets: Vec<_> = engine
         .recent(&Query::default())
@@ -226,6 +246,63 @@ fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
         .collect();
     assert_eq!(snippets, ["afterline", "beforeline", "beforeline"]);
     assert_eq!(engine.runtime.sink().page_hits("faultline"), 0);
+}
+
+/// BRA-251 P2: an admit (consent-read) fault mid-batch is a per-line
+/// `source_state_unreadable`; neighbours still commit. Disk matches statuses.
+#[test]
+fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
+    // Line 1: outer admit + store's inner admit = 2 consent reads. Fail on the 3rd
+    // (line 2's outer admit), after the batch is already open.
+    engine.runtime.sink().inject_consent_read_fault_on(3);
+    let _ = take_ingest_diag();
+    let batch = [note("keep_a"), note("drop_b"), note("keep_c")].join("\n");
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            statuses[..],
+            [
+                Status::Ok(_),
+                Status::Rejected(Reject {
+                    code: "source_state_unreadable",
+                    field: None
+                }),
+                Status::Ok(_),
+            ]
+        ),
+        "{statuses:?}"
+    );
+    let diag = take_ingest_diag();
+    assert_eq!(
+        diag,
+        [(2, "injected_consent_read_fault".into())],
+        "{diag:?}"
+    );
+    assert!(
+        diag.iter().all(|(_, kind)| !kind.contains("drop_b")),
+        "diagnostic must not carry line text: {diag:?}"
+    );
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["keep_c", "keep_a"]);
+    assert_eq!(engine.runtime.sink().page_hits("drop_b"), 0);
+    drop(engine);
+    let engine = home.open().unwrap();
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["keep_c", "keep_a"]);
+    assert_eq!(engine.runtime.sink().page_hits("drop_b"), 0);
 }
 
 /// BRA-221 + BRA-251: a line that fails to store mid-batch rolls back alone; the lines

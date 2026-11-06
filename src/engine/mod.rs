@@ -60,7 +60,7 @@ const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_
 const OTHER: &str = "journal_writer_already_open usage budget_invalid";
 
 /// A content-free v1 code. Anything off the lists above becomes `internal`.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct Error {
     pub code: &'static str,
     /// `Journal format N is newer than this build. Upgrade fatfish`, when that
@@ -69,10 +69,21 @@ pub struct Error {
     /// The feeder a stored gap names that this build doesn't know
     /// (`journal_gap_feeder_unknown`), for the JSON line only.
     pub feeder: Option<String>,
+    /// Raw journal/SQLite token for diagnostics. Never line text. Ignored by Eq.
+    pub detail: Option<String>,
 }
 
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.newer_format == other.newer_format
+            && self.feeder == other.feeder
+    }
+}
+impl Eq for Error {}
+
 impl Error {
-    fn of(code: &str) -> Self {
+    pub fn of(code: &str) -> Self {
         let code = match code {
             "sqlite_query_26" => "wrong_key",
             "journal_missing_no_reset" => "journal_missing",
@@ -87,7 +98,14 @@ impl Error {
             code,
             newer_format: None,
             feeder: None,
+            detail: None,
         }
+    }
+
+    fn with_detail(code: &str, detail: Option<String>) -> Self {
+        let mut err = Self::of(code);
+        err.detail = detail;
+        err
     }
 
     pub fn exit_code(&self) -> i32 {
@@ -110,7 +128,10 @@ impl Error {
 
 impl From<String> for Error {
     fn from(code: String) -> Self {
-        Self::of(&code)
+        // Keep the raw journal/SQLite token when of() collapses it to `internal`.
+        let mut err = Self::of(&code);
+        err.detail = Some(code);
+        err
     }
 }
 
@@ -257,6 +278,18 @@ pub struct Engine {
     pub runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
 }
 
+fn storage_write_error(journal: &mut Journal) -> Error {
+    Error::with_detail("internal", journal.take_last_storage_error())
+}
+
+/// Content-free mid-batch failure note: kind + line number, never line text.
+fn ingest_diag(line: usize, error: &Error) {
+    let kind = error.detail.as_deref().unwrap_or(error.code);
+    let _ = writeln!(std::io::stderr(), "ingest: line {line}: {kind}");
+    #[cfg(test)]
+    tests::record_ingest_diag(line, kind);
+}
+
 impl Engine {
     /// Creates the key and the journal when neither exists. Otherwise it only
     /// finishes interrupted writes (WAL recovery) and checks: a working setup is
@@ -342,7 +375,8 @@ impl Engine {
             return Err(Error::of("batch_too_large"));
         }
         let (mut statuses, mut failed, mut batch) = (Vec::new(), None, false);
-        for raw in lines {
+        for (index, raw) in lines.into_iter().enumerate() {
+            let line_no = index + 1;
             let line = match Line::parse(raw) {
                 Ok(line) => line,
                 Err(code) => {
@@ -357,10 +391,14 @@ impl Engine {
             let hold = match self.admit(feeder) {
                 Ok(hold) => hold,
                 Err(error) => {
-                    failed.get_or_insert(error);
+                    // Admit is a consent read. Once a batch is open, a later admit
+                    // failure must not drop neighbours' statuses (BRA-251 P2).
                     if !self.runtime.sink().batch_open() {
+                        failed.get_or_insert(error);
                         break;
                     }
+                    ingest_diag(line_no, &error);
+                    statuses.push(Status::Rejected(Reject::from("source_state_unreadable")));
                     continue;
                 }
             };
@@ -389,6 +427,7 @@ impl Engine {
                     }
                     // Savepoint rolled back alone: report this line, keep going
                     // (BRA-251). The others still commit.
+                    ingest_diag(line_no, &error);
                     statuses.push(Status::Rejected(Reject::from("write_failed")));
                 }
             }
@@ -453,9 +492,15 @@ impl Engine {
         {
             CaptureOutcome::Accepted(id) => match self.runtime.complete_accepted(&id) {
                 CaptureOutcome::Submitted(id) => id,
+                CaptureOutcome::WriteFailed(_) => {
+                    return Err(storage_write_error(self.runtime.sink_mut()));
+                }
                 _ => return Err(Error::of("internal")),
             },
             CaptureOutcome::Submitted(id) => id,
+            CaptureOutcome::WriteFailed(_) => {
+                return Err(storage_write_error(self.runtime.sink_mut()));
+            }
             _ => return Err(Error::of("internal")),
         };
         let stored = self
@@ -763,6 +808,7 @@ fn source_off(feeder: Feeder) -> Error {
         code: "source_disabled",
         newer_format: None,
         feeder: Some(feeder.id().to_owned()),
+        detail: None,
     }
 }
 
