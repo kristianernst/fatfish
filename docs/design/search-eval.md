@@ -14,8 +14,12 @@ is the hybrid quality lane.
 
 ```sh
 sh scripts/search-eval.sh
-# or: cargo run --locked --quiet --bin search-eval
+# or: cargo run --locked --quiet --example search-eval
 ```
+
+The harness is a Cargo **example** (`examples/search-eval.rs`), not a product
+`[[bin]]`, so `cargo install`, `package.sh` and `repro-release.sh` do not ship it.
+
 
 Pinned clock after ingest: `2026-11-06T12:00:00Z`. Corpus times are within the
 30-day window ending there. Notes have no `captured` field (ingest forbids
@@ -31,7 +35,9 @@ lines carry `captured` on the ingest JSON itself.
 | `tests/fixtures/search-eval/corpus.captured_at.json` | `ref` → RFC 3339 time for the pinned clock |
 | `tests/fixtures/search-eval/queries.json` | Cases with `id`, `type`, `query`, `expected` (refs) |
 
-Case types: `exact-term`, `paraphrase`, `typo`, `recency`, `no-answer`. Queries
+Case types: `exact-term`, `paraphrase`, `typo`, `recency`, `no-answer`. The labels and corpus are frozen; any change bumps an eval version
+printed at the top of the report (currently `search-eval v1`).
+ Queries
 must be at most 8 whitespace terms (`inspector_query_invalid` otherwise).
 
 ## Scoring

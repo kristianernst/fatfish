@@ -1,12 +1,16 @@
-//! FAT-5 search-quality eval (measurement only). Temp journal, pinned clock,
-//! synthetic fixtures under tests/fixtures/search-eval/. Reports recall@5,
-//! recall@10 and MRR overall and per case type. Exit 0 when the harness
-//! finishes scoring; non-zero only if ingest/search/fixture loading breaks.
-//! Scores never fail the build. `sh scripts/search-eval.sh` runs this.
+//! FAT-5 search-quality eval (measurement only). Dev example, not a product
+//! binary: `cargo run --example search-eval` via `scripts/search-eval.sh`.
+//! Temp journal, pinned clock, synthetic fixtures under
+//! tests/fixtures/search-eval/. Reports recall@5, recall@10 and MRR overall
+//! and per case type. Exit 0 when the harness finishes scoring; non-zero only
+//! if ingest/search/fixture loading breaks. Scores never fail the build.
+//!
+//! Eval corpus/labels are frozen as **v1**; bump the version string when they
+//! change (see docs/design/search-eval.md).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -20,6 +24,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 /// ending here.
 const NOW: &str = "2026-11-06T12:00:00Z";
 const LIMIT: usize = 10;
+/// Frozen corpus + query labels. Bump when either fixture changes.
+const EVAL_VERSION: &str = "v1";
 
 struct Temp(PathBuf);
 
@@ -68,11 +74,9 @@ fn run() -> Result<(), String> {
 
     let labelled_refs = labelled_refs(&corpus)?;
     let earliest = earliest_time(&times)?;
-    let dir = std::env::temp_dir().join(format!("fatfish-search-eval-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let temp = Temp(dir);
-    let paths = Paths::under(&temp.0).map_err(|e| e.code.to_owned())?;
+    let temp = Temp(make_eval_temp_dir()?);
+    let dir = temp.0.clone();
+    let paths = Paths::under(&dir).map_err(|e| e.code.to_owned())?;
     // Start at the earliest stamp so ManualClock only advances.
     let clock = Rc::new(ManualClock::new(earliest));
     let wall: Rc<dyn WallClock> = clock.clone();
@@ -97,6 +101,7 @@ fn run() -> Result<(), String> {
     let mut no_answer_clean = 0usize;
     let mut no_answer_n = 0usize;
 
+    println!("search-eval {EVAL_VERSION}");
     println!(
         "search-eval: corpus={} queries={} now={NOW} limit={LIMIT}",
         corpus.lines().filter(|l| !l.is_empty()).count(),
@@ -149,6 +154,60 @@ fn run() -> Result<(), String> {
     println!();
     println!("search-eval: ok (report only; scores do not fail the build)");
     let _ = temp;
+    Ok(())
+}
+
+/// Exclusive temp dir for the eval journal. Never `remove_dir_all` a
+/// predictable path first: a pre-planted symlink/dir must not be followed or
+/// deleted. Optional `FATFISH_SEARCH_EVAL_TEMP` must not already exist.
+fn make_eval_temp_dir() -> Result<PathBuf, String> {
+    if let Ok(forced) = std::env::var("FATFISH_SEARCH_EVAL_TEMP") {
+        let dir = PathBuf::from(forced);
+        create_exclusive_0700(&dir)?;
+        return Ok(dir);
+    }
+    let mut last_err = String::from("make_eval_temp_dir: no attempt");
+    for attempt in 0..32u32 {
+        let name = format!(
+            "fatfish-seval-{}-{:08x}-{}",
+            std::process::id(),
+            nonce_word(attempt),
+            attempt
+        );
+        let dir = std::env::temp_dir().join(name);
+        match create_exclusive_0700(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+fn nonce_word(attempt: u32) -> u32 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    std::process::id().hash(&mut h);
+    attempt.hash(&mut h);
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        dur.as_nanos().hash(&mut h);
+    }
+    h.finish() as u32
+}
+
+fn create_exclusive_0700(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
     Ok(())
 }
 
