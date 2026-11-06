@@ -1802,8 +1802,11 @@ fn status_goldens() {
 
 /// The BRA-188 corpus ranks to the context-fix, context-release and
 /// context-empty goldens. Git commit times keep their offsets from frozen_now,
-/// shifted to today so they stay inside retention. Notes are dated when stored,
-/// which these goldens don't depend on (pickup and recent do, so they stay out).
+/// shifted to today so they stay inside retention. Notes are dated when stored
+/// (the CLI can't backdate them), so pickup and recent stay out. Since BRA-241
+/// (#275) bm25 ties go newest captured first, so at budget 4000, deep in the tie
+/// runs, a note can sit higher than in the golden: there the bullets must be the
+/// golden's, and the git bullets in its order. 200 and 800 stay byte for byte.
 #[test]
 fn context_ranking_matches_the_bra188_goldens() {
     use time::OffsetDateTime;
@@ -1834,15 +1837,37 @@ fn context_ranking_matches_the_bra188_goldens() {
     ] {
         for budget in ["200", "800", "4000"] {
             let run = home.run(&["context", terms, "--budget", budget], "", false);
+            let want = fixture(&format!("context-{task}-{budget}.md"));
+            if budget != "4000" {
+                assert_eq!(
+                    (run.code, run.out.as_str(), run.err.as_str()),
+                    (0, want.as_str(), ""),
+                    "context-{task}-{budget}"
+                );
+                continue;
+            }
+            assert_eq!((run.code, run.err.as_str()), (0, ""), "context-{task}-4000");
+            let (got, want): (Vec<&str>, Vec<&str>) =
+                (run.out.lines().collect(), want.lines().collect());
             assert_eq!(
-                (run.code, run.out.as_str(), run.err.as_str()),
-                (
-                    0,
-                    fixture(&format!("context-{task}-{budget}.md")).as_str(),
-                    ""
-                ),
-                "context-{task}-{budget}"
+                (got.first(), got.last()),
+                (want.first(), want.last()),
+                "context-{task}-4000 header and trailer"
             );
+            let sorted = |lines: &[&str]| -> Vec<String> {
+                let mut v: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+                v.sort_unstable();
+                v
+            };
+            assert_eq!(sorted(&got), sorted(&want), "context-{task}-4000 bullets");
+            let git = |lines: &[&str]| -> Vec<String> {
+                lines
+                    .iter()
+                    .filter(|l| l.starts_with("- [git "))
+                    .map(|l| l.to_string())
+                    .collect()
+            };
+            assert_eq!(git(&got), git(&want), "context-{task}-4000 git order");
         }
     }
     let empty = home.run(
