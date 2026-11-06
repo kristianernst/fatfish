@@ -1129,7 +1129,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-
     /// Mirror openai/codex `create_fake_rollout` line shape exactly: timestamp,
     /// type, payload only — no invented `ordinal` (Legacy history_mode omits it).
     #[test]
