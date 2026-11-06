@@ -16,6 +16,7 @@ sh scripts/test-install.sh
 # cannot silently rot when the allowlisted file moves (BRA-224).
 sh scripts/test-supply-chain.sh
 sh scripts/test-repro-release.sh
+sh scripts/test-search-eval.sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 # owner-ui serve is feature-gated (BRA-224); keep clippy clean with it on too.
@@ -34,6 +35,8 @@ else
 fi
 # ui/space fixture copies and inlined context goldens must match tests/fixtures (BRA-268).
 python3 -B scripts/space-golden-guard.py
+# FAT-5 search-quality eval: prints recall/MRR; never fails on scores.
+sh scripts/search-eval.sh
 if [ "$(uname -s)" = Darwin ]; then
   sh scripts/build-probe.sh
   sh scripts/build-app.sh

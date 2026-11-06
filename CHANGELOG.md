@@ -4,6 +4,10 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-11-06: search-quality eval harness (FAT-5)
+
+- Fixed synthetic search eval: `tests/fixtures/search-eval/` corpus and 40 labelled queries (exact-term, paraphrase, typo, recency, no-answer), ingested through the real ingest path under a pinned clock. `scripts/search-eval.sh` / `cargo run --example search-eval` prints recall@5, recall@10 and MRR (report only in `check.sh`). Docs in `docs/design/search-eval.md` (FAT-5).
+
 ## 2026-11-06: Cursor timestamp P3s and zbus deny reasons (FAT-10 / FAT-12)
 
 - `feed-cursor` only reads `<timestamp>` from the harness prefix before the first `<user_query>` (a quoted tag inside the typed prompt no longer sets its time and stays in the stored text). Leading untagged prompts before the first tag are skipped as `old session` when birth time is older than the 30-day window; young or unavailable birth keeps the prior first-parsed carry (FAT-10).
