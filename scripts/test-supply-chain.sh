@@ -343,6 +343,24 @@ if sh "$openssl_lts" "$tmp/openssl-drift.lock" >"$tmp/out" 2>"$tmp/err"; then
 else
   echo "ok   openssl-lts-drift: $(tr -d '\n' <"$tmp/err")"
 fi
+# Two openssl-src stanzas: a 300.5.x plus a 300.6.x must fail (hidden second version).
+cp "$PWD/Cargo.lock" "$tmp/openssl-mixed.lock"
+printf '\n[[package]]\nname = "openssl-src"\nversion = "300.6.1+3.6.3"\n' >>"$tmp/openssl-mixed.lock"
+if sh "$openssl_lts" "$tmp/openssl-mixed.lock" >"$tmp/out" 2>"$tmp/err"; then
+  echo "FAIL openssl-lts-mixed: two stanzas (300.5 + 300.6) were accepted" >&2
+  fails=$((fails + 1))
+else
+  echo "ok   openssl-lts-mixed: $(tr -d '\n' <"$tmp/err")"
+fi
+# Two 300.5.x stanzas must also fail (duplicate package entries).
+cp "$PWD/Cargo.lock" "$tmp/openssl-dup.lock"
+printf '\n[[package]]\nname = "openssl-src"\nversion = "300.5.4+3.5.4"\n' >>"$tmp/openssl-dup.lock"
+if sh "$openssl_lts" "$tmp/openssl-dup.lock" >"$tmp/out" 2>"$tmp/err"; then
+  echo "FAIL openssl-lts-dup: two 300.5.x stanzas were accepted" >&2
+  fails=$((fails + 1))
+else
+  echo "ok   openssl-lts-dup: $(tr -d '\n' <"$tmp/err")"
+fi
 
 # The guard runs before cargo-deny: a hit stops supply-chain.sh there.
 mkdir -p "$tmp/repo/scripts" "$tmp/repo/src"
