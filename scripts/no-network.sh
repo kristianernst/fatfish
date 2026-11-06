@@ -14,8 +14,11 @@
 #     a "path" literal, relative to the file using it, that stays inside the
 #     repo and names an existing file. include! and #[path] load code: a
 #     "*.rs" file only, scanned too if under target/ or vendor/.
-#     include_str!/include_bytes! files must not contain the word curl,
-#     wget, nc, ssh or scp. include_str or include_bytes anywhere not
+#     include_str!/include_bytes! files must not contain a socket API
+#     ($net: TcpStream, std::net, ...) or the word curl, wget, nc, ssh or
+#     scp (BRA-234: a #![doc = include_str!("../README.md")] doctest would
+#     otherwise open a socket while the guard still passed). include_str or
+#     include_bytes anywhere not
 #     followed by "!" fails (use std::include_str as inc;, a re-export, a
 #     token passed to another macro: m!(0, include_str)): inc!(..) or $n!(..)
 #     would not be seen. So does a use or re-export of include. Those two
@@ -36,8 +39,10 @@
 # still counts). To allow a new socket use, open a ticket and get a ruling
 # first.
 # Accepted (#164 review): in an include_str!/include_bytes! file a tool name
-# split up ("cu" "rl" joined later) or not stored as plain ASCII/UTF-8
-# (UTF-16, escaped, compressed) passes. The scan is for words, not intent.
+# or socket API split up ("cu" "rl", "Tcp" "Stream" joined later) or not
+# stored as plain ASCII/UTF-8 (UTF-16, escaped, compressed) passes. The
+# scan is for words, not intent. A data file that names TcpStream in prose
+# fails under the whole-file $net scan (BRA-234): reword it.
 # Accepted (#165 review, BRA-226): rg does not follow symlinks, so a .rs
 # file or directory linked in from outside the tree (mod netlink; with
 # src/netlink.rs -> elsewhere) is not scanned. A bare include (no _str or
@@ -276,9 +281,10 @@ walked include include
 # existing file: a file generated at build time cannot be scanned.
 # include! and #[path] load code: "*.rs" only. Under target/ or vendor/ (not
 # scanned above) that file is scanned below. include_str!/include_bytes!
-# files are scanned below for a network tool's name as a word: their text is
-# a string literal too, e.g. fed to sh -c. Pure sh per hit, then one rg per
-# list (BRA-225: one rg per include made the guard 5x slower).
+# files are scanned below for a socket API ($net) or a network tool's name
+# as a word (BRA-234): their text is a string literal too, and a doc-include
+# runs any rust fences as doctests. Pure sh per hit, then one rg per list
+# (BRA-225: one rg per include made the guard 5x slower).
 bad=""
 data=""
 code=""
@@ -397,11 +403,12 @@ while IFS= read -r hit; do
     flag "$file" "$nth" "$text ($why)"
   fi
 done <"$tmp/include"
-# One rg over every include_str!/include_bytes! file.
+# One rg over every include_str!/include_bytes! file: socket APIs and tool
+# names (BRA-234 whole-file scan; no fence parsing).
 if [ $# -gt 0 ]; then
   status=0
-  named="$(rg --no-config --text --files-with-matches -w \
-    -e 'curl|wget|nc|ssh|scp' -- "$@")" || status=$?
+  named="$(rg --no-config --text --files-with-matches \
+    -e "$net" -e '\b(curl|wget|nc|ssh|scp)\b' -- "$@")" || status=$?
   case "$status" in
     0)
       while IFS='	' read -r t file nth text; do
@@ -410,7 +417,7 @@ $named
 " in
           *"
 $t
-"*) flag "$file" "$nth" "$text ($t names a network tool)" ;;
+"*) flag "$file" "$nth" "$text ($t has a network API or tool name)" ;;
         esac
       done <<EOF
 $data
