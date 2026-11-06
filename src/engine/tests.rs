@@ -1217,9 +1217,8 @@ fn git_captured(reference: &str, at: &str) -> String {
 }
 
 /// BRA-238: a git line's `captured` is its capture time, so `at`, `--since` and expiry use it.
-/// The order stays commit order (M1.2 FAIL-10), so feed-git sends the oldest first. A line
-/// without one is stamped now, as before, and a ref is still its identity: re-sent, with or
-/// without `captured`, it is a dup.
+/// recent orders by that time (BRA-241). A line without one is stamped now, as before, and a
+/// ref is still its identity: re-sent, with or without `captured`, it is a dup.
 #[test]
 fn captured_is_the_capture_time() {
     let home = Home::new();
@@ -1288,6 +1287,52 @@ fn captured_is_the_capture_time() {
     );
 }
 
+/// BRA-241: recent and the context newest-first fallback order by captured time, not store
+/// order. A note fed before a git backfill stays above those older commits.
+#[test]
+fn recent_and_context_order_by_captured_time() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = br#"{"v":1,"feeder":"note","text":"Note before backfill","ref":"n1"}"#;
+    assert!(matches!(engine.ingest(note).unwrap()[..], [Status::Ok(_)]));
+    // Oldest commits first, as feed-git sends them; both older than the note's wall time.
+    let backfill = [
+        git_captured("c_old", "2026-09-20T00:00:00Z"),
+        git_captured("c_mid", "2026-09-28T00:00:00Z"),
+    ]
+    .join("\n");
+    let results = engine.ingest(backfill.as_bytes()).unwrap();
+    assert!(
+        results.iter().all(|r| matches!(r, Status::Ok(_))),
+        "{results:?}"
+    );
+    let refs = |engine: &Engine| -> Vec<String> {
+        engine
+            .recent(&Query::default())
+            .unwrap()
+            .into_iter()
+            .map(|h| h.reference.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        refs(&engine),
+        vec!["n1".to_owned(), "c_mid".to_owned(), "c_old".to_owned()],
+        "recent must be newest captured first, not last-ingested first"
+    );
+    let day = Brief {
+        budget: 800,
+        since: Some("30d".into()),
+        ..Brief::default()
+    };
+    let brief = engine.context("", &day).unwrap();
+    let at = |needle: &str| brief.find(needle).expect(needle);
+    assert!(
+        at("Note before backfill") < at("Backfilled commit c_mid")
+            && at("Backfilled commit c_mid") < at("Backfilled commit c_old"),
+        "{brief}"
+    );
+}
+
 /// BRA-238: `captured` in the future or already past the 30-day retention, by the engine's
 /// clock, is `field_invalid`, and so is one not in UTC; on a note it is an unknown field.
 /// Nothing of a refused line is stored.
@@ -1323,7 +1368,8 @@ fn captured_out_of_window_or_off_git_is_rejected() {
         .iter()
         .map(|h| h.reference.as_deref().unwrap())
         .collect();
-    assert_eq!(stored, ["inside", "now"]);
+    // BRA-241: newest captured first ("now" is Oct 1; "inside" is Sep 1).
+    assert_eq!(stored, ["now", "inside"]);
 }
 
 /// George P2-1 (BRA-242): the window check comes before the dup check, so an already-stored

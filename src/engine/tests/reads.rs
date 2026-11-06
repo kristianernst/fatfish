@@ -868,7 +868,7 @@ fn prefix_matches_without_letting_the_query_inject_operators() {
     }
 }
 
-/// Items tied on bm25 go newest first (George, 2026-10-08).
+/// Items tied on bm25 go newest captured first (George, 2026-10-08; BRA-241).
 #[test]
 fn context_ties_go_newest_first() {
     let (home, mut engine) = home_at("2026-10-08T06:00:00Z");

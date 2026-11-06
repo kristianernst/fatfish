@@ -1015,7 +1015,7 @@ fn newer_or_interrupted_schema_blocks_without_reinterpretation() {
 }
 
 #[test]
-fn wall_clock_rollback_keeps_monotonic_and_commit_order() {
+fn wall_clock_rollback_orders_recent_by_captured_time() {
     let f = Fixture::new();
     let mut j = f.create();
     let s = submitted(&j, CANARY, "personal", DATE, false);
@@ -1032,8 +1032,11 @@ fn wall_clock_rollback_keeps_monotonic_and_commit_order() {
     s.metadata["representations"][0]["time"] = s.metadata["time"].clone();
     commit(&mut j, s);
     let rows = j.timeline(&workspace(), 10).unwrap();
-    assert!(rows[0].envelope["device_sequence"] == "2");
-    assert!(rows[0].envelope["time"]["wall_start"] == "2026-09-14T08:00:00Z");
+    // BRA-241: newest captured first. The later commit has an earlier wall time.
+    assert!(rows[0].envelope["device_sequence"] == "1");
+    assert!(rows[0].envelope["time"]["wall_start"] == DATE);
+    assert!(rows[1].envelope["device_sequence"] == "2");
+    assert!(rows[1].envelope["time"]["wall_start"] == "2026-09-14T08:00:00Z");
 }
 
 #[test]
