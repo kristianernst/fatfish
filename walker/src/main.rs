@@ -50,7 +50,7 @@ fn run() -> i32 {
         if !line.is_empty() {
             eprintln!("{line}");
         }
-        if line.starts_with("Unknown") { 64 } else { 1 }
+        fatfish_walker::exit_for(&line)
     })
 }
 

@@ -24,6 +24,8 @@ fn source(feeder: Feeder) -> SourceId {
         Feeder::Window => "00000000-0000-4000-8000-000000000046",
         Feeder::Shell => "00000000-0000-4000-8000-000000000047",
         Feeder::Transcript => "00000000-0000-4000-8000-000000000048",
+        Feeder::Codex => "00000000-0000-4000-8000-000000000049",
+        Feeder::Cursor => "00000000-0000-4000-8000-00000000004a",
     };
     SourceId::parse(id).unwrap()
 }

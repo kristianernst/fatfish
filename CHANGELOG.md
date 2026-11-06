@@ -4,9 +4,46 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-11-06: search-eval opt-in hybrid mode (FAT-5)
+
+- `examples/search-eval.rs` / `scripts/search-eval.sh`: opt-in `--mode hybrid` (or `FATFISH_EVAL_MODEL`+`FATFISH_EVAL_RUNTIME`) installs an on-disk EmbeddingGemma + ORT, backfills, and scores hybrid search. Default stays lexical for `check.sh`. Report header is `search-eval v1 mode=<lexical|hybrid> model=<name+hash|none>`. `ORT_DISABLE_TELEMETRY=1` in the script and before ORT init. Docs: `docs/design/search-eval.md`.
+
+## 2026-11-06: FAT-1 migration CLI test coverage
+
+- Fixtures and CLI behaviour tests for the owner-only keyfile path (FAT-1): Keychain-era refuse, loose/symlink/truncated keys, O_EXCL non-overwrite, mid-init SIGKILL invariant (never `journal.db` without `agents.key`). Ryan-only folder-mode cases stay `#[ignore]` until `ryan/fat-1-keyfile` merges. Plan: `docs/design/fat1-migration-test-plan.md`.
+
+## 2026-11-06: search-quality eval harness (FAT-5)
+
+- Fixed synthetic search eval: `tests/fixtures/search-eval/` corpus and 40 labelled queries (exact-term, paraphrase, typo, recency, no-answer), ingested through the real ingest path under a pinned clock. `scripts/search-eval.sh` / `cargo run --example search-eval` prints recall@5, recall@10 and MRR (report only in `check.sh`). Docs in `docs/design/search-eval.md` (FAT-5).
+
+## 2026-11-06: Cursor timestamp P3s and zbus deny reasons (FAT-10 / FAT-12)
+
+- `feed-cursor` only reads `<timestamp>` from the harness prefix before the first `<user_query>` (a quoted tag inside the typed prompt no longer sets its time and stays in the stored text). Leading untagged prompts before the first tag are skipped as `old session` when birth time is older than the 30-day window; young or unavailable birth keeps the prior first-parsed carry (FAT-10).
+- `deny.toml` RUSTSEC-2026-0370/0371/0372 ignore reasons now point at the atspi zbus 6 block, tracked in FAT-12.
+
+## 2026-11-06: Codex CLI prompts feeder (FAT-10)
+
+- Opt-in Codex source: `fatfish source enable codex` then `fatfish feed-codex` stores the last 30 days of user prompts from plain `~/.codex/sessions/**/rollout-*.jsonl` (or `$CODEX_HOME`). Assistant, tool, reasoning, images, injected context and sub-agent rollouts are dropped. Compressed `.jsonl.zst` rollouts are a known gap and are not read. Off by default; `forget --feeder codex` clears only that feeder (FAT-10).
+
+
+## 2026-11-06: Cursor CLI prompts feeder (FAT-10)
+
+- Opt-in Cursor CLI source: `fatfish source enable cursor` then `fatfish feed-cursor` stores the last 30 days of user prompts from `~/.cursor/projects/**/agent-transcripts/**/*.jsonl` (or `$CURSOR_CONFIG_DIR`). Assistant, tool_use, turn_ended, harness notifications, attachment-only lines and `subagents/` trees are dropped. IDE SQLite (`state.vscdb`, `chats/**/store.db`) is a known gap and is not read. Off by default; `forget --feeder cursor` clears only that feeder (FAT-10).
+
+
+## 2026-11-06: Cursor CLI timestamp parse and birth-time gate (FAT-10)
+
+- `feed-cursor` parses the exact English `<timestamp>…(UTC±H[:MM])</timestamp>` harness prefix when present (weekday must match the date; mismatch rejects the tag). Prompts without their own time take the last parsed time before them, or the first parsed time if they appear before any tag. Sessions with no parsed times keep mtime, but when birth time is available and older than the 30-day window the session's prompts are skipped as `old session` so a still-written file cannot revive older prompts (FAT-10).
+
+## 2026-11-06: recent follows captured time (BRA-241)
+
+- `recent` and the context newest-first fallback now follow captured time (BRA-241, #275). A wall-clock rollback reorders recent. That is intended: a backfill should not bury newer notes. A future `captured` is still refused at intake by the journal clock (BRA-238), so a future commit date cannot pin a row to the top.
+
 ## 2026-11-02: global git hook, Linux capture notification, window design fixes
 
+- Privacy fix: with the optional embedding model installed, the ONNX Runtime 1.31 library queued telemetry under `~/.cache/Microsoft/DeveloperTools/.onnxruntime/` and tried to send it to Microsoft despite `with_telemetry(false)`. fatfish now sets `ORT_DISABLE_TELEMETRY=1` at the top of `main` and on the background `embed --backfill`, refuses to load the runtime without it, and `scripts/check.sh` proves the model path makes no network call under `unshare -rn` when the model is present (FAT-5).
 - `fatfish feed-git hook install --global` feeds every commit in every repo through git's global `core.hooksPath`, forwarding to each repo's own hooks. A repo's first commit after install stores its last 30 days. `hook status --global` and `hook uninstall --global` check and undo it (#252).
+- The global hook no longer loops when a repo's `.git/hooks` links to fatfish's hooks or holds a copy of them: a forwarder skips a repo hook that is itself or lives in its dir, and `FATFISH_HOOK_FORWARDED` (fatfish forwarders only) stops a copied forwarder feeding twice. A user hook shared by several repos still runs, and still blocks, in a commit it makes in another repo. Repo hooks keep their exit codes. Install warns while git is off or its state can't be read, and `fatfish status` shows the hook while it is installed (FAT-4).
 - Linux `fatfish capture-window` posts a desktop notification when stdout is not a terminal, as from a desktop shortcut: captured, nothing captured, or window capture off. The window title is not in it; cards are transient and low urgency. Without a notification service, output and exit codes are unchanged (FAT-7, #260).
 - Window design fixes: selected timeline rows use the soft control fill with the focus ring only for keyboard focus, keyboard hints are gone from rows, search and the palette, the timeline is a centered 720 px column, and the empty state shows the fish (FAT-7, #261).
 - The rekey tests no longer depend on today's date; `sh scripts/check.sh` had started failing on main once the wall clock passed mid-October 2026 (FAT-2, #259, #260).

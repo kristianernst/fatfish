@@ -8,7 +8,7 @@ What fatfish does now, what it doesn't do yet, and the platforms it runs on: [do
 
 fatfish keeps a local, encrypted journal of your work on this machine and serves it back to your agents as context. You add notes; an agent reads them back with `fatfish context`.
 
-Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network.
+Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network. (Until FAT-5, the optional ONNX Runtime used for embeddings had its own telemetry; see [docs/scope.md](docs/scope.md).)
 
 What you hand an agent with `fatfish context` goes wherever that agent sends it.
 
@@ -111,7 +111,7 @@ To feed every repo on this machine without setting each one up:
 fatfish feed-git hook install --global
 ```
 
-It sets git's global `core.hooksPath` to fatfish's hooks, which run each repo's own hooks first and then feed the commit. A repo's first commit after install stores its last 30 days. A repo that sets its own `core.hooksPath` (husky, for example) is skipped. If a global `core.hooksPath` is already set, install leaves it alone. `fatfish feed-git hook uninstall --global` unsets it. Nothing is stored until git is enabled.
+It sets git's global `core.hooksPath` to fatfish's hooks, which run each repo's own hooks first and then feed the commit. A repo's first commit after install stores its last 30 days. A repo that sets its own `core.hooksPath` (husky, for example) is skipped, and so is a repo hook that is fatfish's own forwarder (a copy, or `.git/hooks` linked to fatfish's hooks), so it never runs itself. If a global `core.hooksPath` is already set, install leaves it alone. `fatfish feed-git hook uninstall --global` unsets it. Nothing is stored until git is enabled; install warns while it is off, and `fatfish status` shows the hook while it is installed.
 
 `scripts/feed-git.sh` feeds the current repo. It calls `fatfish feed-git`.
 

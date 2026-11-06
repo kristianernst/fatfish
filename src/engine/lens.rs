@@ -79,6 +79,7 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.brave.Browser",
             "org.mozilla.firefox",
             "google-chrome",
+            "google-chrome-stable",
             "chromium",
             "chromium-browser",
             "org.chromium.Chromium",
@@ -106,6 +107,7 @@ const APPS: [(Kind, &[&str]); 9] = [
             "alacritty",
             "foot",
             "xterm",
+            "xfce4-terminal",
         ],
     ),
     (
@@ -146,6 +148,8 @@ const APPS: [(Kind, &[&str]); 9] = [
             "notion-app",
             "org.gnome.TextEditor",
             "gnome-text-editor",
+            "org.gnome.gedit",
+            "gedit",
             "org.kde.kate",
             "kate",
             "libreoffice-writer",
@@ -820,9 +824,24 @@ fn parts<'a>(title: &'a str, app: &str) -> Vec<&'a str> {
         .map(|p| p.trim().trim_start_matches('●').trim())
         .filter(|p| !p.is_empty() && *p != "Edited" && !size(p))
         .collect();
-    // "Visual Studio Code" for Code, "Obsidian v1.9.12" for Obsidian.
-    if !app.is_empty() && parts.last().is_some_and(|p| p.contains(app)) {
-        parts.pop();
+    // Several parts: drop the last if it contains the app ("Visual Studio Code"
+    // for Code, "Obsidian v1.9.12" for Obsidian). One part: drop it if it equals,
+    // starts with or ends with the app; keep it when the name sits in the middle
+    // ("FAT6 xterm synth").
+    if !app.is_empty() {
+        let drop = match parts.as_slice() {
+            [] => false,
+            [p] => {
+                *p == app
+                    || p.strip_prefix(app)
+                        .is_some_and(|rest| rest.starts_with(' '))
+                    || p.strip_suffix(app).is_some_and(|rest| rest.ends_with(' '))
+            }
+            [.., p] => p.contains(app),
+        };
+        if drop {
+            parts.pop();
+        }
     }
     parts
 }
@@ -1113,6 +1132,10 @@ mod tests {
             ["fatfish", "-zsh"]
         );
         assert_eq!(parts("Notes", "Notes"), none);
+        assert_eq!(parts("Visual Studio Code", "Code"), none);
+        assert_eq!(parts("Obsidian v1.9.12", "Obsidian"), none);
+        assert_eq!(parts("FAT6 xterm synth", "xterm"), ["FAT6 xterm synth"]);
+        assert_eq!(parts("hello — xterm", "xterm"), ["hello"]);
     }
 
     /// An Electron editor (Cursor, VS Code): the open file as rust under file and project; the
@@ -1698,6 +1721,47 @@ mod tests {
         );
     }
 
+    /// A one-part Obsidian title that is only the app name (with version) is
+    /// dropped, so the note body leads and "Obsidian v1.9.12" is not a heading.
+    #[test]
+    fn obsidian_title_alone_is_not_the_heading() {
+        let w = tree(
+            "Obsidian",
+            "md.obsidian",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Obsidian v1.9.12"},
+             {"depth":1,"role":"AXTextArea","value":"Ship the lens.\nThen real dumps."}
+            "#,
+        );
+        assert_eq!(w.text, "Ship the lens.\nThen real dumps.");
+        assert!(!w.text.contains("Obsidian v1.9.12"));
+    }
+
+    /// gedit (Linux): the open file's text, not the language list beside it.
+    /// Trimmed from a real AT-SPI dump of gedit 48.1 on synthetic lorem (FAT-6).
+    #[test]
+    fn gedit_keeps_the_open_file_not_the_language_list() {
+        let w = tree(
+            "gedit",
+            "org.gnome.gedit",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"lorem.txt - gedit"},
+             {"depth":1,"role":"AXToolbar"},
+              {"depth":2,"role":"AXButton","title":"Save"},
+             {"depth":1,"role":"AXList"},
+              {"depth":2,"role":"AXStaticText","title":"Plain Text","value":"Plain Text"},
+              {"depth":2,"role":"AXStaticText","title":"Python","value":"Python"},
+             {"depth":1,"role":"AXTextArea","value":"Lorem ipsum dolor sit amet, consectetur adipiscing elit.\nSed do eiusmod tempor incididunt ut labore et dolore magna aliqua.\n"}
+            "#,
+        );
+        assert_eq!(
+            w.text,
+            "lorem.txt\nLorem ipsum dolor sit amet, consectetur adipiscing elit.\nSed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+        );
+        assert!(!w.text.contains("Plain Text"));
+        assert!(!w.text.contains("Python"));
+    }
+
     /// Each Linux id reads exactly like a Mac app of its kind, and unlike a page.
     #[test]
     fn linux_ids_read_like_their_mac_kind() {
@@ -1739,7 +1803,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 51);
+        assert_eq!(checked, 55);
     }
 
     /// An app with no profile reads like a page, as before: its sidebar stays in.

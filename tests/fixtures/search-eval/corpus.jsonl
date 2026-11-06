@@ -1,0 +1,38 @@
+{"v":1,"feeder":"note","text":"Remember: rotate the oauth token refresh path before the Monday deploy.","ref":"note-oauth-refresh"}
+{"v":1,"feeder":"git","text":"Add oauth helper for token refresh in the auth module","ref":"git-oauth-helper","locator":"fatfish","captured":"2026-11-05T16:20:00Z"}
+{"v":1,"feeder":"shell","text":"curl -s http://127.0.0.1:8080/oauth/token/refresh","ref":"shell-oauth-curl","locator":"laptop","captured":"2026-11-04T09:15:00Z"}
+{"v":1,"feeder":"note","text":"Old note: oauth token refresh used to live in scripts/auth.sh","ref":"note-oauth-old"}
+{"v":1,"feeder":"git","text":"Verify stripe webhook signature before accepting payment events","ref":"git-stripe-webhook","locator":"payments","captured":"2026-11-06T08:40:00Z"}
+{"v":1,"feeder":"note","text":"Stripe callback rejects forged payment provider signatures","ref":"note-stripe-callback"}
+{"v":1,"feeder":"transcript","text":"User: why are stripe webhooks returning 400 on signature check","ref":"transcript-stripe-debug","locator":"claude-payments","captured":"2026-11-03T19:30:00Z"}
+{"v":1,"feeder":"shell","text":"kubectl rollout status deploy/fatfish-api -n prod","ref":"shell-kubectl-rollout","locator":"ops","captured":"2026-11-06T11:10:00Z"}
+{"v":1,"feeder":"git","text":"Add readiness probe delay for the kubelet rollout","ref":"git-k8s-probe","locator":"fatfish","captured":"2026-11-02T13:00:00Z"}
+{"v":1,"feeder":"note","text":"If kubectl rollout fails, roll back to the previous chart revision","ref":"note-k8s-rollback"}
+{"v":1,"feeder":"git","text":"Pin SQLCipher amalgamation sha256 in build.rs","ref":"git-sqlcipher-pin","locator":"fatfish","captured":"2026-11-01T17:45:00Z"}
+{"v":1,"feeder":"note","text":"Journal key lives under the agents key path; never log the sqlcipher key","ref":"note-sqlcipher-key"}
+{"v":1,"feeder":"codex","text":"How does fatfish verify the vendored sqlcipher amalgamation at build time","ref":"codex-sqlcipher-q","locator":"codex-home","captured":"2026-11-05T21:00:00Z"}
+{"v":1,"feeder":"git","text":"Fuse bm25 and dense ranks with RRF k=60 for hybrid search","ref":"git-hybrid-rrf","locator":"fatfish","captured":"2026-10-28T12:00:00Z"}
+{"v":1,"feeder":"note","text":"EmbeddingGemma 2 stores 256d vectors beside the journal FTS index","ref":"note-embed-gemma"}
+{"v":1,"feeder":"cursor","text":"Explain how local embeddings fuse with bm25 in fatfish search","ref":"cursor-embed-prompt","locator":"cursor-proj","captured":"2026-11-06T07:50:00Z"}
+{"v":1,"feeder":"git","text":"Wayland capture picks the one AT-SPI frame marked ACTIVE","ref":"git-wayland-active","locator":"fatfish","captured":"2026-10-30T15:10:00Z"}
+{"v":1,"feeder":"note","text":"Pause capture before a screen share; resume is explicit","ref":"note-capture-pause"}
+{"v":1,"feeder":"shell","text":"fatfish capture-window --dry-run","ref":"shell-capture-window","locator":"desk","captured":"2026-11-05T12:00:00Z"}
+{"v":1,"feeder":"note","text":"feed-cursor stores only user prompts from agent-transcripts jsonl","ref":"note-feed-cursor"}
+{"v":1,"feeder":"git","text":"Add feed-codex for Codex CLI rollout jsonl user prompts","ref":"git-feed-codex","locator":"fatfish","captured":"2026-11-06T10:55:00Z"}
+{"v":1,"feeder":"transcript","text":"User: which feeders store prompts from codex and cursor","ref":"transcript-feeders","locator":"claude-fatfish","captured":"2026-11-01T09:00:00Z"}
+{"v":1,"feeder":"note","text":"Ship the search eval harness before Friday deadline","ref":"note-deadline-recent"}
+{"v":1,"feeder":"note","text":"Ship the search eval harness before Friday deadline","ref":"note-deadline-old"}
+{"v":1,"feeder":"git","text":"Tighten rate limit on the public ingest endpoint","ref":"git-rate-limit-recent","locator":"api","captured":"2026-11-06T11:00:00Z"}
+{"v":1,"feeder":"git","text":"Tighten rate limit on the public ingest endpoint","ref":"git-rate-limit-old","locator":"api","captured":"2026-10-18T11:00:00Z"}
+{"v":1,"feeder":"note","text":"Calendar sync drops recurring events after a timezone change","ref":"note-calendar-sync"}
+{"v":1,"feeder":"git","text":"Regenerate protobuf schema for the capture envelope","ref":"git-protobuf-schema","locator":"wire","captured":"2026-11-02T10:00:00Z"}
+{"v":1,"feeder":"shell","text":"rsync -a --delete /var/lib/fatfish/ /mnt/backup/fatfish/","ref":"shell-rsync-backup","locator":"backup","captured":"2026-11-01T22:00:00Z"}
+{"v":1,"feeder":"note","text":"Everything stays on this machine; the journal never phones home","ref":"note-privacy-local"}
+{"v":1,"feeder":"git","text":"no-network.sh fails closed if rg is missing","ref":"git-no-network-guard","locator":"fatfish","captured":"2026-10-25T14:30:00Z"}
+{"v":1,"feeder":"codex","text":"Confirm fatfish makes no outbound network calls from the binary","ref":"codex-privacy-q","locator":"codex-home","captured":"2026-11-04T20:10:00Z"}
+{"v":1,"feeder":"note","text":"Water the basil and prune the tomato vines this weekend","ref":"note-filler-garden"}
+{"v":1,"feeder":"git","text":"Rewrite the homepage hero copy for the autumn launch","ref":"git-filler-readme","locator":"site","captured":"2026-10-21T11:00:00Z"}
+{"v":1,"feeder":"shell","text":"df -h /var && du -sh /var/log","ref":"shell-filler-df","locator":"ops","captured":"2026-10-19T07:00:00Z"}
+{"v":1,"feeder":"transcript","text":"User: recipe for sourdough with a cold overnight proof","ref":"transcript-filler-cook","locator":"claude-cook","captured":"2026-10-17T18:00:00Z"}
+{"v":1,"feeder":"cursor","text":"Make the sidebar sticky below the top nav on wide screens","ref":"cursor-filler-css","locator":"cursor-web","captured":"2026-10-16T13:00:00Z"}
+{"v":1,"feeder":"note","text":"Pack the passport and the USB-C hub for the Berlin trip","ref":"note-filler-travel"}

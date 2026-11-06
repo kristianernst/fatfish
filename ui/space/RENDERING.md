@@ -7,7 +7,8 @@ committed.
 ## The renderer
 
 - Headless Chrome or Chromium on Linux. The committed proofs come from Google Chrome
-  154.0.8037.97 on Debian 13. render-proofs.py refuses to run on any other OS.
+  154.0.8037.97 on Debian 13, tested again on 156.0.8078.47 with identical bytes.
+  render-proofs.py refuses to run on any other OS.
 - Each job has a fixed viewport, a device scale factor of 1 and no font hinting.
 - Inter and Geist Mono must be installed, and fc-match must resolve both. The script checks that
   before it starts. No font, and nothing else, is fetched from the network.

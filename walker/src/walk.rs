@@ -142,7 +142,7 @@ pub async fn active(session_addr: &str) -> Result<(Focus, Tree), String> {
         found = Some((dest, path, frame));
     }
     let Some((dest, path, frame)) = found else {
-        return Err("No window in front has accessibility. Nothing was read.".into());
+        return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
     };
     let app = match proxy(&a11y, dest, path).await {
         Ok(node) => node.name().await.unwrap_or_default(),

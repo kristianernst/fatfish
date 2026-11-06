@@ -1,4 +1,23 @@
-//! Local display check. The walk itself is Linux-only.
+//! Local display check, and the exits `fatfish capture-window` reads.
+//! The walk itself is Linux-only. The `fatfish` binary does not link this crate.
+
+/// X11 found no focused window.
+pub const NO_FOCUSED_WINDOW: &str = "No focused window.";
+
+/// Wayland found no accessible window in front.
+pub const NO_WINDOW_ACCESSIBILITY: &str = "No window in front has accessibility. Nothing was read.";
+
+/// Both no-window lines. `fatfish` uses 2 for engine errors, so it does not forward this.
+pub const EXIT_NO_WINDOW: i32 = 2;
+
+/// Process exit for a walker error line. Unknown options stay 64; everything else is 1.
+pub fn exit_for(line: &str) -> i32 {
+    match line {
+        NO_FOCUSED_WINDOW | NO_WINDOW_ACCESSIBILITY => EXIT_NO_WINDOW,
+        line if line.starts_with("Unknown") => 64,
+        _ => 1,
+    }
+}
 
 /// A local X11 display: `:N`, `:N.S`, or a `unix:` socket.
 /// `host:N` names a remote display and is refused.

@@ -22,6 +22,7 @@ use fatfish_spikes::engine::{
     Ask, Brief, Consent, Continuity, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
     Reader, Reads, Reject, Selector, Status, Window,
 };
+use fatfish_spikes::journal::RUNTIME_TELEMETRY_OFF;
 use fatfish_spikes::policy::clock::MonotonicClock;
 use fatfish_spikes::policy::ids::Feeder;
 use serde::Serialize;
@@ -202,6 +203,13 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // FAT-5: ONNX Runtime reads ORT_DISABLE_TELEMETRY when it starts, which is
+    // later and on demand (ort's load-dynamic), possibly on another thread.
+    // SAFETY: this is the first statement of main, so this process has one
+    // thread: std starts none before main, nothing linked here starts one
+    // from a static constructor, and ONNX Runtime is not loaded yet. No
+    // other thread can read or write the environment while it is set.
+    unsafe { std::env::set_var(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1) };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let json = !std::io::stdout().is_terminal() || raw.iter().any(|a| a == "--json");
     let (args, parsed) = match Args::parse(&raw) {
@@ -215,6 +223,19 @@ fn main() -> ExitCode {
     };
     let result = parsed.and_then(|()| cli.run());
     ExitCode::from(result.unwrap_or_else(|fail| cli.fail(fail)))
+}
+
+/// The background `embed --backfill`. It sets ORT_DISABLE_TELEMETRY itself
+/// too, so the child that loads ONNX Runtime has it from its first
+/// instruction, whatever its own `main` does (FAT-5).
+fn backfill_command(exe: &Path, home: Option<&Path>) -> Command {
+    let mut child = Command::new(exe);
+    child.args(["embed", "--backfill"]);
+    if let Some(home) = home {
+        child.arg("--home").arg(home);
+    }
+    child.env(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1);
+    child
 }
 
 impl Cli {
@@ -251,7 +272,14 @@ impl Cli {
         }
         if !matches!(
             command.as_str(),
-            "search" | "context" | "source" | "feed-git" | "feed-shell" | "feed-transcripts"
+            "search"
+                | "context"
+                | "source"
+                | "feed-git"
+                | "feed-shell"
+                | "feed-transcripts"
+                | "feed-codex"
+                | "feed-cursor"
         ) && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -279,10 +307,16 @@ impl Cli {
             self.embed_later();
             return exit;
         }
-        if command == "feed-shell" || command == "feed-transcripts" {
+        if command == "feed-shell"
+            || command == "feed-transcripts"
+            || command == "feed-codex"
+            || command == "feed-cursor"
+        {
             let exit = match command.as_str() {
                 "feed-shell" => self.feed_shell(wait),
-                _ => self.feed_transcripts(wait),
+                "feed-transcripts" => self.feed_transcripts(wait),
+                "feed-codex" => self.feed_codex(wait),
+                _ => self.feed_cursor(wait),
             };
             self.embed_later();
             return exit;
@@ -350,8 +384,9 @@ impl Cli {
             }
             "status" => {
                 let health = reader()?.status()?;
+                let hook = feed_git::global_hook_installed(paths);
                 if self.json {
-                    say(&status::json(&health, &local_offset))?;
+                    say(&status::json(&health, &local_offset, hook))?;
                 } else {
                     let lime = color().then_some(match std::env::var("COLORTERM").as_deref() {
                         Ok("truecolor" | "24bit") => "\x1b[38;2;184;204;122m",
@@ -359,6 +394,11 @@ impl Cli {
                     });
                     for line in status::text(&health, &local_offset, lime) {
                         say(&line)?;
+                    }
+                    if hook {
+                        for line in status::global_hook(&health) {
+                            say(&line)?;
+                        }
                     }
                 }
                 Ok(status::exit(&health))
@@ -481,12 +521,7 @@ impl Cli {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        let mut child = Command::new(exe);
-        child.args(["embed", "--backfill"]);
-        if let Some(home) = &self.args.home {
-            child.arg("--home").arg(home);
-        }
-        let _ = child
+        let _ = backfill_command(&exe, self.args.home.as_deref())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -626,11 +661,7 @@ impl Cli {
             let read = std::io::stdin()
                 .take(MAX_INPUT_BYTES + 1)
                 .read_to_end(&mut input);
-            read.map_err(|_| Error {
-                code: "internal",
-                newer_format: None,
-                feeder: None,
-            })?;
+            read.map_err(|_| Error::of("internal"))?;
             engine.ingest(&input)?
         };
         self.report(&statuses)
@@ -655,10 +686,17 @@ impl Cli {
             let _ = std::io::stderr().write_all(&out.stderr);
         }
         if !out.status.success() {
-            if no_window_in_front(&out.stderr) {
+            let code = out.status.code();
+            if no_window_in_front(code) {
                 notice("Nothing captured", "No window in front");
             }
-            return Ok(out.status.code().unwrap_or(1).try_into().unwrap_or(1));
+            // This process uses 2 for engine errors, so the walker's code is not forwarded.
+            let code = match code {
+                Some(WALKER_NO_WINDOW) => 1,
+                Some(code) => u8::try_from(code).unwrap_or(1),
+                None => 1,
+            };
+            return Ok(code);
         }
         // Again before ingest, so a pause during the walk stores nothing.
         if let Some(line) = journal_window(&open()?)? {
@@ -680,11 +718,7 @@ impl Cli {
         let read = std::io::stdin()
             .take(MAX_INPUT_BYTES + 1)
             .read_to_end(&mut input);
-        read.map_err(|_| Error {
-            code: "internal",
-            newer_format: None,
-            feeder: None,
-        })?;
+        read.map_err(|_| Error::of("internal"))?;
         self.store_window(&input, open)
     }
 
@@ -716,10 +750,28 @@ impl Cli {
                 Err(reject) => self.report(&[Status::Rejected(reject)]),
             };
         }
+        let spoken = match self.json {
+            true => None,
+            false => window.as_ref().ok().and_then(|w| {
+                window_title(&w.text).map(|title| captured_sentence(&w.locator, title))
+            }),
+        };
+        if !self.json
+            && window
+                .as_ref()
+                .is_ok_and(|w| window_title(&w.text).is_none())
+        {
+            say("Nothing captured. The window has no text.")?;
+            return Ok(1);
+        }
         let status = match window.and_then(Window::line) {
             Ok(line) => open()?.store(&line)?,
             Err(reject) => Status::Rejected(reject),
         };
+        if let (false, Status::Ok(_), Some(line)) = (self.json, &status, spoken) {
+            say(&line)?;
+            return Ok(0);
+        }
         self.report(&[status])
     }
 
@@ -889,7 +941,7 @@ impl Cli {
         let feeder = |name: &str| {
             Feeder::parse(name).ok_or_else(|| {
                 Fail::Usage(
-                    "--feeder must be git, note, window, shell or transcript, \
+                    "--feeder must be git, note, window, shell, transcript or codex, \
                      for example --feeder git"
                         .into(),
                 )
@@ -962,11 +1014,7 @@ impl Cli {
                 .parse()
                 .ok()
                 .filter(|n| (100..=4000).contains(n))
-                .ok_or(Fail::Engine(Error {
-                    code: "budget_invalid",
-                    newer_format: None,
-                    feeder: None,
-                }))?,
+                .ok_or(Fail::Engine(Error::of("budget_invalid")))?,
         };
         let brief = Brief {
             budget,
@@ -1000,8 +1048,7 @@ fn terminal_stdin(command: &str, reads: &str) -> Result<(), Fail> {
 }
 
 fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
-    let usage =
-        "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts";
+    let usage = "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts|codex|cursor";
     let [action, source] = words else {
         return Err(Fail::Usage(usage.into()));
     };
@@ -1021,7 +1068,7 @@ fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
         .find(|feeder| status::cli_name(*feeder) == source)
     else {
         return Err(Fail::Usage(format!(
-            "Unknown source: {source}. Use git, notes, window, shell or transcripts"
+            "Unknown source: {source}. Use git, notes, window, shell, transcripts, codex or cursor"
         )));
     };
     Ok((ask, feeder))
@@ -1054,16 +1101,60 @@ fn notice(summary: &str, body: &str) {
 }
 
 fn notice_hold(line: &str) {
-    if line == copy::source_line("window", false) {
+    if off_notice(line) {
         notice("Window capture is off", "Turn it on in fatfish sources");
     }
 }
 
-fn no_window_in_front(stderr: &[u8]) -> bool {
-    matches!(
-        String::from_utf8_lossy(stderr).trim(),
-        "No focused window." | "No window in front has accessibility. Nothing was read."
-    )
+fn off_notice(line: &str) -> bool {
+    line == copy::source_line("window", false)
+}
+
+/// The walker's exit when nothing is in front.
+const WALKER_NO_WINDOW: i32 = 2;
+
+fn no_window_in_front(code: Option<i32>) -> bool {
+    code == Some(WALKER_NO_WINDOW)
+}
+
+/// First non-empty line of a window's text, which is what the terminal sentence quotes.
+fn window_title(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn captured_sentence(locator: &str, title: &str) -> String {
+    format!("Captured “{}” from {locator}.", quoted(title))
+}
+
+/// The quoted line: controls and bidi marks become spaces, and a line past 80 chars ends in "...".
+fn quoted(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| if hidden(c) { ' ' } else { c })
+        .collect();
+    match clean.chars().count() > 80 {
+        true => {
+            let mut cut: String = clean.chars().take(77).collect();
+            cut.push_str("...");
+            cut
+        }
+        false => clean,
+    }
+}
+
+/// C0/C1 controls, plus bidi marks and the line and paragraph separators.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+        )
 }
 
 /// The app name only. The window title stays in the journal.
@@ -1109,11 +1200,7 @@ fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
     let xdg = |name, fallback| {
         let dir = env(name).filter(|p| p.is_absolute());
         dir.or_else(|| env("HOME").map(|home| home.join(fallback)))
-            .ok_or(Fail::Engine(Error {
-                code: "internal",
-                newer_format: None,
-                feeder: None,
-            }))
+            .ok_or(Fail::Engine(Error::of("internal")))
     };
     Ok(Paths {
         key: xdg("XDG_CONFIG_HOME", ".config")?.join("fatfish/agents.key"),
@@ -1253,6 +1340,27 @@ mod tests {
 
     use super::*;
 
+    /// FAT-5: the background child that loads ONNX Runtime is started with
+    /// ORT_DISABLE_TELEMETRY=1 in its own environment.
+    #[test]
+    fn the_backfill_child_turns_runtime_telemetry_off() {
+        for home in [None, Some(std::path::Path::new("/tmp/fatfish-home"))] {
+            let child = backfill_command(std::path::Path::new("/bin/fatfish"), home);
+            let envs: Vec<_> = child.get_envs().collect();
+            assert!(
+                envs.contains(&(
+                    std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.0),
+                    Some(std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.1))
+                )),
+                "{envs:?}"
+            );
+            assert_eq!(RUNTIME_TELEMETRY_OFF, ("ORT_DISABLE_TELEMETRY", "1"));
+            let args: Vec<_> = child.get_args().collect();
+            assert_eq!(&args[..2], ["embed", "--backfill"]);
+            assert_eq!(args.len(), if home.is_some() { 4 } else { 2 });
+        }
+    }
+
     #[test]
     fn captured_notice_names_the_app_only() {
         let body = |raw: &str| captured_body(raw.as_bytes());
@@ -1270,11 +1378,88 @@ mod tests {
             ""
         );
         assert_eq!(body("not json"), "");
-        assert!(no_window_in_front(b"No focused window.\n"));
-        assert!(no_window_in_front(
-            b"No window in front has accessibility. Nothing was read.\n"
-        ));
-        assert!(!no_window_in_front(b"No display on this machine.\n"));
+        assert_eq!(WALKER_NO_WINDOW, fatfish_walker::EXIT_NO_WINDOW);
+        let focused = fatfish_walker::exit_for(fatfish_walker::NO_FOCUSED_WINDOW);
+        let unread = fatfish_walker::exit_for(fatfish_walker::NO_WINDOW_ACCESSIBILITY);
+        assert_eq!(focused, WALKER_NO_WINDOW);
+        assert_eq!(unread, WALKER_NO_WINDOW);
+        assert!(no_window_in_front(Some(focused)));
+        assert!(no_window_in_front(Some(unread)));
+        assert!(!no_window_in_front(Some(fatfish_walker::exit_for(
+            "No display on this machine."
+        ))));
+        assert_eq!(fatfish_walker::exit_for("Unknown option: --nope"), 64);
+        let firefox =
+            Window::parse(br#"{"v":1,"app":"Firefox","nodes":[{"title":"Release notes"}]}"#)
+                .unwrap();
+        let title = window_title(&firefox.text).unwrap();
+        assert_eq!(title, "Release notes");
+        assert_eq!(
+            captured_sentence(&firefox.locator, title),
+            "Captured “Release notes” from Firefox."
+        );
+        assert!(window_title("").is_none());
+        assert!(window_title("\n  \n").is_none());
+    }
+
+    #[test]
+    fn a_quoted_title_drops_controls_and_stays_within_80_chars() {
+        let title = "\u{1b}]0;pwn\u{7}Release \u{1b}[31mnotes";
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "app": "Firefox",
+            "nodes": [{"title": title}],
+        }))
+        .unwrap();
+        let window = Window::parse(&raw).unwrap();
+        let line = window_title(&window.text).unwrap();
+        let sentence = captured_sentence(&window.locator, line);
+        assert!(sentence.chars().all(|c| !c.is_control()));
+        assert_eq!(
+            sentence,
+            "Captured “ ]0;pwn Release  [31mnotes” from Firefox."
+        );
+        let long = "æ".repeat(81);
+        let cut = quoted(&long);
+        assert_eq!(cut.chars().count(), 80);
+        assert!(cut.ends_with("..."));
+        assert_eq!(cut.chars().filter(|c| *c == 'æ').count(), 77);
+        assert_eq!(quoted(&"æ".repeat(80)).chars().count(), 80);
+        assert!(!quoted(&"æ".repeat(80)).contains("..."));
+        let rlo = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "app": "Firefox",
+            "nodes": [{"title": "safe\u{202E}txt.exe"}],
+        }))
+        .unwrap();
+        let spoofed = Window::parse(&rlo).unwrap();
+        let sentence = captured_sentence("Firefox", window_title(&spoofed.text).unwrap());
+        assert!(!sentence.contains('\u{202E}'));
+        assert_eq!(sentence, "Captured “safe txt.exe” from Firefox.");
+        let marks = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}ok";
+        assert_eq!(quoted(marks), "           ok");
+        assert_eq!(quoted("\u{061C}ok"), " ok");
+        assert_eq!(quoted("\u{2028}ok"), " ok");
+        assert_eq!(quoted("\u{2029}ok"), " ok");
+    }
+
+    #[test]
+    fn the_window_off_line_is_the_off_notice() {
+        let off = copy::source_line("window", false);
+        assert_eq!(
+            off,
+            "Window capture is off. Run fatfish source enable window."
+        );
+        assert!(off_notice(&off));
+        assert!(!off_notice(&copy::source_line("window", true)));
+        assert_eq!(
+            copy::source_line("window", true),
+            "Window capture is paused. Run fatfish source resume window."
+        );
+        for feeder in ["note", "git", "shell", "transcript", "codex", "cursor"] {
+            assert!(!off_notice(&copy::source_line(feeder, false)));
+            assert!(!off_notice(&copy::source_line(feeder, true)));
+        }
     }
 
     #[test]
@@ -1286,8 +1471,8 @@ mod tests {
         let clock = Rc::new(ManualClock::new(0));
         Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
         let mut engine = Engine::open(&paths, clock, Duration::ZERO).unwrap();
-        let off = "window is off. Run fatfish source enable window";
-        let paused = "window is paused. Run fatfish source resume window";
+        let off = "Window capture is off. Run fatfish source enable window.";
+        let paused = "Window capture is paused. Run fatfish source resume window.";
         let hold = |engine: &Engine| match journal_window(engine) {
             Ok(line) => line,
             Err(_) => panic!("journal read failed"),
