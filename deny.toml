@@ -59,7 +59,9 @@ highlight = "all"
 #
 # openssl-sys and openssl-src are NOT banned: openssl-sys (vendored, non-macOS)
 # is SQLCipher's crypto provider (AES/HMAC/PBKDF2/RAND only) and openssl-src is
-# its build-dependency. No TLS or socket use. Pin plan: BRA-211.
+# its build-dependency. No TLS or socket use. openssl-src is pinned to ~300.5
+# (OpenSSL 3.5 LTS) in Cargo.toml; scripts/check-openssl-lts.sh fails if
+# Cargo.lock drifts off 300.5.x (BRA-211).
 deny = [
     # HTTP clients and servers
     { crate = "reqwest", reason = "reqwest is an HTTP client. BRA-220: Your journal stays on this machine, encrypted with your key. fatfish itself never sends anything over the network." },

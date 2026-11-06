@@ -38,6 +38,8 @@ cd "$(dirname "$0")/.."
 
 # Offline and cheap, so it runs first; needs rg. Fails before any cargo-deny.
 sh scripts/no-network.sh
+# BRA-211: openssl-src on OpenSSL 3.5 LTS (offline lock check).
+sh scripts/check-openssl-lts.sh
 
 # rustup's cargo must win over an older distro cargo (see CONTRIBUTING).
 PATH="$HOME/.cargo/bin:$PATH"

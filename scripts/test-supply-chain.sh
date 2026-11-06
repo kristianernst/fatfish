@@ -98,7 +98,8 @@ unset FATFISH_CARGO_TOOLS
 
 # 4. No cargo anywhere (no ~/.cargo/bin, PATH without /usr/bin): CARGO is
 #    left as the caller had it, never exported empty. The override dir's
-#    cargo is not used. The no-network guard needs mktemp and rm.
+#    cargo is not used. The no-network guard needs mktemp and rm; the
+#    openssl-lts lock check (BRA-211) needs sed.
 mkdir -p "$tmp/nocargo"
 for tool in sh dirname sed mktemp rm; do
   ln -s "$(command -v "$tool")" "$tmp/nocargo/$tool"
@@ -324,6 +325,25 @@ guard include-split-paren 1 src/lib.rs "$(printf 'const C: &str = include_str!\n
 guard bind-replace 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0".replace("127.0.0.1", "0.0.0.0")); }')"
 guard bind-tuple-expr 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("127.0.0.1".replace("127.0.0.1", "0.0.0.0"), 0)); }')"
 guard bind-loopback-port 0 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f(port: u16) { TcpListener::bind(("127.0.0.1", port)); }')"
+# BRA-211: openssl-src must stay on OpenSSL 3.5 LTS (300.5.x).
+openssl_lts="$PWD/scripts/check-openssl-lts.sh"
+if ! sh "$openssl_lts" "$PWD/Cargo.lock" >"$tmp/out" 2>"$tmp/err"; then
+  echo "FAIL openssl-lts-ok: real Cargo.lock rejected" >&2
+  cat "$tmp/err" >&2
+  fails=$((fails + 1))
+else
+  echo "ok   openssl-lts-ok: $(sed -n 's/^openssl-lts: ok //p' "$tmp/out")"
+fi
+# Drift: a lock on 300.6.x must fail (scratch file, not committed).
+cp "$PWD/Cargo.lock" "$tmp/openssl-drift.lock"
+sed -i 's/version = "300\.5\.[^"]*"/version = "300.6.1+3.6.3"/' "$tmp/openssl-drift.lock"
+if sh "$openssl_lts" "$tmp/openssl-drift.lock" >"$tmp/out" 2>"$tmp/err"; then
+  echo "FAIL openssl-lts-drift: non-3.5 lock was accepted" >&2
+  fails=$((fails + 1))
+else
+  echo "ok   openssl-lts-drift: $(tr -d '\n' <"$tmp/err")"
+fi
+
 # The guard runs before cargo-deny: a hit stops supply-chain.sh there.
 mkdir -p "$tmp/repo/scripts" "$tmp/repo/src"
 cp "$script" "$tmp/repo/scripts/supply-chain.sh"
