@@ -329,7 +329,10 @@ impl Engine {
     /// One result per stdin line, in order. Over 500 lines or 8 MiB, nothing
     /// is stored (`batch_too_large`). The lines commit in one transaction and no
     /// result is returned before it does. A line that fails to store rolls back
-    /// alone: the others still commit, then the call returns its error.
+    /// alone (BRA-221): the others still commit, and that line is
+    /// `Status::Rejected` with `write_failed` (BRA-251). If SQLite rolls the
+    /// whole batch back by itself, nothing is acked and the call returns
+    /// `internal`.
     pub fn ingest(&mut self, input: &[u8]) -> Result<Vec<Status>, Error> {
         let mut lines: Vec<&[u8]> = input.split(|b| *b == b'\n').collect();
         if lines.last().is_some_and(|line| line.is_empty()) {
@@ -378,12 +381,15 @@ impl Engine {
             match stored {
                 Ok(status) => statuses.push(status),
                 Err(error) => {
-                    failed.get_or_insert(error);
                     // SQLite rolled the whole batch back by itself: write nothing
-                    // more, and the COMMIT below fails.
+                    // more, nothing is acked, and the COMMIT below fails (BRA-221).
                     if !self.runtime.sink().batch_open() {
+                        failed.get_or_insert(error);
                         break;
                     }
+                    // Savepoint rolled back alone: report this line, keep going
+                    // (BRA-251). The others still commit.
+                    statuses.push(Status::Rejected(Reject::from("write_failed")));
                 }
             }
         }

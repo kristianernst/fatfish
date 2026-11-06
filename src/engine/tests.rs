@@ -180,7 +180,56 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
     );
 }
 
-/// BRA-221: a line that fails to store mid-batch rolls back alone; the lines around it commit.
+/// BRA-251: a mid-batch storage error is a per-line `write_failed`; neighbours still commit.
+#[test]
+fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
+    // Pre-store so line 1 reuses its payload and the fault hits line 2's new text.
+    assert!(matches!(
+        engine.ingest(note("beforeline").as_bytes()).unwrap()[..],
+        [Status::Ok(_)]
+    ));
+    engine.runtime.sink_mut().inject_storage_fault("index");
+    let batch = [note("beforeline"), note("faultline"), note("afterline")].join("\n");
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            statuses[..],
+            [
+                Status::Ok(_),
+                Status::Rejected(Reject {
+                    code: "write_failed",
+                    field: None
+                }),
+                Status::Ok(_),
+            ]
+        ),
+        "{statuses:?}"
+    );
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["afterline", "beforeline", "beforeline"]);
+    assert_eq!(engine.runtime.sink().page_hits("faultline"), 0);
+    drop(engine);
+    let engine = home.open().unwrap();
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["afterline", "beforeline", "beforeline"]);
+    assert_eq!(engine.runtime.sink().page_hits("faultline"), 0);
+}
+
+/// BRA-221 + BRA-251: a line that fails to store mid-batch rolls back alone; the lines
+/// around it commit, and the failed line is `write_failed` (not a whole-call `internal`).
 #[test]
 fn a_line_that_fails_to_store_rolls_back_alone() {
     let home = Home::new();
@@ -194,8 +243,21 @@ fn a_line_that_fails_to_store_rolls_back_alone() {
     // it stores, and line 2 fails with its payload and FTS rows already written.
     engine.runtime.sink_mut().inject_storage_fault("index");
     let batch = [note("batchalpha"), note("batchbeta"), note("batchgamma")].join("\n");
-    let error = engine.ingest(batch.as_bytes()).unwrap_err();
-    assert_eq!((error.code, error.exit_code()), ("internal", 2));
+    let statuses = engine.ingest(batch.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            statuses[..],
+            [
+                Status::Ok(_),
+                Status::Rejected(Reject {
+                    code: "write_failed",
+                    field: None
+                }),
+                Status::Ok(_),
+            ]
+        ),
+        "{statuses:?}"
+    );
     let snippets = |engine: &Engine| -> Vec<String> {
         let hits = engine.recent(&Query::default()).unwrap();
         hits.into_iter().map(|hit| hit.snippet).collect()

@@ -80,6 +80,7 @@ pub fn rejected(reject: &Reject) -> String {
         "unsupported_version" => "v must be 1. Set v to 1 and resend",
         "unknown_feeder" => "feeder must be git, note, window, shell or transcript",
         "empty_text" => "text is empty. Add text and resend",
+        "write_failed" => "the journal couldn't store it. Retry this line",
         _ => return reject.field.map_or_else(|| error("internal").into(), field),
     };
     line.into()
@@ -132,6 +133,17 @@ mod tests {
         assert_eq!(
             error("journal_gap_feeder_unknown"),
             "A newer fatfish wrote part of this journal. Upgrade fatfish to read it."
+        );
+    }
+
+    #[test]
+    fn write_failed_has_its_own_line() {
+        assert_eq!(
+            rejected(&Reject {
+                code: "write_failed",
+                field: None,
+            }),
+            "the journal couldn't store it. Retry this line"
         );
     }
 
