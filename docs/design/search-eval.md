@@ -76,7 +76,7 @@ Hybrid on #265 may lift `paraphrase` / `typo` without changing this harness.
 For the heavier lexical-vs-hybrid bench with the real model, use
 `python3 scripts/bench-quality.py` from #265 instead.
 
-## Baseline (main @ 92c797e, Linux x86_64, lexical bm25)
+## Baseline (main @ a2d5ba6, Linux x86_64, lexical bm25)
 
 | type | n | recall@5 | recall@10 | MRR |
 |---|---:|---:|---:|---:|
