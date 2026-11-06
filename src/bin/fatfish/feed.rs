@@ -1887,6 +1887,7 @@ mod tests {
         }
         let override_dir = tmp.join("override");
         fs::create_dir_all(override_dir.join("projects")).unwrap();
+        // SAFETY: test-only env mutation for this process; restored before return.
         unsafe {
             std::env::set_var("CURSOR_CONFIG_DIR", &override_dir);
         }
@@ -1895,6 +1896,7 @@ mod tests {
             cursor_projects_dir().unwrap(),
             override_dir.join("projects")
         );
+        // SAFETY: test-only env mutation for this process; restored before return.
         unsafe {
             match real_home {
                 Some(v) => std::env::set_var("HOME", v),
