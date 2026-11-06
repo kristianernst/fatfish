@@ -4,6 +4,11 @@ High-level notes. This file moves when a meaningful chunk lands (milestone, merg
 
 No generator. Only record what shipped.
 
+## 2026-11-06: Cursor timestamp P3s and zbus deny reasons (FAT-10 / FAT-12)
+
+- `feed-cursor` only reads `<timestamp>` from the harness prefix before the first `<user_query>` (a quoted tag inside the typed prompt no longer sets its time and stays in the stored text). Leading untagged prompts before the first tag are skipped as `old session` when birth time is older than the 30-day window; young or unavailable birth keeps the prior first-parsed carry (FAT-10).
+- `deny.toml` RUSTSEC-2026-0370/0371/0372 ignore reasons now point at the atspi zbus 6 block, tracked in FAT-12.
+
 ## 2026-11-06: Codex CLI prompts feeder (FAT-10)
 
 - Opt-in Codex source: `fatfish source enable codex` then `fatfish feed-codex` stores the last 30 days of user prompts from plain `~/.codex/sessions/**/rollout-*.jsonl` (or `$CODEX_HOME`). Assistant, tool, reasoning, images, injected context and sub-agent rollouts are dropped. Compressed `.jsonl.zst` rollouts are a known gap and are not read. Off by default; `forget --feeder codex` clears only that feeder (FAT-10).
