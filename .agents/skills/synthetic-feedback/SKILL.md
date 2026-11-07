@@ -55,7 +55,7 @@ Fixture JSON is embedded at compile time. Use Cargo after editing `tests/fixture
 | M1.3 live AX (TextEdit) | [m1.3-live-ax-evidence](../../../acceptance/m1.3-live-ax-evidence.md) |
 | Owner controls / owner UI | [BRA-63](https://linear.app/brainf/issue/BRA-63), `cargo test --locked --lib owner` |
 | Owner marker continuity | [BRA-70](https://linear.app/brainf/issue/BRA-70), `cargo test --locked --lib owner_ui` |
-| Owner AX rehearsal / new window | [bra73-owner-ax-rehearsal](../../../docs/test-plans/bra73-owner-ax-rehearsal.md) ([BRA-73](https://linear.app/brainf/issue/BRA-73), [BRA-74](https://linear.app/brainf/issue/BRA-74)), `env -u FATFISH_LIVE_AX cargo test --locked --lib selection`, `env -u FATFISH_LIVE_AX cargo test --locked --lib runtime::ax` |
+| Owner AX rehearsal / new window | [bra73-owner-ax-rehearsal](../../../docs/test-plans/bra73-owner-ax-rehearsal.md) ([BRA-73](https://linear.app/brainf/issue/BRA-73), [BRA-74](https://linear.app/brainf/issue/BRA-74)), `env -u FATFISH_LIVE_AX cargo test --locked --lib runtime::ax` (new-window selection retired with the probe in FAT-1) |
 | SP-03 signed harness, Keychain | Retired (FAT-1); historical record in [sp03-macos-signed-harness](../../../acceptance/sp03-macos-signed-harness.md) |
 
 `FATFISH_SDK` selects the SDK for `scripts/build-app.sh`. Other Unix hosts skip the native build; report that reduced coverage.

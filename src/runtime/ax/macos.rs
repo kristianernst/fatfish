@@ -29,8 +29,6 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
-    fn CFRetain(cf: *const c_void) -> *const c_void;
-    fn CFEqual(a: *const c_void, b: *const c_void) -> bool;
     fn CFStringCreateWithCString(
         alloc: *const c_void,
         c_str: *const c_char,
@@ -86,11 +84,6 @@ impl Cf {
 
     fn as_ptr(&self) -> *const c_void {
         self.0
-    }
-
-    fn retain(ptr: *const c_void) -> Self {
-        // SAFETY: callers supply a live borrowed Core Foundation object.
-        Self(unsafe { CFRetain(ptr) })
     }
 }
 
@@ -168,142 +161,6 @@ fn verify_process_bind(pid: i32, start_ns: u64) -> Result<(), BoundAcquireError>
         Some(actual) if actual == start_ns => Ok(()),
         _ => Err(BoundAcquireError::UncertainAttribution),
     }
-}
-
-pub(crate) struct NewWindowEnrollment {
-    pid: i32,
-    start_ns: u64,
-    baseline: Vec<Cf>,
-}
-
-impl NewWindowEnrollment {
-    pub(crate) fn begin(pid: i32, start_ns: u64) -> Result<Self, BoundAcquireError> {
-        let baseline = with_windows(
-            pid,
-            start_ns,
-            super::FIRST_SUPPORTED_BUNDLE,
-            |windows, _| {
-                Ok(windows
-                    .iter()
-                    .map(|(_, window)| Cf::retain(*window))
-                    .collect())
-            },
-        )?;
-        Ok(Self {
-            pid,
-            start_ns,
-            baseline,
-        })
-    }
-
-    pub(crate) fn poll(&self) -> Result<Option<(AxTarget, super::LiveAx)>, BoundAcquireError> {
-        let selected = with_windows(
-            self.pid,
-            self.start_ns,
-            super::FIRST_SUPPORTED_BUNDLE,
-            |windows, budget| {
-                let current = standard_windows(&windows, budget)?;
-                let baseline: Vec<_> = self
-                    .baseline
-                    .iter()
-                    .map(|window| window.as_ptr() as *mut c_void)
-                    .collect();
-                Ok(
-                    super::selection::new_window(&baseline, &current, same_element)?
-                        .map(|window| Cf::retain(window)),
-                )
-            },
-        )?;
-        let Some(element) = selected else {
-            return Ok(None);
-        };
-        let mut nonce = [0u8; 16];
-        // SAFETY: getentropy initializes the entire writable buffer or fails.
-        if unsafe { libc::getentropy(nonce.as_mut_ptr().cast(), nonce.len()) } != 0 {
-            return Err(BoundAcquireError::UncertainAttribution);
-        }
-        let token = format!("ax-session-{:032x}", u128::from_be_bytes(nonce));
-        let target = AxTarget {
-            bundle_id: super::FIRST_SUPPORTED_BUNDLE.into(),
-            process_instance_id: super::format_process_bind(self.pid, self.start_ns),
-            window_token: token,
-        };
-        let window = BoundWindow {
-            target: target.clone(),
-            element,
-        };
-        window.validate(&target)?;
-        Ok(Some((target, super::LiveAx::bound(window))))
-    }
-}
-
-pub(super) struct BoundWindow {
-    target: AxTarget,
-    element: Cf,
-}
-
-impl BoundWindow {
-    pub(super) fn validate(&self, target: &AxTarget) -> Result<(), BoundAcquireError> {
-        self.with_window(target, |_, _, _, _| Ok(()))
-    }
-
-    pub(super) fn snapshot(
-        &self,
-        target: &AxTarget,
-        now_ns: u64,
-    ) -> Result<Candidate, BoundAcquireError> {
-        let window = self.with_window(target, |window, pid, bundle, budget| {
-            copy_window(window, pid, bundle, target, budget)
-        })?;
-        self.validate(target)?;
-        super::snapshot(&window, target, now_ns)
-    }
-
-    fn with_window<T>(
-        &self,
-        target: &AxTarget,
-        read: impl FnOnce(*mut c_void, i32, &str, &mut Budget) -> Result<T, BoundAcquireError>,
-    ) -> Result<T, BoundAcquireError> {
-        if target != &self.target {
-            return Err(BoundAcquireError::UncertainAttribution);
-        }
-        let bind = super::parse_process_bind(&target.process_instance_id)
-            .ok_or(BoundAcquireError::UncertainAttribution)?;
-        with_windows(
-            bind.pid,
-            bind.start_ns,
-            &target.bundle_id,
-            |windows, budget| {
-                let current = standard_windows(&windows, budget)?;
-                let selected = self.element.as_ptr() as *mut c_void;
-                super::selection::retained_window(selected, &current, same_element)?;
-                read(selected, bind.pid, &target.bundle_id, budget)
-            },
-        )
-    }
-}
-
-fn same_element(a: *mut c_void, b: *mut c_void) -> bool {
-    // SAFETY: elements are kept alive by their AXWindows array or an owned retain.
-    unsafe { CFEqual(a, b) }
-}
-
-fn standard_windows(
-    windows: &[(Option<String>, *mut c_void)],
-    budget: &Budget,
-) -> Result<Vec<(*mut c_void, bool)>, BoundAcquireError> {
-    windows
-        .iter()
-        .map(|(_, window)| {
-            let role = string_attr(*window, "AXRole", super::MAX_ATTR_UTF8, budget)?;
-            let subrole = string_attr(*window, "AXSubrole", super::MAX_ATTR_UTF8, budget)?;
-            Ok((
-                *window,
-                role.as_deref() == Some("AXWindow")
-                    && subrole.as_deref() == Some("AXStandardWindow"),
-            ))
-        })
-        .collect()
 }
 
 pub fn snapshot(target: &AxTarget, now_ns: u64) -> Result<Candidate, BoundAcquireError> {
@@ -771,6 +628,12 @@ mod tests {
             callbacks: *const c_void,
         ) -> *const c_void;
         fn CFGetRetainCount(value: *const c_void) -> isize;
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+    }
+
+    fn retain(ptr: *const c_void) -> Cf {
+        // SAFETY: callers supply a live borrowed Core Foundation object.
+        Cf(unsafe { CFRetain(ptr) })
     }
 
     #[test]
@@ -787,7 +650,7 @@ mod tests {
             (AX_CANNOT_COMPLETE, false, BoundAcquireError::Timeout),
             (AX_API_DISABLED, false, BoundAcquireError::Untrusted),
         ] {
-            let copied = Cf::retain(original.as_ptr());
+            let copied = retain(original.as_ptr());
             assert_eq!(retain_count(), baseline + 1);
             let mut budget = Budget::start();
             if expired {
@@ -799,31 +662,9 @@ mod tests {
             );
             assert_eq!(retain_count(), baseline);
         }
-        let result =
-            copy_result(AX_OK, Some(Cf::retain(original.as_ptr())), &Budget::start()).unwrap();
+        let result = copy_result(AX_OK, Some(retain(original.as_ptr())), &Budget::start()).unwrap();
         assert_eq!(retain_count(), baseline + 1);
         drop(result);
         assert_eq!(retain_count(), baseline);
-    }
-
-    #[test]
-    fn ax_equal_compares_elements_and_retains_survive_original_wrapper() {
-        let pid = std::process::id() as i32;
-        // SAFETY: creating application references does not read any app attributes or text.
-        let first = Cf::from_owned(unsafe { AXUIElementCreateApplication(pid) }).unwrap();
-        // SAFETY: the same local process supplies an independent AX wrapper.
-        let alias = Cf::from_owned(unsafe { AXUIElementCreateApplication(pid) }).unwrap();
-        // SAFETY: this creates only an application reference, without messaging that process.
-        let other = Cf::from_owned(unsafe { AXUIElementCreateApplication(1) }).unwrap();
-        let retained = Cf::retain(first.as_ptr());
-        drop(first);
-        assert!(same_element(
-            retained.as_ptr() as *mut _,
-            alias.as_ptr() as *mut _
-        ));
-        assert!(!same_element(
-            retained.as_ptr() as *mut _,
-            other.as_ptr() as *mut _
-        ));
     }
 }
