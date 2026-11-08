@@ -34,6 +34,8 @@ else
 fi
 # ui/space fixture copies and inlined context goldens must match tests/fixtures (BRA-268).
 python3 -B scripts/space-golden-guard.py
+# The window's status path renders an enabled-but-empty source; skips without Node.
+sh scripts/test-space-status.sh
 # FAT-5 search-quality eval: prints recall/MRR; never fails on scores.
 sh scripts/search-eval.sh
 if [ "$(uname -s)" = Darwin ]; then

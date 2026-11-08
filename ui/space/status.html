@@ -89,7 +89,7 @@
     </main>
     <script src="gap-suffix.js"></script>
     <script>
-        const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "not-initialized", "journal-missing", "journal-symlink", "broken-key"];
+        const STATES = ["healthy", "gap", "gap-no-feeder", "empty", "enabled", "not-initialized", "journal-missing", "journal-symlink", "broken-key"];
         const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         const ICONS = { git: "git", note: "notes", window: "archive" };
         // BRA-183 v1.2 status contract, broken and not-set-up text. The lines with a status golden are
@@ -106,11 +106,12 @@
         const NOTHING_YET = { icon: "more-muted", title: "Nothing captured yet", detail: "Connect git to start", muted: true };
 
         // Fixture times carry the local offset, so read the wall clock straight from the string.
-        const sameDay = (t, now) => t.slice(0, 10) === now.slice(0, 10);
+        const isTime = t => typeof t === "string" && t.length >= 16;
+        const sameDay = (t, now) => isTime(t) && isTime(now) && t.slice(0, 10) === now.slice(0, 10);
         const date = t => `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
         // Events from an earlier day get date and time; the continuity start keeps the date only, as status-healthy.txt does.
-        const when = (t, now) => sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
-        const since = (t, now) => sameDay(t, now) ? t.slice(11, 16) : date(t);
+        const when = (t, now) => !isTime(t) || !isTime(now) ? "-" : sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
+        const since = (t, now) => !isTime(t) || !isTime(now) ? "-" : sameDay(t, now) ? t.slice(11, 16) : date(t);
         const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
         const label = text => `<div class="section-label"><p class="section-label-label">${esc(text)}</p></div>`;
@@ -136,10 +137,14 @@
             </button>`;
 
         function sourceRow(s, now) {
-            const r = { icon: ICONS[s.id], title: s.label };
-            if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
-            if (s.state === "idle") return { ...r, detail: s.detail, meta: `Idle, last event ${when(s.last_event_at, now)}` };
-            return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
+            const r = { icon: ICONS[s?.id], title: s?.label };
+            if (s?.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
+            if (s?.state === "idle") return { ...r, detail: s.detail, meta: `Idle, last event ${when(s.last_event_at, now)}` };
+            if (s?.state === "failed") return { ...r, detail: s.failed_at ? `Failed at ${when(s.failed_at, now)}` : s.detail, chevron: true };
+            if (s?.state === "enabled") return { ...r, detail: s.detail, meta: "Enabled" };
+            if (s?.state === "paused") return { ...r, detail: s.detail, meta: "Paused" };
+            if (s?.state === "off") return { ...r, detail: s.detail, meta: "Off" };
+            return { ...r, detail: s?.detail, ...(s?.state ? { meta: s.state } : {}) };
         }
 
         function journalRow(st) {
@@ -154,12 +159,13 @@
 
         function panels(st) {
             if (st.ok === false) return [header("fatfish", Object.hasOwn(ERRORS, st.code) ? ERRORS[st.code] : [st.code], true, true)];
-            const sources = st.sources.map(s => row(sourceRow(s, st.generated_at))).join("");
+            const sources = (st.sources || []).map(s => row(sourceRow(s, st.generated_at))).join("");
             if (st.continuity === null) {
-                return [header("fatfish", [STORED, CAPTURE_OFF], true)
+                // First run: the capture-off line only before any source is connected, as status-enabled.txt shows.
+                return [header("fatfish", sources ? [STORED] : [STORED, CAPTURE_OFF], true)
                     + label("Recent sessions") + row(NOTHING_YET) + (sources && label("Sources") + sources)];
             }
-            const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, st.generated_at))).join("");
+            const failed = (st.sources || []).filter(s => s?.state === "failed").map(s => row(sourceRow(s, st.generated_at))).join("");
             const overview = header("fatfish", [STORED], true) + row(journalRow(st)) + failed + label("Recent sessions") + RECENT.map(row).join("");
             if (st.continuity === "gap") return [overview];
             return [overview, header("Sources", ["Pluggable, and kept on this machine"], false) + sources];

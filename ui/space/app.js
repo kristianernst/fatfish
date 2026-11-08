@@ -16,7 +16,9 @@ const button = (cls, text) => Object.assign(node("button", cls, text), { type: "
 const motion = () => matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
 
 function clock(t) {
+    if (!t) return "-";
     const d = new Date(t);
+    if (Number.isNaN(d.getTime())) return "-";
     return d.toDateString() === new Date().toDateString() ? hhmm(d) : d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
@@ -258,20 +260,20 @@ function field(icon, placeholder, onEnter) {
 
 function journalRow(st) {
     if (st.continuity === "healthy") return [{ title: "Journal", detail: `Continuous since ${clock(st.continuous_since)}` }];
-    if (st.continuity === "gap") return [{ title: "Journal", detail: `Gap since ${clock(st.gap.since)}` }];
+    if (st.continuity === "gap") return [{ title: "Journal", detail: `Gap since ${clock(st.gap?.since)}` }];
     return [{ title: "Journal", detail: CAPTURE_OFF }];
 }
 
 // The toolbar pill says whether fatfish is capturing; its tooltip carries the journal and source lines.
 function statusPill() {
     const st = state?.status;
-    const live = st?.sources.filter(s => s.state === "live").length || 0;
+    const live = (st?.sources || []).filter(s => s?.state === "live").length;
     const on = !!st?.capture_enabled && live > 0 && !st.paused && st.continuity !== "gap";
     const text = !state ? "" : !st ? "Status unavailable" : st.paused ? "Paused" : st.continuity === "gap" ? "Gap"
         : on ? `Capturing · ${live} source${live === 1 ? "" : "s"}` : "Capture is off";
     const el = node("span", `app-status${on ? " is-live" : ""}`, text);
     el.title = !st ? (state?.statusErr || []).join("\n")
-        : [...journalRow(st).map(r => `${r.title}: ${r.detail}`), ...st.sources.map(s => `${s.label}: ${sourceRow(s, st.generated_at).meta || "Failed"}`)].join("\n");
+        : [...journalRow(st).map(r => `${r.title}: ${r.detail}`), ...(st.sources || []).map(s => `${s?.label}: ${sourceRow(s, st.generated_at).meta || "Failed"}`)].join("\n");
     el.hidden = !text;
     return el;
 }

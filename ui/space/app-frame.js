@@ -134,23 +134,29 @@ function overviewEmpty() {
 // Fixture times carry the local offset, so read the wall clock straight from the string (as status.html does).
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const SOURCE_ICONS = { git: "git", note: "notes", window: "archive" };
-const sameDay = (t, now) => t.slice(0, 10) === now.slice(0, 10);
+const isTime = t => typeof t === "string" && t.length >= 16;
+const sameDay = (t, now) => isTime(t) && isTime(now) && t.slice(0, 10) === now.slice(0, 10);
 const date = t => `${MONTHS[t.slice(5, 7) - 1]} ${+t.slice(8, 10)}`;
-const when = (t, now) => sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
-const since = (t, now) => sameDay(t, now) ? t.slice(11, 16) : date(t);
+const when = (t, now) => !isTime(t) || !isTime(now) ? "-" : sameDay(t, now) ? t.slice(11, 16) : `${date(t)} ${t.slice(11, 16)}`;
+const since = (t, now) => !isTime(t) || !isTime(now) ? "-" : sameDay(t, now) ? t.slice(11, 16) : date(t);
 
-// One Sources row from a status fixture source.
+// One Sources row from a status fixture source. Every CLI state renders; a missing
+// time reads "-" as the CLI's own status text does, never a throw.
 function sourceRow(s, now) {
-    const r = { icon: SOURCE_ICONS[s.id], title: s.label };
-    if (s.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
-    if (s.state === "idle") return { ...r, detail: s.detail, meta: `Idle, last event ${when(s.last_event_at, now)}` };
-    return { ...r, detail: `Failed at ${when(s.failed_at, now)}`, chevron: true };
+    const r = { icon: SOURCE_ICONS[s?.id], title: s?.label };
+    if (s?.state === "live") return { ...r, detail: s.detail, meta: "Live", live: true };
+    if (s?.state === "idle") return { ...r, detail: s.detail, meta: `Idle, last event ${when(s.last_event_at, now)}` };
+    if (s?.state === "failed") return { ...r, detail: s.failed_at ? `Failed at ${when(s.failed_at, now)}` : s.detail, chevron: true };
+    if (s?.state === "enabled") return { ...r, detail: s.detail, meta: "Enabled" };
+    if (s?.state === "paused") return { ...r, detail: s.detail, meta: "Paused" };
+    if (s?.state === "off") return { ...r, detail: s.detail, meta: "Off" };
+    return { ...r, detail: s?.detail, ...(s?.state ? { meta: s.state } : {}) };
 }
 
 // With a status fixture the rows show what the data says (gap reads fixtures/status-gap.json).
 function sourcesPanel(kind, status) {
     const kids = [header("Sources", ["Pluggable, and kept on this machine"], false)];
-    if (status?.sources.length) {
+    if (status?.sources?.length) {
         const rows = status.sources.map(s => sourceRow(s, status.generated_at));
         return panel(...kids, ...rows.map(row));
     }

@@ -359,6 +359,16 @@ mod tests {
         health("2026-10-08T13:00:00Z", Continuity::FirstRun, vec![])
     }
 
+    fn enabled() -> Health {
+        let mut health = health(
+            "2026-10-08T13:00:00Z",
+            Continuity::FirstRun,
+            vec![source(Feeder::Note, State::Enabled, 0, None)],
+        );
+        health.capture_enabled = true;
+        health
+    }
+
     fn page(health: &Health) -> String {
         text(health, &cest, None).join("\n") + "\n"
     }
@@ -389,6 +399,12 @@ mod tests {
                 empty(),
                 include_str!("../../../tests/fixtures/bra188/status-empty.txt"),
                 include_str!("../../../tests/fixtures/bra188/status-empty.json"),
+                0,
+            ),
+            (
+                enabled(),
+                include_str!("../../../tests/fixtures/bra188/status-enabled.txt"),
+                include_str!("../../../tests/fixtures/bra188/status-enabled.json"),
                 0,
             ),
         ];

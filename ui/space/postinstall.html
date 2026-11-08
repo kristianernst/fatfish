@@ -177,7 +177,7 @@
         const LIVE = ["Live", "Healthy"];
 
         const linesOf = s => s.replace(/\n$/, "").split("\n");
-        const gapDetail = st => `Gap since ${when(st.gap.since, st.generated_at)}${feederFailedSuffix(st.gap)}`;
+        const gapDetail = st => `Gap since ${when(st.gap?.since, st.generated_at)}${feederFailedSuffix(st.gap)}`;
         const gapSentence = st => `${gapDetail(st)}. Some history may be missing.`;
 
         function wrapped(r) {
@@ -258,14 +258,14 @@
         }
 
         function gapHome(st) {
-            const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, st.generated_at)));
+            const failed = (st.sources || []).filter(s => s?.state === "failed").map(s => row(sourceRow(s, st.generated_at)));
             return panel(header("fatfish", [STORED]), journal(st), ...failed);
         }
 
         function gitPanel(st) {
-            const git = st.sources.find(s => s.id === "git");
-            return panel(header("Git", [`Failed at ${when(git.failed_at, st.generated_at)}`]),
-                label("Repos"), row({ icon: "folder", title: "Repos", detail: git.detail }),
+            const git = (st.sources || []).find(s => s?.id === "git");
+            return panel(header("Git", [`Failed at ${when(git?.failed_at, st.generated_at)}`]),
+                label("Repos"), row({ icon: "folder", title: "Repos", detail: git?.detail }),
                 label("Forget"), row({ icon: "trash", title: "Forget git items", detail: "Permanent. You see what goes first", chevron: true }));
         }
 
@@ -273,10 +273,10 @@
             const lines = ["fatfish", STORED];
             if (st.continuity === "gap") lines.push("", ["Journal", "Gap"], `  ${gapDetail(st)}`);
             else lines.push(CAPTURE_OFF);
-            if (st.sources.length) lines.push("", "Sources");
-            for (const s of st.sources) {
+            if (st.sources?.length) lines.push("", "Sources");
+            for (const s of st.sources || []) {
                 const src = sourceRow(s, st.generated_at);
-                lines.push(s.state === "live" || s.state === "idle" ? [s.label, src.meta] : s.label, `  ${src.detail}`);
+                lines.push(s?.state === "live" || s?.state === "idle" ? [s.label, src.meta] : s?.label, `  ${src.detail}`);
             }
             return lines;
         }

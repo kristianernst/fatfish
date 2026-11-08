@@ -58,10 +58,10 @@
         // The overview panel, from a status fixture (sourceRow and the time helpers are in app-frame.js).
         function overview(st) {
             const now = st.generated_at;
-            const failed = st.sources.filter(s => s.state === "failed").map(s => row(sourceRow(s, now)));
+            const failed = (st.sources || []).filter(s => s?.state === "failed").map(s => row(sourceRow(s, now)));
             const journal = st.continuity === "healthy"
                 ? { icon: "folder", title: "Journal", detail: `Continuous since ${since(st.continuous_since, now)}, no gaps`, meta: "Healthy", live: true }
-                : { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap.since, now)}${feederFailedSuffix(st.gap)}`, meta: "Gap", gap: true };
+                : { icon: "folder", title: "Journal", detail: `Gap since ${when(st.gap?.since, now)}${feederFailedSuffix(st.gap)}`, meta: "Gap", gap: true };
             return panel(header("fatfish", [STORED], true), row(journal), ...failed, label("Recent sessions"), ...RECENT_LIVE.map(row));
         }
 
