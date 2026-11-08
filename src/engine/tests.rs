@@ -572,9 +572,102 @@ fn the_key_is_published_whole_and_never_replaced() {
             .collect()
     };
     assert_eq!(names(), ["agents.key"]);
-    assert_eq!(code(write_key(&home.paths.key, &[9u8; 32])), "internal");
+    assert_eq!(
+        write_key(&home.paths.key, &[9u8; 32]).unwrap(),
+        KeyPublish::LostRace,
+        "a second write loses the race instead of failing or replacing"
+    );
     assert_eq!(fs::read(&home.paths.key).unwrap(), [7u8; 32]);
-    assert_eq!(names(), ["agents.key"], "temp file removed on refusal too");
+    assert_eq!(
+        names(),
+        ["agents.key"],
+        "temp file removed on a lost race too"
+    );
+}
+
+/// A pid that has exited and been waited for, so `kill(pid, 0)` finds nothing.
+/// Linux hands pids out in increasing order, so it is not reused at once.
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true")
+        .spawn()
+        .expect("spawn true");
+    let pid = child.id();
+    child.wait().expect("wait for true");
+    pid
+}
+
+fn plant_key_temp(dir: &Path, pid: u32, nonce: u64, bytes: &[u8], mode: u32) -> PathBuf {
+    let path = dir.join(format!(".agents.key.{pid}.{nonce}"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+/// FAT-1 follow-up: a temp left by a crashed publish (dead pid) is reaped by the
+/// next successful open; a live racer's temp, a symlink and a loose or oversized
+/// namesake are all left alone, and the key itself is never touched.
+#[test]
+fn stale_key_temps_are_reaped_and_live_ones_kept() {
+    let home = Home::new();
+    drop(home.init());
+    let dir = home.paths.key.parent().unwrap().to_path_buf();
+    let dead = dead_pid();
+    let stale = plant_key_temp(&dir, dead, 41, &[3u8; 32], 0o600);
+    let short = plant_key_temp(&dir, dead, 42, &[], 0o600);
+    // The crash-between-link-and-unlink case: a second name for the key itself.
+    let linked = dir.join(format!(".agents.key.{dead}.43"));
+    fs::hard_link(&home.paths.key, &linked).unwrap();
+    let live = plant_key_temp(&dir, std::process::id(), 44, &[4u8; 32], 0o600);
+    let loose = plant_key_temp(&dir, dead, 45, &[5u8; 32], 0o640);
+    let big = plant_key_temp(&dir, dead, 46, &[6u8; 33], 0o600);
+    let target = dir.join("elsewhere");
+    fs::write(&target, b"not a key temp").unwrap();
+    let link = dir.join(format!(".agents.key.{dead}.47"));
+    symlink(&target, &link).unwrap();
+    let key_before = home.key();
+
+    drop(home.open().unwrap());
+
+    for reaped in [&stale, &short, &linked] {
+        assert!(!reaped.exists(), "reaped: {}", reaped.display());
+    }
+    for kept in [&live, &loose, &big, &link, &target] {
+        assert!(kept.exists(), "kept: {}", kept.display());
+    }
+    assert_eq!(home.key(), key_before, "key bytes unchanged");
+    let meta = fs::symlink_metadata(&home.paths.key).unwrap();
+    assert_eq!(meta.nlink(), 1, "reaping the hard link leaves one name");
+}
+
+/// FAT-1 follow-up: a temp left before any key exists (crash before the link)
+/// is reaped by the next `init`, which then publishes its own key whole.
+#[test]
+fn an_orphaned_key_temp_is_reaped_by_the_next_init() {
+    let home = Home::new();
+    let dir = home.paths.key.parent().unwrap().to_path_buf();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let stale = plant_key_temp(&dir, dead_pid(), 51, &[8u8; 32], 0o600);
+    let live = plant_key_temp(&dir, std::process::id(), 52, &[9u8; 32], 0o600);
+
+    let init = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
+
+    assert!(matches!(init, Init::Created));
+    assert!(!stale.exists(), "orphan reaped before publishing");
+    assert!(live.exists(), "a live pid's temp is never reaped");
+    assert_eq!(fs::read(&home.paths.key).unwrap().len(), 32);
+    fs::remove_file(&live).unwrap();
 }
 
 /// FAT-1: an existing open folder is refused before the key is written.
