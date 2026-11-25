@@ -57,9 +57,13 @@ const DIM: usize = 256;
 const VEC_BYTES: usize = DIM * 4;
 /// k=60, plus +0.05 for rank 0 and +0.02 for ranks 1 and 2 (QMD).
 const RRF_K: f64 = 60.0;
-/// A vector-only row below this cosine is not a hit, so an unrelated query
-/// still misses. Not yet calibrated against EmbeddingGemma.
+/// A vector-only row below this cosine is not a hit.
 const MIN_COSINE: f32 = 0.3;
+/// Vectors fuse only when the best one reaches this cosine, so an unrelated
+/// query falls back to bm25 and still misses. EmbeddingGemma scores every
+/// row at 0.6 or more; on search-eval v1 no-answer queries peak at 0.716 and
+/// answerable ones start at 0.727 (FAT-13).
+const MIN_TOP_COSINE: f32 = 0.72;
 const BATCH: i64 = 8;
 
 pub const MODEL_FILES: &[(&str, &str)] = &[
@@ -424,7 +428,7 @@ impl Journal {
             return Ok(None);
         }
         let vectors = self.rank_vectors(&model, &query, workspace.as_str(), filter, &since, cap)?;
-        if vectors.is_empty() {
+        if vectors.first().is_none_or(|best| best.2 < MIN_TOP_COSINE) {
             return Ok(None);
         }
         let bm25 = self.bm25_ranks(fts, workspace, now, &since, &feeders)?;

@@ -357,6 +357,26 @@ fn an_unrelated_query_misses_with_vectors_fused() {
 }
 
 #[test]
+fn vectors_fuse_only_when_the_best_match_is_close() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    let alpha = note(&mut journal, "alpha");
+    let payload = payload_of(&journal, &alpha);
+    let mut axis = vec![0.0f32; 256];
+    axis[0] = 1.0;
+    journal.insert_if_live(&payload, MODEL_ID, &axis).unwrap();
+    journal.set_encoder(Arc::new(FnEncoder::new(MODEL_ID, |text: &str| {
+        let cosine: f32 = if text == "near" { 0.73 } else { 0.71 };
+        let mut vec = vec![0.0f32; 256];
+        vec[0] = cosine;
+        vec[1] = (1.0 - cosine * cosine).sqrt();
+        Ok(vec)
+    })));
+    assert!(ids(&journal, "far").is_empty());
+    assert_eq!(ids(&journal, "near"), [alpha]);
+}
+
+#[test]
 fn a_new_model_replaces_vectors_and_backfill_ends() {
     let f = Fixture::new();
     let mut journal = f.create();
