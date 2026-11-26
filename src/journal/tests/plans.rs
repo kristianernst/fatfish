@@ -1,4 +1,4 @@
-use super::read::{ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, SEARCH_SQL};
+use super::read::{ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, OLDEST_SQL, READ_RECORD_SQL, SEARCH_SQL};
 use super::*;
 
 /// Loop rows of EXPLAIN QUERY PLAN as (alias, detail), outermost first. A subquery's loops
@@ -400,6 +400,41 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
             skew(&journal, stats);
         }
         assert_activity_plan(&journal);
+    }
+}
+
+/// The wall index drives in order, so LIMIT 1 stops at the first retained item; expiry and
+/// payloads are keyed lookups, and no temp sort is built.
+#[test]
+fn oldest_walks_the_wall_index_whatever_the_statistics() {
+    let loose_wall_index = [
+        (
+            "observations",
+            "observations_by_scope_time",
+            "1000000 1000000 1000000 1",
+        ),
+        ("observation_expiry", "metadata_by_expiry", "10 1"),
+    ];
+    for stats in [&[][..], &loose_wall_index[..]] {
+        let fixture = Fixture::new();
+        let journal = fixture.create();
+        if !stats.is_empty() {
+            skew(&journal, stats);
+        }
+        let params = [Param::Text("personal"), Param::Text(DATE)];
+        let plan = joins(&journal, OLDEST_SQL, &params);
+        let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
+        assert_eq!(aliases, ["o", "e", "p"], "{plan:?}");
+        assert!(
+            plan[0].1.contains("USING INDEX observations_by_scope_time"),
+            "{plan:?}"
+        );
+        inner_loops_are_keyed(&plan);
+        let details = details(&journal, OLDEST_SQL, &params);
+        assert!(
+            details.iter().all(|d| !d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
     }
 }
 

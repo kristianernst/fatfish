@@ -1,6 +1,7 @@
 //! Synthetic search and context latency. Temp journal, fixed seed, no network.
 //! `sh scripts/bench-search.sh` builds this release and prints p50/p95.
 
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -47,7 +48,10 @@ fn main() {
 fn run() -> Result<Vec<String>, String> {
     let dir = std::env::temp_dir().join(format!("fatfish-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| e.to_string())?;
     let temp = Temp(dir);
     let paths = Paths::under(&temp.0).map_err(|e| e.code.to_owned())?;
     let clock: Rc<dyn WallClock> = Rc::new(MonotonicClock::default());

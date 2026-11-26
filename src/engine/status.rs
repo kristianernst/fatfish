@@ -70,7 +70,6 @@ pub struct Health {
 
 pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
     let now = time(&wall_utc(journal.wall_now_ns()))?;
-    let inspection = journal.inspect(&agents())?;
     let mut last = Vec::new();
     for feeder in Feeder::ALL {
         let (at, locators) = journal.activity(&agents(), &source(feeder))?;
@@ -142,7 +141,7 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
         (None, Some(newest)) => Continuity::Healthy {
             since: match gaps.iter().map(|g| &g.wall_end_utc).max() {
                 Some(end) => format(time(end)?),
-                None => (inspection.oldest_evidence_utc.as_deref())
+                None => (journal.oldest_evidence(&agents())?.as_deref())
                     .map_or(Ok(newest), time)
                     .map(format)?,
             },

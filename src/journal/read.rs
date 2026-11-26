@@ -4,17 +4,13 @@ impl Journal {
     pub fn inspect(&self, workspace: &WorkspaceId) -> Result<Inspection, String> {
         let now = canonical(&self.now())?;
         let params = [Param::Text(workspace.as_str()), Param::Text(&now)];
-        let oldest = self.db.scalar("SELECT min(o.wall_start_utc) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2)", &params)?;
         let mut report=Inspection {
             observations: integer(self.db.scalar("SELECT count(*) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2",&params)?)? as u64,
             text_payloads: 0,
             image_payloads: 0,
             text_bytes: 0,
             image_bytes: 0,
-            oldest_evidence_utc: match oldest {
-                Cell::Text(s) => Some(s),
-                _ => None,
-            },
+            oldest_evidence_utc: self.oldest_evidence(workspace)?,
             directory_bytes: directory_bytes(&self.directory)?,
             cleanup_pending: self.maintenance_failed || self.db.scalar(
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
@@ -40,6 +36,26 @@ impl Journal {
             }
         }
         Ok(report)
+    }
+
+    /// The wall start of the oldest retained item that still has a payload.
+    pub fn oldest_evidence(&self, workspace: &WorkspaceId) -> Result<Option<String>, String> {
+        let now = canonical(&self.now())?;
+        let sql = if indexed_store(&self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?)? {
+            OLDEST_SQL
+        } else {
+            OLDEST_LEGACY_SQL
+        };
+        match self
+            .db
+            .scalar(sql, &[Param::Text(workspace.as_str()), Param::Text(&now)])?
+        {
+            Cell::Text(at) => Ok(Some(at)),
+            _ => Ok(None),
+        }
     }
 
     /// Every workspace this store holds.
@@ -679,6 +695,11 @@ const CONTEXT_ROWS: i64 = 100;
 // envelope. Expiry is a keyed lookup. Plan pinned by journal::tests::plans.
 // ?1 source, ?2 workspace, ?3 now.
 pub(super) const ACTIVITY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT o.locator) FROM observations o INDEXED BY observations_by_source_locator CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
+// Walks the wall index from the oldest end and stops at the first retained item, so
+// status does not read every row. Plan pinned by journal::tests::plans. ?1 workspace, ?2 now.
+pub(super) const OLDEST_SQL: &str = "SELECT o.wall_start_utc FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2) ORDER BY o.wall_start_utc LIMIT 1";
+/// Format 2 and 3 have no wall index.
+const OLDEST_LEGACY_SQL: &str = "SELECT min(o.wall_start_utc) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2)";
 /// Format 2 and 3: the locator still lives only in the envelope.
 const ACTIVITY_LEGACY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT json_extract(o.envelope_json,'$.item.locator')) FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
 // Rate-limited points kept 7 days: a scan of a handful of rows. Plan pinned.
