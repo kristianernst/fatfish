@@ -4,7 +4,13 @@ them into a directory you pass, then fatfish embed --install-runtime
 checks the library sha256 and copies it under the home directory.
 1.22.0 cannot run EmbeddingGemma's GatherBlockQuantized (attribute bits).
 
-linux-x64 tarball sha256 cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57
+Source: NuGet Microsoft.ML.OnnxRuntime 1.31.0 (authors Microsoft, release
+branch rel-1.31.0, commit 402979ac1bef89dcd55add41eaa7277c407599eb).
+The GitHub release tarballs 404 since microsoft/onnxruntime left GitHub.
+The linux .so is byte-identical to the old tarball's. The osx dylib is
+not: it is signed again, Developer ID Application: Microsoft Corporation
+(UBF8T346G9), and passes codesign --verify --strict.
+
+nupkg sha256 7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b
 linux-x64 libonnxruntime.so sha256 469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e
-osx-arm64 tarball sha256 1031b36dd3bdaa8d976a6130d9cf2a05e9be320b93ae804f8427b91dc3432afc
-osx-arm64 libonnxruntime.dylib sha256 2a50a63e7f41f8d4d551d3ee47248df3864f6540109fce8ad520ca3b51af4b70
+osx-arm64 libonnxruntime.dylib sha256 83973572676032b4ba9418afed0b51f45599d35bb4e4628ca8ae1954c8362e31
