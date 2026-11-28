@@ -1,4 +1,5 @@
--- Executable additions to the frozen illustrative layout. New stores land on format 5.
+-- Executable additions to the frozen illustrative layout. New stores then take the
+-- format-6 rebuild (migrate_6.sql, migrate_6_swap.sql) in the same transaction.
 CREATE TABLE observation_expiry (
     observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE,
     expires_at_utc TEXT NOT NULL

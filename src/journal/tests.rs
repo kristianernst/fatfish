@@ -67,6 +67,7 @@ pub(super) mod rekey;
 mod resume;
 mod retry;
 mod seams;
+mod stored_envelope;
 
 const CANARY: &str = "journalcanaryeightyseven";
 const DATE: &str = "2026-09-15T08:00:00.000000000Z";
@@ -185,7 +186,7 @@ fn a_journal_under_a_symlinked_parent_creates_opens_and_reopens() {
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     drop(journal);
     let key = fixture.key.as_ref();
-    assert_eq!(stored_format(&fixture.directory, key).as_deref(), Ok("5"));
+    assert_eq!(stored_format(&fixture.directory, key).as_deref(), Ok("6"));
     let path = fixture.directory.join("journal.db");
     assert!(fixture.cipher.open(&path, key, true).is_ok());
 }
@@ -476,12 +477,12 @@ fn writer_stamps_capture_class_scheme_custodian_and_representation_clocks() {
         text(&j
             .db
             .scalar(
-                "SELECT json_extract(envelope_json,'$.authorization.class') FROM observations WHERE observation_id=?1",
+                "SELECT ifnull(json_extract(envelope_json,'$.authorization.class'),'column only') FROM observations WHERE observation_id=?1",
                 &[Param::Text(&id)],
             )
             .unwrap())
         .unwrap(),
-        "capture"
+        "column only"
     );
     assert_eq!(
         integer(
@@ -932,7 +933,7 @@ fn newer_or_interrupted_schema_blocks_without_reinterpretation() {
             &[]
         )
         .unwrap(),
-        Cell::Text("5".into())
+        Cell::Text("6".into())
     );
 }
 
@@ -1014,7 +1015,7 @@ fn equal_rank_breaks_by_observation_id() {
         commit(&mut j, row);
     }
     j.db.execute(
-        "UPDATE observations SET device_id=observation_id, device_sequence=1, envelope_json=json_set(envelope_json,'$.device_id',observation_id,'$.device_sequence','1')",
+        "UPDATE observations SET device_id=observation_id, device_sequence=1",
         &[],
     )
     .unwrap();

@@ -1,3 +1,4 @@
+use super::compact::{self, stored};
 use super::*;
 
 impl Journal {
@@ -88,7 +89,7 @@ impl Journal {
             ],
         )?);
         rows.iter()
-            .map(|row| self.read_record(workspace, text(&row[0])?))
+            .map(|row| self.read_record(workspace, row))
             .collect()
     }
 
@@ -131,14 +132,14 @@ impl Journal {
             ],
         )?);
         rows.iter()
-            .map(|row| self.read_record(workspace, text(&row[0])?))
+            .map(|row| self.read_record(workspace, row))
             .collect()
     }
 
     /// One item by its observation id (the primary key), unless it is due to expire.
     pub fn item(&self, workspace: &WorkspaceId, id: &str) -> Result<Option<Record>, String> {
         let rows = Zeroizing::new(self.db.query(
-            "SELECT o.envelope_json FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.observation_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3",
+            concat!("SELECT ", stored!(), " FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.observation_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3"),
             &[
                 Param::Text(id),
                 Param::Text(workspace.as_str()),
@@ -146,7 +147,7 @@ impl Journal {
             ],
         )?);
         rows.first()
-            .map(|row| self.read_record(workspace, text(&row[0])?))
+            .map(|row| self.read_record(workspace, row))
             .transpose()
     }
 
@@ -207,7 +208,7 @@ impl Journal {
         });
         let more = rows.len() as i64 > CONTEXT_ROWS;
         let records = rows.iter().take(CONTEXT_ROWS as usize);
-        let records = records.map(|row| self.read_record(workspace, text(&row[0])?));
+        let records = records.map(|row| self.read_record(workspace, row));
         Ok((records.collect::<Result<_, _>>()?, more))
     }
 
@@ -271,10 +272,12 @@ impl Journal {
             .collect()
     }
 
-    fn read_record(&self, workspace: &WorkspaceId, encoded: &str) -> Result<Record, String> {
+    /// From a `stored!()` row.
+    fn read_record(&self, workspace: &WorkspaceId, row: &[Cell]) -> Result<Record, String> {
         let mut envelope = model::SensitiveJson(
-            serde_json::from_str(encoded).map_err(|_| "journal_envelope_invalid")?,
+            serde_json::from_str(text(&row[0])?).map_err(|_| "journal_envelope_invalid")?,
         );
+        compact::expand(&mut envelope.0, &compact::Columns::from_row(&row[1..])?);
         let id = envelope.0["observation_id"]
             .as_str()
             .ok_or("journal_envelope_invalid")?;
@@ -639,14 +642,18 @@ macro_rules! filter {
 // expiry. Plan pinned by journal::tests::plans.
 // ?1 workspace, ?2 limit, ?3 now, ?4 since, ?5 feeders.
 pub(super) const RECENT_SQL: &str = concat!(
-    "SELECT envelope_json FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
+    "SELECT ",
+    stored!(),
+    " FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
     filter!(),
     " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
 );
 // Same statement; kept so recent_sql can name the since path.
 pub(super) const RECENT_SINCE_SQL: &str = RECENT_SQL;
 const RECENT_LEGACY_SQL: &str = concat!(
-    "SELECT envelope_json FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
+    "SELECT ",
+    stored!(),
+    " FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
     filter!(),
     " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
 );
@@ -661,7 +668,9 @@ const RECENT_LEGACY_SQL: &str = concat!(
 macro_rules! ranked_match {
     ($limit:literal) => {
         concat!(
-            "SELECT o.envelope_json FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
+            "SELECT ",
+            stored!(),
+            " FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
             filter!(),
             " ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
             $limit

@@ -1,5 +1,6 @@
 //! Single-threaded encrypted journal. Stored provenance never grants capture authority.
 
+mod compact;
 #[cfg(feature = "embed-ort")]
 mod gemma;
 mod hybrid;
@@ -86,6 +87,8 @@ const EXTENSION: &str = include_str!("maintenance.sql");
 const MIGRATE_3: &str = include_str!("migrate_3.sql");
 const MIGRATE_4: &str = include_str!("migrate_4.sql");
 const MIGRATE_5: &str = include_str!("migrate_5.sql");
+const MIGRATE_6: &str = include_str!("migrate_6.sql");
+const MIGRATE_6_SWAP: &str = include_str!("migrate_6_swap.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
 
 pub struct Journal {
@@ -200,6 +203,7 @@ impl Journal {
             transaction(&db, || {
                 execute_script(&db, SCHEMA)?;
                 execute_script(&db, EXTENSION)?;
+                rebuild_observations(&db)?;
                 db.execute(
                     "INSERT INTO schema_meta VALUES('owner_principal_id', ?1)",
                     &[Param::Text(&owner)],
@@ -798,8 +802,13 @@ fn transaction<T>(db: &Connection, body: impl FnOnce() -> Result<T, String>) -> 
 type Step = fn(&Connection) -> Result<(), String>;
 /// Ordered schema steps: (stored format, step to the next format). Together with
 /// CURRENT_FORMAT this is the only list of formats a build opens.
-const SCHEMA_STEPS: &[(&str, Step)] = &[("2", migrate_3), ("3", migrate_4), ("4", migrate_5)];
-const CURRENT_FORMAT: &str = "5";
+const SCHEMA_STEPS: &[(&str, Step)] = &[
+    ("2", migrate_3),
+    ("3", migrate_4),
+    ("4", migrate_5),
+    ("5", migrate_6),
+];
+const CURRENT_FORMAT: &str = "6";
 
 fn supported_format(version: &Cell) -> bool {
     let at = |format: &str| *version == Cell::Text(format.into());
@@ -1255,12 +1264,7 @@ fn migrate_5(db: &Connection) -> Result<(), String> {
 /// sets `foreign_keys=ON`, and a SIGKILL ends the process so no later work runs
 /// on this handle with FKs off (BRA-190).
 fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
-    db.execute("PRAGMA foreign_keys=OFF", &[])?;
-    #[cfg(test)]
-    tests::rekey::crash_point("fk_off");
-    let migrated = transaction(db, || {
-        #[cfg(test)]
-        tests::rekey::crash_point("before_script");
+    migrate_with(db, || {
         #[cfg(test)]
         if let Ok(after) = std::env::var("FATFISH_MIGRATE_AFTER") {
             let n: usize = after
@@ -1268,7 +1272,35 @@ fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
                 .map_err(|_| "journal_migration_failed".to_owned())?;
             return migrate_script_killable(db, sql, n);
         }
-        execute_script(db, sql).map_err(|_| "journal_migration_failed".to_owned())?;
+        execute_script(db, sql).map_err(|_| "journal_migration_failed".to_owned())
+    })
+}
+
+/// Format 5 -> 6: the envelopes lose the fields their columns hold (`compact`). Same
+/// transaction boundary: a failure rolls back to format 5.
+fn migrate_6(db: &Connection) -> Result<(), String> {
+    migrate_with(db, || {
+        rebuild_observations(db).map_err(|_| "journal_migration_failed".to_owned())
+    })
+}
+
+/// Also run on a new store, inside its create transaction, while `observations` is empty.
+fn rebuild_observations(db: &Connection) -> Result<(), String> {
+    execute_script(db, MIGRATE_6)?;
+    compact::copy_compacted(db)?;
+    #[cfg(test)]
+    tests::rekey::crash_point("mid_copy");
+    execute_script(db, MIGRATE_6_SWAP)
+}
+
+fn migrate_with(db: &Connection, body: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    db.execute("PRAGMA foreign_keys=OFF", &[])?;
+    #[cfg(test)]
+    tests::rekey::crash_point("fk_off");
+    let migrated = transaction(db, || {
+        #[cfg(test)]
+        tests::rekey::crash_point("before_script");
+        body()?;
         if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
             Ok(())
         } else {

@@ -201,7 +201,7 @@ each other:
 | Counter | Owner | Meaning | Effect of a change |
 |---|---|---|---|
 | `policy_epoch`, `source_epoch`, `session_epoch` | policy authority | live capture authority generation | invalidates tickets and in-flight submissions; no data migration |
-| `schema_version` | journal writer | on-disk structure (stored format 5; formats 2, 3 and 4 upgrade on open) | requires a tested migration path; never changes authority |
+| `schema_version` | journal writer | on-disk structure (stored format 6; formats 2 to 5 upgrade on open) | requires a tested migration path; never changes authority |
 | key generation | key lifecycle (SP-03) | which key opens the store (raw-key form; a legacy passphrase-form store is rekeyed once on open and verified before the open succeeds) | wrong or missing key is a hard stop: no plaintext fallback, no reset |
 
 A capture-policy epoch bump is never written as a schema version or a key rotation, and a
@@ -306,8 +306,10 @@ is one transaction, so the store stays at format 2 row-for-row, but its key form
 be upgraded. A format-3 journal that fails the format-4 step stays at format 3 in that same
 one transaction: the locator column and the new indexes are not left half-applied. A format-4
 journal that fails the format-5 step stays at format 4 in that same one transaction: the
-`embedding` table is not left half-applied. A build from before the format-5 step refuses a
-format-5 store (`journal_schema_version_blocked`, exit 2) and does not read or rewrite it.
+`embedding` table is not left half-applied. A format-5 journal that fails the format-6 step
+stays at format 5 in that same one transaction, its envelopes whole. A build from before a
+step refuses a store at that step's format (`journal_schema_version_blocked`, exit 2) and does
+not read or rewrite it.
 To open that store with the older build, restore the pre-upgrade copy: with no fatfish process running, move `journal.db` (and any
 `journal.db-wal` and `journal.db-shm`) **outside** the journal directory, then rename
 `journal.pre-upgrade.db` to `journal.db`. Do not leave them in a subfolder of the journal
@@ -324,7 +326,9 @@ then goes back to before the first upgrade. Format 5 is the `embedding` table on
 open takes `journal.pre-upgrade.db` before that DDL. A kill after the copy and before the
 DDL commits leaves format 4 and no table; the next open finishes the step. A statement
 error rolls the transaction back to format 4, so that failure does not need the copy.
-Forget and expiry delete embedding rows in the same transaction as the payload.
+Forget and expiry delete embedding rows in the same transaction as the payload. Format 6
+rebuilds `observations` with each envelope compacted, copied in rowid order so the new pages
+fill; a kill before it commits leaves format 5, and the next open runs it again.
 
 Builds older than #130 (BRA-177 raw key) read a raw-key store as a wrong key
 (`sqlite_query_26`). They never reach a format check, so they can never show "format is
@@ -354,7 +358,9 @@ plus a separate publish authorization and a separate artifact.
 **Envelope vs relational.** Composite workspace foreign keys already bind sources, payloads,
 and payload links to the observation's workspace. The writer writes the same identity,
 workspace, source, device, boot, submission id, clock domain, class, device sequence, and
-epoch triple into columns and `envelope_json`; SQL CHECKs refuse disagreement.
+epoch triple into columns and `envelope_json`; SQL CHECKs refuse disagreement. From format 6
+those fields are stored in their columns only and every read puts them back in the envelope;
+the CHECKs then refuse a stored envelope that carries them.
 
 **Digest scheme.** Payload uniqueness is
 `(workspace_id, modality, projection_version, encoding, digest_scheme_version, keyed_digest)`.

@@ -161,6 +161,7 @@ fn downgrade_format_3(db: &Connection) {
 /// Leaves a quiescent raw-key file at format 3. `broken` keeps `locator`, so format 4's
 /// `ADD COLUMN` fails and the upgrade stops after the copy.
 fn seal_format_3(j: &Journal, broken: bool) {
+    super::stored_envelope::to_format_5(&j.db);
     if broken {
         j.db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
         j.db.execute("DROP INDEX observations_by_workspace_sequence", &[])
@@ -961,7 +962,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     f.create()
         .db
         .execute(
-            "UPDATE schema_meta SET value='6' WHERE key='schema_version'",
+            "UPDATE schema_meta SET value='7' WHERE key='schema_version'",
             &[],
         )
         .unwrap();
@@ -978,7 +979,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     assert_eq!(snapshot(&f.directory), before);
     assert_eq!(
         newer_format_line(&stored).as_deref(),
-        Some("Journal format 6 is newer than this build. Upgrade fatfish")
+        Some("Journal format 7 is newer than this build. Upgrade fatfish")
     );
     for other in ["4", "3", "2", "04", "+4", "", "x"] {
         assert_eq!(newer_format_line(other), None, "{other}");
@@ -1040,13 +1041,13 @@ fn format_5_upgrade_survives_a_kill_after_the_copy() {
 /// `recover` (`fatfish init`) checks the format read-only first: a newer store with WAL
 /// frames is refused and `journal.db`, `-wal` and `-shm` stay byte-identical. With its index
 /// the format is read through the WAL (here it lives only there); without one, from the main
-/// file (here format 6 is checkpointed, and later frames follow).
+/// file (here format 7 is checkpointed, and later frames follow).
 #[test]
 fn recover_refuses_a_newer_format_before_any_wal_write() {
     for index in [true, false] {
         let live = Fixture::new();
         let j = live.create();
-        let newer = "UPDATE schema_meta SET value='6' WHERE key='schema_version'";
+        let newer = "UPDATE schema_meta SET value='7' WHERE key='schema_version'";
         j.db.execute(newer, &[]).unwrap();
         if !index {
             assert!(checkpoint(&j.db).unwrap());
@@ -1819,7 +1820,7 @@ fn copy_check_helpers_leave_no_sidecars() {
     }
 }
 
-/// BRA-190: SIGKILL at every schema step (2→3, 3→4, 4→5) and every seam leaves the
+/// BRA-190: SIGKILL at every schema step (2→3, 3→4, 4→5, 5→6) and every seam leaves the
 /// store at the pre-step format or that step's target, never a half-applied schema;
 /// reopen finishes at CURRENT_FORMAT with data and foreign_keys intact.
 #[test]
@@ -1918,6 +1919,31 @@ fn sigkill_during_each_schema_step_is_safe() {
         Case {
             from: "4",
             to: "5",
+            point: "after_commit",
+            after: None,
+        },
+        // 5 → 6 (create table, the compacting copy, swap)
+        Case {
+            from: "5",
+            to: "6",
+            point: "fk_off",
+            after: None,
+        },
+        Case {
+            from: "5",
+            to: "6",
+            point: "before_script",
+            after: None,
+        },
+        Case {
+            from: "5",
+            to: "6",
+            point: "mid_copy",
+            after: None,
+        },
+        Case {
+            from: "5",
+            to: "6",
             point: "after_commit",
             after: None,
         },
@@ -2117,6 +2143,7 @@ fn seal_at(from: &str) -> (Fixture, Cell) {
             register(&mut j, &s);
             commit(&mut j, s);
             never_expire(&j.db);
+            super::stored_envelope::to_format_5(&j.db);
             j.db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
             j.db.execute(
                 "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
@@ -2129,6 +2156,22 @@ fn seal_at(from: &str) -> (Fixture, Cell) {
             let db = raw_open(&f);
             assert_eq!(scalar(&db, VERSION), Cell::Text("4".into()));
             assert_eq!(content(&db), expected);
+            drop(db);
+            (f, expected)
+        }
+        "5" => {
+            let f = Fixture::new();
+            let mut j = f.create();
+            let s = submitted(&j, CANARY, "personal", DATE, true);
+            register(&mut j, &s);
+            commit(&mut j, s);
+            never_expire(&j.db);
+            super::stored_envelope::to_format_5(&j.db);
+            assert!(super::super::checkpoint(&j.db).unwrap());
+            let expected = content(&j.db);
+            drop(j);
+            let db = raw_open(&f);
+            assert_eq!(scalar(&db, VERSION), Cell::Text("5".into()));
             drop(db);
             (f, expected)
         }

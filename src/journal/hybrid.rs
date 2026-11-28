@@ -14,6 +14,7 @@ use std::thread;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::compact::Columns;
 use super::read::SEARCH_SQL;
 use super::*;
 
@@ -467,18 +468,8 @@ impl Journal {
         )?);
         let mut ranks = Vec::new();
         for row in rows.iter() {
-            let value: serde_json::Value =
-                serde_json::from_str(text(&row[0])?).map_err(|_| "journal_read_failed")?;
-            let id = value["observation_id"]
-                .as_str()
-                .ok_or("journal_read_failed")?
-                .to_owned();
-            let sequence = value["device_sequence"]
-                .as_str()
-                .ok_or("journal_read_failed")?
-                .parse()
-                .map_err(|_| "journal_read_failed")?;
-            ranks.push((id, sequence));
+            let columns = Columns::from_row(&row[1..])?;
+            ranks.push((columns.observation_id.to_owned(), columns.device_sequence));
         }
         Ok(ranks)
     }
