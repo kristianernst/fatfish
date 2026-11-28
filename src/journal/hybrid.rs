@@ -454,7 +454,7 @@ impl Journal {
         since: &str,
         feeders: &str,
     ) -> Result<Vec<(String, i64)>, String> {
-        let rows = Zeroizing::new(self.db.query(
+        let rows = self.ranked(
             SEARCH_SQL,
             &[
                 Param::Text(fts),
@@ -464,7 +464,8 @@ impl Journal {
                 Param::Text(feeders),
                 Param::Integer(100),
             ],
-        )?);
+            100,
+        )?;
         let mut ranks = Vec::new();
         for row in rows.iter() {
             let value: serde_json::Value =
