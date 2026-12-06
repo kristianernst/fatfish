@@ -72,8 +72,8 @@ const GLYPHS = {
     open: '<path d="M5.5 10.5 11 5M6.5 5H11v4.5"/>',
 };
 
-// One line weight at every size: 1.5px on screen whatever the glyph's box.
-export const glyph = (name, size = 16) => `<svg class="glyph" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${(24 / size).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${GLYPHS[name]}</svg>`;
+// One line weight at every size: `line` px on screen (1.5 unless asked) whatever the glyph's box.
+export const glyph = (name, size = 16, line = 1.5) => `<svg class="glyph" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${((line * 16) / size).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${GLYPHS[name]}</svg>`;
 
 // Stand-ins for the real app icons the native timeline shows (appicon/<app>). Flat, no gradients,
 // and no one's actual logo.

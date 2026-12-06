@@ -312,6 +312,8 @@ kbd {
 }
 
 /* ---- B and I: the calm app ---- */
+/* Linear's desktop density: 13px rows, 11.5px tabular clocks, 12.5px reading body, an 18px page
+   title, 28px controls and 13px icons at 1.25px. */
 .fx-app {
     position: absolute;
     inset: 0;
@@ -332,9 +334,9 @@ kbd {
     z-index: 3;
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    height: 52px;
-    padding: 0 var(--space-4);
+    gap: 6px;
+    height: 44px;
+    padding: 0 var(--space-3);
 }
 
 .fx-bar::before {
@@ -357,8 +359,8 @@ kbd {
 .fx-mark,
 .fx-fish {
     flex: none;
-    width: 28px;
-    height: 28px;
+    width: 22px;
+    height: 22px;
     background: url("../../space/icons/fatfish-turn.png") 0 0 / 1000% 100% no-repeat;
 }
 
@@ -385,10 +387,10 @@ kbd {
     display: flex;
     align-items: center;
     gap: 6px;
-    width: 220px;
-    height: 32px;
+    width: 200px;
+    height: 28px;
     box-sizing: border-box;
-    padding: 0 var(--space-3);
+    padding: 0 10px;
     border-radius: var(--radius-pill);
     color: var(--color-text-secondary);
 }
@@ -399,7 +401,8 @@ kbd {
     border: 0;
     background: transparent;
     color: var(--color-text-primary);
-    font-size: var(--type-ui-size);
+    font-size: 12px;
+    letter-spacing: -0.01em;
     outline: none;
 }
 
@@ -441,8 +444,8 @@ kbd {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 26px;
+    width: 28px;
+    height: 22px;
     padding: 0;
     border: 0;
     border-radius: var(--radius-pill);
@@ -482,24 +485,24 @@ kbd {
     align-items: center;
     justify-content: center;
     gap: 6px;
-    height: 32px;
+    height: 28px;
     padding: 0;
     border: 0;
     border-radius: var(--radius-pill);
     color: var(--color-text-primary);
-    font-size: var(--type-ui-size);
+    font-size: 12px;
     font-weight: 500;
     cursor: default;
     transition: transform var(--t-fast) var(--ease-out);
 }
 
 .fx-tool {
-    width: 32px;
+    width: 28px;
     color: var(--color-icon-default);
 }
 
 .fx-copy {
-    padding: 0 14px;
+    padding: 0 12px;
 }
 
 .fx-scroll {
@@ -511,9 +514,9 @@ kbd {
 
 /* Padding lives on the list, not the scroller, so the sticky day label measures from the top. */
 .fx-list {
-    width: min(680px, 100% - 48px);
+    width: min(640px, 100% - 48px);
     margin: 0 auto;
-    padding: 56px 0 var(--space-7);
+    padding: 48px 0 var(--space-7);
 }
 
 .fx-day + .fx-day {
@@ -522,14 +525,15 @@ kbd {
 
 .fx-day-label {
     position: sticky;
-    top: 52px;
+    top: 44px;
     z-index: 1;
     margin: 0;
-    padding: 10px var(--space-3) var(--space-2);
+    padding: 8px 10px 6px;
     background: linear-gradient(var(--color-bg-elevated) 75%, transparent);
-    font-size: var(--type-info-quiet-size);
-    font-weight: 600;
-    line-height: var(--type-info-quiet-leading);
+    color: var(--color-text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 16px;
 }
 
 /* A row is one moment. Like native lists it changes state without animating. */
@@ -538,25 +542,27 @@ kbd {
     position: relative;
     display: grid;
     align-items: center;
-    column-gap: var(--space-3);
+    column-gap: 10px;
     width: 100%;
-    min-height: var(--row-height-timeline);
-    padding: 0 var(--space-3);
+    min-height: 36px;
+    padding: 0 10px;
     border: 0;
-    border-radius: 10px;
+    border-radius: var(--radius-lg);
     background: var(--ring);
     color: inherit;
-    font-size: var(--type-ui-size);
+    font-size: 13px;
+    letter-spacing: -0.01em;
+    line-height: 18px;
     text-align: left;
     cursor: default;
 }
 
 .fx-row.is-time {
-    grid-template-columns: 40px 48px minmax(0, 1fr);
+    grid-template-columns: 34px 40px minmax(0, 1fr);
 }
 
 .fx-row.is-hover {
-    grid-template-columns: 48px minmax(0, 1fr) 40px;
+    grid-template-columns: 40px minmax(0, 1fr) 34px;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -574,6 +580,8 @@ kbd {
 .fx-time,
 .fx-when {
     color: var(--color-text-tertiary);
+    font-size: 11.5px;
+    letter-spacing: 0;
     font-variant-numeric: tabular-nums;
 }
 
@@ -605,10 +613,10 @@ kbd {
 .fx-peek {
     position: absolute;
     z-index: 5;
-    width: 380px;
+    width: 340px;
     box-sizing: border-box;
-    padding: var(--space-4);
-    border-radius: var(--radius-2xl);
+    padding: 12px 14px;
+    border-radius: 12px;
     background: var(--float);
     box-shadow: 0 0 0 1px var(--color-border-subtle), var(--shadow-menu);
     opacity: 0;
@@ -626,10 +634,11 @@ kbd {
 }
 
 .fx-peek-title {
-    margin: 0 0 var(--space-3);
-    font-size: var(--type-pane-size);
+    margin: 0 0 10px;
+    font-size: 13px;
     font-weight: 600;
-    line-height: var(--type-pane-leading);
+    line-height: 18px;
+    letter-spacing: -0.015em;
 }
 
 .fx-peek ul {
@@ -643,8 +652,10 @@ kbd {
 .fx-peek li {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     min-width: 0;
+    font-size: 12px;
+    letter-spacing: -0.01em;
 }
 
 .fx-peek li span {
@@ -678,7 +689,7 @@ kbd {
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 64px 0 var(--space-7);
+    padding: 52px 0 var(--space-7);
 }
 
 .fx-read-head,
@@ -692,11 +703,11 @@ kbd {
 }
 
 .fx-h1 {
-    margin: var(--space-3) 0 0;
-    font-size: 24px;
+    margin: 10px 0 0;
+    font-size: 18px;
     font-weight: 600;
-    line-height: 30px;
-    letter-spacing: -0.02em;
+    line-height: 24px;
+    letter-spacing: -0.015em;
     text-wrap: balance;
     outline: none;
 }
@@ -707,7 +718,7 @@ kbd {
 }
 
 .fx-entry {
-    padding: var(--space-4) 0;
+    padding: 12px 0;
 }
 
 .fx-entry-head {
@@ -719,24 +730,24 @@ kbd {
 .fx-entry-title {
     flex: 1;
     margin: 0;
-    font-size: var(--type-pane-size);
+    font-size: 13px;
     font-weight: 600;
-    line-height: var(--type-pane-leading);
+    line-height: 18px;
     letter-spacing: -0.01em;
 }
 
 .fx-entry > :not(.fx-entry-head) {
-    margin-left: 30px;
+    margin-left: 26px;
 }
 
 .fx-host {
     position: relative;
     display: inline-block;
-    margin-top: var(--space-1);
+    margin-top: 2px;
     border-radius: var(--radius-md);
     color: var(--color-text-secondary);
-    font-size: var(--type-caption-size);
-    line-height: var(--type-caption-leading);
+    font-size: 11px;
+    line-height: 14px;
     outline: none;
 }
 
@@ -769,9 +780,11 @@ kbd {
 }
 
 .fx-prose {
-    margin-top: 10px;
+    margin-top: 8px;
     color: var(--color-text-secondary);
-    line-height: 20px;
+    font-size: 12.5px;
+    line-height: 18px;
+    letter-spacing: -0.01em;
 }
 
 .fx-prose :is(p, h3) {
@@ -780,7 +793,7 @@ kbd {
 
 .fx-prose h3 {
     color: var(--color-text-primary);
-    font-size: var(--type-ui-size);
+    font-size: 12.5px;
     font-weight: 600;
 }
 
@@ -789,14 +802,30 @@ kbd {
 }
 
 .fx-log {
-    margin-block: 10px 0;
-    padding: 10px var(--space-3);
+    margin-block: 8px 0;
+    padding: 8px 10px;
     border-radius: var(--radius-lg);
     background: var(--color-bg-surface);
     color: var(--color-text-secondary);
-    font: var(--type-mono-size) / var(--type-mono-leading) var(--mono);
+    font: 11px / 16px var(--mono);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+}
+
+.fx-app :is(.fx-meta, .fx-meta-line) {
+    font-size: 11.5px;
+}
+
+.fx-peek .fx-btn {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+}
+
+:is(.fx-app, .is-ob, .j2, .j3) .reveal {
+    padding: 2px 7px;
+    font-size: 11px;
+    line-height: 14px;
 }
 
 /* Edge states. */
@@ -1413,7 +1442,7 @@ kbd {
     white-space: pre;
 }
 
-.wc-code .k { color: #b8a1e3; }
+.wc-code .k { color: #d4b483; }
 .wc-code .f { color: #8fb4ec; }
 .wc-code .c { color: #6b6b73; }
 
@@ -2448,24 +2477,30 @@ kbd {
 }
 
 /* ---- J: /onboard on the desktop ---- */
-/* One violet, one meaning: /onboard is paying attention. It lights the screen's edge, the orb's
-   core and the writing caret, and nothing else: never content, never a button. */
+/* One blue, one meaning: /onboard is paying attention. It lights the screen's edge, the orb and
+   the writing caret, and nothing else: never content, never a button. Deep sapphire #0B1E3D,
+   cerulean #3B82F6 / #60A5FA, sky-ice #93C5FD / #BAE6FD: never neon cyan. */
 :root {
-    --ob: 167 139 250;
-    --ob-deep: 124 92 246;
+    --ob: 96 165 250;
+    --ob-deep: 59 130 246;
+    --ob-ice: 186 230 253;
     /* Thicker than --glass-bg: the HUD sits over any window, and its words must hold on white too. */
-    --ob-mat: rgb(30 30 34 / 0.88);
-    --ob-well: rgb(255 255 255 / 0.07);
-    --ob-edge: inset 0 0 0 1px rgb(var(--ob) / 0.3), inset 0 0 16px rgb(var(--ob) / 0.28), inset 0 0 80px rgb(var(--ob) / 0.1);
+    --ob-mat: rgb(28 29 33 / 0.9);
+    --ob-well: rgb(255 255 255 / 0.05);
+    --ob-hair: rgb(255 255 255 / 0.08);
+    --ob-hover: rgb(255 255 255 / 0.06);
+    --ob-edge: inset 0 0 0 1px rgb(var(--ob) / 0.3), inset 0 0 16px rgb(var(--ob) / 0.26), inset 0 0 80px rgb(var(--ob) / 0.1);
 }
 
 :root[data-theme="light"] {
-    --ob: 124 92 246;
-    --ob-deep: 96 62 224;
-    --ob-mat: rgb(250 250 252 / 0.86);
-    --ob-well: rgb(0 0 0 / 0.05);
-    /* Violet on a pale wall reads louder than on a dark one: the same edge, a step quieter. */
-    --ob-edge: inset 0 0 0 1px rgb(var(--ob) / 0.26), inset 0 0 16px rgb(var(--ob) / 0.2), inset 0 0 80px rgb(var(--ob) / 0.07);
+    --ob: 59 130 246;
+    --ob-deep: 30 70 140;
+    --ob-mat: rgb(250 250 252 / 0.88);
+    --ob-well: rgb(15 23 42 / 0.04);
+    --ob-hair: rgb(15 23 42 / 0.08);
+    --ob-hover: rgb(15 23 42 / 0.05);
+    /* Blue on a pale wall reads louder than on a dark one: the same edge, a step quieter. */
+    --ob-edge: inset 0 0 0 1px rgb(var(--ob) / 0.24), inset 0 0 16px rgb(var(--ob) / 0.18), inset 0 0 80px rgb(var(--ob) / 0.06);
 }
 
 .fx-desk.is-ob .dk {
@@ -2542,221 +2577,47 @@ kbd {
     }
 }
 
-/* The orb: 44pt of glass round one violet core. Each state changes one shape (halo, ring, arc,
-   bars) so it reads still; motion only adds to it. */
+/* The orb: 40pt of glass whose light glass-orb.js paints, state cue included (ring, arc, bars).
+   The canvas overhangs the button so the halo can spill past the glass. */
 .orb {
+    --orb-size: 40px;
     position: absolute;
     z-index: 72;
-    display: grid;
-    place-items: center;
-    width: 44px;
-    height: 44px;
+    width: var(--orb-size);
+    height: var(--orb-size);
     padding: 0;
     border: 0;
     border-radius: var(--radius-full);
-    background: var(--ob-mat);
-    box-shadow: var(--glass-rim), 0 0 0 0.5px rgb(var(--ob) / 0.36), 0 0 18px rgb(var(--ob) / 0.22), var(--glass-shadow);
+    background: transparent;
+    -webkit-backdrop-filter: blur(10px) saturate(160%);
+    backdrop-filter: blur(10px) saturate(160%);
+    box-shadow: 0 6px 18px rgb(0 0 0 / 0.32), 0 1px 3px rgb(0 0 0 / 0.24);
     cursor: default;
-    transition: box-shadow var(--t-slow) ease, transform var(--t-fast) var(--ease-out);
+    transition: transform var(--t-fast) var(--ease-out);
 }
 
-.orb > :not(.reveal) {
-    grid-area: 1 / 1;
-    border-radius: var(--radius-full);
+:root[data-theme="light"] .orb {
+    box-shadow: 0 6px 16px rgb(11 30 61 / 0.18), 0 1px 3px rgb(11 30 61 / 0.12);
+}
+
+.orb-gl {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    translate: -50% -50%;
     pointer-events: none;
 }
 
-[data-ob="paused"] .orb {
-    box-shadow: var(--glass-rim), var(--glass-shadow);
-}
-
-.orb-halo {
-    width: 44px;
-    height: 44px;
-    background: radial-gradient(closest-side, rgb(var(--ob) / 0.42), rgb(var(--ob) / 0.12) 62%, transparent);
-    opacity: 0;
-    transition: opacity var(--t-slow) ease;
-}
-
-.orb-core {
-    width: 14px;
-    height: 14px;
-    transition: transform 360ms var(--spring), opacity var(--t-base) ease;
-}
-
-.orb-core i,
 .ob-mark,
 .ob-bead {
     display: block;
     border-radius: var(--radius-full);
-    background: radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.9), rgb(var(--ob)) 50%, rgb(var(--ob-deep)));
+    background: radial-gradient(circle at 35% 30%, rgb(var(--ob-ice)), rgb(var(--ob)) 50%, rgb(var(--ob-deep)));
     box-shadow: 0 0 10px rgb(var(--ob) / 0.6);
-}
-
-.orb-core i {
-    width: 100%;
-    height: 100%;
-}
-
-.orb-ring {
-    width: 28px;
-    height: 28px;
-    box-shadow: inset 0 0 0 1.25px rgb(var(--ob) / 0.9);
-    opacity: 0;
-    transform: scale(1.2);
-    transition: opacity var(--t-base) ease, transform 320ms var(--spring);
-}
-
-.orb-arc {
-    width: 28px;
-    height: 28px;
-    box-sizing: border-box;
-    border: 1.5px solid transparent;
-    border-top-color: rgb(var(--ob));
-    opacity: 0;
-    transform: rotate(45deg);
-    transition: opacity var(--t-base) ease;
-}
-
-.orb-bars {
-    display: flex;
-    gap: 3px;
-    opacity: 0;
-    transform: scale(0.6);
-    transition: opacity var(--t-base) ease, transform 320ms var(--spring);
-}
-
-.orb-bars::before,
-.orb-bars::after {
-    width: 2.5px;
-    height: 12px;
-    border-radius: 1px;
-    background: var(--color-icon-default);
-    content: "";
-}
-
-[data-ob="listening"] .orb-halo {
-    opacity: 1;
-}
-
-[data-ob="listening"] .orb-core {
-    transform: scale(1.3);
-}
-
-[data-ob="capturing"] .orb-ring,
-[data-ob="paused"] .orb-bars {
-    opacity: 1;
-    transform: none;
-}
-
-[data-ob="writing"] .orb-core {
-    transform: scale(0.72);
-}
-
-[data-ob="writing"] .orb-arc {
-    opacity: 1;
-}
-
-[data-ob="paused"] .orb-core {
-    opacity: 0;
-    transform: scale(0.4);
-}
-
-:root:not([data-motion="reduce"]) [data-ob="listening"] .orb-core i {
-    animation: ob-voice 1.7s ease-in-out infinite;
-}
-
-:root:not([data-motion="reduce"]) [data-ob="listening"] .orb-halo {
-    animation: ob-breathe 1.7s ease-in-out infinite;
-}
-
-:root:not([data-motion="reduce"]) [data-ob="capturing"] .orb-ring {
-    animation: ob-iris 3.6s var(--ease-out) infinite;
-}
-
-:root:not([data-motion="reduce"]) [data-ob="capturing"] .orb-core i {
-    animation: ob-blink 3.6s ease-out infinite;
-}
-
-:root:not([data-motion="reduce"]) [data-ob="writing"] .orb-arc {
-    animation: ob-spin 1.4s linear infinite;
 }
 
 :root:not([data-motion="reduce"]) .orb:active {
     transform: scale(0.94);
-}
-
-/* Listening: the core moves with the voice, never in a loop the eye can count. */
-@keyframes ob-voice {
-    0%,
-    100% {
-        transform: none;
-    }
-
-    20% {
-        transform: scale(1.18);
-    }
-
-    38% {
-        transform: scale(1.04);
-    }
-
-    56% {
-        transform: scale(1.24);
-    }
-
-    74% {
-        transform: scale(1.08);
-    }
-
-    88% {
-        transform: scale(1.14);
-    }
-}
-
-/* Capturing: once per appshot the ring closes on the core like an iris and the core blinks. */
-@keyframes ob-iris {
-    0% {
-        opacity: 0;
-        transform: scale(1.6);
-    }
-
-    8% {
-        opacity: 1;
-    }
-
-    16% {
-        transform: scale(0.9);
-    }
-
-    26%,
-    100% {
-        opacity: 1;
-        transform: none;
-    }
-}
-
-@keyframes ob-blink {
-    0%,
-    8%,
-    26%,
-    100% {
-        transform: none;
-    }
-
-    14% {
-        transform: scale(0.7);
-    }
-}
-
-@keyframes ob-spin {
-    from {
-        transform: rotate(45deg);
-    }
-
-    to {
-        transform: rotate(405deg);
-    }
 }
 
 /* Names on demand: the orb's state to its left, a control's name above it. */
@@ -2786,7 +2647,7 @@ kbd {
 
     .ob-ib:hover,
     .ob-text:hover {
-        background: var(--glass-hover);
+        background: var(--ob-hover);
         color: var(--color-text-primary);
     }
 }
@@ -2795,10 +2656,15 @@ kbd {
     opacity: 1;
 }
 
-.dk > .orb,
-.dk > .ob-cap {
+/* The capsule (34pt) sits centred on the orb (40pt), its collapsed leaf hidden behind it. */
+.dk > .orb {
     right: 16px;
     bottom: 20px;
+}
+
+.dk > .ob-cap {
+    right: 19px;
+    bottom: 23px;
 }
 
 .ob-ib {
@@ -2807,24 +2673,24 @@ kbd {
     flex: none;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 26px;
+    height: 26px;
     padding: 0;
     border: 0;
     border-radius: var(--radius-pill);
     background: transparent;
-    color: var(--color-icon-default);
+    color: var(--color-text-secondary);
     cursor: default;
     transition: transform var(--t-fast) var(--ease-out);
 }
 
 .ob-ib.is-sm {
-    width: 26px;
-    height: 26px;
+    width: 22px;
+    height: 22px;
 }
 
 .ob-ib[aria-pressed="true"] {
-    background: var(--glass-hover);
+    background: var(--ob-hover);
     color: var(--color-text-primary);
 }
 
@@ -2837,8 +2703,8 @@ kbd {
 .ob-cap {
     position: absolute;
     z-index: 71;
-    width: 344px;
-    height: 44px;
+    width: 300px;
+    height: 34px;
     pointer-events: none;
 }
 
@@ -2847,9 +2713,10 @@ kbd {
     top: 0;
     right: 0;
     bottom: 0;
-    width: 44px;
+    width: 34px;
     border-radius: var(--radius-pill);
     background: var(--ob-mat);
+    box-shadow: inset 0 0 0 1px var(--ob-hair), var(--glass-shadow);
     opacity: 0;
     transition: width 220ms var(--ease-out), opacity var(--t-fast) ease 100ms;
 }
@@ -2857,9 +2724,9 @@ kbd {
 .ob-cap-row {
     position: absolute;
     top: 0;
-    right: 50px;
+    right: 43px;
     bottom: 0;
-    left: 6px;
+    left: 4px;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -2893,22 +2760,22 @@ kbd {
 .ob-cap-input {
     flex: 1;
     min-width: 0;
-    height: 32px;
-    padding: 0 6px;
+    height: 26px;
+    padding: 0 4px;
     border: 0;
     background: transparent;
     color: var(--color-text-primary);
-    font-size: var(--type-ui-size);
+    font-size: 12px;
+    letter-spacing: -0.01em;
     outline: none;
 }
 
 .ob-rule {
     flex: none;
     width: 1px;
-    height: 18px;
+    height: 14px;
     margin: 0 4px;
-    background: var(--color-text-primary);
-    opacity: 0.14;
+    background: var(--ob-hair);
 }
 
 :is(.ob-cap-input, .ob-field input)::placeholder {
@@ -2921,7 +2788,7 @@ kbd {
 
 .cv-frame .ob-cap:has(.ob-cap-input:focus-visible) .ob-cap-glass,
 .cv-frame .ob-field:has(input:focus-visible) {
-    box-shadow: var(--glass-rim), 0 0 0 2px var(--color-accent-control);
+    box-shadow: inset 0 0 0 1px var(--ob-hair), 0 0 0 2px var(--color-accent-control);
 }
 
 /* The sheet: thick glass on the right edge, as tall as what it holds and docked above the orb, so
@@ -2930,20 +2797,20 @@ kbd {
 .ob-sheet {
     position: absolute;
     right: 16px;
-    bottom: 76px;
-    max-height: calc(100% - 112px);
+    bottom: 70px;
+    max-height: calc(100% - 106px);
     z-index: 71;
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
-    width: 320px;
+    gap: 10px;
+    width: 288px;
     box-sizing: border-box;
-    padding: 14px var(--space-4) var(--space-3);
-    border-radius: 22px;
+    padding: 12px 14px;
+    border-radius: var(--radius-2xl);
     background: var(--ob-mat);
     -webkit-backdrop-filter: blur(28px) saturate(180%);
     backdrop-filter: blur(28px) saturate(180%);
-    box-shadow: var(--glass-rim), var(--glass-shadow);
+    box-shadow: inset 0 0 0 1px var(--ob-hair), var(--glass-shadow);
     color: var(--color-text-primary);
     opacity: 0;
     pointer-events: none;
@@ -2971,14 +2838,14 @@ kbd {
 .ob-head {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    min-height: 28px;
+    gap: 7px;
+    min-height: 22px;
 }
 
 .ob-mark {
     flex: none;
-    width: 8px;
-    height: 8px;
+    width: 6px;
+    height: 6px;
     box-shadow: 0 0 6px rgb(var(--ob) / 0.6);
 }
 
@@ -2990,23 +2857,24 @@ kbd {
 .ob-title {
     flex: 1;
     margin: 0;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 600;
-    line-height: 20px;
+    line-height: 18px;
+    letter-spacing: -0.015em;
 }
 
 .ob-head .ob-ib {
-    margin-right: -6px;
+    margin-right: -5px;
 }
 
 .ob-seen {
     display: flex;
-    gap: var(--space-2);
+    gap: 6px;
 }
 
 .ob-seen .thumb {
-    border-radius: 6px;
-    box-shadow: 0 0 0 0.5px rgb(127 127 127 / 0.3);
+    border-radius: 5px;
+    box-shadow: 0 0 0 1px var(--ob-hair);
 }
 
 .ob-prose {
@@ -3016,8 +2884,9 @@ kbd {
     overflow-y: auto;
     overscroll-behavior: contain;
     color: var(--color-text-tertiary);
-    font-size: 14px;
-    line-height: 21px;
+    font-size: 12px;
+    line-height: 1.45;
+    letter-spacing: -0.01em;
     text-wrap: pretty;
 }
 
@@ -3047,8 +2916,8 @@ kbd {
 
 .ob-caret {
     display: none;
-    width: 2px;
-    height: 15px;
+    width: 1.5px;
+    height: 13px;
     margin-left: 2px;
     border-radius: 1px;
     background: rgb(var(--ob));
@@ -3066,18 +2935,21 @@ kbd {
 .ob-foot {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
+    padding-top: 10px;
+    border-top: 1px solid var(--ob-hair);
 }
 
 .ob-field {
     display: flex;
     align-items: center;
     gap: 2px;
-    height: 40px;
+    height: 30px;
     box-sizing: border-box;
-    padding: 0 var(--space-3) 0 4px;
+    padding: 0 10px 0 2px;
     border-radius: var(--radius-pill);
     background: var(--ob-well);
+    box-shadow: inset 0 0 0 1px var(--ob-hair);
 }
 
 .ob-field input {
@@ -3086,27 +2958,28 @@ kbd {
     border: 0;
     background: transparent;
     color: var(--color-text-primary);
-    font-size: var(--type-ui-size);
+    font-size: 12px;
+    letter-spacing: -0.01em;
     outline: none;
 }
 
 .ob-acts {
     display: flex;
     justify-content: space-between;
-    margin: 0 -6px;
+    margin: 0 -8px;
 }
 
 .ob-text {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 10px;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
     border: 0;
     border-radius: var(--radius-pill);
     background: transparent;
     color: var(--color-text-secondary);
-    font-size: var(--type-caption-size);
+    font-size: 11px;
     font-weight: 500;
     cursor: default;
     transition: transform var(--t-fast) var(--ease-out);
@@ -3146,9 +3019,9 @@ kbd {
 .j2-head p {
     margin: 0;
     color: var(--color-text-secondary);
-    font-size: var(--type-caption-size);
+    font-size: 11px;
     font-weight: 500;
-    line-height: var(--type-caption-leading);
+    line-height: 14px;
 }
 
 .j2-band {
@@ -3181,19 +3054,24 @@ kbd {
 }
 
 .j2-cell {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
 }
 
 .j2-cell .orb,
-.j2-cap > :is(.orb, .ob-cap) {
+.j2-cap > .orb {
     right: 0;
     bottom: 0;
 }
 
+.j2-cap > .ob-cap {
+    right: 3px;
+    bottom: 3px;
+}
+
 .j2-cap {
-    width: 344px;
-    height: 44px;
+    width: 303px;
+    height: 40px;
 }
 
 /* J3: fatfish on the left, the desktop on the right, one brief between them. */
@@ -3211,9 +3089,9 @@ kbd {
 .j3-cap {
     margin: 0;
     color: var(--color-text-secondary);
-    font-size: var(--type-caption-size);
+    font-size: 11px;
     font-weight: 500;
-    line-height: var(--type-caption-leading);
+    line-height: 14px;
 }
 
 .j3-desk {
@@ -3229,19 +3107,19 @@ kbd {
 
 .j3-desk .ob-sheet {
     right: 12px;
-    bottom: 72px;
-    max-height: calc(100% - 106px);
-    width: 252px;
+    bottom: 66px;
+    max-height: calc(100% - 100px);
+    width: 236px;
 }
 
-.j3-desk .dk > :is(.orb, .ob-cap) {
+.j3-desk .dk > .orb {
     right: 12px;
     bottom: 16px;
 }
 
-.j3-desk .ob-prose {
-    font-size: var(--type-ui-size);
-    line-height: 19px;
+.j3-desk .dk > .ob-cap {
+    right: 15px;
+    bottom: 19px;
 }
 
 .ob-bead {
@@ -3269,7 +3147,7 @@ kbd {
     flex: none;
     align-items: center;
     gap: 6px;
-    height: 36px;
+    height: 32px;
     padding: 0 12px;
 }
 
@@ -3284,7 +3162,7 @@ kbd {
     flex: 1;
     margin-right: 46px;
     color: var(--color-text-tertiary);
-    font-size: var(--type-caption-size);
+    font-size: 11px;
     font-weight: 500;
     text-align: center;
 }
@@ -3293,20 +3171,20 @@ kbd {
     display: flex;
     flex: 1;
     flex-direction: column;
-    gap: var(--space-3);
+    gap: 10px;
     min-height: 0;
-    padding: var(--space-2) var(--space-6) var(--space-5);
+    padding: 6px var(--space-5) 18px;
 }
 
 .ob-app-kicker {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: 7px;
     margin: 0;
     color: var(--color-text-secondary);
-    font-size: var(--type-caption-size);
+    font-size: 11px;
     font-weight: 500;
-    line-height: var(--type-caption-leading);
+    line-height: 14px;
 }
 
 .ob-app-title {
@@ -3314,9 +3192,9 @@ kbd {
     margin: 0 -6px;
     padding: 0 6px;
     border-radius: var(--radius-md);
-    font-size: var(--type-page-size);
+    font-size: 16px;
     font-weight: 600;
-    line-height: var(--type-page-leading);
+    line-height: 22px;
     letter-spacing: -0.015em;
     outline: none;
 }
@@ -3344,11 +3222,12 @@ kbd {
     display: flex;
     align-items: flex-start;
     gap: var(--space-2);
-    padding: 5px var(--space-2);
-    border-radius: 10px;
+    padding: 4px var(--space-2);
+    border-radius: var(--radius-lg);
     color: var(--color-text-tertiary);
-    font-size: var(--type-info-size);
-    line-height: var(--type-info-leading);
+    font-size: 13px;
+    line-height: 19px;
+    letter-spacing: -0.01em;
 }
 
 .ob-line.is-sure {
@@ -3400,15 +3279,15 @@ kbd {
     display: flex;
     align-items: baseline;
     gap: var(--space-3);
-    font-size: var(--type-ui-size);
+    font-size: 12px;
 }
 
 .ob-app-label {
-    margin: var(--space-2) 0 0;
+    margin: 6px 0 0;
     color: var(--color-text-secondary);
-    font-size: var(--type-caption-size);
+    font-size: 11px;
     font-weight: 500;
-    line-height: var(--type-caption-leading);
+    line-height: 14px;
 }
 
 .ob-moments {
@@ -3424,8 +3303,8 @@ kbd {
 }
 
 .ob-field.is-app {
-    height: 44px;
-    padding: 0 var(--space-4);
+    height: 32px;
+    padding: 0 var(--space-3);
     background: var(--color-bg-panel);
 }
 
@@ -3442,4 +3321,117 @@ kbd {
     margin-left: 2px;
     background: none;
     box-shadow: none;
+}
+
+.ob-app .fx-btn {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+}
+
+/* K1: four directions, each at 140pt and at its real 40pt, over a dark editor and a light page. */
+.k1 {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 18px var(--space-5) var(--space-5);
+    background: var(--color-bg-surface);
+}
+
+.k1-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+}
+
+.k1-note {
+    flex: 1;
+    margin: 0;
+    color: var(--color-text-tertiary);
+    font-size: 11px;
+    line-height: 14px;
+    text-align: right;
+}
+
+.k1-note code {
+    font: 10.5px / 14px var(--mono);
+}
+
+/* Columns share their rows, so every tile lines up whatever its heading holds. */
+.k1-cols {
+    display: grid;
+    flex: 1;
+    grid-template-rows: auto 1fr 1fr;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--space-2) var(--space-4);
+    min-height: 0;
+}
+
+.k1-col {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    min-height: 0;
+}
+
+.k1-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 8px;
+}
+
+.k1-head h3 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 18px;
+    letter-spacing: -0.015em;
+}
+
+.k1-tag {
+    padding: 0 6px;
+    border-radius: var(--radius-pill);
+    box-shadow: inset 0 0 0 1px var(--color-border-default);
+    color: var(--color-text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 16px;
+}
+
+.k1-head p {
+    flex-basis: 100%;
+    margin: 0;
+    color: var(--color-text-secondary);
+    font-size: 11px;
+    line-height: 14px;
+}
+
+.k1-tile {
+    position: relative;
+    overflow: hidden;
+    border-radius: 12px;
+    box-shadow: 0 0 0 1px var(--color-border-subtle);
+}
+
+.k1-bg {
+    position: absolute;
+    inset: 0;
+}
+
+.k1-bg .thumb {
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.k1-tile .orb.is-macro {
+    top: calc(50% - 70px);
+    left: calc(44% - 70px);
+}
+
+.k1-tile .orb.is-real {
+    right: 18px;
+    bottom: 16px;
 }

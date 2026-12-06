@@ -7,6 +7,8 @@ import { esc, html, glyph, appIcon, appName, stack, thumb, fades, local, holdAlt
 const DAYS = ["Today", "Yesterday"];
 const SCOPES = [["note", "Notes"], ["window", "Windows"], ["git", "Commits"]];
 const EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)";
+// Linear-weight icons: 13px at 1.25px.
+const ln = name => glyph(name, 13, 1.25);
 
 const host = url => new URL(url).host;
 const span = m => (start(m) === end(m) ? start(m) : `${start(m)}–${end(m)}`);
@@ -19,7 +21,7 @@ const payload = m => [`# ${m.title}`, `${DAYS[m.day]} ${span(m)} · ${m.items.le
 function row(m, variant) {
     const time = variant === "time" ? `<span class="fx-time">${start(m)}</span>` : "";
     const when = variant === "hover" ? `<span class="fx-when">${start(m)}</span>` : "";
-    return `<button class="fx-row is-${variant}" type="button" data-id="${m.id}">${time}${stack(apps(m))}<span class="fx-title fade-end" dir="auto">${esc(m.title)}</span>${when}<span class="fx-meta" aria-hidden="true">${meta(m)}</span></button>`;
+    return `<button class="fx-row is-${variant}" type="button" data-id="${m.id}">${time}${stack(apps(m), 16)}<span class="fx-title fade-end" dir="auto">${esc(m.title)}</span>${when}<span class="fx-meta" aria-hidden="true">${meta(m)}</span></button>`;
 }
 
 function days(moments, variant, gap) {
@@ -43,11 +45,11 @@ const PERMISSION = `<div class="fx-notice" role="status"><span class="fx-notice-
 const BUSY = `<div class="fx-busy"><p class="fx-busy-line">Another fatfish is finishing a write. Trying again…</p>${'<div class="fx-skel"><i></i><i></i><i></i></div>'.repeat(5)}</div>`;
 
 function shell(content, { search = true } = {}) {
-    const scopes = SCOPES.map(([k, name]) => `<button class="fx-chip" type="button" data-scope="${k}" aria-pressed="false" aria-label="${name}">${glyph(k === "git" ? "commit" : k, 14)}<span class="reveal" aria-hidden="true">${name}</span></button>`).join("");
+    const scopes = SCOPES.map(([k, name]) => `<button class="fx-chip" type="button" data-scope="${k}" aria-pressed="false" aria-label="${name}">${ln(k === "git" ? "commit" : k)}<span class="reveal" aria-hidden="true">${name}</span></button>`).join("");
     return `<div class="fx-app" tabindex="-1"><header class="fx-bar"><span class="fx-mark" role="img" aria-label="fatfish"></span><span class="fx-bar-gap"></span>
-        ${search ? `<div class="fx-find"><label class="fx-search glass">${glyph("search", 14)}<input type="text" placeholder="Search" aria-label="Search" spellcheck="false" autocomplete="off"></label>
+        ${search ? `<div class="fx-find"><label class="fx-search glass">${ln("search")}<input type="text" placeholder="Search" aria-label="Search" spellcheck="false" autocomplete="off"></label>
         <div class="fx-scopes glass" role="group" aria-label="Search in">${scopes}</div></div>
-        <button class="fx-tool glass" type="button" aria-label="New note">${glyph("plus", 16)}</button>` : ""}</header>
+        <button class="fx-tool glass" type="button" aria-label="New note">${ln("plus")}</button>` : ""}</header>
         <div class="fx-scroll"><div class="fx-list">${content}</div></div></div>`;
 }
 
@@ -123,9 +125,9 @@ export function mountTimeline(frame, { variant = "time", state = null } = {}) {
         closePeek(true);
         if (same) return;
         rowEl.classList.add("is-peek");
-        const items = m.items.slice(0, 3).map(i => `<li>${appIcon(i.app, 20)}<span class="fade-end" dir="auto">${esc(i.title)}</span></li>`).join("");
+        const items = m.items.slice(0, 3).map(i => `<li>${appIcon(i.app, 16)}<span class="fade-end" dir="auto">${esc(i.title)}</span></li>`).join("");
         peek = html(`<div class="fx-peek" role="dialog" aria-label="Preview of ${esc(m.title)}"><p class="fx-peek-title fade-end" dir="auto">${esc(m.title)}</p><ul>${items}</ul>
-            <p class="fx-meta-line">${meta(m)}</p><footer><button class="fx-btn" type="button" data-act="copy"><span class="fx-swap"><span>${glyph("copy", 14)}Copy context</span><span>${glyph("check", 14)}Copied</span></span></button>
+            <p class="fx-meta-line">${meta(m)}</p><footer><button class="fx-btn" type="button" data-act="copy"><span class="fx-swap"><span>${ln("copy")}Copy context</span><span>${ln("check")}Copied</span></span></button>
             <button class="fx-btn is-primary" type="button" data-act="open">Open</button></footer></div>`);
         app.append(peek);
         const r = local(rowEl, app), title = local(rowEl.querySelector(".fx-title"), app);
@@ -211,7 +213,7 @@ function prose(body) {
 }
 
 function entry(i) {
-    return `<article class="fx-entry"><header class="fx-entry-head">${appIcon(i.app, 20)}<h2 class="fx-entry-title fade-end" dir="auto">${esc(i.title)}</h2><time class="fx-when">${i.at}</time></header>
+    return `<article class="fx-entry"><header class="fx-entry-head">${appIcon(i.app, 16)}<h2 class="fx-entry-title fade-end" dir="auto">${esc(i.title)}</h2><time class="fx-when">${i.at}</time></header>
         ${i.url ? `<span class="fx-host" tabindex="0" data-url="${esc(i.url)}" aria-label="${esc(i.url)}">${host(i.url)}</span>` : ""}
         ${i.shot ? `<figure class="fx-shot">${thumb(i.shot, 400)}</figure>` : ""}
         ${i.body ? (i.feeder === "git" ? `<pre class="fx-log">${esc(i.body)}</pre>` : `<div class="fx-prose">${prose(i.body)}</div>`) : ""}</article>`;
@@ -221,9 +223,9 @@ function entry(i) {
 // away (hover the title, or hold ⌥) and always travel in Copy context.
 function reading(m, withBack) {
     const sources = [...new Set(m.items.map(i => appName(i.app)))].join(", ");
-    return `<div class="fx-read"><div class="fx-bar is-read">${withBack ? `<button class="fx-tool glass fx-back" type="button" aria-label="Back to the timeline">${glyph("back", 16)}</button>` : ""}<span class="fx-bar-gap"></span>
-        <button class="fx-copy glass" type="button"><span class="fx-swap"><span>${glyph("copy", 14)}Copy context</span><span>${glyph("check", 14)}Copied</span></span></button></div>
-        <div class="fx-read-scroll"><header class="fx-read-head">${stack(apps(m), 24)}<h1 class="fx-h1" tabindex="-1" dir="auto">${esc(m.title)}</h1>
+    return `<div class="fx-read"><div class="fx-bar is-read">${withBack ? `<button class="fx-tool glass fx-back" type="button" aria-label="Back to the timeline">${ln("back")}</button>` : ""}<span class="fx-bar-gap"></span>
+        <button class="fx-copy glass" type="button"><span class="fx-swap"><span>${ln("copy")}Copy context</span><span>${ln("check")}Copied</span></span></button></div>
+        <div class="fx-read-scroll"><header class="fx-read-head">${stack(apps(m), 20)}<h1 class="fx-h1" tabindex="-1" dir="auto">${esc(m.title)}</h1>
         <p class="fx-meta-line">${DAYS[m.day]} ${span(m)} · ${m.items.length} items · ${esc(sources)}</p></header>${m.items.map(entry).join("")}</div></div>`;
 }
 

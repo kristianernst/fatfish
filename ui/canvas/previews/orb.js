@@ -1,10 +1,13 @@
-/* Row J: /onboard while the person just works. A faint violet edge on the screen says /onboard is
-   paying attention; one 44pt orb carries its state in light and motion, never in words; the orb
+/* Row J: /onboard while the person just works. A faint blue edge on the screen says /onboard is
+   paying attention; one 40pt orb carries its state in light and motion, never in words; the orb
    opens into a capsule (talk, a note, pause, notes, open fatfish) or a sheet on the right edge that
-   shows what it saw and what it wrote. Violet means that one thing: never content, never a button. */
+   shows what it saw and what it wrote. Blue means that one thing: never content, never a button.
+   Row K: the orb alone, in four directions. Type and chrome run at Linear's desktop density. */
 import { BRIEF, NEXT, SPOKEN } from "../data.js";
 import { esc, html, glyph, desktop, thumb, local, fades, reduced } from "./shared.js";
+import { DIRECTIONS, LEAD, lightOrbs } from "./glass-orb.js";
 
+const ln = name => glyph(name, 13, 1.25);
 const STATES = { listening: "Listening", capturing: "Capturing", writing: "Writing", paused: "Paused" };
 const VIEWS = { orb: "Orb", widget: "Widget", sheet: "Notes" };
 
@@ -42,17 +45,17 @@ const relabel = (b, name) => {
     b.querySelector(".reveal").textContent = name;
 };
 
-/* The orb: a glass bead with one violet core. Listening grows the core and lets it move with the
-   voice; capturing closes a thin ring on it, once per appshot; writing runs a short arc round it;
-   paused is two grey bars and nothing violet. */
-const orb = (state, tag = "button") => `<${tag} class="orb glass" ${tag === "button" ? 'type="button" aria-expanded="false"' : 'role="img"'} aria-label="Onboard: ${STATES[state].toLowerCase()}">
-    <span class="orb-halo"></span><span class="orb-ring"></span><span class="orb-arc"></span><span class="orb-core"><i></i></span><span class="orb-bars"></span><span class="reveal">${STATES[state]}</span></${tag}>`;
+/* The orb: blue light in glass, painted by glass-orb.js. Listening lifts the light and lets it move
+   with the voice; capturing closes a thin ring, once per appshot; writing runs a short arc round
+   it; paused is two grey bars and nothing blue. */
+const orb = (state, tag = "button") => `<${tag} class="orb" ${tag === "button" ? 'type="button" aria-expanded="false"' : 'role="img"'} aria-label="Onboard: ${STATES[state].toLowerCase()}">
+    <canvas class="orb-gl" aria-hidden="true"></canvas><span class="reveal">${STATES[state]}</span></${tag}>`;
 
-const PAUSE = `<span class="fx-swap"><span>${glyph("pause", 16)}</span><span>${glyph("play", 16)}</span></span>`;
+const PAUSE = `<span class="fx-swap"><span>${ln("pause")}</span><span>${ln("play")}</span></span>`;
 const CAPSULE = `<div class="ob-cap" role="group" aria-label="Onboard"><span class="ob-cap-glass glass"></span><div class="ob-cap-row">
-    ${ib("talk", glyph("mic", 16), "Talk", "", ' aria-pressed="false"')}
+    ${ib("talk", ln("mic"), "Talk", "", ' aria-pressed="false"')}
     <input class="ob-cap-input" type="text" placeholder="Add a note…" aria-label="Add a note" spellcheck="false" autocomplete="off">
-    <i class="ob-rule"></i>${ib("pause", PAUSE, "Pause capture")}${ib("notes", glyph("panel", 16), "Show notes")}${ib("open", glyph("open", 16), "Open in fatfish")}</div></div>`;
+    <i class="ob-rule"></i>${ib("pause", PAUSE, "Pause capture")}${ib("notes", ln("panel"), "Show notes")}${ib("open", ln("open"), "Open in fatfish")}</div></div>`;
 
 // The brief so far: [sentence, confirmed]. Quiet ink is a guess; full ink is what the person said.
 const [S1, S2, S3] = BRIEF.sentences;
@@ -60,12 +63,12 @@ const SO_FAR = [[S1, true], [S2, true], [S3, false]];
 const sentence = ([s, sure]) => `<span class="ob-s${sure ? " is-sure" : ""}" data-id="${s.id}">${esc(s.text)}</span>`;
 
 const sheet = (w, lines) => `<aside class="ob-sheet" aria-label="What onboard saw and wrote">
-    <header class="ob-head"><span class="ob-mark" aria-hidden="true"></span><h3 class="ob-title fade-end">${esc(BRIEF.title)}</h3>${ib("hide", glyph("next", 16), "Hide notes")}</header>
+    <header class="ob-head"><span class="ob-mark" aria-hidden="true"></span><h3 class="ob-title fade-end">${esc(BRIEF.title)}</h3>${ib("hide", ln("next"), "Hide notes")}</header>
     <div class="ob-seen" role="img" aria-label="Seen: PaymentStep.tsx, the payment tests, the Figma payment step">${SEEN(w).join("")}</div>
     <p class="ob-prose" aria-live="polite">${lines.map(sentence).join(" ")}</p>
-    <footer class="ob-foot"><div class="ob-field">${ib("talk", glyph("mic", 16), "Talk", "", ' aria-pressed="false"')}<input type="text" placeholder="Reply or add a note…" aria-label="Reply or add a note" spellcheck="false" autocomplete="off"></div>
-        <div class="ob-acts"><button class="ob-text" type="button" data-act="pause"><span class="fx-swap"><span>${glyph("pause", 14)}Pause</span><span>${glyph("play", 14)}Resume</span></span></button>
-        <button class="ob-text" type="button" data-act="open">Open in fatfish${glyph("open", 14)}</button></div></footer></aside>`;
+    <footer class="ob-foot"><div class="ob-field">${ib("talk", ln("mic"), "Talk", "", ' aria-pressed="false"')}<input type="text" placeholder="Reply or add a note…" aria-label="Reply or add a note" spellcheck="false" autocomplete="off"></div>
+        <div class="ob-acts"><button class="ob-text" type="button" data-act="pause"><span class="fx-swap"><span>${ln("pause")}Pause</span><span>${ln("play")}Resume</span></span></button>
+        <button class="ob-text" type="button" data-act="open">Open in fatfish${ln("open")}</button></div></footer></aside>`;
 
 /* Puts the edge, the sheet, the capsule and the orb on host (a desktop, or a bare cell). The state
    lives on stateRoot (data-ob) so the edge, the orb, the sheet, the menu-bar fish and an open
@@ -73,9 +76,10 @@ const sheet = (w, lines) => `<aside class="ob-sheet" aria-label="What onboard sa
 function hud(host, stateRoot, { aura = true, seen = 0, lines = SO_FAR, onOpen, onNote = () => {}, onChange = () => {} } = {}) {
     host.insertAdjacentHTML("beforeend", `${aura ? '<i class="ob-aura" aria-hidden="true"></i>' : ""}${seen ? sheet(seen, lines) : ""}${CAPSULE}${orb(stateRoot.dataset.ob)}`);
     const orbEl = host.querySelector(".orb"), prose = host.querySelector(".ob-prose");
+    lightOrbs(host);
     let back = 0, rest = "capturing", n = 0;
 
-    // A sentence arrives word by word behind a violet caret; the caret goes when writing stops.
+    // A sentence arrives word by word behind a blue caret; the caret goes when writing stops.
     function write(line, live) {
         prose.querySelector(`[data-id="${line.id}"]`)?.remove();
         const words = line.text.split(" ");
@@ -109,7 +113,7 @@ function hud(host, stateRoot, { aura = true, seen = 0, lines = SO_FAR, onOpen, o
             onChange();
         },
         // A note the person gave (typed or said): written into the brief in full ink, then the orb
-        // settles back to what it was doing. Paused stays paused, and nothing violet lights.
+        // settles back to what it was doing. Paused stays paused, and nothing blue lights.
         note(text) {
             const line = { id: `n${++n}`, sure: true, ...(typeof text === "string" ? { text } : text) };
             if (api.state !== "listening") rest = api.state === "paused" ? "paused" : "capturing";
@@ -174,7 +178,7 @@ function pick(group, fn) {
     });
 }
 
-// J1 (recommended): an editor and a terminal, the violet edge, the orb, and the notes sheet open.
+// J1 (recommended): an editor and a terminal, the blue edge, the orb, and the notes sheet open.
 export function mountDesk(frame) {
     const windows = [
         { id: "editor", title: "PaymentStep.tsx — checkout-web", x: 36, y: 48, w: 720, h: 430, z: 1, body: EDITOR },
@@ -184,7 +188,7 @@ export function mountDesk(frame) {
         <div class="fx-seg">${radios("State", STATES, "capturing")}<i class="ob-seg-rule"></i>${radios("View", VIEWS, "sheet")}</div></div>`);
     frame.append(root);
     const [states, views] = root.querySelectorAll(".ob-seg");
-    const h = hud(root.querySelector(".dk"), root, { seen: 88, onChange: () => { check(states, h.state); check(views, h.view); } });
+    const h = hud(root.querySelector(".dk"), root, { seen: 82, onChange: () => { check(states, h.state); check(views, h.view); } });
     h.show("sheet");
     h.set("capturing");
     pick(states, k => h.set(k));
@@ -200,9 +204,10 @@ export function mountOrbStates(frame) {
         ${band("dark", snap(EDITOR, 960))}${band("light", thumb("rfc", 960))}</div>`);
     frame.append(root);
     for (const host of root.querySelectorAll(".j2-cap")) hud(host, host, { aura: false }).show("widget");
+    lightOrbs(root);
 }
 
-// J3: the brief in fatfish and the HUD on the desktop, handing off both ways. A violet bead carries
+// J3: the brief in fatfish and the HUD on the desktop, handing off both ways. A blue bead carries
 // the hand-off, so leaving one and arriving at the other reads as one thing moving.
 function fly(root, from, to, done) {
     if (reduced()) return done();
@@ -224,7 +229,7 @@ const receive = el => reduced() || el.animate([{ transform: "scale(1)" }, { tran
 
 const line = ([s, sure]) => `<li class="ob-line${sure ? " is-sure" : ""}" data-id="${s.id}">
     <span class="ob-line-text" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Brief sentence">${esc(s.text)}</span>
-    <span class="ob-line-acts">${ib("confirm", glyph("check", 14), "Confirm", " is-sm")}${ib("out", glyph("eyeOff", 14), "Leave out", " is-sm")}</span>
+    <span class="ob-line-acts">${ib("confirm", ln("check"), "Confirm", " is-sm")}${ib("out", ln("eyeOff"), "Leave out", " is-sm")}</span>
     <span class="ob-line-out">Left out<button class="fx-link" type="button" data-act="undo">Undo</button></span></li>`;
 
 export function mountHandoff(frame) {
@@ -239,7 +244,7 @@ export function mountHandoff(frame) {
             <div class="ob-moments">${moments.map(([pic, name]) => `<span class="ob-moment" role="img" aria-label="${esc(name)}">${pic}</span>`).join("")}</div>
             <div class="ob-app-foot"><label class="ob-field is-app"><input type="text" placeholder="Add to the brief…" aria-label="Add to the brief" spellcheck="false" autocomplete="off"></label>
                 <div class="ob-app-acts"><button class="fx-btn" type="button" data-act="hand"><span class="fx-swap"><span>Hand to agent<kbd>⌘↩</kbd></span><span><i class="dot"></i>Handed over</span></span></button>
-                <button class="fx-btn is-primary" type="button" data-act="desk">Continue working on desktop${glyph("pin", 14)}</button></div></div></div></section>
+                <button class="fx-btn is-primary" type="button" data-act="desk">Continue working on desktop${ln("pin")}</button></div></div></div></section>
         <div class="j3-desk">${desktop([
         { id: "editor", title: "PaymentStep.tsx — checkout-web", x: 14, y: 38, w: 400, h: 300, z: 1, body: EDITOR },
         { id: "term", title: "checkout-web — zsh", x: 40, y: 300, w: 350, h: 200, z: 2, body: TERMINAL },
@@ -248,7 +253,7 @@ export function mountHandoff(frame) {
     const appEl = root.querySelector(".ob-app"), list = appEl.querySelector(".ob-lines");
     const title = appEl.querySelector(".ob-app-title"), mark = appEl.querySelector(".ob-mark"), word = appEl.querySelector(".ob-app-state");
     const h = hud(root.querySelector(".j3-desk .dk"), root, {
-        seen: 68, lines,
+        seen: 64, lines,
         onChange: () => { word.textContent = STATES[h.state]; },
         onNote: l => list.insertAdjacentHTML("beforeend", line([l, true])),
         onOpen: () => {
@@ -306,4 +311,24 @@ export function mountHandoff(frame) {
         }
     });
     fades(root);
+}
+
+/* K1: the orb alone, in four directions, at 140pt and at its real 40pt, over a dark editor and a
+   light page. One state switch drives all sixteen. */
+export function mountOrbStudy(frame) {
+    const one = (dir, size, cls) => `<span class="orb ${cls}" role="img" style="--orb-size:${size}px" aria-label="${DIRECTIONS[dir][0]}, capturing"><canvas class="orb-gl" aria-hidden="true"></canvas></span>`;
+    const tile = (kind, dir) => `<div class="k1-tile"><div class="k1-bg" aria-hidden="true">${kind === "dark" ? snap(EDITOR, 560) : thumb("rfc", 560)}</div>${one(dir, 140, "is-macro")}${one(dir, 40, "is-real")}</div>`;
+    const cols = Object.entries(DIRECTIONS).map(([dir, [name, line]]) => `<section class="k1-col" data-orb="${dir}" aria-label="${name}">
+        <header class="k1-head"><h3>${name}</h3>${dir === LEAD ? '<span class="k1-tag">In J1–J3</span>' : ""}<p>${line}</p></header>${tile("dark", dir)}${tile("light", dir)}</section>`).join("");
+    const root = html(`<div class="k1" data-ob="capturing"><div class="k1-bar">${radios("State", STATES, "capturing")}
+        <p class="k1-note">A procedural canvas study of light and depth. Final Liquid Glass lensing lives in native SwiftUI <code>.glassEffect</code> + Metal (FAT-28 GlassGallery.app).</p></div>
+        <div class="k1-cols">${cols}</div></div>`);
+    frame.append(root);
+    const states = root.querySelector(".ob-seg");
+    pick(states, k => {
+        root.dataset.ob = k;
+        check(states, k);
+        for (const o of root.querySelectorAll(".orb")) o.setAttribute("aria-label", `${DIRECTIONS[o.closest("[data-orb]").dataset.orb][0]}, ${STATES[k].toLowerCase()}`);
+    });
+    lightOrbs(root);
 }
