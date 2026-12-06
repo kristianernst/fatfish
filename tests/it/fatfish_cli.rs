@@ -3725,12 +3725,21 @@ fn rpc_serves_jsonl_over_stdio_and_never_holds_lock() {
         "{single}"
     );
     assert_eq!(single["result"]["text"], "RPC bridge sqlite note");
-    // `show` must require `item_id` or `ids`, never fall back to JSON-RPC correlation `id`.
+    // `show` must require `item_id` or `ids`, never fall back to JSON-RPC correlation `id`,
+    // and reject non-array `ids` even when `item_id` is also present.
     let bad_show = call(&format!(r#"{{"id":"{id1}","cmd":"show"}}"#));
     assert_eq!(
         (bad_show["ok"].as_bool(), bad_show["code"].as_str()),
         (Some(false), Some("usage")),
         "{bad_show}"
+    );
+    let bad_ids = call(&format!(
+        r#"{{"id":55,"cmd":"show","ids":123,"item_id":"{id1}"}}"#
+    ));
+    assert_eq!(
+        (bad_ids["ok"].as_bool(), bad_ids["code"].as_str()),
+        (Some(false), Some("usage")),
+        "{bad_ids}"
     );
     let batch = call(&format!(
         r#"{{"id":6,"cmd":"show","ids":["{id1}","{id2}"]}}"#

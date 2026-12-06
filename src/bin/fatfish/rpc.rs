@@ -231,7 +231,8 @@ impl Cli {
                 out
             }
             "show" => {
-                if let Some(ids) = req.get("ids").and_then(Value::as_array) {
+                if let Some(v) = req.get("ids") {
+                    let ids = v.as_array().ok_or_else(|| Error::of("usage"))?;
                     let ids: Vec<&str> = ids
                         .iter()
                         .map(|v| v.as_str().ok_or_else(|| Error::of("usage")))

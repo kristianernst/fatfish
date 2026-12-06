@@ -766,6 +766,7 @@ enum ConfigScan {
 /// line continuations, unclosed quotes, or valueless `hooksPath` entries.
 fn global_hooks_path_fast() -> ConfigScan {
     for var in [
+        "GIT_CONFIG",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_PARAMETERS",
@@ -814,60 +815,123 @@ fn scan_global_configs(paths: &[Option<&Path>]) -> ConfigScan {
     ConfigScan::Found(found)
 }
 
+/// Strict subset of git's config grammar: returns `ConfigScan::Fallback` on any construct
+/// outside standard single-header lines and valid key/value entries so the fast path never
+/// disagrees with `git config --global --get core.hooksPath`.
 fn scan_gitconfig(content: &str) -> ConfigScan {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut has_section = false;
     let mut in_core = false;
     let mut found = None;
-    for raw in content.lines() {
-        let line = raw.trim_end_matches('\r').trim_start();
+    for raw in content.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        // Bare CR, NUL, VT, FF, DEL or other control chars: defer to git.
+        if raw.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return ConfigScan::Fallback;
+        }
+        let line = raw.trim_start_matches([' ', '\t']);
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        let remainder = if let Some(rest) = line.strip_prefix('[') {
+        if let Some(rest) = line.strip_prefix('[') {
             let Some((header, after)) = split_section_header(rest) else {
                 return ConfigScan::Fallback;
             };
+            let after = after.trim_start_matches([' ', '\t']);
+            if !after.is_empty() && !after.starts_with('#') && !after.starts_with(';') {
+                return ConfigScan::Fallback;
+            }
             let name_len = header
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
                 .count();
             let section = &header[..name_len];
+            if !section
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            {
+                return ConfigScan::Fallback;
+            }
             if section.eq_ignore_ascii_case("include") || section.eq_ignore_ascii_case("includeif")
             {
                 return ConfigScan::Fallback;
             }
-            let subsection = header[name_len..].trim();
-            in_core = section.eq_ignore_ascii_case("core") && subsection.is_empty();
-            let after = after.trim_start();
-            if after.is_empty() || after.starts_with('#') || after.starts_with(';') {
-                continue;
+            let rest_header = &header[name_len..];
+            if rest_header.is_empty() {
+                in_core = section.eq_ignore_ascii_case("core");
+            } else if valid_subsection(rest_header) {
+                in_core = false;
+            } else {
+                return ConfigScan::Fallback;
             }
-            after
-        } else {
-            line
-        };
-        // Multiline continuations or unclosed quotes anywhere (even outside [core]) can swallow
-        // a following `[core]` line or emit a fake section header inside a value; defer to git.
-        if has_continuation_or_unclosed_quote(remainder) {
-            return ConfigScan::Fallback;
-        }
-        if !in_core {
+            has_section = true;
             continue;
         }
-        let before_comment = remainder.split(['#', ';']).next().unwrap_or("");
-        if let Some((key, _)) = before_comment.split_once('=') {
-            if key.trim().eq_ignore_ascii_case("hookspath") {
-                let (_, value) = remainder.split_once('=').expect("equals present");
-                match parse_git_value(value) {
-                    Some(parsed) => found = Some(parsed),
-                    None => return ConfigScan::Fallback,
-                }
-            }
-        } else if before_comment.trim().eq_ignore_ascii_case("hookspath") {
-            // Bare valueless `hooksPath` overrides earlier values in git; defer to git.
+        if !has_section || has_continuation_or_unclosed_quote(line) {
             return ConfigScan::Fallback;
+        }
+        let bytes = line.as_bytes();
+        if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+            return ConfigScan::Fallback;
+        }
+        let key_len = bytes
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
+            .count();
+        let key = &line[..key_len];
+        let rest = line[key_len..].trim_start_matches([' ', '\t']);
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            // Bare valueless `hooksPath` overrides earlier values in git; defer to git.
+            if in_core && key.eq_ignore_ascii_case("hookspath") {
+                return ConfigScan::Fallback;
+            }
+            continue;
+        }
+        let Some(value) = rest.strip_prefix('=') else {
+            return ConfigScan::Fallback;
+        };
+        // Parse every key's value so invalid escapes anywhere in the file defer to git.
+        let Some(parsed) = parse_git_value(value) else {
+            return ConfigScan::Fallback;
+        };
+        if in_core && key.eq_ignore_ascii_case("hookspath") {
+            if parsed.trim() != parsed {
+                return ConfigScan::Fallback;
+            }
+            found = Some(parsed);
         }
     }
     ConfigScan::Found(found)
+}
+
+fn valid_subsection(rest: &str) -> bool {
+    if let Some(dot) = rest.strip_prefix('.') {
+        return !dot.is_empty()
+            && dot
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    }
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    if trimmed.len() == rest.len() {
+        return false;
+    }
+    let Some(inner) = trimmed.strip_prefix('"') else {
+        return false;
+    };
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => return idx + 1 == inner.len(),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn has_continuation_or_unclosed_quote(line: &str) -> bool {
@@ -1003,8 +1067,15 @@ mod tests {
             scan_gitconfig(hash_in_quote),
             ConfigScan::Found(Some("/tmp/a#b".into()))
         );
+        let bom = "\u{feff}[core]\n\thooksPath = /tmp/bom-hooks\n";
+        assert_eq!(
+            scan_gitconfig(bom),
+            ConfigScan::Found(Some("/tmp/bom-hooks".into()))
+        );
         let sub = "[core \"other\"]\n\thooksPath = /wrong\n";
         assert_eq!(scan_gitconfig(sub), ConfigScan::Found(None));
+        let dot_sub = "[core.other]\n\thooksPath = /wrong\n";
+        assert_eq!(scan_gitconfig(dot_sub), ConfigScan::Found(None));
     }
 
     #[test]
@@ -1063,14 +1134,64 @@ mod tests {
     fn include_directives_and_complex_syntax_trigger_git_fallback() {
         for cfg in [
             "[include]\n\tpath = ~/.gitconfig.local\n[core]\n\thooksPath = /a\n",
+            "\u{feff}[include]\n\tpath = ~/.gitconfig.local\n",
             "[core]\n\thooksPath = /a\n[includeIf \"gitdir:~/work/\"]\n\tpath = ~/.work\n",
             "[core]\n\thooksPath = /a \\\n\t/b\n",
             "[alias]\n\tfoo = bar \\\n[core]\n\thooksPath = /fake\n",
             "[alias]\n\tfoo = \"bar\n[core]\n\thooksPath = /fake\"\n",
             "[core]\n\thooksPath = /a\n\thooksPath\n",
             "[core]\n\thooksPath # comment = ignored\n",
+            "[core] [other]\n\thooksPath = /dir\n",
+            "[other] [core]\n\thooksPath = /dir\n",
+            "[other] [include]\n\tpath = ~/.local\n",
+            "[core] hooksPath = /inline\n",
+            "[core]\r\thooksPath = /bare-cr\r",
+            "\u{00a0}[core]\n\thooksPath = /nbsp\n",
+            "[core ]\n\thooksPath = /space-in-header\n",
+            "[core \"sub\" ]\n\thooksPath = /space-after-sub\n",
+            "hooksPath = /before-section\n",
+            "[core]\n\tfoo.bar = 1\n\thooksPath = /dir\n",
+            "[core]\n\t= bad\n\thooksPath = /dir\n",
+            "[user]\n\tname = \"\\z\"\n[core]\n\thooksPath = /dir\n",
+            "[core]\n\thooksPath = \" /padded \"\n",
         ] {
-            assert_eq!(scan_gitconfig(cfg), ConfigScan::Fallback, "{cfg}");
+            assert_eq!(scan_gitconfig(cfg), ConfigScan::Fallback, "{cfg:?}");
         }
+    }
+
+    #[test]
+    fn fast_scanner_matches_git_config_on_every_non_fallback_case() {
+        let dir =
+            std::env::temp_dir().join(format!("fatfish-gitconfig-oracle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cfg");
+        let cases = [
+            "[core]\n\thooksPath = /tmp/fatfish/git-hooks\n",
+            "\u{feff}[core]\n\thooksPath = /tmp/bom\n",
+            "[core]\r\n\thooksPath = \"/tmp/with space\" # comment\r\n",
+            "[core]\n\thooksPath = /first\n\thooksPath = /second\n",
+            "[user]\n\tname = Synthetic\n\tflag\n[core \"sub\"]\n\thooksPath = /ignored\n",
+            "[core.sub]\n\thooksPath = /ignored\n",
+            "[core]\n\thooksPath = \"/tmp/a#b\" ; semi\n",
+            "[core]\n\thooksPath = \"/tmp/\\\"quoted\\\"\"\n",
+            "[core] [other]\n\thooksPath = /dir\n",
+            "[core ]\n\thooksPath = /dir\n",
+            "[user]\n\tname = \"\\z\"\n[core]\n\thooksPath = /dir\n",
+        ];
+        for (i, cfg) in cases.iter().enumerate() {
+            fs::write(&file, cfg).unwrap();
+            let out = Command::new("git")
+                .args(["config", "--file"])
+                .arg(&file)
+                .args(["--get", "core.hooksPath"])
+                .output();
+            let Ok(out) = out else { continue };
+            let git_val = out.status.success().then(|| text_line(&out.stdout));
+            if let ConfigScan::Found(fast_val) = scan_gitconfig(cfg) {
+                assert_eq!(fast_val, git_val, "case {i}: {cfg:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
