@@ -286,7 +286,7 @@ fn valid_webp(bytes: &[u8], rep: &Value) -> bool {
                 }
                 let flags = data[0];
                 // Only optional ALPH bit (0x10) allowed; reject ICCP, EXIF, XMP, ANIM, reserved.
-                if (flags & 0xed) != 0 || data[1..4] != [0, 0, 0] {
+                if (flags & !0x10) != 0 || data[1..4] != [0, 0, 0] {
                     return false;
                 }
                 vp8x_alpha = (flags & 0x10) != 0;
@@ -370,6 +370,15 @@ mod webp_tests {
         assert!(!valid_webp(
             &bad_pad,
             &json!({"encoded_bytes": bad_pad.len(), "stored_width": 2, "stored_height": 2})
+        ));
+
+        // VP8X ANIMATION_FLAG (0x02) must be rejected.
+        let mut anim_flag = b"RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        anim_flag.extend_from_slice(&[0x02, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        anim_flag.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\x01\x40\x00\x00\x00");
+        assert!(!valid_webp(
+            &anim_flag,
+            &json!({"encoded_bytes": anim_flag.len(), "stored_width": 2, "stored_height": 2})
         ));
     }
 }
