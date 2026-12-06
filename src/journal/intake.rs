@@ -16,6 +16,7 @@ impl Journal {
             projection_version: projection_version.into(),
             keyed_digest: [0; 32],
             bytes: Zeroizing::new(bytes),
+            dhash: None,
         };
         payload.keyed_digest = self.digest(workspace, &payload);
         payload
@@ -99,11 +100,18 @@ impl Journal {
                 && match payload.modality {
                     Modality::Text => {
                         payload.encoding == "approved-text-json"
+                            && payload.dhash.is_none()
                             && schema::text_utf8_bytes(&payload.bytes)
                                 .is_ok_and(|n| rep["approved_text_utf8_bytes"] == n)
                     }
                     Modality::Image => {
-                        payload.encoding == "image/png" && valid_png(&payload.bytes, rep)
+                        payload
+                            .dhash
+                            .as_ref()
+                            .is_none_or(|d| d.len() == 8 || d.len() == 128)
+                            && ((payload.encoding == "image/png" && valid_png(&payload.bytes, rep))
+                                || (payload.encoding == "image/webp"
+                                    && valid_webp(&payload.bytes, rep)))
                     }
                 };
             if valid {
@@ -203,4 +211,90 @@ fn stripped_png(bytes: &[u8]) -> bool {
         offset = end;
     }
     false
+}
+
+/// Validates a stripped, non-animated WebP image (`VP8 `, `VP8L`, or `VP8X`) against
+/// the envelope's declared dimensions and byte length. Rejects EXIF/XMP/ANIM chunks.
+fn valid_webp(bytes: &[u8], rep: &Value) -> bool {
+    if bytes.len() < 20 || bytes.len() > 4 * 1024 * 1024 || rep["encoded_bytes"] != bytes.len() {
+        return false;
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if riff_size.checked_add(8) != Some(bytes.len()) {
+        return false;
+    }
+    let mut offset = 12usize;
+    let mut dims: Option<(u64, u64)> = None;
+    while let Some(hdr) = bytes.get(offset..offset + 8) {
+        let fourcc = &hdr[0..4];
+        let chunk_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let padded = chunk_len.checked_add(chunk_len & 1);
+        let Some(data_end) = offset.checked_add(8).and_then(|s| s.checked_add(chunk_len)) else {
+            return false;
+        };
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|s| padded.and_then(|p| s.checked_add(p)))
+        else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        let data = &bytes[offset + 8..data_end];
+        match fourcc {
+            b"VP8 " => {
+                if dims.is_none() {
+                    if data.len() < 10 || (data[0] & 0x01) != 0 || data[3..6] != [0x9d, 0x01, 0x2a]
+                    {
+                        return false;
+                    }
+                    let w = u64::from(u16::from_le_bytes([data[6], data[7]]) & 0x3fff);
+                    let h = u64::from(u16::from_le_bytes([data[8], data[9]]) & 0x3fff);
+                    dims = Some((w, h));
+                }
+            }
+            b"VP8L" => {
+                if dims.is_none() {
+                    if data.len() < 5 || data[0] != 0x2f {
+                        return false;
+                    }
+                    let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                    let w = u64::from((bits & 0x3fff) + 1);
+                    let h = u64::from(((bits >> 14) & 0x3fff) + 1);
+                    dims = Some((w, h));
+                }
+            }
+            b"VP8X" => {
+                if offset != 12 || data.len() != 10 {
+                    return false;
+                }
+                let flags = data[0];
+                // Reject animated, EXIF, or XMP metadata chunks.
+                if (flags & (0x02 | 0x04 | 0x08)) != 0 {
+                    return false;
+                }
+                let w = u64::from(u32::from_le_bytes([data[4], data[5], data[6], 0]) + 1);
+                let h = u64::from(u32::from_le_bytes([data[7], data[8], data[9], 0]) + 1);
+                dims = Some((w, h));
+            }
+            b"ALPH" | b"ICCP" => {}
+            _ => return false,
+        }
+        offset = next;
+    }
+    if offset != bytes.len() {
+        return false;
+    }
+    let Some((width, height)) = dims else {
+        return false;
+    };
+    width > 0
+        && height > 0
+        && width.checked_mul(height).is_some_and(|n| n <= 8_000_000)
+        && rep["stored_width"] == width
+        && rep["stored_height"] == height
 }

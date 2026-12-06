@@ -567,18 +567,23 @@ Example
 
 const EMBED: &str = "\
 Usage: fatfish embed [--backfill]
+       fatfish embed --worker [--idle-secs N]
        fatfish embed --install-model DIR
        fatfish embed --install-runtime FILE
 
-Fill missing vectors, or install the model
-or the ONNX Runtime library. Search uses
-bm25 until both are installed. Capture
-never waits on an embedding: with both
-installed, ingest, capture and feed-git
-start --backfill in the background.
+Fill missing vectors, run the keyless worker, or
+install the model or ONNX Runtime library. Search
+uses bm25 until both are installed. Capture never
+waits on an embedding: with both installed, ingest,
+capture and feed-git start --backfill in the
+background.
 
 --backfill is safe to repeat. A forgotten
 item is not embedded again.
+
+--worker serves embeddings over an owner-only local
+socket with no journal key or database access, and
+exits after --idle-secs of idle time (default 90).
 
 --install-model checks each file's sha256
 and copies it under the home directory.
@@ -591,6 +596,10 @@ fatfish does not download a runtime.
 
 Options
   --backfill   Fill vectors for stored text
+  --worker     Run the keyless embedding worker
+  --idle-secs N
+               Worker idle timeout, 1 to 3600
+               (default 90)
   --install-model DIR
                Copy a checked model into
                the home directory

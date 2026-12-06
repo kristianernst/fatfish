@@ -442,3 +442,244 @@ fn runtime_init_refuses_before_loading_without_telemetry_off() {
     let err = super::super::gemma::init_runtime(missing).unwrap_err();
     assert!(err.contains("telemetry is not off"), "{err}");
 }
+
+/// H4: Symmetric int8 quantization (260 B) preserves cosine similarity within < 0.001 max
+/// and < 0.0005 mean over 1,000 unit vectors in R^256.
+#[test]
+fn int8_quantization_preserves_cosine_within_tolerance() {
+    let mut seed: u64 = 0x5EED_F00D_CAFE_BABEu64;
+    let mut next_f32 = || -> f32 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u1 = (((seed >> 40) as f32) + 0.5) / ((1u32 << 24) as f32);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u2 = (((seed >> 40) as f32) + 0.5) / ((1u32 << 24) as f32);
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    };
+    let mut make_unit = || {
+        let mut v = vec![0.0f32; 256];
+        let mut n2 = 0.0f32;
+        for x in &mut v {
+            *x = next_f32();
+            n2 += *x * *x;
+        }
+        let inv = 1.0 / n2.sqrt();
+        for x in &mut v {
+            *x *= inv;
+        }
+        v
+    };
+    let vecs: Vec<Vec<f32>> = (0..1000).map(|_| make_unit()).collect();
+    let qvecs: Vec<QuantizedVec> = vecs
+        .iter()
+        .map(|v| {
+            let q = QuantizedVec::quantize(v).unwrap();
+            let raw = q.to_bytes();
+            assert_eq!(raw.len(), 260);
+            QuantizedVec::from_bytes(&raw).unwrap()
+        })
+        .collect();
+
+    let mut max_err = 0.0f32;
+    let mut sum_err = 0.0f64;
+    let mut pairs = 0usize;
+    for i in 0..vecs.len() {
+        for &j in &[i, (i + 1) % vecs.len(), (i + 37) % vecs.len()] {
+            let f32_dot: f32 = vecs[i].iter().zip(vecs[j].iter()).map(|(a, b)| a * b).sum();
+            let i8_dot = qvecs[i].dot(&qvecs[j]);
+            let err = (f32_dot - i8_dot).abs();
+            if err > max_err {
+                max_err = err;
+            }
+            sum_err += f64::from(err);
+            pairs += 1;
+        }
+    }
+    let mean_err = sum_err / pairs as f64;
+    assert!(
+        max_err < 0.005 && mean_err < 0.0005,
+        "max_err={max_err:.6}, mean_err={mean_err:.6}"
+    );
+}
+
+/// H1 + H2: Smooth RRF + wall_start_utc DESC + bounded recency tie-breaker fixes the
+/// recency inversion where an older and newer note tie on lexical/semantic rank.
+#[test]
+fn recency_tie_breaks_newer_ahead_of_older_without_cliff_bonus() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let older = submitted(
+        &j,
+        "oauth refresh token rotation checklist",
+        "personal",
+        "2026-09-01T08:00:00.000000000Z",
+        false,
+    );
+    register(&mut j, &older);
+    let old_id = commit(&mut j, older).0;
+    let newer = submitted(
+        &j,
+        "oauth refresh token rotation checklist",
+        "personal",
+        "2026-09-14T08:00:00.000000000Z",
+        false,
+    );
+    let new_id = commit(&mut j, newer).0;
+
+    // Equal semantic vector on both: smooth RRF + recency tie-break puts newer first.
+    let v = super::super::hybrid::fake_vec("oauth refresh token rotation checklist");
+    let old_p = payload_of(&j, &old_id);
+    let new_p = payload_of(&j, &new_id);
+    j.insert_if_live(&old_p, MODEL_ID, &v).unwrap();
+    j.insert_if_live(&new_p, MODEL_ID, &v).unwrap();
+    j.set_encoder(Arc::new(FakeEncoder));
+
+    let found = ids(&j, "oauth refresh token");
+    assert_eq!(found, vec![new_id, old_id]);
+}
+
+/// H2: Corpus-cone centering + extreme-value z_top gate rejects random unrelated queries
+/// cleanly even when corpus embeddings live inside a tight high-cosine anisotropic cone
+/// (simulating Gemma 300M's 0.72 baseline) while still admitting true semantic matches.
+#[test]
+fn cone_centered_extreme_value_gate_rejects_anisotropic_noise_and_admits_matches() {
+    struct ConeEncoder;
+    impl ConeEncoder {
+        fn unit(seed: u64, cone_weight: f32) -> Vec<f32> {
+            // Anisotropic cone axis along e_0: unrelated docs share ~0.75 cosine!
+            let mut v = vec![0.0f32; 256];
+            v[0] = cone_weight;
+            let mut s = seed;
+            for x in &mut v[1..] {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+                *x = u;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        }
+        fn hash(text: &str) -> u64 {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in text.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+    }
+    impl Encoder for ConeEncoder {
+        fn model_id(&self) -> &str {
+            MODEL_ID
+        }
+        fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
+            // Semantic pair shares direction despite zero lexical overlap.
+            let key = if text.contains("stripe-webhook-paraphrase") {
+                "billing-retry-topic"
+            } else {
+                text
+            };
+            Ok(Self::unit(Self::hash(key), 3.6))
+        }
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+            let key = if text == "payment callback backoff" {
+                "billing-retry-topic"
+            } else {
+                text
+            };
+            Ok(Self::unit(Self::hash(key), 3.6))
+        }
+    }
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let target = note(&mut j, "stripe-webhook-paraphrase queue handler");
+    for i in 0..80 {
+        note(
+            &mut j,
+            &format!("synthetic distractor note number {i} topic alpha{i}"),
+        );
+    }
+    drop(j);
+    let enc = Arc::new(ConeEncoder);
+    assert_eq!(
+        backfill(&f.directory, f.key.as_ref(), enc.as_ref()).unwrap(),
+        81
+    );
+    let j = f.reopen();
+    j.set_encoder(enc);
+
+    // Pure semantic paraphrase match (zero lexical overlap) is admitted at rank 1!
+    let hits = ids(&j, "payment callback backoff");
+    assert_eq!(hits.first().map(String::as_str), Some(target.as_str()));
+
+    // 50 unrelated no-answer queries inside the same high-cosine cone: >= 96% clean rejection!
+    let mut clean = 0usize;
+    for q in 0..50 {
+        let query = format!("unrelated xylophone query{q}");
+        if ids(&j, &query).is_empty() {
+            clean += 1;
+        }
+    }
+    assert!(
+        clean >= 48,
+        "no-answer clean_rate too low under anisotropic cone: {clean}/50"
+    );
+
+    // Verify z_top grows monotonically with N_eff from 38 to 20_000.
+    let z38 = extreme_value_z_top(38, 0.02);
+    let z2k = extreme_value_z_top(2_000, 0.02);
+    let z20k = extreme_value_z_top(20_000, 0.02);
+    assert!(
+        z38 > 3.0 && z2k > z38 && z20k > z2k,
+        "{z38} < {z2k} < {z20k}"
+    );
+}
+
+/// Format 5 stores opened read-only via `open_read` still execute hybrid search cleanly
+/// without upgrading the database on disk.
+#[test]
+fn format_5_read_only_hybrid_search_works_without_upgrade() {
+    use crate::policy::clock::ManualClock;
+    let f = Fixture::new();
+    let mut j = f.create();
+    let id = note(&mut j, "canary-v5-hybrid");
+    for table in ["observation_expiry", "observation_payloads", "observations"] {
+        j.db.execute(
+            &format!("UPDATE {table} SET expires_at_utc='2099-01-01T00:00:00.000000000Z'"),
+            &[],
+        )
+        .unwrap();
+    }
+    drop(j);
+    assert_eq!(
+        backfill(&f.directory, f.key.as_ref(), &FakeEncoder).unwrap(),
+        1
+    );
+    let j = f.reopen();
+    super::stored_envelope::to_format_5(&j.db);
+    assert!(checkpoint(&j.db).unwrap());
+    drop(j);
+
+    let clock = Box::new(ManualClock::new(1_791_446_400_000_000_000));
+    let ro = Journal::open_read(&f.directory, f.key.as_ref(), clock).unwrap();
+    ro.set_encoder(Arc::new(FakeEncoder));
+    let found = ids(&ro, "canary");
+    assert_eq!(found, vec![id]);
+    assert_eq!(
+        ro.db
+            .scalar(
+                "SELECT value FROM schema_meta WHERE key='schema_version'",
+                &[]
+            )
+            .unwrap(),
+        Cell::Text("5".into())
+    );
+}

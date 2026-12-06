@@ -1,6 +1,9 @@
 //! Embeddings beside bm25. `fatfish embed --backfill` encodes stored text;
-//! capture never loads the model. Search fuses the two lists only when a
-//! vector exists. No model, or no vectors: the bm25 query is unchanged.
+//! capture never loads the model. Format 6 stores 256-d symmetric `int8`
+//! vectors (`260 B`) in a `WITHOUT ROWID` table keyed by `(workspace_id,
+//! payload_id)`. Hybrid search centers the corpus cone, calibrates query-local
+//! robust z-scores against a size-aware extreme-value gate, and fuses bm25 and
+//! dense ranks with smooth RRF plus a gentle recency tie-breaker.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -14,7 +17,7 @@ use std::thread;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::read::SEARCH_SQL;
+use super::compact::Columns;
 use super::*;
 
 pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
@@ -53,14 +56,30 @@ pub const RUNTIME_PINS: &[(&str, &str)] = &[
         "2a50a63e7f41f8d4d551d3ee47248df3864f6540109fce8ad520ca3b51af4b70",
     ),
 ];
-const DIM: usize = 256;
-const VEC_BYTES: usize = DIM * 4;
-/// k=60, plus +0.05 for rank 0 and +0.02 for ranks 1 and 2 (QMD).
+pub const DIM: usize = 256;
+/// Format 6 symmetric `int8` blob: 4-byte LE `f32` scale + 256 `i8` lanes.
+pub const VEC_I8_BYTES: usize = 4 + DIM;
+/// Format 5 legacy `f32` blob: 256 LE `f32` lanes.
+const VEC_F32_BYTES: usize = DIM * 4;
+/// Smooth RRF smoothing parameter (no rank-0/1-2 cliff bonuses).
 const RRF_K: f64 = 60.0;
-/// A vector-only row below this cosine is not a hit, so an unrelated query
-/// still misses. Not yet calibrated against EmbeddingGemma.
-const MIN_COSINE: f32 = 0.3;
-const BATCH: i64 = 8;
+/// Bounded exponential recency tie-breaker (half-life 7 days, evergreen-safe).
+const RECENCY_WEIGHT: f64 = 0.0015;
+const RECENCY_HALF_LIFE_DAYS: f64 = 7.0;
+/// Small-corpus raw cosine fallback threshold when `n_eff < CALIBRATION_MIN_N`.
+const SMALL_CORPUS_MIN_COSINE: f32 = 0.35;
+/// Minimum distinct workspace vectors before corpus-cone centering + EV gate activate.
+const CALIBRATION_MIN_N: usize = 8;
+/// Extreme-value top-1 false-positive budget (`no-answer clean_rate >= 0.96`).
+const EV_ALPHA: f64 = 0.02;
+/// Minimum centered cosine required even if MAD collapses.
+const CENTERED_MIN_COSINE: f32 = 0.15;
+/// Floor for robust scale to guard against zero-MAD synthetic / duplicate corpora.
+const ROBUST_SCALE_FLOOR: f32 = 0.04;
+/// Minimum mean residual norm around the corpus centroid for centering to be active.
+const CENTER_SPREAD_FLOOR: f32 = 0.05;
+/// Backfill batch size (matches embed worker's `[1..=16]` batched inference).
+const BATCH: i64 = 16;
 
 pub const MODEL_FILES: &[(&str, &str)] = &[
     (
@@ -81,6 +100,99 @@ pub trait Encoder: Send + Sync {
     fn model_id(&self) -> &str;
     fn embed_document(&self, text: &str) -> Result<Vec<f32>, String>;
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, String>;
+    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        texts.iter().map(|t| self.embed_document(t)).collect()
+    }
+}
+
+/// Symmetric per-vector `int8` quantization (`4 B` LE `f32` scale + `[i8; 256]`).
+#[derive(Clone, Copy)]
+pub struct QuantizedVec {
+    pub scale: f32,
+    pub q: [i8; DIM],
+}
+
+impl QuantizedVec {
+    /// Quantize a 256-dim `f32` vector with symmetric max-abs scaling `s = max(|v_i|) / 127.0`.
+    pub fn quantize(vec: &[f32]) -> Result<Self, String> {
+        if vec.len() != DIM {
+            return Err("embedding_dim".into());
+        }
+        let mut max_abs = 0.0f32;
+        for &v in vec {
+            if !v.is_finite() {
+                return Err("embedding_non_finite".into());
+            }
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        let mut q = [0i8; DIM];
+        if max_abs == 0.0 {
+            return Ok(Self { scale: 0.0, q });
+        }
+        let inv = 127.0 / max_abs;
+        let mut norm_sq = 0.0f64;
+        let mut q_norm_sq = 0i64;
+        for (dst, &v) in q.iter_mut().zip(vec.iter()) {
+            norm_sq += f64::from(v) * f64::from(v);
+            let qi = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            *dst = qi;
+            q_norm_sq += i64::from(qi) * i64::from(qi);
+        }
+        // Norm-preserving scale: eliminates radial quantization drift so unit vectors
+        // retain exact unit norm (self-dot = 1.000000) and cross-dots match true cosine.
+        let scale = if q_norm_sq > 0 {
+            (norm_sq.sqrt() / (q_norm_sq as f64).sqrt()) as f32
+        } else {
+            max_abs / 127.0
+        };
+        Ok(Self { scale, q })
+    }
+
+    pub fn to_bytes(&self) -> [u8; VEC_I8_BYTES] {
+        let mut out = [0u8; VEC_I8_BYTES];
+        out[..4].copy_from_slice(&self.scale.to_le_bytes());
+        for (dst, &lane) in out[4..].iter_mut().zip(self.q.iter()) {
+            *dst = lane as u8;
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != VEC_I8_BYTES {
+            return None;
+        }
+        let scale = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if !scale.is_finite() || scale < 0.0 {
+            return None;
+        }
+        let mut q = [0i8; DIM];
+        for (dst, &b) in q.iter_mut().zip(bytes[4..].iter()) {
+            *dst = b as i8;
+        }
+        Some(Self { scale, q })
+    }
+
+    pub fn dequantize(&self) -> [f32; DIM] {
+        let mut out = [0.0f32; DIM];
+        for (dst, &lane) in out.iter_mut().zip(self.q.iter()) {
+            *dst = f32::from(lane) * self.scale;
+        }
+        out
+    }
+
+    /// Auto-vectorizable `i8 x i8 -> i32` dot product, scaled once at the end.
+    /// Max `|acc| = 256 * 127 * 127 = 4,129,024 << i32::MAX` (cannot overflow).
+    #[inline]
+    pub fn dot(&self, other: &Self) -> f32 {
+        let mut acc: i32 = 0;
+        for i in 0..DIM {
+            acc += i32::from(self.q[i]) * i32::from(other.q[i]);
+        }
+        (acc as f32) * (self.scale * other.scale)
+    }
 }
 
 /// Deterministic unit vector. Tests do not need the model file.
@@ -141,13 +253,34 @@ pub fn fake_vec(text: &str) -> Vec<f32> {
     vec
 }
 
+/// Smooth Reciprocal Rank Fusion without step cliffs.
 fn rrf(rank: usize) -> f64 {
-    let bonus = match rank {
-        0 => 0.05,
-        1 | 2 => 0.02,
-        _ => 0.0,
+    1.0 / (RRF_K + rank as f64 + 1.0)
+}
+
+/// Smooth bounded recency tie-breaker (`RECENCY_WEIGHT * 2^(-age_days / 7)`).
+fn recency_bonus(now_ns: i128, wall_utc: &str) -> f64 {
+    let Ok(item_ns) = schema::wall_ns(wall_utc) else {
+        return 0.0;
     };
-    1.0 / (RRF_K + rank as f64 + 1.0) + bonus
+    let age_ns = now_ns.saturating_sub(item_ns).max(0) as f64;
+    let age_days = age_ns / 86_400_000_000_000.0;
+    RECENCY_WEIGHT * 2.0f64.powf(-age_days / RECENCY_HALF_LIFE_DAYS)
+}
+
+/// Size-aware extreme-value top-1 z-score threshold for false-positive rate `alpha`:
+/// `sqrt(2 ln(N_eff / alpha) - ln(4 pi ln(N_eff / alpha)))`.
+pub fn extreme_value_z_top(n_eff: usize, alpha: f64) -> f64 {
+    let n = n_eff.max(CALIBRATION_MIN_N) as f64;
+    let l = (n / alpha).ln();
+    let inner = (2.0 * l - (4.0 * std::f64::consts::PI * l).ln()).max(1.0);
+    inner.sqrt()
+}
+
+/// Relative top-gap z-score cutoff once top-1 clears `z_top`.
+pub fn relative_z_cut(z_top: f64, z_max: f64) -> f64 {
+    let floor = (0.72 * z_top).max(2.0);
+    (0.65 * z_max).max(floor).min(z_max)
 }
 
 struct EmbedJob {
@@ -162,16 +295,21 @@ struct EmbedDone {
 
 struct VecRow {
     id: String,
+    payload_id: String,
     sequence: i64,
     wall: String,
-    workspace: String,
     feeder: String,
-    vec: Vec<f32>,
+    raw: QuantizedVec,
+    centered: QuantizedVec,
 }
 
 struct Cache {
     generation: u64,
+    workspace: String,
     model_id: String,
+    mean: [f32; DIM],
+    centered_active: bool,
+    n_eff: usize,
     rows: Vec<VecRow>,
 }
 
@@ -187,11 +325,59 @@ pub(super) struct Embed {
     model_dir: Option<PathBuf>,
 }
 
-const MISSING_SQL: &str = "SELECT p.payload_id, p.data FROM payloads p WHERE p.modality='text' AND NOT EXISTS (SELECT 1 FROM embedding e WHERE e.payload_id=p.payload_id AND e.model_id=?1) AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observation_expiry x ON x.observation_id=r.observation_id WHERE r.payload_id=p.payload_id AND r.modality='text' AND r.expires_at_utc>?2 AND x.expires_at_utc>?2) LIMIT ?3";
+const MISSING_SQL: &str = "SELECT p.payload_id, p.data FROM payloads p WHERE p.modality='text' AND NOT EXISTS (SELECT 1 FROM embedding e WHERE e.workspace_id=p.workspace_id AND e.payload_id=p.payload_id AND e.model_id=?1) AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE r.payload_id=p.payload_id AND r.workspace_id=p.workspace_id AND r.modality='text' AND r.expires_at_utc>?2 AND o.expires_at_utc>?2) LIMIT ?3";
 
-const INSERT_SQL: &str = "INSERT INTO embedding (payload_id, model_id, dim, dtype, vec, created_at) SELECT ?1, ?2, 256, 'f32', ?3, ?4 WHERE EXISTS (SELECT 1 FROM observation_payloads r JOIN observation_expiry e ON e.observation_id=r.observation_id WHERE r.payload_id=?1 AND r.modality='text' AND r.expires_at_utc>?5 AND e.expires_at_utc>?5) ON CONFLICT(payload_id) DO UPDATE SET model_id=excluded.model_id, vec=excluded.vec, created_at=excluded.created_at WHERE embedding.model_id<>excluded.model_id RETURNING payload_id";
+const INSERT_SQL: &str = "INSERT INTO embedding (workspace_id, payload_id, model_id, vec_i8, created_at) SELECT p.workspace_id, p.payload_id, ?2, ?3, ?4 FROM payloads p WHERE p.payload_id=?1 AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE r.payload_id=p.payload_id AND r.workspace_id=p.workspace_id AND r.modality='text' AND r.expires_at_utc>?5 AND o.expires_at_utc>?5) ON CONFLICT(workspace_id, payload_id) DO UPDATE SET model_id=excluded.model_id, vec_i8=excluded.vec_i8, created_at=excluded.created_at WHERE embedding.model_id<>excluded.model_id RETURNING payload_id";
 
-const LOAD_SQL: &str = "SELECT r.observation_id, o.workspace_id, o.device_sequence, o.wall_start_utc, coalesce(json_extract(o.envelope_json,'$.source.agent.feeder'),''), e.vec FROM embedding e JOIN observation_payloads r ON r.payload_id=e.payload_id AND r.modality='text' AND r.expires_at_utc>?1 JOIN observation_expiry x ON x.observation_id=r.observation_id AND x.expires_at_utc>?1 JOIN observations o ON o.observation_id=r.observation_id WHERE e.model_id=?2 AND r.observation_id>?3 ORDER BY r.observation_id LIMIT 500";
+/// Format 6 vector load: sequential PK scan of `WITHOUT ROWID` `embedding(workspace_id, payload_id)`,
+/// covering lookup on `observation_payloads`, PK lookup on `observations`, zero `json_extract`,
+/// zero `observation_expiry` join. Plan pinned by `journal::tests::plans`.
+pub(super) const LOAD_SQL: &str = "SELECT e.payload_id, r.observation_id, o.device_sequence, o.wall_start_utc, coalesce(o.feeder,''), e.vec_i8 FROM embedding e CROSS JOIN observation_payloads r ON r.payload_id=e.payload_id AND r.workspace_id=e.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE e.workspace_id=?1 AND e.model_id=?2 AND e.payload_id>=?3 AND (e.payload_id>?3 OR r.observation_id>?4) AND r.expires_at_utc>?5 AND o.expires_at_utc>?5 ORDER BY e.payload_id, r.observation_id LIMIT 500";
+
+/// Format 5 read-only compatibility load (1024 B `f32` vectors).
+const LOAD_V5_SQL: &str = "SELECT e.payload_id, r.observation_id, o.device_sequence, o.wall_start_utc, coalesce(json_extract(o.envelope_json,'$.source.agent.feeder'),''), e.vec FROM embedding e JOIN observation_payloads r ON r.payload_id=e.payload_id AND r.modality='text' AND r.expires_at_utc>?1 JOIN observation_expiry x ON x.observation_id=r.observation_id AND x.expires_at_utc>?1 JOIN observations o ON o.observation_id=r.observation_id WHERE o.workspace_id=?2 AND e.model_id=?3 AND r.observation_id>?4 ORDER BY r.observation_id LIMIT 500";
+
+/// Migrates every format-5 `f32` vector in `embedding` into `embedding_v6` (`WITHOUT ROWID` `vec_i8`).
+pub(super) fn migrate_embeddings_to_i8(db: &Connection) -> Result<(), String> {
+    let mut after = String::new();
+    loop {
+        let rows = db.query(
+            "SELECT p.workspace_id, e.payload_id, e.model_id, e.vec, e.created_at FROM embedding e JOIN payloads p ON p.payload_id=e.payload_id WHERE e.payload_id>?1 ORDER BY e.payload_id LIMIT 500",
+            &[Param::Text(&after)],
+        )?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for row in &rows {
+            let workspace = text(&row[0])?;
+            let payload_id = text(&row[1])?;
+            let model_id = text(&row[2])?;
+            let Cell::Blob(vec_bytes) = &row[3] else {
+                return Err("journal_column_type".into());
+            };
+            let created_at = text(&row[4])?;
+            let f32s =
+                unpack_f32(vec_bytes).ok_or_else(|| "journal_embedding_invalid".to_owned())?;
+            let quantized = QuantizedVec::quantize(&f32s)?;
+            let packed = quantized.to_bytes();
+            db.execute(
+                "INSERT INTO embedding_v6(workspace_id, payload_id, model_id, vec_i8, created_at) VALUES(?1,?2,?3,?4,?5)",
+                &[
+                    Param::Text(workspace),
+                    Param::Text(payload_id),
+                    Param::Text(model_id),
+                    Param::Blob(&packed),
+                    Param::Text(created_at),
+                ],
+            )?;
+            after.clear();
+            after.push_str(payload_id);
+        }
+        if rows.len() < 500 {
+            return Ok(());
+        }
+    }
+}
 
 impl Journal {
     pub fn set_encoder(&self, encoder: Arc<dyn Encoder>) {
@@ -204,7 +390,8 @@ impl Journal {
         embed.cache = None;
     }
 
-    /// The attached encoder, or the installed model loaded once on first use.
+    /// The attached encoder, or the installed model loaded once on first use
+    /// (preferring a live keyless `embed --worker` socket when available).
     fn query_encoder(&self) -> Option<Arc<dyn Encoder>> {
         if let Some(encoder) = self.embed.borrow().encoder.clone() {
             return Some(encoder);
@@ -213,6 +400,28 @@ impl Journal {
         let encoder = load_installed(&dir)?;
         self.set_encoder(Arc::clone(&encoder));
         Some(encoder)
+    }
+
+    /// Encodes all missing payloads in batches using `encoder` on this open journal
+    /// (preserving this handle's clock, e.g. for deterministic eval harnesses).
+    pub fn backfill_with_encoder(&self, encoder: &dyn Encoder) -> Result<u64, String> {
+        let mut stored = 0u64;
+        loop {
+            let batch = self.missing_batch(encoder.model_id())?;
+            if batch.is_empty() {
+                return Ok(stored);
+            }
+            let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
+            let vecs = encoder.embed_documents(&refs)?;
+            if vecs.len() != batch.len() {
+                return Err("embedding_batch_mismatch".into());
+            }
+            for ((id, _), vec) in batch.iter().zip(vecs.iter()) {
+                if self.insert_if_live(id, encoder.model_id(), vec)? {
+                    stored += 1;
+                }
+            }
+        }
     }
 
     pub fn has_encoder(&self) -> bool {
@@ -346,10 +555,8 @@ impl Journal {
         model_id: &str,
         vec: &[f32],
     ) -> Result<bool, String> {
-        if vec.len() != DIM {
-            return Err("embedding_dim".into());
-        }
-        let blob = pack_vec(vec);
+        let quantized = QuantizedVec::quantize(vec)?;
+        let blob = quantized.to_bytes();
         let now = canonical(&self.now())?;
         let rows = self.db.query(
             INSERT_SQL,
@@ -400,6 +607,10 @@ impl Journal {
         now: &str,
         cap: usize,
     ) -> Result<Option<Vec<String>>, String> {
+        let version = self.format_version()?;
+        if version < 5 {
+            return Ok(None);
+        }
         let (since, feeders) = super::read::filter_params(filter)?;
         let model = self
             .embed
@@ -407,11 +618,18 @@ impl Journal {
             .encoder
             .as_ref()
             .map_or(MODEL_ID.to_owned(), |encoder| encoder.model_id().to_owned());
-        if self.db.scalar(
-            "SELECT 1 FROM embedding WHERE model_id=?1 LIMIT 1",
-            &[Param::Text(&model)],
-        )? == Cell::Null
-        {
+        let has_vec = if version >= 6 {
+            self.db.scalar(
+                "SELECT 1 FROM embedding WHERE workspace_id=?1 AND model_id=?2 LIMIT 1",
+                &[Param::Text(workspace.as_str()), Param::Text(&model)],
+            )?
+        } else {
+            self.db.scalar(
+                "SELECT 1 FROM embedding WHERE model_id=?1 LIMIT 1",
+                &[Param::Text(&model)],
+            )?
+        };
+        if has_vec == Cell::Null {
             return Ok(None);
         }
         let Some(encoder) = self.query_encoder() else {
@@ -428,22 +646,45 @@ impl Journal {
             return Ok(None);
         }
         let bm25 = self.bm25_ranks(fts, workspace, now, &since, &feeders)?;
-        let mut scores: BTreeMap<String, (f64, i64)> = BTreeMap::new();
-        for (rank, (id, sequence)) in bm25.into_iter().enumerate() {
-            scores.insert(id, (rrf(rank), sequence));
+        let now_ns = schema::wall_ns(now).unwrap_or(0);
+
+        struct Fused {
+            score: f64,
+            wall: String,
+            sequence: i64,
         }
-        for (rank, (id, sequence, _)) in vectors.into_iter().enumerate() {
-            let entry = scores.entry(id).or_insert((0.0, sequence));
-            entry.0 += rrf(rank);
-            entry.1 = sequence;
+
+        let mut scores: BTreeMap<String, Fused> = BTreeMap::new();
+        for (rank, (id, wall, sequence)) in bm25.into_iter().enumerate() {
+            let bonus = recency_bonus(now_ns, &wall);
+            scores.insert(
+                id,
+                Fused {
+                    score: rrf(rank) + bonus,
+                    wall,
+                    sequence,
+                },
+            );
         }
-        let mut ranked: Vec<(String, f64, i64)> = scores
-            .into_iter()
-            .map(|(id, (score, sequence))| (id, score, sequence))
-            .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+        for (rank, (id, wall, sequence, _)) in vectors.into_iter().enumerate() {
+            let entry = scores.entry(id).or_insert_with(|| Fused {
+                score: recency_bonus(now_ns, &wall),
+                wall,
+                sequence,
+            });
+            entry.score += rrf(rank);
+        }
+        let mut ranked: Vec<(String, Fused)> = scores.into_iter().collect();
+        // Smooth score primary; ties break by wall_start_utc DESC, then device_sequence DESC, then id ASC.
+        ranked.sort_by(|a, b| {
+            b.1.score
+                .total_cmp(&a.1.score)
+                .then_with(|| b.1.wall.cmp(&a.1.wall))
+                .then_with(|| b.1.sequence.cmp(&a.1.sequence))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         ranked.truncate(cap);
-        Ok(Some(ranked.into_iter().map(|(id, _, _)| id).collect()))
+        Ok(Some(ranked.into_iter().map(|(id, _)| id).collect()))
     }
 
     fn bm25_ranks(
@@ -453,9 +694,9 @@ impl Journal {
         now: &str,
         since: &str,
         feeders: &str,
-    ) -> Result<Vec<(String, i64)>, String> {
+    ) -> Result<Vec<(String, String, i64)>, String> {
         let rows = Zeroizing::new(self.db.query(
-            SEARCH_SQL,
+            self.search_sql()?,
             &[
                 Param::Text(fts),
                 Param::Text(workspace.as_str()),
@@ -465,20 +706,14 @@ impl Journal {
                 Param::Integer(100),
             ],
         )?);
-        let mut ranks = Vec::new();
+        let mut ranks = Vec::with_capacity(rows.len());
         for row in rows.iter() {
-            let value: serde_json::Value =
-                serde_json::from_str(text(&row[0])?).map_err(|_| "journal_read_failed")?;
-            let id = value["observation_id"]
-                .as_str()
-                .ok_or("journal_read_failed")?
-                .to_owned();
-            let sequence = value["device_sequence"]
-                .as_str()
-                .ok_or("journal_read_failed")?
-                .parse()
-                .map_err(|_| "journal_read_failed")?;
-            ranks.push((id, sequence));
+            let columns = Columns::from_row(&row[1..16])?;
+            ranks.push((
+                columns.observation_id.to_owned(),
+                columns.wall_start_utc.to_owned(),
+                columns.device_sequence,
+            ));
         }
         Ok(ranks)
     }
@@ -491,17 +726,17 @@ impl Journal {
         filter: &Filter,
         since: &str,
         cap: usize,
-    ) -> Result<Vec<(String, i64, f32)>, String> {
-        self.ensure_cache(model)?;
+    ) -> Result<Vec<(String, String, i64, f32)>, String> {
+        self.ensure_cache(workspace, model)?;
         let embed = self.embed.borrow();
-        let rows = &embed.cache.as_ref().ok_or("embedding_cache")?.rows;
-        let mut scored = Vec::new();
-        for row in rows {
-            if row.workspace != workspace {
-                continue;
-            }
+        let cache = embed.cache.as_ref().ok_or("embedding_cache")?;
+        if cache.rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let matches_filter = |row: &VecRow| -> bool {
             if !since.is_empty() && row.wall.as_str() < since {
-                continue;
+                return false;
             }
             if !filter.feeders.is_empty()
                 && !filter
@@ -509,78 +744,265 @@ impl Journal {
                     .iter()
                     .any(|feeder| feeder.id() == row.feeder)
             {
-                continue;
+                return false;
             }
-            let score = dot(&row.vec, query);
-            if score >= MIN_COSINE {
-                scored.push((row.id.clone(), row.sequence, score));
+            true
+        };
+
+        let mut scored: Vec<(String, String, i64, f32)> = Vec::new();
+        if !cache.centered_active || cache.n_eff < CALIBRATION_MIN_N {
+            let Ok(q_raw) = QuantizedVec::quantize(query) else {
+                return Ok(Vec::new());
+            };
+            for row in &cache.rows {
+                if !matches_filter(row) {
+                    continue;
+                }
+                let score = row.raw.dot(&q_raw);
+                if score >= SMALL_CORPUS_MIN_COSINE {
+                    scored.push((row.id.clone(), row.wall.clone(), row.sequence, score));
+                }
+            }
+        } else {
+            let Some(q_ctr) = center_and_quantize(query, &cache.mean) else {
+                return Ok(Vec::new());
+            };
+            let mut all_scores = Vec::with_capacity(cache.rows.len());
+            let mut dist_scores = Vec::with_capacity(cache.n_eff);
+            let mut max_score = f32::NEG_INFINITY;
+            let mut prev_payload: Option<&str> = None;
+
+            for row in &cache.rows {
+                let score = row.centered.dot(&q_ctr);
+                all_scores.push(score);
+                if score > max_score {
+                    max_score = score;
+                }
+                if prev_payload != Some(row.payload_id.as_str()) {
+                    dist_scores.push(score);
+                    prev_payload = Some(row.payload_id.as_str());
+                }
+            }
+            if !max_score.is_finite() || max_score < CENTERED_MIN_COSINE || dist_scores.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let (median, scale) = robust_location_scale(&mut dist_scores);
+            let z_top = extreme_value_z_top(cache.n_eff, EV_ALPHA);
+            let z_max = f64::from(max_score - median) / f64::from(scale);
+            if !z_max.is_finite() || z_max < z_top {
+                return Ok(Vec::new());
+            }
+            let z_cut = relative_z_cut(z_top, z_max);
+            let score_cut = (median + (z_cut as f32) * scale).max(CENTERED_MIN_COSINE);
+
+            for (row, score) in cache.rows.iter().zip(all_scores.into_iter()) {
+                if score >= score_cut && matches_filter(row) {
+                    scored.push((row.id.clone(), row.wall.clone(), row.sequence, score));
+                }
             }
         }
         drop(embed);
-        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+        scored.sort_by(|a, b| {
+            b.3.total_cmp(&a.3)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         scored.truncate(cap);
         Ok(scored)
     }
 
-    fn ensure_cache(&self, model: &str) -> Result<(), String> {
+    fn ensure_cache(&self, workspace: &str, model: &str) -> Result<(), String> {
         loop {
             let generation = {
                 let embed = self.embed.borrow();
                 if embed.cache.as_ref().is_some_and(|cache| {
-                    cache.generation == embed.generation && cache.model_id == model
+                    cache.generation == embed.generation
+                        && cache.workspace == workspace
+                        && cache.model_id == model
                 }) {
                     return Ok(());
                 }
                 embed.generation
             };
-            let rows = self.load_vectors(model)?;
+            let cache = self.load_vectors(generation, workspace, model)?;
             let mut embed = self.embed.borrow_mut();
             if embed.generation == generation {
-                embed.cache = Some(Cache {
-                    generation,
-                    model_id: model.to_owned(),
-                    rows,
-                });
+                embed.cache = Some(cache);
                 return Ok(());
             }
         }
     }
 
-    fn load_vectors(&self, model: &str) -> Result<Vec<VecRow>, String> {
+    fn load_vectors(&self, generation: u64, workspace: &str, model: &str) -> Result<Cache, String> {
         let now = canonical(&self.now())?;
-        let mut rows = Vec::new();
-        let mut after = String::new();
-        loop {
-            let batch = self.db.query(
-                LOAD_SQL,
-                &[Param::Text(&now), Param::Text(model), Param::Text(&after)],
-            )?;
-            if batch.is_empty() {
-                break;
+        let v6 = self.format_version()? >= 6;
+        let mut raw_rows: Vec<(String, String, i64, String, String, QuantizedVec)> = Vec::new();
+        if v6 {
+            let mut after_payload = String::new();
+            let mut after_obs = String::new();
+            loop {
+                let batch = self.db.query(
+                    LOAD_SQL,
+                    &[
+                        Param::Text(workspace),
+                        Param::Text(model),
+                        Param::Text(&after_payload),
+                        Param::Text(&after_obs),
+                        Param::Text(&now),
+                    ],
+                )?;
+                if batch.is_empty() {
+                    break;
+                }
+                for row in &batch {
+                    let payload_id = text(&row[0])?.to_owned();
+                    let obs_id = text(&row[1])?.to_owned();
+                    after_payload.clone_from(&payload_id);
+                    after_obs.clone_from(&obs_id);
+                    let Cell::Blob(bytes) = &row[5] else {
+                        continue;
+                    };
+                    let Some(raw) = QuantizedVec::from_bytes(bytes) else {
+                        continue;
+                    };
+                    raw_rows.push((
+                        obs_id,
+                        payload_id,
+                        integer(row[2].clone())?,
+                        text(&row[3])?.to_owned(),
+                        text(&row[4])?.to_owned(),
+                        raw,
+                    ));
+                }
+                if batch.len() < 500 {
+                    break;
+                }
             }
-            for row in &batch {
-                let Cell::Blob(bytes) = &row[5] else {
-                    continue;
-                };
-                let Some(vec) = unpack_vec(bytes) else {
-                    continue;
-                };
-                let id = text(&row[0])?.to_owned();
-                after.clone_from(&id);
-                rows.push(VecRow {
-                    id,
-                    workspace: text(&row[1])?.to_owned(),
-                    sequence: integer(row[2].clone())?,
-                    wall: text(&row[3])?.to_owned(),
-                    feeder: text(&row[4])?.to_owned(),
-                    vec,
-                });
+        } else {
+            let mut after = String::new();
+            loop {
+                let batch = self.db.query(
+                    LOAD_V5_SQL,
+                    &[
+                        Param::Text(&now),
+                        Param::Text(workspace),
+                        Param::Text(model),
+                        Param::Text(&after),
+                    ],
+                )?;
+                if batch.is_empty() {
+                    break;
+                }
+                for row in &batch {
+                    let payload_id = text(&row[0])?.to_owned();
+                    let obs_id = text(&row[1])?.to_owned();
+                    after.clone_from(&obs_id);
+                    let Cell::Blob(bytes) = &row[5] else {
+                        continue;
+                    };
+                    let Some(vec) = unpack_f32(bytes) else {
+                        continue;
+                    };
+                    let Ok(raw) = QuantizedVec::quantize(&vec) else {
+                        continue;
+                    };
+                    raw_rows.push((
+                        obs_id,
+                        payload_id,
+                        integer(row[2].clone())?,
+                        text(&row[3])?.to_owned(),
+                        text(&row[4])?.to_owned(),
+                        raw,
+                    ));
+                }
+                if batch.len() < 500 {
+                    break;
+                }
             }
-            if batch.len() < 500 {
-                break;
+            raw_rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        }
+
+        // Compute per-workspace centroid over unique payload vectors.
+        let mut sum = [0.0f64; DIM];
+        let mut n_eff = 0usize;
+        let mut prev_payload: Option<&str> = None;
+        for row in &raw_rows {
+            if prev_payload != Some(row.1.as_str()) {
+                let deq = row.5.dequantize();
+                for (acc, &v) in sum.iter_mut().zip(deq.iter()) {
+                    *acc += f64::from(v);
+                }
+                n_eff += 1;
+                prev_payload = Some(row.1.as_str());
             }
         }
-        Ok(rows)
+        let mut mean = [0.0f32; DIM];
+        if n_eff > 0 {
+            let inv = 1.0 / (n_eff as f64);
+            for (dst, &s) in mean.iter_mut().zip(sum.iter()) {
+                *dst = (s * inv) as f32;
+            }
+        }
+
+        let mut spread_sum = 0.0f64;
+        let mut spread_count = 0usize;
+        let mut prev_payload: Option<String> = None;
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        for (id, payload_id, sequence, wall, feeder, raw) in raw_rows {
+            let deq = raw.dequantize();
+            let mut diff = [0.0f32; DIM];
+            let mut norm_sq = 0.0f32;
+            for i in 0..DIM {
+                let d = deq[i] - mean[i];
+                diff[i] = d;
+                norm_sq += d * d;
+            }
+            let norm = norm_sq.sqrt();
+            if prev_payload.as_deref() != Some(payload_id.as_str()) {
+                spread_sum += f64::from(norm);
+                spread_count += 1;
+                prev_payload = Some(payload_id.clone());
+            }
+            let centered = if norm > 1e-5 {
+                let inv = 1.0 / norm;
+                for d in &mut diff {
+                    *d *= inv;
+                }
+                QuantizedVec::quantize(&diff).unwrap_or(raw)
+            } else {
+                QuantizedVec {
+                    scale: 0.0,
+                    q: [0i8; DIM],
+                }
+            };
+            rows.push(VecRow {
+                id,
+                payload_id,
+                sequence,
+                wall,
+                feeder,
+                raw,
+                centered,
+            });
+        }
+        let mean_spread = if spread_count > 0 {
+            (spread_sum / spread_count as f64) as f32
+        } else {
+            0.0
+        };
+        let centered_active = n_eff >= CALIBRATION_MIN_N && mean_spread >= CENTER_SPREAD_FLOOR;
+
+        Ok(Cache {
+            generation,
+            workspace: workspace.to_owned(),
+            model_id: model.to_owned(),
+            mean,
+            centered_active,
+            n_eff,
+            rows,
+        })
     }
 
     pub(super) fn records_for(
@@ -598,6 +1020,48 @@ impl Journal {
     }
 }
 
+fn center_and_quantize(query: &[f32], mean: &[f32; DIM]) -> Option<QuantizedVec> {
+    if query.len() != DIM {
+        return None;
+    }
+    let mut centered = [0.0f32; DIM];
+    let mut norm_sq = 0.0f32;
+    for i in 0..DIM {
+        let d = query[i] - mean[i];
+        centered[i] = d;
+        norm_sq += d * d;
+    }
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm <= 1e-5 {
+        return None;
+    }
+    let inv = 1.0 / norm;
+    for d in &mut centered {
+        *d *= inv;
+    }
+    QuantizedVec::quantize(&centered).ok()
+}
+
+/// Computes `(median, robust_sigma)` in O(N) via introselect (`select_nth_unstable_by`),
+/// combining Gaussian-consistent MAD (`1.4826 * MAD`) with upper-quartile scale for
+/// right-tail safety on finite/skewed samples.
+fn robust_location_scale(scores: &mut [f32]) -> (f32, f32) {
+    let n = scores.len();
+    let mid = n / 2;
+    let (_, med_ref, _) = scores.select_nth_unstable_by(mid, f32::total_cmp);
+    let median = *med_ref;
+    let q3_idx = (n * 3) / 4;
+    let (_, q3_ref, _) = scores.select_nth_unstable_by(q3_idx, f32::total_cmp);
+    let q3 = *q3_ref;
+
+    let mut devs: Vec<f32> = scores.iter().map(|&s| (s - median).abs()).collect();
+    let (_, mad_ref, _) = devs.select_nth_unstable_by(mid, f32::total_cmp);
+    let sigma_mad = 1.4826 * *mad_ref;
+    let sigma_upper = ((q3 - median) / 0.674_489_75).max(0.0);
+    let scale = sigma_mad.max(sigma_upper).max(ROBUST_SCALE_FLOOR);
+    (median, scale)
+}
+
 pub fn backfill_installed(directory: &Path, key: &[u8], model: &Path) -> Result<u64, String> {
     #[cfg(feature = "embed-ort")]
     {
@@ -610,8 +1074,8 @@ pub fn backfill_installed(directory: &Path, key: &[u8], model: &Path) -> Result<
         if missing.is_empty() {
             return Ok(0);
         }
-        let encoder = load_gemma(model)?;
-        backfill_with(&cipher, directory, key, &encoder)
+        let encoder = load_installed_result(model)?;
+        backfill_with(&cipher, directory, key, encoder.as_ref())
     }
     #[cfg(not(feature = "embed-ort"))]
     {
@@ -656,12 +1120,13 @@ pub(crate) fn backfill_with(
         if batch.is_empty() {
             return Ok(stored);
         }
-        let mut encoded = Vec::with_capacity(batch.len());
-        for (id, text) in batch {
-            encoded.push((id, encoder.embed_document(&text)?));
+        let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
+        let vecs = encoder.embed_documents(&refs)?;
+        if vecs.len() != batch.len() {
+            return Err("embedding_batch_mismatch".into());
         }
         let journal = Journal::open_with(cipher, directory, key, false)?;
-        for (id, vec) in &encoded {
+        for ((id, _), vec) in batch.iter().zip(vecs.iter()) {
             if journal.insert_if_live(id, encoder.model_id(), vec)? {
                 stored += 1;
             }
@@ -679,6 +1144,19 @@ pub fn model_dir(key_file: &Path) -> PathBuf {
 
 pub fn model_installed(dir: &Path) -> bool {
     MODEL_FILES.iter().all(|(name, _)| dir.join(name).is_file())
+}
+
+/// Verifies SHA-256 of every pinned model file once at startup.
+pub fn verify_model_pins(dir: &Path) -> Result<(), String> {
+    for (name, pin) in MODEL_FILES {
+        let path = dir.join(name);
+        if !file_matches_pin(&path, pin) {
+            return Err(format!(
+                "model file {name} does not match the pinned sha256"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn runtime_file() -> &'static str {
@@ -811,9 +1289,20 @@ pub fn attach_installed_model(journal: &Journal, key_file: &Path) {
     journal.embed.borrow_mut().model_dir = Some(model_dir(key_file));
 }
 
+#[cfg(feature = "embed-ort")]
+fn load_installed_result(dir: &Path) -> Result<Arc<dyn Encoder>, String> {
+    if let Some(client) = super::embed_ipc::try_connect_for_model(dir) {
+        return Ok(Arc::new(client));
+    }
+    load_gemma(dir).map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)
+}
+
 fn load_installed(dir: &Path) -> Option<Arc<dyn Encoder>> {
     #[cfg(feature = "embed-ort")]
     {
+        if let Some(client) = super::embed_ipc::try_connect_for_model(dir) {
+            return Some(Arc::new(client));
+        }
         if !model_installed(dir) || runtime_library(dir).is_none() {
             return None;
         }
@@ -828,16 +1317,8 @@ fn load_installed(dir: &Path) -> Option<Arc<dyn Encoder>> {
     }
 }
 
-fn pack_vec(vec: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(VEC_BYTES);
-    for value in vec {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    bytes
-}
-
-fn unpack_vec(bytes: &[u8]) -> Option<Vec<f32>> {
-    if bytes.len() != VEC_BYTES {
+fn unpack_f32(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() != VEC_F32_BYTES {
         return None;
     }
     Some(
@@ -846,10 +1327,6 @@ fn unpack_vec(bytes: &[u8]) -> Option<Vec<f32>> {
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect(),
     )
-}
-
-fn dot(left: &[f32], right: &[f32]) -> f32 {
-    left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -863,12 +1340,12 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "embed-ort")]
-fn load_gemma(dir: &Path) -> Result<super::gemma::Gemma, String> {
+pub(super) fn load_gemma(dir: &Path) -> Result<super::gemma::Gemma, String> {
     super::gemma::load(dir)
 }
 
-/// What the format-4 build opened. Format 5 is not in that list, so that
-/// build refuses a format-5 store (`journal_schema_version_blocked`, exit 2).
+/// What the format-4 build opened. Format 5 and 6 are not in that list, so that
+/// build refuses them (`journal_schema_version_blocked`, exit 2).
 #[cfg(test)]
 pub fn format_4_build_opens(stored: &str) -> bool {
     matches!(stored, "2" | "3" | "4")

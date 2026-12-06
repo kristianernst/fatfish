@@ -46,6 +46,7 @@ const VALUES: &[(&str, &str)] = &[
     ("--budget", "800"),
     ("--install-model", "DIR"),
     ("--install-runtime", "FILE"),
+    ("--idle-secs", "90"),
 ];
 
 /// Every option each command takes, besides `--home`, `--wait`, `--json`
@@ -60,7 +61,13 @@ fn options(command: &str) -> &'static [&'static str] {
         "show" => &["--id"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
-        "embed" => &["--backfill", "--install-model", "--install-runtime"],
+        "embed" => &[
+            "--backfill",
+            "--worker",
+            "--idle-secs",
+            "--install-model",
+            "--install-runtime",
+        ],
         _ => &[],
     }
 }
@@ -489,6 +496,42 @@ impl Cli {
                     Ok(2)
                 }
             };
+        }
+        if self.args.has("--idle-secs") && !self.args.has("--worker") {
+            return Err(Fail::Usage(
+                "--idle-secs only works with --worker. See fatfish embed --help".into(),
+            ));
+        }
+        if self.args.has("--worker") {
+            let idle_secs = self
+                .args
+                .number(
+                    "--idle-secs",
+                    1..=3600,
+                    "--idle-secs must be 1 to 3600, for example --idle-secs 90",
+                )?
+                .unwrap_or(fatfish_spikes::journal::DEFAULT_IDLE_SECS);
+            if !fatfish_spikes::journal::model_installed(&dest) {
+                eprintln!("embedding model is not installed");
+                return Ok(2);
+            }
+            if !fatfish_spikes::journal::embedding_runtime(&dest) {
+                eprintln!("embedding runtime is not installed");
+                return Ok(2);
+            }
+            // Keyless privilege separation: never open agents.key or journal.db.
+            let base_dir = paths
+                .key
+                .parent()
+                .ok_or(Fail::Engine(Error::of("internal")))?;
+            if let Err(message) = fatfish_spikes::journal::run_embed_worker(base_dir, idle_secs) {
+                if message == "embed_worker_already_running" {
+                    return Ok(0);
+                }
+                eprintln!("{message}");
+                return Ok(2);
+            }
+            return Ok(0);
         }
         if !fatfish_spikes::journal::model_installed(&dest) {
             eprintln!("embedding model is not installed; using bm25 only");

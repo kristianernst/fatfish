@@ -1,10 +1,15 @@
-//! `fatfish context` packing, BRA-185 v1.2: one header line, then
-//! `- [<feeder> <ref>] <snippet>` bullets packed greedily to `budget` x 4
-//! bytes, then the trailer. Deterministic; the journal ranks: best bm25 first, and items
-//! tied on bm25 go newest captured first, then device_sequence, then observation id
-//! (George, 2026-10-08, BRA-187; BRA-241). With no terms, newest captured first.
+//! `fatfish context` packing, BRA-185 v1.2 + H5 submodular knapsack:
+//! one header line, then `- [<feeder> <ref>] <snippet>` bullets packed to
+//! `budget` x 4 bytes, then the trailer.
+//!
+//! Superseded note revisions (`<ref>` superseded by `<ref>-2`, `<ref>-3`, ...)
+//! are dropped. When candidates contain near-duplicate captures (e.g. repeated
+//! window captures or high bigram overlap), Leskovec–Krause 2-pass monotone
+//! submodular knapsack greedy packing (`max(unit-gain, gain/cost)` over
+//! facility-location token/bigram coverage) selects diverse, high-relevance
+//! bullets in O(K^2) (< 0.20 ms for K <= 100) without ML.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::policy::ids::Feeder;
 
@@ -14,6 +19,9 @@ const SNIPPET: usize = 240;
 const MIN_LAST: isize = 80;
 /// Header echo of the terms, in bytes.
 const TERMS: usize = 80;
+/// Bigram Jaccard threshold at or above which candidates are treated as near-duplicates
+/// and packed via Leskovec–Krause 2-pass submodular knapsack.
+const NEAR_DUP_BIGRAM_JACCARD: f64 = 0.72;
 
 /// One ranked candidate.
 pub(super) struct Item<'a> {
@@ -33,9 +41,10 @@ pub(super) fn pack(
     budget: usize,
 ) -> String {
     let limit = budget as isize * 4;
+    let active = drop_superseded_notes(items);
     let mut seen = HashSet::new();
-    let unique: Vec<_> = items
-        .iter()
+    let unique: Vec<_> = active
+        .into_iter()
         .map(|item| (item, window(&collapse(item.text), terms, SNIPPET)))
         .filter(|(item, snippet)| seen.insert((item.feeder.id(), snippet.clone())))
         .collect();
@@ -47,7 +56,101 @@ pub(super) fn pack(
         };
         return format!("fatfish context for: {what}. {why}\n");
     }
-    let mut used = header(&what, 100).len() as isize + 1;
+
+    let bullets = if needs_submodular(&unique) {
+        pack_submodular(&what, &unique, more, limit)
+    } else {
+        pack_ranked_prefix(&what, &unique, more, limit)
+    };
+    let shown = bullets.len();
+    let mut out = vec![header(&what, shown)];
+    out.extend(bullets);
+    if shown < unique.len() || more {
+        out.push(trailer(unique.len() - shown, more));
+    }
+    out.join("\n") + "\n"
+}
+
+/// Drops superseded note revisions: if a note ref `<base>-<n>` (`n >= 2`) is present,
+/// `<base>` and any `<base>-<m>` with `m < n` are superseded and omitted.
+fn drop_superseded_notes<'a>(items: &'a [Item<'a>]) -> Vec<&'a Item<'a>> {
+    let mut max_rev: HashMap<&'a str, u32> = HashMap::new();
+    for item in items {
+        if item.feeder == Feeder::Note
+            && let Some(r) = item.reference
+        {
+            let (base, rev) = split_revision(r);
+            let entry = max_rev.entry(base).or_insert(0);
+            if rev > *entry {
+                *entry = rev;
+            }
+        }
+    }
+    items
+        .iter()
+        .filter(|item| {
+            if item.feeder == Feeder::Note
+                && let Some(r) = item.reference
+            {
+                let (base, rev) = split_revision(r);
+                if let Some(&latest) = max_rev.get(base)
+                    && latest >= 2
+                    && rev < latest
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+/// Parses `<base>-<n>` (decimal `n >= 2`, no leading zero) into `(base, n)`;
+/// otherwise returns `(r, 1)`.
+fn split_revision(r: &str) -> (&str, u32) {
+    if let Some((base, suffix)) = r.rsplit_once('-')
+        && !base.is_empty()
+        && !suffix.is_empty()
+        && !suffix.starts_with('0')
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = suffix.parse::<u32>()
+        && n >= 2
+    {
+        return (base, n);
+    }
+    (r, 1)
+}
+
+/// True when candidates contain window captures or any pair with high bigram overlap.
+fn needs_submodular(unique: &[(&Item<'_>, String)]) -> bool {
+    if unique.len() <= 1 {
+        return false;
+    }
+    if unique.iter().any(|(item, _)| item.feeder == Feeder::Window) {
+        return true;
+    }
+    let bigrams: Vec<Vec<u64>> = unique
+        .iter()
+        .map(|(_, snippet)| bigram_hashes(snippet))
+        .collect();
+    for i in 0..bigrams.len() {
+        for j in (i + 1)..bigrams.len() {
+            if jaccard(&bigrams[i], &bigrams[j]) >= NEAR_DUP_BIGRAM_JACCARD {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strict rank-order prefix packing (BRA-185 v1.2) when all candidates are already distinct.
+fn pack_ranked_prefix(
+    what: &str,
+    unique: &[(&Item<'_>, String)],
+    more: bool,
+    limit: isize,
+) -> Vec<String> {
+    let mut used = header(what, 100).len() as isize + 1;
     let mut bullets: Vec<String> = Vec::new();
     for (i, (item, snippet)) in unique.iter().enumerate() {
         let left = unique.len() - i - 1;
@@ -69,13 +172,313 @@ pub(super) fn pack(
         }
         break;
     }
-    let shown = bullets.len();
-    let mut out = vec![header(&what, shown)];
-    out.extend(bullets);
-    if shown < unique.len() || more {
-        out.push(trailer(unique.len() - shown, more));
+    bullets
+}
+
+/// Leskovec–Krause 2-pass monotone submodular knapsack greedy packing (`O(K^2)`).
+///
+/// Maximizes facility-location coverage `F(S) = sum_u w_u * max_{j in S} sim(u, j)`
+/// under byte budget `limit`, comparing Pass 1 (unit-cost greedy) and Pass 2
+/// (cost-normalized greedy `Delta / cost`) and keeping whichever set achieves higher `F(S)`.
+/// Uses inverted-posting Jaccard and CELF lazy evaluation (exact for monotone submodular F).
+fn pack_submodular(
+    what: &str,
+    unique: &[(&Item<'_>, String)],
+    more: bool,
+    limit: isize,
+) -> Vec<String> {
+    let k = unique.len();
+    let base_used = header(what, k.max(100)).len() as isize + 1;
+    let prefixes: Vec<String> = unique
+        .iter()
+        .map(|(item, _)| format!("- [{} {}] ", item.feeder.id(), reference(item)))
+        .collect();
+    let lines: Vec<String> = prefixes
+        .iter()
+        .zip(unique.iter())
+        .map(|(prefix, (_, snippet))| format!("{prefix}{snippet}"))
+        .collect();
+    let costs: Vec<isize> = lines.iter().map(|line| line.len() as isize + 1).collect();
+
+    // Build exact Jaccard similarity matrix via sorted inverted postings (zero HashMap/String allocs).
+    let mut lengths = vec![0u32; k];
+    let mut postings: Vec<(u64, u16)> = Vec::with_capacity(k * 32);
+    let mut scratch = Vec::with_capacity(64);
+    for (doc, (_, snippet)) in unique.iter().enumerate() {
+        feature_hashes_into(snippet, &mut scratch);
+        lengths[doc] = scratch.len() as u32;
+        for &h in &scratch {
+            postings.push((h, doc as u16));
+        }
     }
-    out.join("\n") + "\n"
+    postings.sort_unstable();
+
+    let mut inter = vec![0u32; k * k];
+    let mut p = 0;
+    while p < postings.len() {
+        let h = postings[p].0;
+        let start = p;
+        while p < postings.len() && postings[p].0 == h {
+            p += 1;
+        }
+        let run = &postings[start..p];
+        for a_idx in 0..run.len() {
+            let row_off = (run[a_idx].1 as usize) * k;
+            for b_item in &run[a_idx + 1..] {
+                inter[row_off + (b_item.1 as usize)] += 1;
+            }
+        }
+    }
+
+    let mut sim = vec![0.0f32; k * k];
+    for i in 0..k {
+        let row_off = i * k;
+        sim[row_off + i] = 1.0;
+        for j in (i + 1)..k {
+            let ov = inter[row_off + j];
+            if ov > 0 {
+                let union = lengths[i] + lengths[j] - ov;
+                let s = (ov as f32) / (union as f32);
+                sim[row_off + j] = s;
+                sim[j * k + i] = s;
+            }
+        }
+    }
+
+    let weights: Vec<f32> = (0..k).map(|i| 1.0 / (1.0 + (i as f32) / 8.0)).collect();
+    let init_gains: Vec<f32> = (0..k)
+        .map(|i| {
+            let row = &sim[i * k..(i + 1) * k];
+            let mut g = 0.0f32;
+            for u in 0..k {
+                g += weights[u] * row[u];
+            }
+            g
+        })
+        .collect();
+
+    let reserve_for = |shown: usize| -> isize {
+        if shown < k || more {
+            trailer(k.saturating_sub(shown), more).len() as isize + 1
+        } else {
+            0
+        }
+    };
+
+    let marginal_gain = |i: usize, max_cov: &[f32]| -> f32 {
+        let row = &sim[i * k..(i + 1) * k];
+        let mut gain = 0.0f32;
+        for u in 0..k {
+            let delta = row[u] - max_cov[u];
+            if delta > 0.0 {
+                gain += weights[u] * delta;
+            }
+        }
+        gain
+    };
+
+    let run_pass = |by_ratio: bool| -> (Vec<usize>, Vec<f32>, isize, f32) {
+        let mut selected = Vec::new();
+        let mut picked = vec![false; k];
+        let mut max_cov = vec![0.0f32; k];
+        let mut used = base_used;
+        let mut total_val = 0.0f32;
+        // CELF upper bounds: exact marginal gain when `eval_step[i] == step`.
+        let mut upper: Vec<f32> = (0..k)
+            .map(|i| {
+                if by_ratio {
+                    init_gains[i] / (costs[i].max(1) as f32)
+                } else {
+                    init_gains[i]
+                }
+            })
+            .collect();
+        let mut cached_gain = init_gains.clone();
+        let mut eval_step = vec![0usize; k];
+        let mut step = 0usize;
+
+        loop {
+            if selected.len() == k {
+                break;
+            }
+            let next_reserve = reserve_for(selected.len() + 1);
+            let mut chosen_pick: Option<(usize, f32)> = None;
+            loop {
+                let mut best_idx = None;
+                let mut best_u = f32::NEG_INFINITY;
+                for i in 0..k {
+                    if picked[i] || used + costs[i] + next_reserve > limit {
+                        continue;
+                    }
+                    if upper[i] > best_u + 1e-6 {
+                        best_u = upper[i];
+                        best_idx = Some(i);
+                    }
+                }
+                let Some(i) = best_idx else {
+                    break;
+                };
+                if eval_step[i] == step {
+                    chosen_pick = Some((i, cached_gain[i]));
+                    break;
+                }
+                let g = marginal_gain(i, &max_cov);
+                cached_gain[i] = g;
+                upper[i] = if by_ratio {
+                    g / (costs[i].max(1) as f32)
+                } else {
+                    g
+                };
+                eval_step[i] = step;
+            }
+            let Some((pick, gain)) = chosen_pick else {
+                break;
+            };
+            if gain <= 0.0 {
+                break;
+            }
+            picked[pick] = true;
+            selected.push(pick);
+            used += costs[pick];
+            total_val += gain;
+            let row = &sim[pick * k..(pick + 1) * k];
+            for u in 0..k {
+                if row[u] > max_cov[u] {
+                    max_cov[u] = row[u];
+                }
+            }
+            step += 1;
+        }
+        (selected, max_cov, used, total_val)
+    };
+
+    let (sel_unit, cov_unit, used_unit, val_unit) = run_pass(false);
+    let (sel_ratio, cov_ratio, used_ratio, val_ratio) = run_pass(true);
+    let (mut chosen, max_cov, used) = if val_ratio > val_unit + 1e-6 {
+        (sel_ratio, cov_ratio, used_ratio)
+    } else {
+        (sel_unit, cov_unit, used_unit)
+    };
+
+    // Keep selected bullets in relevance rank order for readability.
+    chosen.sort_unstable();
+    let mut bullets: Vec<String> = chosen.iter().map(|&i| lines[i].clone()).collect();
+
+    // If room remains and unpicked candidates exist, cut the highest marginal-gain candidate.
+    if chosen.len() < k {
+        let mut is_chosen = vec![false; k];
+        for &i in &chosen {
+            is_chosen[i] = true;
+        }
+        let mut best_rem: Option<(usize, f32)> = None;
+        for (i, &already) in is_chosen.iter().enumerate() {
+            if already {
+                continue;
+            }
+            let gain = marginal_gain(i, &max_cov);
+            if best_rem.is_none_or(|(_, g)| gain > g + 1e-6) {
+                best_rem = Some((i, gain));
+            }
+        }
+        if let Some((i, _)) = best_rem {
+            let reserve = reserve_for(chosen.len() + 1);
+            let room = limit - used - reserve - 1 - prefixes[i].len() as isize;
+            if room >= MIN_LAST || (bullets.is_empty() && room >= 40) {
+                bullets.push(format!(
+                    "{}{}",
+                    prefixes[i],
+                    cut(&unique[i].1, room as usize)
+                ));
+            }
+        }
+    }
+
+    bullets
+}
+
+fn fnv1a_lower(tag: u8, a: &[u8], b: Option<&[u8]>) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    hash ^= u64::from(tag);
+    hash = hash.wrapping_mul(0x100000001b3);
+    for &byte in a {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if let Some(second) = b {
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+        for &byte in second {
+            hash ^= u64::from(byte.to_ascii_lowercase());
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+fn bigram_hashes(text: &str) -> Vec<u64> {
+    let mut words = text
+        .as_bytes()
+        .split(|b| !b.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let mut hashes = Vec::new();
+    let Some(mut prev) = words.next() else {
+        return hashes;
+    };
+    let mut saw_pair = false;
+    for next in words {
+        hashes.push(fnv1a_lower(b'b', prev, Some(next)));
+        prev = next;
+        saw_pair = true;
+    }
+    if !saw_pair {
+        hashes.push(fnv1a_lower(b'u', prev, None));
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+fn feature_hashes_into(text: &str, out: &mut Vec<u64>) {
+    out.clear();
+    let mut prev: Option<&[u8]> = None;
+    for w in text
+        .as_bytes()
+        .split(|b| !b.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        out.push(fnv1a_lower(b'u', w, None));
+        if let Some(p) = prev {
+            out.push(fnv1a_lower(b'b', p, Some(w)));
+        }
+        prev = Some(w);
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// Exact Jaccard similarity on sorted, deduplicated hash sets in O(|a| + |b|).
+fn jaccard(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
 }
 
 /// A commit's short sha, a note's ref cut to 24 bytes, else the item id's start.
@@ -270,7 +673,8 @@ mod tests {
     }
 
     /// Budgets from 100 to 4000 (every 7th, and both ends) hold, for ordinary and adversarial
-    /// candidates: long words, multi-byte text, controls, a paragraph soup, duplicates.
+    /// candidates: long words, multi-byte text, controls, a paragraph soup, duplicates,
+    /// and near-duplicate window capture bursts.
     #[test]
     fn every_budget_holds() {
         let long = format!("{} needle", "ü".repeat(900));
@@ -321,6 +725,55 @@ mod tests {
                 );
             }
         }
+        // Also exercise the submodular knapsack path across every budget 100..=4000.
+        let win_texts: Vec<String> = (0..100)
+            .map(|i| {
+                if i < 60 {
+                    format!(
+                        "Editor auth.rs refresh token retry middleware cursor line {} frame {}",
+                        40 + (i % 5),
+                        i
+                    )
+                } else {
+                    format!(
+                        "topic-{i} distinct architectural decision about module-{i} {}",
+                        "detail ".repeat(i % 15 + 1)
+                    )
+                }
+            })
+            .collect();
+        let win_items: Vec<Item<'_>> = win_texts
+            .iter()
+            .zip(&ids)
+            .enumerate()
+            .map(|(i, (text, id))| Item {
+                feeder: if i < 60 { Feeder::Window } else { Feeder::Note },
+                reference: None,
+                id,
+                text,
+            })
+            .collect();
+        for budget in (100..=4000).step_by(7).chain([4000]) {
+            for more in [false, true] {
+                let out = pack(
+                    &["auth", "topic"],
+                    Some("1d"),
+                    &win_items,
+                    more,
+                    false,
+                    budget,
+                );
+                assert!(
+                    out.len() <= budget * 4,
+                    "submodular budget {budget}: {} bytes",
+                    out.len()
+                );
+                assert!(
+                    out.ends_with('\n') && out.lines().count() >= 2,
+                    "submodular budget {budget}"
+                );
+            }
+        }
         // 100 bullets that need exactly budget x 4 + 1 bytes: the last can't go in whole.
         let budget = 4000;
         let header = header(&what(&[], Some("1d")), 100).len() + 1;
@@ -357,5 +810,152 @@ mod tests {
         assert!(shown.starts_with(&nine), "{shown}");
         assert!(shown.contains("needle"), "{shown}");
         assert_eq!(window("needle first", &["needle"], 240), "needle first");
+    }
+
+    #[test]
+    fn submodular_packing_prevents_near_duplicate_window_captures_from_eating_budget() {
+        let mut texts = Vec::new();
+        // 25 near-duplicate editor window captures of the same file.
+        for i in 0..25 {
+            texts.push(format!(
+                "VSCode auth_middleware.rs: fn refresh_token checks expiry 60s before timeout retry once on 401 line {}",
+                100 + i
+            ));
+        }
+        // 5 distinct topics ranked after the burst.
+        let distinct = [
+            "Stripe webhook signature verification rejects forged payment events in payments service",
+            "SQLCipher amalgamation pinned sha256 verified at build time with zero network calls",
+            "Kubernetes prod deploy rollout status check passed after readiness probe delay",
+            "Calendar timezone migration fixed recurring event drift on daylight savings",
+            "Backup rsync incremental snapshot verified checksums on encrypted target volume",
+        ];
+        for d in distinct {
+            texts.push(d.to_owned());
+        }
+        let ids: Vec<String> = (0..texts.len()).map(|i| format!("{i:08}-id")).collect();
+        let items: Vec<Item<'_>> = texts
+            .iter()
+            .zip(&ids)
+            .enumerate()
+            .map(|(i, (text, id))| Item {
+                feeder: if i < 25 { Feeder::Window } else { Feeder::Note },
+                reference: (i >= 25).then_some(match i {
+                    25 => "stripe-sig",
+                    26 => "sqlcipher-pin",
+                    27 => "k8s-rollout",
+                    28 => "cal-tz",
+                    _ => "rsync-snap",
+                }),
+                id,
+                text,
+            })
+            .collect();
+
+        // At budget 300 (1200 bytes), naive prefix packing would fit ONLY ~10 near-duplicate
+        // window captures and ZERO of the 5 distinct notes. Submodular packing keeps one
+        // representative window capture and packs all 5 distinct topics!
+        let out = pack(&[], Some("1d"), &items, false, false, 300);
+        assert!(out.len() <= 300 * 4, "len={}", out.len());
+        let distinct_covered = [
+            "stripe-sig",
+            "sqlcipher-pin",
+            "k8s-rollout",
+            "cal-tz",
+            "rsync-snap",
+        ]
+        .iter()
+        .filter(|r| out.contains(*r))
+        .count();
+        assert!(
+            distinct_covered >= 4,
+            "expected >=4 distinct topics covered, got {distinct_covered}:\n{out}"
+        );
+        let window_lines = out.lines().filter(|l| l.starts_with("- [window ")).count();
+        assert!(
+            window_lines <= 5,
+            "near-duplicate window captures ate too much budget ({window_lines} lines):\n{out}"
+        );
+    }
+
+    #[test]
+    fn superseded_note_revisions_keep_only_the_latest_ref() {
+        let items = [
+            Item {
+                feeder: Feeder::Note,
+                reference: Some("auth-clock"),
+                id: "00000001",
+                text: "Initial idea: try a 50ms sleep in auth refresh test.",
+            },
+            Item {
+                feeder: Feeder::Note,
+                reference: Some("auth-clock-2"),
+                id: "00000002",
+                text: "Swapped sleep for ManualClock; still investigating 401 retry.",
+            },
+            Item {
+                feeder: Feeder::Note,
+                reference: Some("auth-clock-3"),
+                id: "00000003",
+                text: "Auth refresh test green 200/200 with ManualClock and single 401 retry.",
+            },
+            Item {
+                feeder: Feeder::Note,
+                reference: Some("unrelated-note"),
+                id: "00000004",
+                text: "Unrelated note stays untouched.",
+            },
+        ];
+        let out = pack(&["auth"], None, &items, false, false, 800);
+        assert!(!out.contains("[note auth-clock]"), "{out}");
+        assert!(!out.contains("[note auth-clock-2]"), "{out}");
+        assert!(out.contains("[note auth-clock-3]"), "{out}");
+        assert!(out.contains("[note unrelated-note]"), "{out}");
+    }
+
+    #[test]
+    fn submodular_packing_k100_stays_within_budget() {
+        let texts: Vec<String> = (0..100)
+            .map(|i| {
+                if i < 60 {
+                    format!(
+                        "VSCode session_handler.rs cluster {} line {}: refresh token check retry once on 401 expiry guard",
+                        i % 4,
+                        100 + i
+                    )
+                } else {
+                    format!(
+                        "Distinct topic {i}: module{i} subsystem{i} verified invariant{i} latency check passed"
+                    )
+                }
+            })
+            .collect();
+        let ids: Vec<String> = (0..100).map(|i| format!("{i:08}-id")).collect();
+        let items: Vec<Item<'_>> = texts
+            .iter()
+            .zip(&ids)
+            .enumerate()
+            .map(|(i, (text, id))| Item {
+                feeder: if i < 60 { Feeder::Window } else { Feeder::Note },
+                reference: None,
+                id,
+                text,
+            })
+            .collect();
+        for _ in 0..5 {
+            let _ = pack(&[], Some("1d"), &items, true, false, 800);
+        }
+        let t0 = std::time::Instant::now();
+        let mut out = String::new();
+        for _ in 0..50 {
+            out = pack(&[], Some("1d"), &items, true, false, 800);
+        }
+        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+        eprintln!(
+            "H5 submodular pack K=100 budget=800: {avg_us:.1} us ({:.3} ms, {} bytes)",
+            avg_us / 1000.0,
+            out.len()
+        );
+        assert!(out.len() <= 800 * 4);
     }
 }

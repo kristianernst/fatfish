@@ -1,5 +1,7 @@
 //! Single-threaded encrypted journal. Stored provenance never grants capture authority.
 
+mod compact;
+mod embed_ipc;
 #[cfg(feature = "embed-ort")]
 mod gemma;
 mod hybrid;
@@ -13,10 +15,12 @@ mod schema;
 mod tests;
 mod write;
 
+pub use embed_ipc::{DEFAULT_IDLE_SECS, run_worker as run_embed_worker};
 pub use hybrid::{
-    Encoder, FakeEncoder, FnEncoder, MODEL_ID, RUNTIME_TELEMETRY_OFF, attach_installed_model,
-    backfill, backfill_installed, embedding_runtime, install_model, install_runtime, model_dir,
-    model_installed, runtime_dir, runtime_file, runtime_telemetry_off,
+    Encoder, FakeEncoder, FnEncoder, MODEL_ID, QuantizedVec, RUNTIME_TELEMETRY_OFF,
+    attach_installed_model, backfill, backfill_installed, embedding_runtime, extreme_value_z_top,
+    install_model, install_runtime, model_dir, model_installed, relative_z_cut, runtime_dir,
+    runtime_file, runtime_telemetry_off, verify_model_pins,
 };
 pub use model::{
     Acceptance, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload, Record,
@@ -86,6 +90,8 @@ const EXTENSION: &str = include_str!("maintenance.sql");
 const MIGRATE_3: &str = include_str!("migrate_3.sql");
 const MIGRATE_4: &str = include_str!("migrate_4.sql");
 const MIGRATE_5: &str = include_str!("migrate_5.sql");
+const MIGRATE_6: &str = include_str!("migrate_6.sql");
+const MIGRATE_6_SWAP: &str = include_str!("migrate_6_swap.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
 
 pub struct Journal {
@@ -798,8 +804,13 @@ fn transaction<T>(db: &Connection, body: impl FnOnce() -> Result<T, String>) -> 
 type Step = fn(&Connection) -> Result<(), String>;
 /// Ordered schema steps: (stored format, step to the next format). Together with
 /// CURRENT_FORMAT this is the only list of formats a build opens.
-const SCHEMA_STEPS: &[(&str, Step)] = &[("2", migrate_3), ("3", migrate_4), ("4", migrate_5)];
-const CURRENT_FORMAT: &str = "5";
+const SCHEMA_STEPS: &[(&str, Step)] = &[
+    ("2", migrate_3),
+    ("3", migrate_4),
+    ("4", migrate_5),
+    ("5", migrate_6),
+];
+const CURRENT_FORMAT: &str = "6";
 
 fn supported_format(version: &Cell) -> bool {
     let at = |format: &str| *version == Cell::Text(format.into());
@@ -1018,6 +1029,9 @@ fn upgrade_store(
     // The store is at the current format now, so nothing below is a failed migration: if
     // finishing fails, the marker stays (keeping the copy) and the next open retries it.
     if finishing {
+        // Reclaim freed pages from any table rebuild (e.g., 5 -> 6, including reopen after
+        // a crash at after_commit) so the migrated file shrinks on disk.
+        let _ = reclaim_freelist(&db);
         // The copy's 7 days count from here, when the upgrade is complete.
         if restamp(&path.with_extension("pre-upgrade.db"), now).is_err() {
             return Ok(db);
@@ -1255,12 +1269,7 @@ fn migrate_5(db: &Connection) -> Result<(), String> {
 /// sets `foreign_keys=ON`, and a SIGKILL ends the process so no later work runs
 /// on this handle with FKs off (BRA-190).
 fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
-    db.execute("PRAGMA foreign_keys=OFF", &[])?;
-    #[cfg(test)]
-    tests::rekey::crash_point("fk_off");
-    let migrated = transaction(db, || {
-        #[cfg(test)]
-        tests::rekey::crash_point("before_script");
+    migrate_with(db, || {
         #[cfg(test)]
         if let Ok(after) = std::env::var("FATFISH_MIGRATE_AFTER") {
             let n: usize = after
@@ -1268,7 +1277,46 @@ fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
                 .map_err(|_| "journal_migration_failed".to_owned())?;
             return migrate_script_killable(db, sql, n);
         }
-        execute_script(db, sql).map_err(|_| "journal_migration_failed".to_owned())?;
+        execute_script(db, sql).map_err(|_| "journal_migration_failed".to_owned())
+    })
+}
+
+/// Format 5 -> 6: compacted envelopes, denormalized `feeder`/`expires_at_utc`,
+/// `image/webp` + `dhash` on `payloads`, expanded `coverage_gaps.feeder`, `WITHOUT ROWID`
+/// symmetric `int8` embeddings, and `sessions`/`session_links`. Same transaction boundary
+/// (failures roll back to format 5), followed by `PRAGMA incremental_vacuum` + checkpoint
+/// so freed pages from the rebuild are reclaimed immediately.
+fn migrate_6(db: &Connection) -> Result<(), String> {
+    migrate_with(db, || {
+        execute_script(db, MIGRATE_6).map_err(|_| "journal_migration_failed".to_owned())?;
+        compact::copy_compacted(db).map_err(|_| "journal_migration_failed".to_owned())?;
+        #[cfg(test)]
+        tests::rekey::crash_point("mid_copy");
+        hybrid::migrate_embeddings_to_i8(db).map_err(|_| "journal_migration_failed".to_owned())?;
+        #[cfg(test)]
+        tests::rekey::crash_point("mid_embed");
+        execute_script(db, MIGRATE_6_SWAP).map_err(|_| "journal_migration_failed".to_owned())
+    })?;
+    reclaim_freelist(db)?;
+    Ok(())
+}
+
+fn reclaim_freelist(db: &Connection) -> Result<(), String> {
+    if db.scalar("PRAGMA freelist_count", &[])? != Cell::Integer(0) {
+        db.execute("PRAGMA incremental_vacuum", &[])?;
+        let _ = checkpoint(db)?;
+    }
+    Ok(())
+}
+
+fn migrate_with(db: &Connection, body: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    db.execute("PRAGMA foreign_keys=OFF", &[])?;
+    #[cfg(test)]
+    tests::rekey::crash_point("fk_off");
+    let migrated = transaction(db, || {
+        #[cfg(test)]
+        tests::rekey::crash_point("before_script");
+        body()?;
         if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
             Ok(())
         } else {

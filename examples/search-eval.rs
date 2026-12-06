@@ -1,24 +1,29 @@
-//! FAT-5 search-quality eval (measurement only). Dev example, not a product
+//! FAT-5 / FAT-26 search-quality eval (measurement only). Dev example, not a product
 //! binary: `cargo run --example search-eval` via `scripts/search-eval.sh`.
 //! Temp journal, pinned clock, synthetic fixtures under
 //! tests/fixtures/search-eval/. Reports recall@5, recall@10 and MRR overall
 //! and per case type. Exit 0 when the harness finishes scoring; non-zero only
 //! if ingest/search/fixture loading breaks. Scores never fail the build.
 //!
-//! Default mode is lexical (bm25). Opt into hybrid with `--mode hybrid` and
+//! Default mode is v1 lexical (bm25). Opt into hybrid with `--mode hybrid` and
 //! on-disk `FATFISH_EVAL_MODEL` + `FATFISH_EVAL_RUNTIME` (never downloads).
-//! Eval corpus/labels are frozen as **v1**; bump the version string when they
-//! change (see docs/design/search-eval.md).
+//! Opt into v2 scale & calibration testing with `--v2` (default 2000 deterministic
+//! seeded synthetic distractors, 20 no-answer queries, evergreen + recency cases,
+//! and `--mode synthetic-hybrid` with anisotropic cone embeddings + i8 vs f32 check).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fatfish_spikes::engine::{Ask, Engine, Paths, Query, Reads, Status};
-use fatfish_spikes::journal::{self, MODEL_ID, attach_installed_model};
+use fatfish_spikes::journal::{
+    self, Encoder, MODEL_ID, QuantizedVec, attach_installed_model, extreme_value_z_top,
+    relative_z_cut,
+};
 use fatfish_spikes::policy::clock::{ManualClock, WallClock};
 use fatfish_spikes::policy::ids::Feeder;
 use serde::Deserialize;
@@ -29,8 +34,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 /// ending here.
 const NOW: &str = "2026-11-06T12:00:00Z";
 const LIMIT: usize = 10;
-/// Frozen corpus + query labels. Bump when either fixture changes.
-const EVAL_VERSION: &str = "v1";
+const DEFAULT_V2_DISTRACTORS: usize = 2000;
+const DEFAULT_SEED: u64 = 20_261_206;
+const DIM: usize = 256;
 
 struct Temp(PathBuf);
 
@@ -44,6 +50,14 @@ impl Drop for Temp {
 enum Mode {
     Lexical,
     Hybrid,
+    SyntheticHybrid,
+}
+
+struct Options {
+    mode: Mode,
+    v2: bool,
+    distractors: usize,
+    seed: u64,
 }
 
 #[derive(Deserialize)]
@@ -67,17 +81,18 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let mode = parse_mode(env::args().skip(1))?;
+    let opts = parse_options(env::args().skip(1))?;
+    let version = if opts.v2 { "v2" } else { "v1" };
 
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search-eval");
     let corpus =
         fs::read_to_string(fixtures.join("corpus.jsonl")).map_err(|e| format!("corpus: {e}"))?;
-    let times: BTreeMap<String, String> = serde_json::from_str(
+    let mut times: BTreeMap<String, String> = serde_json::from_str(
         &fs::read_to_string(fixtures.join("corpus.captured_at.json"))
             .map_err(|e| format!("corpus.captured_at: {e}"))?,
     )
     .map_err(|e| format!("corpus.captured_at json: {e}"))?;
-    let queries: Vec<QueryCase> = serde_json::from_str(
+    let mut queries: Vec<QueryCase> = serde_json::from_str(
         &fs::read_to_string(fixtures.join("queries.json")).map_err(|e| format!("queries: {e}"))?,
     )
     .map_err(|e| format!("queries json: {e}"))?;
@@ -85,7 +100,12 @@ fn run() -> Result<(), String> {
         return Err("queries.json is empty".into());
     }
 
-    let labelled_refs = labelled_refs(&corpus)?;
+    let mut full_corpus = corpus;
+    if opts.v2 {
+        append_v2_fixtures(&mut full_corpus, &mut times, &mut queries);
+    }
+
+    let labelled_refs = labelled_refs(&full_corpus)?;
     let earliest = earliest_time(&times)?;
     let temp = Temp(make_eval_temp_dir()?);
     let dir = temp.0.clone();
@@ -102,16 +122,31 @@ fn run() -> Result<(), String> {
             .map_err(|e| e.code.to_owned())?;
     }
 
-    ingest_corpus(&mut engine, &clock, &corpus, &times)?;
+    ingest_corpus(&mut engine, &clock, &full_corpus, &times)?;
     set_clock(&clock, NOW)?;
 
-    let (model_label, backfill_n) = match mode {
+    let mut all_docs: Vec<(String, String)> = corpus_docs(&full_corpus)?;
+    if opts.distractors > 0 {
+        let synth = generate_distractors(opts.distractors, opts.seed);
+        ingest_distractors(&mut engine, &synth)?;
+        all_docs.extend(synth.into_iter().map(|d| (d.reference, d.text)));
+    }
+
+    let mut synthetic_encoder: Option<Arc<SyntheticConeEncoder>> = None;
+    let (model_label, backfill_n) = match opts.mode {
         Mode::Lexical => ("none".to_owned(), None),
         Mode::Hybrid => {
             drop(engine);
             let (next, label, n) = enable_hybrid(&paths, wall.clone())?;
             engine = next;
             (label, Some(n))
+        }
+        Mode::SyntheticHybrid => {
+            let enc = Arc::new(SyntheticConeEncoder::new(opts.seed));
+            let n = engine.journal().backfill_with_encoder(enc.as_ref())?;
+            engine.journal().set_encoder(enc.clone());
+            synthetic_encoder = Some(enc);
+            (format!("synthetic-cone-256d+seed={}", opts.seed), Some(n))
         }
     };
 
@@ -125,27 +160,37 @@ fn run() -> Result<(), String> {
     let mut no_answer_clean = 0usize;
     let mut no_answer_n = 0usize;
     let mut dump: Vec<String> = Vec::new();
+    let mut latencies_ms: Vec<f64> = Vec::with_capacity(queries.len());
+    let mut recency_oauth_mrr: Option<f64> = None;
 
-    let mode_name = match mode {
+    let mode_name = match opts.mode {
         Mode::Lexical => "lexical",
         Mode::Hybrid => "hybrid",
+        Mode::SyntheticHybrid => "synthetic-hybrid",
+    };
+    let extra = if opts.v2 || opts.distractors > 0 {
+        format!(" distractors={} seed={}", opts.distractors, opts.seed)
+    } else {
+        String::new()
     };
     match backfill_n {
-        Some(n) => {
-            println!("search-eval {EVAL_VERSION} mode={mode_name} model={model_label} backfill={n}")
-        }
-        None => println!("search-eval {EVAL_VERSION} mode={mode_name} model={model_label}"),
+        Some(n) => println!(
+            "search-eval {version} mode={mode_name} model={model_label} backfill={n}{extra}"
+        ),
+        None => println!("search-eval {version} mode={mode_name} model={model_label}{extra}"),
     }
     println!(
         "search-eval: corpus={} queries={} now={NOW} limit={LIMIT}",
-        corpus.lines().filter(|l| !l.is_empty()).count(),
+        all_docs.len(),
         queries.len()
     );
 
     for case in &queries {
+        let t0 = Instant::now();
         let hits = engine
             .search(&case.query, &query)
             .map_err(|e| format!("search {}: {}", case.id, e.code))?;
+        latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         let ranked: Vec<String> = hits
             .iter()
             .filter_map(|h| h.reference.as_deref().map(str::to_owned))
@@ -171,6 +216,9 @@ fn run() -> Result<(), String> {
             continue;
         }
         let got = score(&case.expected, &ranked);
+        if case.id == "recency-oauth-note" {
+            recency_oauth_mrr = Some(got.mrr);
+        }
         overall.add(&got);
         by_type.entry(case.case_type.clone()).or_default().add(&got);
     }
@@ -204,54 +252,685 @@ fn run() -> Result<(), String> {
             "  empty_rate = share of no-answer queries with zero hits; clean_rate = share whose top-{LIMIT} contains no labelled corpus ref"
         );
     }
+    if opts.v2 || opts.mode == Mode::SyntheticHybrid {
+        latencies_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = latencies_ms[latencies_ms.len() / 2];
+        let p95 = latencies_ms[((latencies_ms.len() * 95) / 100).min(latencies_ms.len() - 1)];
+        println!();
+        println!(
+            "v2-metrics: recency_oauth_mrr={:.2} latency_p50_ms={p50:.2} latency_p95_ms={p95:.2}",
+            recency_oauth_mrr.unwrap_or(0.0)
+        );
+    }
+    if let Some(enc) = synthetic_encoder {
+        let diag = compare_i8_vs_f32(&all_docs, &queries, enc.as_ref())?;
+        println!(
+            "quant-check: i8_vs_f32 max_cos_err={:.6} mean_cos_err={:.6} sem_mrr_f32={:.4} sem_mrr_i8={:.4} mrr_delta={:.5}",
+            diag.max_cos_err,
+            diag.mean_cos_err,
+            diag.mrr_f32,
+            diag.mrr_i8,
+            (diag.mrr_f32 - diag.mrr_i8).abs()
+        );
+    }
     println!();
     println!("search-eval: ok (report only; scores do not fail the build)");
     let _ = temp;
     Ok(())
 }
 
-/// `--mode lexical|hybrid`, or env `FATFISH_EVAL_MODE`, or both
-/// `FATFISH_EVAL_MODEL`+`FATFISH_EVAL_RUNTIME` (implies hybrid). Default lexical.
-fn parse_mode(args: impl IntoIterator<Item = String>) -> Result<Mode, String> {
+/// `--mode lexical|hybrid|synthetic-hybrid`, `--v2`, `--distractors N`, `--seed S`.
+fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut chosen: Option<Mode> = None;
+    let mut v2 = false;
+    let mut distractors: Option<usize> = None;
+    let mut seed = DEFAULT_SEED;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
             continue;
         } else if arg == "--mode" {
-            let value = args
-                .next()
-                .ok_or_else(|| "search-eval: --mode needs lexical or hybrid".to_owned())?;
+            let value = args.next().ok_or_else(|| {
+                "search-eval: --mode needs lexical, hybrid, or synthetic-hybrid".to_owned()
+            })?;
             chosen = Some(parse_mode_value(&value)?);
         } else if let Some(value) = arg.strip_prefix("--mode=") {
             chosen = Some(parse_mode_value(value)?);
+        } else if arg == "--v2" {
+            v2 = true;
+        } else if arg == "--distractors" {
+            let value = args
+                .next()
+                .ok_or_else(|| "search-eval: --distractors needs a count".to_owned())?;
+            distractors = Some(parse_distractors(&value)?);
+            v2 = true;
+        } else if let Some(value) = arg.strip_prefix("--distractors=") {
+            distractors = Some(parse_distractors(value)?);
+            v2 = true;
+        } else if arg == "--seed" {
+            let value = args
+                .next()
+                .ok_or_else(|| "search-eval: --seed needs an integer".to_owned())?;
+            seed = value
+                .parse()
+                .map_err(|_| format!("search-eval: invalid --seed {value}"))?;
+        } else if let Some(value) = arg.strip_prefix("--seed=") {
+            seed = value
+                .parse()
+                .map_err(|_| format!("search-eval: invalid --seed {value}"))?;
         } else {
             return Err(format!(
-                "search-eval: unknown argument {arg} (want --mode lexical|hybrid)"
+                "search-eval: unknown argument {arg} (want --mode lexical|hybrid|synthetic-hybrid [--v2] [--distractors N] [--seed S])"
             ));
         }
     }
-    if let Some(mode) = chosen {
-        return Ok(mode);
-    }
-    if let Ok(value) = env::var("FATFISH_EVAL_MODE") {
-        return parse_mode_value(&value);
-    }
-    if env::var_os("FATFISH_EVAL_MODEL").is_some() && env::var_os("FATFISH_EVAL_RUNTIME").is_some()
+    let mode = if let Some(mode) = chosen {
+        mode
+    } else if let Ok(value) = env::var("FATFISH_EVAL_MODE") {
+        parse_mode_value(&value)?
+    } else if env::var_os("FATFISH_EVAL_MODEL").is_some()
+        && env::var_os("FATFISH_EVAL_RUNTIME").is_some()
     {
-        return Ok(Mode::Hybrid);
+        Mode::Hybrid
+    } else {
+        Mode::Lexical
+    };
+    let distractors = distractors.unwrap_or(if v2 { DEFAULT_V2_DISTRACTORS } else { 0 });
+    Ok(Options {
+        mode,
+        v2,
+        distractors,
+        seed,
+    })
+}
+
+fn parse_distractors(value: &str) -> Result<usize, String> {
+    let n: usize = value
+        .parse()
+        .map_err(|_| format!("search-eval: invalid --distractors {value}"))?;
+    if n > 20_000 {
+        return Err("search-eval: --distractors must be <= 20000".into());
     }
-    Ok(Mode::Lexical)
+    Ok(n)
 }
 
 fn parse_mode_value(value: &str) -> Result<Mode, String> {
     match value {
         "lexical" => Ok(Mode::Lexical),
         "hybrid" => Ok(Mode::Hybrid),
+        "synthetic-hybrid" => Ok(Mode::SyntheticHybrid),
         other => Err(format!(
-            "search-eval: mode must be lexical or hybrid, got {other}"
+            "search-eval: mode must be lexical, hybrid, or synthetic-hybrid, got {other}"
         )),
     }
+}
+
+/// Adds v2 evergreen architecture notes and 13 additional no-answer queries (20 total)
+/// so v2 validates no-answer calibration and evergreen recall alongside all frozen v1 cases.
+fn append_v2_fixtures(
+    corpus: &mut String,
+    times: &mut BTreeMap<String, String>,
+    queries: &mut Vec<QueryCase>,
+) {
+    if !corpus.ends_with('\n') {
+        corpus.push('\n');
+    }
+    corpus.push_str(
+        r#"{"v":1,"feeder":"note","text":"Architecture invariant: format 6 stores int8 vectors in a WITHOUT ROWID table keyed by workspace and payload.","ref":"note-evergreen-without-rowid"}"#,
+    );
+    corpus.push('\n');
+    corpus.push_str(
+        r#"{"v":1,"feeder":"note","text":"Design rule: keyless embed worker binds a 0600 local socket and exits after 90s idle.","ref":"note-evergreen-keyless-worker"}"#,
+    );
+    corpus.push('\n');
+    times.insert(
+        "note-evergreen-without-rowid".into(),
+        "2026-10-13T10:00:00Z".into(),
+    );
+    times.insert(
+        "note-evergreen-keyless-worker".into(),
+        "2026-10-14T10:00:00Z".into(),
+    );
+
+    queries.push(QueryCase {
+        id: "evergreen-without-rowid".into(),
+        case_type: "evergreen".into(),
+        query: "WITHOUT ROWID int8 vectors workspace payload".into(),
+        expected: vec!["note-evergreen-without-rowid".into()],
+    });
+    queries.push(QueryCase {
+        id: "evergreen-keyless-worker".into(),
+        case_type: "evergreen".into(),
+        query: "keyless embed worker idle exit".into(),
+        expected: vec!["note-evergreen-keyless-worker".into()],
+    });
+    for (id, q) in [
+        ("none-origami", "origami crane paper fold crease"),
+        ("none-sailing", "sailing spinnaker gybe reef knot"),
+        ("none-astronomy", "pulsar timing array gravitational waves"),
+        ("none-botany", "bryophyte moss sporophyte capsule"),
+        ("none-geology", "basalt columnar jointing magma flow"),
+        ("none-luthier", "spruce soundboard bracing acoustic guitar"),
+        ("none-aquarium", "freshwater planted tank co2 diffuser"),
+        ("none-cycling", "derailleur hanger alignment cassette gear"),
+        ("none-knitting", "brioche stitch merino wool gauge"),
+        ("none-fencing", "foil parry riposte en garde"),
+        ("none-baking", "croissant laminated butter dough fold"),
+        ("none-woodwork", "dovetail chisel mortise tenon joint"),
+        ("none-meteor", "perseid radiant zenith hourly rate"),
+    ] {
+        queries.push(QueryCase {
+            id: id.into(),
+            case_type: "no-answer".into(),
+            query: q.into(),
+            expected: Vec::new(),
+        });
+    }
+}
+
+struct Distractor {
+    reference: String,
+    feeder: &'static str,
+    locator: &'static str,
+    captured: String,
+    text: String,
+}
+
+fn generate_distractors(count: usize, seed: u64) -> Vec<Distractor> {
+    const DOMAINS: &[&str] = &[
+        "shader",
+        "linker",
+        "profiler",
+        "scheduler",
+        "allocator",
+        "parser",
+        "renderer",
+        "compactor",
+        "telemetry",
+        "dispatcher",
+        "formatter",
+        "planner",
+        "verifier",
+        "importer",
+        "exporter",
+        "migrator",
+    ];
+    const ACTIONS: &[&str] = &[
+        "benchmark",
+        "refactor",
+        "audit",
+        "stabilize",
+        "instrument",
+        "partition",
+        "coalesce",
+        "deduplicate",
+        "normalize",
+        "checkpoint",
+        "reindex",
+        "simplify",
+    ];
+    const ARTIFACTS: &[&str] = &[
+        "ringbuffer",
+        "btree",
+        "arena",
+        "manifest",
+        "pipeline",
+        "snapshot",
+        "workqueue",
+        "bytecode",
+        "framegraph",
+        "lockfile",
+        "journal",
+        "slab",
+    ];
+    const LOCATORS: &[&str] = &["atlas", "borealis", "cinder", "delta", "ember", "forge"];
+    const FEEDERS: &[&str] = &["git", "shell", "transcript", "codex", "cursor"];
+
+    let start_unix = OffsetDateTime::parse("2026-10-10T00:00:00Z", &Rfc3339)
+        .unwrap()
+        .unix_timestamp();
+    let span_secs = OffsetDateTime::parse("2026-11-06T11:30:00Z", &Rfc3339)
+        .unwrap()
+        .unix_timestamp()
+        - start_unix;
+
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next = || -> usize {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 32) as usize
+    };
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let d = DOMAINS[next() % DOMAINS.len()];
+        let a = ACTIONS[next() % ACTIONS.len()];
+        let r = ARTIFACTS[next() % ARTIFACTS.len()];
+        let loc = LOCATORS[next() % LOCATORS.len()];
+        let feeder = FEEDERS[i % FEEDERS.len()];
+        let offset = (next() as i64).abs() % span_secs;
+        let ts = OffsetDateTime::from_unix_timestamp(start_unix + offset)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+        let text = format!(
+            "Synthetic distractor {i}: {a} {d} {r} phase {} checksum {:04x} in module {loc}.",
+            (i % 19) + 1,
+            next() & 0xffff
+        );
+        out.push(Distractor {
+            reference: format!("dist-{i:05}"),
+            feeder,
+            locator: loc,
+            captured: ts,
+            text,
+        });
+    }
+    out
+}
+
+fn ingest_distractors(engine: &mut Engine, items: &[Distractor]) -> Result<(), String> {
+    for chunk in items.chunks(400) {
+        let mut batch = String::new();
+        for item in chunk {
+            let line = serde_json::json!({
+                "v": 1,
+                "feeder": item.feeder,
+                "text": item.text,
+                "ref": item.reference,
+                "locator": item.locator,
+                "captured": item.captured,
+            });
+            batch.push_str(&line.to_string());
+            batch.push('\n');
+        }
+        let results = engine
+            .ingest(batch.as_bytes())
+            .map_err(|e| format!("distractor ingest: {}", e.code))?;
+        for res in results {
+            if !matches!(res, Status::Ok(_) | Status::Dup(_)) {
+                return Err(format!("distractor rejected: {res:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic cone-anisotropic 256-d synthetic encoder simulating EmbeddingGemma 300M's
+/// geometry: unrelated documents cluster inside a high-cosine cone (~0.72 baseline cosine),
+/// while semantic topic clusters (including paraphrases and typos) share residual subspaces.
+struct SyntheticConeEncoder {
+    seed: u64,
+    cone_axis: [f32; DIM],
+}
+
+impl SyntheticConeEncoder {
+    fn new(seed: u64) -> Self {
+        let cone_axis = unit_from_hash(seed ^ 0xC0AE_A715_0000_0001);
+        Self { seed, cone_axis }
+    }
+
+    fn encode(&self, text: &str, is_query: bool) -> Vec<f32> {
+        let lower = text.to_ascii_lowercase();
+        let mut residual = [0.0f32; DIM];
+
+        // Semantic topic signatures covering v1/v2 exact, paraphrase, typo, recency, evergreen.
+        let topics: &[(&str, &[&str])] = &[
+            (
+                "topic-oauth",
+                &[
+                    "oauth",
+                    "oath",
+                    "token",
+                    "refresh",
+                    "refesh",
+                    "renew",
+                    "login",
+                    "credential",
+                ],
+            ),
+            (
+                "topic-stripe",
+                &[
+                    "stripe",
+                    "stirpe",
+                    "webhook",
+                    "webhoook",
+                    "signature",
+                    "payment",
+                    "forged",
+                    "callback",
+                ],
+            ),
+            (
+                "topic-k8s",
+                &[
+                    "kubectl",
+                    "kubctl",
+                    "rollout",
+                    "rollot",
+                    "kubelet",
+                    "deploy",
+                    "production",
+                    "readiness",
+                ],
+            ),
+            (
+                "topic-sqlcipher",
+                &[
+                    "sqlcipher",
+                    "sqlcypher",
+                    "amalgamation",
+                    "encrypted",
+                    "journal",
+                    "artifact",
+                    "vendored",
+                ],
+            ),
+            (
+                "topic-hybrid",
+                &[
+                    "hybrid",
+                    "rrf",
+                    "bm25",
+                    "embeddinggemma",
+                    "256d",
+                    "vectors",
+                    "keyword",
+                    "on-device",
+                    "embeddings",
+                ],
+            ),
+            (
+                "topic-wayland",
+                &["wayland", "at-spi", "active", "capture-window"],
+            ),
+            (
+                "topic-privacy",
+                &[
+                    "no-network",
+                    "phones",
+                    "laptop",
+                    "internet",
+                    "outbound",
+                    "network",
+                ],
+            ),
+            (
+                "topic-pause",
+                &["pause", "screen", "share", "stop", "recording", "resume"],
+            ),
+            (
+                "topic-feeders",
+                &[
+                    "feed-cursor",
+                    "feed-codex",
+                    "agent-transcripts",
+                    "rollout",
+                    "jsonl",
+                    "prompts",
+                    "assistant",
+                    "feeders",
+                ],
+            ),
+            (
+                "topic-calendar",
+                &["calendar", "calender", "timezone", "timezon", "recurring"],
+            ),
+            (
+                "topic-protobuf",
+                &["protobuf", "protobuff", "schema", "shema", "envelope"],
+            ),
+            ("topic-rsync", &["rsync", "rysnc", "backup", "bakup"]),
+            ("topic-deadline", &["friday", "deadline", "harness"]),
+            ("topic-ratelimit", &["rate", "limit", "ingest", "endpoint"]),
+            (
+                "topic-without-rowid",
+                &["without", "rowid", "int8", "workspace", "payload"],
+            ),
+            (
+                "topic-keyless-worker",
+                &["keyless", "worker", "idle", "0600", "90s"],
+            ),
+        ];
+
+        let mut matched_topic = false;
+        for &(topic_name, keywords) in topics {
+            let hits = keywords.iter().filter(|&&kw| lower.contains(kw)).count();
+            if hits >= 2 || (hits == 1 && keywords[0].len() >= 6 && lower.contains(keywords[0])) {
+                let tv = unit_from_hash(fnv64(topic_name.as_bytes()) ^ self.seed);
+                let weight = (hits as f32).sqrt();
+                for (dst, &v) in residual.iter_mut().zip(tv.iter()) {
+                    *dst += weight * v;
+                }
+                matched_topic = true;
+            }
+        }
+
+        // Add per-item deterministic isotropic noise so distractors and no-answer queries
+        // occupy distinct directions inside the shared anisotropic cone.
+        let noise_weight = if matched_topic {
+            if is_query { 0.25 } else { 0.30 }
+        } else {
+            1.0
+        };
+        let noise =
+            unit_from_hash(fnv64(lower.as_bytes()) ^ self.seed ^ (is_query as u64 * 0x5555));
+        let mut r_norm = residual.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if r_norm > 1e-6 {
+            for x in &mut residual {
+                *x /= r_norm;
+            }
+        }
+        for (dst, &n) in residual.iter_mut().zip(noise.iter()) {
+            *dst += noise_weight * n;
+        }
+        r_norm = residual.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        for x in &mut residual {
+            *x /= r_norm;
+        }
+
+        // Combine with shared cone axis: cos(a, b) = c^2 / (c^2 + 1) ~= 0.72 for c = 1.60.
+        const CONE_WEIGHT: f32 = 1.60;
+        let mut out = vec![0.0f32; DIM];
+        let mut norm_sq = 0.0f32;
+        for i in 0..DIM {
+            let v = CONE_WEIGHT * self.cone_axis[i] + residual[i];
+            out[i] = v;
+            norm_sq += v * v;
+        }
+        let inv = 1.0 / norm_sq.sqrt();
+        for x in &mut out {
+            *x *= inv;
+        }
+        out
+    }
+}
+
+impl Encoder for SyntheticConeEncoder {
+    fn model_id(&self) -> &str {
+        MODEL_ID
+    }
+    fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
+        Ok(self.encode(text, false))
+    }
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+        Ok(self.encode(text, true))
+    }
+}
+
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn unit_from_hash(mut state: u64) -> [f32; DIM] {
+    let mut v = [0.0f32; DIM];
+    let mut n2 = 0.0f32;
+    for x in &mut v {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let u1 = (((state >> 40) as f32) + 0.5) / ((1u32 << 24) as f32);
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let u2 = (((state >> 40) as f32) + 0.5) / ((1u32 << 24) as f32);
+        let g = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+        *x = g;
+        n2 += g * g;
+    }
+    let inv = 1.0 / n2.sqrt();
+    for x in &mut v {
+        *x *= inv;
+    }
+    v
+}
+
+struct QuantDiag {
+    max_cos_err: f32,
+    mean_cos_err: f64,
+    mrr_f32: f64,
+    mrr_i8: f64,
+}
+
+/// Measures raw f32 vs Format 6 symmetric int8 cosine fidelity and pure semantic MRR delta
+/// across the full corpus + queries using the same corpus-cone centering + extreme-value gate.
+fn compare_i8_vs_f32(
+    docs: &[(String, String)],
+    queries: &[QueryCase],
+    enc: &dyn Encoder,
+) -> Result<QuantDiag, String> {
+    let mut f32_vecs = Vec::with_capacity(docs.len());
+    let mut i8_vecs = Vec::with_capacity(docs.len());
+    for (_, text) in docs {
+        let v = enc.embed_document(text)?;
+        let q = QuantizedVec::quantize(&v)?;
+        f32_vecs.push(v);
+        i8_vecs.push(q);
+    }
+
+    // Compute corpus centroid for centering (matching hybrid.rs).
+    let mut mean = [0.0f32; DIM];
+    for v in &f32_vecs {
+        for (m, &x) in mean.iter_mut().zip(v.iter()) {
+            *m += x;
+        }
+    }
+    let inv_n = 1.0 / (f32_vecs.len().max(1) as f32);
+    for m in &mut mean {
+        *m *= inv_n;
+    }
+    let center = |v: &[f32]| -> Vec<f32> {
+        let mut c = vec![0.0f32; DIM];
+        let mut n2 = 0.0f32;
+        for i in 0..DIM {
+            let d = v[i] - mean[i];
+            c[i] = d;
+            n2 += d * d;
+        }
+        let inv = 1.0 / n2.sqrt().max(1e-6);
+        for x in &mut c {
+            *x *= inv;
+        }
+        c
+    };
+    let f32_ctr: Vec<Vec<f32>> = f32_vecs.iter().map(|v| center(v)).collect();
+    let i8_ctr: Vec<QuantizedVec> = f32_ctr
+        .iter()
+        .map(|v| QuantizedVec::quantize(v).unwrap())
+        .collect();
+
+    let mut max_err = 0.0f32;
+    let mut sum_err = 0.0f64;
+    let mut err_n = 0usize;
+    let mut mrr_f32_sum = 0.0f64;
+    let mut mrr_i8_sum = 0.0f64;
+    let mut scored_n = 0usize;
+    let z_top = extreme_value_z_top(docs.len(), 0.02);
+
+    for case in queries {
+        let qv = enc.embed_query(&case.query)?;
+        let qq = QuantizedVec::quantize(&qv)?;
+        for (fv, iv) in f32_vecs.iter().zip(i8_vecs.iter()) {
+            let cf: f32 = fv.iter().zip(qv.iter()).map(|(a, b)| a * b).sum();
+            let ci = iv.dot(&qq);
+            let e = (cf - ci).abs();
+            if e > max_err {
+                max_err = e;
+            }
+            sum_err += f64::from(e);
+            err_n += 1;
+        }
+        if case.case_type == "no-answer" {
+            continue;
+        }
+        let qc_f32 = center(&qv);
+        let qc_i8 = QuantizedVec::quantize(&qc_f32)?;
+        let rank_scores = |scores: &[f32]| -> Vec<String> {
+            let mut copy = scores.to_vec();
+            copy.sort_by(|a, b| a.total_cmp(b));
+            let med = copy[copy.len() / 2];
+            let mut devs: Vec<f32> = copy.iter().map(|&x| (x - med).abs()).collect();
+            devs.sort_by(|a, b| a.total_cmp(b));
+            let scale = (1.4826 * devs[devs.len() / 2]).max(1e-3);
+            let max_s = *copy.last().unwrap_or(&0.0);
+            let z_max = f64::from(max_s - med) / f64::from(scale);
+            if z_max < z_top {
+                return Vec::new();
+            }
+            let cut = (med + (relative_z_cut(z_top, z_max) as f32) * scale).max(0.20);
+            let mut hits: Vec<(usize, f32)> = scores
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, s)| s >= cut)
+                .collect();
+            hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            hits.into_iter()
+                .take(LIMIT)
+                .map(|(i, _)| docs[i].0.clone())
+                .collect()
+        };
+        let sf: Vec<f32> = f32_ctr
+            .iter()
+            .map(|d| d.iter().zip(qc_f32.iter()).map(|(a, b)| a * b).sum())
+            .collect();
+        let si: Vec<f32> = i8_ctr.iter().map(|d| d.dot(&qc_i8)).collect();
+        mrr_f32_sum += score(&case.expected, &rank_scores(&sf)).mrr;
+        mrr_i8_sum += score(&case.expected, &rank_scores(&si)).mrr;
+        scored_n += 1;
+    }
+    Ok(QuantDiag {
+        max_cos_err: max_err,
+        mean_cos_err: sum_err / (err_n.max(1) as f64),
+        mrr_f32: mrr_f32_sum / (scored_n.max(1) as f64),
+        mrr_i8: mrr_i8_sum / (scored_n.max(1) as f64),
+    })
+}
+
+fn corpus_docs(corpus: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (i, line) in corpus.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("corpus line {}: {e}", i + 1))?;
+        let r = v["ref"]
+            .as_str()
+            .ok_or_else(|| format!("corpus line {}: missing ref", i + 1))?;
+        let t = v["text"]
+            .as_str()
+            .ok_or_else(|| format!("corpus line {}: missing text", i + 1))?;
+        out.push((r.to_owned(), t.to_owned()));
+    }
+    Ok(out)
 }
 
 fn enable_hybrid(paths: &Paths, wall: Rc<dyn WallClock>) -> Result<(Engine, String, u64), String> {

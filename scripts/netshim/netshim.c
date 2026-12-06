@@ -63,12 +63,21 @@ typedef void *(*dlopen_fn)(const char *, int);
 #define REAL(name) ((name##_fn)dlsym(RTLD_NEXT, #name))
 
 int socket(int domain, int type, int protocol) {
-  note("socket domain=%d type=%d", domain, type);
+  if (domain == AF_UNIX) {
+    note("unix_socket domain=%d type=%d", domain, type);
+  } else {
+    note("socket domain=%d type=%d", domain, type);
+  }
   return REAL(socket)(domain, type, protocol);
 }
 
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {
-  note("connect family=%d", addr ? addr->sa_family : -1);
+  int family = addr ? addr->sa_family : -1;
+  if (family == AF_UNIX) {
+    note("unix_connect family=%d", family);
+  } else {
+    note("connect family=%d", family);
+  }
   return REAL(connect)(fd, addr, len);
 }
 
