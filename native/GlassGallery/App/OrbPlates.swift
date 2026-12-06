@@ -80,10 +80,10 @@ private struct MacroPlate: View {
     }
 }
 
-/// A whole MacBook screen, rounded at the top only as its display is, on the black of its bezel: menu
-/// bar, the person's windows, the edge glow, and the orb opened into its sheet.
+/// A whole screen, rounded 16 pt at all four corners, on the black of its bezel: menu bar, the
+/// person's windows, the edge glow, and the orb opened into its sheet.
 private struct DesktopPlate: View {
-    static let screen = RectangleCornerRadii(topLeading: 16, topTrailing: 16)
+    static let screen = RectangleCornerRadii(topLeading: 16, bottomLeading: 16, bottomTrailing: 16, topTrailing: 16)
 
     @Environment(\.colorScheme) private var scheme
 
