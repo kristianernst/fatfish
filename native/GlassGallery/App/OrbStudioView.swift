@@ -1,7 +1,7 @@
 import FatfishCore
 import SwiftUI
 
-/// Orb Studio: the four orb directions in each state, at macro size in the middle of the stage and
+/// Orb Studio: the three orb calibrations in each state, at macro size in the middle of the stage and
 /// at actual size in its corner, where the orb opens into its capsule and sheet. The stage is the
 /// chosen backdrop with the screen-edge hue around it.
 struct OrbStudioView: View {

@@ -1,18 +1,17 @@
 import FatfishCore
 import SwiftUI
 
-/// The fatfish orb: a Metal core (OrbShaders.metal) inside a Liquid Glass circle. A `time` pins the
-/// frame for a still. Without one it runs live, holds a single frame under Reduce Motion, and
-/// blends its state over half a second when the phase changes.
+/// The fatfish orb: a Metal sphere of sky and cloud (OrbShaders.metal) on clear Liquid Glass. A
+/// `time` pins the frame for a still. Without one it runs live, holds a single frame under Reduce
+/// Motion, and blends its state over half a second when the phase changes.
 struct DreamyOrb: View {
     /// A representative moment, for every frame that does not move.
     static let still = 7.0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var scheme
     let direction: OrbDirection
     let phase: OrbPhase
-    var diameter: CGFloat = 42
+    var diameter: CGFloat = 40
     var time: Double?
     @State private var start = Date.now
     @State private var change = (from: SIMD4<Float>.zero, at: Date.distantPast)
@@ -20,22 +19,15 @@ struct DreamyOrb: View {
     var body: some View {
         Group {
             if let time {
-                core(time: time, weights: phase.weights)
+                orb(time: time, weights: phase.weights)
             } else {
                 TimelineView(.animation(paused: reduceMotion)) { context in
-                    core(
+                    orb(
                         time: Self.still + context.date.timeIntervalSince(start),
                         weights: reduceMotion ? phase.weights : blend(toward: phase, at: context.date))
                 }
             }
         }
-        .frame(width: diameter, height: diameter)
-        .overlay {
-            if phase == .paused { PauseBars(diameter: diameter) }
-        }
-        .glassEffect(
-            phase.glows ? .regular.tint(OrbPalette.dreamyBlue.core.color.opacity(0.16)).interactive() : .regular.interactive(),
-            in: .circle)
         .onChange(of: phase) { old, _ in
             change = (blend(toward: old, at: .now), .now)
         }
@@ -48,33 +40,43 @@ struct DreamyOrb: View {
         return change.from + (phase.weights - change.from) * (k * k * (3 - 2 * k))
     }
 
-    private func core(time: Double, weights w: SIMD4<Float>) -> some View {
+    private func orb(time: Double, weights w: SIMD4<Float>) -> some View {
         let palette = OrbPalette.dreamyBlue
-        // On a light screen the night lifts a little toward cerulean, so the orb stays dreamy, not a hole.
-        let deep = scheme == .dark ? palette.deep.color : palette.deep.color.mix(with: palette.core.color, by: 0.28)
         return Rectangle().fill(.white).colorEffect(
             ShaderLibrary.default[dynamicMember: direction.shader](
                 .float2(diameter, diameter), .float(time), .float4(w.x, w.y, w.z, w.w),
-                .color(deep), .color(palette.core.color), .color(palette.glow.color), .color(palette.mist.color)))
+                .color(palette.deep.color), .color(palette.core.color), .color(palette.glow.color), .color(palette.mist.color)))
+            .frame(width: diameter, height: diameter)
+            .overlay {
+                if phase == .paused { PauseBars(diameter: diameter) }
+            }
+            // Under the sphere the glass shows only where the shader leaves the edge clear: Glass Cloud's rim.
+            .glassEffect(.clear.interactive(), in: .circle)
+            // Listening: the sky glows past the sphere, breathing.
+            .background {
+                Circle().fill(palette.glow.color)
+                    .blur(radius: diameter * 0.22)
+                    .opacity(Double(w.y) * (0.3 + 0.25 * (0.5 + 0.5 * sin(time * 1.4))))
+            }
     }
 }
 
 private struct PauseBars: View {
-    @Environment(\.colorScheme) private var scheme
     let diameter: CGFloat
 
     var body: some View {
         HStack(spacing: diameter * 0.1) {
             ForEach(0..<2, id: \.self) { _ in
-                Capsule().frame(width: max(1.5, diameter * 0.034), height: diameter * 0.26)
+                Capsule().frame(width: max(1.5, diameter * 0.034), height: diameter * 0.22)
             }
         }
-        .foregroundStyle(scheme == .dark ? Color.white.opacity(0.8) : Color.black.opacity(0.55))
+        .foregroundStyle(Color(white: 0.3).opacity(0.38))
         .allowsHitTesting(false)
     }
 }
 
-/// The screen's edge in the orb's blue, feathered inward. It fades out while the orb is paused.
+/// The screen's edge while capture runs: a sky-blue hairline and a short bloom (`EdgeGlow`). It
+/// fades out while the orb is paused.
 struct DreamyEdgeHue: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -103,8 +105,8 @@ struct DreamyEdgeHue: View {
         return GeometryReader { proxy in
             Rectangle().fill(.white).colorEffect(
                 ShaderLibrary.dreamyEdgeHue(
-                    .float2(proxy.size), .float(time),
-                    .color(palette.core.color), .color(palette.glow.color), .color(palette.mist.color)))
+                    .float2(proxy.size), .float(time), .floatArray(EdgeGlow.profile), .float(EdgeGlow.resolution),
+                    .color(palette.core.color), .color(palette.glow.color)))
         }
     }
 }

@@ -25,7 +25,7 @@ final class GalleryModel {
     var masksSecrets = false
 
     var orbDirection = OrbDirection.recommended
-    var orbPhase = OrbPhase.listening
+    var orbPhase = OrbPhase.capturing
     var orbSurface = OrbSurface.capsule
 
     /// Newest first, narrowed by the search field.

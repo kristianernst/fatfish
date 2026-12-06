@@ -1,15 +1,18 @@
+import Foundation
+
 /// What the orb says about capture. Each phase reads in one still frame, without motion.
 public enum OrbPhase: String, CaseIterable, Hashable, Sendable {
-    case listening
+    /// Capture running, nothing else happening: the orb at rest.
     case capturing
+    case listening
     case writing
-    /// Capture held: frosted glass and two bars, no blue in the orb and none at the screen's edge.
+    /// Capture held: pale grey mist and two faint bars, no blue in the orb and none at the screen's edge.
     case paused
 
     public var label: String {
         switch self {
-        case .listening: "Listening"
         case .capturing: "Capturing"
+        case .listening: "Listening"
         case .writing: "Writing"
         case .paused: "Paused"
         }
@@ -17,80 +20,99 @@ public enum OrbPhase: String, CaseIterable, Hashable, Sendable {
 
     public var note: String {
         switch self {
-        case .listening: "A wide luminous core and a slow acoustic bloom."
-        case .capturing: "An iris ring closes softly around the core."
-        case .writing: "The light gathers; an arc traces the inner rim."
-        case .paused: "Neutral frosted glass and two hairline bars."
+        case .capturing: "Sky and cloud drifting slowly."
+        case .listening: "The clouds brighten and the orb breathes."
+        case .writing: "A deeper azure, the clouds curling faster."
+        case .paused: "Pale grey mist, no blue at all."
         }
     }
 
     public var glows: Bool { self != .paused }
 
-    /// The shader's state weights: listening, capturing, writing, paused.
+    /// The shader's state weights: capturing, listening, writing, paused.
     public var weights: SIMD4<Float> {
         switch self {
-        case .listening: SIMD4(1, 0, 0, 0)
-        case .capturing: SIMD4(0, 1, 0, 0)
+        case .capturing: SIMD4(1, 0, 0, 0)
+        case .listening: SIMD4(0, 1, 0, 0)
         case .writing: SIMD4(0, 0, 1, 0)
         case .paused: SIMD4(0, 0, 0, 1)
         }
     }
 
-    /// How strongly the screen's edge takes the orb's blue: off while paused, quieter on a light screen.
-    public func edgeHue(dark: Bool) -> Double { glows ? (dark ? 0.55 : 0.34) : 0 }
+    /// The screen-edge glow's opacity: off while paused, a little quieter on a light screen.
+    public func edgeHue(dark: Bool) -> Double { glows ? (dark ? 0.6 : 0.5) : 0 }
 }
 
-/// The four looks tried for the orb's Metal core, one stitchable function each in App/OrbShaders.metal.
+/// The screen's edge while capture runs, at the scale of ChatGPT's computer-use glow: a sky-blue
+/// hairline at the display's edge and a short bloom inside it. Past `reach` the screen is untouched.
+public enum EdgeGlow {
+    /// Points in from the edge where the glow is gone.
+    public static let reach = 20.0
+    /// `profile` samples per point.
+    public static let resolution = 2.0
+
+    /// Alpha from the edge inward, `1 / resolution` pt apart, ending at `reach` with 0: a 1.5 pt
+    /// hairline at full strength, then a bloom that halves about every 3.5 pt.
+    public static let profile: [Float] = stride(from: 0, through: reach, by: 1 / resolution).map { inset in
+        let line = 1 - smoothstep(1, 2, inset)
+        let bloom = 0.4 * exp(-inset / 5) * (1 - smoothstep(reach - 8, reach, inset))
+        return Float(line + (1 - line) * bloom)
+    }
+
+    private static func smoothstep(_ from: Double, _ to: Double, _ x: Double) -> Double {
+        let t = min(1, max(0, (x - from) / (to - from)))
+        return t * t * (3 - 2 * t)
+    }
+}
+
+/// Three calibrations of one look, a bright sky-and-cloud sphere: one stitchable function each in
+/// App/OrbShaders.metal.
 public enum OrbDirection: String, CaseIterable, Hashable, Sendable {
-    case tidalCaustic
-    case atmosphericNebula
-    case acousticHorizon
-    case bioluminescentDrop
+    case skyCloud
+    case glassCloud
+    case softMist
 
     /// The FAT-28 design review's pick.
-    public static let recommended = OrbDirection.acousticHorizon
+    public static let recommended = OrbDirection.skyCloud
 
     public var number: Int {
         switch self {
-        case .tidalCaustic: 1
-        case .atmosphericNebula: 2
-        case .acousticHorizon: 3
-        case .bioluminescentDrop: 4
+        case .skyCloud: 1
+        case .glassCloud: 2
+        case .softMist: 3
         }
     }
 
     public var title: String {
         switch self {
-        case .tidalCaustic: "Tidal Caustic"
-        case .atmosphericNebula: "Atmospheric Nebula"
-        case .acousticHorizon: "Acoustic Horizon"
-        case .bioluminescentDrop: "Bioluminescent Drop"
+        case .skyCloud: "Sky Cloud"
+        case .glassCloud: "Glass Cloud"
+        case .softMist: "Soft Mist"
         }
     }
 
     public var note: String {
         switch self {
-        case .tidalCaustic: "Caustic light filaments drift through deep sapphire water."
-        case .atmosphericNebula: "Layered blue mist with depth parallax."
-        case .acousticHorizon: "A glass marble holding one luminous horizon."
-        case .bioluminescentDrop: "A liquid core held by surface tension."
+        case .skyCloud: "Sky blue and crisp white cloud in a borderless sphere."
+        case .glassCloud: "The same sky behind a 1.5 pt rim of native glass."
+        case .softMist: "Paler and softer, drifting at half the pace."
         }
     }
 
     public var shader: String { rawValue }
 }
 
-/// The orb's dreamy blue, deep to pale. Blue leads every stop and red sits below green: never a
-/// purple, never a neon cyan.
+/// The orb's sky, deep to pale. Blue leads every stop and red sits below green: never a purple,
+/// never a neon cyan.
 public struct OrbPalette: Hashable, Sendable {
-    /// Sapphire night.
+    /// Azure, the bottom of the sphere.
     public let deep: RGB
-    /// Luminous cerulean.
+    /// Blue sky; the edge glow's hairline.
     public let core: RGB
-    /// Pale sky.
+    /// Bright sky, the top of the sphere; the edge glow's bloom.
     public let glow: RGB
-    /// Ice mist.
+    /// Cloud.
     public let mist: RGB
 
-    public static let dreamyBlue = OrbPalette(deep: RGB(0x0B1E3D), core: RGB(0x3B82F6), glow: RGB(0x93C5FD), mist: RGB(0xE0F2FE))
+    public static let dreamyBlue = OrbPalette(deep: RGB(0x2563EB), core: RGB(0x60A5FA), glow: RGB(0x38BDF8), mist: RGB(0xF0F9FF))
 }

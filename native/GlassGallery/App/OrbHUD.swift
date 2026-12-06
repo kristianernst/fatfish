@@ -4,7 +4,7 @@ import SwiftUI
 /// How far the orb has opened: on its own, with the note capsule, or with the notes sheet as well.
 enum OrbSurface: String, CaseIterable, Identifiable {
     case orb = "Orb"
-    case capsule = "Capsule"
+    case capsule = "Widget"
     case sheet = "Sheet"
 
     var id: Self { self }
@@ -68,7 +68,7 @@ private struct NoteCapsule: View {
             palette.ink.color.opacity(0.16).frame(width: 0.5, height: 14)
             OrbIcon(symbol: "mic", name: "Dictate a note") {}
             OrbIcon(symbol: phase == .paused ? "play" : "pause", name: phase == .paused ? "Resume" : "Pause") {
-                withAnimation { phase = phase == .paused ? .listening : .paused }
+                withAnimation { phase = phase == .paused ? .capturing : .paused }
             }
             OrbIcon(symbol: "sidebar.right", name: "Notes", on: surface == .sheet) {
                 withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) { surface = surface == .sheet ? .capsule : .sheet }
@@ -129,7 +129,7 @@ private struct NotesSheet: View {
                 .font(.orbMeta)
                 .foregroundStyle(quiet)
             }
-            Text("/onboard · \(brief.sentences.count - brief.unconfirmed.count) of \(brief.sentences.count) confirmed")
+            Text("/onboard")
                 .font(.orbMeta)
                 .foregroundStyle(quiet)
                 .padding(.top, 2)
@@ -156,7 +156,7 @@ private struct NotesSheet: View {
             hairline.frame(height: 0.5).padding(.vertical, 11)
             HStack {
                 Button {
-                    withAnimation { phase = phase == .paused ? .listening : .paused }
+                    withAnimation { phase = phase == .paused ? .capturing : .paused }
                 } label: {
                     Label(phase == .paused ? "Resume" : "Pause", systemImage: phase == .paused ? "play" : "pause")
                 }
@@ -189,6 +189,7 @@ private struct NotesSheet: View {
 extension View {
     /// Liquid Glass over a floor of the elevated grey, with a 0.5 pt hairline. Glass turns light over a
     /// white page and a tint does not hold it, so without the floor the ink would sit on its own colour.
+    /// The dark floor is denser: black type on a white page would otherwise show through it.
     func orbGlass(in shape: some Shape, interactive: Bool = false) -> some View {
         modifier(OrbGlass(shape: shape, interactive: interactive))
     }
@@ -202,7 +203,7 @@ private struct OrbGlass<S: Shape>: ViewModifier {
     func body(content: Content) -> some View {
         let palette = AppPalette.of(scheme)
         content
-            .background(palette.elevated.color.opacity(0.84), in: shape)
+            .background(palette.elevated.color.opacity(scheme == .dark ? 0.9 : 0.84), in: shape)
             .glassEffect(.regular.interactive(interactive), in: shape)
             .overlay { shape.stroke(palette.ink.color.opacity(scheme == .dark ? 0.1 : 0.12), lineWidth: 0.5).allowsHitTesting(false) }
     }

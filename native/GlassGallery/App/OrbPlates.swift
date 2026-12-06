@@ -1,12 +1,11 @@
 import FatfishCore
 import SwiftUI
 
-/// The FAT-28 orb review plates, drawn by ImageRenderer at 2x (Snapshot.swift): the four directions,
-/// the states with the note capsule, and a whole desktop with the notes sheet. Every frame is pinned
-/// to `DreamyOrb.still`, so a plate redraws the same.
+/// The FAT-28 orb review plates, drawn by ImageRenderer at 2x (Snapshot.swift): the three
+/// calibrations and Sky Cloud's states, and a whole desktop with the widget and notes sheet. Every
+/// frame is pinned to `DreamyOrb.still`, so a plate redraws the same.
 enum OrbPlate: String, CaseIterable {
     case macro
-    case states
     case desktop
 
     var size: CGSize { self == .desktop ? CGSize(width: 1280, height: 800) : CGSize(width: 1280, height: 720) }
@@ -17,7 +16,6 @@ enum OrbPlate: String, CaseIterable {
         Group {
             switch self {
             case .macro: MacroPlate()
-            case .states: StatesPlate()
             case .desktop: DesktopPlate()
             }
         }
@@ -35,86 +33,60 @@ private struct MacroPlate: View {
     var body: some View {
         let palette = AppPalette.of(scheme)
         PlateFrame(
-            title: "Orb, four directions",
-            detail: "Each core is a compiled Metal shader inside native Liquid Glass. 160 pt macro above, 42 pt actual size below, listening."
+            title: "Orb, sky and cloud",
+            detail: "A Metal shader on native clear glass. Three calibrations at 140 pt, then 40 pt actual size over code and studio, capturing. Below, Sky Cloud in each state."
         ) {
-            HStack(alignment: .top, spacing: 16) {
-                ForEach(OrbDirection.allCases, id: \.self) { direction in
-                    VStack(alignment: .leading, spacing: 10) {
-                        Swatch(.studio) { DreamyOrb(direction: direction, phase: .listening, diameter: 160, time: still) }
-                            .frame(height: 380)
-                        HStack(spacing: 10) {
-                            Swatch(.busy) { DreamyOrb(direction: direction, phase: .listening, time: still) }
-                            Swatch(.studio) { DreamyOrb(direction: direction, phase: .listening, time: still) }
+            VStack(alignment: .leading, spacing: 26) {
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(OrbDirection.allCases, id: \.self) { direction in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Swatch(.studio) { DreamyOrb(direction: direction, phase: .capturing, diameter: 140, time: still) }
+                                VStack(spacing: 8) {
+                                    Swatch(.busy) { DreamyOrb(direction: direction, phase: .capturing, time: still) }
+                                    Swatch(.studio) { DreamyOrb(direction: direction, phase: .capturing, time: still) }
+                                }
+                                .frame(width: 112)
+                            }
+                            .frame(height: 232)
+                            .padding(.bottom, 4)
+                            HStack(spacing: 8) {
+                                Text("\(direction.number)  \(direction.title)").font(.system(size: 12, weight: .medium))
+                                if direction == .recommended { Tag("Recommended") }
+                            }
+                            .frame(height: 18)
+                            Text(direction.note).font(.system(size: 11)).foregroundStyle(palette.ink2.color)
                         }
-                        .frame(height: 112)
-                        HStack(spacing: 8) {
-                            Text("\(direction.number)  \(direction.title)").font(.system(size: 12, weight: .medium))
-                            if direction == .recommended { Tag("Recommended") }
-                        }
-                        .frame(height: 18)
-                        .padding(.top, 4)
-                        Text(direction.note).font(.system(size: 11)).foregroundStyle(palette.ink2.color)
                     }
                 }
-            }
-        }
-    }
-}
-
-private struct StatesPlate: View {
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let palette = AppPalette.of(scheme)
-        let direction = OrbDirection.recommended
-        PlateFrame(
-            title: "Orb states, \(direction.title)",
-            detail: "Each state reads in one still frame. Below, the 34 pt note capsule in native glass over a dark editor and a white document."
-        ) {
-            VStack(alignment: .leading, spacing: 22) {
                 HStack(alignment: .top, spacing: 16) {
                     ForEach(OrbPhase.allCases, id: \.self) { phase in
                         VStack(alignment: .leading, spacing: 6) {
-                            Swatch(.studio) { DreamyOrb(direction: direction, phase: phase, diameter: 120, time: still) }
-                                .frame(height: 196)
-                                .padding(.bottom, 4)
-                            Text(phase.label).font(.system(size: 12, weight: .medium))
+                            Swatch(.studio) {
+                                HStack(spacing: 28) {
+                                    DreamyOrb(direction: .recommended, phase: phase, diameter: 96, time: still)
+                                    DreamyOrb(direction: .recommended, phase: phase, time: still)
+                                }
+                            }
+                            .frame(height: 164)
+                            .padding(.bottom, 4)
+                            Text(phase.label).font(.system(size: 12, weight: .medium)).frame(height: 18)
                             Text(phase.note).font(.system(size: 11)).foregroundStyle(palette.ink2.color)
                         }
                     }
                 }
-                HStack(spacing: 16) {
-                    ForEach([Backdrop.darkEditor, .whiteDocument], id: \.self) { backdrop in
-                        TopClip { BackdropView(backdrop: backdrop).padding(.top, -48) }
-                            .frame(height: 316)
-                            .overlay(alignment: .topTrailing) {
-                                OrbHUD(direction: direction, phase: .constant(.listening), surface: .constant(.capsule),
-                                       brief: .constant(SyntheticGalleryData.brief), time: still)
-                                    .padding(14)
-                            }
-                            .overlay(alignment: .bottomTrailing) {
-                                HStack(spacing: 12) {
-                                    ForEach(OrbPhase.allCases, id: \.self) { DreamyOrb(direction: direction, phase: $0, time: still) }
-                                }
-                                .padding(14)
-                            }
-                            .clipShape(.rect(cornerRadius: 16))
-                            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(palette.border.color, lineWidth: 0.5) }
-                    }
-                }
             }
         }
     }
 }
 
-/// A whole screen: menu bar, the person's windows, the edge hue, and the orb opened into its sheet.
+/// A whole screen: menu bar, the person's windows, the edge glow, and the orb opened into its sheet.
 private struct DesktopPlate: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let dark = scheme == .dark
-        let phase: OrbPhase = dark ? .writing : .listening
+        let phase: OrbPhase = dark ? .capturing : .listening
         ZStack(alignment: .topLeading) {
             LinearGradient(
                 colors: dark
@@ -133,8 +105,8 @@ private struct DesktopPlate: View {
                     .frame(width: 800, height: 690)
                     .offset(x: 64, y: 56)
             }
-            DreamyEdgeHue(phase: phase, time: still)
             MenuBar()
+            DreamyEdgeHue(phase: phase, time: still)
             OrbHUD(direction: .recommended, phase: .constant(phase), surface: .constant(.sheet),
                    brief: .constant(SyntheticGalleryData.brief), time: still)
                 .padding(.top, 38)
