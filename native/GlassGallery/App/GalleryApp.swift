@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 
 // The gallery window, or one of its unattended modes:
-//   FATFISH_GALLERY_SNAPSHOT=<dir>   write each scene as a PNG, then quit (Snapshot.swift)
+//   --orb-studio                     open on Orb Studio instead of the gallery (OrbStudioView.swift)
+//   FATFISH_GALLERY_SNAPSHOT=<dir>   write each scene, and the orb plates, as PNGs, then quit (Snapshot.swift)
 //   --spike-report <file>            write what this process may capture, without prompting (SpikeProbe.swift)
 //   --spike-pick                     a person picks a window in the system picker (SpikeProbe.swift)
 @main
@@ -34,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = GalleryModel()
 
     func applicationDidFinishLaunching(_: Notification) {
+        if CommandLine.arguments.contains("--orb-studio") { model.mode = .orbStudio }
         guard let directory = ProcessInfo.processInfo.environment["FATFISH_GALLERY_SNAPSHOT"] else { return }
         Task { exit(await Snapshot.run(model, into: URL(fileURLWithPath: directory))) }
     }

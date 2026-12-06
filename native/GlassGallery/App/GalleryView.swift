@@ -9,6 +9,49 @@ struct GalleryView: View {
     var body: some View {
         @Bindable var model = model
         let palette = AppPalette.of(model.scheme)
+        Group {
+            switch model.mode {
+            case .gallery: gallery
+            case .orbStudio: OrbStudioView()
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Picker("Mode", selection: $model.mode) {
+                    ForEach(GalleryModel.Mode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            }
+            if model.mode == .gallery {
+                ToolbarItem(placement: .navigation) { FishMenu(state: $model.fish, palette: palette) }
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
+                Picker("Backdrop", selection: $model.backdrop) {
+                    ForEach(Backdrop.allCases) { Text($0.title).tag($0) }
+                }
+                Picker("Appearance", selection: $model.scheme) {
+                    Text("Light").tag(ColorScheme.light)
+                    Text("Dark").tag(ColorScheme.dark)
+                }
+                .pickerStyle(.segmented)
+                if model.mode == .gallery {
+                    Toggle("Reduce transparency", systemImage: "circle.lefthalf.filled", isOn: $model.solid)
+                    Button("Replay appshot HUD", systemImage: "arrow.counterclockwise") {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { model.replayHUD() }
+                    }
+                }
+            }
+        }
+        .searchable(text: $model.query, placement: .toolbar, prompt: "Search your work")
+        .toolbarBackgroundVisibility(model.solid ? .visible : .automatic, for: .windowToolbar)
+        .environment(\.forcesSolid, model.solid)
+        .preferredColorScheme(model.scheme)
+        .tint(palette.control.color)
+        .frame(minWidth: Snapshot.size.width, minHeight: 640)
+    }
+
+    @ViewBuilder private var gallery: some View {
+        @Bindable var model = model
         HStack(spacing: 0) {
             TimelinePane(moments: model.moments, selection: $model.selectedMoment)
                 .frame(width: 380)
@@ -32,29 +75,6 @@ struct GalleryView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background { BackdropView(backdrop: model.backdrop).ignoresSafeArea() }
         }
-        .toolbar {
-            ToolbarItem(placement: .navigation) { FishMenu(state: $model.fish, palette: palette) }
-            ToolbarItemGroup(placement: .primaryAction) {
-                Picker("Backdrop", selection: $model.backdrop) {
-                    ForEach(Backdrop.allCases) { Text($0.title).tag($0) }
-                }
-                Picker("Appearance", selection: $model.scheme) {
-                    Text("Light").tag(ColorScheme.light)
-                    Text("Dark").tag(ColorScheme.dark)
-                }
-                .pickerStyle(.segmented)
-                Toggle("Reduce transparency", systemImage: "circle.lefthalf.filled", isOn: $model.solid)
-                Button("Replay appshot HUD", systemImage: "arrow.counterclockwise") {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { model.replayHUD() }
-                }
-            }
-        }
-        .searchable(text: $model.query, placement: .toolbar, prompt: "Search your work")
-        .toolbarBackgroundVisibility(model.solid ? .visible : .automatic, for: .windowToolbar)
-        .environment(\.forcesSolid, model.solid)
-        .preferredColorScheme(model.scheme)
-        .tint(palette.control.color)
-        .frame(minWidth: Snapshot.size.width, minHeight: 640)
     }
 }
 

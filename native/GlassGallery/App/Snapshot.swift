@@ -2,7 +2,7 @@ import AppKit
 import CaptureSpike
 import SwiftUI
 
-/// FATFISH_GALLERY_SNAPSHOT=<dir>: every scene of the gallery as a PNG, then quit.
+/// FATFISH_GALLERY_SNAPSHOT=<dir>: every scene of the gallery as a PNG, and the orb plates in <dir>/orb, then quit.
 ///
 /// `window-server` is the whole window as the window server composites it, native toolbar included:
 /// a still of this process's own window through ScreenCaptureKit, which needs no Screen Recording
@@ -69,6 +69,21 @@ enum Snapshot {
                 let file = directory.appendingPathComponent("\(scene.name).png")
                 try png.write(to: file)
                 print("\(file.lastPathComponent) \(image.width)x\(image.height) \(method.rawValue)")
+            }
+            // The orb plates are larger than the window, so ImageRenderer draws them on their own.
+            let plates = directory.appendingPathComponent("orb")
+            try FileManager.default.createDirectory(at: plates, withIntermediateDirectories: true)
+            for plate in OrbPlate.allCases {
+                for scheme in [ColorScheme.dark, .light] {
+                    let renderer = ImageRenderer(content: plate.view(scheme))
+                    renderer.scale = 2
+                    guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+                        print("orb/\(plate.file(scheme)): nothing rendered")
+                        return 1
+                    }
+                    try png.write(to: plates.appendingPathComponent(plate.file(scheme)))
+                    print("orb/\(plate.file(scheme)) \(image.width)x\(image.height) \(Method.imageRenderer.rawValue)")
+                }
             }
             return 0
         } catch {

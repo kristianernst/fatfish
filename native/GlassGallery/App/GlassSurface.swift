@@ -27,6 +27,13 @@ extension Font {
     static let pane = Font.system(size: 15)
     static let page = Font.system(size: 20, weight: .semibold)
     static let mono = Font.system(size: 12, design: .monospaced)
+
+    /// The orb's surfaces are set tighter, Linear-style: 12 pt body, 12.5 pt titles, 10.5–11 pt quiet words.
+    static let orbBody = Font.system(size: 12)
+    static let orbTitle = Font.system(size: 12.5, weight: .semibold)
+    static let orbMeta = Font.system(size: 10.5)
+    static let orbAction = Font.system(size: 11, weight: .medium)
+    static let orbIcon = Font.system(size: 12.5)
 }
 
 private struct GlassCapsule: ViewModifier {

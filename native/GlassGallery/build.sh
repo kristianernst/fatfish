@@ -3,6 +3,7 @@
 # signs it ad-hoc, then it is re-signed with a "fatfish" code-signing certificate from the login
 # keychain when there is one, as scripts/build-app.sh does, so macOS can keep a permission across
 # rebuilds (SPIKE.md). FATFISH_GALLERY_IDENTITY=- keeps the ad-hoc signature.
+# App/OrbShaders.metal needs Xcode's Metal toolchain: xcodebuild -downloadComponent MetalToolchain.
 # Usage: sh native/GlassGallery/build.sh   (app at native/GlassGallery/build/GlassGallery.app)
 set -eu
 cd "$(dirname "$0")"

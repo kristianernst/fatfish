@@ -4,6 +4,14 @@ import SwiftUI
 /// What the gallery is showing. Every value starts from `SyntheticGalleryData`.
 @Observable
 final class GalleryModel {
+    enum Mode: String, CaseIterable, Identifiable {
+        case gallery = "Gallery"
+        case orbStudio = "Orb Studio"
+
+        var id: Self { self }
+    }
+
+    var mode = Mode.gallery
     var backdrop = Backdrop.whiteDocument
     var scheme = ColorScheme.dark
     var solid = false
@@ -15,6 +23,10 @@ final class GalleryModel {
     var brief = SyntheticGalleryData.brief
     var briefApps = Set(SyntheticGalleryData.briefApps)
     var masksSecrets = false
+
+    var orbDirection = OrbDirection.recommended
+    var orbPhase = OrbPhase.listening
+    var orbSurface = OrbSurface.capsule
 
     /// Newest first, narrowed by the search field.
     var moments: [Moment] { SyntheticGalleryData.moments.reversed().filter { $0.matches(query) } }
