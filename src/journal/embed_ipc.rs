@@ -18,12 +18,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::hybrid::{DIM, Encoder, MODEL_ID};
 
 pub const DEFAULT_IDLE_SECS: u64 = 90;
 pub const MAX_BATCH: usize = 16;
-const MAX_ITEM_BYTES: usize = 32 * 1024;
+const MAX_ITEM_BYTES: usize = 512 * 1024;
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const MAGIC: [u8; 4] = *b"FFE1";
 const KIND_DOCUMENT: u8 = 0;
 const KIND_QUERY: u8 = 1;
@@ -62,28 +65,31 @@ fn base_from_model_dir(model_dir: &Path) -> Option<PathBuf> {
     model_dir.parent()?.parent().map(Path::to_path_buf)
 }
 
-/// Ensures `dir` exists as a real directory (not a symlink), owned by our euid,
-/// with mode `0700` (no group/other bits).
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err("embed_ipc_dir_invalid".into());
-            }
-            // SAFETY: geteuid has no preconditions.
-            let uid = unsafe { libc::geteuid() };
-            if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
-                return Err("embed_ipc_dir_permissions".into());
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|_| "embed_ipc_dir_create_failed".to_owned()),
-        Err(_) => Err("embed_ipc_dir_invalid".into()),
+/// Read-only verification that `dir` is a real directory (not a symlink),
+/// owned by our euid, with mode `0700` (no group/other bits).
+fn check_private_dir(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|_| "embed_ipc_dir_invalid")?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("embed_ipc_dir_invalid".into());
     }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+        return Err("embed_ipc_dir_permissions".into());
+    }
+    Ok(())
+}
+
+/// Ensures `dir` exists as a real `0700` directory owned by our euid.
+/// Uses non-recursive create and ALWAYS re-stats via `symlink_metadata` afterward
+/// so a `/tmp` symlink or pre-existing squatting dir can never bypass verification.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err("embed_ipc_dir_create_failed".into()),
+    }
+    check_private_dir(dir)
 }
 
 fn verify_socket_file(sock: &Path) -> Result<(), String> {
@@ -180,6 +186,7 @@ fn acquire_worker_lock(run_dir: &Path, sock_name: &str) -> Result<File, String> 
 /// Serves batched `[1..=16]` document/query requests until `idle_ttl` elapses
 /// with no traffic. When `hard_exit` is true (CLI worker), unlinks the socket
 /// and calls `_exit(0)` so 100% of ONNX Runtime RSS returns to the OS.
+#[cfg(test)]
 pub fn serve(
     run_dir: &Path,
     sock_path: &Path,
@@ -192,8 +199,17 @@ pub fn serve(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("embed_ipc_socket_invalid")?;
-    let _lock = acquire_worker_lock(run_dir, sock_name)?;
+    let lock = acquire_worker_lock(run_dir, sock_name)?;
+    serve_with_lock(sock_path, lock, encoder, idle_ttl, hard_exit)
+}
 
+fn serve_with_lock(
+    sock_path: &Path,
+    _lock: File,
+    encoder: Arc<dyn Encoder>,
+    idle_ttl: Duration,
+    hard_exit: bool,
+) -> Result<(), String> {
     // Under the exclusive worker lock, any existing socket file is stale.
     if let Ok(meta) = fs::symlink_metadata(sock_path) {
         if meta.file_type().is_symlink() {
@@ -259,16 +275,45 @@ pub fn serve(
     Ok(())
 }
 
+fn read_exact_deadline(
+    stream: &mut UnixStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !buf.is_empty() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("embed_ipc_timeout".into());
+        };
+        if remaining.is_zero() {
+            return Err("embed_ipc_timeout".into());
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| "embed_ipc_timeout_failed")?;
+        match stream.read(buf) {
+            Ok(0) => return Err("embed_ipc_eof".into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("embed_ipc_read_failed".into()),
+        }
+    }
+    Ok(())
+}
+
 fn handle_connection(mut stream: UnixStream, encoder: &dyn Encoder) -> Result<(), String> {
-    let timeout = Some(Duration::from_secs(10));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-    let _ = stream.set_nonblocking(false);
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    stream
+        .set_nonblocking(false)
+        .map_err(|_| "embed_ipc_nonblock_failed")?;
+    stream
+        .set_read_timeout(Some(REQUEST_DEADLINE))
+        .map_err(|_| "embed_ipc_timeout_failed")?;
+    stream
+        .set_write_timeout(Some(REQUEST_DEADLINE))
+        .map_err(|_| "embed_ipc_timeout_failed")?;
 
     let mut hdr = [0u8; 6];
-    stream
-        .read_exact(&mut hdr)
-        .map_err(|_| "embed_ipc_read_header")?;
+    read_exact_deadline(&mut stream, &mut hdr, deadline).map_err(|_| "embed_ipc_read_header")?;
     if hdr[..4] != MAGIC {
         let _ = write_error(&mut stream);
         return Err("embed_ipc_bad_magic".into());
@@ -287,26 +332,26 @@ fn handle_connection(mut stream: UnixStream, encoder: &dyn Encoder) -> Result<()
         return Err("embed_ipc_bad_request".into());
     }
 
-    let mut texts = Vec::with_capacity(count);
+    let mut texts: Vec<Zeroizing<String>> = Vec::with_capacity(count);
+    let mut total_bytes = 0usize;
     for _ in 0..count {
         let mut len_buf = [0u8; 4];
-        stream
-            .read_exact(&mut len_buf)
+        read_exact_deadline(&mut stream, &mut len_buf, deadline)
             .map_err(|_| "embed_ipc_read_len")?;
         let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_ITEM_BYTES {
+        total_bytes = total_bytes.saturating_add(len);
+        if len == 0 || len > MAX_ITEM_BYTES || total_bytes > MAX_BATCH_BYTES {
             let _ = write_error(&mut stream);
             return Err("embed_ipc_item_size".into());
         }
-        let mut buf = vec![0u8; len];
-        stream
-            .read_exact(&mut buf)
-            .map_err(|_| "embed_ipc_read_body")?;
-        let text = String::from_utf8(buf).map_err(|_| "embed_ipc_utf8")?;
+        let mut buf = Zeroizing::new(vec![0u8; len]);
+        read_exact_deadline(&mut stream, &mut buf, deadline).map_err(|_| "embed_ipc_read_body")?;
+        let raw = std::mem::take(&mut *buf);
+        let text = Zeroizing::new(String::from_utf8(raw).map_err(|_| "embed_ipc_utf8")?);
         texts.push(text);
     }
 
-    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
     let encoded = match kind {
         KIND_DOCUMENT => encoder.embed_documents(&refs),
         KIND_QUERY => refs
@@ -352,7 +397,7 @@ pub struct Client {
 impl Client {
     pub fn connect(sock_path: PathBuf) -> Result<Self, String> {
         let parent = sock_path.parent().ok_or("embed_ipc_socket_invalid")?;
-        ensure_private_dir(parent)?;
+        check_private_dir(parent)?;
         verify_socket_file(&sock_path)?;
         let client = Self {
             sock_path,
@@ -380,6 +425,8 @@ impl Client {
     }
 
     fn open_stream(&self) -> Result<UnixStream, String> {
+        let parent = self.sock_path.parent().ok_or("embed_ipc_socket_invalid")?;
+        check_private_dir(parent)?;
         verify_socket_file(&self.sock_path)?;
         let stream =
             UnixStream::connect(&self.sock_path).map_err(|_| "embed_ipc_connect_failed")?;
@@ -387,8 +434,12 @@ impl Client {
             return Err("embed_ipc_peer_uid_mismatch".into());
         }
         let timeout = Some(Duration::from_secs(30));
-        let _ = stream.set_read_timeout(timeout);
-        let _ = stream.set_write_timeout(timeout);
+        stream
+            .set_read_timeout(timeout)
+            .map_err(|_| "embed_ipc_timeout_failed")?;
+        stream
+            .set_write_timeout(timeout)
+            .map_err(|_| "embed_ipc_timeout_failed")?;
         Ok(stream)
     }
 
@@ -399,13 +450,16 @@ impl Client {
         let mut results = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(MAX_BATCH) {
             let mut stream = self.open_stream()?;
-            let mut buf = Vec::new();
+            let mut buf = Zeroizing::new(Vec::new());
             buf.extend_from_slice(&MAGIC);
             buf.push(kind);
             buf.push(chunk.len() as u8);
+            let mut total_bytes = 0usize;
             for &text in chunk {
                 let bytes = text.as_bytes();
-                if bytes.is_empty() || bytes.len() > MAX_ITEM_BYTES {
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if bytes.is_empty() || bytes.len() > MAX_ITEM_BYTES || total_bytes > MAX_BATCH_BYTES
+                {
                     return Err("embed_ipc_item_size".into());
                 }
                 buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -473,13 +527,22 @@ pub fn try_connect_for_model(model_dir: &Path) -> Option<Client> {
 pub fn run_worker(base_dir: &Path, idle_secs: u64) -> Result<(), String> {
     #[cfg(feature = "embed-ort")]
     {
-        let model_dir = base_dir.join("models").join("embeddinggemma-2");
-        super::hybrid::verify_model_pins(&model_dir)?;
-        let gemma = super::hybrid::load_gemma(&model_dir)?;
+        // Enforce owner-only umask before creating directories, lockfiles, or the Unix socket.
+        // SAFETY: dedicated worker process; umask has no preconditions.
+        unsafe { libc::umask(0o077) };
         let (run_dir, sock_path) = socket_paths(base_dir)?;
-        serve(
-            &run_dir,
+        ensure_private_dir(&run_dir)?;
+        let sock_name = sock_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("embed_ipc_socket_invalid")?;
+        // Acquire exclusive worker lock BEFORE hashing 346 MB of model files or allocating ORT RSS.
+        let lock = acquire_worker_lock(&run_dir, sock_name)?;
+        let model_dir = base_dir.join("models").join("embeddinggemma-2");
+        let gemma = super::hybrid::load_gemma(&model_dir)?;
+        serve_with_lock(
             &sock_path,
+            lock,
             Arc::new(gemma),
             Duration::from_secs(idle_secs),
             true,
@@ -657,5 +720,43 @@ mod tests {
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(0));
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_planted_symlink_and_handles_64k_item() {
+        let tmp = temp_dir("symlink");
+        let victim = tmp.0.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o777)).unwrap();
+        let link = tmp.0.join("run");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+
+        let run_dir = tmp.0.join("real-run");
+        let sock_path = run_dir.join("embed.sock");
+        let srv_dir = run_dir.clone();
+        let srv_sock = sock_path.clone();
+        let handle = thread::spawn(move || {
+            serve(
+                &srv_dir,
+                &srv_sock,
+                Arc::new(FakeEncoder),
+                Duration::from_millis(350),
+                false,
+            )
+            .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let Ok(c) = Client::connect(sock_path.clone()) {
+                break c;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        };
+        let big = "a".repeat(64 * 1024);
+        let vec = client.embed_document(&big).unwrap();
+        assert_eq!(vec, FakeEncoder.embed_document(&big).unwrap());
+        handle.join().unwrap();
     }
 }

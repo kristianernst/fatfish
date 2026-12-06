@@ -72,7 +72,7 @@ int socket(int domain, int type, int protocol) {
 }
 
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {
-  int family = addr ? addr->sa_family : -1;
+  int family = (addr && len >= (socklen_t)sizeof(addr->sa_family)) ? addr->sa_family : -1;
   if (family == AF_UNIX) {
     note("unix_connect family=%d", family);
   } else {

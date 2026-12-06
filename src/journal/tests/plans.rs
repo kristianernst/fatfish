@@ -130,6 +130,10 @@ fn assert_context_plan(journal: &Journal, since: &str, feeders: &str) {
 /// FTS matches drive; r (covering index) and o (keyed on observation_id) follow in that order
 /// with zero observation_expiry join; the feeder filter's json_each subquery is the only other loop.
 fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
+    assert!(
+        !sql.contains("json_extract"),
+        "Format 6 query must not call json_extract: {sql}"
+    );
     let plan = joins(journal, sql, params);
     let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
     assert_eq!(aliases, ["f", "r", "o"], "{plan:?}");

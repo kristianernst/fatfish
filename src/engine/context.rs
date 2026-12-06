@@ -27,6 +27,7 @@ const NEAR_DUP_BIGRAM_JACCARD: f64 = 0.72;
 pub(super) struct Item<'a> {
     pub feeder: Feeder,
     pub reference: Option<&'a str>,
+    pub locator: Option<&'a str>,
     pub id: &'a str,
     pub text: &'a str,
 }
@@ -71,18 +72,23 @@ pub(super) fn pack(
     out.join("\n") + "\n"
 }
 
-/// Drops superseded note revisions: if a note ref `<base>-<n>` (`n >= 2`) is present,
-/// `<base>` and any `<base>-<m>` with `m < n` are superseded and omitted.
+/// Drops superseded note revisions within the same `(locator, base)` group:
+/// only fires when `<base>` (`rev == 1`) is also present alongside `<base>-<n>` (`n >= 2`),
+/// so numbered series like `fat-5`/`fat-26`, `pr-2`/`pr-10`, `2026-12-12`/`2026-12-15`,
+/// and cross-repository notes are never falsely dropped.
 fn drop_superseded_notes<'a>(items: &'a [Item<'a>]) -> Vec<&'a Item<'a>> {
-    let mut max_rev: HashMap<&'a str, u32> = HashMap::new();
+    let mut groups: HashMap<(Option<&'a str>, &'a str), (bool, u32)> = HashMap::new();
     for item in items {
         if item.feeder == Feeder::Note
             && let Some(r) = item.reference
         {
             let (base, rev) = split_revision(r);
-            let entry = max_rev.entry(base).or_insert(0);
-            if rev > *entry {
-                *entry = rev;
+            let entry = groups.entry((item.locator, base)).or_insert((false, 0));
+            if rev == 1 {
+                entry.0 = true;
+            }
+            if rev > entry.1 {
+                entry.1 = rev;
             }
         }
     }
@@ -93,7 +99,8 @@ fn drop_superseded_notes<'a>(items: &'a [Item<'a>]) -> Vec<&'a Item<'a>> {
                 && let Some(r) = item.reference
             {
                 let (base, rev) = split_revision(r);
-                if let Some(&latest) = max_rev.get(base)
+                if let Some(&(has_base, latest)) = groups.get(&(item.locator, base))
+                    && has_base
                     && latest >= 2
                     && rev < latest
                 {
@@ -376,6 +383,9 @@ fn pack_submodular(
                 continue;
             }
             let gain = marginal_gain(i, &max_cov);
+            if gain <= 0.0 {
+                continue;
+            }
             if best_rem.is_none_or(|(_, g)| gain > g + 1e-6) {
                 best_rem = Some((i, gain));
             }
@@ -396,42 +406,85 @@ fn pack_submodular(
     bullets
 }
 
-fn fnv1a_lower(tag: u8, a: &[u8], b: Option<&[u8]>) -> u64 {
+fn fnv1a_chars(tag: u8, a: &str, b: Option<&str>) -> u64 {
+    fn feed(hash: &mut u64, s: &str) {
+        for ch in s.chars() {
+            for low in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                for &byte in low.encode_utf8(&mut buf).as_bytes() {
+                    *hash ^= u64::from(byte);
+                    *hash = hash.wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+    }
     let mut hash: u64 = 0xcbf29ce484222325;
     hash ^= u64::from(tag);
     hash = hash.wrapping_mul(0x100000001b3);
-    for &byte in a {
-        hash ^= u64::from(byte.to_ascii_lowercase());
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    feed(&mut hash, a);
     if let Some(second) = b {
         hash ^= 0xff;
         hash = hash.wrapping_mul(0x100000001b3);
-        for &byte in second {
-            hash ^= u64::from(byte.to_ascii_lowercase());
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+        feed(&mut hash, second);
     }
     hash
 }
 
+fn fnv1a_char_pair(tag: u8, c1: char, c2: char) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    hash ^= u64::from(tag);
+    hash = hash.wrapping_mul(0x100000001b3);
+    for ch in [c1, c2] {
+        for low in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            for &byte in low.encode_utf8(&mut buf).as_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        hash ^= 0xfe;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Emits non-ASCII character bigrams inside script runs (e.g. CJK without spaces) so distinct
+/// non-Latin notes never collapse to an empty or ASCII-only feature set.
+fn push_non_ascii_char_bigrams(word: &str, out: &mut Vec<u64>) {
+    if word.is_ascii() {
+        return;
+    }
+    let mut prev: Option<char> = None;
+    for ch in word.chars() {
+        if !ch.is_ascii() && ch.is_alphanumeric() {
+            if let Some(p) = prev {
+                out.push(fnv1a_char_pair(b'c', p, ch));
+            }
+            prev = Some(ch);
+        } else {
+            prev = None;
+        }
+    }
+}
+
 fn bigram_hashes(text: &str) -> Vec<u64> {
     let mut words = text
-        .as_bytes()
-        .split(|b| !b.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty());
     let mut hashes = Vec::new();
     let Some(mut prev) = words.next() else {
         return hashes;
     };
+    push_non_ascii_char_bigrams(prev, &mut hashes);
     let mut saw_pair = false;
     for next in words {
-        hashes.push(fnv1a_lower(b'b', prev, Some(next)));
+        hashes.push(fnv1a_chars(b'b', prev, Some(next)));
+        push_non_ascii_char_bigrams(next, &mut hashes);
         prev = next;
         saw_pair = true;
     }
-    if !saw_pair {
-        hashes.push(fnv1a_lower(b'u', prev, None));
+    if !saw_pair && hashes.is_empty() {
+        hashes.push(fnv1a_chars(b'u', prev, None));
     }
     hashes.sort_unstable();
     hashes.dedup();
@@ -440,15 +493,15 @@ fn bigram_hashes(text: &str) -> Vec<u64> {
 
 fn feature_hashes_into(text: &str, out: &mut Vec<u64>) {
     out.clear();
-    let mut prev: Option<&[u8]> = None;
+    let mut prev: Option<&str> = None;
     for w in text
-        .as_bytes()
-        .split(|b| !b.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
     {
-        out.push(fnv1a_lower(b'u', w, None));
+        out.push(fnv1a_chars(b'u', w, None));
+        push_non_ascii_char_bigrams(w, out);
         if let Some(p) = prev {
-            out.push(fnv1a_lower(b'b', p, Some(w)));
+            out.push(fnv1a_chars(b'b', p, Some(w)));
         }
         prev = Some(w);
     }
@@ -637,6 +690,7 @@ mod tests {
         let item = Item {
             feeder: Feeder::Note,
             reference: Some(&long),
+            locator: None,
             id: "id",
             text: "",
         };
@@ -656,6 +710,7 @@ mod tests {
         let items = [&a, &b].map(|text| Item {
             feeder: Feeder::Note,
             reference: Some("r"),
+            locator: None,
             id: "id",
             text,
         });
@@ -701,6 +756,7 @@ mod tests {
                     Feeder::Note
                 },
                 reference: (i % 3 == 0).then_some("ref-that-is-much-longer-than-24-bytes"),
+                locator: None,
                 id,
                 text,
             })
@@ -749,6 +805,7 @@ mod tests {
             .map(|(i, (text, id))| Item {
                 feeder: if i < 60 { Feeder::Window } else { Feeder::Note },
                 reference: None,
+                locator: None,
                 id,
                 text,
             })
@@ -792,6 +849,7 @@ mod tests {
             .map(|text| Item {
                 feeder: Feeder::Note,
                 reference: None,
+                locator: None,
                 id: "0000000-id",
                 text,
             })
@@ -847,6 +905,7 @@ mod tests {
                     28 => "cal-tz",
                     _ => "rsync-snap",
                 }),
+                locator: None,
                 id,
                 text,
             })
@@ -884,33 +943,98 @@ mod tests {
             Item {
                 feeder: Feeder::Note,
                 reference: Some("auth-clock"),
+                locator: Some("fatfish"),
                 id: "00000001",
                 text: "Initial idea: try a 50ms sleep in auth refresh test.",
             },
             Item {
                 feeder: Feeder::Note,
                 reference: Some("auth-clock-2"),
+                locator: Some("fatfish"),
                 id: "00000002",
                 text: "Swapped sleep for ManualClock; still investigating 401 retry.",
             },
             Item {
                 feeder: Feeder::Note,
                 reference: Some("auth-clock-3"),
+                locator: Some("fatfish"),
                 id: "00000003",
                 text: "Auth refresh test green 200/200 with ManualClock and single 401 retry.",
             },
             Item {
                 feeder: Feeder::Note,
-                reference: Some("unrelated-note"),
+                reference: Some("auth-clock-4"),
+                locator: Some("other-repo"),
                 id: "00000004",
-                text: "Unrelated note stays untouched.",
+                text: "Different repository note must not supersede fatfish note.",
+            },
+            Item {
+                feeder: Feeder::Note,
+                reference: Some("fat-5"),
+                locator: Some("fatfish"),
+                id: "00000005",
+                text: "Ticket fat-5 stays because there is no base fat note.",
+            },
+            Item {
+                feeder: Feeder::Note,
+                reference: Some("fat-26"),
+                locator: Some("fatfish"),
+                id: "00000006",
+                text: "Ticket fat-26 stays alongside fat-5.",
+            },
+            Item {
+                feeder: Feeder::Note,
+                reference: Some("2026-12-12"),
+                locator: Some("fatfish"),
+                id: "00000007",
+                text: "Date note 2026-12-12 stays.",
+            },
+            Item {
+                feeder: Feeder::Note,
+                reference: Some("2026-12-15"),
+                locator: Some("fatfish"),
+                id: "00000008",
+                text: "Date note 2026-12-15 stays.",
             },
         ];
         let out = pack(&["auth"], None, &items, false, false, 800);
         assert!(!out.contains("[note auth-clock]"), "{out}");
         assert!(!out.contains("[note auth-clock-2]"), "{out}");
         assert!(out.contains("[note auth-clock-3]"), "{out}");
-        assert!(out.contains("[note unrelated-note]"), "{out}");
+        assert!(out.contains("[note auth-clock-4]"), "{out}");
+        assert!(out.contains("[note fat-5]"), "{out}");
+        assert!(out.contains("[note fat-26]"), "{out}");
+        assert!(out.contains("[note 2026-12-12]"), "{out}");
+        assert!(out.contains("[note 2026-12-15]"), "{out}");
+    }
+
+    #[test]
+    fn unicode_non_latin_notes_do_not_collapse_in_submodular_packing() {
+        let notes = [
+            "Note: データベース接続エラーを修正しました",
+            "Note: フロントエンド画面のレイアウト調整",
+            "Note: 認証トークン更新処理のリトライ実装",
+            "Note: 検索インデックスのメモリ最適化完了",
+            "Note: バックアップ暗号化鍵のローテーション検証",
+            "Note: 通知バッジのアニメーション速度改善",
+        ];
+        let items: Vec<Item<'_>> = notes
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Item {
+                feeder: if i == 0 { Feeder::Window } else { Feeder::Note },
+                reference: None,
+                locator: None,
+                id: "00000000",
+                text,
+            })
+            .collect();
+        let out = pack(&[], Some("1d"), &items, false, false, 800);
+        let bullet_count = out.lines().filter(|l| l.starts_with("- [")).count();
+        assert_eq!(
+            bullet_count, 6,
+            "all 6 distinct CJK notes must survive:\n{out}"
+        );
     }
 
     #[test]
@@ -938,6 +1062,7 @@ mod tests {
             .map(|(i, (text, id))| Item {
                 feeder: if i < 60 { Feeder::Window } else { Feeder::Note },
                 reference: None,
+                locator: None,
                 id,
                 text,
             })

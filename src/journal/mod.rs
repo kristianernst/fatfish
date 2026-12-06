@@ -1296,9 +1296,7 @@ fn migrate_6(db: &Connection) -> Result<(), String> {
         #[cfg(test)]
         tests::rekey::crash_point("mid_embed");
         execute_script(db, MIGRATE_6_SWAP).map_err(|_| "journal_migration_failed".to_owned())
-    })?;
-    reclaim_freelist(db)?;
-    Ok(())
+    })
 }
 
 fn reclaim_freelist(db: &Connection) -> Result<(), String> {

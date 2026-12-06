@@ -876,15 +876,18 @@ fn compare_i8_vs_f32(
             let mut copy = scores.to_vec();
             copy.sort_by(|a, b| a.total_cmp(b));
             let med = copy[copy.len() / 2];
+            let q3 = copy[(copy.len() * 3) / 4];
             let mut devs: Vec<f32> = copy.iter().map(|&x| (x - med).abs()).collect();
             devs.sort_by(|a, b| a.total_cmp(b));
-            let scale = (1.4826 * devs[devs.len() / 2]).max(1e-3);
+            let mad = 1.4826 * devs[devs.len() / 2];
+            let sigma_upper = (q3 - med) / 0.674_489_75;
+            let scale = mad.max(sigma_upper).max(0.04);
             let max_s = *copy.last().unwrap_or(&0.0);
             let z_max = f64::from(max_s - med) / f64::from(scale);
             if z_max < z_top {
                 return Vec::new();
             }
-            let cut = (med + (relative_z_cut(z_top, z_max) as f32) * scale).max(0.20);
+            let cut = (med + (relative_z_cut(z_top, z_max) as f32) * scale).max(0.15);
             let mut hits: Vec<(usize, f32)> = scores
                 .iter()
                 .copied()

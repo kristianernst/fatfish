@@ -63,11 +63,12 @@ pub const VEC_I8_BYTES: usize = 4 + DIM;
 const VEC_F32_BYTES: usize = DIM * 4;
 /// Smooth RRF smoothing parameter (no rank-0/1-2 cliff bonuses).
 const RRF_K: f64 = 60.0;
-/// Bounded exponential recency tie-breaker (half-life 7 days, evergreen-safe).
-const RECENCY_WEIGHT: f64 = 0.0015;
+/// Bounded exponential recency tie-breaker (`< rrf(0) - rrf(1)`, half-life 7 days, evergreen-safe).
+const RECENCY_WEIGHT: f64 = 0.0002;
 const RECENCY_HALF_LIFE_DAYS: f64 = 7.0;
-/// Small-corpus raw cosine fallback threshold when `n_eff < CALIBRATION_MIN_N`.
-const SMALL_CORPUS_MIN_COSINE: f32 = 0.35;
+/// Small-corpus raw cosine fallback threshold when `n_eff < CALIBRATION_MIN_N`
+/// (high enough to sit well above Gemma 300M's ~0.72 anisotropic cone).
+const SMALL_CORPUS_MIN_COSINE: f32 = 0.85;
 /// Minimum distinct workspace vectors before corpus-cone centering + EV gate activate.
 const CALIBRATION_MIN_N: usize = 8;
 /// Extreme-value top-1 false-positive budget (`no-answer clean_rate >= 0.96`).
@@ -132,12 +133,13 @@ impl QuantizedVec {
         if max_abs == 0.0 {
             return Ok(Self { scale: 0.0, q });
         }
-        let inv = 127.0 / max_abs;
+        let inv = 127.0_f64 / f64::from(max_abs);
         let mut norm_sq = 0.0f64;
         let mut q_norm_sq = 0i64;
         for (dst, &v) in q.iter_mut().zip(vec.iter()) {
-            norm_sq += f64::from(v) * f64::from(v);
-            let qi = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            let vf = f64::from(v);
+            norm_sq += vf * vf;
+            let qi = (vf * inv).round().clamp(-127.0, 127.0) as i8;
             *dst = qi;
             q_norm_sq += i64::from(qi) * i64::from(qi);
         }
@@ -272,7 +274,12 @@ fn recency_bonus(now_ns: i128, wall_utc: &str) -> f64 {
 /// `sqrt(2 ln(N_eff / alpha) - ln(4 pi ln(N_eff / alpha)))`.
 pub fn extreme_value_z_top(n_eff: usize, alpha: f64) -> f64 {
     let n = n_eff.max(CALIBRATION_MIN_N) as f64;
-    let l = (n / alpha).ln();
+    let a = if alpha.is_finite() {
+        alpha.clamp(1e-12, 0.5)
+    } else {
+        EV_ALPHA
+    };
+    let l = (n / a).ln();
     let inner = (2.0 * l - (4.0 * std::f64::consts::PI * l).ln()).max(1.0);
     inner.sqrt()
 }
@@ -574,7 +581,7 @@ impl Journal {
         Ok(!rows.is_empty())
     }
 
-    fn missing_batch(&self, model_id: &str) -> Result<Vec<(String, String)>, String> {
+    fn missing_batch(&self, model_id: &str) -> Result<Vec<(String, Zeroizing<String>)>, String> {
         let now = canonical(&self.now())?;
         let rows = self.db.query(
             MISSING_SQL,
@@ -584,14 +591,14 @@ impl Journal {
                 Param::Integer(BATCH),
             ],
         )?;
-        let mut batch = Vec::new();
+        let mut batch: Vec<(String, Zeroizing<String>)> = Vec::new();
         for row in rows {
             let Cell::Blob(data) = &row[1] else {
                 continue;
             };
             batch.push((
                 text(&row[0])?.to_owned(),
-                schema::text_body(data)?.to_string(),
+                Zeroizing::new(schema::text_body(data)?.to_string()),
             ));
         }
         Ok(batch)
@@ -641,11 +648,13 @@ impl Journal {
         if query.len() != DIM {
             return Ok(None);
         }
-        let vectors = self.rank_vectors(&model, &query, workspace.as_str(), filter, &since, cap)?;
+        let pool = cap.max(101);
+        let vectors =
+            self.rank_vectors(&model, &query, workspace.as_str(), filter, &since, pool)?;
         if vectors.is_empty() {
             return Ok(None);
         }
-        let bm25 = self.bm25_ranks(fts, workspace, now, &since, &feeders)?;
+        let bm25 = self.bm25_ranks(fts, workspace, now, &since, &feeders, pool)?;
         let now_ns = schema::wall_ns(now).unwrap_or(0);
 
         struct Fused {
@@ -694,6 +703,7 @@ impl Journal {
         now: &str,
         since: &str,
         feeders: &str,
+        pool: usize,
     ) -> Result<Vec<(String, String, i64)>, String> {
         let rows = Zeroizing::new(self.db.query(
             self.search_sql()?,
@@ -703,7 +713,7 @@ impl Journal {
                 Param::Text(now),
                 Param::Text(since),
                 Param::Text(feeders),
-                Param::Integer(100),
+                Param::Integer(pool.min(i64::MAX as usize) as i64),
             ],
         )?);
         let mut ranks = Vec::with_capacity(rows.len());
@@ -775,7 +785,7 @@ impl Journal {
             for row in &cache.rows {
                 let score = row.centered.dot(&q_ctr);
                 all_scores.push(score);
-                if score > max_score {
+                if matches_filter(row) && score > max_score {
                     max_score = score;
                 }
                 if prev_payload != Some(row.payload_id.as_str()) {

@@ -518,10 +518,17 @@ impl Snapshot {
         let (predicate, values) = forget_predicate(scope)?;
         let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         params.push(Param::Text(&now));
-        let sql = format!(
-            "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
-            params.len()
-        );
+        let sql = if format_version_of(&self.db)? >= 6 {
+            format!(
+                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND expires_at_utc>?{}",
+                params.len()
+            )
+        } else {
+            format!(
+                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
+                params.len()
+            )
+        };
         let rows = self.db.query(&sql, &params)?;
         let at = |cell: &Cell| match cell {
             Cell::Text(at) => Some(at.clone()),

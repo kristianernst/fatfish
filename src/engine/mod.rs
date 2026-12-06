@@ -665,16 +665,7 @@ pub trait Reads {
         let journal = self.journal();
         let terms = (!words.is_empty()).then_some(terms);
         let (records, more) = journal.context(&agents(), terms, &filter)?;
-        let fields: Vec<_> = records.iter().filter_map(fields).collect();
-        let items: Vec<_> = fields
-            .iter()
-            .map(|(feeder, reference, id, text)| context::Item {
-                feeder: *feeder,
-                reference: reference.as_deref(),
-                id,
-                text,
-            })
-            .collect();
+        let items: Vec<_> = records.iter().filter_map(fields).collect();
         let empty =
             items.is_empty() && journal.recent(&agents(), &Filter::default(), 1)?.is_empty();
         Ok(context::pack(
@@ -1012,12 +1003,19 @@ fn second(at: &str) -> Option<String> {
 }
 
 /// A record's feeder, ref, id and text; none when its text has expired.
-fn fields(record: &Record) -> Option<(Feeder, Option<String>, &str, &str)> {
+fn fields(record: &Record) -> Option<context::Item<'_>> {
     let envelope = &record.envelope;
     let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone()).ok()?;
-    let reference = envelope["item"]["ref"].as_str().map(str::to_owned);
+    let reference = envelope["item"]["ref"].as_str();
+    let locator = envelope["item"]["locator"].as_str();
     let id = envelope["observation_id"].as_str()?;
-    Some((feeder, reference, id, record.text.as_ref()?.as_str()))
+    Some(context::Item {
+        feeder,
+        reference,
+        locator,
+        id,
+        text: record.text.as_ref()?.as_str(),
+    })
 }
 
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {

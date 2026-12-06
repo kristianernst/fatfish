@@ -503,6 +503,11 @@ impl Cli {
             ));
         }
         if self.args.has("--worker") {
+            if self.args.has("--backfill") {
+                return Err(Fail::Usage(
+                    "--worker cannot be combined with --backfill. See fatfish embed --help".into(),
+                ));
+            }
             let idle_secs = self
                 .args
                 .number(

@@ -338,7 +338,23 @@ fn real_model_smoke() {
         let vec = encoder.embed_query("alpha").unwrap();
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(vec.len(), 256);
-        eprintln!("real model smoke: dim {} in {ms:.2} ms", vec.len());
+        let single = encoder.embed_document("short alpha").unwrap();
+        let batched = encoder
+            .embed_documents(&[
+                "short alpha",
+                "much longer document spanning many additional tokens so right padding is exercised cleanly",
+            ])
+            .unwrap();
+        let dot: f32 = single
+            .iter()
+            .zip(batched[0].iter())
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!(dot > 0.999, "batched B=2 short doc drifted: dot={dot}");
+        eprintln!(
+            "real model smoke: dim {} in {ms:.2} ms (B=2 parity dot={dot:.6})",
+            vec.len()
+        );
     }
 }
 
@@ -529,8 +545,8 @@ fn recency_tie_breaks_newer_ahead_of_older_without_cliff_bonus() {
     );
     let new_id = commit(&mut j, newer).0;
 
-    // Equal semantic vector on both: smooth RRF + recency tie-break puts newer first.
-    let v = super::super::hybrid::fake_vec("oauth refresh token rotation checklist");
+    // Matching query/doc vector so try_fuse genuinely runs RRF + recency tie-breaker.
+    let v = super::super::hybrid::fake_vec("oauth refresh token");
     let old_p = payload_of(&j, &old_id);
     let new_p = payload_of(&j, &new_id);
     j.insert_if_live(&old_p, MODEL_ID, &v).unwrap();
@@ -539,6 +555,14 @@ fn recency_tie_breaks_newer_ahead_of_older_without_cliff_bonus() {
 
     let found = ids(&j, "oauth refresh token");
     assert_eq!(found, vec![new_id, old_id]);
+
+    // Tiny finite vector quantization must not overflow f32 scale inverse to +inf.
+    let mut tiny = vec![0.0f32; 256];
+    tiny[0] = 1e-37;
+    tiny[1] = 1e-44;
+    let qt = super::super::hybrid::QuantizedVec::quantize(&tiny).unwrap();
+    assert_eq!(qt.q[0], 127);
+    assert_eq!(qt.q[1], 0);
 }
 
 /// H2: Corpus-cone centering + extreme-value z_top gate rejects random unrelated queries
