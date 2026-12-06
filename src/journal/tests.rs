@@ -185,7 +185,7 @@ fn a_journal_under_a_symlinked_parent_creates_opens_and_reopens() {
     assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
     drop(journal);
     let key = fixture.key.as_ref();
-    assert_eq!(stored_format(&fixture.directory, key).as_deref(), Ok("5"));
+    assert_eq!(stored_format(&fixture.directory, key).as_deref(), Ok("6"));
     let path = fixture.directory.join("journal.db");
     assert!(fixture.cipher.open(&path, key, true).is_ok());
 }
@@ -336,6 +336,7 @@ fn submitted(
         retention: RetentionClass::Text,
         metadata,
         payloads,
+        appshot_meta: None,
     }
 }
 
@@ -932,7 +933,7 @@ fn newer_or_interrupted_schema_blocks_without_reinterpretation() {
             &[]
         )
         .unwrap(),
-        Cell::Text("5".into())
+        Cell::Text("6".into())
     );
 }
 

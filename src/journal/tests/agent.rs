@@ -185,11 +185,12 @@ fn sql_format_stamps_match_current_format() {
     // New stores and the last schema step both land on CURRENT_FORMAT.
     let stamp =
         format!("UPDATE schema_meta SET value='{CURRENT_FORMAT}' WHERE key='schema_version';");
-    for sql in [EXTENSION, MIGRATE_5] {
+    for sql in [EXTENSION, MIGRATE_6] {
         assert_eq!(sql.matches("key='schema_version'").count(), 1);
         assert!(sql.contains(&stamp));
     }
     assert!(MIGRATE_4.contains("UPDATE schema_meta SET value='4' WHERE key='schema_version';"));
+    assert!(MIGRATE_5.contains("UPDATE schema_meta SET value='5' WHERE key='schema_version';"));
 }
 
 #[test]
@@ -221,7 +222,7 @@ fn failed_migration_rolls_back_and_unknown_versions_fail_closed() {
     db.execute("DROP TABLE journal_maintenance", &[]).unwrap();
     drop(db);
     let mut stores = vec![(f, "contract-only")];
-    for version in ["1", "6", "02", ""] {
+    for version in ["1", "7", "02", ""] {
         let f = Fixture::new();
         let update = format!("UPDATE schema_meta SET value='{version}' WHERE key='schema_version'");
         f.create().db.execute(&update, &[]).unwrap();
@@ -362,8 +363,10 @@ fn recent_rows(j: &Journal) -> Vec<String> {
         .collect()
 }
 
-/// Drop format 4's column and indexes so the next open is a real 3 -> 4 migration.
+/// Drop format 4/5/6's column and tables so the next open is a real 3 -> 4 -> 5 -> 6 migration.
 fn strip_to_format_3(j: &Journal) {
+    j.db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
+        .unwrap();
     j.db.execute("DROP TABLE embedding", &[]).unwrap();
     j.db.execute("DROP INDEX observations_by_workspace_sequence", &[])
         .unwrap();
@@ -379,14 +382,21 @@ fn strip_to_format_3(j: &Journal) {
 }
 
 #[test]
-fn a_fresh_store_is_format_5() {
+fn a_fresh_store_is_format_6() {
     let j = Fixture::new().create();
-    assert_eq!(scalar(&j, VERSION), Cell::Text("5".into()));
-    assert_eq!(CURRENT_FORMAT, "5");
+    assert_eq!(scalar(&j, VERSION), Cell::Text("6".into()));
+    assert_eq!(CURRENT_FORMAT, "6");
     assert_eq!(
         scalar(
             &j,
             "SELECT count(*) FROM sqlite_master WHERE name='embedding'"
+        ),
+        Cell::Integer(1)
+    );
+    assert_eq!(
+        scalar(
+            &j,
+            "SELECT count(*) FROM sqlite_master WHERE name='appshot_meta'"
         ),
         Cell::Integer(1)
     );
@@ -451,7 +461,7 @@ fn format_3_round_trip_keeps_recent_and_status_and_backfills_locators() {
     drop(j);
 
     let j = f.reopen();
-    assert_eq!(scalar(&j, VERSION), Cell::Text("5".into()));
+    assert_eq!(scalar(&j, VERSION), Cell::Text("6".into()));
     assert_eq!(locator_mismatches(&j.db), 0);
     assert!(has_index(&j.db, "observations_by_workspace_sequence"));
     assert!(has_index(&j.db, "observations_by_source_locator"));
@@ -496,7 +506,7 @@ fn failed_format_4_migration_rolls_back_to_format_3() {
         .unwrap();
     drop(db);
     let j = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false).unwrap();
-    assert_eq!(scalar(&j, VERSION), Cell::Text("5".into()));
+    assert_eq!(scalar(&j, VERSION), Cell::Text("6".into()));
     assert!(has_index(&j.db, "observations_by_workspace_sequence"));
     assert_eq!(locator_mismatches(&j.db), 0);
 }

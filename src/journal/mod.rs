@@ -19,7 +19,8 @@ pub use hybrid::{
     model_installed, runtime_dir, runtime_file, runtime_telemetry_off,
 };
 pub use model::{
-    Acceptance, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload, Record,
+    Acceptance, AppshotMeta, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload,
+    Record, StoredImage,
 };
 pub use probe::exercise;
 pub use read::snippet;
@@ -54,6 +55,8 @@ const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 const PRE_UPGRADE_COPY_DAYS: i64 = 7;
 /// How long text and its observation stay: from the capture time, `expires_at_utc`.
 pub const TEXT_RETENTION_DAYS: i64 = 30;
+/// How long image payloads stay: from the capture time, `expires_at_utc`.
+pub const IMAGE_RETENTION_DAYS: i64 = 7;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
 const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
@@ -86,6 +89,7 @@ const EXTENSION: &str = include_str!("maintenance.sql");
 const MIGRATE_3: &str = include_str!("migrate_3.sql");
 const MIGRATE_4: &str = include_str!("migrate_4.sql");
 const MIGRATE_5: &str = include_str!("migrate_5.sql");
+const MIGRATE_6: &str = include_str!("migrate_6.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
 
 pub struct Journal {
@@ -119,6 +123,11 @@ pub struct Journal {
     #[cfg(test)]
     consent_read_fault_in: std::cell::Cell<u32>,
     embed: RefCell<hybrid::Embed>,
+    /// Optional `<cache>/views` folder whose materialized view files are unlinked on
+    /// `forget`, `expire`, and image-ring eviction.
+    views_dir: Option<PathBuf>,
+    /// Rolling cap on unpinned live image payload bytes (512 MiB default, configurable in tests).
+    image_ring_cap: u64,
 }
 
 impl Journal {
@@ -139,8 +148,20 @@ impl Journal {
         create: bool,
         clock: Box<dyn WallClock>,
     ) -> Result<Self, String> {
+        Self::open_at_with_views(directory, key, create, clock, None)
+    }
+
+    /// Like [`Self::open_at`], wiring `<cache>/views` so `expire`, `forget`, and ring
+    /// eviction atomically unlink materialized view files.
+    pub fn open_at_with_views(
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+        clock: Box<dyn WallClock>,
+        views_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let cipher = VerifiedCipher::linked()?;
-        Self::open_clocked(&cipher, directory, key, create, Some(clock))
+        Self::open_clocked(&cipher, directory, key, create, Some(clock), views_dir)
     }
 
     pub(crate) fn open_with(
@@ -149,7 +170,7 @@ impl Journal {
         key: &[u8],
         create: bool,
     ) -> Result<Self, String> {
-        Self::open_clocked(cipher, directory, key, create, None)
+        Self::open_clocked(cipher, directory, key, create, None, None)
     }
 
     fn open_clocked(
@@ -158,6 +179,7 @@ impl Journal {
         key: &[u8],
         create: bool,
         clock: Option<Box<dyn WallClock>>,
+        views_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
         if key.len() != 32 || !directory.is_absolute() {
             return Err("journal_key_or_path_invalid".into());
@@ -231,7 +253,15 @@ impl Journal {
             owner
         };
         runtime::stored_pause(&db)?;
-        let mut journal = Self::assemble(db, directory, lock, key, owner_principal_id, clock);
+        let mut journal = Self::assemble(
+            db,
+            directory,
+            lock,
+            key,
+            owner_principal_id,
+            clock,
+            views_dir,
+        );
         journal.copy_seen = copy_seen;
         if journal.expire(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
@@ -254,6 +284,15 @@ impl Journal {
         key: &[u8],
         clock: Box<dyn WallClock>,
     ) -> Result<Self, String> {
+        Self::open_read_with_views(directory, key, clock, None)
+    }
+
+    pub fn open_read_with_views(
+        directory: &Path,
+        key: &[u8],
+        clock: Box<dyn WallClock>,
+        views_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let cipher = VerifiedCipher::linked()?;
         let Snapshot {
             mut db,
@@ -267,9 +306,9 @@ impl Journal {
             // The only writer connection a read opens; it closes before the reads start.
             drop(db);
             let path = directory.join("journal.db");
-            let _ = cipher
-                .open(&path, key, false)
-                .and_then(|writer| read::expire_due(&writer, &directory, &now));
+            let _ = cipher.open(&path, key, false).and_then(|writer| {
+                read::expire_due(&writer, &directory, views_dir.as_deref(), &now)
+            });
             db = cipher.open_snapshot(&path, key)?;
         }
         let owner = text(&db.scalar(
@@ -284,6 +323,7 @@ impl Journal {
             key,
             owner,
             Some(clock),
+            views_dir,
         ))
     }
 
@@ -294,6 +334,7 @@ impl Journal {
         key: &[u8],
         owner_principal_id: String,
         clock: Option<Box<dyn WallClock>>,
+        views_dir: Option<PathBuf>,
     ) -> Self {
         Self {
             db,
@@ -322,7 +363,21 @@ impl Journal {
             #[cfg(test)]
             consent_read_fault_in: std::cell::Cell::new(0),
             embed: RefCell::new(hybrid::Embed::default()),
+            views_dir,
+            image_ring_cap: crate::appshot::DEFAULT_IMAGE_RING_BYTES,
         }
+    }
+
+    pub fn set_views_dir(&mut self, views_dir: Option<PathBuf>) {
+        self.views_dir = views_dir;
+    }
+
+    pub fn set_image_ring_cap(&mut self, cap_bytes: u64) {
+        self.image_ring_cap = cap_bytes;
+    }
+
+    pub fn image_ring_cap(&self) -> u64 {
+        self.image_ring_cap
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -662,9 +717,16 @@ impl Journal {
                 Outcome::WriteFailed
             }
         };
+        let has_image = submission
+            .payloads
+            .iter()
+            .any(|p| p.modality == Modality::Image);
         // `submission` owns zeroizing buffers, including failed/dropped modalities.
         drop(submission);
         if !self.batch && matches!(outcome, Outcome::Committed { .. }) {
+            if has_image {
+                let _ = self.evict_image_ring(self.image_ring_cap);
+            }
             self.enqueue_missing();
         }
         Some(outcome)
@@ -798,8 +860,13 @@ fn transaction<T>(db: &Connection, body: impl FnOnce() -> Result<T, String>) -> 
 type Step = fn(&Connection) -> Result<(), String>;
 /// Ordered schema steps: (stored format, step to the next format). Together with
 /// CURRENT_FORMAT this is the only list of formats a build opens.
-const SCHEMA_STEPS: &[(&str, Step)] = &[("2", migrate_3), ("3", migrate_4), ("4", migrate_5)];
-const CURRENT_FORMAT: &str = "5";
+const SCHEMA_STEPS: &[(&str, Step)] = &[
+    ("2", migrate_3),
+    ("3", migrate_4),
+    ("4", migrate_5),
+    ("5", migrate_6),
+];
+const CURRENT_FORMAT: &str = "6";
 
 fn supported_format(version: &Cell) -> bool {
     let at = |format: &str| *version == Cell::Text(format.into());
@@ -1247,6 +1314,11 @@ fn migrate_4(db: &Connection) -> Result<(), String> {
 /// Format 4 -> 5. Same transaction boundary: a failure rolls back to format 4.
 fn migrate_5(db: &Connection) -> Result<(), String> {
     migrate_step(db, MIGRATE_5)
+}
+
+/// Format 5 -> 6. Same transaction boundary: a failure rolls back to format 5.
+fn migrate_6(db: &Connection) -> Result<(), String> {
+    migrate_step(db, MIGRATE_6)
 }
 
 /// One schema step. `foreign_keys` OFF/ON sits outside the transaction because

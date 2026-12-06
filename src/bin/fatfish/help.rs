@@ -76,7 +76,7 @@ pub fn command(name: &str) -> Option<&'static str> {
 }
 
 const CAPTURE: &str = "\
-Usage: fatfish capture [--dry-run] [--json]
+Usage: fatfish capture [--image] [--dry-run] [--json]
 
 Store one window capture. The fatfish app sends the
 front window's accessibility tree on stdin as JSON.
@@ -94,6 +94,8 @@ On a terminal it prints one summary line. Piped or
 with --json, it prints one JSON result, like ingest.
 
 Options
+  --image     Store a redacted paired appshot (needs
+              fatfish source enable window --images)
   --dry-run   Print what would be stored, and store
               nothing
 ";
@@ -435,10 +437,13 @@ Example
 ";
 
 const SHOW: &str = "\
-Usage: fatfish show --id ID [--json]
+Usage: fatfish show --id ID [--image] [--out PATH]
+       [--json]
 
 Print one stored item with its whole text, not the
-snippet search and recent print.
+snippet search and recent print. With --image, also
+write the item's retained image to an owner-only file
+under the cache views folder (or --out PATH).
 
 On a terminal it prints the item's time, feeder and
 locator, a blank line, then the text. Piped or with
@@ -446,8 +451,10 @@ locator, a blank line, then the text. Piped or with
 locator, at and text. An unknown id exits 1.
 
 Options
-  --id ID   The item's id in search or recent JSON
-  --json    Print JSON on a terminal too
+  --id ID     The item's id in search or recent JSON
+  --image     Materialize the item's retained image
+  --out PATH  Write --image to PATH (must not exist)
+  --json      Print JSON on a terminal too
 
 Example
   fatfish show \\
@@ -485,6 +492,7 @@ Example
 const SOURCE: &str = "\
 Usage: fatfish source enable|disable|pause|resume
        git|notes|window|shell|transcripts|codex|cursor
+       [--images]
 
 Turn one source on, off, or pause it. enable and
 disable set consent. pause holds a source that is
@@ -499,7 +507,9 @@ A source never configured is left out of status.
 Ingest from it is refused until you enable it.
 
 Options
-  --json   Print JSON on a terminal too
+  --images  With enable|disable window, opt in or out
+            of window pixel capture (default off)
+  --json    Print JSON on a terminal too
 
 Example
   fatfish source enable notes

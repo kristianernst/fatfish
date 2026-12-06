@@ -102,9 +102,15 @@ impl Journal {
                             && schema::text_utf8_bytes(&payload.bytes)
                                 .is_ok_and(|n| rep["approved_text_utf8_bytes"] == n)
                     }
-                    Modality::Image => {
-                        payload.encoding == "image/png" && valid_png(&payload.bytes, rep)
-                    }
+                    Modality::Image => match payload.encoding.as_str() {
+                        "image/png" => {
+                            rep["mime_type"] == "image/png" && valid_png(&payload.bytes, rep)
+                        }
+                        "image/webp" => {
+                            rep["mime_type"] == "image/webp" && valid_webp(&payload.bytes, rep)
+                        }
+                        _ => false,
+                    },
                 };
             if valid {
                 match payload.modality {
@@ -145,6 +151,19 @@ fn decimal_matches(value: &Value, expected: u64) -> bool {
     value.as_str().and_then(|s| s.parse::<u64>().ok()) == Some(expected)
 }
 
+fn valid_webp(bytes: &[u8], rep: &Value) -> bool {
+    if bytes.is_empty()
+        || bytes.len() > crate::appshot::MAX_WEBP_BYTES
+        || rep["encoded_bytes"] != bytes.len()
+    {
+        return false;
+    }
+    let Ok(info) = crate::appshot::validate_webp(bytes) else {
+        return false;
+    };
+    rep["stored_width"] == info.width && rep["stored_height"] == info.height
+}
+
 fn valid_png(bytes: &[u8], rep: &Value) -> bool {
     if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 || rep["encoded_bytes"] != bytes.len() {
         return false;
@@ -160,7 +179,10 @@ fn valid_png(bytes: &[u8], rep: &Value) -> bool {
         return false;
     };
     let info = reader.info();
-    if info.width as u64 * info.height as u64 > 8_000_000
+    let max_edge = crate::appshot::MAX_STORED_LONG_EDGE;
+    if info.width > max_edge
+        || info.height > max_edge
+        || info.width as u64 * info.height as u64 > 8_000_000
         || rep["stored_width"] != info.width
         || rep["stored_height"] != info.height
         || info.animation_control.is_some()

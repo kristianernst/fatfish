@@ -192,7 +192,7 @@ impl Journal {
                 if modality == "text" {
                     TEXT_RETENTION_DAYS
                 } else {
-                    7
+                    IMAGE_RETENTION_DAYS
                 },
             )?;
             self.db.execute(
@@ -219,6 +219,23 @@ impl Journal {
                 Param::Text(&expiry(&wall_end, TEXT_RETENTION_DAYS)?),
             ],
         )?;
+        if let Some(meta) = &submission.appshot_meta {
+            let pinned = i64::from(meta.pinned);
+            match &meta.tiled_dhash {
+                Some(dhash) => self.db.execute(
+                    "INSERT INTO appshot_meta VALUES(?1,?2,?3)",
+                    &[
+                        Param::Text(&observation),
+                        Param::Blob(dhash),
+                        Param::Integer(pinned),
+                    ],
+                )?,
+                None => self.db.execute(
+                    "INSERT INTO appshot_meta VALUES(?1,NULL,?2)",
+                    &[Param::Text(&observation), Param::Integer(pinned)],
+                )?,
+            }
+        }
         self.db.execute(
             "UPDATE control_state SET next_device_sequence=?1 WHERE singleton=1",
             &[Param::Integer(next)],

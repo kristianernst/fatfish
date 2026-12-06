@@ -21,6 +21,7 @@ pub(super) struct Item<'a> {
     pub reference: Option<&'a str>,
     pub id: &'a str,
     pub text: &'a str,
+    pub has_image: bool,
 }
 
 /// `more`: the journal had a 101st candidate. `empty`: it has nothing at all.
@@ -55,7 +56,8 @@ pub(super) fn pack(
             true => trailer(left, more).len() as isize + 1,
             false => 0,
         };
-        let prefix = format!("- [{} {}] ", item.feeder.id(), reference(item));
+        let tag = if item.has_image { "[appshot] " } else { "" };
+        let prefix = format!("- [{} {}] {tag}", item.feeder.id(), reference(item));
         let line = format!("{prefix}{snippet}");
         if used + line.len() as isize + 1 + reserve <= limit {
             used += line.len() as isize + 1;
@@ -236,6 +238,7 @@ mod tests {
             reference: Some(&long),
             id: "id",
             text: "",
+            has_image: false,
         };
         assert_eq!(reference(&item), format!("{}...", "r".repeat(21)));
         let terms = "t".repeat(100);
@@ -255,6 +258,7 @@ mod tests {
             reference: Some("r"),
             id: "id",
             text,
+            has_image: false,
         });
         let tight = pack(&["word"], None, &items, false, false, 115);
         assert!(
@@ -299,6 +303,7 @@ mod tests {
                 reference: (i % 3 == 0).then_some("ref-that-is-much-longer-than-24-bytes"),
                 id,
                 text,
+                has_image: false,
             })
             .collect();
         let terms = ["needle", &"t".repeat(100)];
@@ -341,6 +346,7 @@ mod tests {
                 reference: None,
                 id: "0000000-id",
                 text,
+                has_image: false,
             })
             .collect();
         let whole: usize = texts.iter().map(|t| prefix + t.len()).sum();
@@ -357,5 +363,30 @@ mod tests {
         assert!(shown.starts_with(&nine), "{shown}");
         assert!(shown.contains("needle"), "{shown}");
         assert_eq!(window("needle first", &["needle"], 240), "needle first");
+    }
+
+    #[test]
+    fn appshot_items_get_concise_tag_while_text_only_stays_unchanged() {
+        let items = [
+            Item {
+                feeder: Feeder::Window,
+                reference: None,
+                id: "12345678-0000-4000-8000-000000000001",
+                text: "Design review frame",
+                has_image: true,
+            },
+            Item {
+                feeder: Feeder::Window,
+                reference: None,
+                id: "abcdef12-0000-4000-8000-000000000002",
+                text: "Plain window text",
+                has_image: false,
+            },
+        ];
+        let out = pack(&[], Some("1d"), &items, false, false, 800);
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines[1], "- [window 1234567] [appshot] Design review frame");
+        assert_eq!(lines[2], "- [window abcdef1] Plain window text");
+        assert!(out.len() <= 800 * 4);
     }
 }

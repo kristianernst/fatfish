@@ -45,6 +45,7 @@ impl Journal {
                 retention: s.retention,
                 metadata,
                 payloads: vec![payload],
+                appshot_meta: None,
             })
         })();
         s.bytes.zeroize();

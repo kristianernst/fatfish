@@ -1,4 +1,5 @@
 mod adversarial_boundaries;
+mod appshots;
 mod fat1_migration;
 mod fatfish_cli;
 mod feed_git;

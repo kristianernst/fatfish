@@ -118,6 +118,27 @@ private func captureAndStore() -> String {
     }
 }
 
+/// One paired appshot capture, stored via `fatfish capture --image`.
+private func captureImageAndStore() -> String {
+    guard let payload = AppshotCapture.captureFrontWindowPayload() else {
+        return "No capturable window in front"
+    }
+    let result = run(["capture", "--image"], stdin: String(decoding: payload, as: UTF8.self))
+    let out = (result["out"] as? String ?? "").split(separator: "\n").first.map(String.init) ?? ""
+    let reply = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
+    switch (reply?["status"] as? String, reply?["code"] as? String) {
+    case ("ok", _): return "Captured"
+    case (_, "appshot_excluded_app"): return "Not saved: excluded app"
+    case (_, "appshot_private_window"): return "Not saved: private window"
+    case (_, "window_images_disabled"): return "Not saved: window images off"
+    case (_, "secret_detected"): return "Not saved: it looks like a secret"
+    case (_, let code?): return "Not saved: \(code)"
+    default:
+        let err = (result["err"] as? String ?? "").split(separator: "\n").first.map(String.init)
+        return "Not saved: \(err ?? "unknown")"
+    }
+}
+
 private func trusted(prompt: Bool) -> Bool {
     AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): prompt] as CFDictionary)
 }
@@ -192,6 +213,15 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
                 exit(1)
             }
             let said = captureAndStore()
+            print(said)
+            exit(said == "Captured" ? 0 : 1)
+        }
+        if CommandLine.arguments.contains("--capture-image") {
+            guard trusted(prompt: true) else {
+                print("Allow fatfish in System Settings, Privacy & Security, Accessibility")
+                exit(1)
+            }
+            let said = captureImageAndStore()
             print(said)
             exit(said == "Captured" ? 0 : 1)
         }

@@ -32,14 +32,15 @@ CREATE TABLE payloads (
   workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
   modality TEXT NOT NULL CHECK(modality IN ('text','image')),
   projection_version TEXT NOT NULL,
-  encoding TEXT NOT NULL CHECK(encoding IN ('approved-text-json','image/png')),
+  encoding TEXT NOT NULL CHECK(encoding IN ('approved-text-json','image/png','image/webp')),
   digest_scheme_version INTEGER NOT NULL CHECK(digest_scheme_version>=1),
   keyed_digest BLOB NOT NULL CHECK(length(keyed_digest)=32),
   data BLOB NOT NULL,
   encoded_bytes INTEGER NOT NULL CHECK(encoded_bytes=length(data)),
   created_at_utc TEXT NOT NULL,
   CHECK((modality='text' AND encoding='approved-text-json' AND encoded_bytes BETWEEN 1 AND 524288)
-     OR (modality='image' AND encoding='image/png' AND encoded_bytes BETWEEN 1 AND 4194304)),
+     OR (modality='image' AND encoding='image/png' AND encoded_bytes BETWEEN 1 AND 4194304)
+     OR (modality='image' AND encoding='image/webp' AND encoded_bytes BETWEEN 1 AND 1048576)),
   UNIQUE(workspace_id, modality, projection_version, encoding, digest_scheme_version, keyed_digest),
   UNIQUE(payload_id, workspace_id, modality)
 ) STRICT;
@@ -141,3 +142,4 @@ CREATE INDEX payload_refs_by_payload ON observation_payloads(payload_id);
 -- M1 one-text+one-image validator. Identity is representation_id; drop this index to admit more than one per modality.
 CREATE UNIQUE INDEX observation_payloads_m1_one_per_modality ON observation_payloads(observation_id, modality);
 CREATE TABLE embedding (payload_id TEXT PRIMARY KEY REFERENCES payloads(payload_id), model_id TEXT NOT NULL, dim INTEGER NOT NULL CHECK(dim=256), dtype TEXT NOT NULL CHECK(dtype='f32'), vec BLOB NOT NULL CHECK(length(vec)=1024), created_at TEXT NOT NULL) STRICT;
+CREATE TABLE appshot_meta (observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE, tiled_dhash BLOB CHECK(tiled_dhash IS NULL OR length(tiled_dhash)=128), pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))) STRICT;

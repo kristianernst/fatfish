@@ -23,7 +23,10 @@ cp ui/space/icons/*.svg ui/space/icons/*.png "$app/Contents/Resources/ui/icons/"
 cp ui/space/fixtures/status-empty.txt "$app/Contents/Resources/ui/fixtures/"
 xcrun swiftc -sdk "$sdk" -target "$swift_target" -swift-version 5 \
   -module-cache-path target/swift-cache -parse-as-library -warnings-as-errors \
-  native/App.swift -framework AppKit -framework WebKit -o "$app/Contents/MacOS/fatfish"
+  native/App.swift native/AppshotCapture.swift \
+  -framework AppKit -framework WebKit -framework ScreenCaptureKit \
+  -framework Vision -framework ImageIO -framework UniformTypeIdentifiers \
+  -framework CoreGraphics -o "$app/Contents/MacOS/fatfish"
 identity=-
 security find-identity -p codesigning 2>/dev/null | grep -q '"fatfish"' && identity=fatfish
 codesign --force --sign "$identity" --options runtime --timestamp=none "$app"

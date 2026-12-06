@@ -35,6 +35,8 @@ pub struct Source {
     pub locators: u64,
     pub last_event_at: Option<String>,
     pub failed_at: Option<String>,
+    /// True when separate pixel consent (`window --images`) is active.
+    pub images_enabled: bool,
 }
 
 pub struct Gap {
@@ -127,6 +129,7 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
             locators,
             last_event_at: at.map(format),
             failed_at: failed.map(format),
+            images_enabled: feeder == Feeder::Window && book.window_images_allowed(),
         });
     }
     let continuity = match (open.first(), newest) {

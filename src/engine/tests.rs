@@ -624,6 +624,7 @@ fn a_key_folder_owned_by_another_user_is_refused() {
     let paths = Paths {
         key: foreign.join("agents.key"),
         journal: home.paths.journal.clone(),
+        views: home.paths.views.clone(),
     };
     let init = Engine::init(&paths, home.clock(), Duration::ZERO);
     assert_eq!(code(init), "key_permissions_too_open");
@@ -725,7 +726,7 @@ fn a_newer_or_foreign_journal_is_refused() {
     let cipher = VerifiedCipher::linked().unwrap();
     let db = cipher.open(&path, &home.key(), false).unwrap();
     db.execute(
-        "UPDATE schema_meta SET value='6' WHERE key='schema_version'",
+        "UPDATE schema_meta SET value='7' WHERE key='schema_version'",
         &[],
     )
     .unwrap();
@@ -737,7 +738,7 @@ fn a_newer_or_foreign_journal_is_refused() {
     );
     assert_eq!(
         newer.newer_format.as_deref(),
-        Some("Journal format 6 is newer than this build. Upgrade fatfish")
+        Some("Journal format 7 is newer than this build. Upgrade fatfish")
     );
     let read = Reader::open(&home.paths, home.clock(), Duration::ZERO);
     assert_eq!(
@@ -943,7 +944,7 @@ fn reads_filter_and_refuse_out_of_range_values() {
 fn every_code_has_its_exit_and_anything_else_is_internal() {
     assert_eq!(
         [INGEST, BLOCKED, OTHER].map(|list| codes(list).count()),
-        [13, 16, 3]
+        [20, 16, 3]
     );
     let exits = codes(INGEST)
         .map(|c| (c, 1))
@@ -992,7 +993,7 @@ fn version_reports_the_build_and_journal_format() {
             value["journal_format"].as_u64(),
             value["self_check"].as_str()
         ),
-        (Some(5), Some("ok"))
+        (Some(6), Some("ok"))
     );
     assert!(
         value["cipher_version"]
@@ -1242,9 +1243,9 @@ fn has(paths: &Paths, name: &str) -> bool {
     paths.journal.join(name).exists()
 }
 
-const NEWER: &str = "Journal format 6 is newer than this build. Upgrade fatfish";
+const NEWER: &str = "Journal format 7 is newer than this build. Upgrade fatfish";
 
-/// A home whose journal says format 6 (newer than this build), with one note in it.
+/// A home whose journal says format 7 (newer than this build), with one note in it.
 fn newer_home() -> Home {
     let home = Home::new();
     let mut engine = home.init();
@@ -1252,17 +1253,17 @@ fn newer_home() -> Home {
         .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
         .unwrap();
     drop(engine);
-    bump_to_six(&home);
+    bump_to_newer(&home);
     home
 }
 
-fn bump_to_six(home: &Home) {
+fn bump_to_newer(home: &Home) {
     let cipher = VerifiedCipher::linked().unwrap();
     let db = cipher
         .open(&home.paths.journal.join("journal.db"), &home.key(), false)
         .unwrap();
     db.execute(
-        "UPDATE schema_meta SET value='6' WHERE key='schema_version'",
+        "UPDATE schema_meta SET value='7' WHERE key='schema_version'",
         &[],
     )
     .unwrap();
@@ -1315,7 +1316,7 @@ fn newer_format_refusal_writes_nothing() {
     blocked_with_line(home.open());
     assert_eq!(journal_files(&home.paths), before);
     let probe = journal::stored_format(&home.paths.journal, &home.key());
-    assert_eq!(probe.as_deref(), Ok("6"));
+    assert_eq!(probe.as_deref(), Ok("7"));
     assert_eq!(journal_files(&home.paths), before);
 
     // A live WAL and its index, copied while the writer holds them (the readonly_shm=1 view).
@@ -1324,7 +1325,7 @@ fn newer_format_refusal_writes_nothing() {
     engine
         .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
         .unwrap();
-    bump_to_six(&live);
+    bump_to_newer(&live);
     let names = [
         "journal.db",
         "journal.db-wal",
@@ -1344,7 +1345,7 @@ fn newer_format_refusal_writes_nothing() {
     ));
     assert_eq!(journal_files(&home.paths), before);
     let probe = journal::stored_format(&home.paths.journal, &home.key());
-    assert_eq!(probe.as_deref(), Ok("6"));
+    assert_eq!(probe.as_deref(), Ok("7"));
     assert_eq!(journal_files(&home.paths), before);
     // The open is a writer: its read-write open folds the WAL in and removes both files, as
     // before. The probe after it adds nothing.
@@ -1363,7 +1364,7 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     engine
         .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
         .unwrap();
-    bump_to_six(&live);
+    bump_to_newer(&live);
     let names = ["journal.db", "journal.db-wal", "writer.lock"];
     let probed = copied_home(&live, &names);
     let opened = copied_home(&live, &names);
@@ -1393,7 +1394,7 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     // path still folds the WAL in and refuses with the newer-format line.
     let before = journal_files(&probed.paths);
     let probe = journal::stored_format(&probed.paths.journal, &probed.key());
-    assert_eq!(probe.as_deref(), Ok("5"));
+    assert_eq!(probe.as_deref(), Ok("6"));
     assert_eq!(journal_files(&probed.paths), before);
     // The open recovers the WAL; the newer-format line still comes through.
     blocked_with_line(opened.open());
@@ -1467,7 +1468,7 @@ fn a_panic_while_the_snapshot_probe_hook_is_set_clears_it() {
     assert!(panicked.is_err());
     assert_eq!(
         journal::stored_format(&home.paths.journal, &home.key()).as_deref(),
-        Ok("6")
+        Ok("7")
     );
 }
 

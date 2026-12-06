@@ -16,6 +16,19 @@ pub struct Payload {
     pub bytes: Zeroizing<Vec<u8>>,
 }
 
+pub struct AppshotMeta {
+    pub tiled_dhash: Option<[u8; 128]>,
+    pub pinned: bool,
+}
+
+pub struct StoredImage {
+    pub observation_id: String,
+    pub encoding: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+
 pub struct JournalSubmission {
     pub id: SubmissionId,
     pub workspace: WorkspaceId,
@@ -30,6 +43,7 @@ pub struct JournalSubmission {
     pub retention: RetentionClass,
     pub metadata: Value,
     pub payloads: Vec<Payload>,
+    pub appshot_meta: Option<AppshotMeta>,
 }
 
 impl JournalSubmission {

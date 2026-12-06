@@ -196,7 +196,21 @@ pub fn looks_secret(text: &str) -> bool {
     };
     let run = |from: usize, ok: fn(&u8) -> bool| bytes[from..].iter().take_while(|b| ok(b)).count();
     let key = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-';
+    let b64url = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-';
     let upper = |b: &u8| b.is_ascii_uppercase() || *b == b' ';
+    let is_jwt = after("eyJ").any(|i| {
+        let h = run(i, b64url);
+        if h < 7 || bytes.get(i + h) != Some(&b'.') {
+            return false;
+        }
+        let p_start = i + h + 1;
+        let p = run(p_start, b64url);
+        if p < 8 || bytes.get(p_start + p) != Some(&b'.') {
+            return false;
+        }
+        let s_start = p_start + p + 1;
+        run(s_start, b64url) >= 8
+    });
     [
         "ghp_",
         "gho_",
@@ -215,4 +229,119 @@ pub fn looks_secret(text: &str) -> bool {
         || after("AKIA").any(|i| run(i, |b| b.is_ascii_digit() || b.is_ascii_uppercase()) >= 16)
         || after("AIza").any(|i| run(i, key) >= 35)
         || after("-----BEGIN ").any(|i| text[i..i + run(i, upper)].contains("PRIVATE KEY"))
+        || is_jwt
+        || after("glpat-").any(|i| run(i, key) >= 8)
+        || after("npm_").any(|i| run(i, u8::is_ascii_alphanumeric) >= 12)
+        || after("pypi-").any(|i| run(i, key) >= 12)
+        || has_dotenv_secret(text)
+}
+
+/// Catches `.env`-style `KEY=secret` assignments without flagging normal code or placeholders.
+fn has_dotenv_secret(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        let trimmed = trimmed
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(trimmed, str::trim_start);
+        if dotenv_pair_is_secret(trimmed) {
+            return true;
+        }
+        // Also catch inline `KEY=secret` tokens (e.g. editor gutter line numbers in OCR).
+        trimmed
+            .split_whitespace()
+            .any(|tok| tok.contains('=') && dotenv_pair_is_secret(tok))
+    })
+}
+
+fn dotenv_pair_is_secret(segment: &str) -> bool {
+    let Some((lhs, rhs)) = segment.split_once('=') else {
+        return false;
+    };
+    if rhs.starts_with('=') {
+        return false;
+    }
+    let name = lhs.trim_end();
+    if name.is_empty()
+        || !name.as_bytes()[0].is_ascii_uppercase()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    if !is_secret_env_name(name) {
+        return false;
+    }
+    let rhs = rhs.trim_start();
+    let val = if let Some(rest) = rhs.strip_prefix('"') {
+        rest.split_once('"').map_or(rest, |(v, _)| v)
+    } else if let Some(rest) = rhs.strip_prefix('\'') {
+        rest.split_once('\'').map_or(rest, |(v, _)| v)
+    } else {
+        rhs.split(|c: char| c.is_whitespace() || c == '#')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([',', ';'])
+    };
+    is_secret_env_value(val)
+}
+
+fn is_secret_env_name(name: &str) -> bool {
+    if name == "KEY" {
+        return true;
+    }
+    name.split('_').any(|seg| {
+        matches!(
+            seg,
+            "SECRET"
+                | "PASSWORD"
+                | "PASSWD"
+                | "TOKEN"
+                | "APIKEY"
+                | "PASSPHRASE"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "BEARER"
+        )
+    }) || name.ends_with("_KEY")
+        && name.split('_').any(|seg| {
+            matches!(
+                seg,
+                "API" | "ACCESS" | "PRIVATE" | "SIGNING" | "MASTER" | "ENCRYPTION" | "AUTH" | "JWT"
+            )
+        })
+}
+
+fn is_secret_env_value(val: &str) -> bool {
+    if val.len() < 6 {
+        return false;
+    }
+    if val.starts_with(['$', '<', '{', '(', '['])
+        || val.contains("::")
+        || val.contains("->")
+        || val.contains('(')
+        || val.contains(')')
+    {
+        return false;
+    }
+    let lower = val.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "changeme"
+            | "placeholder"
+            | "redacted"
+            | "example"
+            | "undefined"
+            | "default"
+            | "disabled"
+            | "enabled"
+    ) {
+        return false;
+    }
+    let first = val.as_bytes()[0];
+    if val.bytes().all(|b| b == first) {
+        return false;
+    }
+    true
 }
