@@ -251,14 +251,20 @@ pub fn gap_since(gap: &Gap, generated_at: &str, offset: &dyn Fn(i64) -> UtcOffse
 }
 
 /// Line 2 of `fatfish context` while a gap is open.
+pub fn gap_line(gap: &Gap, generated_at: &str, offset: &dyn Fn(i64) -> UtcOffset) -> String {
+    format!(
+        "{}. Some history may be missing.",
+        gap_since(gap, generated_at, offset)
+    )
+}
+
+/// Line 2 of `fatfish context` while a gap is open.
+#[cfg(test)]
 pub fn gap_context_line(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
     let Continuity::Gap(gap) = &health.continuity else {
         return String::new();
     };
-    format!(
-        "{}. Some history may be missing.",
-        gap_since(gap, &health.generated_at, offset)
-    )
+    gap_line(gap, &health.generated_at, offset)
 }
 
 /// The gap line sits on line 2, after the brief's existing first line.

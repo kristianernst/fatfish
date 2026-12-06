@@ -264,12 +264,19 @@ impl Journal {
         let now = canonical(&wall_utc(clock.wall_ns()))?;
         let due = read::expired(&db, &now)?;
         if due != (false, false) {
-            // The only writer connection a read opens; it closes before the reads start.
+            // Drop the snapshot before touching locks: a failed LOCK_SH -> LOCK_EX
+            // upgrade is not guaranteed atomic on Linux/BSD and may release LOCK_SH.
             drop(db);
             let path = directory.join("journal.db");
-            let _ = cipher
-                .open(&path, key, false)
-                .and_then(|writer| read::expire_due(&writer, &directory, &now));
+            if _lock.try_exclusive() {
+                let _ = cipher
+                    .open(&path, key, false)
+                    .and_then(|writer| read::expire_due(&writer, &directory, &now));
+            } else {
+                // Another reader holds LOCK_SH; re-acquire shared and proceed, since
+                // every read query already filters `expires_at_utc > ?now`.
+                _lock.relock_shared()?;
+            }
             db = cipher.open_snapshot(&path, key)?;
         }
         let owner = text(&db.scalar(
@@ -404,10 +411,15 @@ impl Journal {
     /// One coverage gap at the journal clock: the feeder failed, so nothing was stored.
     pub(crate) fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<(), String> {
         let now = canonical(&self.now())?;
-        let feeder = feeder.id();
+        // TODO(FAT-26): Format 5's `coverage_gaps.feeder` CHECK only permits `'git'` and `'note'`
+        // (plus NULL). Store NULL for other feeders (such as `window`) until Format 6 relaxes it.
+        let stored = match feeder {
+            Feeder::Git | Feeder::Note => Some(feeder.id()),
+            _ => None,
+        };
         let id = random_id()?;
-        let insert = || {
-            self.db.execute(
+        let insert = || match stored {
+            Some(feeder) => self.db.execute(
                 "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,'adapter_unavailable','all',?4)",
                 &[
                     Param::Text(&id),
@@ -415,7 +427,15 @@ impl Journal {
                     Param::Text(&now),
                     Param::Text(feeder),
                 ],
-            )
+            ),
+            None => self.db.execute(
+                "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,'adapter_unavailable','all',NULL)",
+                &[
+                    Param::Text(&id),
+                    Param::Text(SYNTHETIC_DEVICE),
+                    Param::Text(&now),
+                ],
+            ),
         };
         // The engine only writes gaps inside a batch; this keeps a direct call outside one
         // atomic on its own rather than leaving the INSERT in autocommit.
@@ -532,6 +552,25 @@ impl Journal {
         source: &SourceId,
     ) -> Result<bool, String> {
         Ok(self.approved_identity(workspace, source)?.is_some())
+    }
+
+    /// Registered sources for `workspace`: `source_id -> (kind, approved_identity_json)`.
+    pub(crate) fn registered_sources(
+        &self,
+        workspace: &WorkspaceId,
+    ) -> Result<BTreeMap<String, (String, String)>, String> {
+        let rows = Zeroizing::new(self.db.query(
+            "SELECT source_id, kind, approved_identity_json FROM sources WHERE workspace_id=?1",
+            &[Param::Text(workspace.as_str())],
+        )?);
+        let mut out = BTreeMap::new();
+        for row in rows.iter() {
+            out.insert(
+                text(&row[0])?.to_owned(),
+                (text(&row[1])?.to_owned(), text(&row[2])?.to_owned()),
+            );
+        }
+        Ok(out)
     }
 
     pub fn approved_identity(
@@ -671,13 +710,21 @@ impl Journal {
     }
 }
 
-/// Held `writer.lock` flock. Close alone would not release it while a child
-/// forked meanwhile still holds the inherited fd (until its exec), so a prompt
-/// reopen after a failed open or drop would see `journal_writer_already_open`.
+/// Held `writer.lock` flock (exclusive for writers, shared for readers). Close alone would not
+/// release it while a child forked meanwhile still holds the inherited fd (until its exec), so a
+/// prompt reopen after a failed open or drop would see `journal_writer_already_open`.
 struct WriterLock(File);
 
 impl WriterLock {
     fn take(directory: &Path, create: bool) -> Result<Self, String> {
+        Self::open(directory, create, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    fn take_shared(directory: &Path) -> Result<Self, String> {
+        Self::open(directory, false, libc::LOCK_SH | libc::LOCK_NB)
+    }
+
+    fn open(directory: &Path, create: bool, op: libc::c_int) -> Result<Self, String> {
         // flock needs no write access, so a read-only journal directory can still be read.
         let lock = OpenOptions::new()
             .read(true)
@@ -688,16 +735,29 @@ impl WriterLock {
             .open(directory.join("writer.lock"))
             .map_err(|_| "journal_file_unavailable_no_reset")?;
         // SAFETY: the file descriptor stays open for as long as this guard lives.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if unsafe { libc::flock(lock.as_raw_fd(), op) } != 0 {
             return Err("journal_writer_already_open".into());
         }
         Ok(Self(lock))
+    }
+
+    fn try_exclusive(&self) -> bool {
+        // SAFETY: this fd stays open for as long as this guard lives.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    fn relock_shared(&self) -> Result<(), String> {
+        // SAFETY: this fd stays open for as long as this guard lives.
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return Err("journal_writer_already_open".into());
+        }
+        Ok(())
     }
 }
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
-        // SAFETY: this fd holds the exclusive writer lock until this guard drops.
+        // SAFETY: this fd holds the flock until this guard drops.
         unsafe {
             libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
@@ -836,10 +896,10 @@ pub fn newer_format_line(stored: &str) -> Option<String> {
         .then(|| format!("Journal format {n} is newer than this build. Upgrade fatfish"))
 }
 
-/// The stored format, read without upgrading the store. It takes the writer
+/// The stored format, read without upgrading the store. It takes a shared
 /// lock first, so the read can never busy-fail another process's upgrade.
 pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
-    let _lock = WriterLock::take(directory, false)?;
+    let _lock = WriterLock::take_shared(directory)?;
     stored_format_with(&VerifiedCipher::linked()?, directory, key)
 }
 
@@ -907,7 +967,7 @@ impl Snapshot {
         let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
         let path = directory.join("journal.db");
         refuse_missing_or_empty_journal(&path)?;
-        let lock = WriterLock::take(&directory, false)?;
+        let lock = WriterLock::take_shared(&directory)?;
         refuse_plaintext_journal(&path)?;
         let db = cipher.open_snapshot(&path, key)?;
         if !supported_format(&db.scalar(

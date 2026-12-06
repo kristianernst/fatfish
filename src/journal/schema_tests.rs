@@ -549,3 +549,24 @@ fn only_agent_sources_carry_an_item() {
     submission.item = Item::new(Some("a1b2c3"), None).unwrap();
     assert_eq!(from_runtime(&submission), Err("runtime_item_unsupported"));
 }
+
+#[test]
+fn text_body_trusted_matches_validated_payloads_and_enforces_bounds() {
+    let single = approved_text("hello trusted");
+    assert_eq!(
+        text_body_trusted(&single).unwrap().as_str(),
+        text_body(&single).unwrap().as_str()
+    );
+    let multi = serde_json::to_vec(&two_blocks()).unwrap();
+    assert_eq!(
+        text_body_trusted(&multi).unwrap().as_str(),
+        text_body(&multi).unwrap().as_str()
+    );
+    assert_eq!(
+        text_body_trusted(br#"{"blocks":[]}"#).unwrap_err(),
+        "invalid_text_payload"
+    );
+    assert_eq!(text_body_trusted(b"{").unwrap_err(), "invalid_text_payload");
+    let over = approved_text(&"a".repeat(TEXT_LIMIT + 1));
+    assert_eq!(text_body_trusted(&over).unwrap_err(), "text_utf8_limit");
+}

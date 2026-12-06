@@ -11,16 +11,24 @@ import WebKit
 private let cli = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".local/bin/fatfish")
 
-private func arguments(_ body: Any) -> [String]? {
+private enum HostAction {
+    case cli([String])
+    case capabilities
+    case capture
+}
+
+private func arguments(_ body: Any) -> HostAction? {
     guard let message = body as? [String: String] else { return nil }
     switch message["cmd"] {
-    case "status": return ["status", "--json"]
-    case "recent": return ["recent", "--json", "--limit", "50", "--snippet-bytes", "2000"]
+    case "capabilities": return .capabilities
+    case "capture": return .capture
+    case "status": return .cli(["status", "--json"])
+    case "recent": return .cli(["recent", "--json", "--limit", "50", "--snippet-bytes", "2000"])
     case "search":
         let terms = (message["terms"] ?? "").split(separator: " ").map(String.init)
-        return ["search", "--json", "--limit", "50", "--snippet-bytes", "2000"] + terms
-    case "note": return message["text"].map { ["ingest", "--feeder", "note", "--text", $0] }
-    case "show": return message["id"].map { ["show", "--json", "--id", $0] }
+        return .cli(["search", "--json", "--limit", "50", "--snippet-bytes", "2000"] + terms)
+    case "note": return message["text"].map { .cli(["ingest", "--feeder", "note", "--text", $0]) }
+    case "show": return message["id"].map { .cli(["show", "--json", "--id", $0]) }
     default: return nil
     }
 }
@@ -53,6 +61,17 @@ private func run(_ arguments: [String], stdin: String? = nil) -> [String: Any] {
     ]
 }
 
+private let nodeAttributes: CFArray = [
+    kAXRoleAttribute,
+    kAXTitleAttribute,
+    kAXDescriptionAttribute,
+    kAXSubroleAttribute,
+    kAXValueAttribute,
+    kAXURLAttribute,
+    kAXSelectedAttribute,
+    kAXChildrenAttribute,
+] as CFArray
+
 private func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
     var value: AnyObject?
     return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
@@ -74,24 +93,29 @@ private func captureTree() -> Data? {
     var nodes: [[String: Any]] = []
     var stack = [(window as! AXUIElement, 0)]
     while let (element, depth) = stack.popLast(), nodes.count < 20_000 {
+        var raw: CFArray?
+        let values = AXUIElementCopyMultipleAttributeValues(
+            element, nodeAttributes, AXCopyMultipleAttributeOptions(rawValue: 0), &raw
+        ) == .success ? (raw as? [AnyObject]) : nil
         var node: [String: Any] = ["depth": depth]
-        for (key, name) in [
-            ("role", kAXRoleAttribute), ("title", kAXTitleAttribute), ("description", kAXDescriptionAttribute),
-        ] {
-            if let text = attribute(element, name) as? String, !text.isEmpty { node[key] = text }
+        var children: [AXUIElement] = []
+        if let values, values.count == 8 {
+            if let text = values[0] as? String, !text.isEmpty { node["role"] = text }
+            if let text = values[1] as? String, !text.isEmpty { node["title"] = text }
+            if let text = values[2] as? String, !text.isEmpty { node["description"] = text }
+            let subrole = values[3] as? String
+            if let subrole, !subrole.isEmpty { node["subrole"] = subrole }
+            if subrole != kAXSecureTextFieldSubrole,
+                let value = values[4] as? String, !value.isEmpty
+            {
+                node["value"] = String(value.suffix(1_000_000))
+            }
+            if let url = values[5] as? URL { node["url"] = url.absoluteString }
+            if values[6] as? Bool == true { node["selected"] = true }
+            children = values[7] as? [AXUIElement] ?? []
         }
-        let subrole = attribute(element, kAXSubroleAttribute) as? String
-        if let subrole, !subrole.isEmpty { node["subrole"] = subrole }
-        if subrole != kAXSecureTextFieldSubrole,
-            let value = attribute(element, kAXValueAttribute) as? String, !value.isEmpty
-        {
-            node["value"] = String(value.suffix(1_000_000))
-        }
-        if let url = attribute(element, kAXURLAttribute) as? URL { node["url"] = url.absoluteString }
-        if attribute(element, kAXSelectedAttribute) as? Bool == true { node["selected"] = true }
         if let focused, CFEqual(focused, element) { node["focused"] = true }
         nodes.append(node)
-        let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
         stack += children.reversed().map { ($0, depth + 1) }
     }
     let capture: [String: Any] = [
@@ -101,20 +125,47 @@ private func captureTree() -> Data? {
     return try? JSONSerialization.data(withJSONObject: capture)
 }
 
-/// One capture, stored: what the menu bar says afterwards.
-private func captureAndStore() -> String {
-    guard let tree = captureTree() else { return "No window in front" }
+private enum CaptureResult {
+    case captured
+    case noWindow
+    case emptyText
+    case secretDetected
+    case failed(String)
+
+    var succeeded: Bool {
+        if case .captured = self { return true }
+        return false
+    }
+
+    var message: String {
+        switch self {
+        case .captured: return "Captured"
+        case .noWindow: return "No window in front"
+        case .emptyText: return "No text in the front window"
+        case .secretDetected: return "Not saved: it looks like a secret"
+        case .failed(let reason): return "Not saved: \(reason)"
+        }
+    }
+
+    var reply: [String: Any] {
+        ["code": succeeded ? 0 : 1, "out": "", "err": succeeded ? "" : message]
+    }
+}
+
+/// One capture, stored: typed outcome for both CLI exit status and menu-bar feedback.
+private func captureAndStore() -> CaptureResult {
+    guard let tree = captureTree() else { return .noWindow }
     let result = run(["capture"], stdin: String(decoding: tree, as: UTF8.self))
     let out = (result["out"] as? String ?? "").split(separator: "\n").first.map(String.init) ?? ""
     let reply = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
     switch (reply?["status"] as? String, reply?["code"] as? String) {
-    case ("ok", _): return "Captured"
-    case (_, "empty_text"): return "No text in the front window"
-    case (_, "secret_detected"): return "Not saved: it looks like a secret"
-    case (_, let code?): return "Not saved: \(code)"
+    case ("ok", _): return .captured
+    case (_, "empty_text"): return .emptyText
+    case (_, "secret_detected"): return .secretDetected
+    case (_, let code?): return .failed(code)
     default:
         let err = (result["err"] as? String ?? "").split(separator: "\n").first.map(String.init)
-        return "Not saved: \(err ?? "unknown")"
+        return .failed(err ?? "unknown")
     }
 }
 
@@ -173,11 +224,11 @@ private final class Files: NSObject, WKURLSchemeHandler {
 
 @main
 @MainActor
-final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply,
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandlerWithReply,
     WKNavigationDelegate
 {
     private var window: NSWindow!
-    private var web: WKWebView!
+    private var web: WKWebView?
     private var item: NSStatusItem!
 
     static func main() {
@@ -191,9 +242,9 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
                 print("Allow fatfish in System Settings, Privacy & Security, Accessibility")
                 exit(1)
             }
-            let said = captureAndStore()
-            print(said)
-            exit(said == "Captured" ? 0 : 1)
+            let result = captureAndStore()
+            print(result.message)
+            exit(result.succeeded ? 0 : 1)
         }
         let app = NSApplication.shared
         let delegate = App()
@@ -201,14 +252,18 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
         app.run()
     }
 
-    func applicationDidFinishLaunching(_: Notification) {
+    private func attachWebView() {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(Files(), forURLScheme: "fatfish")
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "fatfish")
-        web = WKWebView(frame: .zero, configuration: config)
-        web.navigationDelegate = self
-        web.load(URLRequest(url: URL(string: "fatfish://app/app.html")!))
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = self
+        view.load(URLRequest(url: URL(string: "fatfish://app/app.html")!))
+        window.contentView = view
+        web = view
+    }
 
+    func applicationDidFinishLaunching(_: Notification) {
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1240, height: 820),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -221,7 +276,7 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
         window.appearance = NSAppearance(named: .darkAqua)
         window.minSize = NSSize(width: 880, height: 560)
         window.isReleasedWhenClosed = false
-        window.contentView = web
+        window.delegate = self
         window.center()
 
         let menu = NSMenu()
@@ -271,10 +326,10 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
             return flash("Allow fatfish in System Settings, Privacy & Security, Accessibility")
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            let said = captureAndStore()
+            let result = captureAndStore()
             DispatchQueue.main.async {
-                self.flash(said)
-                self.web.evaluateJavaScript("refresh()")
+                self.flash(result.message)
+                self.web?.evaluateJavaScript("refresh()")
             }
         }
     }
@@ -290,7 +345,18 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
         return false
     }
 
+    func windowWillClose(_: Notification) {
+        guard let web else { return }
+        web.stopLoading()
+        web.navigationDelegate = nil
+        web.configuration.userContentController.removeScriptMessageHandler(
+            forName: "fatfish", contentWorld: .page)
+        window.contentView = nil
+        self.web = nil
+    }
+
     @objc private func open() {
+        if web == nil { attachWebView() }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
@@ -299,10 +365,29 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
         _: WKUserContentController, didReceive message: WKScriptMessage,
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
-        guard let args = arguments(message.body) else { return replyHandler(nil, "unknown command") }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = run(args)
-            DispatchQueue.main.async { replyHandler(result, nil) }
+        guard let action = arguments(message.body) else { return replyHandler(nil, "unknown command") }
+        switch action {
+        case .capabilities:
+            replyHandler(["code": 0, "out": "{\"capture\":true}", "err": ""], nil)
+        case .capture:
+            guard trusted(prompt: true) else {
+                let message = "Allow fatfish in System Settings, Privacy & Security, Accessibility"
+                flash(message)
+                replyHandler(["code": 1, "out": "", "err": message], nil)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = captureAndStore()
+                DispatchQueue.main.async {
+                    self.flash(result.message)
+                    replyHandler(result.reply, nil)
+                }
+            }
+        case .cli(let args):
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = run(args)
+                DispatchQueue.main.async { replyHandler(result, nil) }
+            }
         }
     }
 
@@ -313,12 +398,13 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRepl
     }
 
     private func snapshot(to url: URL, tries: Int) {
+        guard let web else { return }
         web.evaluateJavaScript("document.documentElement.dataset.ready") { ready, _ in
             guard ready as? String == "1" || tries == 0 else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.snapshot(to: url, tries: tries - 1) }
                 return
             }
-            self.web.takeSnapshot(with: nil) { image, _ in
+            self.web?.takeSnapshot(with: nil) { image, _ in
                 let png = image.flatMap { NSBitmapImageRep(data: $0.tiffRepresentation!) }?
                     .representation(using: .png, properties: [:])
                 try? png?.write(to: url)
