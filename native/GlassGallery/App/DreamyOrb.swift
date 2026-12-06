@@ -76,11 +76,13 @@ private struct PauseBars: View {
 }
 
 /// The screen's edge while capture runs: a sky-blue hairline and a short bloom (`EdgeGlow`). It
-/// fades out while the orb is paused.
+/// fades out while the orb is paused. `cornerRadii` are the screen's own, so the hairline runs round
+/// its rounded corners and into its square ones.
 struct DreamyEdgeHue: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     let phase: OrbPhase
+    let cornerRadii: RectangleCornerRadii
     var time: Double?
     @State private var start = Date.now
 
@@ -102,10 +104,12 @@ struct DreamyEdgeHue: View {
 
     private func field(_ time: Double) -> some View {
         let palette = OrbPalette.dreamyBlue
+        let r = cornerRadii
         return GeometryReader { proxy in
             Rectangle().fill(.white).colorEffect(
                 ShaderLibrary.dreamyEdgeHue(
-                    .float2(proxy.size), .float(time), .floatArray(EdgeGlow.profile), .float(EdgeGlow.resolution),
+                    .float2(proxy.size), .float4(r.topLeading, r.topTrailing, r.bottomLeading, r.bottomTrailing),
+                    .float(time), .floatArray(EdgeGlow.profile), .float(EdgeGlow.resolution),
                     .color(palette.core.color), .color(palette.glow.color)))
         }
     }

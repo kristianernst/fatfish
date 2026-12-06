@@ -80,8 +80,11 @@ private struct MacroPlate: View {
     }
 }
 
-/// A whole screen: menu bar, the person's windows, the edge glow, and the orb opened into its sheet.
+/// A whole MacBook screen, rounded at the top only as its display is, on the black of its bezel: menu
+/// bar, the person's windows, the edge glow, and the orb opened into its sheet.
 private struct DesktopPlate: View {
+    static let screen = RectangleCornerRadii(topLeading: 16, topTrailing: 16)
+
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -106,14 +109,15 @@ private struct DesktopPlate: View {
                     .offset(x: 64, y: 56)
             }
             MenuBar()
-            DreamyEdgeHue(phase: phase, time: still)
+            DreamyEdgeHue(phase: phase, cornerRadii: Self.screen, time: still)
             OrbHUD(direction: .recommended, phase: .constant(phase), surface: .constant(.sheet),
                    brief: .constant(SyntheticGalleryData.brief), time: still)
                 .padding(.top, 38)
                 .padding(.trailing, 18)
                 .frame(maxWidth: .infinity, alignment: .topTrailing)
         }
-        .clipped()
+        .clipShape(UnevenRoundedRectangle(cornerRadii: Self.screen, style: .continuous))
+        .background(.black)
     }
 }
 

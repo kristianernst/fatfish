@@ -13,7 +13,8 @@ struct OrbStudioView: View {
             OrbInspector()
                 .frame(width: 252)
             ZStack {
-                DreamyEdgeHue(phase: model.orbPhase)
+                // The stage meets the window's 16 pt corners on its right, and the inspector on its left.
+                DreamyEdgeHue(phase: model.orbPhase, cornerRadii: RectangleCornerRadii(bottomTrailing: 16, topTrailing: 16))
                 VStack(spacing: 14) {
                     DreamyOrb(direction: model.orbDirection, phase: model.orbPhase, diameter: 200)
                     HStack(spacing: 6) {

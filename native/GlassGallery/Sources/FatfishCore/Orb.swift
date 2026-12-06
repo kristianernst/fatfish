@@ -59,6 +59,15 @@ public enum EdgeGlow {
         return Float(line + (1 - line) * bloom)
     }
 
+    /// Points in from the nearest edge of a `width` by `height` display whose corner nearest (x, y)
+    /// is a circular arc of `cornerRadius`, negative outside it; with no radius, the distance to the
+    /// nearest side. The glow is sampled by it, so the hairline follows a corner's arc as it follows a
+    /// side. App/OrbShaders.metal's dreamyEdgeHue computes the same, with each corner's own radius.
+    public static func inset(x: Double, y: Double, width: Double, height: Double, cornerRadius r: Double) -> Double {
+        let qx = r - min(x, width - x), qy = r - min(y, height - y)
+        return r - hypot(max(qx, 0), max(qy, 0)) - min(max(qx, qy), 0)
+    }
+
     private static func smoothstep(_ from: Double, _ to: Double, _ x: Double) -> Double {
         let t = min(1, max(0, (x - from) / (to - from)))
         return t * t * (3 - 2 * t)

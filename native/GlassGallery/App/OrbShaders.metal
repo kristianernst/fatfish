@@ -120,17 +120,22 @@ half4 sky(float2 position, float2 size, float time, float4 w, float3 D, float3 C
 }
 
 // The display's edge while capture runs: EdgeGlow.profile (FatfishCore), sampled by the distance in
-// from the nearest edge, so nothing past its last sample is touched. A slow swell travels round the
-// perimeter and only ever dims it. SwiftUI's opacity sets how strong it is.
-[[ stitchable ]] half4 dreamyEdgeHue(float2 position, half4 color, float2 size, float time,
+// from the display's edge (EdgeGlow.inset), so nothing past its last sample is touched. Each corner
+// is an arc of its own radius in `radii` (top left, top right, bottom left, bottom right; 0 square).
+// A slow swell travels round the perimeter and only ever dims it. SwiftUI's opacity sets how strong it is.
+[[ stitchable ]] half4 dreamyEdgeHue(float2 position, half4 color, float2 size, float4 radii, float time,
                                      device const float *profile, int count, float resolution,
                                      half4 line, half4 bloom) {
-    float2 edge = min(position, size - position);
-    float inset = min(edge.x, edge.y);
-    float i = inset * resolution;
+    float2 right = step(size * 0.5, position);
+    float r = mix(mix(radii.x, radii.y, right.x), mix(radii.z, radii.w, right.x), right.y);
+    float2 q = r - min(position, size - position);
+    float inset = r - length(max(q, 0.0)) - min(max(q.x, q.y), 0.0);
+    float i = max(inset, 0.0) * resolution;
     if (i >= float(count - 1)) return half4(0.0);
     int k = int(i);
-    float alpha = mix(profile[k], profile[k + 1], fract(i));
+    // Full strength up to the edge, then gone half a point past it: the display's own mask cuts the
+    // corner's arc, and the hairline never thins or steps inside it.
+    float alpha = mix(profile[k], profile[k + 1], fract(i)) * saturate(1.0 + 2.0 * inset);
     float2 around = normalize(position - size * 0.5 + 0.001);
     alpha *= 0.8 + 0.2 * orb::fbm(around * 1.6 + float2(time * 0.06, -time * 0.045));
     float3 col = mix(float3(line.rgb), float3(bloom.rgb), smoothstep(1.0, 4.0, inset));

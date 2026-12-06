@@ -83,6 +83,12 @@ enum Snapshot {
                     }
                     try png.write(to: plates.appendingPathComponent(plate.file(scheme)))
                     print("orb/\(plate.file(scheme)) \(image.width)x\(image.height) \(Method.imageRenderer.rawValue)")
+                    if plate == .desktop, let close = corners(of: image),
+                       let png = NSBitmapImageRep(cgImage: close).representation(using: .png, properties: [:]) {
+                        let file = "orb-corners-\(scheme == .dark ? "dark" : "light").png"
+                        try png.write(to: plates.appendingPathComponent(file))
+                        print("orb/\(file) \(close.width)x\(close.height) desktop corners, each pixel \(zoom)x")
+                    }
                 }
             }
             return 0
@@ -90,6 +96,29 @@ enum Snapshot {
             print("Snapshot failed: \(error)")
             return 1
         }
+    }
+
+    private static let zoom = 5
+
+    /// A 2x image's four corners, 56 pt square each and laid out as on the screen, every pixel drawn
+    /// `zoom` times larger with no smoothing: the edge glow against the screen's corners, as a Retina
+    /// display shows it.
+    private static func corners(of image: CGImage) -> CGImage? {
+        let side = 112, gap = 24, cell = side * zoom + gap
+        guard let context = CGContext(
+            data: nil, width: 2 * cell - gap, height: 2 * cell - gap, bitsPerComponent: 8, bytesPerRow: 0,
+            space: image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.setFillColor(gray: 0.5, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        context.interpolationQuality = .none
+        for (column, row) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let crop = CGRect(x: column * (image.width - side), y: row * (image.height - side), width: side, height: side)
+            guard let corner = image.cropping(to: crop) else { return nil }
+            context.draw(corner, in: CGRect(x: column * cell, y: (1 - row) * cell, width: side * zoom, height: side * zoom))
+        }
+        return context.makeImage()
     }
 
     private static func galleryWindow() async -> NSWindow? {
