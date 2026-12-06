@@ -6,6 +6,7 @@ import { mountTopHud, mountCornerHud, mountHudStates } from "./previews/hud.js";
 import { mountEdge, mountPill, mountStoryboard } from "./previews/onboard.js";
 import { mountAppshot, mountProseBrief, mountSlotBrief } from "./previews/objects.js";
 import { mountMenuBar } from "./previews/menubar.js";
+import { mountDesk, mountOrbStates, mountHandoff } from "./previews/orb.js";
 
 // Row A mounts today's ui/space app unchanged, behind a stand-in bridge (control.html).
 const control = (view, title) => frame => frame.append(Object.assign(document.createElement("iframe"), { src: `control.html?view=${view}`, title }));
@@ -47,6 +48,12 @@ const ROWS = [
         { id: "i3", name: "I3 · Edge · gap", w: 720, h: 460, render: f => mountTimeline(f, { state: "gap" }) },
         { id: "i4", name: "I4 · Edge · busy", w: 720, h: 460, render: f => mountTimeline(f, { state: "busy" }) },
         { id: "i5", name: "I5 · Edge · CJK, RTL and long titles", w: 720, h: 460, render: f => mountTimeline(f, { state: "overflow" }) },
+    ],
+    // Last, so a saved layout's positions for rows above never land on it.
+    [
+        { id: "j1", name: "J1 · /onboard Active Desktop · Purple Edge Hue + Orb + Slide Overlay (Recommended)", w: 1200, h: 760, render: mountDesk },
+        { id: "j2", name: "J2 · Interactive Orb · Four Live States & Mini-Widget", w: 960, h: 520, render: mountOrbStates },
+        { id: "j3", name: "J3 · In-App /onboard ↔ Desktop HUD Handoff", w: 1200, h: 640, render: mountHandoff },
     ],
 ];
 

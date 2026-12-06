@@ -100,3 +100,8 @@ export const CONTEXT_OUTPUT = [
     "- [note n044] CVC hint reads too quiet next to the card number. Raise it to secondary ink [...]",
     "- [appshot a198] Safari · RFC 0042: Brief objects · docs.example.dev/rfc/0042-brief-objects#payment-order · 14:16 [...]",
 ];
+
+// Row J: the sentence /onboard writes next while the person keeps working, and what they say to
+// the orb. Both land in the same brief.
+export const NEXT = { id: "s5", text: "Wallet buttons now render above the card form in PaymentStep.tsx." };
+export const SPOKEN = { id: "s6", text: "Leave the shipping step alone; it's done." };

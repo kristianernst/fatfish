@@ -2446,3 +2446,1000 @@ kbd {
 :root[data-motion="reduce"] :is(.fx-btn, .fx-tool, .fx-copy, .hud-act, .fx-pill, .rail-b, .cmp-pill, .fx-replay, .fx-seg-b, .sb-b, .sb-beat, .mb-fish, .cmp-ask, .fx-chip):active {
     transform: none;
 }
+
+/* ---- J: /onboard on the desktop ---- */
+/* One violet, one meaning: /onboard is paying attention. It lights the screen's edge, the orb's
+   core and the writing caret, and nothing else: never content, never a button. */
+:root {
+    --ob: 167 139 250;
+    --ob-deep: 124 92 246;
+    /* Thicker than --glass-bg: the HUD sits over any window, and its words must hold on white too. */
+    --ob-mat: rgb(30 30 34 / 0.88);
+    --ob-well: rgb(255 255 255 / 0.07);
+    --ob-edge: inset 0 0 0 1px rgb(var(--ob) / 0.3), inset 0 0 16px rgb(var(--ob) / 0.28), inset 0 0 80px rgb(var(--ob) / 0.1);
+}
+
+:root[data-theme="light"] {
+    --ob: 124 92 246;
+    --ob-deep: 96 62 224;
+    --ob-mat: rgb(250 250 252 / 0.86);
+    --ob-well: rgb(0 0 0 / 0.05);
+    /* Violet on a pale wall reads louder than on a dark one: the same edge, a step quieter. */
+    --ob-edge: inset 0 0 0 1px rgb(var(--ob) / 0.26), inset 0 0 16px rgb(var(--ob) / 0.2), inset 0 0 80px rgb(var(--ob) / 0.07);
+}
+
+.fx-desk.is-ob .dk {
+    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+}
+
+/* The edge: a hairline, a tight bloom and a feather that is gone about 80px in. Breathing lives on
+   ::before and the capture breath on ::after, so the state fade on the layer never fights them. */
+.ob-aura {
+    position: absolute;
+    inset: 0;
+    z-index: 70;
+    border-radius: inherit;
+    pointer-events: none;
+    transition: opacity 520ms ease;
+}
+
+.ob-aura::before,
+.ob-aura::after {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    content: "";
+}
+
+.ob-aura::before {
+    box-shadow: var(--ob-edge);
+}
+
+.ob-aura::after {
+    box-shadow: inset 0 0 0 1px rgb(var(--ob) / 0.4), inset 0 0 32px rgb(var(--ob) / 0.26);
+    opacity: 0;
+}
+
+[data-ob="writing"] .ob-aura {
+    opacity: 0.75;
+}
+
+[data-ob="paused"] .ob-aura {
+    opacity: 0;
+    transition-duration: 360ms;
+}
+
+:root:not([data-motion="reduce"]) [data-ob="listening"] .ob-aura::before {
+    animation: ob-breathe 2.4s ease-in-out infinite;
+}
+
+:root:not([data-motion="reduce"]) [data-ob="capturing"] .ob-aura::before {
+    animation: ob-breathe 5.6s ease-in-out infinite;
+}
+
+:root:not([data-motion="reduce"]) [data-ob="capturing"] .ob-aura::after {
+    animation: ob-edge 3.6s ease-out infinite;
+}
+
+@keyframes ob-breathe {
+    50% {
+        opacity: 0.68;
+    }
+}
+
+@keyframes ob-edge {
+    0%,
+    100% {
+        opacity: 0;
+    }
+
+    10% {
+        opacity: 1;
+    }
+
+    45% {
+        opacity: 0;
+    }
+}
+
+/* The orb: 44pt of glass round one violet core. Each state changes one shape (halo, ring, arc,
+   bars) so it reads still; motion only adds to it. */
+.orb {
+    position: absolute;
+    z-index: 72;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-full);
+    background: var(--ob-mat);
+    box-shadow: var(--glass-rim), 0 0 0 0.5px rgb(var(--ob) / 0.36), 0 0 18px rgb(var(--ob) / 0.22), var(--glass-shadow);
+    cursor: default;
+    transition: box-shadow var(--t-slow) ease, transform var(--t-fast) var(--ease-out);
+}
+
+.orb > :not(.reveal) {
+    grid-area: 1 / 1;
+    border-radius: var(--radius-full);
+    pointer-events: none;
+}
+
+[data-ob="paused"] .orb {
+    box-shadow: var(--glass-rim), var(--glass-shadow);
+}
+
+.orb-halo {
+    width: 44px;
+    height: 44px;
+    background: radial-gradient(closest-side, rgb(var(--ob) / 0.42), rgb(var(--ob) / 0.12) 62%, transparent);
+    opacity: 0;
+    transition: opacity var(--t-slow) ease;
+}
+
+.orb-core {
+    width: 14px;
+    height: 14px;
+    transition: transform 360ms var(--spring), opacity var(--t-base) ease;
+}
+
+.orb-core i,
+.ob-mark,
+.ob-bead {
+    display: block;
+    border-radius: var(--radius-full);
+    background: radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.9), rgb(var(--ob)) 50%, rgb(var(--ob-deep)));
+    box-shadow: 0 0 10px rgb(var(--ob) / 0.6);
+}
+
+.orb-core i {
+    width: 100%;
+    height: 100%;
+}
+
+.orb-ring {
+    width: 28px;
+    height: 28px;
+    box-shadow: inset 0 0 0 1.25px rgb(var(--ob) / 0.9);
+    opacity: 0;
+    transform: scale(1.2);
+    transition: opacity var(--t-base) ease, transform 320ms var(--spring);
+}
+
+.orb-arc {
+    width: 28px;
+    height: 28px;
+    box-sizing: border-box;
+    border: 1.5px solid transparent;
+    border-top-color: rgb(var(--ob));
+    opacity: 0;
+    transform: rotate(45deg);
+    transition: opacity var(--t-base) ease;
+}
+
+.orb-bars {
+    display: flex;
+    gap: 3px;
+    opacity: 0;
+    transform: scale(0.6);
+    transition: opacity var(--t-base) ease, transform 320ms var(--spring);
+}
+
+.orb-bars::before,
+.orb-bars::after {
+    width: 2.5px;
+    height: 12px;
+    border-radius: 1px;
+    background: var(--color-icon-default);
+    content: "";
+}
+
+[data-ob="listening"] .orb-halo {
+    opacity: 1;
+}
+
+[data-ob="listening"] .orb-core {
+    transform: scale(1.3);
+}
+
+[data-ob="capturing"] .orb-ring,
+[data-ob="paused"] .orb-bars {
+    opacity: 1;
+    transform: none;
+}
+
+[data-ob="writing"] .orb-core {
+    transform: scale(0.72);
+}
+
+[data-ob="writing"] .orb-arc {
+    opacity: 1;
+}
+
+[data-ob="paused"] .orb-core {
+    opacity: 0;
+    transform: scale(0.4);
+}
+
+:root:not([data-motion="reduce"]) [data-ob="listening"] .orb-core i {
+    animation: ob-voice 1.7s ease-in-out infinite;
+}
+
+:root:not([data-motion="reduce"]) [data-ob="listening"] .orb-halo {
+    animation: ob-breathe 1.7s ease-in-out infinite;
+}
+
+:root:not([data-motion="reduce"]) [data-ob="capturing"] .orb-ring {
+    animation: ob-iris 3.6s var(--ease-out) infinite;
+}
+
+:root:not([data-motion="reduce"]) [data-ob="capturing"] .orb-core i {
+    animation: ob-blink 3.6s ease-out infinite;
+}
+
+:root:not([data-motion="reduce"]) [data-ob="writing"] .orb-arc {
+    animation: ob-spin 1.4s linear infinite;
+}
+
+:root:not([data-motion="reduce"]) .orb:active {
+    transform: scale(0.94);
+}
+
+/* Listening: the core moves with the voice, never in a loop the eye can count. */
+@keyframes ob-voice {
+    0%,
+    100% {
+        transform: none;
+    }
+
+    20% {
+        transform: scale(1.18);
+    }
+
+    38% {
+        transform: scale(1.04);
+    }
+
+    56% {
+        transform: scale(1.24);
+    }
+
+    74% {
+        transform: scale(1.08);
+    }
+
+    88% {
+        transform: scale(1.14);
+    }
+}
+
+/* Capturing: once per appshot the ring closes on the core like an iris and the core blinks. */
+@keyframes ob-iris {
+    0% {
+        opacity: 0;
+        transform: scale(1.6);
+    }
+
+    8% {
+        opacity: 1;
+    }
+
+    16% {
+        transform: scale(0.9);
+    }
+
+    26%,
+    100% {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+@keyframes ob-blink {
+    0%,
+    8%,
+    26%,
+    100% {
+        transform: none;
+    }
+
+    14% {
+        transform: scale(0.7);
+    }
+}
+
+@keyframes ob-spin {
+    from {
+        transform: rotate(45deg);
+    }
+
+    to {
+        transform: rotate(405deg);
+    }
+}
+
+/* Names on demand: the orb's state to its left, a control's name above it. */
+.orb .reveal {
+    top: 50%;
+    right: calc(100% + 10px);
+    left: auto;
+    transform: translateY(-50%);
+}
+
+[data-view]:not([data-view="orb"]) .orb .reveal,
+.j2-cell .reveal {
+    display: none;
+}
+
+.ob-cap .reveal {
+    top: auto;
+    bottom: calc(100% + 10px);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .orb:hover .reveal,
+    .ob-ib:hover .reveal {
+        opacity: 1;
+        transition-delay: 400ms;
+    }
+
+    .ob-ib:hover,
+    .ob-text:hover {
+        background: var(--glass-hover);
+        color: var(--color-text-primary);
+    }
+}
+
+.ob-ib:focus-visible .reveal {
+    opacity: 1;
+}
+
+.dk > .orb,
+.dk > .ob-cap {
+    right: 16px;
+    bottom: 20px;
+}
+
+.ob-ib {
+    position: relative;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--color-icon-default);
+    cursor: default;
+    transition: transform var(--t-fast) var(--ease-out);
+}
+
+.ob-ib.is-sm {
+    width: 26px;
+    height: 26px;
+}
+
+.ob-ib[aria-pressed="true"] {
+    background: var(--glass-hover);
+    color: var(--color-text-primary);
+}
+
+:root:not([data-motion="reduce"]) :is(.ob-ib, .ob-text):active {
+    transform: scale(0.96);
+}
+
+/* The capsule grows out of the orb to its left: a glass leaf springs to width, then the controls
+   come in through a 2px blur. Closing is quicker than opening. */
+.ob-cap {
+    position: absolute;
+    z-index: 71;
+    width: 344px;
+    height: 44px;
+    pointer-events: none;
+}
+
+.ob-cap-glass {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 44px;
+    border-radius: var(--radius-pill);
+    background: var(--ob-mat);
+    opacity: 0;
+    transition: width 220ms var(--ease-out), opacity var(--t-fast) ease 100ms;
+}
+
+.ob-cap-row {
+    position: absolute;
+    top: 0;
+    right: 50px;
+    bottom: 0;
+    left: 6px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0;
+    filter: blur(2px);
+    transition: opacity var(--t-fast) ease, filter var(--t-fast) ease;
+}
+
+[data-view="widget"] .ob-cap {
+    pointer-events: auto;
+}
+
+[data-view="widget"] .ob-cap-glass {
+    width: 100%;
+    opacity: 1;
+    transition: width 420ms var(--spring), opacity 60ms ease;
+}
+
+[data-view="widget"] .ob-cap-row {
+    opacity: 1;
+    filter: none;
+    transition-delay: 90ms;
+    transition-duration: var(--t-base);
+}
+
+:root[data-motion="reduce"] .ob-cap-glass,
+:root[data-motion="reduce"] [data-view="widget"] .ob-cap-glass {
+    transition: opacity var(--t-base) ease;
+}
+
+.ob-cap-input {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 6px;
+    border: 0;
+    background: transparent;
+    color: var(--color-text-primary);
+    font-size: var(--type-ui-size);
+    outline: none;
+}
+
+.ob-rule {
+    flex: none;
+    width: 1px;
+    height: 18px;
+    margin: 0 4px;
+    background: var(--color-text-primary);
+    opacity: 0.14;
+}
+
+:is(.ob-cap-input, .ob-field input)::placeholder {
+    color: var(--color-text-secondary);
+}
+
+.cv-frame :is(.ob-cap-input, .ob-field input):focus-visible {
+    box-shadow: none;
+}
+
+.cv-frame .ob-cap:has(.ob-cap-input:focus-visible) .ob-cap-glass,
+.cv-frame .ob-field:has(input:focus-visible) {
+    box-shadow: var(--glass-rim), 0 0 0 2px var(--color-accent-control);
+}
+
+/* The sheet: thick glass on the right edge, as tall as what it holds and docked above the orb, so
+   the brief grows up from where the person replies. What it saw on top, what it wrote under it, and
+   the three things a person does from here at the bottom. */
+.ob-sheet {
+    position: absolute;
+    right: 16px;
+    bottom: 76px;
+    max-height: calc(100% - 112px);
+    z-index: 71;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    width: 320px;
+    box-sizing: border-box;
+    padding: 14px var(--space-4) var(--space-3);
+    border-radius: 22px;
+    background: var(--ob-mat);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    backdrop-filter: blur(28px) saturate(180%);
+    box-shadow: var(--glass-rim), var(--glass-shadow);
+    color: var(--color-text-primary);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--t-fast) ease 80ms, transform 260ms var(--ease-out);
+}
+
+:root:not([data-motion="reduce"]) [data-view]:not([data-view="sheet"]) .ob-sheet {
+    transform: translateX(calc(100% + 24px));
+}
+
+[data-view="sheet"] .ob-sheet {
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity var(--t-slow) ease, transform 420ms var(--ease-drawer);
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+    :is(.ob-sheet, .orb, .ob-cap-glass) {
+        background: var(--glass-solid);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+}
+
+.ob-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: 28px;
+}
+
+.ob-mark {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    box-shadow: 0 0 6px rgb(var(--ob) / 0.6);
+}
+
+[data-ob="paused"] .ob-mark {
+    background: var(--color-icon-muted);
+    box-shadow: none;
+}
+
+.ob-title {
+    flex: 1;
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 20px;
+}
+
+.ob-head .ob-ib {
+    margin-right: -6px;
+}
+
+.ob-seen {
+    display: flex;
+    gap: var(--space-2);
+}
+
+.ob-seen .thumb {
+    border-radius: 6px;
+    box-shadow: 0 0 0 0.5px rgb(127 127 127 / 0.3);
+}
+
+.ob-prose {
+    flex: 0 1 auto;
+    min-height: 0;
+    margin: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    color: var(--color-text-tertiary);
+    font-size: 14px;
+    line-height: 21px;
+    text-wrap: pretty;
+}
+
+.ob-s.is-sure {
+    color: var(--color-text-primary);
+}
+
+.ob-s.is-out {
+    display: none;
+}
+
+.ob-s i {
+    font-style: normal;
+}
+
+:root:not([data-motion="reduce"]) .ob-s.is-writing i {
+    animation: ob-word 320ms var(--ease-out) both;
+    animation-delay: calc(var(--i) * 70ms);
+}
+
+@keyframes ob-word {
+    from {
+        opacity: 0;
+        filter: blur(3px);
+    }
+}
+
+.ob-caret {
+    display: none;
+    width: 2px;
+    height: 15px;
+    margin-left: 2px;
+    border-radius: 1px;
+    background: rgb(var(--ob));
+    vertical-align: -2px;
+}
+
+.ob-s.is-writing .ob-caret {
+    display: inline-block;
+}
+
+:root:not([data-motion="reduce"]) .ob-s.is-writing .ob-caret {
+    animation: ob-word 200ms calc(var(--i) * 70ms) both, blink 1s steps(1) calc(var(--i) * 70ms + 400ms) infinite;
+}
+
+.ob-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.ob-field {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 40px;
+    box-sizing: border-box;
+    padding: 0 var(--space-3) 0 4px;
+    border-radius: var(--radius-pill);
+    background: var(--ob-well);
+}
+
+.ob-field input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--color-text-primary);
+    font-size: var(--type-ui-size);
+    outline: none;
+}
+
+.ob-acts {
+    display: flex;
+    justify-content: space-between;
+    margin: 0 -6px;
+}
+
+.ob-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--color-text-secondary);
+    font-size: var(--type-caption-size);
+    font-weight: 500;
+    cursor: default;
+    transition: transform var(--t-fast) var(--ease-out);
+}
+
+.ob-seg {
+    display: flex;
+    gap: 2px;
+}
+
+.ob-seg-rule {
+    width: 1px;
+    height: 20px;
+    margin: 0 var(--space-3);
+    background: var(--color-border-default);
+}
+
+/* J2: the states up close, over a dark editor and a light page (screen content keeps its colours). */
+.j2 {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-5);
+    background: var(--color-bg-surface);
+}
+
+.j2-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 96px) 1fr;
+    column-gap: var(--space-4);
+    align-items: center;
+    justify-items: center;
+}
+
+.j2-head p {
+    margin: 0;
+    color: var(--color-text-secondary);
+    font-size: var(--type-caption-size);
+    font-weight: 500;
+    line-height: var(--type-caption-leading);
+}
+
+.j2-band {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    border-radius: 14px;
+    box-shadow: 0 0 0 1px var(--color-border-subtle);
+}
+
+.j2-bg {
+    position: absolute;
+    inset: 0;
+}
+
+.j2-bg .thumb {
+    border-radius: 0;
+    box-shadow: none;
+}
+
+/* The orbs sit on the page's body text, the heading clear above them. */
+.j2-band.is-light .thumb {
+    margin-top: -56px;
+}
+
+.j2-cell,
+.j2-cap {
+    position: relative;
+    zoom: 1.25;
+}
+
+.j2-cell {
+    width: 44px;
+    height: 44px;
+}
+
+.j2-cell .orb,
+.j2-cap > :is(.orb, .ob-cap) {
+    right: 0;
+    bottom: 0;
+}
+
+.j2-cap {
+    width: 344px;
+    height: 44px;
+}
+
+/* J3: fatfish on the left, the desktop on the right, one brief between them. */
+.j3 {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    grid-template-rows: auto 1fr;
+    grid-template-columns: 620px 1fr;
+    gap: var(--space-2) var(--space-5);
+    padding: var(--space-5);
+    background: var(--color-bg-surface);
+}
+
+.j3-cap {
+    margin: 0;
+    color: var(--color-text-secondary);
+    font-size: var(--type-caption-size);
+    font-weight: 500;
+    line-height: var(--type-caption-leading);
+}
+
+.j3-desk {
+    position: relative;
+    overflow: hidden;
+    border-radius: 12px;
+    box-shadow: 0 0 0 1px var(--color-border-subtle);
+}
+
+.j3-desk .dk {
+    border-radius: inherit;
+}
+
+.j3-desk .ob-sheet {
+    right: 12px;
+    bottom: 72px;
+    max-height: calc(100% - 106px);
+    width: 252px;
+}
+
+.j3-desk .dk > :is(.orb, .ob-cap) {
+    right: 12px;
+    bottom: 16px;
+}
+
+.j3-desk .ob-prose {
+    font-size: var(--type-ui-size);
+    line-height: 19px;
+}
+
+.ob-bead {
+    position: absolute;
+    z-index: 80;
+    width: 12px;
+    height: 12px;
+    box-shadow: 0 0 14px rgb(var(--ob) / 0.7);
+    pointer-events: none;
+}
+
+.ob-app {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    border-radius: 12px;
+    background: var(--color-bg-elevated);
+    box-shadow: 0 0 0 1px var(--color-border-subtle), var(--shadow-card);
+    color: var(--color-text-primary);
+}
+
+.ob-app-chrome {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 12px;
+}
+
+.ob-app-chrome i {
+    width: 10px;
+    height: 10px;
+    border-radius: var(--radius-full);
+    background: var(--color-border-default);
+}
+
+.ob-app-chrome span {
+    flex: 1;
+    margin-right: 46px;
+    color: var(--color-text-tertiary);
+    font-size: var(--type-caption-size);
+    font-weight: 500;
+    text-align: center;
+}
+
+.ob-app-body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: var(--space-3);
+    min-height: 0;
+    padding: var(--space-2) var(--space-6) var(--space-5);
+}
+
+.ob-app-kicker {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0;
+    color: var(--color-text-secondary);
+    font-size: var(--type-caption-size);
+    font-weight: 500;
+    line-height: var(--type-caption-leading);
+}
+
+.ob-app-title {
+    align-self: flex-start;
+    margin: 0 -6px;
+    padding: 0 6px;
+    border-radius: var(--radius-md);
+    font-size: var(--type-page-size);
+    font-weight: 600;
+    line-height: var(--type-page-leading);
+    letter-spacing: -0.015em;
+    outline: none;
+}
+
+.ob-app-title.is-lit {
+    animation: ob-lit 1400ms ease-out;
+}
+
+@keyframes ob-lit {
+    from {
+        background: var(--color-accent-control-soft);
+    }
+}
+
+.ob-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0 -8px;
+    padding: 0;
+    list-style: none;
+}
+
+.ob-line {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    padding: 5px var(--space-2);
+    border-radius: 10px;
+    color: var(--color-text-tertiary);
+    font-size: var(--type-info-size);
+    line-height: var(--type-info-leading);
+}
+
+.ob-line.is-sure {
+    color: var(--color-text-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .ob-line:hover {
+        background: var(--color-bg-panel);
+    }
+}
+
+.ob-line-text {
+    flex: 1;
+    border-radius: 4px;
+    outline: none;
+}
+
+.cv-frame .ob-line-text:focus {
+    background: var(--color-accent-control-soft);
+    box-shadow: none;
+    color: var(--color-text-primary);
+}
+
+/* A guess keeps its confirm in view; leaving out waits for hover, like every other name. */
+.ob-line-acts {
+    display: flex;
+    flex: none;
+    gap: 2px;
+    margin: -2px -4px -2px 0;
+}
+
+.ob-line-acts [data-act="out"] {
+    opacity: 0;
+    transition: opacity var(--t-fast) ease;
+}
+
+.ob-line:is(:hover, :focus-within) [data-act="out"] {
+    opacity: 1;
+}
+
+.ob-line.is-sure [data-act="confirm"],
+.ob-line-out,
+.ob-line.is-out :is(.ob-line-text, .ob-line-acts) {
+    display: none;
+}
+
+.ob-line.is-out .ob-line-out {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-3);
+    font-size: var(--type-ui-size);
+}
+
+.ob-app-label {
+    margin: var(--space-2) 0 0;
+    color: var(--color-text-secondary);
+    font-size: var(--type-caption-size);
+    font-weight: 500;
+    line-height: var(--type-caption-leading);
+}
+
+.ob-moments {
+    display: flex;
+    gap: var(--space-3);
+}
+
+.ob-app-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: auto;
+}
+
+.ob-field.is-app {
+    height: 44px;
+    padding: 0 var(--space-4);
+    background: var(--color-bg-panel);
+}
+
+:root[data-theme="light"] .ob-field.is-app {
+    background: var(--color-bg-surface);
+}
+
+.ob-app-acts {
+    display: flex;
+    justify-content: space-between;
+}
+
+.ob-app-acts kbd {
+    margin-left: 2px;
+    background: none;
+    box-shadow: none;
+}

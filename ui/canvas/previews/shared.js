@@ -68,6 +68,8 @@ const GLYPHS = {
     window: '<rect x="2.25" y="3" width="11.5" height="10" rx="2"/><path d="M2.25 6h11.5"/>',
     commit: '<circle cx="8" cy="8" r="2.25"/><path d="M2 8h3.75M10.25 8H14"/>',
     gear: '<circle cx="8" cy="8" r="2"/><path d="M8 1.75v2M8 12.25v2M1.75 8h2M12.25 8h2M3.6 3.6 5 5M11 11l1.4 1.4M3.6 12.4 5 11M11 5l1.4-1.4"/>',
+    panel: '<rect x="2.25" y="3" width="11.5" height="10" rx="2"/><path d="M9.75 3v10"/>',
+    open: '<path d="M5.5 10.5 11 5M6.5 5H11v4.5"/>',
 };
 
 // One line weight at every size: 1.5px on screen whatever the glyph's box.
