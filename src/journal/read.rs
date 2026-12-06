@@ -386,6 +386,13 @@ impl Journal {
             )?;
             if matches!(scope, Forget::All) {
                 self.db.execute("DELETE FROM coverage_gaps", &[])?;
+                if self.db.scalar(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+                    &[],
+                )? == Cell::Integer(1)
+                {
+                    self.db.execute("DELETE FROM sessions", &[])?;
+                }
             }
             collect_orphans(&self.db)
         })?;
@@ -620,6 +627,16 @@ fn collect_orphans(db: &Connection) -> Result<(), String> {
     }
     db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
     db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
+    if db.scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+        &[],
+    )? == Cell::Integer(1)
+    {
+        db.execute(
+            "DELETE FROM sessions WHERE brief_item_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.observation_id=sessions.brief_item_id)",
+            &[],
+        )?;
+    }
     db.execute(
         "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
         &[],
@@ -781,6 +798,13 @@ fn forget_predicate(scope: &Forget) -> Result<(&'static str, Vec<String>), Strin
             "workspace_id=?1 AND observation_id=?2",
             vec![workspace.as_str().into(), observation_id.clone()],
         ),
+        Forget::Ref {
+            workspace,
+            reference,
+        } => (
+            "workspace_id=?1 AND (json_extract(envelope_json,'$.item.ref')=?2 OR (substr(?2,1,8)='onboard:' AND substr(json_extract(envelope_json,'$.item.ref'),1,length(?2)+1)=?2||':'))",
+            vec![workspace.as_str().into(), reference.clone()],
+        ),
         Forget::All => ("1", vec![]),
     })
 }
@@ -805,6 +829,19 @@ fn forget_matches_submission(
         Forget::Workspace(workspace) => submission.workspace == *workspace,
         // A pending submission has no observation id yet.
         Forget::Item { .. } => false,
+        Forget::Ref {
+            workspace,
+            reference,
+        } => {
+            submission.workspace == *workspace
+                && submission.metadata["item"]["ref"]
+                    .as_str()
+                    .is_some_and(|r| {
+                        r == reference
+                            || (reference.starts_with("onboard:")
+                                && r.starts_with(&format!("{reference}:")))
+                    })
+        }
         Forget::All => true,
     })
 }

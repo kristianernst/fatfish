@@ -104,6 +104,11 @@ pub enum Forget {
         workspace: WorkspaceId,
         observation_id: String,
     },
+    /// Stored items matching `$.item.ref` (and `onboard:<slug>:*` children for an onboard ref).
+    Ref {
+        workspace: WorkspaceId,
+        reference: String,
+    },
     All,
 }
 

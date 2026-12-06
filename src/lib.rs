@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod fixtures;
 pub mod journal;
+pub mod onboard;
 pub mod owner;
 pub mod owner_ui;
 pub mod policy;

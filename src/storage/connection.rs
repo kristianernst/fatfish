@@ -31,6 +31,7 @@ type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
 type BindText = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, Destructor) -> c_int;
 type BindBlob = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, Destructor) -> c_int;
 type BindInteger = unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
+type BindNull = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type Key = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
 type Limit = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 
@@ -81,6 +82,7 @@ mod linked {
             d: Destructor,
         ) -> c_int;
         pub(super) fn sqlite3_bind_int64(stmt: *mut c_void, i: c_int, v: i64) -> c_int;
+        pub(super) fn sqlite3_bind_null(stmt: *mut c_void, i: c_int) -> c_int;
         pub(super) fn sqlite3_limit(db: *mut c_void, id: c_int, v: c_int) -> c_int;
         pub(super) fn sqlite3_key(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
         pub(super) fn sqlite3_rekey(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
@@ -104,6 +106,7 @@ pub(super) struct SqlCipher {
     bind_text: BindText,
     bind_blob: BindBlob,
     bind_integer: BindInteger,
+    bind_null: BindNull,
     limit: Limit,
     autocommit: Count,
     pub(super) key: Option<Key>,
@@ -130,6 +133,7 @@ impl SqlCipher {
             bind_text: sqlite3_bind_text,
             bind_blob: sqlite3_bind_blob,
             bind_integer: sqlite3_bind_int64,
+            bind_null: sqlite3_bind_null,
             limit: sqlite3_limit,
             autocommit: sqlite3_get_autocommit,
             key: Some(sqlite3_key),
@@ -221,6 +225,7 @@ pub(crate) enum Param<'a> {
     Text(&'a str),
     Blob(&'a [u8]),
     Integer(i64),
+    Null,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -357,6 +362,7 @@ impl Connection {
                         None,
                     ),
                     Param::Integer(value) => (self.api.bind_integer)(handle, index, *value),
+                    Param::Null => (self.api.bind_null)(handle, index),
                     _ => return Err("parameter_limit".into()),
                 }
             };
@@ -628,6 +634,53 @@ impl VerifiedCipher {
         raw: bool,
     ) -> Result<Connection, String> {
         self.keyed(path, key, readonly, raw, None)
+    }
+
+    /// Opens an ephemeral `/onboard` hot SQLCipher store keyed with a per-session
+    /// 32-byte raw DEK (`PRAGMA cipher_compatibility = 4`, `temp_store = MEMORY`,
+    /// `journal_mode = WAL`, `synchronous = NORMAL`).
+    pub(crate) fn open_hot(
+        &self,
+        path: &Path,
+        key: &[u8],
+        readonly: bool,
+    ) -> Result<Connection, String> {
+        if key.len() != 32 {
+            return Err("key_must_be_32_bytes".into());
+        }
+        let path = &canonical_store_path(path);
+        if !path.is_absolute()
+            || !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        {
+            return Err("reserved_database_required".into());
+        }
+        let connection = self.api.connection(path, readonly)?;
+        connection.key(key, true)?;
+        connection.execute("PRAGMA cipher_compatibility = 4", &[])?;
+        connection.scalar("SELECT count(*) FROM sqlite_schema", &[])?;
+        for sql in [
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA secure_delete=ON",
+            "PRAGMA foreign_keys=ON",
+            "PRAGMA mmap_size=0",
+            "PRAGMA busy_timeout=5000",
+            "PRAGMA synchronous=NORMAL",
+        ] {
+            connection.execute(sql, &[])?;
+        }
+        if readonly {
+            connection.execute("PRAGMA query_only=ON", &[])?;
+        } else {
+            connection.execute("PRAGMA journal_mode=WAL", &[])?;
+        }
+        if connection.scalar_text("PRAGMA temp_store")? != "2"
+            || connection.scalar_text("PRAGMA foreign_keys")? != "1"
+            || connection.scalar_text("PRAGMA synchronous")? != "1"
+            || (!readonly && connection.scalar_text("PRAGMA journal_mode")? != "wal")
+        {
+            return Err("unsafe_runtime_settings".into());
+        }
+        Ok(connection)
     }
 
     fn keyed(

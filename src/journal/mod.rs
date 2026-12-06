@@ -329,6 +329,10 @@ impl Journal {
         &self.directory
     }
 
+    pub(crate) fn db(&self) -> &Connection {
+        &self.db
+    }
+
     fn now(&self) -> String {
         self.clock
             .as_ref()
