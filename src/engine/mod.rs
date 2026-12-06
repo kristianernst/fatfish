@@ -6,6 +6,7 @@ mod consent;
 mod context;
 mod ingest;
 mod lens;
+mod moments;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,7 @@ pub use crate::runtime::sink::Issue;
 pub use consent::{Ask, Consent, Hold, Set};
 pub use ingest::{Ingested, Line, Reject, looks_secret};
 pub use lens::Window;
+pub use moments::{Moment, group_moments};
 pub use status::{Continuity, Gap, Health, Source, State, upgrade_line};
 
 use std::fs::{self, DirBuilder, OpenOptions};

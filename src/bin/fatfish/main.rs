@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use fatfish_spikes::engine::{
     Ask, Brief, Consent, Continuity, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
-    Reader, Reads, Reject, Selector, Status, Window,
+    Reader, Reads, Reject, Selector, Status, Window, group_moments,
 };
 use fatfish_spikes::journal::RUNTIME_TELEMETRY_OFF;
 use fatfish_spikes::policy::clock::MonotonicClock;
@@ -56,7 +56,14 @@ fn options(command: &str) -> &'static [&'static str] {
         "feed-git" => &["--chain", "--global"],
         "capture" => &["--dry-run"],
         "capture-window" => &["--dry-run", "--grab"],
-        "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
+        "search" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
+        "recent" => &[
+            "--limit",
+            "--since",
+            "--feeder",
+            "--snippet-bytes",
+            "--moments",
+        ],
         "show" => &["--id"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
@@ -406,13 +413,15 @@ impl Cli {
             "recent" => {
                 let hits = reader()?.recent(&query).map_err(|e| self.since_usage(e))?;
                 let filtered = self.args.has("--since") || self.args.has("--feeder");
-                self.hits(
-                    &hits,
-                    match filtered {
-                        true => "Nothing matched these filters. Loosen --since or --feeder",
-                        false => "Nothing stored yet. See fatfish ingest --help",
-                    },
-                )
+                let empty = match filtered {
+                    true => "Nothing matched these filters. Loosen --since or --feeder",
+                    false => "Nothing stored yet. See fatfish ingest --help",
+                };
+                if self.args.has("--moments") {
+                    self.moments(&hits, empty)
+                } else {
+                    self.hits(&hits, empty)
+                }
             }
             "show" => {
                 let Some(id) = self.args.one("--id") else {
@@ -881,6 +890,25 @@ impl Cli {
         } else {
             for row in rows::rows(hits, OffsetDateTime::now_utc(), &local_offset) {
                 say(&row)?;
+            }
+        }
+        Ok(0)
+    }
+
+    fn moments(&self, hits: &[Hit], empty: &str) -> Result<u8, Fail> {
+        let moments = group_moments(hits, OffsetDateTime::now_utc(), &local_offset);
+        if self.json {
+            emit(Ordered(&[
+                ("schema_version", json!(1)),
+                ("moments", json!(moments)),
+            ]))?;
+        } else if moments.is_empty() {
+            if !empty.is_empty() {
+                say(empty)?;
+            }
+        } else {
+            for line in rows::moments(&moments) {
+                say(&line)?;
             }
         }
         Ok(0)

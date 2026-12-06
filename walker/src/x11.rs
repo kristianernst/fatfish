@@ -3,18 +3,27 @@
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, GrabMode, ImageOrder,
-    KeyButMask, ModMask, Window,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, GrabMode, ImageFormat,
+    ImageOrder, KeyButMask, ModMask, Screen, Visualid, Visualtype, Window,
 };
 use x11rb::rust_connection::RustConnection;
 
 pub struct Focus {
+    pub xid: Window,
     pub pid: u32,
     pub title: String,
     pub instance: String,
     pub class: String,
     pub gtk_id: String,
     pub kde: String,
+}
+
+pub struct CapturedWindowImage {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
 }
 
 pub fn is_fatfish(class: &str, instance: &str) -> bool {
@@ -38,6 +47,7 @@ pub fn focus() -> Result<Focus, String> {
         title
     };
     Ok(Focus {
+        xid: window,
         pid: cardinal(&conn, window, atom(&conn, b"_NET_WM_PID")?).unwrap_or(0),
         title,
         instance,
@@ -45,6 +55,101 @@ pub fn focus() -> Result<Focus, String> {
         gtk_id: text(&conn, window, b"_GTK_APPLICATION_ID"),
         kde: text(&conn, window, b"_KDE_NET_WM_DESKTOP_FILE"),
     })
+}
+
+/// Window-scoped X11 capture only: never grabs the root window.
+pub fn capture_window_image(xid: Window) -> Result<CapturedWindowImage, String> {
+    if xid == 0 {
+        return Err("No focused window for image capture.".into());
+    }
+    let (conn, screen_idx) = display_screen()?;
+    let screen = &conn.setup().roots[screen_idx];
+    let root = screen.root;
+    if xid == root {
+        return Err("Refusing root window capture.".into());
+    }
+    let geom = conn
+        .get_geometry(xid)
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?;
+    let width = u32::from(geom.width);
+    let height = u32::from(geom.height);
+    if width == 0
+        || height == 0
+        || width > fatfish_walker::image::MAX_IMAGE_DIM
+        || height > fatfish_walker::image::MAX_IMAGE_DIM
+        || u64::from(width) * u64::from(height) > fatfish_walker::image::MAX_IMAGE_PIXELS
+    {
+        return Err("Window dimensions outside capture limits.".into());
+    }
+    let origin = conn
+        .translate_coordinates(xid, root, 0, 0)
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?;
+    let reply = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            xid,
+            0,
+            0,
+            geom.width,
+            geom.height,
+            !0,
+        )
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?;
+    let visual_id = if reply.visual != 0 {
+        reply.visual
+    } else {
+        conn.get_window_attributes(xid)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?
+            .visual
+    };
+    let pixmap_fmt = conn
+        .setup()
+        .pixmap_formats
+        .iter()
+        .find(|f| f.depth == reply.depth)
+        .ok_or_else(|| format!("No X11 pixmap format for depth {}.", reply.depth))?;
+    let visual = find_visual(screen, visual_id)
+        .ok_or_else(|| format!("No X11 visual metadata for visual {visual_id}."))?;
+    let byte_order = if u8::from(conn.setup().image_byte_order) == u8::from(ImageOrder::MSB_FIRST) {
+        fatfish_walker::image::ByteOrder::MsbFirst
+    } else {
+        fatfish_walker::image::ByteOrder::LsbFirst
+    };
+    let fmt = fatfish_walker::image::ZPixmapFormat {
+        width,
+        height,
+        depth: reply.depth,
+        bits_per_pixel: pixmap_fmt.bits_per_pixel,
+        scanline_pad: pixmap_fmt.scanline_pad,
+        byte_order,
+        red_mask: visual.red_mask,
+        green_mask: visual.green_mask,
+        blue_mask: visual.blue_mask,
+    };
+    let rgba = fatfish_walker::image::unpack_zpixmap_to_rgba(&reply.data, &fmt)?;
+    Ok(CapturedWindowImage {
+        rgba,
+        width,
+        height,
+        origin_x: i32::from(origin.dst_x),
+        origin_y: i32::from(origin.dst_y),
+    })
+}
+
+fn find_visual(screen: &Screen, visual_id: Visualid) -> Option<&Visualtype> {
+    screen
+        .allowed_depths
+        .iter()
+        .flat_map(|depth| depth.visuals.iter())
+        .find(|visual| visual.visual_id == visual_id)
 }
 
 /// Block until Control-Alt-Super-F. The grab dies when this process exits.
@@ -85,7 +190,7 @@ pub fn wait_for_chord() -> Result<(), String> {
     }
 }
 
-fn display() -> Result<(RustConnection, Window), String> {
+fn display_screen() -> Result<(RustConnection, usize), String> {
     let Ok(raw) = std::env::var("DISPLAY") else {
         return Err("No display on this machine.".into());
     };
@@ -97,12 +202,15 @@ fn display() -> Result<(RustConnection, Window), String> {
     }
     let (conn, screen) =
         RustConnection::connect(None).map_err(|_| "No display on this machine.")?;
-    let root = conn
-        .setup()
-        .roots
-        .get(screen)
-        .map(|screen| screen.root)
-        .ok_or("No display on this machine.")?;
+    if conn.setup().roots.get(screen).is_none() {
+        return Err("No display on this machine.".into());
+    }
+    Ok((conn, screen))
+}
+
+fn display() -> Result<(RustConnection, Window), String> {
+    let (conn, screen) = display_screen()?;
+    let root = conn.setup().roots[screen].root;
     Ok((conn, root))
 }
 

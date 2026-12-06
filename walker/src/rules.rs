@@ -318,6 +318,12 @@ pub fn read_sandbox(pid: u32) -> Option<String> {
     sandbox_id(info.as_deref(), &cgroup)
 }
 
+/// True when the window belongs to an excluded password manager/keychain/auth app
+/// or a private/incognito browser window (FAT-29 parity).
+pub fn is_excluded_window(bundle_id: &str, app_name: &str, window_title: &str) -> bool {
+    fatfish_walker::image::check_window_exclusion(bundle_id, app_name, window_title).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +492,24 @@ mod tests {
         assert_eq!(last_chars("åéî", 2), "éî");
         assert_eq!(last_chars("ab", 10), "ab");
         assert_eq!(last_chars("ab", 0), "");
+    }
+
+    #[test]
+    fn excluded_windows_are_detected() {
+        assert!(is_excluded_window(
+            "org.keepassxc.KeePassXC",
+            "KeePassXC",
+            "Vault"
+        ));
+        assert!(is_excluded_window(
+            "firefox",
+            "Firefox",
+            "Search — Private Browsing"
+        ));
+        assert!(!is_excluded_window(
+            "org.fatfish.Fixture",
+            "Fixture",
+            "Fixture notes"
+        ));
     }
 }

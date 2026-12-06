@@ -5,10 +5,12 @@
 use async_executor::LocalExecutor;
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::bus::{BusProxy, StatusProxy};
+use atspi::proxy::component::ComponentProxy;
 use atspi::proxy::document::DocumentProxy;
 use atspi::proxy::hyperlink::HyperlinkProxy;
 use atspi::proxy::text::TextProxy;
-use atspi::{Interface, ObjectRefOwned, Role, State, StateSet};
+use atspi::{CoordType, Interface, ObjectRefOwned, Role, State, StateSet};
+use fatfish_walker::image::MaskRect;
 use futures_lite::future::zip;
 use serde::Serialize;
 use zbus::Connection;
@@ -25,6 +27,9 @@ const NULL_PATH: &str = "/org/a11y/atspi/null";
 pub struct Tree {
     pub app: String,
     pub nodes: Vec<Node>,
+    pub password_rects: Vec<MaskRect>,
+    pub password_mask_failed: bool,
+    pub title_only: bool,
 }
 
 #[derive(Serialize)]
@@ -89,7 +94,7 @@ async fn registry(session_addr: &str) -> Result<(Connection, Vec<ObjectRefOwned>
     Ok((a11y, apps))
 }
 
-pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
+pub async fn tree(session_addr: &str, focus: &Focus, with_image: bool) -> Result<Tree, String> {
     let (a11y, apps) = registry(session_addr).await?;
     let mut others = Vec::new();
     for app in &apps {
@@ -106,7 +111,7 @@ pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
         }
         let owned = |frame: &Frame| frame.active || titled(frame, focus);
         if let Some(frame) = find_frame(&a11y, dest, path, owned).await {
-            return Ok(read_app(&a11y, dest, path, &frame, focus).await);
+            return Ok(read_app(&a11y, dest, path, &frame, focus, with_image).await);
         }
     }
     // A sandboxed app's bus pid is not its window's pid. Its frame must be
@@ -114,7 +119,7 @@ pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
     for (dest, path) in others {
         let sandboxed = |frame: &Frame| frame.active && titled(frame, focus);
         if let Some(frame) = find_frame(&a11y, dest, path, sandboxed).await {
-            return Ok(read_app(&a11y, dest, path, &frame, focus).await);
+            return Ok(read_app(&a11y, dest, path, &frame, focus, with_image).await);
         }
     }
     Ok(title_only(focus))
@@ -122,7 +127,7 @@ pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
 
 /// Wayland has no focus API, so the one frame on the a11y bus whose state
 /// is active is the window in front. None or several: nothing is read.
-pub async fn active(session_addr: &str) -> Result<(Focus, Tree), String> {
+pub async fn active(session_addr: &str, with_image: bool) -> Result<(Focus, Tree), String> {
     let (a11y, apps) = registry(session_addr).await?;
     let mut found = None;
     for app in &apps {
@@ -149,6 +154,7 @@ pub async fn active(session_addr: &str) -> Result<(Focus, Tree), String> {
         Err(_) => String::new(),
     };
     let focus = Focus {
+        xid: 0,
         pid: process_id(&a11y, dest).await.unwrap_or(0),
         title: frame.name.clone(),
         instance: String::new(),
@@ -156,7 +162,7 @@ pub async fn active(session_addr: &str) -> Result<(Focus, Tree), String> {
         gtk_id: app,
         kde: String::new(),
     };
-    let tree = read_app(&a11y, dest, path, &frame, &focus).await;
+    let tree = read_app(&a11y, dest, path, &frame, &focus, with_image).await;
     Ok((focus, tree))
 }
 
@@ -268,6 +274,7 @@ async fn read_app(
     app_path: &str,
     frame: &Frame,
     focus: &Focus,
+    with_image: bool,
 ) -> Tree {
     let app = match proxy(conn, dest, app_path).await {
         Ok(node) => node.name().await.unwrap_or_default(),
@@ -279,20 +286,32 @@ async fn read_app(
         depth: 0,
         in_nav: false,
     };
-    let Some(mut nodes) = walk(conn, root).await else {
+    let Some(mut walked) = walk(conn, root, with_image).await else {
         return title_only(focus);
     };
-    if nodes.is_empty() {
+    if walked.nodes.is_empty() {
         return title_only(focus);
     }
-    if nodes[0].title.is_empty() {
-        nodes[0].title = if frame.name.is_empty() {
+    if walked.nodes[0].title.is_empty() {
+        walked.nodes[0].title = if frame.name.is_empty() {
             focus.title.clone()
         } else {
             frame.name.clone()
         };
     }
-    Tree { app, nodes }
+    Tree {
+        app,
+        nodes: walked.nodes,
+        password_rects: walked.password_rects,
+        password_mask_failed: walked.password_mask_failed,
+        title_only: false,
+    }
+}
+
+struct Walked {
+    nodes: Vec<Node>,
+    password_rects: Vec<MaskRect>,
+    password_mask_failed: bool,
 }
 
 /// A queued node and where it goes: its parent's record and its place
@@ -305,8 +324,10 @@ struct Slot {
 /// Depth-first walk that reads up to `BATCH` queued nodes at once, then
 /// rebuilds document order from the parent links. `None` when a terminal
 /// role was met: the window is title-only.
-async fn walk(conn: &Connection, root: Job) -> Option<Vec<Node>> {
+async fn walk(conn: &Connection, root: Job, with_image: bool) -> Option<Walked> {
     let mut read: Vec<(Option<Node>, Vec<Option<usize>>)> = Vec::new();
+    let mut password_rects = Vec::new();
+    let mut password_mask_failed = false;
     let mut stack = vec![Slot {
         job: root,
         parent: None,
@@ -319,7 +340,7 @@ async fn walk(conn: &Connection, root: Job) -> Option<Vec<Node>> {
             let ex = LocalExecutor::new();
             let tasks: Vec<_> = batch
                 .iter()
-                .map(|slot| ex.spawn(read_node(conn, &slot.job)))
+                .map(|slot| ex.spawn(read_node(conn, &slot.job, with_image)))
                 .collect();
             ex.run(async {
                 let mut out = Vec::with_capacity(tasks.len());
@@ -335,6 +356,13 @@ async fn walk(conn: &Connection, root: Job) -> Option<Vec<Node>> {
                 None => continue,
                 Some(Read::Terminal) => return None,
                 Some(Read::Node(node, children)) => (node, children),
+                Some(Read::Secret(node, rect)) => {
+                    match rect {
+                        Some(rect) => password_rects.push(rect),
+                        None => password_mask_failed = true,
+                    }
+                    (node, Vec::new())
+                }
             };
             let index = read.len();
             if let Some((parent, place)) = slot.parent {
@@ -348,6 +376,11 @@ async fn walk(conn: &Connection, root: Job) -> Option<Vec<Node>> {
                 });
             }
         }
+    }
+    // Fail closed if MAX_NODES truncated the tree while capturing an image, since
+    // unvisited subtrees could still contain password fields.
+    if with_image && !stack.is_empty() {
+        password_mask_failed = true;
     }
     for index in 0..read.len() {
         let text_children = read[index].1.iter().flatten().any(|&child| {
@@ -367,15 +400,20 @@ async fn walk(conn: &Connection, root: Job) -> Option<Vec<Node>> {
         nodes.extend(node.take());
         order.extend(children.iter().rev().flatten());
     }
-    Some(nodes)
+    Some(Walked {
+        nodes,
+        password_rects,
+        password_mask_failed,
+    })
 }
 
 enum Read {
     Terminal,
     Node(Node, Vec<Job>),
+    Secret(Node, Option<MaskRect>),
 }
 
-async fn read_node(conn: &Connection, job: &Job) -> Option<Read> {
+async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Read> {
     let node = proxy(conn, &job.dest, &job.path).await.ok()?;
     // Calls in one zip go out together, so a node costs three round trips.
     // Name and text wait until the node is known not to be a secret.
@@ -394,6 +432,10 @@ async fn read_node(conn: &Connection, job: &Job) -> Option<Read> {
     }
     if mapped.secret {
         let node = blank(job.depth, mapped.role, mapped.subrole);
+        if with_image {
+            let rect = component_extents(conn, &job.dest, &job.path).await;
+            return Some(Read::Secret(node, rect));
+        }
         return Some(Read::Node(node, Vec::new()));
     }
     let ((title, description), ifaces) =
@@ -534,6 +576,26 @@ async fn doc_url(conn: &Connection, dest: &str, path: &str) -> String {
     doc.get_attribute_value("DocURL").await.unwrap_or_default()
 }
 
+/// Screen-space bounding box of a secret/password field. Never reads its text or value.
+async fn component_extents(conn: &Connection, dest: &str, path: &str) -> Option<MaskRect> {
+    let component = ComponentProxy::builder(conn)
+        .destination(dest)
+        .ok()?
+        .path(path)
+        .ok()?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .ok()?;
+    let (x, y, width, height) = component.get_extents(CoordType::Screen).await.ok()?;
+    (width > 0 && height > 0).then_some(MaskRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 fn title_only(focus: &Focus) -> Tree {
     Tree {
         app: String::new(),
@@ -548,5 +610,8 @@ fn title_only(focus: &Focus) -> Tree {
             selected: false,
             focused: true,
         }],
+        password_rects: Vec::new(),
+        password_mask_failed: false,
+        title_only: true,
     }
 }
