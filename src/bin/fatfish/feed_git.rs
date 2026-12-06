@@ -800,12 +800,19 @@ fn resolve_global_config_paths(
 
 fn scan_global_configs(paths: &[Option<&Path>]) -> ConfigScan {
     let mut found = None;
+    let mut existing = 0usize;
     for path in paths.iter().flatten() {
         let content = match fs::read_to_string(path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return ConfigScan::Fallback,
         };
+        existing += 1;
+        // Git versions differ on whether `--global` merges XDG + ~/.gitconfig or picks ~/.gitconfig
+        // exclusively; defer dual-file setups to the host's `git`.
+        if existing > 1 {
+            return ConfigScan::Fallback;
+        }
         match scan_gitconfig(&content) {
             ConfigScan::Found(Some(value)) => found = Some(value),
             ConfigScan::Found(None) => {}
@@ -820,6 +827,10 @@ fn scan_global_configs(paths: &[Option<&Path>]) -> ConfigScan {
 /// disagrees with `git config --global --get core.hooksPath`.
 fn scan_gitconfig(content: &str) -> ConfigScan {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    // Git only folds `\r\n`; a lone trailing `\r` at EOF fails on valueless keys.
+    if content.ends_with('\r') {
+        return ConfigScan::Fallback;
+    }
     let mut has_section = false;
     let mut in_core = false;
     let mut found = None;
@@ -881,7 +892,7 @@ fn scan_gitconfig(content: &str) -> ConfigScan {
             .count();
         let key = &line[..key_len];
         let rest = line[key_len..].trim_start_matches([' ', '\t']);
-        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+        if rest.is_empty() {
             // Bare valueless `hooksPath` overrides earlier values in git; defer to git.
             if in_core && key.eq_ignore_ascii_case("hookspath") {
                 return ConfigScan::Fallback;
@@ -1107,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_configs_return_none_and_gitconfig_overrides_xdg() {
+    fn absent_or_single_global_config_scans_fast_and_dual_config_falls_back() {
         let dir = std::env::temp_dir().join(format!("fatfish-gitconfig-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1122,6 +1133,13 @@ mod tests {
             scan_global_configs(&[Some(&xdg), Some(&dot)]),
             ConfigScan::Found(Some("/from/xdg".into()))
         );
+        // When both XDG config and ~/.gitconfig exist, defer to the host's git.
+        fs::write(&dot, "[user]\n\tname = Synthetic\n").unwrap();
+        assert_eq!(
+            scan_global_configs(&[Some(&xdg), Some(&dot)]),
+            ConfigScan::Fallback
+        );
+        fs::remove_file(&xdg).unwrap();
         fs::write(&dot, "[core]\n\thooksPath = /from/home\n").unwrap();
         assert_eq!(
             scan_global_configs(&[Some(&xdg), Some(&dot)]),
@@ -1140,6 +1158,9 @@ mod tests {
             "[alias]\n\tfoo = bar \\\n[core]\n\thooksPath = /fake\n",
             "[alias]\n\tfoo = \"bar\n[core]\n\thooksPath = /fake\"\n",
             "[core]\n\thooksPath = /a\n\thooksPath\n",
+            "[core]\n\thooksPath = /a\n\tflag # comment\n",
+            "[core]\n\thooksPath = /a\n\tflag ; comment\n",
+            "[core]\n\thooksPath = /a\n\tflag\r",
             "[core]\n\thooksPath # comment = ignored\n",
             "[core] [other]\n\thooksPath = /dir\n",
             "[other] [core]\n\thooksPath = /dir\n",
