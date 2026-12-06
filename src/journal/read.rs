@@ -173,7 +173,7 @@ impl Journal {
         }
         let now = canonical(&self.now())?;
         let mut by_id: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
-        for chunk in unique.chunks(100) {
+        for chunk in unique.chunks(READ_BATCH_CHUNK) {
             let encoded = serde_json::to_string(chunk).map_err(|_| "journal_read_failed")?;
             let rows = Zeroizing::new(self.db.query(
                 ITEMS_SQL,
@@ -309,17 +309,51 @@ impl Journal {
         source: &SourceId,
     ) -> Result<(Option<String>, u64), String> {
         let now = canonical(&self.now())?;
+        let (indexed, fast) = self.activity_mode(&now)?;
+        self.activity_with(workspace, source, &now, indexed, fast)
+    }
+
+    /// Batched `activity()` across multiple sources: checks `schema_version` and
+    /// `observation_expiry` once for the whole set instead of once per source.
+    pub fn activities(
+        &self,
+        workspace: &WorkspaceId,
+        sources: &[SourceId],
+    ) -> Result<Vec<(Option<String>, u64)>, String> {
+        let now = canonical(&self.now())?;
+        let (indexed, fast) = self.activity_mode(&now)?;
+        sources
+            .iter()
+            .map(|source| self.activity_with(workspace, source, &now, indexed, fast))
+            .collect()
+    }
+
+    fn activity_mode(&self, now: &str) -> Result<(bool, bool), String> {
         // Format 2 and 3 have no locator column. Reads do not migrate, so they
         // still count from the envelope; a writer open runs the schema steps first.
         let indexed = indexed_store(&self.db.scalar(
             "SELECT value FROM schema_meta WHERE key='schema_version'",
             &[],
         )?)?;
-        // When nothing is due to expire, skip-scan the covering indexes: 1 seek for
+        // Only observation expiry affects `observations`: gap-only expiry does not disable
+        // the covering-index skip-scan.
+        let fast = indexed && !has_expired_observations(&self.db, now)?;
+        Ok((indexed, fast))
+    }
+
+    fn activity_with(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+        now: &str,
+        indexed: bool,
+        fast: bool,
+    ) -> Result<(Option<String>, u64), String> {
+        // When no observation is due to expire, skip-scan the covering indexes: 1 seek for
         // max(wall_start_utc) and D+1 seeks for count(DISTINCT locator) instead of scanning
-        // every row. Fall back to ACTIVITY_SQL when expired rows remain so expiry filtering
-        // stays exact.
-        if indexed && expired(&self.db, &now)? == (false, false) {
+        // every row. Fall back to ACTIVITY_SQL when expired observations remain so expiry
+        // filtering stays exact.
+        if fast {
             let params = [
                 Param::Text(source.as_str()),
                 Param::Text(workspace.as_str()),
@@ -337,7 +371,7 @@ impl Journal {
         let params = [
             Param::Text(source.as_str()),
             Param::Text(workspace.as_str()),
-            Param::Text(&now),
+            Param::Text(now),
         ];
         let sql = if indexed {
             ACTIVITY_SQL
@@ -427,7 +461,7 @@ impl Journal {
             ids.push(id);
             records.push(record);
         }
-        for chunk in ids.chunks(100) {
+        for chunk in ids.chunks(READ_BATCH_CHUNK) {
             let ids_json = serde_json::to_string(chunk).map_err(|_| "journal_read_failed")?;
             let mut rows = Zeroizing::new(self.db.query(
                 READ_RECORDS_SQL,
@@ -680,6 +714,13 @@ fn forget_gaps(db: &Connection, scope: &Forget, due: Option<&str>) -> Result<u64
     Ok(integer(gaps)? as u64)
 }
 
+fn has_expired_observations(db: &Connection, now: &str) -> Result<bool, String> {
+    Ok(db.scalar(
+        "SELECT EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",
+        &[Param::Text(now)],
+    )? != Cell::Integer(0))
+}
+
 /// What expiry deletes at `now` (canonical): (records, coverage gaps). Every format this build
 /// opens has these tables and columns (format 2 differs only in `sources` and
 /// `coverage_gaps.feeder`), so it also runs on the old store before an upgrade copies it.
@@ -819,12 +860,17 @@ const ACTIVITY_LEGACY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT j
 // ?1 the oldest wall end expiry keeps.
 pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
 const GAPS_FORMAT_2_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,NULL FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
+/// Batch size for `ITEMS_SQL` and `READ_RECORDS_SQL`: 25 max-sized (512 KiB) text payloads stay
+/// well below `Connection::query`'s 16 MiB `MAX_RESULT_BYTES` cap while keeping round-trips low.
+const READ_BATCH_CHUNK: usize = 25;
 // This observation's refs drive and payloads are looked up by key, never scanned by workspace.
+// Image bytes are omitted here (only presence is needed for `image_availability`), keeping large
+// image blobs out of `Connection::query`'s 16 MiB result cap.
 // ?1 observation id, ?2 workspace, ?3 now.
-pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
+pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,CASE WHEN p.modality='text' THEN p.data END FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
 // Batched payload fetch for kept observation ids (eliminates N+1 READ_RECORD_SQL).
 // ?1 workspace, ?2 now, ?3 JSON array of observation ids.
-pub(super) const READ_RECORDS_SQL: &str = "SELECT r.observation_id,p.modality,p.data FROM json_each(?3) j CROSS JOIN observation_payloads r ON r.observation_id=j.value AND r.workspace_id=?1 AND r.expires_at_utc>?2 CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality";
+pub(super) const READ_RECORDS_SQL: &str = "SELECT r.observation_id,p.modality,CASE WHEN p.modality='text' THEN p.data END FROM json_each(?3) j CROSS JOIN observation_payloads r ON r.observation_id=j.value AND r.workspace_id=?1 AND r.expires_at_utc>?2 CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality";
 // Batched envelope fetch by observation ids.
 // ?1 workspace, ?2 now, ?3 JSON array of observation ids.
 pub(super) const ITEMS_SQL: &str = "SELECT o.observation_id,o.envelope_json FROM json_each(?3) j CROSS JOIN observations o ON o.observation_id=j.value AND o.workspace_id=?1 CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE e.expires_at_utc>?2";

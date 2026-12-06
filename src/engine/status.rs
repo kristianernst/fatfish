@@ -70,9 +70,10 @@ pub struct Health {
 
 pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
     let now = time(&wall_utc(journal.wall_now_ns()))?;
-    let mut last = Vec::new();
-    for feeder in Feeder::ALL {
-        let (at, locators) = journal.activity(&agents(), &source(feeder))?;
+    let source_ids: Vec<_> = Feeder::ALL.iter().copied().map(source).collect();
+    let activities = journal.activities(&agents(), &source_ids)?;
+    let mut last = Vec::with_capacity(Feeder::ALL.len());
+    for (feeder, (at, locators)) in Feeder::ALL.iter().copied().zip(activities) {
         last.push((feeder, at.as_deref().map(time).transpose()?, locators));
     }
     let newest = last.iter().filter_map(|(_, at, _)| *at).max();

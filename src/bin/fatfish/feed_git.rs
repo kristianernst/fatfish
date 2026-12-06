@@ -762,7 +762,8 @@ enum ConfigScan {
 
 /// Reads `$XDG_CONFIG_HOME/git/config` (else `~/.config/git/config`) and `~/.gitconfig` directly
 /// so `status` skips spawning `git` in the common case. Falls back to `git` on env overrides,
-/// unreadable/non-UTF-8 files, `[include]`/`[includeIf]`, or line continuations.
+/// unset `HOME`, relative `XDG_CONFIG_HOME`, unreadable/non-UTF-8 files, `[include]`/`[includeIf]`,
+/// line continuations, unclosed quotes, or valueless `hooksPath` entries.
 fn global_hooks_path_fast() -> ConfigScan {
     for var in [
         "GIT_CONFIG_GLOBAL",
@@ -773,17 +774,27 @@ fn global_hooks_path_fast() -> ConfigScan {
             return ConfigScan::Fallback;
         }
     }
-    let env_path = |name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+    let home = std::env::var_os("HOME");
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let Some([xdg_cfg, dot_cfg]) = resolve_global_config_paths(home.as_deref(), xdg.as_deref())
+    else {
+        return ConfigScan::Fallback;
     };
-    let home = env_path("HOME");
-    let xdg = env_path("XDG_CONFIG_HOME")
-        .map(|d| d.join("git/config"))
-        .or_else(|| home.as_ref().map(|h| h.join(".config/git/config")));
-    let dot = home.map(|h| h.join(".gitconfig"));
-    scan_global_configs(&[xdg.as_deref(), dot.as_deref()])
+    scan_global_configs(&[Some(&xdg_cfg), Some(&dot_cfg)])
+}
+
+fn resolve_global_config_paths(
+    home: Option<&std::ffi::OsStr>,
+    xdg: Option<&std::ffi::OsStr>,
+) -> Option<[PathBuf; 2]> {
+    // When HOME is unset, git falls back to getpwuid(getuid())->pw_dir; defer to git.
+    let home = home.filter(|v| !v.is_empty()).map(PathBuf::from)?;
+    let xdg_cfg = match xdg.filter(|v| !v.is_empty()).map(PathBuf::from) {
+        Some(dir) if !dir.is_absolute() => return None,
+        Some(dir) => dir.join("git/config"),
+        None => home.join(".config/git/config"),
+    };
+    Some([xdg_cfg, home.join(".gitconfig")])
 }
 
 fn scan_global_configs(paths: &[Option<&Path>]) -> ConfigScan {
@@ -834,22 +845,55 @@ fn scan_gitconfig(content: &str) -> ConfigScan {
         } else {
             line
         };
+        // Multiline continuations or unclosed quotes anywhere (even outside [core]) can swallow
+        // a following `[core]` line or emit a fake section header inside a value; defer to git.
+        if has_continuation_or_unclosed_quote(remainder) {
+            return ConfigScan::Fallback;
+        }
         if !in_core {
             continue;
         }
-        if remainder.ends_with('\\') {
-            return ConfigScan::Fallback;
-        }
-        if let Some((key, value)) = remainder.split_once('=')
-            && key.trim().eq_ignore_ascii_case("hookspath")
-        {
-            match parse_git_value(value) {
-                Some(parsed) => found = Some(parsed),
-                None => return ConfigScan::Fallback,
+        let before_comment = remainder.split(['#', ';']).next().unwrap_or("");
+        if let Some((key, _)) = before_comment.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("hookspath") {
+                let (_, value) = remainder.split_once('=').expect("equals present");
+                match parse_git_value(value) {
+                    Some(parsed) => found = Some(parsed),
+                    None => return ConfigScan::Fallback,
+                }
             }
+        } else if before_comment.trim().eq_ignore_ascii_case("hookspath") {
+            // Bare valueless `hooksPath` overrides earlier values in git; defer to git.
+            return ConfigScan::Fallback;
         }
     }
     ConfigScan::Found(found)
+}
+
+fn has_continuation_or_unclosed_quote(line: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if !in_quotes {
+            match ch {
+                '#' | ';' => return false,
+                '"' => in_quotes = true,
+                '\\' => escaped = true,
+                _ => {}
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = false,
+                '\\' => escaped = true,
+                _ => {}
+            }
+        }
+    }
+    in_quotes || escaped
 }
 
 fn split_section_header(rest: &str) -> Option<(&str, &str)> {
@@ -954,8 +998,41 @@ mod tests {
             scan_gitconfig(quoted),
             ConfigScan::Found(Some("/tmp/my hooks/git-hooks".into()))
         );
+        let hash_in_quote = "[core]\n\thooksPath = \"/tmp/a#b\" # trailing\n";
+        assert_eq!(
+            scan_gitconfig(hash_in_quote),
+            ConfigScan::Found(Some("/tmp/a#b".into()))
+        );
         let sub = "[core \"other\"]\n\thooksPath = /wrong\n";
         assert_eq!(scan_gitconfig(sub), ConfigScan::Found(None));
+    }
+
+    #[test]
+    fn unset_home_or_relative_xdg_triggers_fallback() {
+        use std::ffi::OsStr;
+        assert_eq!(resolve_global_config_paths(None, None), None);
+        assert_eq!(
+            resolve_global_config_paths(Some(OsStr::new("")), None),
+            None
+        );
+        assert_eq!(
+            resolve_global_config_paths(Some(OsStr::new("/home/u")), Some(OsStr::new("rel/cfg"))),
+            None
+        );
+        assert_eq!(
+            resolve_global_config_paths(Some(OsStr::new("/home/u")), None),
+            Some([
+                PathBuf::from("/home/u/.config/git/config"),
+                PathBuf::from("/home/u/.gitconfig"),
+            ])
+        );
+        assert_eq!(
+            resolve_global_config_paths(Some(OsStr::new("/home/u")), Some(OsStr::new("/xdg"))),
+            Some([
+                PathBuf::from("/xdg/git/config"),
+                PathBuf::from("/home/u/.gitconfig"),
+            ])
+        );
     }
 
     #[test]
@@ -983,11 +1060,15 @@ mod tests {
     }
 
     #[test]
-    fn include_directives_trigger_git_fallback() {
+    fn include_directives_and_complex_syntax_trigger_git_fallback() {
         for cfg in [
             "[include]\n\tpath = ~/.gitconfig.local\n[core]\n\thooksPath = /a\n",
             "[core]\n\thooksPath = /a\n[includeIf \"gitdir:~/work/\"]\n\tpath = ~/.work\n",
             "[core]\n\thooksPath = /a \\\n\t/b\n",
+            "[alias]\n\tfoo = bar \\\n[core]\n\thooksPath = /fake\n",
+            "[alias]\n\tfoo = \"bar\n[core]\n\thooksPath = /fake\"\n",
+            "[core]\n\thooksPath = /a\n\thooksPath\n",
+            "[core]\n\thooksPath # comment = ignored\n",
         ] {
             assert_eq!(scan_gitconfig(cfg), ConfigScan::Fallback, "{cfg}");
         }

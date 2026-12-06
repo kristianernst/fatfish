@@ -77,21 +77,45 @@ private func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
     return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
 }
 
+/// CoreFoundation types bypass Swift's runtime type checks on `as?`/`as!`; verify `CFGetTypeID`.
+private func asAXElement(_ object: AnyObject?) -> AXUIElement? {
+    guard let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+    return (object as! AXUIElement)
+}
+
+private func asAXElements(_ object: AnyObject?) -> [AXUIElement] {
+    guard let array = object as? [AnyObject] else { return [] }
+    return array.compactMap(asAXElement)
+}
+
 /// The front window's accessibility tree for `fatfish capture`: nodes in document order, flat,
 /// each with its depth, which keeps a deep page under JSON's nesting limits. A secure text
 /// field's value is never read. Which text to keep is the CLI's call (engine::Window).
-private func captureTree() -> Data? {
-    guard let front = NSWorkspace.shared.frontmostApplication,
-        front.bundleIdentifier != Bundle.main.bundleIdentifier
-    else { return nil }
-    let app = AXUIElementCreateApplication(front.processIdentifier)
+private func captureTree(fallback: NSRunningApplication? = nil) -> Data? {
+    let front = NSWorkspace.shared.frontmostApplication
+    let target: NSRunningApplication?
+    if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
+        target = front
+    } else if let fallback,
+        fallback.bundleIdentifier != Bundle.main.bundleIdentifier,
+        !fallback.isTerminated
+    {
+        target = fallback
+    } else {
+        target = nil
+    }
+    guard let target else { return nil }
+    let app = AXUIElementCreateApplication(target.processIdentifier)
     AXUIElementSetMessagingTimeout(app, 1)
     // Chromium and Electron build their web accessibility tree only when a client asks.
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    guard let window = attribute(app, kAXFocusedWindowAttribute) else { return nil }
-    let focused = attribute(app, kAXFocusedUIElementAttribute)
+    guard let window = asAXElement(attribute(app, kAXFocusedWindowAttribute))
+        ?? asAXElement(attribute(app, kAXMainWindowAttribute))
+        ?? asAXElements(attribute(app, kAXWindowsAttribute)).first
+    else { return nil }
+    let focused = asAXElement(attribute(app, kAXFocusedUIElementAttribute))
     var nodes: [[String: Any]] = []
-    var stack = [(window as! AXUIElement, 0)]
+    var stack = [(window, 0)]
     while let (element, depth) = stack.popLast(), nodes.count < 20_000 {
         var raw: CFArray?
         let values = AXUIElementCopyMultipleAttributeValues(
@@ -112,15 +136,15 @@ private func captureTree() -> Data? {
             }
             if let url = values[5] as? URL { node["url"] = url.absoluteString }
             if values[6] as? Bool == true { node["selected"] = true }
-            children = values[7] as? [AXUIElement] ?? []
+            children = asAXElements(values[7])
         }
         if let focused, CFEqual(focused, element) { node["focused"] = true }
         nodes.append(node)
         stack += children.reversed().map { ($0, depth + 1) }
     }
     let capture: [String: Any] = [
-        "v": 1, "app": front.localizedName ?? front.bundleIdentifier ?? "app",
-        "bundle": front.bundleIdentifier ?? "", "nodes": nodes,
+        "v": 1, "app": target.localizedName ?? target.bundleIdentifier ?? "app",
+        "bundle": target.bundleIdentifier ?? "", "nodes": nodes,
     ]
     return try? JSONSerialization.data(withJSONObject: capture)
 }
@@ -153,8 +177,8 @@ private enum CaptureResult {
 }
 
 /// One capture, stored: typed outcome for both CLI exit status and menu-bar feedback.
-private func captureAndStore() -> CaptureResult {
-    guard let tree = captureTree() else { return .noWindow }
+private func captureAndStore(fallback: NSRunningApplication? = nil) -> CaptureResult {
+    guard let tree = captureTree(fallback: fallback) else { return .noWindow }
     let result = run(["capture"], stdin: String(decoding: tree, as: UTF8.self))
     let out = (result["out"] as? String ?? "").split(separator: "\n").first.map(String.init) ?? ""
     let reply = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
@@ -230,6 +254,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     private var window: NSWindow!
     private var web: WKWebView?
     private var item: NSStatusItem!
+    private var lastExternalApp: NSRunningApplication?
 
     static func main() {
         // --dump PATH writes the raw tree, unencrypted, for building fixtures from synthetic windows.
@@ -318,15 +343,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         RegisterEventHotKey(
             UInt32(kVK_ANSI_F), UInt32(controlKey | optionKey | cmdKey),
             EventHotKeyID(signature: 0x6666_7368, id: 1), GetApplicationEventTarget(), 0, &hotKey)
+        if let front = NSWorkspace.shared.frontmostApplication,
+            front.bundleIdentifier != Bundle.main.bundleIdentifier
+        {
+            lastExternalApp = front
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(appActivated(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
         open()
+    }
+
+    @objc private func appActivated(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+            app.bundleIdentifier != Bundle.main.bundleIdentifier
+        else { return }
+        lastExternalApp = app
     }
 
     @objc private func capture() {
         guard trusted(prompt: true) else {
             return flash("Allow fatfish in System Settings, Privacy & Security, Accessibility")
         }
+        let fallback = lastExternalApp
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = captureAndStore()
+            let result = captureAndStore(fallback: fallback)
             DispatchQueue.main.async {
                 self.flash(result.message)
                 self.web?.evaluateJavaScript("refresh()")
@@ -376,8 +417,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
                 replyHandler(["code": 1, "out": "", "err": message], nil)
                 return
             }
+            let fallback = lastExternalApp
             DispatchQueue.global(qos: .userInitiated).async {
-                let result = captureAndStore()
+                let result = captureAndStore(fallback: fallback)
                 DispatchQueue.main.async {
                     self.flash(result.message)
                     replyHandler(result.reply, nil)

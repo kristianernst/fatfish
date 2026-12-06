@@ -1073,10 +1073,13 @@ fn activity_skip_scan_matches_expired_and_null_locators() {
 
 /// FAT-25 #1: concurrent readers holding LOCK_SH do not block each other even when expired
 /// rows are present; the second reader skips exclusive purge and still filters due rows out.
+/// Also verifies that a Reader downgrades back to LOCK_SH after attempting expiry (both when
+/// expiry succeeds on 0o700 and when it fails on a 0o500 read-only dir), so a second concurrent
+/// Reader::open with Duration::ZERO is never blocked by LOCK_EX.
 #[test]
 fn concurrent_readers_succeed_when_rows_are_due() {
+    // 1. Snapshot holding LOCK_SH prevents exclusive upgrade; Reader falls back to LOCK_SH.
     let home = store_with_rows_due();
-    // Keep one Snapshot holding LOCK_SH so the second reader cannot upgrade to LOCK_EX.
     let _held = Snapshot::open(&home.paths.journal, &home.key(), Box::new(home.clock())).unwrap();
     let r = reader(&home);
     assert_eq!(
@@ -1086,4 +1089,41 @@ fn concurrent_readers_succeed_when_rows_are_due() {
     assert_eq!(gap_ids(&r), ["g-kept"]);
     drop(r);
     drop(_held);
+
+    // 2. Two live Reader::open handles when due rows exist on a writable (0o700) store:
+    //    r1 upgrades to LOCK_EX to purge, then MUST downgrade to LOCK_SH so r2 succeeds.
+    let home = store_with_rows_due();
+    let r1 = Reader::open(&home.paths, Rc::new(home.clock()), Duration::ZERO).unwrap();
+    let r2 = Reader::open(&home.paths, Rc::new(home.clock()), Duration::ZERO).unwrap();
+    assert_eq!(
+        texts(&r1.recent(&Query::default()).unwrap()),
+        ["New handoff"]
+    );
+    assert_eq!(
+        texts(&r2.recent(&Query::default()).unwrap()),
+        ["New handoff"]
+    );
+    assert_eq!(gap_ids(&r2), ["g-kept"]);
+    drop(r2);
+    drop(r1);
+
+    // 3. Two live Reader::open handles when due rows exist on a read-only (0o500) store:
+    //    r1 acquires LOCK_EX, writer open fails on 0o500, r1 MUST still downgrade to LOCK_SH
+    //    so r2 succeeds concurrently and both filter expired rows out.
+    let home = store_with_rows_due();
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o500)).unwrap();
+    let r1 = Reader::open(&home.paths, Rc::new(home.clock()), Duration::ZERO);
+    let r2 = Reader::open(&home.paths, Rc::new(home.clock()), Duration::ZERO);
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    let hits1 = r1.recent(&Query::default()).unwrap();
+    let hits2 = r2.recent(&Query::default()).unwrap();
+    let gaps2 = gap_ids(&r2);
+    let status2 = r2.status().unwrap();
+    drop(r2);
+    drop(r1);
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(texts(&hits1), ["New handoff"]);
+    assert_eq!(texts(&hits2), ["New handoff"]);
+    assert_eq!(gaps2, ["g-kept"]);
+    assert_eq!(status2.sources.len(), 3);
 }

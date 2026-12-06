@@ -242,13 +242,14 @@ impl Journal {
         Ok(journal)
     }
 
-    /// For the read commands (BRA-187): the store as `forget --dry-run` reads it, under the
-    /// writer lock and through a read-only connection, so nothing is registered, resumed,
+    /// For the read commands (BRA-187): the store as `forget --dry-run` reads it, under a shared
+    /// lock on `writer.lock` and through a read-only connection, so nothing is registered, resumed,
     /// checkpointed, recovered or upgraded; an older format is read at its stored format. Rows
-    /// due to expire still go first (privacy before a byte-identical store): expiry alone runs,
-    /// with its copy-drop rule, and if it fails the reads leave due rows out themselves. WAL
-    /// frames without their index are refused (`journal_snapshot_unavailable`); `recover`
-    /// (`fatfish init`) fixes that.
+    /// due to expire still go first (privacy before a byte-identical store): expiry alone tries a
+    /// brief exclusive upgrade (skipped if another reader holds the shared lock), with its
+    /// copy-drop rule, then downgrades back to shared; if expiry cannot run the reads leave due
+    /// rows out themselves. WAL frames without their index are refused
+    /// (`journal_snapshot_unavailable`); `recover` (`fatfish init`) fixes that.
     pub fn open_read(
         directory: &Path,
         key: &[u8],
@@ -264,20 +265,21 @@ impl Journal {
         let now = canonical(&wall_utc(clock.wall_ns()))?;
         let due = read::expired(&db, &now)?;
         if due != (false, false) {
-            // Drop the snapshot before touching locks: a failed LOCK_SH -> LOCK_EX
-            // upgrade is not guaranteed atomic on Linux/BSD and may release LOCK_SH.
+            // Drop the snapshot before touching locks: LOCK_SH <-> LOCK_EX conversions are not
+            // atomic on Linux/BSD and may transiently release the lock.
             drop(db);
             let path = directory.join("journal.db");
             if _lock.try_exclusive() {
+                // Re-verify store invariants under LOCK_EX before opening a writer connection.
+                drop(open_verified_snapshot(&cipher, &path, key)?);
                 let _ = cipher
                     .open(&path, key, false)
                     .and_then(|writer| read::expire_due(&writer, &directory, &now));
-            } else {
-                // Another reader holds LOCK_SH; re-acquire shared and proceed, since
-                // every read query already filters `expires_at_utc > ?now`.
-                _lock.relock_shared()?;
             }
-            db = cipher.open_snapshot(&path, key)?;
+            // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
+            // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
+            _lock.relock_shared()?;
+            db = open_verified_snapshot(&cipher, &path, key)?;
         }
         let owner = text(&db.scalar(
             "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
@@ -918,7 +920,8 @@ fn stored_format_with(
 
 /// The stored format, with nothing written beside the store (`journal.db`, `-wal` and `-shm`
 /// stay byte-identical): through the dry run's snapshot, the WAL included, or with frames but
-/// no `-shm`, which that refuses, from the main file. Call under the writer lock.
+/// no `-shm`, which that refuses, from the main file. Call under a shared or exclusive
+/// `writer.lock`.
 fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<Cell, String> {
     let opened = cipher.open_snapshot(path, key);
     #[cfg(test)]
@@ -936,10 +939,10 @@ fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<
     )
 }
 
-/// A read-only view for `forget --dry-run` (BRA-199). It takes the writer lock and opens the
-/// store query_only, so it never upgrades, expires, checkpoints or repairs anything. It reads
-/// the store at its stored format and key form: the forget predicates use only `observations`
-/// and `observation_expiry` columns that every format this build opens has.
+/// A read-only view for `forget --dry-run` (BRA-199). It takes a shared lock on `writer.lock`
+/// and opens the store query_only, so it never upgrades, expires, checkpoints or repairs anything.
+/// It reads the store at its stored format and key form: the forget predicates use only
+/// `observations` and `observation_expiry` columns that every format this build opens has.
 pub struct Snapshot {
     db: Connection,
     directory: PathBuf,
@@ -968,14 +971,7 @@ impl Snapshot {
         let path = directory.join("journal.db");
         refuse_missing_or_empty_journal(&path)?;
         let lock = WriterLock::take_shared(&directory)?;
-        refuse_plaintext_journal(&path)?;
-        let db = cipher.open_snapshot(&path, key)?;
-        if !supported_format(&db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[],
-        )?) {
-            return Err("journal_schema_version_blocked".into());
-        }
+        let db = open_verified_snapshot(cipher, &path, key)?;
         Ok(Self {
             db,
             directory,
@@ -983,6 +979,25 @@ impl Snapshot {
             _lock: lock,
         })
     }
+}
+
+/// Opens a verified read-only snapshot under a held `writer.lock`: checks presence, non-plaintext
+/// header, and supported schema format before returning the connection.
+fn open_verified_snapshot(
+    cipher: &VerifiedCipher,
+    path: &Path,
+    key: &[u8],
+) -> Result<Connection, String> {
+    refuse_missing_or_empty_journal(path)?;
+    refuse_plaintext_journal(path)?;
+    let db = cipher.open_snapshot(path, key)?;
+    if !supported_format(&db.scalar(
+        "SELECT value FROM schema_meta WHERE key='schema_version'",
+        &[],
+    )?) {
+        return Err("journal_schema_version_blocked".into());
+    }
+    Ok(db)
 }
 
 /// `fatfish init` on a journal that exists (BRA-187): under the writer lock, WAL frames a

@@ -3725,6 +3725,13 @@ fn rpc_serves_jsonl_over_stdio_and_never_holds_lock() {
         "{single}"
     );
     assert_eq!(single["result"]["text"], "RPC bridge sqlite note");
+    // `show` must require `item_id` or `ids`, never fall back to JSON-RPC correlation `id`.
+    let bad_show = call(&format!(r#"{{"id":"{id1}","cmd":"show"}}"#));
+    assert_eq!(
+        (bad_show["ok"].as_bool(), bad_show["code"].as_str()),
+        (Some(false), Some("usage")),
+        "{bad_show}"
+    );
     let batch = call(&format!(
         r#"{{"id":6,"cmd":"show","ids":["{id1}","{id2}"]}}"#
     ));
@@ -3751,6 +3758,20 @@ fn rpc_serves_jsonl_over_stdio_and_never_holds_lock() {
             unk["code"].as_str()
         ),
         (Some(8), Some(false), Some("usage"))
+    );
+
+    // Oversized line (> 8 MiB) must fail closed with batch_too_large and leave the stream aligned.
+    let big = call(&"a".repeat(8 * 1024 * 1024 + 64));
+    assert_eq!(
+        (big["ok"].as_bool(), big["code"].as_str()),
+        (Some(false), Some("batch_too_large")),
+        "{big}"
+    );
+    let after = call(r#"{"id":9,"cmd":"status"}"#);
+    assert_eq!(
+        (after["id"].as_i64(), after["ok"].as_bool()),
+        (Some(9), Some(true)),
+        "{after}"
     );
 
     drop(stdin);
