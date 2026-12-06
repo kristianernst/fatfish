@@ -657,6 +657,7 @@ impl Journal {
             submission.metadata["modality_status"]["image"] = json!("suppressed");
             submission.metadata["temporal_relation"] = json!("single_modality");
             submission.metadata["capture_group_id"] = Value::Null;
+            submission.appshot_meta = None;
         }
         if self.pending.contains_key(&submission.id)
             || self.outcomes.iter().any(|(id, _)| id == &submission.id)
@@ -683,6 +684,16 @@ impl Journal {
         let id = submission.id.clone();
         self.pending.insert(id.clone(), submission);
         Acceptance::Accepted(id)
+    }
+
+    pub fn pending_has_image(&self, id: &SubmissionId) -> bool {
+        self.pending
+            .get(id)
+            .is_some_and(|s| s.payloads.iter().any(|p| p.modality == Modality::Image))
+    }
+
+    pub fn cancel_accepted(&mut self, id: &SubmissionId) {
+        self.pending.remove(id);
     }
 
     pub fn commit_accepted(&mut self, id: &SubmissionId, live: Live<'_>) -> Option<Outcome> {

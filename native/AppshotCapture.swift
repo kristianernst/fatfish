@@ -10,19 +10,24 @@ import Vision
 /// Single-frame macOS appshot capture & selective Vision OCR bridge (FAT-29).
 ///
 /// Privacy order enforced before any bytes leave memory:
-/// 1. Pre-capture bundle & private-window denylist -> abort before ScreenCaptureKit.
-/// 2. Extract `AXSecureTextField` bounds (position + size only; NEVER read `kAXValueAttribute`).
+/// 1. Pre-capture bundle, auth-prompt & private-window denylist -> abort before ScreenCaptureKit.
+/// 2. Extract `AXSecureTextField` global bounds (position + size only; NEVER read `kAXValueAttribute`),
+///    including upfront focused-element inspection, failing closed if the AX tree hits the safety cap.
 /// 3. Capture single frame via `SCScreenshotManager.captureImage` (`desktopIndependentWindow`),
-///    hardware-scaled to <= 1568 px long edge in sRGB with `showsCursor = false`.
-/// 4. Paint solid `#080808` (+4 px padded, clamped) onto secure rects BEFORE OCR and encoding.
-/// 5. Run selective `VNRecognizeTextRequest` (`.fast`) ONLY on the redacted `CGImage` when
+///    matched by `frameDistance` against `AXWindow`, scaled via `filter.pointPixelScale` to <= 1568 px
+///    long edge in sRGB with `showsCursor = false`.
+/// 4. Paint solid `#080808` (+4 px padded, clamped) onto secure rects BEFORE OCR, dHash, and encoding.
+/// 5. Compute the 128-byte 4x4 tiled dHash directly on the redacted sRGB bitmap.
+/// 6. Run selective `VNRecognizeTextRequest` (`.fast`) ONLY on the redacted `CGImage` when
 ///    AX text < 256 bytes or the app is canvas-heavy.
-/// 6. Encode WebP Q=75 (or PNG fallback) and strip all RIFF/PNG metadata chunks (`EXIF`, `XMP `, `ICCP`).
+/// 7. Encode metadata-stripped WebP Q=75 (<= 1 MiB) or opaque RGB8 stripped PNG fallback (<= 4 MiB).
 enum AppshotCapture {
     static let maxLongEdge = 1568
     static let maxWebpBytes = 1_048_576
+    static let maxPngBytes = 4_194_304
     static let redactPadPx = 4
-    static let maxAxNodes = 4_000
+    static let maxOpaqueMasks = 128
+    static let maxAxNodes = 20_000
     static let selectiveOcrAxThreshold = 256
 
     struct PixelRect {
@@ -36,96 +41,136 @@ enum AppshotCapture {
         }
     }
 
-    private static let excludedBundlePrefixes = [
-        "com.1password.",
-        "com.agilebits.",
-        "com.bitwarden.",
+    private static let excludedExactBundles: Set<String> = [
         "com.apple.passwords",
         "com.apple.keychainaccess",
         "com.apple.securityagent",
-        "org.keepassxc.",
-        "com.lastpass.",
-        "com.dashlane.",
-        "com.authy.",
-        "com.yubico.",
-        "com.apple.localauthenticationuiagent",
+        "com.apple.loginwindow",
+        "com.apple.coreautha",
+        "com.apple.authorizationhost",
+        "com.apple.passbook",
+        "com.apple.wallet",
+        "org.torproject.torbrowser",
+        "sh.fatfish.inspector",
+    ]
+
+    private static let excludedBundlePrefixes = [
+        "com.1password",
+        "com.agilebits",
+        "com.bitwarden",
+        "org.keepassxc",
+        "com.apple.localauthentication",
+        "com.apple.authkit",
+        "com.apple.authenticationservices",
+        "com.apple.security.",
         "com.apple.coreauthui",
         "com.apple.systempreferences.security",
-        "com.nordpass.",
-        "com.enpass.",
-        "com.roboform.",
-        "com.keepersecurity.",
-        "com.protonpass.",
+        "com.dashlane",
+        "com.lastpass",
+        "com.nordpass",
+        "com.protonpass",
         "me.proton.pass",
+        "com.enpass",
+        "com.roboform",
+        "com.keepersecurity",
+        "com.authy",
+        "com.yubico",
         "com.bank",
-        "com.chase.",
-        "com.wellsfargo.",
-        "com.bankofamerica.",
-        "com.citibank.",
-        "com.schwab.",
-        "com.fidelity.",
-        "com.vanguard.",
-        "com.revolut.",
-        "com.wise.",
+        "com.chase",
+        "com.wellsfargo",
+        "com.bankofamerica",
+        "com.citibank",
+        "com.schwab",
+        "com.fidelity",
+        "com.vanguard",
+        "com.revolut",
+        "com.wise",
         "com.stripe.dashboard",
-        "com.coinbase.",
-        "com.ledger.",
-        "com.trezor.",
+        "com.coinbase",
+        "com.ledger",
+        "com.trezor",
+    ]
+
+    private static let excludedBundleSegments: Set<String> = [
+        "bank",
+        "banking",
+        "1password",
+        "bitwarden",
+        "keepassxc",
+        "keychainaccess",
     ]
 
     private static let browserBundlePrefixes = [
         "com.apple.safari",
         "com.google.chrome",
-        "org.chromium.",
+        "org.chromium",
         "com.brave.browser",
         "com.microsoft.edgemac",
         "org.mozilla.firefox",
         "company.thebrowser.browser",
-        "com.operasoftware.",
-        "com.vivaldi.",
+        "com.operasoftware",
+        "com.vivaldi",
         "com.kagi.kagimacos",
-        "app.zen-browser.",
+        "app.zen-browser",
     ]
 
-    private static let privateWindowMarkers = [
-        "(private browsing)",
-        "— private browsing",
-        "- private browsing",
+    private static let authPromptPhrases = [
+        "wants to use your confidential information",
+        "touch id or enter password",
+        "enter your password to allow",
+        "unlock keychain",
+        "unlock your vault",
+        "sign in with passkey",
+        "authentication required",
+    ]
+
+    private static let explicitPrivateWindowMarkers = [
         "private browsing",
         "private window",
+        "private tab",
         "(incognito)",
-        "— incognito",
-        "- incognito",
         "(inprivate)",
         "[inprivate]",
-        "inprivate",
-        "private tab",
+        "- incognito",
+        "— incognito",
+        "- inprivate",
+        "— inprivate",
+        "- private browsing",
+        "— private browsing",
+        "navigation privée",
+        "navegación privada",
+        "privates surfen",
+        "modo incógnito",
     ]
 
     private static let canvasHeavyBundlePrefixes = [
-        "com.figma.",
+        "com.figma",
         "com.apple.preview",
         "com.apple.iphonesimulator",
         "com.apple.terminal",
         "com.googlecode.iterm2",
-        "dev.warp.",
+        "dev.warp",
         "net.kovidgoyal.kitty",
         "com.mitchellh.ghostty",
         "io.alacritty",
         "com.github.wez.wezterm",
         "com.bohemiancoding.sketch",
-        "com.adobe.",
-        "com.blenderfoundation.",
-        "com.miro.",
+        "com.adobe",
+        "com.blenderfoundation",
+        "com.miro",
         "com.excalidraw",
     ]
 
     static func isExcludedBundle(_ bundleId: String) -> Bool {
         let lower = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.isEmpty { return false }
-        return excludedBundlePrefixes.contains { prefix in
+        if excludedExactBundles.contains(lower) { return true }
+        if excludedBundlePrefixes.contains(where: { prefix in
             prefix.hasSuffix(".") ? lower.hasPrefix(prefix) : (lower == prefix || lower.hasPrefix(prefix + "."))
+        }) {
+            return true
         }
+        return lower.split(separator: ".").contains { excludedBundleSegments.contains(String($0)) }
     }
 
     static func isBrowserBundle(_ bundleId: String) -> Bool {
@@ -136,10 +181,27 @@ enum AppshotCapture {
         }
     }
 
+    static func isAuthPromptTitle(_ title: String) -> Bool {
+        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return false }
+        return authPromptPhrases.contains { lower.contains($0) }
+    }
+
     static func isPrivateBrowserWindow(bundleId: String, title: String) -> Bool {
+        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return false }
+        if explicitPrivateWindowMarkers.contains(where: { lower.contains($0) }) {
+            return true
+        }
         guard isBrowserBundle(bundleId) else { return false }
-        let lower = title.lowercased()
-        return privateWindowMarkers.contains { lower.contains($0) }
+        return lower.contains("incognito")
+            || lower.contains("incógnito")
+            || lower.contains("inkognito")
+            || lower.contains("inprivate")
+            || lower.hasSuffix("— private")
+            || lower.hasSuffix("- private")
+            || lower.hasSuffix("(private)")
+            || lower == "private"
     }
 
     static func shouldRunVisionOCR(bundleId: String, axTextByteCount: Int) -> Bool {
@@ -162,52 +224,81 @@ enum AppshotCapture {
         let appElement = AXUIElementCreateApplication(front.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 1)
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        guard let rawWindow = axAttribute(appElement, kAXFocusedWindowAttribute) else { return nil }
-        let windowElement = rawWindow as! AXUIElement
+        guard let windowElement = asAXElement(axAttribute(appElement, kAXFocusedWindowAttribute)) else {
+            return nil
+        }
         let windowTitle = (axAttribute(windowElement, kAXTitleAttribute) as? String) ?? ""
-        if isPrivateBrowserWindow(bundleId: bundleId, title: windowTitle) { return nil }
+        if isAuthPromptTitle(windowTitle) || isPrivateBrowserWindow(bundleId: bundleId, title: windowTitle) {
+            return nil
+        }
 
         let windowFrame = axRect(windowElement)
-        let (nodes, axTextBytes, secureRectsWindowPoints) = collectAxTreeAndSecureRects(
-            app: appElement, window: windowElement, windowFrame: windowFrame)
+        guard let (nodes, axTextBytes, secureRectsGlobal) = collectAxTreeAndSecureRects(
+            app: appElement, window: windowElement)
+        else {
+            // Fail closed if the AX tree exceeded the safety ceiling or a secure field had unreadable bounds.
+            return nil
+        }
+
+        if !secureRectsGlobal.isEmpty && (windowFrame.isEmpty || !isFiniteRect(windowFrame)) {
+            return nil
+        }
 
         let semaphore = DispatchSemaphore(value: 0)
-        var capturedImage: CGImage?
-        var originalSize = CGSize.zero
-        var pixelsPerUnit: Double = 1.0
+        let box = ShotBox()
+        let pid = front.processIdentifier
+        let requireExactFrame = !secureRectsGlobal.isEmpty
 
         Task {
-            if let shot = await captureSingleFrame(
-                pid: front.processIdentifier,
+            let shot = await captureSingleFrame(
+                pid: pid,
                 windowTitle: windowTitle,
-                expectedFrame: windowFrame)
-            {
-                capturedImage = shot.image
-                originalSize = shot.originalPixels
-                pixelsPerUnit = shot.pixelsPerUnit
-            }
+                expectedFrame: windowFrame,
+                requireExactFrame: requireExactFrame)
+            box.set(shot)
             semaphore.signal()
         }
         let waited = semaphore.wait(timeout: .now() + .seconds(5))
-        guard waited == .success, let rawImage = capturedImage else { return nil }
+        guard waited == .success, let shot = box.get() else { return nil }
 
+        let rawImage = shot.image
         let storedWidth = rawImage.width
         let storedHeight = rawImage.height
-        guard storedWidth > 0, storedHeight > 0 else { return nil }
+        guard storedWidth > 0, storedHeight > 0,
+            isFiniteRect(shot.windowFrame),
+            shot.windowFrame.width > 0, shot.windowFrame.height > 0
+        else { return nil }
 
-        // Map AX secure text field rectangles (in window points) into stored pixel coordinates.
-        let scaleX = windowFrame.width > 0 ? Double(storedWidth) / Double(windowFrame.width) : pixelsPerUnit
-        let scaleY = windowFrame.height > 0 ? Double(storedHeight) / Double(windowFrame.height) : pixelsPerUnit
-        let mappedRects: [PixelRect] = secureRectsWindowPoints.compactMap { r in
-            let x = Int(floor(Double(r.origin.x) * scaleX))
-            let y = Int(floor(Double(r.origin.y) * scaleY))
-            let w = Int(ceil(Double(r.size.width) * scaleX))
-            let h = Int(ceil(Double(r.size.height) * scaleY))
-            return (w > 0 && h > 0) ? PixelRect(x: x, y: y, width: w, height: h) : nil
+        // Project global Quartz AXSecureTextField rects against `chosen.frame` (SCWindow.frame)
+        // using floor/ceil and clamping in Double before Int conversion to prevent overflow traps.
+        let scaleX = Double(storedWidth) / Double(shot.windowFrame.width)
+        let scaleY = Double(storedHeight) / Double(shot.windowFrame.height)
+        guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else { return nil }
+
+        let maxW = Double(storedWidth)
+        let maxH = Double(storedHeight)
+        let mappedRects: [PixelRect] = secureRectsGlobal.compactMap { r in
+            guard isFiniteRect(r), r.size.width > 0, r.size.height > 0 else { return nil }
+            let rawX0 = floor((Double(r.minX) - Double(shot.windowFrame.minX)) * scaleX)
+            let rawY0 = floor((Double(r.minY) - Double(shot.windowFrame.minY)) * scaleY)
+            let rawX1 = ceil((Double(r.maxX) - Double(shot.windowFrame.minX)) * scaleX)
+            let rawY1 = ceil((Double(r.maxY) - Double(shot.windowFrame.minY)) * scaleY)
+            guard rawX0.isFinite, rawY0.isFinite, rawX1.isFinite, rawY1.isFinite else { return nil }
+            let cx0 = max(0.0, min(maxW, rawX0))
+            let cy0 = max(0.0, min(maxH, rawY0))
+            let cx1 = max(0.0, min(maxW, rawX1))
+            let cy1 = max(0.0, min(maxH, rawY1))
+            let ix0 = Int(cx0)
+            let iy0 = Int(cy0)
+            let ix1 = Int(cx1)
+            let iy1 = Int(cy1)
+            return (ix1 > ix0 && iy1 > iy0)
+                ? PixelRect(x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0)
+                : nil
         }
 
-        // Layer 2: Paint solid opaque `#080808` (+4 px pad, clamped) BEFORE OCR and encoding.
-        guard let (redactedImage, appliedMasks) = redactPixels(
+        // Layer 2: Paint solid opaque `#080808` (+4 px pad, clamped) BEFORE dHash, OCR, and encoding.
+        guard let (redactedImage, appliedMasks, tiledDhash) = redactPixelsAndHash(
             rawImage, secureRects: mappedRects)
         else { return nil }
 
@@ -216,16 +307,17 @@ enum AppshotCapture {
             ? recognizeTextFast(on: redactedImage)
             : nil
 
-        // Encode metadata-stripped WebP Q=75, falling back to stripped PNG.
+        // Encode metadata-stripped WebP Q=75 (<= 1 MiB) or stripped PNG fallback (<= 4 MiB).
         guard let (mimeType, encodedBytes) = encodeStrippedImage(redactedImage) else { return nil }
 
         var imageObj: [String: Any] = [
             "mime_type": mimeType,
             "data_base64": encodedBytes.base64EncodedString(),
-            "original_width": max(Int(originalSize.width.rounded()), storedWidth),
-            "original_height": max(Int(originalSize.height.rounded()), storedHeight),
-            "pixels_per_unit": pixelsPerUnit,
+            "original_width": max(Int(shot.originalPixels.width.rounded()), storedWidth),
+            "original_height": max(Int(shot.originalPixels.height.rounded()), storedHeight),
+            "pixels_per_unit": shot.pixelsPerUnit,
             "opaque_masks_in_stored_pixels": appliedMasks.map(\.json),
+            "tiled_dhash_base64": tiledDhash.base64EncodedString(),
         ]
         if let ocrText, !ocrText.isEmpty {
             imageObj["ocr_used"] = true
@@ -244,39 +336,77 @@ enum AppshotCapture {
         return try? JSONSerialization.data(withJSONObject: payload)
     }
 
-    private struct FrameShot {
+    private struct FrameShot: @unchecked Sendable {
         let image: CGImage
+        let windowFrame: CGRect
         let originalPixels: CGSize
         let pixelsPerUnit: Double
+    }
+
+    private final class ShotBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: FrameShot?
+
+        func set(_ shot: FrameShot?) {
+            lock.lock()
+            value = shot
+            lock.unlock()
+        }
+
+        func get() -> FrameShot? {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
     }
 
     private static func captureSingleFrame(
         pid: pid_t,
         windowTitle: String,
-        expectedFrame: CGRect
+        expectedFrame: CGRect,
+        requireExactFrame: Bool
     ) async -> FrameShot? {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: true)
         else { return nil }
         let candidates = content.windows.filter { win in
-            win.owningApplication?.processID == pid && win.frame.width >= 32 && win.frame.height >= 32
+            win.owningApplication?.processID == pid
+                && isFiniteRect(win.frame)
+                && win.frame.width >= 32
+                && win.frame.height >= 32
         }
         guard !candidates.isEmpty else { return nil }
-        let chosen = candidates.first { win in
-            !windowTitle.isEmpty && win.title == windowTitle
-        } ?? candidates.min(by: { a, b in
-            frameDistance(a.frame, expectedFrame) < frameDistance(b.frame, expectedFrame)
-        }) ?? candidates[0]
 
-        let backingScale = Double(
-            NSScreen.screens.first(where: { $0.frame.intersects(chosen.frame) })?.backingScaleFactor
-                ?? NSScreen.main?.backingScaleFactor
-                ?? 2.0)
+        let hasExpected = isFiniteRect(expectedFrame) && !expectedFrame.isEmpty
+        let chosen: SCWindow
+        if hasExpected {
+            guard let nearest = candidates.min(by: { a, b in
+                let da = frameDistance(a.frame, expectedFrame)
+                let db = frameDistance(b.frame, expectedFrame)
+                if abs(da - db) <= 1.0 && !windowTitle.isEmpty {
+                    let ta = a.title == windowTitle
+                    let tb = b.title == windowTitle
+                    if ta != tb { return ta }
+                }
+                return da < db
+            }) else { return nil }
+            if requireExactFrame && frameDistance(nearest.frame, expectedFrame) > 8.0 {
+                return nil
+            }
+            chosen = nearest
+        } else {
+            if requireExactFrame { return nil }
+            chosen = candidates.first { !windowTitle.isEmpty && $0.title == windowTitle }
+                ?? candidates[0]
+        }
+
+        let filter = SCContentFilter(desktopIndependentWindow: chosen)
+        let rawScale = Double(filter.pointPixelScale)
+        let backingScale = (rawScale.isFinite && rawScale > 0 && rawScale <= 16.0) ? rawScale : 2.0
         let origW = max(1, Int((Double(chosen.frame.width) * backingScale).rounded()))
         let origH = max(1, Int((Double(chosen.frame.height) * backingScale).rounded()))
         let (targetW, targetH) = scaledDimensions(width: origW, height: origH, maxEdge: maxLongEdge)
 
-        let filter = SCContentFilter(desktopIndependentWindow: chosen)
         let config = SCStreamConfiguration()
         config.width = targetW
         config.height = targetH
@@ -290,12 +420,17 @@ enum AppshotCapture {
         else { return nil }
         return FrameShot(
             image: cgImage,
+            windowFrame: chosen.frame,
             originalPixels: CGSize(width: origW, height: origH),
             pixelsPerUnit: backingScale)
     }
 
+    private static func isFiniteRect(_ r: CGRect) -> Bool {
+        r.origin.x.isFinite && r.origin.y.isFinite && r.size.width.isFinite && r.size.height.isFinite
+    }
+
     private static func frameDistance(_ a: CGRect, _ b: CGRect) -> Double {
-        if b.isEmpty { return 0 }
+        if b.isEmpty || !isFiniteRect(a) || !isFiniteRect(b) { return .infinity }
         return abs(Double(a.origin.x - b.origin.x))
             + abs(Double(a.origin.y - b.origin.y))
             + abs(Double(a.size.width - b.size.width))
@@ -312,22 +447,25 @@ enum AppshotCapture {
     }
 
     /// Paints solid `#080808` (`RGBA [8, 8, 8, 255]`) over each padded secure rect directly on
-    /// an sRGB bitmap context BEFORE any OCR or image encoding.
-    private static func redactPixels(
+    /// an sRGB bitmap context BEFORE dHash, OCR, or encoding, and computes the 128-byte 4x4 tiled
+    /// dHash directly from the redacted pixel buffer.
+    private static func redactPixelsAndHash(
         _ image: CGImage,
         secureRects: [PixelRect]
-    ) -> (CGImage, [PixelRect])? {
+    ) -> (CGImage, [PixelRect], Data)? {
         let width = image.width
         let height = image.height
+        let bytesPerRow = width * 4
+        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
             let ctx = CGContext(
                 data: nil,
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
-                bytesPerRow: width * 4,
+                bytesPerRow: bytesPerRow,
                 space: srgb,
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+                bitmapInfo: bitmapInfo)
         else { return nil }
 
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
@@ -345,11 +483,92 @@ enum AppshotCapture {
                 // CGContext origin is bottom-left; stored masks use top-left coordinates.
                 let cgY = height - y1
                 ctx.fill(CGRect(x: mask.x, y: cgY, width: mask.width, height: mask.height))
-                applied.append(mask)
+                appendBoundedMask(&applied, mask)
             }
         }
-        guard let output = ctx.makeImage() else { return nil }
-        return (output, applied)
+        guard let rawPtr = ctx.data?.assumingMemoryBound(to: UInt8.self),
+            let output = ctx.makeImage()
+        else { return nil }
+        let dhash = computeTiledDhash(
+            rgba: rawPtr, width: width, height: height, bytesPerRow: bytesPerRow)
+        return (output, applied, dhash)
+    }
+
+    private static func appendBoundedMask(_ masks: inout [PixelRect], _ mask: PixelRect) {
+        if masks.count < maxOpaqueMasks {
+            masks.append(mask)
+        } else if let last = masks.last {
+            let ux0 = min(last.x, mask.x)
+            let uy0 = min(last.y, mask.y)
+            let ux1 = max(last.x + last.width, mask.x + mask.width)
+            let uy1 = max(last.y + last.height, mask.y + mask.height)
+            masks[masks.count - 1] = PixelRect(x: ux0, y: uy0, width: ux1 - ux0, height: uy1 - uy0)
+        }
+    }
+
+    /// Bit-identical 4x4 tiled dHash (`[UInt64; 16]`, 128 LE bytes) matching `src/appshot/dhash.rs`.
+    private static func computeTiledDhash(
+        rgba: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) -> Data {
+        let tileGrid = 4
+        let sampleCols = 9
+        let sampleRows = 8
+        let maxCellSamples = 6
+        var out = Data(capacity: 128)
+
+        for ty in 0..<tileGrid {
+            let tileY0 = ty * height / tileGrid
+            let tileY1 = min(height, max(tileY0 + 1, (ty + 1) * height / tileGrid))
+            let tileH = tileY1 - tileY0
+            for tx in 0..<tileGrid {
+                let tileX0 = tx * width / tileGrid
+                let tileX1 = min(width, max(tileX0 + 1, (tx + 1) * width / tileGrid))
+                let tileW = tileX1 - tileX0
+                var hash: UInt64 = 0
+                var bit: UInt64 = 0
+                for r in 0..<sampleRows {
+                    let y0 = tileY0 + r * tileH / sampleRows
+                    let y1 = min(height, max(y0 + 1, tileY0 + (r + 1) * tileH / sampleRows))
+                    let stepY = max(1, (y1 - y0) / maxCellSamples)
+                    var rowMeans = [UInt32](repeating: 0, count: sampleCols)
+                    for c in 0..<sampleCols {
+                        let x0 = tileX0 + c * tileW / sampleCols
+                        let x1 = min(width, max(x0 + 1, tileX0 + (c + 1) * tileW / sampleCols))
+                        let stepX = max(1, (x1 - x0) / maxCellSamples)
+                        var sum: UInt32 = 0
+                        var count: UInt32 = 0
+                        var y = y0
+                        while y < y1 {
+                            let rowOff = y * bytesPerRow
+                            var x = x0
+                            while x < x1 {
+                                let off = rowOff + x * 4
+                                let luma = (77 * UInt32(rgba[off])
+                                    + 150 * UInt32(rgba[off + 1])
+                                    + 29 * UInt32(rgba[off + 2])) >> 8
+                                sum += luma
+                                count += 1
+                                x += stepX
+                            }
+                            y += stepY
+                        }
+                        rowMeans[c] = sum / max(1, count)
+                    }
+                    for c in 0..<8 {
+                        if rowMeans[c] > rowMeans[c + 1] {
+                            hash |= (1 as UInt64) << bit
+                        }
+                        bit += 1
+                    }
+                }
+                var le = hash.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+        }
+        return out
     }
 
     /// Fast on-device Vision OCR on the already-redacted `CGImage`.
@@ -369,7 +588,7 @@ enum AppshotCapture {
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
-    /// Encodes `image` as metadata-stripped WebP Q=75, falling back to metadata-stripped PNG.
+    /// Encodes `image` as metadata-stripped WebP Q=75 (if supported by ImageIO) or stripped PNG (<= 4 MiB).
     private static func encodeStrippedImage(_ image: CGImage) -> (String, Data)? {
         let webpData = NSMutableData()
         if let dest = CGImageDestinationCreateWithData(
@@ -392,7 +611,8 @@ enum AppshotCapture {
         {
             CGImageDestinationAddImage(dest, image, nil)
             if CGImageDestinationFinalize(dest),
-                let stripped = stripPngMetadata(pngData as Data)
+                let stripped = stripPngMetadata(pngData as Data),
+                stripped.count <= maxPngBytes
             {
                 return ("image/png", stripped)
             }
@@ -428,7 +648,7 @@ enum AppshotCapture {
             let dataStart = pos + 8
             let dataEnd = dataStart + size
             let paddedEnd = dataEnd + (size & 1)
-            guard dataEnd <= bytes.count, paddedEnd <= bytes.count else { return nil }
+            guard size >= 0, dataEnd <= bytes.count, paddedEnd <= bytes.count else { return nil }
             if tag == alphTag { hasAlpha = true }
             if allowed.contains(tag) {
                 var payload = Array(bytes[dataStart..<dataEnd])
@@ -440,6 +660,7 @@ enum AppshotCapture {
             }
             pos = paddedEnd
         }
+        guard pos == bytes.count else { return nil }
 
         // If VP8X is no longer needed (no ALPH chunk), drop VP8X so simple VP8/VP8L stands alone.
         let finalChunks = kept.filter { !(($0.0 == vp8xTag) && !hasAlpha) }
@@ -488,14 +709,25 @@ enum AppshotCapture {
                 | (Int(bytes[pos + 2]) << 8)
                 | Int(bytes[pos + 3])
             let end = pos + 12 + len
-            guard end <= bytes.count else { return nil }
+            guard len >= 0, end <= bytes.count else { return nil }
             let tag = Array(bytes[(pos + 4)..<(pos + 8)])
             if keep.contains(tag) {
                 out.append(contentsOf: bytes[pos..<end])
             }
             pos = end
         }
+        guard pos == bytes.count else { return nil }
         return Data(out)
+    }
+
+    private static func asAXElement(_ obj: AnyObject?) -> AXUIElement? {
+        guard let obj, CFGetTypeID(obj) == AXUIElementGetTypeID() else { return nil }
+        return (obj as! AXUIElement)
+    }
+
+    private static func asAXValue(_ obj: AnyObject?) -> AXValue? {
+        guard let obj, CFGetTypeID(obj) == AXValueGetTypeID() else { return nil }
+        return (obj as! AXValue)
     }
 
     private static func axAttribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
@@ -504,46 +736,61 @@ enum AppshotCapture {
     }
 
     private static func axRect(_ element: AXUIElement) -> CGRect {
-        guard let posObj = axAttribute(element, kAXPositionAttribute),
-            let sizeObj = axAttribute(element, kAXSizeAttribute)
+        guard let posVal = asAXValue(axAttribute(element, kAXPositionAttribute)),
+            let sizeVal = asAXValue(axAttribute(element, kAXSizeAttribute))
         else { return .zero }
         var pt = CGPoint.zero
         var sz = CGSize.zero
-        let gotPos = AXValueGetValue(posObj as! AXValue, .cgPoint, &pt)
-        let gotSize = AXValueGetValue(sizeObj as! AXValue, .cgSize, &sz)
-        return (gotPos && gotSize) ? CGRect(origin: pt, size: sz) : .zero
+        let gotPos = AXValueGetValue(posVal, .cgPoint, &pt)
+        let gotSize = AXValueGetValue(sizeVal, .cgSize, &sz)
+        let rect = CGRect(origin: pt, size: sz)
+        return (gotPos && gotSize && isFiniteRect(rect)) ? rect : .zero
+    }
+
+    private static func isSecureElement(_ element: AXUIElement) -> Bool {
+        let role = axAttribute(element, kAXRoleAttribute) as? String
+        let subrole = axAttribute(element, kAXSubroleAttribute) as? String
+        return subrole == kAXSecureTextFieldSubrole || role == "AXSecureTextField"
     }
 
     private static func collectAxTreeAndSecureRects(
         app: AXUIElement,
-        window: AXUIElement,
-        windowFrame: CGRect
-    ) -> ([[String: Any]], Int, [CGRect]) {
-        let focused = axAttribute(app, kAXFocusedUIElementAttribute)
+        window: AXUIElement
+    ) -> ([[String: Any]], Int, [CGRect])? {
+        let focused = asAXElement(axAttribute(app, kAXFocusedUIElementAttribute))
         var nodes: [[String: Any]] = []
         var textBytes = 0
         var secureRects: [CGRect] = []
-        var stack: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
 
-        while let (element, depth) = stack.popLast(), nodes.count < maxAxNodes {
-            var node: [String: Any] = ["depth": depth]
+        // Inspect focused element upfront so an active password field is never missed.
+        if let focused, isSecureElement(focused) {
+            let rect = axRect(focused)
+            guard rect.width > 0, rect.height > 0 else { return nil }
+            secureRects.append(rect)
+        }
+
+        var stack: [(AXUIElement, Int)] = [(window, 0)]
+        while let (element, depth) = stack.popLast() {
+            if visited >= maxAxNodes {
+                // Fail closed: an unvisited AX subtree could hide an AXSecureTextField.
+                return nil
+            }
+            visited += 1
             let role = axAttribute(element, kAXRoleAttribute) as? String
             let subrole = axAttribute(element, kAXSubroleAttribute) as? String
             let isSecure = subrole == kAXSecureTextFieldSubrole || role == "AXSecureTextField"
 
+            var node: [String: Any] = ["depth": depth]
             if let role, !role.isEmpty { node["role"] = role }
             if let subrole, !subrole.isEmpty { node["subrole"] = subrole }
 
             if isSecure {
-                // NEVER read kAXValueAttribute on a secure text field; only collect its bounds.
+                // NEVER read kAXValueAttribute on a secure text field; only collect its global bounds.
                 let rect = axRect(element)
-                if rect.width > 0, rect.height > 0 {
-                    let rel = CGRect(
-                        x: rect.origin.x - windowFrame.origin.x,
-                        y: rect.origin.y - windowFrame.origin.y,
-                        width: rect.size.width,
-                        height: rect.size.height)
-                    secureRects.append(rel)
+                guard rect.width > 0, rect.height > 0 else { return nil }
+                if !secureRects.contains(rect) {
+                    secureRects.append(rect)
                 }
             } else {
                 for (key, name) in [
@@ -571,8 +818,13 @@ enum AppshotCapture {
                 node["focused"] = true
             }
             nodes.append(node)
-            let children = axAttribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
-            stack += children.reversed().map { ($0, depth + 1) }
+            if let rawChildren = axAttribute(element, kAXChildrenAttribute) as? [AnyObject] {
+                for childObj in rawChildren.reversed() {
+                    if let child = asAXElement(childObj) {
+                        stack.append((child, depth + 1))
+                    }
+                }
+            }
         }
         return (nodes, textBytes, secureRects)
     }

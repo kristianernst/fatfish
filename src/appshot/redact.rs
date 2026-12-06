@@ -88,6 +88,7 @@ const EXCLUDED_EXACT_BUNDLES: &[&str] = &[
     "com.apple.authorizationhost",
     "com.apple.passbook",
     "com.apple.wallet",
+    "org.torproject.torbrowser",
     "sh.fatfish.inspector",
 ];
 
@@ -123,7 +124,6 @@ const BROWSER_BUNDLES: &[&str] = &[
     "app.zen-browser.zen",
     "com.vivaldi.vivaldi",
     "com.operasoftware.opera",
-    "org.torproject.torbrowser",
     "google-chrome",
     "google-chrome-stable",
     "chromium",
@@ -186,7 +186,7 @@ pub fn check_window_exclusion(
     if is_excluded_bundle(bundle_id) {
         return Some(ExcludeReason::ExcludedApp);
     }
-    let title = window_title.trim().to_ascii_lowercase();
+    let title = window_title.trim().to_lowercase();
     if AUTH_PROMPT_PHRASES.iter().any(|p| title.contains(p)) {
         return Some(ExcludeReason::ExcludedApp);
     }
@@ -203,20 +203,28 @@ fn is_private_browser_title(bundle_id: &str, title_lower: &str) -> bool {
     let explicit = [
         "private browsing",
         "private window",
+        "private tab",
         "(incognito)",
         "(inprivate)",
+        "[inprivate]",
         "- incognito",
         "— incognito",
         "- inprivate",
         "— inprivate",
         "- private browsing",
         "— private browsing",
+        "navigation privée",
+        "navegación privada",
+        "privates surfen",
+        "modo incógnito",
     ];
     if explicit.iter().any(|m| title_lower.contains(m)) {
         return true;
     }
     if is_browser_bundle(bundle_id) {
         return title_lower.contains("incognito")
+            || title_lower.contains("incógnito")
+            || title_lower.contains("inkognito")
             || title_lower.contains("inprivate")
             || title_lower.ends_with("— private")
             || title_lower.ends_with("- private")
@@ -276,24 +284,34 @@ pub fn redact_rgba_buffer(
             width: x1 - x0,
             height: y1 - y0,
         };
-        if masks.len() < MAX_OPAQUE_MASKS {
-            masks.push(mask);
-        } else if let Some(last) = masks.last_mut() {
-            // Merge overflow masks into their bounding union so schema maxItems (128) holds
-            // while still guaranteeing every painted pixel stays covered in metadata.
-            let ux0 = last.x.min(mask.x);
-            let uy0 = last.y.min(mask.y);
-            let ux1 = (last.x + last.width).max(mask.x + mask.width);
-            let uy1 = (last.y + last.height).max(mask.y + mask.height);
-            *last = Rect {
-                x: ux0,
-                y: uy0,
-                width: ux1 - ux0,
-                height: uy1 - uy0,
-            };
-        }
+        push_bounded_mask(&mut masks, mask);
     }
     Ok(masks)
+}
+
+/// Appends `mask` while keeping `masks.len() <= MAX_OPAQUE_MASKS` by merging any overflow
+/// into the bounding union of the last entry so every painted pixel stays covered.
+pub fn push_bounded_mask(masks: &mut Vec<Rect>, mask: Rect) {
+    if masks.len() < MAX_OPAQUE_MASKS {
+        masks.push(mask);
+    } else if let Some(last) = masks.last_mut() {
+        let ux0 = last.x.min(mask.x);
+        let uy0 = last.y.min(mask.y);
+        let ux1 = last
+            .x
+            .saturating_add(last.width)
+            .max(mask.x.saturating_add(mask.width));
+        let uy1 = last
+            .y
+            .saturating_add(last.height)
+            .max(mask.y.saturating_add(mask.height));
+        *last = Rect {
+            x: ux0,
+            y: uy0,
+            width: ux1 - ux0,
+            height: uy1 - uy0,
+        };
+    }
 }
 
 /// Layer 3 unified secret check across AX text, OCR visible screen text, and item metadata.

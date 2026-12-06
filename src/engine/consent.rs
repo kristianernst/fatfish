@@ -139,7 +139,16 @@ impl Book {
         };
         let changed = *slot != Some(next);
         *slot = Some(next);
-        Ok((next, changed))
+        let images_cleared = if feeder == Feeder::Window
+            && matches!(ask, Ask::Disable)
+            && self.window_images == Some(Consent::Enabled)
+        {
+            self.window_images = Some(Consent::Off);
+            true
+        } else {
+            false
+        };
+        Ok((next, changed || images_cleared))
     }
 
     /// Enables or revokes pixel capture for `window`.

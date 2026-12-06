@@ -244,6 +244,9 @@ fn parse_vp8l_dimensions(payload: &[u8]) -> Result<(u32, u32, bool), WebpError> 
     Ok((width, height, alpha))
 }
 
+/// Maximum allowed encoded PNG size in bytes (`4 MiB`), matching `001_journal.sql`.
+pub const MAX_PNG_BYTES: usize = 4 * 1024 * 1024;
+
 /// Encodes an RGBA8 buffer as a stripped PNG (only `IHDR`, `IDAT`, `IEND` — zero metadata).
 /// Serves as the offline pure-Rust fallback encoder without adding external crates.
 pub fn encode_stripped_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
@@ -266,6 +269,9 @@ pub fn encode_stripped_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u
     let mut writer = encoder.write_header().map_err(|_| "invalid_image")?;
     writer.write_image_data(rgba).map_err(|_| "invalid_image")?;
     writer.finish().map_err(|_| "invalid_image")?;
+    if out.len() > MAX_PNG_BYTES {
+        return Err("invalid_image");
+    }
     Ok(out)
 }
 
@@ -313,15 +319,16 @@ pub fn downscale_rgba_if_needed(
             let mut sums = [0u64; 4];
             let mut count = 0u64;
             for sy in y0..y1 {
+                let row_off = (sy as usize) * (width as usize);
                 for sx in x0..x1 {
-                    let off = ((sy * width + sx) * 4) as usize;
+                    let off = (row_off + (sx as usize)) * 4;
                     for c in 0..4 {
                         sums[c] += u64::from(rgba[off + c]);
                     }
                     count += 1;
                 }
             }
-            let dst = ((ny * new_w + nx) * 4) as usize;
+            let dst = ((ny as usize) * (new_w as usize) + (nx as usize)) * 4;
             for c in 0..4 {
                 out[dst + c] = (sums[c] / count.max(1)) as u8;
             }

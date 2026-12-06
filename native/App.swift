@@ -40,7 +40,8 @@ private func run(_ arguments: [String], stdin: String? = nil) -> [String: Any] {
     } catch {
         return ["code": 127, "out": "", "err": "fatfish isn't installed at ~/.local/bin/fatfish."]
     }
-    input.fileHandleForWriting.write(Data((stdin ?? "").utf8))
+    _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    try? input.fileHandleForWriting.write(contentsOf: Data((stdin ?? "").utf8))
     try? input.fileHandleForWriting.close()
     // stderr is one or two lines, so reading stdout first cannot fill its pipe.
     let stdout = out.fileHandleForReading.readDataToEndOfFile()

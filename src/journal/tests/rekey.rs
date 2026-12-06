@@ -2190,6 +2190,33 @@ fn seal_at(from: &str) -> (Fixture, Cell) {
             never_expire(&j.db);
             j.db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
                 .unwrap();
+            j.db.execute("PRAGMA foreign_keys = OFF", &[]).unwrap();
+            for stmt in [
+                "CREATE TEMP TABLE payloads_v5_bak AS SELECT rowid AS rid, * FROM payloads",
+                "DROP TABLE payloads",
+                "CREATE TABLE payloads (\
+                   payload_id TEXT PRIMARY KEY,\
+                   workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),\
+                   modality TEXT NOT NULL CHECK(modality IN ('text','image')),\
+                   projection_version TEXT NOT NULL,\
+                   encoding TEXT NOT NULL CHECK(encoding IN ('approved-text-json','image/png')),\
+                   digest_scheme_version INTEGER NOT NULL CHECK(digest_scheme_version>=1),\
+                   keyed_digest BLOB NOT NULL CHECK(length(keyed_digest)=32),\
+                   data BLOB NOT NULL,\
+                   encoded_bytes INTEGER NOT NULL CHECK(encoded_bytes=length(data)),\
+                   created_at_utc TEXT NOT NULL,\
+                   CHECK((modality='text' AND encoding='approved-text-json' AND encoded_bytes BETWEEN 1 AND 524288)\
+                      OR (modality='image' AND encoding='image/png' AND encoded_bytes BETWEEN 1 AND 4194304)),\
+                   UNIQUE(workspace_id, modality, projection_version, encoding, digest_scheme_version, keyed_digest),\
+                   UNIQUE(payload_id, workspace_id, modality)\
+                 ) STRICT",
+                "INSERT INTO payloads(rowid,payload_id,workspace_id,modality,projection_version,encoding,digest_scheme_version,keyed_digest,data,encoded_bytes,created_at_utc)\
+                   SELECT rid,payload_id,workspace_id,modality,projection_version,encoding,digest_scheme_version,keyed_digest,data,encoded_bytes,created_at_utc FROM payloads_v5_bak",
+                "DROP TABLE payloads_v5_bak",
+            ] {
+                j.db.execute(stmt, &[]).unwrap();
+            }
+            j.db.execute("PRAGMA foreign_keys = ON", &[]).unwrap();
             j.db.execute(
                 "UPDATE schema_meta SET value='5' WHERE key='schema_version'",
                 &[],

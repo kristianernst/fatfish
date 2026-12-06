@@ -212,7 +212,11 @@ impl Journal {
                  ON CONFLICT(observation_id) DO UPDATE SET pinned=excluded.pinned",
                 &[Param::Text(observation_id), Param::Integer(flag)],
             )
-        })
+        })?;
+        if !pinned {
+            let _ = self.evict_image_ring(self.image_ring_cap);
+        }
+        Ok(())
     }
 
     /// Enforces Carbon's rolling image ring cap (`512 MiB` default) over unpinned live image
@@ -784,7 +788,11 @@ pub(crate) fn unlink_views(views_dir: &Path, ids: &[String], all: bool) {
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|ext| matches!(ext, "webp" | "png"));
-                if is_img
+                let is_temp = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with(".fatfish-view."));
+                if (is_img || is_temp)
                     && fs::symlink_metadata(&path)
                         .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
                     && fs::remove_file(&path).is_ok()

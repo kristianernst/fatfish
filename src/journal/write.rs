@@ -72,6 +72,7 @@ impl Journal {
         if result.is_err() {
             let _ = self.db.execute("ROLLBACK", &[]);
         } else {
+            let _ = self.evict_image_ring(self.image_ring_cap);
             self.enqueue_missing();
         }
         self.flush_gaps();

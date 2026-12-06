@@ -958,3 +958,307 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
     assert_eq!(reader.show(&exp_id).err().unwrap().code, "not_found");
     assert!(reader.recent(&Query::default()).unwrap().is_empty());
 }
+
+#[test]
+fn carbon_review_security_and_edge_regressions() {
+    use fatfish_spikes::appshot::{
+        AppshotInput, ImageInput, MAX_OPAQUE_MASKS, MAX_PNG_BYTES, REDACT_RGBA, Rect,
+        check_window_exclusion, encode_base64, encode_stripped_png, parse_capture_json,
+        prepare_appshot,
+    };
+    use fatfish_spikes::engine::{AppshotStore, Ask, Engine, Paths, Reader, looks_secret};
+    use fatfish_spikes::policy::ids::Feeder;
+    use std::os::unix::fs::PermissionsExt;
+    use std::rc::Rc;
+    use std::time::Duration;
+    use zeroize::Zeroizing;
+
+    // P0-1: Secret in secondary split pane (dropped by Window::parse) must be rejected BEFORE storage.
+    let mut small_png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut small_png, 32, 32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![120u8; 32 * 32 * 4]).unwrap();
+    }
+    let b64_small = encode_base64(&small_png);
+    let split_pane_json = serde_json::json!({
+        "v": 1,
+        "app": "Visual Studio Code",
+        "bundle": "com.microsoft.VSCode",
+        "window_title": "main.rs — fatfish",
+        "nodes": [
+            {"depth": 0, "role": "AXWindow", "title": "main.rs — fatfish"},
+            {"depth": 2, "role": "AXTextArea", "value": "fn main() { println!(\"benign primary pane with enough text to be larger than secondary split pane\"); }\n".repeat(4)},
+            {"depth": 2, "role": "AXTextArea", "value": "GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234\n"}
+        ],
+        "image": {
+            "mime_type": "image/png",
+            "data_base64": b64_small,
+            "original_width": 32,
+            "original_height": 32
+        }
+    });
+    let Err(err) = parse_capture_json(split_pane_json.to_string().as_bytes()) else {
+        panic!("secondary split pane secret must be rejected");
+    };
+    assert_eq!(err.code, "secret_detected");
+
+    // P0-4: 16-bit RGBA PNG must strip to 8-bit and redact exact coordinates without 2x offset shift.
+    let (w16, h16) = (40u32, 20u32);
+    let mut rgba16 = Vec::with_capacity((w16 * h16 * 8) as usize);
+    for y in 0..h16 {
+        for x in 0..w16 {
+            let in_secret = (4..8).contains(&x) && (2..4).contains(&y);
+            let (r, g, b, a): (u16, u16, u16, u16) = if in_secret {
+                (0, 0xFEFE, 0, 0xFFFF)
+            } else {
+                (0x4040, 0x4040, 0x4040, 0xFFFF)
+            };
+            rgba16.extend_from_slice(&r.to_be_bytes());
+            rgba16.extend_from_slice(&g.to_be_bytes());
+            rgba16.extend_from_slice(&b.to_be_bytes());
+            rgba16.extend_from_slice(&a.to_be_bytes());
+        }
+    }
+    let mut png16 = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png16, w16, h16);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Sixteen);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&rgba16).unwrap();
+    }
+    let prep16 = prepare_appshot(AppshotInput {
+        app: "Synthetic16".into(),
+        bundle_id: "dev.synthetic.app".into(),
+        window_title: "16-bit test".into(),
+        private_mode: false,
+        ax_text: Zeroizing::new("16-bit safe label".into()),
+        ocr_text: None,
+        reference: None,
+        pinned: false,
+        image: ImageInput::Encoded {
+            mime_type: "image/png".into(),
+            bytes: Zeroizing::new(png16),
+            original_width: w16,
+            original_height: h16,
+            pixels_per_unit: 1.0,
+            secure_rects: vec![Rect {
+                x: 4,
+                y: 2,
+                width: 4,
+                height: 2,
+            }],
+            opaque_masks: vec![],
+            tiled_dhash: None,
+        },
+    })
+    .unwrap();
+    let dec = png::Decoder::new(std::io::Cursor::new(prep16.image_bytes.as_slice()));
+    let mut reader16 = dec.read_info().unwrap();
+    let mut out16 = vec![0u8; reader16.output_buffer_size().unwrap()];
+    let frame16 = reader16.next_frame(&mut out16).unwrap();
+    assert_eq!(frame16.bit_depth, png::BitDepth::Eight);
+    for px in out16[..frame16.buffer_size()].chunks_exact(4) {
+        assert_ne!(px[1], 0xFE, "16-bit secret pixel leaked unredacted!");
+    }
+    let mask_off = (3 * w16 as usize + 5) * 4;
+    assert_eq!(&out16[mask_off..mask_off + 4], &REDACT_RGBA);
+
+    // P0-5: Tor Browser, Safari "— Private", Brave "(Private)", and localized private titles.
+    assert!(
+        check_window_exclusion(
+            "org.torproject.torbrowser",
+            "DuckDuckGo — Tor Browser",
+            false
+        )
+        .is_some()
+    );
+    assert!(check_window_exclusion("com.apple.Safari", "Docs — Private", false).is_some());
+    assert!(check_window_exclusion("com.brave.Browser", "Page (Private)", false).is_some());
+    assert!(check_window_exclusion("com.google.Chrome", "Docs - Modo Incógnito", false).is_some());
+    assert!(
+        check_window_exclusion("org.mozilla.firefox", "Page — Navigation Privée", false).is_some()
+    );
+    assert!(
+        check_window_exclusion("com.google.Chrome", "Seite — Privates Surfen", false).is_some()
+    );
+
+    // P1-4: Unpainted spoofed opaque_masks on <=1568px PNG must be rejected; >128 masks union-merge.
+    let mut red_rgba = vec![0u8; 64 * 64 * 4];
+    for px in red_rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[255, 0, 0, 255]);
+    }
+    let red_png = encode_stripped_png(&red_rgba, 64, 64).unwrap();
+    let spoof = prepare_appshot(AppshotInput {
+        app: "SpoofApp".into(),
+        bundle_id: "dev.synthetic.app".into(),
+        window_title: "Spoof".into(),
+        private_mode: false,
+        ax_text: Zeroizing::new("Spoof test".into()),
+        ocr_text: None,
+        reference: None,
+        pinned: false,
+        image: ImageInput::Encoded {
+            mime_type: "image/png".into(),
+            bytes: Zeroizing::new(red_png.clone()),
+            original_width: 64,
+            original_height: 64,
+            pixels_per_unit: 1.0,
+            secure_rects: vec![],
+            opaque_masks: vec![Rect {
+                x: 10,
+                y: 10,
+                width: 20,
+                height: 20,
+            }],
+            tiled_dhash: None,
+        },
+    });
+    assert_eq!(spoof.err().unwrap().code, "invalid_image");
+
+    let many_rects: Vec<Rect> = (0..140u32)
+        .map(|i| Rect {
+            x: (i % 16) * 4,
+            y: (i / 16) * 4,
+            width: 2,
+            height: 2,
+        })
+        .collect();
+    let merged = prepare_appshot(AppshotInput {
+        app: "ManyMasks".into(),
+        bundle_id: "dev.synthetic.app".into(),
+        window_title: "Many".into(),
+        private_mode: false,
+        ax_text: Zeroizing::new("Many secure fields".into()),
+        ocr_text: None,
+        reference: None,
+        pinned: false,
+        image: ImageInput::Encoded {
+            mime_type: "image/png".into(),
+            bytes: Zeroizing::new(red_png),
+            original_width: 64,
+            original_height: 64,
+            pixels_per_unit: 1.0,
+            secure_rects: many_rects,
+            opaque_masks: vec![],
+            tiled_dhash: None,
+        },
+    })
+    .unwrap();
+    assert_eq!(merged.opaque_masks.len(), MAX_OPAQUE_MASKS);
+
+    // P1-5: >4 MiB PNG rejected in prepare_appshot up front.
+    let huge_png = vec![0u8; MAX_PNG_BYTES + 1];
+    let over = prepare_appshot(AppshotInput {
+        app: "Huge".into(),
+        bundle_id: "dev.synthetic.app".into(),
+        window_title: "Huge".into(),
+        private_mode: false,
+        ax_text: Zeroizing::new("Huge png".into()),
+        ocr_text: None,
+        reference: None,
+        pinned: false,
+        image: ImageInput::Encoded {
+            mime_type: "image/png".into(),
+            bytes: Zeroizing::new(huge_png),
+            original_width: 64,
+            original_height: 64,
+            pixels_per_unit: 1.0,
+            secure_rects: vec![],
+            opaque_masks: vec![],
+            tiled_dhash: None,
+        },
+    });
+    assert_eq!(over.err().unwrap().code, "invalid_image");
+
+    // P2-1: ax_text > 32 KiB rejected even when OCR is non-empty.
+    let big_ax = prepare_appshot(AppshotInput {
+        app: "BigAx".into(),
+        bundle_id: "dev.synthetic.app".into(),
+        window_title: "Big".into(),
+        private_mode: false,
+        ax_text: Zeroizing::new("a".repeat(32 * 1024 + 10)),
+        ocr_text: Some(Zeroizing::new("tiny ocr".into())),
+        reference: None,
+        pinned: false,
+        image: ImageInput::Encoded {
+            mime_type: "image/png".into(),
+            bytes: Zeroizing::new(small_png.clone()),
+            original_width: 32,
+            original_height: 32,
+            pixels_per_unit: 1.0,
+            secure_rects: vec![],
+            opaque_masks: vec![],
+            tiled_dhash: None,
+        },
+    });
+    assert_eq!(big_ax.err().unwrap().code, "text_too_large");
+
+    // P2-2: OCR gutter line-numbered spaced .env & AWS ASIA tokens detected.
+    assert!(looks_secret("12 API_KEY = supersecret99"));
+    assert!(looks_secret("42: SECRET_TOKEN = abcdef1234567890"));
+    assert!(looks_secret("aws_key=ASIA1234567890ABCDEF"));
+
+    // P1-2: source disable window must also revoke window_images so re-enabling window stays text-only.
+    let consent_home = TempHome::new("consent-resurrect");
+    let cpaths = Paths::under(&consent_home.home_dir()).unwrap();
+    let clock = Rc::new(ManualClock::new(1_760_000_000 * 1_000_000_000));
+    Engine::init(&cpaths, clock.clone(), Duration::ZERO).unwrap();
+    let mut eng = Engine::open(&cpaths, clock.clone(), Duration::ZERO).unwrap();
+    eng.set_window_images(true).unwrap();
+    assert!(eng.window_images_enabled().unwrap());
+    eng.set_source(Feeder::Window, Ask::Disable).unwrap();
+    eng.set_source(Feeder::Window, Ask::Enable).unwrap();
+    assert!(
+        !eng.window_images_enabled().unwrap(),
+        "re-enabling window without --images must not resurrect pixel consent"
+    );
+
+    // P1-3: Symlinked / world-writable parent <cache> dir rejected with view_unsafe.
+    eng.set_window_images(true).unwrap();
+    let prep = prepare_appshot(AppshotInput {
+        app: "SafeApp".into(),
+        bundle_id: "dev.synthetic.app".into(),
+        window_title: "Safe".into(),
+        private_mode: false,
+        ax_text: Zeroizing::new("Safe appshot text".into()),
+        ocr_text: None,
+        reference: Some("symlink-test".into()),
+        pinned: false,
+        image: ImageInput::Encoded {
+            mime_type: "image/png".into(),
+            bytes: Zeroizing::new(small_png),
+            original_width: 32,
+            original_height: 32,
+            pixels_per_unit: 1.0,
+            secure_rects: vec![],
+            opaque_masks: vec![],
+            tiled_dhash: None,
+        },
+    })
+    .unwrap();
+    let AppshotStore::Paired(obs_id) = eng.store_appshot(&prep, false).unwrap() else {
+        panic!("expected paired store");
+    };
+    drop(eng);
+
+    let world_dir = consent_home.home_dir().join("world_0777");
+    std::fs::create_dir_all(&world_dir).unwrap();
+    std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let cache_parent = cpaths.views.parent().unwrap();
+    let _ = std::fs::remove_dir_all(cache_parent);
+    std::os::unix::fs::symlink(&world_dir, cache_parent).unwrap();
+
+    let reader = Reader::open(&cpaths, clock, Duration::ZERO).unwrap();
+    let sym_err = reader
+        .materialize_image(&obs_id, &cpaths.views, None)
+        .expect_err("symlinked parent cache dir must fail");
+    assert_eq!(sym_err.code, "view_unsafe");
+    assert!(
+        !world_dir.join("views").exists(),
+        "must never create views dir through symlinked cache parent"
+    );
+}

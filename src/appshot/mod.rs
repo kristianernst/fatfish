@@ -9,18 +9,18 @@ pub mod webp;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::engine::{Reject, Window};
+use crate::engine::{Reject, Window, looks_secret};
 
 pub use dhash::{DedupConfig, DedupDecision, TiledDhash, ax_token_delta, evaluate_dedup};
 pub use redact::{
     ExcludeReason, MAX_OPAQUE_MASKS, NormalizedRect, REDACT_PADDING_PX, REDACT_RGBA, Rect,
     check_window_exclusion, contains_secret_anywhere, is_browser_bundle, is_excluded_bundle,
-    redact_rgba_buffer,
+    push_bounded_mask, redact_rgba_buffer,
 };
 pub use ring::{DEFAULT_IMAGE_RING_BYTES, RingEntry, retention_utility, select_evictions};
 pub use webp::{
-    MAX_ORIGINAL_PIXELS, MAX_STORED_LONG_EDGE, MAX_WEBP_BYTES, WebpError, WebpInfo, WebpKind,
-    downscale_rgba_if_needed, encode_stripped_png, validate_webp,
+    MAX_ORIGINAL_PIXELS, MAX_PNG_BYTES, MAX_STORED_LONG_EDGE, MAX_WEBP_BYTES, WebpError, WebpInfo,
+    WebpKind, downscale_rgba_if_needed, encode_stripped_png, validate_webp,
 };
 
 /// Projection version tags written into paired appshot envelopes.
@@ -141,6 +141,7 @@ where
             secure_rects,
         } => {
             check_original_pixels(original_width, original_height)?;
+            check_original_pixels(frame.width, frame.height)?;
             let orig_masks =
                 redact_rgba_buffer(&mut frame.pixels, frame.width, frame.height, &secure_rects)
                     .map_err(Reject::from)?;
@@ -215,11 +216,18 @@ where
                 let orig_w = original_width.max(w);
                 let orig_h = original_height.max(h);
                 check_original_pixels(orig_w, orig_h)?;
+                validate_masks(&opaque_masks, w, h)?;
                 let mut masks = opaque_masks;
                 if !secure_rects.is_empty() {
+                    // Paint declared pre-existing masks too so none can remain unpainted.
+                    if !masks.is_empty() {
+                        masks = paint_exact_masks(&mut rgba, w, h, &masks);
+                    }
                     let newly_masked =
                         redact_rgba_buffer(&mut rgba, w, h, &secure_rects).map_err(Reject::from)?;
-                    masks.extend(newly_masked);
+                    for m in newly_masked {
+                        push_bounded_mask(&mut masks, m);
+                    }
                 }
                 let (mut scaled, sw, sh) =
                     downscale_rgba_if_needed(&rgba, w, h, MAX_STORED_LONG_EDGE)
@@ -227,6 +235,8 @@ where
                 if (sw, sh) != (w, h) {
                     let scaled_rects = scale_rects(&masks, w, h, sw, sh);
                     masks = paint_exact_masks(&mut scaled, sw, sh, &scaled_rects);
+                } else if secure_rects.is_empty() && !masks.is_empty() {
+                    verify_opaque_masks(&scaled, sw, sh, &masks)?;
                 }
                 validate_masks(&masks, sw, sh)?;
                 let ocr_from_pixels = ocr_on_redacted.and_then(|f| f(&scaled, sw, sh));
@@ -234,8 +244,8 @@ where
                 let reencoded = if !secure_rects.is_empty() || (sw, sh) != (w, h) {
                     Zeroizing::new(encode_stripped_png(&scaled, sw, sh).map_err(Reject::from)?)
                 } else {
-                    // Always verify incoming PNG is metadata-free (stripped).
-                    if !is_stripped_png(&bytes) {
+                    // Always verify incoming PNG is metadata-free (stripped) and <= MAX_PNG_BYTES.
+                    if bytes.len() > MAX_PNG_BYTES || !is_stripped_png(&bytes) {
                         return Err(Reject::from("invalid_image"));
                     }
                     bytes
@@ -274,6 +284,9 @@ where
         return Err(Reject::from("secret_detected"));
     }
 
+    if input.ax_text.trim().len() > 32 * 1024 {
+        return Err(Reject::from("text_too_large"));
+    }
     let combined = combine_ax_and_ocr(&input.ax_text, ocr_owned.as_deref().map(String::as_str));
     if combined.trim().is_empty() {
         return Err(Reject::from("empty_text"));
@@ -348,6 +361,18 @@ pub fn parse_capture_json(raw: &[u8]) -> Result<AppshotInput, Reject> {
                 .map(str::to_owned)
         })
         .unwrap_or_default();
+
+    // Scan raw window title and ALL raw AX node fields BEFORE Window::parse discards
+    // secondary panes, chrome/URLs, controls, or >30 KiB tails so visible secrets never
+    // reach stored screenshot pixels.
+    if looks_secret(&window_title)
+        || parsed
+            .nodes
+            .as_ref()
+            .is_some_and(|nodes| nodes.iter().any(json_value_contains_secret))
+    {
+        return Err(Reject::from("secret_detected"));
+    }
 
     let ax_text = if let Some(ax) = parsed.ax_text {
         ax
@@ -524,24 +549,60 @@ fn paint_exact_masks(rgba: &mut [u8], width: u32, height: u32, rects: &[Rect]) -
                 rgba[off..off + 4].copy_from_slice(&REDACT_RGBA);
             }
         }
-        if out.len() < MAX_OPAQUE_MASKS {
-            out.push(Rect {
+        push_bounded_mask(
+            &mut out,
+            Rect {
                 x: r.x,
                 y: r.y,
                 width: x1 - r.x,
                 height: y1 - r.y,
-            });
-        }
+            },
+        );
     }
     out
 }
 
+fn verify_opaque_masks(rgba: &[u8], width: u32, height: u32, masks: &[Rect]) -> Result<(), Reject> {
+    let stride = width as usize * 4;
+    for &r in masks {
+        let x1 = r.x.checked_add(r.width).ok_or("invalid_image")?;
+        let y1 = r.y.checked_add(r.height).ok_or("invalid_image")?;
+        if x1 > width || y1 > height || r.width == 0 || r.height == 0 {
+            return Err(Reject::from("invalid_image"));
+        }
+        for y in r.y..y1 {
+            let row = y as usize * stride;
+            for x in r.x..x1 {
+                let off = row + x as usize * 4;
+                if rgba[off..off + 4] != REDACT_RGBA {
+                    return Err(Reject::from("invalid_image"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_value_contains_secret(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => looks_secret(s),
+        serde_json::Value::Array(arr) => arr.iter().any(json_value_contains_secret),
+        serde_json::Value::Object(map) => map.values().any(json_value_contains_secret),
+        _ => false,
+    }
+}
+
 fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, u32), Reject> {
+    if bytes.len() > MAX_PNG_BYTES {
+        return Err(Reject::from("invalid_image"));
+    }
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_limits(png::Limits {
         bytes: 32 * 1024 * 1024,
     });
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
     let mut reader = decoder
         .read_info()
         .map_err(|_| Reject::from("invalid_image"))?;
@@ -561,6 +622,9 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, u32), Rejec
     let frame = reader
         .next_frame(&mut buf)
         .map_err(|_| Reject::from("invalid_image"))?;
+    if frame.bit_depth != png::BitDepth::Eight {
+        return Err(Reject::from("invalid_image"));
+    }
     let (w, h) = (frame.width, frame.height);
     let rgba = match frame.color_type {
         png::ColorType::Rgba => {

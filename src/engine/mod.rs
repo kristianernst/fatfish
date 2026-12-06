@@ -832,11 +832,18 @@ impl Engine {
             }
         };
         let outcome = match self.runtime.sink_mut().accept(submission, &live) {
-            Acceptance::Accepted(id) => self
-                .runtime
-                .sink_mut()
-                .commit_accepted(&id, &live)
-                .ok_or_else(|| Error::of("internal"))?,
+            Acceptance::Accepted(id) => {
+                if !fallback_text && !self.runtime.sink().pending_has_image(&id) {
+                    self.runtime.sink_mut().cancel_accepted(&id);
+                    return Ok(AppshotStore::Status(Status::Rejected(Reject::from(
+                        "storage_quota_exceeded",
+                    ))));
+                }
+                self.runtime
+                    .sink_mut()
+                    .commit_accepted(&id, &live)
+                    .ok_or_else(|| Error::of("internal"))?
+            }
             Acceptance::Terminal(outcome) => outcome,
         };
         match outcome {
@@ -1354,17 +1361,15 @@ fn open_waiting(
     })
 }
 
-/// Ensures the default `<cache>/views` directory exists with mode `0700`, belongs to this
-/// user, is not a symlink, and is marked Time-Machine-excluded on macOS.
-fn ensure_private_views_dir(views_dir: &Path) -> Result<(), Error> {
-    if let Some(parent) = views_dir.parent() {
+fn ensure_private_dir(dir: &Path, create_parents: bool) -> Result<(), Error> {
+    if create_parents && let Some(gp) = dir.parent() {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(parent)
+            .create(gp)
             .map_err(|_| Error::of("view_unsafe"))?;
     }
-    match fs::symlink_metadata(views_dir) {
+    match fs::symlink_metadata(dir) {
         Ok(meta) => {
             // SAFETY: geteuid has no preconditions and cannot fail.
             let euid = unsafe { libc::geteuid() };
@@ -1379,12 +1384,22 @@ fn ensure_private_views_dir(views_dir: &Path) -> Result<(), Error> {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             DirBuilder::new()
                 .mode(0o700)
-                .create(views_dir)
+                .create(dir)
                 .map_err(|_| Error::of("view_unsafe"))?;
         }
         Err(_) => return Err(Error::of("view_unsafe")),
     }
-    exclude_from_backup(views_dir);
+    exclude_from_backup(dir);
+    Ok(())
+}
+
+/// Ensures both the fatfish cache directory (`<cache>`) and `<cache>/views` exist with mode
+/// `0700`, belong to this user, are not symlinks, and are marked Time-Machine-excluded on macOS.
+fn ensure_private_views_dir(views_dir: &Path) -> Result<(), Error> {
+    if let Some(parent) = views_dir.parent() {
+        ensure_private_dir(parent, true)?;
+    }
+    ensure_private_dir(views_dir, false)?;
     Ok(())
 }
 

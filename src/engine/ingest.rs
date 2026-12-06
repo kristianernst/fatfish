@@ -227,6 +227,7 @@ pub fn looks_secret(text: &str) -> bool {
     .any(|p| text.contains(p))
         || after("sk-").any(|i| run(i, u8::is_ascii_alphanumeric) >= 20)
         || after("AKIA").any(|i| run(i, |b| b.is_ascii_digit() || b.is_ascii_uppercase()) >= 16)
+        || after("ASIA").any(|i| run(i, |b| b.is_ascii_digit() || b.is_ascii_uppercase()) >= 16)
         || after("AIza").any(|i| run(i, key) >= 35)
         || after("-----BEGIN ").any(|i| text[i..i + run(i, upper)].contains("PRIVATE KEY"))
         || is_jwt
@@ -239,7 +240,7 @@ pub fn looks_secret(text: &str) -> bool {
 /// Catches `.env`-style `KEY=secret` assignments without flagging normal code or placeholders.
 fn has_dotenv_secret(text: &str) -> bool {
     text.lines().any(|line| {
-        let trimmed = line.trim();
+        let trimmed = strip_gutter_line_number(line.trim());
         let trimmed = trimmed
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
@@ -252,6 +253,27 @@ fn has_dotenv_secret(text: &str) -> bool {
             .split_whitespace()
             .any(|tok| tok.contains('=') && dotenv_pair_is_secret(tok))
     })
+}
+
+/// Strips an optional editor gutter line number prefix (e.g. `12 `, `12: `, `12| `) common in OCR.
+fn strip_gutter_line_number(line: &str) -> &str {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 6 {
+        return line;
+    }
+    let rest = &line[digits..];
+    if let Some(after) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('|')) {
+        let stripped = after.trim_start();
+        if !stripped.is_empty() {
+            return stripped;
+        }
+    } else if rest.starts_with(char::is_whitespace) {
+        let stripped = rest.trim_start();
+        if !stripped.is_empty() {
+            return stripped;
+        }
+    }
+    line
 }
 
 fn dotenv_pair_is_secret(segment: &str) -> bool {
