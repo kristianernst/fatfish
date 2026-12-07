@@ -30,6 +30,7 @@ pub(super) struct Item<'a> {
     pub locator: Option<&'a str>,
     pub id: &'a str,
     pub text: &'a str,
+    pub has_image: bool,
 }
 
 /// `more`: the journal had a 101st candidate. `empty`: it has nothing at all.
@@ -165,7 +166,8 @@ fn pack_ranked_prefix(
             true => trailer(left, more).len() as isize + 1,
             false => 0,
         };
-        let prefix = format!("- [{} {}] ", item.feeder.id(), reference(item));
+        let tag = if item.has_image { "[appshot] " } else { "" };
+        let prefix = format!("- [{} {}] {tag}", item.feeder.id(), reference(item));
         let line = format!("{prefix}{snippet}");
         if used + line.len() as isize + 1 + reserve <= limit {
             used += line.len() as isize + 1;
@@ -198,7 +200,10 @@ fn pack_submodular(
     let base_used = header(what, k.max(100)).len() as isize + 1;
     let prefixes: Vec<String> = unique
         .iter()
-        .map(|(item, _)| format!("- [{} {}] ", item.feeder.id(), reference(item)))
+        .map(|(item, _)| {
+            let tag = if item.has_image { "[appshot] " } else { "" };
+            format!("- [{} {}] {tag}", item.feeder.id(), reference(item))
+        })
         .collect();
     let lines: Vec<String> = prefixes
         .iter()
@@ -693,6 +698,7 @@ mod tests {
             locator: None,
             id: "id",
             text: "",
+            has_image: false,
         };
         assert_eq!(reference(&item), format!("{}...", "r".repeat(21)));
         let terms = "t".repeat(100);
@@ -713,6 +719,7 @@ mod tests {
             locator: None,
             id: "id",
             text,
+            has_image: false,
         });
         let tight = pack(&["word"], None, &items, false, false, 115);
         assert!(
@@ -759,6 +766,7 @@ mod tests {
                 locator: None,
                 id,
                 text,
+                has_image: false,
             })
             .collect();
         let terms = ["needle", &"t".repeat(100)];
@@ -808,6 +816,7 @@ mod tests {
                 locator: None,
                 id,
                 text,
+                has_image: false,
             })
             .collect();
         for budget in (100..=4000).step_by(7).chain([4000]) {
@@ -852,6 +861,7 @@ mod tests {
                 locator: None,
                 id: "0000000-id",
                 text,
+                has_image: false,
             })
             .collect();
         let whole: usize = texts.iter().map(|t| prefix + t.len()).sum();
@@ -868,6 +878,32 @@ mod tests {
         assert!(shown.starts_with(&nine), "{shown}");
         assert!(shown.contains("needle"), "{shown}");
         assert_eq!(window("needle first", &["needle"], 240), "needle first");
+    }
+
+    #[test]
+    fn appshot_items_get_concise_tag_while_text_only_stays_unchanged() {
+        let items = [
+            Item {
+                feeder: Feeder::Window,
+                reference: None,
+                locator: None,
+                id: "12345678-0000-4000-8000-000000000001",
+                text: "Design review frame",
+                has_image: true,
+            },
+            Item {
+                feeder: Feeder::Window,
+                reference: None,
+                locator: None,
+                id: "abcdef12-0000-4000-8000-000000000002",
+                text: "Plain window text",
+                has_image: false,
+            },
+        ];
+        let out = pack(&[], Some("1d"), &items, false, false, 800);
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines[1], "- [window 1234567] [appshot] Design review frame");
+        assert_eq!(lines[2], "- [window abcdef1] Plain window text");
     }
 
     #[test]
@@ -908,6 +944,7 @@ mod tests {
                 locator: None,
                 id,
                 text,
+                has_image: false,
             })
             .collect();
 
@@ -946,6 +983,7 @@ mod tests {
                 locator: Some("fatfish"),
                 id: "00000001",
                 text: "Initial idea: try a 50ms sleep in auth refresh test.",
+                has_image: false,
             },
             Item {
                 feeder: Feeder::Note,
@@ -953,6 +991,7 @@ mod tests {
                 locator: Some("fatfish"),
                 id: "00000002",
                 text: "Swapped sleep for ManualClock; still investigating 401 retry.",
+                has_image: false,
             },
             Item {
                 feeder: Feeder::Note,
@@ -960,6 +999,7 @@ mod tests {
                 locator: Some("fatfish"),
                 id: "00000003",
                 text: "Auth refresh test green 200/200 with ManualClock and single 401 retry.",
+                has_image: false,
             },
             Item {
                 feeder: Feeder::Note,
@@ -967,6 +1007,7 @@ mod tests {
                 locator: Some("other-repo"),
                 id: "00000004",
                 text: "Different repository note must not supersede fatfish note.",
+                has_image: false,
             },
             Item {
                 feeder: Feeder::Note,
@@ -974,6 +1015,7 @@ mod tests {
                 locator: Some("fatfish"),
                 id: "00000005",
                 text: "Ticket fat-5 stays because there is no base fat note.",
+                has_image: false,
             },
             Item {
                 feeder: Feeder::Note,
@@ -981,6 +1023,7 @@ mod tests {
                 locator: Some("fatfish"),
                 id: "00000006",
                 text: "Ticket fat-26 stays alongside fat-5.",
+                has_image: false,
             },
             Item {
                 feeder: Feeder::Note,
@@ -988,6 +1031,7 @@ mod tests {
                 locator: Some("fatfish"),
                 id: "00000007",
                 text: "Date note 2026-12-12 stays.",
+                has_image: false,
             },
             Item {
                 feeder: Feeder::Note,
@@ -995,6 +1039,7 @@ mod tests {
                 locator: Some("fatfish"),
                 id: "00000008",
                 text: "Date note 2026-12-15 stays.",
+                has_image: false,
             },
         ];
         let out = pack(&["auth"], None, &items, false, false, 800);
@@ -1027,6 +1072,7 @@ mod tests {
                 locator: None,
                 id: "00000000",
                 text,
+                has_image: false,
             })
             .collect();
         let out = pack(&[], Some("1d"), &items, false, false, 800);
@@ -1065,6 +1111,7 @@ mod tests {
                 locator: None,
                 id,
                 text,
+                has_image: false,
             })
             .collect();
         for _ in 0..5 {

@@ -624,6 +624,7 @@ fn a_key_folder_owned_by_another_user_is_refused() {
     let paths = Paths {
         key: foreign.join("agents.key"),
         journal: home.paths.journal.clone(),
+        views: home.paths.views.clone(),
     };
     let init = Engine::init(&paths, home.clock(), Duration::ZERO);
     assert_eq!(code(init), "key_permissions_too_open");
@@ -943,7 +944,7 @@ fn reads_filter_and_refuse_out_of_range_values() {
 fn every_code_has_its_exit_and_anything_else_is_internal() {
     assert_eq!(
         [INGEST, BLOCKED, OTHER].map(|list| codes(list).count()),
-        [13, 16, 3]
+        [20, 16, 3]
     );
     let exits = codes(INGEST)
         .map(|c| (c, 1))

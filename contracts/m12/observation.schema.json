@@ -918,6 +918,15 @@
         "properties": {
           "kind": {
             "const": "agent"
+          },
+          "agent": {
+            "properties": {
+              "feeder": {
+                "not": {
+                  "const": "window"
+                }
+              }
+            }
           }
         }
       }

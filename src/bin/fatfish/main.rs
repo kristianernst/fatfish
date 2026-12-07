@@ -19,9 +19,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
+use fatfish_spikes::appshot;
 use fatfish_spikes::engine::{
-    Ask, Brief, Consent, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query, Reader,
-    Reads, Reject, Selector, Status, Window,
+    AppshotStore, Ask, Brief, Consent, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
+    Reader, Reads, Reject, Selector, Status, Window,
 };
 use fatfish_spikes::journal::RUNTIME_TELEMETRY_OFF;
 use fatfish_spikes::policy::clock::MonotonicClock;
@@ -32,6 +33,7 @@ use time::{OffsetDateTime, UtcOffset};
 use zeroize::Zeroizing;
 
 const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IMAGE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 /// Options that take a value, and what the missing-value line suggests.
 const VALUES: &[(&str, &str)] = &[
     ("--home", "DIR"),
@@ -44,6 +46,7 @@ const VALUES: &[(&str, &str)] = &[
     ("--ref", "REF"),
     ("--locator", "NAME"),
     ("--id", "ID"),
+    ("--out", "PATH"),
     ("--budget", "800"),
     ("--install-model", "DIR"),
     ("--install-runtime", "FILE"),
@@ -54,12 +57,13 @@ const VALUES: &[(&str, &str)] = &[
 /// and `-h`.
 fn options(command: &str) -> &'static [&'static str] {
     match command {
+        "source" => &["--images"],
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "feed-git" => &["--chain", "--global"],
-        "capture" => &["--dry-run"],
+        "capture" => &["--dry-run", "--image"],
         "capture-window" => &["--dry-run", "--grab"],
         "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
-        "show" => &["--id"],
+        "show" => &["--id", "--image", "--out"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
         "embed" => &[
@@ -354,7 +358,19 @@ impl Cli {
             }
             "source" => {
                 let (ask, feeder) = source_args(&self.args.words)?;
-                self.apply_source(&mut Engine::open(paths, clock, wait)?, feeder, ask)
+                if self.args.has("--images") {
+                    if feeder != Feeder::Window || !matches!(ask, Ask::Enable | Ask::Disable) {
+                        return Err(Fail::Usage(
+                            "--images is only for source enable|disable window".into(),
+                        ));
+                    }
+                    self.apply_window_images(
+                        &mut Engine::open(paths, clock, wait)?,
+                        ask == Ask::Enable,
+                    )
+                } else {
+                    self.apply_source(&mut Engine::open(paths, clock, wait)?, feeder, ask)
+                }
             }
             "capture" => {
                 let exit = self.capture(|| Engine::open(paths, clock, wait));
@@ -431,6 +447,52 @@ impl Cli {
                     return Err(Fail::Usage(
                         "show needs --id. See fatfish show --help".into(),
                     ));
+                }
+                if self.args.has("--out") && !self.args.has("--image") {
+                    return Err(Fail::Usage(
+                        "--out needs --image. See fatfish show --help".into(),
+                    ));
+                }
+                if self.args.has("--image") {
+                    if ids.len() > 1 {
+                        return Err(Fail::Usage(
+                            "--image takes one --id. See fatfish show --help".into(),
+                        ));
+                    }
+                    let id = ids[0];
+                    let r = reader()?;
+                    let mut hit = r.show(id)?;
+                    let out = self.args.one("--out").map(Path::new);
+                    let view = r.materialize_image(id, &paths.views, out)?;
+                    if self.json {
+                        emit(Ordered(&[
+                            ("v", json!(1)),
+                            ("id", json!(hit.id)),
+                            ("feeder", json!(hit.feeder)),
+                            ("ref", json!(hit.reference)),
+                            ("locator", json!(hit.locator)),
+                            ("at", json!(hit.at)),
+                            ("text", json!(hit.snippet)),
+                            ("image_path", json!(view.path)),
+                            ("mime_type", json!(view.mime_type)),
+                            ("width", json!(view.width)),
+                            ("height", json!(view.height)),
+                        ]))?;
+                    } else {
+                        let text = std::mem::take(&mut hit.snippet);
+                        let now = OffsetDateTime::now_utc();
+                        let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
+                        say(&format!(
+                            "{}\nImage: {} ({} {}x{})\n\n{}",
+                            head.concat(),
+                            shown(&view.path, false),
+                            view.mime_type,
+                            view.width,
+                            view.height,
+                            rows::text(&text),
+                        ))?;
+                    }
+                    return Ok(0);
                 }
                 let hits = if ids.len() == 1 {
                     vec![reader()?.show(ids[0])?]
@@ -787,8 +849,12 @@ impl Cli {
         Ok(code)
     }
 
-    /// One window capture from the app's accessibility tree on stdin (`engine::Window`).
+    /// One window capture from the app's accessibility tree on stdin (`engine::Window`),
+    /// or with `--image`, a paired appshot payload routed through the 4-layer redaction pipeline.
     fn capture(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
+        if self.args.has("--image") {
+            return self.capture_image(open);
+        }
         terminal_stdin("capture", "a window as JSON")?;
         let mut input = Zeroizing::new(Vec::new());
         let read = std::io::stdin()
@@ -796,6 +862,78 @@ impl Cli {
             .read_to_end(&mut input);
         read.map_err(|_| Error::of("internal"))?;
         self.store_window(&input, open)
+    }
+
+    fn capture_image(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
+        terminal_stdin("capture", "a window as JSON")?;
+        let mut input = Zeroizing::new(Vec::new());
+        let read = std::io::stdin()
+            .take(MAX_IMAGE_INPUT_BYTES + 1)
+            .read_to_end(&mut input);
+        read.map_err(|_| Error::of("internal"))?;
+        let prepared = if input.len() as u64 > MAX_IMAGE_INPUT_BYTES {
+            Err(Reject::from("batch_too_large"))
+        } else {
+            appshot::parse_capture_json(&input).and_then(appshot::prepare_appshot)
+        };
+        if self.args.has("--dry-run") {
+            return match prepared {
+                Ok(prep) if self.json => {
+                    emit(Ordered(&[
+                        ("v", json!(1)),
+                        ("locator", json!(prep.locator)),
+                        ("text", json!(prep.text.as_str())),
+                        ("mime_type", json!(prep.mime_type)),
+                        ("width", json!(prep.stored_width)),
+                        ("height", json!(prep.stored_height)),
+                        ("encoded_bytes", json!(prep.image_bytes.len())),
+                        ("opaque_masks", json!(prep.opaque_masks.len())),
+                    ]))?;
+                    Ok(0)
+                }
+                Ok(prep) => {
+                    say(&format!(
+                        "{} ({} {}x{}, {} masks)\n\n{}",
+                        prep.locator,
+                        prep.mime_type,
+                        prep.stored_width,
+                        prep.stored_height,
+                        prep.opaque_masks.len(),
+                        prep.text.as_str(),
+                    ))?;
+                    Ok(0)
+                }
+                Err(reject) => self.report(&[Status::Rejected(reject)]),
+            };
+        }
+        let prep = match prepared {
+            Ok(prep) => prep,
+            Err(reject) => return self.report(&[Status::Rejected(reject)]),
+        };
+        match open()?.store_appshot(&prep, false)? {
+            AppshotStore::Paired(id) => {
+                if self.json {
+                    emit(Ordered(&[
+                        ("v", json!(1)),
+                        ("line", json!(1)),
+                        ("status", json!("ok")),
+                        ("id", json!(id)),
+                        ("image", json!(true)),
+                        ("mime_type", json!(prep.mime_type)),
+                        ("width", json!(prep.stored_width)),
+                        ("height", json!(prep.stored_height)),
+                        ("opaque_masks", json!(prep.opaque_masks.len())),
+                    ]))?;
+                } else if let Some(title) = window_title(&prep.text) {
+                    say(&captured_sentence(&prep.locator, title))?;
+                } else {
+                    say("Stored 1, 0 duplicates, 0 rejected.")?;
+                }
+                Ok(0)
+            }
+            AppshotStore::TextOnlyFallback(id) => self.report(&[Status::Ok(id)]),
+            AppshotStore::Status(status) => self.report(&[status]),
+        }
     }
 
     fn store_window(
@@ -907,6 +1045,34 @@ impl Cli {
             say(&line)?;
         }
         Ok(if rejected > 0 { 1 } else { 0 })
+    }
+
+    fn apply_window_images(&self, engine: &mut Engine, enable: bool) -> Result<u8, Fail> {
+        let set = engine.set_window_images(enable)?;
+        let state = match set.state {
+            Consent::Enabled => "enabled",
+            Consent::Paused => "paused",
+            Consent::Off => "off",
+        };
+        if self.json {
+            emit(Ordered(&[
+                ("v", json!(1)),
+                ("ok", json!(true)),
+                ("source", json!("window")),
+                ("images", json!(enable)),
+                ("state", json!(state)),
+                ("capture_enabled", json!(set.capture_enabled)),
+            ]))?;
+        } else {
+            let line = match (enable, set.changed) {
+                (true, true) => "window images enabled",
+                (true, false) => "window images are already enabled",
+                (false, true) => "window images off",
+                (false, false) => "window images are already off",
+            };
+            say(line)?;
+        }
+        Ok(0)
     }
 
     fn apply_source(&self, engine: &mut Engine, feeder: Feeder, ask: Ask) -> Result<u8, Fail> {
@@ -1285,6 +1451,7 @@ fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
     Ok(Paths {
         key: xdg("XDG_CONFIG_HOME", ".config")?.join("fatfish/agents.key"),
         journal: xdg("XDG_DATA_HOME", ".local/share")?.join("fatfish/agents"),
+        views: xdg("XDG_CACHE_HOME", ".cache")?.join("fatfish/views"),
     })
 }
 

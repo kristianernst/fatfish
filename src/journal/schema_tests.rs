@@ -296,7 +296,6 @@ fn modality_presence_and_pairing_are_consistent() {
 #[test]
 fn image_geometry_is_checked_without_trusting_dimensions_or_source_kind() {
     for (pointer, invalid, error) in [
-        ("/original_width", json!(16384), "image_pixel_limit"),
         (
             "/crop_in_source_pixels/x",
             json!(u64::MAX),
@@ -313,6 +312,12 @@ fn image_geometry_is_checked_without_trusting_dimensions_or_source_kind() {
         *value["representations"][1].pointer_mut(pointer).unwrap() = invalid;
         assert_eq!(validate_submitted(&value), Err(error));
     }
+    // Retina 33_177_600 px cap: 16384 * 4096 exceeds limit, while 7680 * 4320 fits.
+    let mut over = submitted(paired());
+    over["representations"][1]["original_width"] = json!(16384);
+    over["representations"][1]["original_height"] = json!(4096);
+    assert_eq!(validate_submitted(&over), Err("image_pixel_limit"));
+
     let mut value = submitted(paired());
     value["source"] = persisted()["source"].clone();
     value["representations"][1]["capture_mode"] = json!("automatic_native");

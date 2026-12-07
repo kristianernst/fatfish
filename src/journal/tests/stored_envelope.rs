@@ -186,6 +186,7 @@ CREATE TABLE embedding_v5 (
 ";
 
 const V5_SWAP: &str = "
+DROP TABLE IF EXISTS appshot_meta;
 DROP TABLE IF EXISTS session_links;
 DROP TABLE IF EXISTS sessions;
 DROP TABLE embedding;

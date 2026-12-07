@@ -211,6 +211,7 @@ fn sql_format_stamps_match_current_format() {
     }
     assert!(MIGRATE_5.contains("UPDATE schema_meta SET value='5' WHERE key='schema_version';"));
     assert!(MIGRATE_4.contains("UPDATE schema_meta SET value='4' WHERE key='schema_version';"));
+    assert!(MIGRATE_5.contains("UPDATE schema_meta SET value='5' WHERE key='schema_version';"));
 }
 
 #[test]
@@ -412,7 +413,7 @@ fn a_fresh_store_is_format_6() {
     let j = Fixture::new().create();
     assert_eq!(scalar(&j, VERSION), Cell::Text("6".into()));
     assert_eq!(CURRENT_FORMAT, "6");
-    for table in ["embedding", "sessions", "session_links"] {
+    for table in ["embedding", "sessions", "session_links", "appshot_meta"] {
         assert_eq!(
             scalar(
                 &j,

@@ -40,7 +40,8 @@ CREATE TABLE payloads (
   created_at_utc TEXT NOT NULL,
   dhash BLOB CHECK(dhash IS NULL OR length(dhash) IN (8,128)),
   CHECK((modality='text' AND encoding='approved-text-json' AND encoded_bytes BETWEEN 1 AND 524288 AND dhash IS NULL)
-     OR (modality='image' AND encoding IN ('image/png','image/webp') AND encoded_bytes BETWEEN 1 AND 4194304)),
+     OR (modality='image' AND encoding='image/png' AND encoded_bytes BETWEEN 1 AND 4194304)
+     OR (modality='image' AND encoding='image/webp' AND encoded_bytes BETWEEN 1 AND 1048576)),
   UNIQUE(workspace_id, modality, projection_version, encoding, digest_scheme_version, keyed_digest),
   UNIQUE(payload_id, workspace_id, modality)
 ) STRICT;
@@ -177,3 +178,5 @@ CREATE TABLE session_links (
   created_at_utc TEXT NOT NULL,
   PRIMARY KEY(session_id,observation_id,relation)
 ) WITHOUT ROWID, STRICT;
+
+CREATE TABLE appshot_meta (observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE, tiled_dhash BLOB CHECK(tiled_dhash IS NULL OR length(tiled_dhash)=128), pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))) STRICT;

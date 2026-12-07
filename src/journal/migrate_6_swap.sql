@@ -33,4 +33,5 @@ CREATE TABLE session_links (
   created_at_utc TEXT NOT NULL,
   PRIMARY KEY(session_id,observation_id,relation)
 ) WITHOUT ROWID, STRICT;
+CREATE TABLE appshot_meta (observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE, tiled_dhash BLOB CHECK(tiled_dhash IS NULL OR length(tiled_dhash)=128), pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))) STRICT;
 UPDATE schema_meta SET value='6' WHERE key='schema_version';

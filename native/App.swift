@@ -48,7 +48,8 @@ private func run(_ arguments: [String], stdin: String? = nil) -> [String: Any] {
     } catch {
         return ["code": 127, "out": "", "err": "fatfish isn't installed at ~/.local/bin/fatfish."]
     }
-    input.fileHandleForWriting.write(Data((stdin ?? "").utf8))
+    _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    try? input.fileHandleForWriting.write(contentsOf: Data((stdin ?? "").utf8))
     try? input.fileHandleForWriting.close()
     // stderr is one or two lines, so reading stdout first cannot fill its pipe.
     let stdout = out.fileHandleForReading.readDataToEndOfFile()
@@ -193,6 +194,27 @@ private func captureAndStore(fallback: NSRunningApplication? = nil) -> CaptureRe
     }
 }
 
+/// One paired appshot capture, stored via `fatfish capture --image`.
+private func captureImageAndStore() -> String {
+    guard let payload = AppshotCapture.captureFrontWindowPayload() else {
+        return "No capturable window in front"
+    }
+    let result = run(["capture", "--image"], stdin: String(decoding: payload, as: UTF8.self))
+    let out = (result["out"] as? String ?? "").split(separator: "\n").first.map(String.init) ?? ""
+    let reply = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
+    switch (reply?["status"] as? String, reply?["code"] as? String) {
+    case ("ok", _): return "Captured"
+    case (_, "appshot_excluded_app"): return "Not saved: excluded app"
+    case (_, "appshot_private_window"): return "Not saved: private window"
+    case (_, "window_images_disabled"): return "Not saved: window images off"
+    case (_, "secret_detected"): return "Not saved: it looks like a secret"
+    case (_, let code?): return "Not saved: \(code)"
+    default:
+        let err = (result["err"] as? String ?? "").split(separator: "\n").first.map(String.init)
+        return "Not saved: \(err ?? "unknown")"
+    }
+}
+
 private func trusted(prompt: Bool) -> Bool {
     AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): prompt] as CFDictionary)
 }
@@ -270,6 +292,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
             let result = captureAndStore()
             print(result.message)
             exit(result.succeeded ? 0 : 1)
+        }
+        if CommandLine.arguments.contains("--capture-image") {
+            guard trusted(prompt: true) else {
+                print("Allow fatfish in System Settings, Privacy & Security, Accessibility")
+                exit(1)
+            }
+            let said = captureImageAndStore()
+            print(said)
+            exit(said == "Captured" ? 0 : 1)
         }
         let app = NSApplication.shared
         let delegate = App()

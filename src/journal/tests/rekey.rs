@@ -144,6 +144,8 @@ fn legacy_journal(f: &Fixture, rows: i64) -> (Cell, std::time::Duration) {
 }
 
 fn downgrade_format_3(db: &Connection) {
+    db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
+        .unwrap();
     db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
     db.execute("DROP INDEX observations_by_workspace_sequence", &[])
         .unwrap();
@@ -163,6 +165,8 @@ fn downgrade_format_3(db: &Connection) {
 fn seal_format_3(j: &Journal, broken: bool) {
     super::stored_envelope::to_format_5(&j.db);
     if broken {
+        j.db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
+            .unwrap();
         j.db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
         j.db.execute("DROP INDEX observations_by_workspace_sequence", &[])
             .unwrap();
@@ -321,6 +325,7 @@ fn rekey_crash_child() {
         key.as_ref(),
         false,
         day.ok().and_then(days),
+        None,
     );
     kill_test_process();
 }
@@ -551,7 +556,14 @@ fn days(n: u64) -> Option<Box<dyn WallClock>> {
 }
 
 fn open_on(f: &Fixture, day: u64) -> Result<Journal, String> {
-    Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), false, days(day))
+    Journal::open_clocked(
+        &f.cipher,
+        &f.directory,
+        f.key.as_ref(),
+        false,
+        days(day),
+        None,
+    )
 }
 
 #[test]

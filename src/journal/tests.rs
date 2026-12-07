@@ -337,6 +337,7 @@ fn submitted(
         retention: RetentionClass::Text,
         metadata,
         payloads,
+        appshot_meta: None,
     }
 }
 

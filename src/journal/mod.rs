@@ -23,7 +23,8 @@ pub use hybrid::{
     runtime_file, runtime_telemetry_off, verify_model_pins,
 };
 pub use model::{
-    Acceptance, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload, Record,
+    Acceptance, AppshotMeta, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload,
+    Record, StoredImage,
 };
 pub use probe::exercise;
 pub use read::snippet;
@@ -58,6 +59,8 @@ const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 const PRE_UPGRADE_COPY_DAYS: i64 = 7;
 /// How long text and its observation stay: from the capture time, `expires_at_utc`.
 pub const TEXT_RETENTION_DAYS: i64 = 30;
+/// How long image payloads stay: from the capture time, `expires_at_utc`.
+pub const IMAGE_RETENTION_DAYS: i64 = 7;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
 const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
@@ -125,6 +128,11 @@ pub struct Journal {
     #[cfg(test)]
     consent_read_fault_in: std::cell::Cell<u32>,
     embed: RefCell<hybrid::Embed>,
+    /// Optional `<cache>/views` folder whose materialized view files are unlinked on
+    /// `forget`, `expire`, and image-ring eviction.
+    views_dir: Option<PathBuf>,
+    /// Rolling cap on unpinned live image payload bytes (512 MiB default, configurable in tests).
+    image_ring_cap: u64,
 }
 
 impl Journal {
@@ -145,8 +153,20 @@ impl Journal {
         create: bool,
         clock: Box<dyn WallClock>,
     ) -> Result<Self, String> {
+        Self::open_at_with_views(directory, key, create, clock, None)
+    }
+
+    /// Like [`Self::open_at`], wiring `<cache>/views` so `expire`, `forget`, and ring
+    /// eviction atomically unlink materialized view files.
+    pub fn open_at_with_views(
+        directory: &Path,
+        key: &[u8],
+        create: bool,
+        clock: Box<dyn WallClock>,
+        views_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let cipher = VerifiedCipher::linked()?;
-        Self::open_clocked(&cipher, directory, key, create, Some(clock))
+        Self::open_clocked(&cipher, directory, key, create, Some(clock), views_dir)
     }
 
     pub(crate) fn open_with(
@@ -155,7 +175,7 @@ impl Journal {
         key: &[u8],
         create: bool,
     ) -> Result<Self, String> {
-        Self::open_clocked(cipher, directory, key, create, None)
+        Self::open_clocked(cipher, directory, key, create, None, None)
     }
 
     fn open_clocked(
@@ -164,6 +184,7 @@ impl Journal {
         key: &[u8],
         create: bool,
         clock: Option<Box<dyn WallClock>>,
+        views_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
         if key.len() != 32 || !directory.is_absolute() {
             return Err("journal_key_or_path_invalid".into());
@@ -237,7 +258,15 @@ impl Journal {
             owner
         };
         runtime::stored_pause(&db)?;
-        let mut journal = Self::assemble(db, directory, lock, key, owner_principal_id, clock);
+        let mut journal = Self::assemble(
+            db,
+            directory,
+            lock,
+            key,
+            owner_principal_id,
+            clock,
+            views_dir,
+        );
         journal.copy_seen = copy_seen;
         if journal.expire(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
@@ -261,6 +290,15 @@ impl Journal {
         key: &[u8],
         clock: Box<dyn WallClock>,
     ) -> Result<Self, String> {
+        Self::open_read_with_views(directory, key, clock, None)
+    }
+
+    pub fn open_read_with_views(
+        directory: &Path,
+        key: &[u8],
+        clock: Box<dyn WallClock>,
+        views_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let cipher = VerifiedCipher::linked()?;
         let Snapshot {
             mut db,
@@ -278,9 +316,9 @@ impl Journal {
             if _lock.try_exclusive() {
                 // Re-verify store invariants under LOCK_EX before opening a writer connection.
                 drop(open_verified_snapshot(&cipher, &path, key)?);
-                let _ = cipher
-                    .open(&path, key, false)
-                    .and_then(|writer| read::expire_due(&writer, &directory, &now));
+                let _ = cipher.open(&path, key, false).and_then(|writer| {
+                    read::expire_due(&writer, &directory, views_dir.as_deref(), &now)
+                });
             }
             // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
             // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
@@ -299,6 +337,7 @@ impl Journal {
             key,
             owner,
             Some(clock),
+            views_dir,
         ))
     }
 
@@ -309,6 +348,7 @@ impl Journal {
         key: &[u8],
         owner_principal_id: String,
         clock: Option<Box<dyn WallClock>>,
+        views_dir: Option<PathBuf>,
     ) -> Self {
         Self {
             db,
@@ -337,7 +377,21 @@ impl Journal {
             #[cfg(test)]
             consent_read_fault_in: std::cell::Cell::new(0),
             embed: RefCell::new(hybrid::Embed::default()),
+            views_dir,
+            image_ring_cap: crate::appshot::DEFAULT_IMAGE_RING_BYTES,
         }
+    }
+
+    pub fn set_views_dir(&mut self, views_dir: Option<PathBuf>) {
+        self.views_dir = views_dir;
+    }
+
+    pub fn set_image_ring_cap(&mut self, cap_bytes: u64) {
+        self.image_ring_cap = cap_bytes;
+    }
+
+    pub fn image_ring_cap(&self) -> u64 {
+        self.image_ring_cap
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -649,6 +703,7 @@ impl Journal {
             submission.metadata["modality_status"]["image"] = json!("suppressed");
             submission.metadata["temporal_relation"] = json!("single_modality");
             submission.metadata["capture_group_id"] = Value::Null;
+            submission.appshot_meta = None;
         }
         if self.pending.contains_key(&submission.id)
             || self.outcomes.iter().any(|(id, _)| id == &submission.id)
@@ -675,6 +730,16 @@ impl Journal {
         let id = submission.id.clone();
         self.pending.insert(id.clone(), submission);
         Acceptance::Accepted(id)
+    }
+
+    pub fn pending_has_image(&self, id: &SubmissionId) -> bool {
+        self.pending
+            .get(id)
+            .is_some_and(|s| s.payloads.iter().any(|p| p.modality == Modality::Image))
+    }
+
+    pub fn cancel_accepted(&mut self, id: &SubmissionId) {
+        self.pending.remove(id);
     }
 
     pub fn commit_accepted(&mut self, id: &SubmissionId, live: Live<'_>) -> Option<Outcome> {
@@ -709,9 +774,16 @@ impl Journal {
                 Outcome::WriteFailed
             }
         };
+        let has_image = submission
+            .payloads
+            .iter()
+            .any(|p| p.modality == Modality::Image);
         // `submission` owns zeroizing buffers, including failed/dropped modalities.
         drop(submission);
         if !self.batch && matches!(outcome, Outcome::Committed { .. }) {
+            if has_image {
+                let _ = self.evict_image_ring(self.image_ring_cap);
+            }
             self.enqueue_missing();
         }
         Some(outcome)

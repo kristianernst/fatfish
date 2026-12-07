@@ -109,9 +109,17 @@ impl Journal {
                             .dhash
                             .as_ref()
                             .is_none_or(|d| d.len() == 8 || d.len() == 128)
-                            && ((payload.encoding == "image/png" && valid_png(&payload.bytes, rep))
-                                || (payload.encoding == "image/webp"
-                                    && valid_webp(&payload.bytes, rep)))
+                            && match payload.encoding.as_str() {
+                                "image/png" => {
+                                    rep["mime_type"] == "image/png"
+                                        && valid_png(&payload.bytes, rep)
+                                }
+                                "image/webp" => {
+                                    rep["mime_type"] == "image/webp"
+                                        && valid_webp(&payload.bytes, rep)
+                                }
+                                _ => false,
+                            }
                     }
                 };
             if valid {
@@ -153,6 +161,19 @@ fn decimal_matches(value: &Value, expected: u64) -> bool {
     value.as_str().and_then(|s| s.parse::<u64>().ok()) == Some(expected)
 }
 
+fn valid_webp(bytes: &[u8], rep: &Value) -> bool {
+    if bytes.is_empty()
+        || bytes.len() > crate::appshot::MAX_WEBP_BYTES
+        || rep["encoded_bytes"] != bytes.len()
+    {
+        return false;
+    }
+    let Ok(info) = crate::appshot::validate_webp(bytes) else {
+        return false;
+    };
+    rep["stored_width"] == info.width && rep["stored_height"] == info.height
+}
+
 fn valid_png(bytes: &[u8], rep: &Value) -> bool {
     if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 || rep["encoded_bytes"] != bytes.len() {
         return false;
@@ -168,7 +189,10 @@ fn valid_png(bytes: &[u8], rep: &Value) -> bool {
         return false;
     };
     let info = reader.info();
-    if info.width as u64 * info.height as u64 > 8_000_000
+    let max_edge = crate::appshot::MAX_STORED_LONG_EDGE;
+    if info.width > max_edge
+        || info.height > max_edge
+        || info.width as u64 * info.height as u64 > 8_000_000
         || rep["stored_width"] != info.width
         || rep["stored_height"] != info.height
         || info.animation_control.is_some()
@@ -211,115 +235,6 @@ fn stripped_png(bytes: &[u8]) -> bool {
         offset = end;
     }
     false
-}
-
-/// Validates a stripped, non-animated WebP image (`VP8 `, `VP8L`, or `VP8X`) against
-/// the envelope's declared dimensions and byte length. Rejects EXIF/XMP/ICCP/ANIM chunks,
-/// spoofed `VP8X` dimensions, duplicate frames, and non-zero RIFF odd-chunk pad bytes.
-fn valid_webp(bytes: &[u8], rep: &Value) -> bool {
-    if bytes.len() < 20 || bytes.len() > 4 * 1024 * 1024 || rep["encoded_bytes"] != bytes.len() {
-        return false;
-    }
-    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return false;
-    }
-    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if riff_size.checked_add(8) != Some(bytes.len()) {
-        return false;
-    }
-    let mut offset = 12usize;
-    let mut canvas_dims: Option<(u64, u64)> = None;
-    let mut frame_dims: Option<(u64, u64)> = None;
-    let mut vp8x_alpha = false;
-    let mut saw_alph = false;
-    while let Some(hdr) = bytes.get(offset..offset + 8) {
-        let fourcc = &hdr[0..4];
-        let chunk_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        let padded = chunk_len.checked_add(chunk_len & 1);
-        let Some(data_end) = offset.checked_add(8).and_then(|s| s.checked_add(chunk_len)) else {
-            return false;
-        };
-        let Some(next) = offset
-            .checked_add(8)
-            .and_then(|s| padded.and_then(|p| s.checked_add(p)))
-        else {
-            return false;
-        };
-        if next > bytes.len() {
-            return false;
-        }
-        if (chunk_len & 1) == 1 && bytes[data_end] != 0 {
-            return false;
-        }
-        let data = &bytes[offset + 8..data_end];
-        match fourcc {
-            b"VP8 " => {
-                if frame_dims.is_some()
-                    || data.len() < 10
-                    || (data[0] & 0x01) != 0
-                    || data[3..6] != [0x9d, 0x01, 0x2a]
-                {
-                    return false;
-                }
-                let w = u64::from(u16::from_le_bytes([data[6], data[7]]) & 0x3fff);
-                let h = u64::from(u16::from_le_bytes([data[8], data[9]]) & 0x3fff);
-                if w == 0 || h == 0 {
-                    return false;
-                }
-                frame_dims = Some((w, h));
-            }
-            b"VP8L" => {
-                if frame_dims.is_some() || saw_alph || data.len() < 5 || data[0] != 0x2f {
-                    return false;
-                }
-                let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
-                if ((bits >> 29) & 0x07) != 0 {
-                    return false;
-                }
-                let w = u64::from((bits & 0x3fff) + 1);
-                let h = u64::from(((bits >> 14) & 0x3fff) + 1);
-                frame_dims = Some((w, h));
-            }
-            b"VP8X" => {
-                if offset != 12 || data.len() != 10 {
-                    return false;
-                }
-                let flags = data[0];
-                // Only optional ALPH bit (0x10) allowed; reject ICCP, EXIF, XMP, ANIM, reserved.
-                if (flags & !0x10) != 0 || data[1..4] != [0, 0, 0] {
-                    return false;
-                }
-                vp8x_alpha = (flags & 0x10) != 0;
-                let w = u64::from(u32::from_le_bytes([data[4], data[5], data[6], 0]) + 1);
-                let h = u64::from(u32::from_le_bytes([data[7], data[8], data[9], 0]) + 1);
-                canvas_dims = Some((w, h));
-            }
-            b"ALPH" => {
-                if !vp8x_alpha || saw_alph || frame_dims.is_some() || data.is_empty() {
-                    return false;
-                }
-                saw_alph = true;
-            }
-            _ => return false,
-        }
-        offset = next;
-    }
-    if offset != bytes.len() {
-        return false;
-    }
-    let Some((width, height)) = frame_dims else {
-        return false;
-    };
-    if let Some(canvas) = canvas_dims
-        && canvas != (width, height)
-    {
-        return false;
-    }
-    width > 0
-        && height > 0
-        && width.checked_mul(height).is_some_and(|n| n <= 8_000_000)
-        && rep["stored_width"] == width
-        && rep["stored_height"] == height
 }
 
 #[cfg(test)]
