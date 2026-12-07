@@ -1212,10 +1212,11 @@ impl Engine {
         }
         let key = read_key(paths)?;
         drop(open_waiting(paths, &key, &clock, wait)?);
-        journal::backfill_installed(
+        journal::backfill_installed_at(
             &paths.journal,
             key.as_ref(),
             &journal::model_dir(&paths.key),
+            clock,
         )
         .map_err(Error::from)
     }

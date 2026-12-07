@@ -18,9 +18,10 @@ mod write;
 pub use embed_ipc::{DEFAULT_IDLE_SECS, run_worker as run_embed_worker};
 pub use hybrid::{
     Encoder, FakeEncoder, FnEncoder, MODEL_ID, QuantizedVec, RUNTIME_TELEMETRY_OFF,
-    attach_installed_model, backfill, backfill_installed, embedding_runtime, extreme_value_z_top,
-    install_model, install_runtime, model_dir, model_installed, relative_z_cut, runtime_dir,
-    runtime_file, runtime_telemetry_off, verify_model_pins,
+    attach_installed_model, backfill, backfill_at, backfill_installed, backfill_installed_at,
+    embedding_runtime, extreme_value_z_top, install_model, install_runtime, load_installed_encoder,
+    model_dir, model_installed, relative_z_cut, runtime_dir, runtime_file, runtime_telemetry_off,
+    verify_model_pins,
 };
 pub use model::{
     Acceptance, AppshotMeta, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload,
@@ -178,7 +179,7 @@ impl Journal {
         Self::open_clocked(cipher, directory, key, create, None, None)
     }
 
-    fn open_clocked(
+    pub(crate) fn open_clocked(
         cipher: &VerifiedCipher,
         directory: &Path,
         key: &[u8],

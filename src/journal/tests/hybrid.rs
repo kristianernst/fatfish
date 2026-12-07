@@ -707,3 +707,129 @@ fn format_5_read_only_hybrid_search_works_without_upgrade() {
         Cell::Text("5".into())
     );
 }
+
+/// Regression: backfill under a pinned clock older than the 30-day retention window must
+/// respect that clock instead of expiring every row against real system time.
+#[test]
+fn backfill_at_respects_caller_clock_and_does_not_expire_past_items() {
+    use crate::policy::clock::{ManualClock, WallClock};
+    use std::rc::Rc;
+
+    let f = Fixture::new();
+    // 2025-01-01T12:00:00Z — far more than 30 days before real wall time.
+    let past_ns: u64 = 1_735_732_800_000_000_000;
+    let clock: Rc<dyn WallClock> = Rc::new(ManualClock::new(past_ns));
+    let mut j =
+        Journal::open_at(&f.directory, f.key.as_ref(), true, Box::new(clock.clone())).unwrap();
+    let s = submitted(
+        &j,
+        "pinned-clock backfill canary",
+        "personal",
+        "2025-01-01T12:00:00.000000000Z",
+        false,
+    );
+    register(&mut j, &s);
+    commit(&mut j, s);
+    drop(j);
+
+    assert_eq!(
+        backfill_at(&f.directory, f.key.as_ref(), &FakeEncoder, clock.clone()).unwrap(),
+        1
+    );
+    let reopened = Journal::open_at(&f.directory, f.key.as_ref(), false, Box::new(clock)).unwrap();
+    assert_eq!(count(&reopened, "observations"), 1);
+    assert_eq!(count(&reopened, "embedding"), 1);
+}
+
+/// Regression (FAT-13 real EmbeddingGemma calibration): on a clustered corpus (dominant
+/// topic cluster + a few off-topic notes), out-of-cluster no-answer queries must not
+/// trigger spurious matches via `-mean` alignment under centroid subtraction.
+#[test]
+fn clustered_corpus_rejects_out_of_cluster_no_answer_queries() {
+    struct ClusteredEncoder;
+    impl ClusteredEncoder {
+        fn unit(seed: u64, axis_weight: f32) -> Vec<f32> {
+            let mut v = vec![0.0f32; 256];
+            v[0] = axis_weight;
+            let mut s = seed;
+            for x in &mut v[1..] {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let u = ((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+                *x = u;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        }
+        fn hash(text: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in text.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+    }
+    impl Encoder for ClusteredEncoder {
+        fn model_id(&self) -> &str {
+            MODEL_ID
+        }
+        fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
+            if text.contains("true-paraphrase-target") {
+                return Ok(Self::unit(Self::hash("semantic-target"), 4.0));
+            }
+            if text.contains("off-topic-note") {
+                // Outlier note far from dominant cluster axis (smaller e_0 weight).
+                return Ok(Self::unit(Self::hash(text), 2.5));
+            }
+            // Tight dominant cluster (~0.88 cosine to cluster centroid).
+            Ok(Self::unit(Self::hash(text), 9.0))
+        }
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+            if text == "semantic match paraphrase" {
+                return Ok(Self::unit(Self::hash("semantic-target"), 4.0));
+            }
+            // Out-of-cluster no-answer query (also smaller e_0 weight -> same `-mean` direction!).
+            Ok(Self::unit(Self::hash(text), 2.5))
+        }
+    }
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let target = note(&mut j, "true-paraphrase-target deployment probe");
+    for i in 0..8 {
+        note(&mut j, &format!("off-topic-note garden recipe {i}"));
+    }
+    for i in 0..80 {
+        note(&mut j, &format!("dominant project commit message {i}"));
+    }
+    drop(j);
+    let enc = Arc::new(ClusteredEncoder);
+    assert_eq!(
+        backfill(&f.directory, f.key.as_ref(), enc.as_ref()).unwrap(),
+        89
+    );
+    let j = f.reopen();
+    j.set_encoder(enc);
+
+    assert_eq!(
+        ids(&j, "semantic match paraphrase")
+            .first()
+            .map(String::as_str),
+        Some(target.as_str())
+    );
+    let mut clean = 0usize;
+    for q in 0..30 {
+        if ids(&j, &format!("unrelated beekeeping query {q}")).is_empty() {
+            clean += 1;
+        }
+    }
+    assert!(
+        clean >= 28,
+        "clustered no-answer clean_rate collapsed: {clean}/30"
+    );
+}

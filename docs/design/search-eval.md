@@ -129,5 +129,39 @@ hybrid exits with `hybrid mode unavailable on this build`.
 no-answer (n=7): empty_rate=1.00, clean_rate=1.00.
 
 Paraphrase and typo stay at zero under lexical search; hybrid (local model) is
-meant to move those. Ryan's #265 eval report also saw hybrid no-answer
-clean_rate collapse to 0.00 — track that when comparing modes.
+meant to move those.
+
+## Calibrated real-model baseline (Apple Silicon arm64, EmbeddingGemma 2 int8 + ORT 1.31.0, FAT-5 / FAT-13)
+
+Measured with `ORT_DISABLE_TELEMETRY=1 FATFISH_EVAL_QUANT_CHECK=1` against the
+pinned `embeddinggemma-2-int8-256` (`d06edd601f85`) and NuGet ORT 1.31.0
+(`libonnxruntime.dylib`), using query-local raw-cosine MAD extreme-value gating
+(`EV_ALPHA = 0.02`, `ROBUST_SCALE_FLOOR = 0.025`) with centered-cosine ranking
+on admitted candidates:
+
+### v1 (`N=38` corpus, `backfill=36`, 40 queries)
+
+| type | n | recall@5 | recall@10 | MRR |
+|---|---:|---:|---:|---:|
+| all | 33 | 0.86 | 0.86 | 0.85 |
+| exact-term | 12 | 1.00 | 1.00 | 1.00 |
+| paraphrase | 8 | 0.42 | 0.42 | 0.50 |
+| typo | 7 | 1.00 | 1.00 | 0.93 |
+| recency | 6 | 1.00 | 1.00 | 0.92 |
+
+no-answer (n=7): `empty_rate=1.00`, `clean_rate=1.00`.
+
+### v2 (`+200` distractors, `N=240` corpus, `backfill=238`, 55 queries)
+
+| type | n | recall@5 | recall@10 | MRR |
+|---|---:|---:|---:|---:|
+| all | 35 | 0.90 | 0.90 | 0.88 |
+| evergreen | 2 | 1.00 | 1.00 | 1.00 |
+| exact-term | 12 | 1.00 | 1.00 | 1.00 |
+| paraphrase | 8 | 0.54 | 0.54 | 0.65 |
+| typo | 7 | 1.00 | 1.00 | 0.86 |
+| recency | 6 | 1.00 | 1.00 | 0.92 |
+
+no-answer (n=20): `empty_rate=1.00`, `clean_rate=1.00`.
+Query latency: `p50=176.60 ms`, `p95=186.62 ms`.
+Real `i8 vs f32` quantization check: `max_cos_err=0.004401`, `mean_cos_err=0.000803`, `sem_mrr_f32=0.8548`, `sem_mrr_i8=0.8548` (`mrr_delta=0.00000`).
