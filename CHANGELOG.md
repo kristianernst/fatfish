@@ -10,6 +10,10 @@ No generator. Only record what shipped.
 - `scripts/build-app.sh` builds it with Xcode and XcodeGen, and `scripts/check.sh` runs its Swift tests on a Mac. `--synthetic` runs the app over made-up data; `--snapshot-dir DIR` writes every surface as a PNG and exits.
 - The app's minimum is macOS 26, up from 14. `native/App.swift`, the WebKit window over `ui/space`, is no longer built.
 
+## 2026-11-08: FAT-1 key temp reap and init race
+
+- Key temp reap (FAT-1 follow-up): a crash during `init`'s key publish could leave a 0600 `.agents.key.<pid>.<nonce>` temp behind (before the `link(2)`, or as a second hard link to the published key). Once that pid is gone, the next `init` — and any command that opens the key — deletes temps it can prove are its own (matching name, regular file owned by you, no group/other bits, at most 32 bytes, dead pid); a live publisher's temp is never reaped, and the published key is never touched. Racing `init`s now all exit 0: the `link(2)` loser and anyone who saw the key before the journal reports `already_initialized` (the journal is waited for, up to `--wait`) instead of `internal` or `journal_missing`.
+
 ## 2026-11-06: owner-only key file (FAT-1)
 
 - Key file (FAT-1): every command now refuses a key folder that group or others can open, or that isn't yours, as well as a loose key file, like ssh. The message names the path and the fix (`chmod 700 <folder>` or `chmod 600 <key>`) on every command, not only `init`; nothing is chmodded for you. `init` refuses such a folder before writing the key, and writes the key whole or not at all (an `O_EXCL` 0600 temp file, fsynced, then `link(2)`, which never replaces an existing key). On macOS `init` excludes the key from Time Machine; for a key made earlier, run `tmutil addexclusion ~/.config/fatfish/agents.key`. Model and runtime installs and the global git hook folder no longer create the key folder 0755. Threat model in [docs/scope.md](docs/scope.md#key-file-and-threat-model).
