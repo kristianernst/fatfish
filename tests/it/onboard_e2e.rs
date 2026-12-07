@@ -349,6 +349,41 @@ fn full_synthetic_onboard_cli_e2e_rehearsal() {
     );
     assert_eq!(code, 0, "{err}");
 
+    // Human turn over --stdin (avoids argv exposure) succeeds and rejects secrets.
+    let (code, out, err) = home.run(
+        &[
+            "onboard",
+            "say",
+            "--slug",
+            "auth-walkthrough",
+            "--role",
+            "human",
+            "--stdin",
+            "--json",
+        ],
+        "Yes, keep ManualClock for deterministic tests.",
+    );
+    assert_eq!(code, 0, "{err}");
+    let said: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(said["role"], "human");
+
+    let (code, out, _) = home.run(
+        &[
+            "onboard",
+            "say",
+            "--slug",
+            "auth-walkthrough",
+            "--role",
+            "human",
+            "--stdin",
+            "--json",
+        ],
+        "sk-ant-api03-SECRETTOKEN1234567890abcdef",
+    );
+    assert_ne!(code, 0);
+    let refused: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(refused["code"], "secret_detected");
+
     let (code, out, err) = home.run(
         &["onboard", "scenes", "--slug", "auth-walkthrough", "--json"],
         "",

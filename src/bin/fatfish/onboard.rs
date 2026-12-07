@@ -725,14 +725,30 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
             if !matches!(role, "agent" | "human") {
                 return Err(CmdFail::usage("--role must be agent or human"));
             }
-            let text = args
-                .one("--text")
-                .map(str::to_owned)
-                .unwrap_or_else(|| args.positionals.join(" "));
-            let text = text.trim();
+            let text_buf = if args.has("--stdin") {
+                let mut buf = Zeroizing::new(String::new());
+                io::stdin()
+                    .take((MAX_BRIEF_BYTES + 1) as u64)
+                    .read_to_string(&mut buf)
+                    .map_err(|_| CmdFail::blocked("internal", "failed to read turn from stdin"))?;
+                if buf.len() > MAX_BRIEF_BYTES {
+                    return Err(CmdFail::rejected(
+                        "too_large",
+                        "Message exceeds maximum size",
+                    ));
+                }
+                buf
+            } else {
+                Zeroizing::new(
+                    args.one("--text")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| args.positionals.join(" ")),
+                )
+            };
+            let text = text_buf.trim();
             if text.is_empty() {
                 return Err(CmdFail::usage(
-                    "Usage: fatfish onboard say --slug <slug> \"<text>\"",
+                    "Usage: fatfish onboard say --slug <slug> [--stdin | --text \"...\" | \"<text>\"]",
                 ));
             }
             if contains_secret_anywhere(&[text]) {
