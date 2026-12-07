@@ -2,9 +2,11 @@
 //! search, recent, show, context, status, forget and version over the engine. Std-only arguments.
 //! Text on a terminal, JSON when piped or with `--json`.
 
+mod capture;
 mod copy;
 #[cfg(target_os = "linux")]
 mod desktop;
+mod embed;
 mod feed;
 mod feed_git;
 mod help;
@@ -14,17 +16,15 @@ mod rpc;
 mod status;
 
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
 
-use fatfish::appshot;
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{
-    AppshotStore, Ask, Brief, Consent, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
-    Reader, Reads, Reject, Selector, Status, Window,
+    Ask, Brief, Consent, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query, Reader,
+    Reads, Selector, Status,
 };
 use fatfish::ids::Feeder;
 use fatfish::journal::RUNTIME_TELEMETRY_OFF;
@@ -34,7 +34,6 @@ use time::{OffsetDateTime, UtcOffset};
 use zeroize::Zeroizing;
 
 const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_IMAGE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 /// Options that take a value, and what the missing-value line suggests.
 const VALUES: &[(&str, &str)] = &[
     ("--home", "DIR"),
@@ -238,19 +237,6 @@ fn main() -> ExitCode {
     ExitCode::from(result.unwrap_or_else(|fail| cli.fail(fail)))
 }
 
-/// The background `embed --backfill`. It sets ORT_DISABLE_TELEMETRY itself
-/// too, so the child that loads ONNX Runtime has it from its first
-/// instruction, whatever its own `main` does.
-fn backfill_command(exe: &Path, home: Option<&Path>) -> Command {
-    let mut child = Command::new(exe);
-    child.args(["embed", "--backfill"]);
-    if let Some(home) = home {
-        child.arg("--home").arg(home);
-    }
-    child.env(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1);
-    child
-}
-
 impl Cli {
     fn run(&mut self) -> Result<u8, Fail> {
         if self.args.command == "help" {
@@ -407,253 +393,164 @@ impl Cli {
                 write_all_flushed(std::io::stdout().lock(), brief.as_bytes())?;
                 Ok(exit)
             }
-            "status" => {
-                let health = reader()?.status()?;
-                let hook = feed_git::global_hook_installed(paths);
-                if self.json {
-                    say(&status::json(&health, &local_offset, hook))?;
-                } else {
-                    let lime = color().then_some(match std::env::var("COLORTERM").as_deref() {
-                        Ok("truecolor" | "24bit") => "\x1b[38;2;184;204;122m",
-                        _ => "\x1b[38;5;150m",
-                    });
-                    for line in status::text(&health, &local_offset, lime) {
-                        say(&line)?;
-                    }
-                    if hook {
-                        for line in status::global_hook(&health) {
-                            say(&line)?;
-                        }
-                    }
-                }
-                Ok(status::exit(&health))
-            }
-            "recent" => {
-                let filtered = self.args.has("--since") || self.args.has("--feeder");
-                let empty = match filtered {
-                    true => "Nothing matched these filters. Loosen --since or --feeder",
-                    false => "Nothing stored yet. See fatfish ingest --help",
-                };
-                if self.args.has("--moments") {
-                    let moments = reader()?
-                        .recent_moments(&query, OffsetDateTime::now_utc(), &local_offset)
-                        .map_err(|e| self.since_usage(e))?;
-                    self.moments(&moments, empty)
-                } else {
-                    let hits = reader()?.recent(&query).map_err(|e| self.since_usage(e))?;
-                    self.hits(&hits, empty)
-                }
-            }
-            "show" => {
-                let ids = self.args.all("--id");
-                if ids.is_empty() {
-                    return Err(Fail::Usage(
-                        "show needs --id. See fatfish show --help".into(),
-                    ));
-                }
-                if self.args.has("--out") && !self.args.has("--image") {
-                    return Err(Fail::Usage(
-                        "--out needs --image. See fatfish show --help".into(),
-                    ));
-                }
-                if self.args.has("--image") {
-                    if ids.len() > 1 {
-                        return Err(Fail::Usage(
-                            "--image takes one --id. See fatfish show --help".into(),
-                        ));
-                    }
-                    let id = ids[0];
-                    let r = reader()?;
-                    let mut hit = r.show(id)?;
-                    let out = self.args.one("--out").map(Path::new);
-                    let view = r.materialize_image(id, &paths.views, out)?;
-                    if self.json {
-                        emit(Ordered(&[
-                            ("v", json!(1)),
-                            ("id", json!(hit.id)),
-                            ("feeder", json!(hit.feeder)),
-                            ("ref", json!(hit.reference)),
-                            ("locator", json!(hit.locator)),
-                            ("at", json!(hit.at)),
-                            ("text", json!(hit.snippet)),
-                            ("image_path", json!(view.path)),
-                            ("mime_type", json!(view.mime_type)),
-                            ("width", json!(view.width)),
-                            ("height", json!(view.height)),
-                        ]))?;
-                    } else {
-                        let text = std::mem::take(&mut hit.snippet);
-                        let now = OffsetDateTime::now_utc();
-                        let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
-                        say(&format!(
-                            "{}\nImage: {} ({} {}x{})\n\n{}",
-                            head.concat(),
-                            shown(&view.path, false),
-                            view.mime_type,
-                            view.width,
-                            view.height,
-                            rows::text(&text),
-                        ))?;
-                    }
-                    return Ok(0);
-                }
-                let hits = if ids.len() == 1 {
-                    vec![reader()?.show(ids[0])?]
-                } else {
-                    let hits = reader()?.show_many(&ids)?;
-                    if hits.is_empty() {
-                        return Err(Error::of("not_found").into());
-                    }
-                    hits
-                };
-                let now = OffsetDateTime::now_utc();
-                for (index, mut hit) in hits.into_iter().enumerate() {
-                    if self.json {
-                        emit(Ordered(&[
-                            ("v", json!(1)),
-                            ("id", json!(hit.id)),
-                            ("feeder", json!(hit.feeder)),
-                            ("ref", json!(hit.reference)),
-                            ("locator", json!(hit.locator)),
-                            ("at", json!(hit.at)),
-                            ("text", json!(hit.snippet)),
-                        ]))?;
-                    } else {
-                        // recent's row without its snippet, a blank line, then the whole text.
-                        let text = std::mem::take(&mut hit.snippet);
-                        let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
-                        if index > 0 {
-                            say("")?;
-                        }
-                        say(&format!("{}\n\n{}", head.concat(), rows::text(&text)))?;
-                    }
-                }
-                Ok(0)
-            }
-            _ => {
-                let mut engine = Engine::open(paths, clock, wait)?;
-                let forgot = engine.forget(&selector.expect("forget selector"))?;
-                let (items, gaps) = (forgot.items, forgot.gaps);
-                if self.json {
-                    emit(Ordered(&[
-                        ("v", json!(1)),
-                        ("ok", json!(true)),
-                        ("forgotten", json!(items)),
-                        ("forgotten_gaps", json!(gaps)),
-                    ]))?;
-                } else {
-                    say(&rows::forgot(items, gaps))?;
-                }
-                Ok(0)
-            }
+            "status" => self.show_status(paths, &reader()?),
+            "recent" => self.show_recent(&reader()?, &query),
+            "show" => self.show_items(paths, &reader),
+            _ => self.forget(paths, clock, wait, selector.expect("forget selector")),
         }
     }
 
-    fn embed(&self, wait: Duration) -> Result<u8, Fail> {
-        let paths = self.paths.as_ref().expect("resolved");
-        let dest = fatfish::journal::model_dir(&paths.key);
-        if let Some(source) = self.args.one("--install-runtime") {
-            let runtime = fatfish::journal::runtime_dir(&paths.key);
-            match fatfish::journal::install_runtime(&runtime, Path::new(source)) {
-                Ok(()) => say("Runtime installed.\n")?,
-                Err(message) => {
-                    eprintln!("{message}");
-                    return Ok(2);
+    fn show_status(&self, paths: &Paths, reader: &Reader) -> Result<u8, Fail> {
+        let health = reader.status()?;
+        let hook = feed_git::global_hook_installed(paths);
+        if self.json {
+            say(&status::json(&health, &local_offset, hook))?;
+        } else {
+            let lime = color().then_some(match std::env::var("COLORTERM").as_deref() {
+                Ok("truecolor" | "24bit") => "\x1b[38;2;184;204;122m",
+                _ => "\x1b[38;5;150m",
+            });
+            for line in status::text(&health, &local_offset, lime) {
+                say(&line)?;
+            }
+            if hook {
+                for line in status::global_hook(&health) {
+                    say(&line)?;
                 }
             }
-            if self.args.one("--install-model").is_none() {
-                return Ok(0);
-            }
         }
-        if let Some(source) = self.args.one("--install-model") {
-            return match fatfish::journal::install_model(&dest, Path::new(source)) {
-                Ok(()) => {
-                    say("Model installed.\n")?;
-                    Ok(0)
-                }
-                Err(message) => {
-                    eprintln!("{message}");
-                    Ok(2)
-                }
-            };
+        Ok(status::exit(&health))
+    }
+
+    fn show_recent(&self, reader: &Reader, query: &Query) -> Result<u8, Fail> {
+        let filtered = self.args.has("--since") || self.args.has("--feeder");
+        let empty = match filtered {
+            true => "Nothing matched these filters. Loosen --since or --feeder",
+            false => "Nothing stored yet. See fatfish ingest --help",
+        };
+        if self.args.has("--moments") {
+            let moments = reader
+                .recent_moments(query, OffsetDateTime::now_utc(), &local_offset)
+                .map_err(|e| self.since_usage(e))?;
+            self.moments(&moments, empty)
+        } else {
+            let hits = reader.recent(query).map_err(|e| self.since_usage(e))?;
+            self.hits(&hits, empty)
         }
-        if self.args.has("--idle-secs") && !self.args.has("--worker") {
+    }
+
+    fn show_items(
+        &self,
+        paths: &Paths,
+        reader: &impl Fn() -> Result<Reader, Error>,
+    ) -> Result<u8, Fail> {
+        let ids = self.args.all("--id");
+        if ids.is_empty() {
             return Err(Fail::Usage(
-                "--idle-secs only works with --worker. See fatfish embed --help".into(),
+                "show needs --id. See fatfish show --help".into(),
             ));
         }
-        if self.args.has("--worker") {
-            if self.args.has("--backfill") {
+        if self.args.has("--out") && !self.args.has("--image") {
+            return Err(Fail::Usage(
+                "--out needs --image. See fatfish show --help".into(),
+            ));
+        }
+        if self.args.has("--image") {
+            if ids.len() > 1 {
                 return Err(Fail::Usage(
-                    "--worker cannot be combined with --backfill. See fatfish embed --help".into(),
+                    "--image takes one --id. See fatfish show --help".into(),
                 ));
             }
-            let idle_secs = self
-                .args
-                .number(
-                    "--idle-secs",
-                    1..=3600,
-                    "--idle-secs must be 1 to 3600, for example --idle-secs 90",
-                )?
-                .unwrap_or(fatfish::journal::DEFAULT_IDLE_SECS);
-            if !fatfish::journal::model_installed(&dest) {
-                eprintln!("embedding model is not installed");
-                return Ok(2);
+            let id = ids[0];
+            let r = reader()?;
+            let mut hit = r.show(id)?;
+            let out = self.args.one("--out").map(Path::new);
+            let view = r.materialize_image(id, &paths.views, out)?;
+            if self.json {
+                emit(Ordered(&[
+                    ("v", json!(1)),
+                    ("id", json!(hit.id)),
+                    ("feeder", json!(hit.feeder)),
+                    ("ref", json!(hit.reference)),
+                    ("locator", json!(hit.locator)),
+                    ("at", json!(hit.at)),
+                    ("text", json!(hit.snippet)),
+                    ("image_path", json!(view.path)),
+                    ("mime_type", json!(view.mime_type)),
+                    ("width", json!(view.width)),
+                    ("height", json!(view.height)),
+                ]))?;
+            } else {
+                let text = std::mem::take(&mut hit.snippet);
+                let now = OffsetDateTime::now_utc();
+                let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
+                say(&format!(
+                    "{}\nImage: {} ({} {}x{})\n\n{}",
+                    head.concat(),
+                    shown(&view.path, false),
+                    view.mime_type,
+                    view.width,
+                    view.height,
+                    rows::text(&text),
+                ))?;
             }
-            if !fatfish::journal::embedding_runtime(&dest) {
-                eprintln!("embedding runtime is not installed");
-                return Ok(2);
+            return Ok(0);
+        }
+        let hits = if ids.len() == 1 {
+            vec![reader()?.show(ids[0])?]
+        } else {
+            let hits = reader()?.show_many(&ids)?;
+            if hits.is_empty() {
+                return Err(Error::of("not_found").into());
             }
-            // Keyless privilege separation: never open agents.key or journal.db.
-            let base_dir = paths
-                .key
-                .parent()
-                .ok_or(Fail::Engine(Error::of("internal")))?;
-            if let Err(message) = fatfish::journal::run_embed_worker(base_dir, idle_secs) {
-                if message == "embed_worker_already_running" {
-                    return Ok(0);
+            hits
+        };
+        let now = OffsetDateTime::now_utc();
+        for (index, mut hit) in hits.into_iter().enumerate() {
+            if self.json {
+                emit(Ordered(&[
+                    ("v", json!(1)),
+                    ("id", json!(hit.id)),
+                    ("feeder", json!(hit.feeder)),
+                    ("ref", json!(hit.reference)),
+                    ("locator", json!(hit.locator)),
+                    ("at", json!(hit.at)),
+                    ("text", json!(hit.snippet)),
+                ]))?;
+            } else {
+                // recent's row without its snippet, a blank line, then the whole text.
+                let text = std::mem::take(&mut hit.snippet);
+                let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
+                if index > 0 {
+                    say("")?;
                 }
-                eprintln!("{message}");
-                return Ok(2);
+                say(&format!("{}\n\n{}", head.concat(), rows::text(&text)))?;
             }
-            return Ok(0);
         }
-        if !fatfish::journal::model_installed(&dest) {
-            eprintln!("embedding model is not installed; using bm25 only");
-            return Ok(0);
-        }
-        if !fatfish::journal::embedding_runtime(&dest) {
-            eprintln!("embedding runtime is not installed; using bm25 only");
-            return Ok(0);
-        }
-        let clock = Rc::new(MonotonicClock::default());
-        let stored = Engine::backfill(paths, clock, wait)?;
-        say(&format!("Embedded {stored} items.\n"))?;
         Ok(0)
     }
 
-    /// With a model and runtime installed, a detached `embed --backfill`
-    /// encodes what was just stored, so the command returns without waiting.
-    fn embed_later(&self) {
-        let Some(paths) = &self.paths else {
-            return;
-        };
-        let runtime =
-            fatfish::journal::runtime_dir(&paths.key).join(fatfish::journal::runtime_file());
-        if !fatfish::journal::model_installed(&fatfish::journal::model_dir(&paths.key))
-            || !runtime.is_file()
-        {
-            return;
+    fn forget(
+        &self,
+        paths: &Paths,
+        clock: Rc<MonotonicClock>,
+        wait: Duration,
+        selector: Selector,
+    ) -> Result<u8, Fail> {
+        let mut engine = Engine::open(paths, clock, wait)?;
+        let forgot = engine.forget(&selector)?;
+        let (items, gaps) = (forgot.items, forgot.gaps);
+        if self.json {
+            emit(Ordered(&[
+                ("v", json!(1)),
+                ("ok", json!(true)),
+                ("forgotten", json!(items)),
+                ("forgotten_gaps", json!(gaps)),
+            ]))?;
+        } else {
+            say(&rows::forgot(items, gaps))?;
         }
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        let _ = backfill_command(&exe, self.args.home.as_deref())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
+        Ok(0)
     }
 
     /// One line on stderr (two for a missing journal); the JSON error line on
@@ -745,7 +642,6 @@ impl Cli {
                 ("status", json!("already_initialized")),
                 ("recovered", json!(recovered)),
             ]))?,
-            // CLI copy v1.9.
             (Init::AlreadyInitialized { recovered: true }, false) => say("Journal recovered.")?,
             (Init::AlreadyInitialized { recovered: false }, false) => {
                 say("Already set up on this machine, nothing changed.")?
@@ -798,190 +694,6 @@ impl Cli {
             engine.ingest(&input)?
         };
         self.report(&statuses)
-    }
-
-    /// The window in front (X11 or Wayland), via `fatfish-walker`, then the same store as `capture`.
-    fn capture_window(&self, open: impl Fn() -> Result<Engine, Error>) -> Result<u8, Fail> {
-        // Off or paused: do not start a walk.
-        if let Some(line) = journal_window(&open()?)? {
-            eprintln!("{line}");
-            notice_hold(&line);
-            return Ok(1);
-        }
-        let mut cmd = walker_cmd();
-        if self.args.has("--grab") {
-            cmd.arg("--grab");
-        }
-        let out = cmd.output().map_err(|_| {
-            Fail::Usage("Could not run fatfish-walker. See fatfish capture-window --help".into())
-        })?;
-        if !out.stderr.is_empty() {
-            let _ = std::io::stderr().write_all(&out.stderr);
-        }
-        if !out.status.success() {
-            let code = out.status.code();
-            if no_window_in_front(code) {
-                notice("Nothing captured", "No window in front");
-            }
-            // This process uses 2 for engine errors, so the walker's code is not forwarded.
-            let code = match code {
-                Some(WALKER_NO_WINDOW) => 1,
-                Some(code) => u8::try_from(code).unwrap_or(1),
-                None => 1,
-            };
-            return Ok(code);
-        }
-        // Again before ingest, so a pause during the walk stores nothing.
-        if let Some(line) = journal_window(&open()?)? {
-            eprintln!("{line}");
-            notice_hold(&line);
-            return Ok(1);
-        }
-        let code = self.store_window(&out.stdout, open)?;
-        if code == 0 && !self.args.has("--dry-run") {
-            notice("Captured", &captured_body(&out.stdout));
-        }
-        Ok(code)
-    }
-
-    /// One window capture from the app's accessibility tree on stdin (`engine::Window`),
-    /// or with `--image`, a paired appshot payload routed through the 4-layer redaction pipeline.
-    fn capture(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
-        if self.args.has("--image") {
-            return self.capture_image(open);
-        }
-        terminal_stdin("capture", "a window as JSON")?;
-        let mut input = Zeroizing::new(Vec::new());
-        let read = std::io::stdin()
-            .take(MAX_INPUT_BYTES + 1)
-            .read_to_end(&mut input);
-        read.map_err(|_| Error::of("internal"))?;
-        self.store_window(&input, open)
-    }
-
-    fn capture_image(&self, open: impl FnOnce() -> Result<Engine, Error>) -> Result<u8, Fail> {
-        terminal_stdin("capture", "a window as JSON")?;
-        let mut input = Zeroizing::new(Vec::new());
-        let read = std::io::stdin()
-            .take(MAX_IMAGE_INPUT_BYTES + 1)
-            .read_to_end(&mut input);
-        read.map_err(|_| Error::of("internal"))?;
-        let prepared = if input.len() as u64 > MAX_IMAGE_INPUT_BYTES {
-            Err(Reject::from("batch_too_large"))
-        } else {
-            appshot::parse_capture_json(&input).and_then(appshot::prepare_appshot)
-        };
-        if self.args.has("--dry-run") {
-            return match prepared {
-                Ok(prep) if self.json => {
-                    emit(Ordered(&[
-                        ("v", json!(1)),
-                        ("locator", json!(prep.locator)),
-                        ("text", json!(prep.text.as_str())),
-                        ("mime_type", json!(prep.mime_type)),
-                        ("width", json!(prep.stored_width)),
-                        ("height", json!(prep.stored_height)),
-                        ("encoded_bytes", json!(prep.image_bytes.len())),
-                        ("opaque_masks", json!(prep.opaque_masks.len())),
-                    ]))?;
-                    Ok(0)
-                }
-                Ok(prep) => {
-                    say(&format!(
-                        "{} ({} {}x{}, {} masks)\n\n{}",
-                        prep.locator,
-                        prep.mime_type,
-                        prep.stored_width,
-                        prep.stored_height,
-                        prep.opaque_masks.len(),
-                        prep.text.as_str(),
-                    ))?;
-                    Ok(0)
-                }
-                Err(reject) => self.report(&[Status::Rejected(reject)]),
-            };
-        }
-        let prep = match prepared {
-            Ok(prep) => prep,
-            Err(reject) => return self.report(&[Status::Rejected(reject)]),
-        };
-        match open()?.store_appshot(&prep, false)? {
-            AppshotStore::Paired(id) => {
-                if self.json {
-                    emit(Ordered(&[
-                        ("v", json!(1)),
-                        ("line", json!(1)),
-                        ("status", json!("ok")),
-                        ("id", json!(id)),
-                        ("image", json!(true)),
-                        ("mime_type", json!(prep.mime_type)),
-                        ("width", json!(prep.stored_width)),
-                        ("height", json!(prep.stored_height)),
-                        ("opaque_masks", json!(prep.opaque_masks.len())),
-                    ]))?;
-                } else if let Some(title) = window_title(&prep.text) {
-                    say(&captured_sentence(&prep.locator, title))?;
-                } else {
-                    say("Stored 1, 0 duplicates, 0 rejected.")?;
-                }
-                Ok(0)
-            }
-            AppshotStore::TextOnlyFallback(id) => self.report(&[Status::Ok(id)]),
-            AppshotStore::Status(status) => self.report(&[status]),
-        }
-    }
-
-    fn store_window(
-        &self,
-        input: &[u8],
-        open: impl FnOnce() -> Result<Engine, Error>,
-    ) -> Result<u8, Fail> {
-        let window = match input.len() as u64 > MAX_INPUT_BYTES {
-            true => Err(Reject::from("batch_too_large")),
-            false => Window::parse(input),
-        };
-        if self.args.has("--dry-run") {
-            // The text of a refused capture is not echoed: it may hold what was refused.
-            let checked = window.and_then(|w| w.clone().line().map(|_| w));
-            return match checked {
-                Ok(w) if self.json => {
-                    emit(Ordered(&[
-                        ("v", json!(1)),
-                        ("locator", json!(w.locator)),
-                        ("text", json!(w.text)),
-                    ]))?;
-                    Ok(0)
-                }
-                Ok(w) => {
-                    say(&format!("{}\n\n{}", w.locator, w.text))?;
-                    Ok(0)
-                }
-                Err(reject) => self.report(&[Status::Rejected(reject)]),
-            };
-        }
-        let spoken = match self.json {
-            true => None,
-            false => window.as_ref().ok().and_then(|w| {
-                window_title(&w.text).map(|title| captured_sentence(&w.locator, title))
-            }),
-        };
-        if !self.json
-            && window
-                .as_ref()
-                .is_ok_and(|w| window_title(&w.text).is_none())
-        {
-            say("Nothing captured. The window has no text.")?;
-            return Ok(1);
-        }
-        let status = match window.and_then(Window::line) {
-            Ok(line) => open()?.store(&line)?,
-            Err(reject) => Status::Rejected(reject),
-        };
-        if let (false, Status::Ok(_), Some(line)) = (self.json, &status, spoken) {
-            say(&line)?;
-            return Ok(0);
-        }
-        self.report(&[status])
     }
 
     fn report(&self, statuses: &[Status]) -> Result<u8, Fail> {
@@ -1358,105 +1070,6 @@ fn context(
     Ok((out, exit))
 }
 
-/// A desktop shortcut has no terminal, so stdout never reaches anyone.
-/// The notification is extra: it does not replace the line or the exit.
-fn notice(summary: &str, body: &str) {
-    if std::io::stdout().is_terminal() {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    desktop::notify(summary, body);
-    #[cfg(not(target_os = "linux"))]
-    let _ = (summary, body);
-}
-
-fn notice_hold(line: &str) {
-    if off_notice(line) {
-        notice("Window capture is off", "Turn it on in fatfish sources");
-    }
-}
-
-fn off_notice(line: &str) -> bool {
-    line == copy::source_line("window", false)
-}
-
-/// The walker's exit when nothing is in front.
-const WALKER_NO_WINDOW: i32 = 2;
-
-fn no_window_in_front(code: Option<i32>) -> bool {
-    code == Some(WALKER_NO_WINDOW)
-}
-
-/// First non-empty line of a window's text, which is what the terminal sentence quotes.
-fn window_title(text: &str) -> Option<&str> {
-    text.lines().map(str::trim).find(|line| !line.is_empty())
-}
-
-fn captured_sentence(locator: &str, title: &str) -> String {
-    format!("Captured “{}” from {locator}.", quoted(title))
-}
-
-/// The quoted line: controls and bidi marks become spaces, and a line past 80 chars ends in "...".
-fn quoted(title: &str) -> String {
-    let clean: String = title
-        .chars()
-        .map(|c| if hidden(c) { ' ' } else { c })
-        .collect();
-    match clean.chars().count() > 80 {
-        true => {
-            let mut cut: String = clean.chars().take(77).collect();
-            cut.push_str("...");
-            cut
-        }
-        false => clean,
-    }
-}
-
-/// C0/C1 controls, plus bidi marks and the line and paragraph separators.
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200E}'
-                | '\u{200F}'
-        )
-}
-
-/// The app name only. The window title stays in the journal.
-fn captured_body(raw: &[u8]) -> String {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
-        return String::new();
-    };
-    flat(value.get("app").and_then(|v| v.as_str()).unwrap_or(""))
-}
-
-fn flat(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn journal_window(engine: &Engine) -> Result<Option<String>, Fail> {
-    Ok(match engine.source_hold(Feeder::Window)? {
-        None => None,
-        Some(Hold::Paused) => Some(copy::source_line("window", true)),
-        Some(Hold::Off) => Some(copy::source_line("window", false)),
-    })
-}
-
-fn walker_cmd() -> Command {
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|dir| dir.join("fatfish-walker")));
-    match sibling.filter(|path| path.is_file()) {
-        Some(path) => Command::new(path),
-        None => Command::new("fatfish-walker"),
-    }
-}
-
 /// `--home DIR`, else `FATFISH_HOME`, else the XDG config and data homes.
 fn resolve(home: Option<&Path>) -> Result<Paths, Fail> {
     let env = |name| {
@@ -1589,7 +1202,7 @@ struct Okay<T> {
     body: T,
 }
 
-/// The v1 error line. `feeder`, last as in copy v1.8's example, names the feeder of
+/// The v1 error line. `feeder` (last) names the feeder of
 /// `journal_gap_feeder_unknown`; the TTY line leaves it out.
 fn error_json(code: &str, retryable: bool, feeder: Option<&str>) -> String {
     let mut fields = vec![
@@ -1636,153 +1249,6 @@ mod tests {
     use std::io::Write;
 
     use super::*;
-
-    /// The background child that loads ONNX Runtime is started with
-    /// ORT_DISABLE_TELEMETRY=1 in its own environment.
-    #[test]
-    fn the_backfill_child_turns_runtime_telemetry_off() {
-        for home in [None, Some(std::path::Path::new("/tmp/fatfish-home"))] {
-            let child = backfill_command(std::path::Path::new("/bin/fatfish"), home);
-            let envs: Vec<_> = child.get_envs().collect();
-            assert!(
-                envs.contains(&(
-                    std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.0),
-                    Some(std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.1))
-                )),
-                "{envs:?}"
-            );
-            assert_eq!(RUNTIME_TELEMETRY_OFF, ("ORT_DISABLE_TELEMETRY", "1"));
-            let args: Vec<_> = child.get_args().collect();
-            assert_eq!(&args[..2], ["embed", "--backfill"]);
-            assert_eq!(args.len(), if home.is_some() { 4 } else { 2 });
-        }
-    }
-
-    #[test]
-    fn captured_notice_names_the_app_only() {
-        let body = |raw: &str| captured_body(raw.as_bytes());
-        let titled = r#"{"v":1,"app":"Firefox","nodes":[{"title":"Release notes"}]}"#;
-        assert_eq!(body(titled), "Firefox");
-        assert!(!body(titled).contains("Release"));
-        assert_eq!(
-            body(r#"{"app":"Firefox","nodes":[{"title":"Release notes — Firefox"}]}"#),
-            "Firefox"
-        );
-        assert_eq!(body(r#"{"app":"  Firefox  ","nodes":[]}"#), "Firefox");
-        assert_eq!(body(r#"{"nodes":[{"title":"Release notes"}]}"#), "");
-        assert_eq!(
-            body(r#"{"app":"   ","nodes":[{"title":"Release notes"}]}"#),
-            ""
-        );
-        assert_eq!(body("not json"), "");
-        assert_eq!(WALKER_NO_WINDOW, fatfish_walker::EXIT_NO_WINDOW);
-        let focused = fatfish_walker::exit_for(fatfish_walker::NO_FOCUSED_WINDOW);
-        let unread = fatfish_walker::exit_for(fatfish_walker::NO_WINDOW_ACCESSIBILITY);
-        assert_eq!(focused, WALKER_NO_WINDOW);
-        assert_eq!(unread, WALKER_NO_WINDOW);
-        assert!(no_window_in_front(Some(focused)));
-        assert!(no_window_in_front(Some(unread)));
-        assert!(!no_window_in_front(Some(fatfish_walker::exit_for(
-            "No display on this machine."
-        ))));
-        assert_eq!(fatfish_walker::exit_for("Unknown option: --nope"), 64);
-        let firefox =
-            Window::parse(br#"{"v":1,"app":"Firefox","nodes":[{"title":"Release notes"}]}"#)
-                .unwrap();
-        let title = window_title(&firefox.text).unwrap();
-        assert_eq!(title, "Release notes");
-        assert_eq!(
-            captured_sentence(&firefox.locator, title),
-            "Captured “Release notes” from Firefox."
-        );
-        assert!(window_title("").is_none());
-        assert!(window_title("\n  \n").is_none());
-    }
-
-    #[test]
-    fn a_quoted_title_drops_controls_and_stays_within_80_chars() {
-        let title = "\u{1b}]0;pwn\u{7}Release \u{1b}[31mnotes";
-        let raw = serde_json::to_vec(&serde_json::json!({
-            "v": 1,
-            "app": "Firefox",
-            "nodes": [{"title": title}],
-        }))
-        .unwrap();
-        let window = Window::parse(&raw).unwrap();
-        let line = window_title(&window.text).unwrap();
-        let sentence = captured_sentence(&window.locator, line);
-        assert!(sentence.chars().all(|c| !c.is_control()));
-        assert_eq!(
-            sentence,
-            "Captured “ ]0;pwn Release  [31mnotes” from Firefox."
-        );
-        let long = "æ".repeat(81);
-        let cut = quoted(&long);
-        assert_eq!(cut.chars().count(), 80);
-        assert!(cut.ends_with("..."));
-        assert_eq!(cut.chars().filter(|c| *c == 'æ').count(), 77);
-        assert_eq!(quoted(&"æ".repeat(80)).chars().count(), 80);
-        assert!(!quoted(&"æ".repeat(80)).contains("..."));
-        let rlo = serde_json::to_vec(&serde_json::json!({
-            "v": 1,
-            "app": "Firefox",
-            "nodes": [{"title": "safe\u{202E}txt.exe"}],
-        }))
-        .unwrap();
-        let spoofed = Window::parse(&rlo).unwrap();
-        let sentence = captured_sentence("Firefox", window_title(&spoofed.text).unwrap());
-        assert!(!sentence.contains('\u{202E}'));
-        assert_eq!(sentence, "Captured “safe txt.exe” from Firefox.");
-        let marks = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}ok";
-        assert_eq!(quoted(marks), "           ok");
-        assert_eq!(quoted("\u{061C}ok"), " ok");
-        assert_eq!(quoted("\u{2028}ok"), " ok");
-        assert_eq!(quoted("\u{2029}ok"), " ok");
-    }
-
-    #[test]
-    fn the_window_off_line_is_the_off_notice() {
-        let off = copy::source_line("window", false);
-        assert_eq!(
-            off,
-            "Window capture is off. Run fatfish source enable window."
-        );
-        assert!(off_notice(&off));
-        assert!(!off_notice(&copy::source_line("window", true)));
-        assert_eq!(
-            copy::source_line("window", true),
-            "Window capture is paused. Run fatfish source resume window."
-        );
-        for feeder in ["note", "git", "shell", "transcript", "codex", "cursor"] {
-            assert!(!off_notice(&copy::source_line(feeder, false)));
-            assert!(!off_notice(&copy::source_line(feeder, true)));
-        }
-    }
-
-    #[test]
-    fn journal_window_is_closed_unless_the_source_is_on() {
-        use fatfish::clock::ManualClock;
-        let dir = std::env::temp_dir().join(format!("fatfish-window-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = Paths::under(&dir).unwrap();
-        let clock = Rc::new(ManualClock::new(0));
-        Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
-        let mut engine = Engine::open(&paths, clock, Duration::ZERO).unwrap();
-        let off = "Window capture is off. Run fatfish source enable window.";
-        let paused = "Window capture is paused. Run fatfish source resume window.";
-        let hold = |engine: &Engine| match journal_window(engine) {
-            Ok(line) => line,
-            Err(_) => panic!("journal read failed"),
-        };
-        assert_eq!(hold(&engine).as_deref(), Some(off));
-        engine.set_source(Feeder::Window, Ask::Enable).unwrap();
-        assert_eq!(hold(&engine), None);
-        engine.set_source(Feeder::Window, Ask::Pause).unwrap();
-        assert_eq!(hold(&engine).as_deref(), Some(paused));
-        engine.set_source(Feeder::Window, Ask::Disable).unwrap();
-        assert_eq!(hold(&engine).as_deref(), Some(off));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn an_unknown_feeder_is_named_in_json_only() {

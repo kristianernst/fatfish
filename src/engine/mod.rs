@@ -5,22 +5,29 @@
 mod consent;
 mod context;
 mod ingest;
+mod keyfile;
 mod lens;
 mod moments;
 mod status;
 #[cfg(test)]
 mod tests;
+mod views;
 
 pub use consent::{Ask, Consent, Hold, Set};
 pub(crate) use ingest::Item;
 pub use ingest::{Ingested, Issue, Line, Reject, looks_secret};
+pub use keyfile::read_key_bytes;
+use keyfile::{KeyPublish, key_dir_private, read_key, reap_stale_key_temps, write_key};
 pub use lens::Window;
 pub use moments::{Moment, group_moments, group_moments_with_images};
 pub use status::{Continuity, Gap, Health, Source, State};
+pub(crate) use views::exclude_from_backup_path;
+pub use views::{BACKUP_EXCLUDE_VALUE, BACKUP_EXCLUDE_XATTR};
+use views::{cleanup_forgotten_onboard_views, exclude_from_backup, surface_one_hop_onboard_briefs};
 
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder};
+use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -28,7 +35,6 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use zeroize::Zeroizing;
 
 use crate::appshot::{APPSHOT_TEXT_PROJECTION, PreparedAppshot};
 use crate::clock::{MonotonicClock, WallClock};
@@ -1014,37 +1020,7 @@ pub trait Reads {
         views_dir: &Path,
         out_path: Option<&Path>,
     ) -> Result<MaterializedImage, Error> {
-        if id.is_empty()
-            || id.contains(['/', '\\'])
-            || id == "."
-            || id == ".."
-            || id.chars().any(char::is_control)
-        {
-            return Err(Error::of("not_found"));
-        }
-        let image = self.show_image(id)?;
-        let ext = match image.encoding.as_str() {
-            "image/webp" => "webp",
-            "image/png" => "png",
-            _ => return Err(Error::of("internal")),
-        };
-        let (dest, explicit_out) = match out_path {
-            Some(path) => {
-                let abs = std::path::absolute(path).map_err(|_| Error::of("usage"))?;
-                (abs, true)
-            }
-            None => {
-                ensure_private_views_dir(views_dir)?;
-                (views_dir.join(format!("{id}.{ext}")), false)
-            }
-        };
-        write_view_atomically(&dest, &image.bytes, explicit_out)?;
-        Ok(MaterializedImage {
-            path: dest,
-            mime_type: image.encoding,
-            width: image.width,
-            height: image.height,
-        })
+        views::materialize_image(self, id, views_dir, out_path)
     }
 
     /// Retained items matching `ids`, in caller order, each with its whole text.
@@ -1229,209 +1205,6 @@ fn source_off(feeder: Feeder) -> Error {
     }
 }
 
-/// Whether `write_key` published its key or a racer's key was already there.
-#[derive(Debug, PartialEq, Eq)]
-enum KeyPublish {
-    Published,
-    LostRace,
-}
-
-/// Writes the key so it appears whole or not at all. The bytes go to a
-/// temp file made `O_EXCL` 0600 (never a chmod after; umask can only narrow it) in
-/// the key's folder and are fsynced; `link(2)` then publishes it under the real name,
-/// failing if anything is already there, so a crash never leaves a short key and an
-/// existing key is never replaced. The temp name is unlinked either way and the folder
-/// fsynced. A crash between link and unlink leaves a 0600 temp file holding the key;
-/// `reap_stale_key_temps` removes such orphans once their pid is gone.
-fn write_key(path: &Path, key: &[u8; 32]) -> Result<KeyPublish, Error> {
-    let internal = |_| Error::of("internal");
-    let dir = path.parent().ok_or_else(|| Error::of("internal"))?;
-    let mut nonce = [0u8; 8];
-    fill_random(&mut nonce).map_err(internal)?;
-    let tmp = dir.join(format!(
-        ".agents.key.{}.{}",
-        std::process::id(),
-        u64::from_ne_bytes(nonce)
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&tmp)
-        .map_err(|_| Error::of("internal"))?;
-    let linked = file
-        .write_all(key)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::hard_link(&tmp, path));
-    let _ = fs::remove_file(&tmp);
-    match linked {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(KeyPublish::LostRace),
-        Err(_) => return Err(Error::of("internal")),
-    }
-    fs::File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|_| Error::of("internal"))?;
-    Ok(KeyPublish::Published)
-}
-
-/// Removes key temp files whose creating pid is gone. Best
-/// effort: a failure or an unprovable temp never fails the caller. A temp counts
-/// as ours only when its name is `.agents.key.<pid>.<nonce>`, it is a regular
-/// file (never a symlink) owned by the euid with no group/other bits and at most
-/// 32 bytes, and `kill(pid, 0)` says that pid no longer exists; a live pid, a
-/// reused pid and this process are all left alone, so a racer mid-publish is
-/// never reaped. Unlinking a hard-linked temp only drops that name: a published
-/// `agents.key` keeps its bytes and goes back to one link.
-fn reap_stale_key_temps(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    let mut removed = false;
-    for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(is_stale_key_temp) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o077 != 0 || meta.len() > 32 {
-            continue;
-        }
-        if fs::remove_file(&path).is_ok() {
-            removed = true;
-        }
-    }
-    if removed && let Ok(dir_file) = fs::File::open(dir) {
-        let _ = dir_file.sync_all();
-    }
-}
-
-/// Whether a `.agents.key.<pid>.<nonce>` temp name's pid is gone.
-fn is_stale_key_temp(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(".agents.key.") else {
-        return false;
-    };
-    let Some((pid, nonce)) = rest.split_once('.') else {
-        return false;
-    };
-    if nonce.contains('.') || nonce.parse::<u64>().is_err() {
-        return false;
-    }
-    let Ok(pid) = pid.parse::<libc::pid_t>() else {
-        return false;
-    };
-    pid > 0 && pid != libc::pid_t::try_from(std::process::id()).unwrap_or(-1) && !pid_alive(pid)
-}
-
-fn pid_alive(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 sends nothing; it only probes whether the pid exists.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// Reads and verifies the 32-byte `agents.key` (same permission/owner/no-symlink checks as open).
-pub fn read_key_bytes(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
-    read_key(paths)
-}
-
-/// Applies Time Machine exclusion xattr on macOS (best effort, no-op on other OSes).
-pub(crate) fn exclude_from_backup_path(path: &Path) {
-    exclude_from_backup(path);
-}
-
-/// The key must be a 32-byte regular file this user owns, readable by no one
-/// else, and never a symlink. Its bytes never pass through env or argv.
-fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
-    let journal = fs::symlink_metadata(&paths.journal).is_ok();
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(&paths.key)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Err(Error::of(if journal {
-                "key_missing"
-            } else {
-                "not_initialized"
-            }));
-        }
-        Err(_) => return Err(Error::of("key_invalid")),
-    };
-    let meta = file.metadata().map_err(|_| Error::of("key_invalid"))?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.len() != 32 {
-        return Err(Error::of("key_invalid"));
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Err(Error::of("key_permissions_too_open"));
-    }
-    key_dir_private(paths)?;
-    // Only once the key and its folder have passed every check: clear temps a
-    // crash left behind, so any command, not only `init`, tidies them.
-    if let Some(dir) = paths.key.parent() {
-        reap_stale_key_temps(dir);
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    file.read_exact(key.as_mut())
-        .map_err(|_| Error::of("key_invalid"))?;
-    Ok(key)
-}
-
-/// The key's folder, symlinks followed (a dotfile manager may link `~/.config`), must
-/// be ours and closed to group and others, as OpenSSH wants of its key folder.
-/// Nothing is chmodded: `key_permissions_too_open`, and the CLI names the folder and fix.
-fn key_dir_private(paths: &Paths) -> Result<(), Error> {
-    let dir = paths.key.parent().ok_or_else(|| Error::of("key_invalid"))?;
-    let meta = fs::metadata(dir).map_err(|_| Error::of("key_invalid"))?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-        return Err(Error::of("key_permissions_too_open"));
-    }
-    Ok(())
-}
-
-/// Time Machine's sticky exclusion, what `tmutil addexclusion` sets: the value is the
-/// binary plist of the string `com.apple.backupd`.
-pub const BACKUP_EXCLUDE_XATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
-pub const BACKUP_EXCLUDE_VALUE: [u8; 61] = *b"bplist00\x5f\x10\x11com.apple.backupd\x08\
-    \0\0\0\0\0\0\x01\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x1c";
-
-/// Keeps the key out of Time Machine, best effort: a failure leaves the key where it is
-/// and `init` carries on. Linux has no standard backup flag (docs/scope.md).
-#[cfg(target_os = "macos")]
-fn exclude_from_backup(key: &Path) {
-    use std::os::unix::ffi::OsStrExt;
-    let (Ok(path), Ok(name)) = (
-        std::ffi::CString::new(key.as_os_str().as_bytes()),
-        std::ffi::CString::new(BACKUP_EXCLUDE_XATTR),
-    ) else {
-        return;
-    };
-    // SAFETY: both strings are NUL-terminated and outlive the call; the value is a
-    // valid buffer of the length given. XATTR_NOFOLLOW: never tag a symlink's target.
-    unsafe {
-        libc::setxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            BACKUP_EXCLUDE_VALUE.as_ptr().cast(),
-            BACKUP_EXCLUDE_VALUE.len(),
-            0,
-            libc::XATTR_NOFOLLOW,
-        );
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn exclude_from_backup(_key: &Path) {}
-
 /// `init` on a setup that exists: WAL recovery under the writer lock and nothing
 /// else (no expiry, source registration or unpause), then the read-only checks an
 /// open makes (key, format, workspace).
@@ -1474,123 +1247,6 @@ fn open_waiting(
             Some(paths.views.clone()),
         )
     })
-}
-
-fn ensure_private_dir(dir: &Path, create_parents: bool) -> Result<(), Error> {
-    if create_parents && let Some(gp) = dir.parent() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(gp)
-            .map_err(|_| Error::of("view_unsafe"))?;
-    }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let euid = unsafe { libc::geteuid() };
-            if meta.file_type().is_symlink()
-                || !meta.is_dir()
-                || meta.uid() != euid
-                || meta.mode() & 0o077 != 0
-            {
-                return Err(Error::of("view_unsafe"));
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(dir)
-                .map_err(|_| Error::of("view_unsafe"))?;
-        }
-        Err(_) => return Err(Error::of("view_unsafe")),
-    }
-    exclude_from_backup(dir);
-    Ok(())
-}
-
-/// Ensures both the fatfish cache directory (`<cache>`) and `<cache>/views` exist with mode
-/// `0700`, belong to this user, are not symlinks, and are marked Time-Machine-excluded on macOS.
-fn ensure_private_views_dir(views_dir: &Path) -> Result<(), Error> {
-    if let Some(parent) = views_dir.parent() {
-        ensure_private_dir(parent, true)?;
-    }
-    ensure_private_dir(views_dir, false)?;
-    Ok(())
-}
-
-/// Writes an image view file atomically (`0600` + `O_NOFOLLOW | O_EXCL` temp + `hard_link`),
-/// refusing symlinks and never clobbering existing files blindly. Sets the Time Machine
-/// exclusion xattr on macOS before publish.
-fn write_view_atomically(dest: &Path, bytes: &[u8], explicit_out: bool) -> Result<(), Error> {
-    let dir = dest.parent().ok_or_else(|| Error::of("usage"))?;
-    let dir_ok = if explicit_out {
-        fs::metadata(dir).is_ok_and(|m| m.is_dir())
-    } else {
-        fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
-    };
-    if !dir_ok {
-        return Err(Error::of("usage"));
-    }
-    match fs::symlink_metadata(dest) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(Error::of("view_unsafe"));
-            }
-            if explicit_out {
-                return Err(Error::of("view_exists"));
-            }
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let euid = unsafe { libc::geteuid() };
-            if meta.uid() != euid || meta.mode() & 0o077 != 0 {
-                return Err(Error::of("view_unsafe"));
-            }
-            // Default cache path: reuse only when byte-identical; never clobber divergent data.
-            let mut existing = Vec::new();
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(dest)
-                .map_err(|_| Error::of("view_unsafe"))?;
-            file.read_to_end(&mut existing)
-                .map_err(|_| Error::of("view_unsafe"))?;
-            if existing == bytes {
-                exclude_from_backup(dest);
-                return Ok(());
-            }
-            return Err(Error::of("view_exists"));
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(_) => return Err(Error::of("view_unsafe")),
-    }
-
-    let mut nonce = [0u8; 8];
-    fill_random(&mut nonce).map_err(|_| Error::of("internal"))?;
-    let tmp = dir.join(format!(
-        ".fatfish-view.{}.{:016x}",
-        std::process::id(),
-        u64::from_ne_bytes(nonce)
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&tmp)
-        .map_err(|_| Error::of("internal"))?;
-    let written = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map(|()| exclude_from_backup(&tmp))
-        .and_then(|()| fs::hard_link(&tmp, dest));
-    let _ = fs::remove_file(&tmp);
-    match written {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(Error::of("view_exists")),
-        Err(_) => return Err(Error::of("internal")),
-    }
-    exclude_from_backup(dest);
-    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
-    Ok(())
 }
 
 /// Retries a busy journal with jittered backoff, 5 ms doubling to 800 ms,
@@ -1645,117 +1301,6 @@ fn scope(selector: &Selector) -> Forget {
             reference: reference.clone(),
         },
         Selector::All => Forget::All,
-    }
-}
-
-fn surface_one_hop_onboard_briefs(
-    journal: &Journal,
-    words: &[&str],
-    filter: &Filter,
-    records: &mut Vec<Record>,
-) -> Result<std::collections::BTreeMap<String, usize>, Error> {
-    if !filter.feeders.is_empty() && !filter.feeders.contains(&Feeder::Note) {
-        return Ok(std::collections::BTreeMap::new());
-    }
-    let existing_ids: std::collections::BTreeSet<String> = records
-        .iter()
-        .filter_map(|r| r.envelope["observation_id"].as_str().map(str::to_owned))
-        .collect();
-    let cand_ids: Vec<&str> = existing_ids.iter().map(String::as_str).collect();
-    let cand_locators: Vec<String> = records
-        .iter()
-        .filter_map(|r| r.envelope["item"]["locator"].as_str().map(str::to_owned))
-        .collect();
-    let loc_refs: Vec<&str> = cand_locators.iter().map(String::as_str).collect();
-    let matched =
-        crate::onboard::compact::lookup_one_hop_briefs(journal, words, &cand_ids, &loc_refs)?;
-    let mut boosts = std::collections::BTreeMap::new();
-    let ws = agents();
-    for (brief_id, count) in matched {
-        boosts.insert(brief_id.clone(), count);
-        if existing_ids.contains(&brief_id) {
-            continue;
-        }
-        if let Some(record) = journal.item(&ws, &brief_id)? {
-            let within_since = match filter.since.as_deref() {
-                Some(since) => record.envelope["time"]["wall_start"]
-                    .as_str()
-                    .is_some_and(|w| w >= since),
-                None => true,
-            };
-            if within_since {
-                records.push(record);
-            }
-        }
-    }
-    Ok(boosts)
-}
-
-fn cleanup_forgotten_onboard_views(journal: &Journal, selector: &Selector) {
-    let Ok(root) = crate::onboard::hot::onboard_root_from_journal_dir(journal.directory()) else {
-        return;
-    };
-    if matches!(selector, Selector::All) {
-        let _ = crate::onboard::hot::cleanup_views(&root, None);
-        return;
-    }
-    let views_dir = root.join("views");
-    if crate::onboard::verify_private_dir(&root).is_err()
-        || crate::onboard::verify_private_dir(&views_dir).is_err()
-    {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(&views_dir) else {
-        return;
-    };
-    let mut live_sessions = std::collections::BTreeSet::new();
-    let mut cursor = String::new();
-    loop {
-        let Ok(rows) = journal.db().query(
-            "SELECT session_id FROM sessions WHERE session_id>?1 ORDER BY session_id ASC LIMIT 500",
-            &[crate::storage::Param::Text(&cursor)],
-        ) else {
-            break;
-        };
-        if rows.is_empty() {
-            break;
-        }
-        for r in &rows {
-            if let Some(crate::storage::Cell::Text(s)) = r.first() {
-                cursor = s.clone();
-                live_sessions.insert(s.clone());
-            }
-        }
-        if rows.len() < 500 {
-            break;
-        }
-    }
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(uuid) = name.to_str() else { continue };
-        let still_hot = fs::symlink_metadata(root.join(uuid)).is_ok();
-        if !still_hot && !live_sessions.contains(uuid) {
-            let _ = crate::onboard::hot::cleanup_views(&root, Some(uuid));
-        } else if !live_sessions.contains(uuid)
-            || matches!(
-                selector,
-                Selector::Id(_) | Selector::Ref(_) | Selector::Feeder(_)
-            )
-        {
-            // Wipe exported cold-frame view PNGs whenever a session is forgotten (even with
-            // `--hold 24h`) or a frame/ref/feeder is forgotten; active hot `f-*.png` views stay intact.
-            let sess_views = views_dir.join(uuid);
-            if crate::onboard::verify_private_dir(&sess_views).is_ok()
-                && let Ok(files) = fs::read_dir(&sess_views)
-            {
-                for f in files.flatten() {
-                    let fname = f.file_name();
-                    if fname.to_str().is_some_and(|n| n.starts_with("cold-f-")) {
-                        let _ = fs::remove_file(f.path());
-                    }
-                }
-            }
-        }
     }
 }
 

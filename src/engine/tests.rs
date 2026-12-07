@@ -3,8 +3,10 @@ use crate::clock::ManualClock;
 use crate::storage::host::{TempDir, random_uuid};
 use crate::storage::{Cell, VerifiedCipher};
 use std::cell::RefCell;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::fs::OpenOptions;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use zeroize::Zeroizing;
 
 mod reads;
 mod source_consent;
