@@ -11,7 +11,7 @@
 # OpenSSL still embeds ENGINESDIR/MODULESDIR as absolute paths under
 # CARGO_TARGET_DIR (Configure --prefix). Two builds only match when that
 # absolute target dir is the same; scripts/repro-release.sh uses one fixed
-# target dir for both runs. See CONTRIBUTING.md.
+# target dir for both runs.
 #
 # Expected callers: already `cd` to the repo root; `set -eu` is fine.
 

@@ -36,6 +36,8 @@ extension Font {
     static let sheetTitle = Font.system(size: 15, weight: .semibold)
     /// Provenance, captions and anything else that should stay quiet.
     static let quiet = Font.system(size: 11)
+    /// Compact icon glyphs inside chips and badges.
+    static let badge = Font.system(size: 9, weight: .semibold)
     /// The desktop orb's surfaces, set tighter: a 13 pt title, 12 pt prose and input, 11 pt controls.
     static let orbTitle = Font.system(size: 13, weight: .semibold)
     static let orbBody = Font.system(size: 12)

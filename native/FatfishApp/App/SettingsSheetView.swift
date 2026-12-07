@@ -272,7 +272,7 @@ struct DraggableAppChip: View {
                 .font(.compactControl)
                 .foregroundStyle(palette.ink2.color)
             Image(systemName: "line.3.horizontal")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.badge)
                 .foregroundStyle(palette.ink3.color)
         }
         .padding(.leading, 6)

@@ -21,7 +21,7 @@ case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) bins="fatfish fatfish-walker" ;;
   Darwin/arm64)
     echo "repro-release: macOS arm64 is not checked here (Linux x86_64 only)." >&2
-    echo "repro-release: refusing rather than claiming a match. See CONTRIBUTING.md." >&2
+    echo "repro-release: refusing rather than claiming a match." >&2
     exit 2
     ;;
   *)
@@ -132,7 +132,7 @@ end_ts="$(date +%s)"
 echo "repro-release: elapsed $((end_ts - start_ts))s"
 
 if [ "$fail" -ne 0 ]; then
-  echo "repro-release: binaries differ. See CONTRIBUTING.md." >&2
+  echo "repro-release: binaries differ." >&2
   exit 1
 fi
 echo "repro-release: ok"

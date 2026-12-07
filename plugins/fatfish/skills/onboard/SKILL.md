@@ -85,7 +85,7 @@ Use when the person explicitly asks for an interactive back-and-forth (`--mode i
    ```
 2. Post concise questions via `say` (or over the local `0600` UDS turn bridge):
    ```sh
-   fatfish onboard say --slug <slug> --role agent "Should we preserve the legacy format-2 read path?"
+   fatfish onboard say --slug <slug> --role agent "Should we pause automatic window capture while a screen share is active?"
    ```
 3. Once the person confirms you have the full picture, run `stop`, inspect any cited frames, write the draft Task Brief v1 with `brief`, preview with `finish`, and ask the person to confirm.
 

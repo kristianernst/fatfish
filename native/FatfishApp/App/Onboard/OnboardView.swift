@@ -586,7 +586,7 @@ private struct EvidenceThumbnail: View {
     private func badge(_ symbol: String) -> some View {
         let palette = AppPalette.of(scheme)
         return Image(systemName: symbol)
-            .font(.system(size: 9, weight: .semibold))
+            .font(.badge)
             .foregroundStyle(palette.ink.color)
             .frame(width: 20, height: 20)
             .background(palette.elevated.color.opacity(0.92), in: .circle)

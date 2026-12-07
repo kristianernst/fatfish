@@ -18,4 +18,4 @@ Include reproduction steps, affected versions or commits, and impact. Reports re
 - **Encrypted at rest:** the journal uses SQLCipher 4.19.0 keyed by an owner-only (`0600`) key file in a `0700` directory.
 - **Default-deny:** every capture source starts off and refuses ingest until explicitly enabled.
 
-For the full key-file guarantees, backup notes, and explicit non-goals (malware running as your user, root access, unencrypted disks), see [Key file and threat model](docs/scope.md#key-file-and-threat-model).
+This protects the journal against other local users on a shared machine; it does not protect against malware running as your user, root access, or an unencrypted stolen disk (enable FileVault / LUKS).

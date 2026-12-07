@@ -120,7 +120,7 @@ pub(super) fn pack(
 
 /// Drops superseded note revisions within the same `(locator, base)` group:
 /// only fires when `<base>` (`rev == 1`) is also present alongside `<base>-<n>` (`n >= 2`),
-/// so numbered series like `fat-5`/`fat-26`, `pr-2`/`pr-10`, `2026-12-12`/`2026-12-15`,
+/// so numbered series like `task-5`/`task-26`, `pr-2`/`pr-10`, `2026-12-12`/`2026-12-15`,
 /// and cross-repository notes are never falsely dropped.
 fn drop_superseded_notes<'a>(items: &'a [Item<'a>]) -> Vec<&'a Item<'a>> {
     let mut groups: HashMap<(Option<&'a str>, &'a str), (bool, u32)> = HashMap::new();
@@ -1056,18 +1056,18 @@ mod tests {
             },
             Item {
                 feeder: Feeder::Note,
-                reference: Some("fat-5"),
+                reference: Some("task-5"),
                 locator: Some("fatfish"),
                 id: "00000005",
-                text: "Ticket fat-5 stays because there is no base fat note.",
+                text: "Issue task-5 stays because there is no base task note.",
                 has_image: false,
             },
             Item {
                 feeder: Feeder::Note,
-                reference: Some("fat-26"),
+                reference: Some("task-26"),
                 locator: Some("fatfish"),
                 id: "00000006",
-                text: "Ticket fat-26 stays alongside fat-5.",
+                text: "Issue task-26 stays alongside task-5.",
                 has_image: false,
             },
             Item {
@@ -1092,8 +1092,8 @@ mod tests {
         assert!(!out.contains("[note auth-clock-2]"), "{out}");
         assert!(out.contains("[note auth-clock-3]"), "{out}");
         assert!(out.contains("[note auth-clock-4]"), "{out}");
-        assert!(out.contains("[note fat-5]"), "{out}");
-        assert!(out.contains("[note fat-26]"), "{out}");
+        assert!(out.contains("[note task-5]"), "{out}");
+        assert!(out.contains("[note task-26]"), "{out}");
         assert!(out.contains("[note 2026-12-12]"), "{out}");
         assert!(out.contains("[note 2026-12-15]"), "{out}");
     }
