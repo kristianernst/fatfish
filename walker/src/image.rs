@@ -325,7 +325,15 @@ pub fn looks_secret(text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
-    if text.contains("-----BEGIN ") && text.contains(" PRIVATE KEY-----") {
+    let bytes = text.as_bytes();
+    if text.match_indices("-----BEGIN ").any(|(pos, _)| {
+        let from = pos + "-----BEGIN ".len();
+        let len = bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_uppercase() || **b == b' ')
+            .count();
+        text[from..from + len].contains("PRIVATE KEY")
+    }) {
         return true;
     }
     for prefix in [
@@ -340,12 +348,12 @@ pub fn looks_secret(text: &str) -> bool {
         "xoxp-",
         "xoxa-",
         "xoxr-",
+        "xoxs-",
     ] {
         if text.contains(prefix) {
             return true;
         }
     }
-    let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if let Some(rest) = text.get(i..) {
@@ -394,9 +402,18 @@ pub fn looks_secret(text: &str) -> bool {
             .trim_start()
             .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':' || c == '|' || c == ' ');
         if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            if rhs.starts_with('=') {
+                continue;
+            }
             let key = lhs.trim().trim_start_matches("export ").trim();
             let val = rhs.trim().trim_matches(|c| c == '"' || c == '\'');
-            if val.len() >= 8
+            let looks_like_code = val.contains('$')
+                || val.contains('(')
+                || val.contains('[')
+                || val.contains("::")
+                || val.contains(char::is_whitespace);
+            if !looks_like_code
+                && val.len() >= 8
                 && !key.is_empty()
                 && key
                     .bytes()
@@ -421,8 +438,9 @@ pub fn looks_secret(text: &str) -> bool {
 
 /// Projects AT-SPI screen-space password rectangles into X11 window-buffer pixels using
 /// the AT-SPI `Frame` screen geometry (`frame_rect`) and X11 window geometry (`origin_x/y`,
-/// `win_w/h`). Handles HiDPI scale cleanly (`floor`/`ceil` in `f64`/`i64`) and fails closed
-/// if the window moved or aspect/scale does not match.
+/// `win_w/h`). Separates additive CSD/SSD border margins from multiplicative HiDPI scale
+/// so password masks stay pixel-accurate on GTK4 CSD shadows, SSD titlebars, and HiDPI,
+/// and fails closed if the window moved or geometry does not reconcile.
 pub fn project_screen_masks(
     frame_rect: Option<MaskRect>,
     win_origin_x: i32,
@@ -442,35 +460,80 @@ pub fn project_screen_masks(
     if frame.width <= 0 || frame.height <= 0 {
         return Err("non-positive AT-SPI frame extents".into());
     }
-    let sx = f64::from(win_w) / f64::from(frame.width);
-    let sy = f64::from(win_h) / f64::from(frame.height);
-    if !sx.is_finite()
-        || !sy.is_finite()
-        || !(0.5..=4.0).contains(&sx)
-        || !(0.5..=4.0).contains(&sy)
-        || (sx - sy).abs() > 0.20
-    {
-        return Err(format!("AT-SPI frame scale mismatch ({sx:.2}x, {sy:.2}x)"));
+
+    let win_x = f64::from(win_origin_x);
+    let win_y = f64::from(win_origin_y);
+    let win_wf = f64::from(win_w);
+    let win_hf = f64::from(win_h);
+    let frame_x = f64::from(frame.x);
+    let frame_y = f64::from(frame.y);
+    let frame_w = f64::from(frame.width);
+    let frame_h = f64::from(frame.height);
+
+    // 1. Check integer scale factors (1x, 2x, 3x, 4x) with additive CSD/SSD decoration
+    //    margins. Simultaneous 4-edge enclosure distinguishes genuine CSD (X11 surface
+    //    encloses AT-SPI frame) or SSD (AT-SPI frame encloses X11 client window) from
+    //    translation drift, which fails closed.
+    let mut matched_scale: Option<(f64, f64)> = None;
+    for s in [1.0_f64, 2.0, 3.0, 4.0] {
+        let fx = frame_x * s;
+        let fy = frame_y * s;
+        let fw = frame_w * s;
+        let fh = frame_h * s;
+        let left_dx = fx - win_x;
+        let right_dx = (win_x + win_wf) - (fx + fw);
+        let top_dy = fy - win_y;
+        let bottom_dy = (win_y + win_hf) - (fy + fh);
+        let tol = 4.0 * s;
+        let win_encloses_frame =
+            left_dx >= -tol && right_dx >= -tol && top_dy >= -tol && bottom_dy >= -tol;
+        let frame_encloses_win =
+            left_dx <= tol && right_dx <= tol && top_dy <= tol && bottom_dy <= tol;
+        if (win_encloses_frame || frame_encloses_win)
+            && (left_dx - right_dx).abs() <= 8.0 * s
+            && left_dx.abs() <= 64.0 * s
+            && top_dy.abs() <= 96.0 * s
+            && bottom_dy.abs() <= 96.0 * s
+            && (win_wf - fw).abs() <= 128.0 * s
+            && (win_hf - fh).abs() <= 128.0 * s
+        {
+            matched_scale = Some((s, s));
+            break;
+        }
     }
-    let dx_unscaled = (f64::from(frame.x) - f64::from(win_origin_x)).abs();
-    let dy_unscaled = (f64::from(frame.y) - f64::from(win_origin_y)).abs();
-    let dx_scaled = (f64::from(frame.x) * sx - f64::from(win_origin_x)).abs();
-    let dy_scaled = (f64::from(frame.y) * sy - f64::from(win_origin_y)).abs();
-    let origin_ok = (dx_unscaled <= 160.0 && dy_unscaled <= 160.0)
-        || (dx_scaled <= 160.0 && dy_scaled <= 160.0);
-    if !origin_ok {
-        return Err("AT-SPI frame origin drifted from X11 window geometry".into());
-    }
+
+    // 2. Otherwise allow fractional HiDPI scale (e.g. 1.25x, 1.5x) only when AT-SPI frame
+    //    and X11 drawable match tightly in both aspect ratio and scaled origin.
+    let (sx, sy) = if let Some(scale) = matched_scale {
+        scale
+    } else {
+        let sx = win_wf / frame_w;
+        let sy = win_hf / frame_h;
+        if sx.is_finite()
+            && sy.is_finite()
+            && (0.5..=4.0).contains(&sx)
+            && (0.5..=4.0).contains(&sy)
+            && (sx - sy).abs() <= 0.05
+            && (frame_x * sx - win_x).abs() <= 4.0
+            && (frame_y * sy - win_y).abs() <= 4.0
+        {
+            (sx, sy)
+        } else {
+            return Err(format!(
+                "AT-SPI frame/X11 geometry mismatch (ratio {sx:.2}x, {sy:.2}x)"
+            ));
+        }
+    };
 
     let mut out = Vec::with_capacity(screen_rects.len());
     for r in screen_rects {
         if r.width <= 0 || r.height <= 0 {
             return Err("non-positive password rect".into());
         }
-        let rel_x0 = (i64::from(r.x) - i64::from(frame.x)) as f64 * sx;
-        let rel_y0 = (i64::from(r.y) - i64::from(frame.y)) as f64 * sy;
-        let rel_x1 = (i64::from(r.x) + i64::from(r.width) - i64::from(frame.x)) as f64 * sx;
-        let rel_y1 = (i64::from(r.y) + i64::from(r.height) - i64::from(frame.y)) as f64 * sy;
+        let rel_x0 = f64::from(r.x) * sx - win_x;
+        let rel_y0 = f64::from(r.y) * sy - win_y;
+        let rel_x1 = (i64::from(r.x) + i64::from(r.width)) as f64 * sx - win_x;
+        let rel_y1 = (i64::from(r.y) + i64::from(r.height)) as f64 * sy - win_y;
         let x0 = rel_x0
             .floor()
             .clamp(i64::from(i32::MIN) as f64, i64::from(i32::MAX) as f64) as i32;
@@ -1418,9 +1481,77 @@ mod tests {
         );
         assert!(project_screen_masks(Some(frame), 700, 700, 800, 600, &pw).is_err());
 
+        // GTK4 CSD shadow around 1x Frame: projects relative to X11 drawable origin (not scaled).
+        let csd_frame = MaskRect {
+            x: 200,
+            y: 200,
+            width: 500,
+            height: 400,
+        };
+        let csd_pw = [MaskRect {
+            x: 220,
+            y: 220,
+            width: 200,
+            height: 28,
+        }];
+        let csd_proj = project_screen_masks(Some(csd_frame), 180, 184, 540, 440, &csd_pw).unwrap();
+        assert_eq!(
+            csd_proj,
+            vec![MaskRect {
+                x: 40,
+                y: 36,
+                width: 200,
+                height: 28
+            }]
+        );
+
+        // X11 SSD titlebar included in AT-SPI Frame: projects relative to X11 client origin.
+        let ssd_frame = MaskRect {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 632,
+        };
+        let ssd_pw = [MaskRect {
+            x: 120,
+            y: 140,
+            width: 200,
+            height: 24,
+        }];
+        let ssd_proj = project_screen_masks(Some(ssd_frame), 100, 132, 800, 600, &ssd_pw).unwrap();
+        assert_eq!(
+            ssd_proj,
+            vec![MaskRect {
+                x: 20,
+                y: 8,
+                width: 200,
+                height: 24
+            }]
+        );
+
+        // 1.5x fractional HiDPI exact frame match.
+        let frac_proj = project_screen_masks(Some(frame), 150, 75, 600, 450, &pw).unwrap();
+        assert_eq!(
+            frac_proj,
+            vec![MaskRect {
+                x: 30,
+                y: 45,
+                width: 150,
+                height: 36
+            }]
+        );
+
+        // Translation drift without resize fails closed (violates 4-edge enclosure).
+        assert!(project_screen_masks(Some(frame), 130, 50, 400, 300, &pw).is_err());
+        assert!(project_screen_masks(Some(frame), 100, 80, 400, 300, &pw).is_err());
+
         assert!(looks_secret("AKIAIOSFODNN7EXAMPLE"));
         assert!(looks_secret("sk-proj1234567890abcdefghij"));
+        assert!(looks_secret("xoxs-1234567890-abcdef"));
+        assert!(looks_secret("-----BEGIN PGP PRIVATE KEY BLOCK-----"));
         assert!(looks_secret("12 | API_KEY=supersecretvalue123"));
+        assert!(!looks_secret("MAX_TOKENS == 4096 // note"));
+        assert!(!looks_secret("API_KEY = os.environ[\"API_KEY\"]"));
         assert!(!looks_secret("Release notes for checkout"));
 
         let (big_w, big_h) = (2000u32, 1000u32);

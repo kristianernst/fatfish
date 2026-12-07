@@ -76,12 +76,33 @@ impl Journal {
         filter: &Filter,
         limit: usize,
     ) -> Result<Vec<Record>, String> {
+        self.recent_with_limit(workspace, filter, read_limit(limit)?)
+    }
+
+    pub(crate) fn recent_for_moments(
+        &self,
+        workspace: &WorkspaceId,
+        filter: &Filter,
+        limit: usize,
+    ) -> Result<Vec<Record>, String> {
+        if !(1..=400).contains(&limit) {
+            return Err("inspector_limit_invalid".into());
+        }
+        self.recent_with_limit(workspace, filter, limit as i64)
+    }
+
+    fn recent_with_limit(
+        &self,
+        workspace: &WorkspaceId,
+        filter: &Filter,
+        limit: i64,
+    ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
         let rows = Zeroizing::new(self.db.query(
             self.recent_sql((!since.is_empty()).then_some(since.as_str()))?,
             &[
                 Param::Text(workspace.as_str()),
-                Param::Integer(read_limit(limit)?),
+                Param::Integer(limit),
                 Param::Text(&canonical(&self.now())?),
                 Param::Text(&since),
                 Param::Text(&feeders),

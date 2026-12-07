@@ -473,6 +473,10 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
     }
     let ((title, description), ifaces) =
         zip(zip(node.name(), node.description()), node.get_interfaces()).await;
+    let check_text_fail_closed = with_image && matches!(role, Role::Text | Role::Entry);
+    if check_text_fail_closed && ifaces.is_err() {
+        return Some(Read::Failed);
+    }
     let mut title = title.unwrap_or_default();
     let mut description = description.unwrap_or_default();
     let ifaces = ifaces.ok();
@@ -480,15 +484,9 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
     let mut hidden_text_entry = false;
     let text = async {
         if mapped.read_text && has(Interface::Text) {
-            text_of(
-                conn,
-                &job.dest,
-                &job.path,
-                with_image && matches!(role, Role::Text | Role::Entry),
-            )
-            .await
+            text_of(conn, &job.dest, &job.path, check_text_fail_closed).await
         } else {
-            (String::new(), false)
+            (String::new(), false, false)
         }
     };
     let link = async {
@@ -500,7 +498,10 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
             String::new()
         }
     };
-    let ((mut value, hidden), mut url) = zip(text, link).await;
+    let ((mut value, hidden, text_failed), mut url) = zip(text, link).await;
+    if text_failed {
+        return Some(Read::Failed);
+    }
     if hidden {
         hidden_text_entry = true;
     }
@@ -570,23 +571,31 @@ fn blank(depth: usize, role: &'static str, subrole: &'static str) -> Node {
     }
 }
 
-async fn text_of(conn: &Connection, dest: &str, path: &str, detect_hidden: bool) -> (String, bool) {
+async fn text_of(
+    conn: &Connection,
+    dest: &str,
+    path: &str,
+    detect_hidden: bool,
+) -> (String, bool, bool) {
     let Ok(text) = text_proxy(conn, dest, path).await else {
-        return (String::new(), false);
+        return (String::new(), false, detect_hidden);
     };
     // End offset -1 is the end of the string. A positive end offset reads a
     // hidden entry; -1 does not, so password text stays on the other side.
-    let value = text
-        .get_text(0, -1)
-        .await
-        .map(|value| last_chars(&value, MAX_CHARS as usize).to_string())
-        .unwrap_or_default();
+    let value = match text.get_text(0, -1).await {
+        Ok(value) => last_chars(&value, MAX_CHARS as usize).to_string(),
+        Err(_) if detect_hidden => return (String::new(), false, true),
+        Err(_) => String::new(),
+    };
     let hidden = if detect_hidden && value.is_empty() {
-        text.character_count().await.unwrap_or(0) > 0
+        match text.character_count().await {
+            Ok(count) => count > 0,
+            Err(_) => return (String::new(), false, true),
+        }
     } else {
         false
     };
-    (value, hidden)
+    (value, hidden, false)
 }
 
 async fn text_proxy<'a>(

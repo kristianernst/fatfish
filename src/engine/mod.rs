@@ -644,9 +644,14 @@ pub trait Reads {
         now: OffsetDateTime,
         offset: &dyn Fn(i64) -> time::UtcOffset,
     ) -> Result<Vec<Moment>, Error> {
+        if !(1..=100).contains(&query.limit) {
+            return Err(Error::of("usage"));
+        }
         let filter = filter(self.journal(), query)?;
-        let fetch_limit = query.limit.saturating_mul(8).clamp(80, 500);
-        let records = self.journal().recent(&agents(), &filter, fetch_limit)?;
+        let fetch_limit = query.limit.saturating_mul(8).clamp(80, 400);
+        let records = self
+            .journal()
+            .recent_for_moments(&agents(), &filter, fetch_limit)?;
         let mut pairs = Vec::with_capacity(records.len());
         for record in &records {
             let has_image = record.image_availability == "retained";

@@ -96,19 +96,24 @@ fn linux() -> Result<i32, String> {
         wait_for_chord()?;
     }
     let addr = rules::session_bus_address()?;
-    let (focused, walked) = if is_wayland {
+    let (focused, pre_geom, walked) = if is_wayland {
         let (focused, walked) = zbus::block_on(active(&addr, with_image))?;
         if is_fatfish(&focused.class, &focused.instance) {
             return Err("The focused window is fatfish.".into());
         }
-        (focused, walked)
+        (focused, None, walked)
     } else {
         let focused = focus()?;
         if is_fatfish(&focused.class, &focused.instance) {
             return Err("The focused window is fatfish.".into());
         }
+        let pre_geom = if with_image {
+            x11::window_geometry(focused.xid).ok()
+        } else {
+            None
+        };
         let walked = zbus::block_on(tree(&addr, &focused, with_image))?;
-        (focused, walked)
+        (focused, pre_geom, walked)
     };
     stall();
     let exists = |id: &str| rules::desktop_file(id).is_some();
@@ -141,7 +146,8 @@ fn linux() -> Result<i32, String> {
             .unwrap_or("");
         let excluded = rules::is_excluded_window(&bundle, &app, node_title)
             || rules::is_excluded_window(&bundle, &app, &focused.title)
-            || rules::is_excluded_window(&focused.class, &focused.instance, &focused.title);
+            || rules::is_excluded_window(&focused.class, &focused.instance, &focused.title)
+            || rules::is_excluded_window(&focused.instance, &focused.class, &focused.title);
         let raw_secret = fatfish_walker::image::looks_secret(&focused.title)
             || fatfish_walker::image::looks_secret(&app)
             || walked.nodes.iter().any(|n| {
@@ -194,7 +200,13 @@ fn linux() -> Result<i32, String> {
                 None,
             )
         } else {
-            capture_x11_image(focused.xid, walked.frame_rect, &walked.password_rects, ax)
+            capture_x11_image(
+                focused.xid,
+                pre_geom,
+                walked.frame_rect,
+                &walked.password_rects,
+                ax,
+            )
         }
     } else {
         (None, None)
@@ -216,6 +228,7 @@ fn linux() -> Result<i32, String> {
 #[cfg(target_os = "linux")]
 fn capture_x11_image(
     xid: u32,
+    pre_geom: Option<x11::WindowGeometry>,
     frame_rect: Option<MaskRect>,
     password_rects: &[MaskRect],
     ax: String,
@@ -229,6 +242,21 @@ fn capture_x11_image(
             None,
         );
     };
+    let post_geom = x11::WindowGeometry {
+        origin_x: shot.origin_x,
+        origin_y: shot.origin_y,
+        width: shot.width,
+        height: shot.height,
+    };
+    if pre_geom != Some(post_geom) {
+        return (
+            Some(ModalityStatus {
+                ax,
+                image: "redacted_failed".into(),
+            }),
+            None,
+        );
+    }
     let Ok(rel_rects) = fatfish_walker::image::project_screen_masks(
         frame_rect,
         shot.origin_x,

@@ -3670,6 +3670,14 @@ fn recent_moments_human_and_json_contract() {
     assert_eq!(mj2.code, 0, "{mj2:?}");
     assert_eq!(mj1.out, mj2.out);
 
+    // Higher valid limits (13..=50) over-fetch via recent_for_moments without hitting read_limit(100).
+    for lim in ["25", "50"] {
+        let high = run_utc(&["recent", "--moments", "--json", "--limit", lim], true);
+        assert_eq!(high.code, 0, "limit={lim}: {high:?}");
+        let parsed: Value = serde_json::from_str(high.out.trim()).unwrap();
+        assert_eq!(parsed["moments"].as_array().unwrap().len(), 4);
+    }
+
     // Human TTY output: calm day headers, real timestamps, no feeder jargon or counts.
     let tty = run_utc(&["recent", "--moments"], true);
     assert_eq!(tty.code, 0, "{tty:?}");

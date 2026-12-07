@@ -18,12 +18,48 @@ pub struct Focus {
     pub kde: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowGeometry {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 pub struct CapturedWindowImage {
     pub rgba: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub origin_x: i32,
     pub origin_y: i32,
+}
+
+/// Snapshot an X11 window's root-relative origin and size without reading pixels.
+pub fn window_geometry(xid: Window) -> Result<WindowGeometry, String> {
+    if xid == 0 {
+        return Err("No focused window for geometry check.".into());
+    }
+    let (conn, screen_idx) = display_screen()?;
+    let root = conn.setup().roots[screen_idx].root;
+    if conn.setup().roots.iter().any(|s| s.root == xid) {
+        return Err("Refusing root window geometry check.".into());
+    }
+    let geom = conn
+        .get_geometry(xid)
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?;
+    let origin = conn
+        .translate_coordinates(xid, root, 0, 0)
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?;
+    Ok(WindowGeometry {
+        origin_x: i32::from(origin.dst_x),
+        origin_y: i32::from(origin.dst_y),
+        width: u32::from(geom.width),
+        height: u32::from(geom.height),
+    })
 }
 
 pub fn is_fatfish(class: &str, instance: &str) -> bool {
