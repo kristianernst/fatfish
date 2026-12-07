@@ -1,5 +1,5 @@
 #!/bin/sh
-# Offline-ish harness for scripts/unshare-smoke.sh (BRA-220c).
+# Offline-ish harness for scripts/unshare-smoke.sh.
 # Checks: parse (sh -n / dash -n), exact loopback connect lines, non-Linux
 # skip, missing-unshare fail-closed, user-namespace probe, strace-missing
 # warning, and on real Linux runs the smoke once.

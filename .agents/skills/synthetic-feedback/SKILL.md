@@ -1,15 +1,15 @@
 ---
 name: synthetic-feedback
-description: Run fatfish's synthetic Rust and Swift verification loop, including expected storage denials and checksum checks. Use when validating changes; this does not validate real-work capture.
+description: Run fatfish's synthetic Rust, CLI smoke, and macOS Swift verification loop. Use when validating changes; this does not validate real-work capture.
 ---
 
 # fatfish synthetic feedback
 
-Run from the repository root. Keep `sh scripts/check.sh` exit 0 as the merge gate.
+Run from the repository root. Keep `sh scripts/check.sh` exiting `0` as the merge gate.
 
 ## Toolchain pin
 
-Use the pin in `rust-toolchain.toml` (`1.91.1`, including `rustfmt` and `clippy`):
+Use the pin in `rust-toolchain.toml` (`1.91.1`, with `rustfmt` and `clippy`):
 
 ```sh
 rustup toolchain install 1.91.1 --profile minimal --component rustfmt --component clippy
@@ -17,30 +17,35 @@ rustup toolchain install 1.91.1 --profile minimal --component rustfmt --componen
 
 Use `--locked` throughout. Do not change dependency versions or `Cargo.lock` to make setup pass.
 
-## Run the loop
+## Run the gate
 
 ```sh
 git rev-parse HEAD
 sh scripts/check.sh
-shasum -a 256 -c SHA256SUMS.txt
 ```
 
-Require exit 0 from both. `check.sh` runs the no-network guard, OpenSSL LTS check, install/supply-chain/repro/eval script tests, `cargo fmt`, `cargo clippy` (warnings denied), workspace tests, synthetic fixtures, `search-eval`, and on macOS the `fatfish.app` build + Swift test suite. Never regenerate `SHA256SUMS.txt` as a workaround for a checksum failure.
+`check.sh` runs the no-network source guard, OpenSSL 3.5 LTS pin check, install/supply-chain/repro/eval script tests, `cargo fmt`, `cargo clippy` (warnings denied), workspace tests, golden ingest fixture checksums (`tests/fixtures/golden/SHA256SUMS`), lexical `search-eval`, the macOS app build + Swift test suite (on Darwin), Linux `unshare -rn` smoke, and `scripts/ort-no-network.sh` (when model + runtime files are present).
 
-On Linux, exercise the owner/journal/policy surfaces with the fake adapter via `sh scripts/linux-fake-lane.sh`. Require `run_class=fake_acquisition`, `live_ax=false`, `capture_enabled=false`.
+On Linux, add `FATFISH_LINUX_PROOF=1 sh scripts/check.sh` to run the synthetic X11/Wayland AT-SPI capture proof in a private `Xvfb` + `unshare -rn` namespace.
 
-## Check expected storage denial
+## CLI smoke in a throwaway home
 
-Run separately so the nonzero exit code is visible:
+Exercise the full CLI lifecycle (`init`, `source enable notes`, `ingest`, `recent`, `search`, `status`, `context`, `forget --dry-run`, `forget`) without touching your real home directory:
 
 ```sh
-dir=$(mktemp -u "${TMPDIR:-/tmp}/fatfish-denial-XXXXXX")
-cargo run --locked -- sqlcipher-exercise "$dir"
-cargo run --locked -- sqlcipher-exercise "$dir"; rm -rf "$dir"
+cargo build --locked --bin fatfish
+sh scripts/smoke.sh target/debug/fatfish
 ```
 
-The first run must exit 0 with `wrong_key: SQLITE_NOTADB`, `missing_key: SQLITE_NOTADB`, and `database_unchanged_by_wrong_key: true`. The second run must exit 2 with `status: BLOCKED`, `reason: fixture_directory_must_be_new`, and `capture_enabled: false`.
+`smoke.sh` isolates `HOME`, `FATFISH_HOME`, and `XDG_RUNTIME_DIR` inside a temporary directory and asserts that your real `~/.config/fatfish` and `~/.local/share/fatfish` directories are untouched.
 
 ## macOS app snapshots
 
-`scripts/build-app.sh` requires Xcode and XcodeGen (`brew install xcodegen`). Running `fatfish.app/Contents/MacOS/fatfish --synthetic --snapshot-dir DIR` writes every UI surface as a 2x PNG over synthetic data and exits without reading any real journal or prompting for permissions.
+`scripts/build-app.sh` requires Xcode and XcodeGen (`brew install xcodegen`). Running:
+
+```sh
+sh scripts/build-app.sh
+target/native/fatfish.app/Contents/MacOS/fatfish --synthetic --snapshot-dir /tmp/fatfish-snapshots
+```
+
+writes every UI surface as a 2x PNG over synthetic data and exits cleanly without reading any real journal or prompting for permissions.

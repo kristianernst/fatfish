@@ -1,14 +1,13 @@
 #!/bin/sh
-# Supply-chain check: the no-network source guard (scripts/no-network.sh,
-# BRA-220), then cargo-deny (deny.toml: advisories, bans incl. the network
-# crate bans, licenses, sources), then cargo-audit (RustSec) when installed.
-# BRA-209 / BRA-210.
+# Supply-chain check: the no-network source guard (scripts/no-network.sh),
+# then cargo-deny (deny.toml: advisories, bans incl. the network crate bans,
+# licenses, sources), then cargo-audit (RustSec) when installed.
 #
 # Not part of check.sh: it fetches the RustSec advisory DB (network) and
 # needs cargo-deny (and cargo-audit when installed). No workflow runs it.
 # scripts/test-supply-chain.sh tests the tool lookup offline; check.sh runs that.
 #
-# Install (versions used for the BRA-209 audit):
+# Install:
 #   cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2
 # or into a separate root, then point FATFISH_CARGO_TOOLS at its bin/:
 #   cargo install --locked --root /path/tools cargo-deny@0.20.2 cargo-audit@0.22.2
@@ -38,7 +37,7 @@ cd "$(dirname "$0")/.."
 
 # Offline and cheap, so it runs first; needs rg. Fails before any cargo-deny.
 sh scripts/no-network.sh
-# BRA-211: openssl-src on OpenSSL 3.5 LTS (offline lock check).
+# Ensure openssl-src stays on OpenSSL 3.5 LTS (offline lock check).
 sh scripts/check-openssl-lts.sh
 
 # rustup's cargo must win over an older distro cargo (see CONTRIBUTING).

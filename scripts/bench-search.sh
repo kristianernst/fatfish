@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 unset FATFISH_HOME
 export PATH="${HOME}/.cargo/bin:${PATH}"
 set +e
-cargo run --release --locked --quiet --bin bench-search
+cargo run --release --locked --quiet --example bench-search
 status=$?
 set -e
 if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then

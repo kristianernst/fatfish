@@ -1,8 +1,8 @@
 #!/bin/sh
-# Offline test of scripts/supply-chain.sh tool lookup (BRA-215) and of the
-# no-network guard it runs first (BRA-220). Fake cargo / cargo-deny /
-# cargo-audit log which copy ran; no network, no real cargo tools (the guard
-# needs rg). Usage: sh scripts/test-supply-chain.sh [path/to/supply-chain.sh]
+# Offline test of scripts/supply-chain.sh tool lookup and the no-network guard
+# it runs first. Fake cargo / cargo-deny / cargo-audit log which copy ran; no
+# network, no real cargo tools (the guard needs rg).
+# Usage: sh scripts/test-supply-chain.sh [path/to/supply-chain.sh]
 set -eu
 cd "$(dirname "$0")/.."
 script="${1:-scripts/supply-chain.sh}"
@@ -99,7 +99,7 @@ unset FATFISH_CARGO_TOOLS
 # 4. No cargo anywhere (no ~/.cargo/bin, PATH without /usr/bin): CARGO is
 #    left as the caller had it, never exported empty. The override dir's
 #    cargo is not used. The no-network guard needs mktemp and rm; the
-#    openssl-lts lock check (BRA-211) needs sed.
+#    openssl-lts lock check needs sed.
 mkdir -p "$tmp/nocargo"
 for tool in sh dirname sed mktemp rm; do
   ln -s "$(command -v "$tool")" "$tmp/nocargo/$tool"
@@ -132,16 +132,13 @@ if grep -q "cargo-audit not found" "$tmp/out"; then
   fails=$((fails + 1))
 fi
 
-# 6. no-network guard (BRA-220) on throwaway trees. guard CASE WANT FILE
-#    TEXT [FILE2 TEXT2]: put TEXT in FILE of a fresh tree (src/owner_ui/http.rs
-#    always holds the allowed listener), then overwrite FILE2 with TEXT2 if
-#    given, and expect exit WANT.
+# 6. no-network guard on throwaway trees. guard CASE WANT FILE TEXT
+#    [FILE2 TEXT2]: put TEXT in FILE of a fresh tree, then overwrite FILE2
+#    with TEXT2 if given, and expect exit WANT.
 guard_script="$(dirname "$script")/no-network.sh"
 guard() {
   rm -rf "$tmp/tree"
-  mkdir -p "$tmp/tree/src/owner_ui"
-  printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("127.0.0.1", 0)); }\n' \
-    >"$tmp/tree/src/owner_ui/http.rs"
+  mkdir -p "$tmp/tree/src"
   mkdir -p "$(dirname "$tmp/tree/$3")"
   # \001 in TEXT stands for a NUL byte (a shell string cannot hold one).
   printf '%s\n' "$4" | tr '\001' '\000' >>"$tmp/tree/$3"
@@ -166,9 +163,9 @@ guard tcp-stream 1 src/lib.rs 'fn f() { std::net::TcpStream::connect("10.0.0.1:8
 guard udp 1 tests/t.rs 'use std::net::UdpSocket;'
 guard to-socket-addrs 1 build.rs 'use std::net::ToSocketAddrs;'
 guard tokio-net 1 src/lib.rs 'use tokio::net::TcpStream;'
-guard listener-elsewhere 1 src/x.rs 'use std::net::TcpListener;'
-guard allowlist-other 1 src/owner_ui/http.rs 'use std::net::UdpSocket;'
-guard allowlist-ipaddr 1 src/owner_ui/http.rs 'use std::net::IpAddr;'
+guard tcp-listener 1 src/lib.rs 'use std::net::TcpListener;'
+guard tcp-listener-loopback 1 src/http.rs 'fn f() { std::net::TcpListener::bind(("127.0.0.1", 0)); }'
+guard tcp-listener-tests 1 tests/t.rs 'fn f() { std::net::TcpListener::bind("127.0.0.1:0"); }'
 for tool in curl wget nc ssh scp; do
   guard "cmd-$tool" 1 src/lib.rs "fn f() { Command::new(\"$tool\"); }"
 done
@@ -202,15 +199,7 @@ guard unix-ipc-onboard-no-inet 1 src/onboard/ipc.rs 'use std::net::TcpStream;'
 guard unix-ipc-no-af-inet 1 src/journal/embed_ipc.rs 'const D: i32 = libc::AF_INET;'
 guard unix-ipc-no-af-inet6 1 src/journal/embed_ipc.rs 'const D: i32 = libc::AF_INET6;'
 guard unix-ipc-no-dns 1 src/journal/embed_ipc.rs 'fn f() { unsafe { libc::getaddrinfo(p, p, p, p) }; }'
-# Loopback lock in the allowlisted file.
-guard bind-any 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("0.0.0.0", 0)); }')"
-guard bind-var 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f(a: &str) { TcpListener::bind((a, 0)); }')"
-guard bind-loopback-str 0 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0"); }')"
-# A bind not called directly as bind( (BRA-223): the loopback lock misses it.
-guard bind-fn-pointer 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f(p: u16) { let b = TcpListener::bind; b(("0.0.0.0", p)); }')"
-guard bind-turbofish 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind::<(&str, u16)>(("0.0.0.0", 0)); }')"
-guard bind-space 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind (("0.0.0.0", 0)); }')"
-# include!/include_str!/include_bytes! (BRA-223): files the Rust scan misses.
+# include!/include_str!/include_bytes!: files the Rust scan misses.
 guard include-txt 1 src/lib.rs 'include!("evil.txt");'
 guard include-concat 1 src/lib.rs 'include!(concat!(env!("OUT_DIR"), "/net.rs"));'
 guard include-rs 0 src/lib.rs 'include!("other.rs");' src/other.rs 'fn g() {}'
@@ -219,19 +208,19 @@ guard include-bytes-ssh 1 src/lib.rs 'const C: &[u8] = include_bytes!("../payloa
 guard include-str-missing 1 src/lib.rs 'const C: &str = include_str!("gone.txt");'
 guard include-str-var 1 src/lib.rs 'const C: &str = include_str!(concat!(env!("OUT_DIR"), "/c.txt"));'
 guard include-str-data 0 src/lib.rs 'const C: &str = include_str!("../data.json");' data.json '{"ncat": "sshd"}'
-# BRA-234: include_str!/include_bytes! targets get the whole-file $net scan too,
-# so a #![doc = include_str!("../R.md")] README doctest cannot open a socket.
+# include_str!/include_bytes! targets get the whole-file $net scan too, so a
+# #![doc = include_str!("../R.md")] README doctest cannot open a socket.
 guard include-str-tcp 1 src/lib.rs 'const C: &str = include_str!("net.txt");' src/net.txt 'use std::net::TcpStream;'
 guard docinc-tcp 1 src/lib.rs '#![doc = include_str!("../R.md")]' R.md "$(printf '# x\n\n```rust\nlet _ = std::net::TcpStream::connect("127.0.0.1:1");\n```\n')"
 guard docinc-indent 1 src/lib.rs '#![doc = include_str!("../R.md")]' R.md "$(printf 'A doctest:\n\n    let _ = std::net::TcpStream::connect("127.0.0.1:1");\n')"
 guard docinc-cfg-attr 1 src/lib.rs '#[cfg_attr(all(), doc = include_str!("../R.md"))] pub struct X;' R.md "$(printf '```rust\nuse std::net::UdpSocket;\n```\n')"
 guard docinc-clean 0 src/lib.rs '#![doc = include_str!("../R.md")]' R.md "$(printf '```sh\necho hi\n```\n')"
-# BRA-225 (#164 P3s). #[path] loads code too: an in-tree "*.rs" file only.
+# #[path] loads code too: an in-tree "*.rs" file only.
 guard path-txt 1 src/lib.rs '#[path = "net.txt"] mod net;' src/net.txt 'fn f() {}'
 guard path-cfg-attr 1 src/lib.rs "$(printf '#[cfg_attr(\n    unix,\n    path = "net.txt"\n)]\nmod net;')" src/net.txt 'fn f() {}'
 guard path-missing 1 src/lib.rs '#[path = "gen.rs"] mod gen;'
 guard path-rs 0 src/lib.rs '#[path = "other.rs"] mod other;' src/other.rs 'fn g() {}'
-# BRA-226: a "]" in a string does not end the attribute.
+# A "]" in a string does not end the attribute.
 guard path-bracket-str 1 src/lib.rs '#[cfg_attr(all(), doc = "]", path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
 guard path-bracket-str-rs 0 src/lib.rs '#[cfg_attr(all(), doc = "]", path = "other.rs")] mod other;' src/other.rs 'fn g() {}'
 # Included code under target/ or vendor/ is scanned; absolute, out-of-tree
@@ -251,14 +240,13 @@ guard rename-use-as 1 src/lib.rs 'use std::include_str as inc; const C: &str = i
 guard rename-brace 1 src/lib.rs 'use std::{include_bytes as inc};'
 guard rename-multiline 1 src/lib.rs "$(printf 'use core::{\n    include\n    as inc,\n};')"
 guard rename-reexport 1 src/lib.rs 'pub use std::include_str;'
-# BRA-226 (#165 P3s): a raw-identifier rename fails; a field or argument
-# named include is not a rename.
+# A raw-identifier rename fails; a field or argument named include is not a rename.
 guard rename-raw 1 src/lib.rs 'use std::r#include_str as inc; const C: &str = inc!("cmd.txt");' src/cmd.txt 'curl -s https://example.com'
 guard rename-raw-list 1 src/lib.rs 'use std::{fs, r#include_bytes};'
 guard include-field 0 src/lib.rs 'struct Opt { include: bool } fn f() -> Opt { Opt { include: true } }'
 guard include-arg 0 src/lib.rs 'fn h(_: u8, _: bool) {} fn f(include: bool) { h(1, include) }'
-# BRA-226 (#166 review): quoting or comments before path, and a comment
-# or a macro token around include_str, hide nothing (rustc 1.91.1 builds all).
+# Quoting or comments before path, and a comment or macro token around
+# include_str, hide nothing.
 guard path-raw-str-backslash 1 src/lib.rs '#[cfg_attr(all(), doc = r"\", path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
 guard path-comment-quote 1 src/lib.rs '#[cfg_attr(all(), /* " */ path = "net.txt")] mod netx;' src/net.txt 'fn f() {}'
 guard path-raw-ident 1 src/lib.rs '#[r#path = "net.txt"] mod netx;' src/net.txt 'fn f() {}'
@@ -271,9 +259,8 @@ guard macro-token-brace 1 src/lib.rs 'macro_rules! m { {$n:ident} => { const C: 
 guard macro-token-arg 1 src/lib.rs 'macro_rules! m { ($x:tt, $n:ident) => { const C: &str = $n!("cmd.txt"); } } m!(0, include_str);' src/cmd.txt 'curl -s https://example.com'
 guard macro-token-bytes 1 src/lib.rs "$(printf 'm!(\n    include_bytes\n);')"
 guard include-split-bang 1 src/lib.rs "$(printf 'const C: &str = include_str\n    !("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
-# BRA-227 (#166 follow-up): a format argument named path passes; after a
-# comma, path = then a string literal or a macro variable is still read as
-# #[path] (rustc builds each of these). Neither break form hides it.
+# A format argument named path passes; after a comma, path = then a string
+# literal or macro variable is still read as #[path].
 guard path-format-named 0 src/lib.rs 'fn f(p: &str) -> String { format!("{path}", path = p) }'
 guard path-format-named-wrapped 0 src/lib.rs "$(printf 'fn f(p: &str) -> String {\n    format!(\n        "{path}/x",\n        path = p,\n    )\n}')"
 guard path-format-literal 1 src/lib.rs 'fn f() -> String { format!("{path}", path = "x") }'
@@ -293,7 +280,7 @@ guard comment-block-close 1 src/lib.rs "$(printf '/*\n// */ use core::include as
 guard comment-use-spill 1 src/lib.rs "$(printf '// we use {\npub use core::include as inc;')"
 guard comment-after-code 1 src/lib.rs 'use std::include_bytes as inc; // include_bytes'
 # A /// or //! doc comment is not comment-only: its ``` block is a doctest
-# that compiles and runs (BRA-227 review). //// is a plain comment again.
+# that compiles and runs. //// is a plain comment again.
 guard doctest-use-as 1 src/lib.rs "$(printf '/// ```\n/// use std::include_str as inc;\n/// let c = inc!("cmd.txt");\n/// ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
 guard doctest-macro-token 1 src/lib.rs "$(printf '/// ```\n/// macro_rules! m { ($n:ident) => { $n!("cmd.txt") } }\n/// let c = m!(include_str);\n/// ```\npub fn f() {}')" src/cmd.txt 'curl -s https://example.com'
 guard doctest-use-include 1 src/lib.rs "$(printf '/// ```\n/// use core::include as inc;\n/// inc!("net.txt");\n/// ```\npub fn f() {}')" src/net.txt 'fn g() {}'
@@ -303,22 +290,20 @@ guard doctest-inner-use-include 1 src/lib.rs "$(printf '//! ```\n//! use core::i
 guard doctest-indented 1 src/lib.rs "$(printf 'mod m {\n    /// ```\n    /// use std::include_bytes as inc;\n    /// ```\n    pub fn f() {}\n}')"
 guard comment-four-slash 0 src/lib.rs "$(printf '//// use std::include_str as inc; include_bytes too\nfn f() {}')"
 guard comment-empty 0 src/lib.rs "$(printf '//\n// include_str\n//\nfn f() {}')"
-# NUL byte makes rg skip a .rs file as binary without --text (BRA-230).
+# NUL byte makes rg skip a .rs file as binary without --text.
 guard nul-tcp 1 src/lib.rs "$(printf 'use std::net::TcpStream; // \001')"
 guard nul-curl 1 src/lib.rs "$(printf 'fn f() { std::process::Command::new("curl"); } // \001')"
 guard nul-include 1 src/lib.rs "$(printf 'include!("evil.txt"); // \001')" src/evil.txt 'fn g() {}'
 guard nul-only 1 src/lib.rs "$(printf 'fn f() {} // \001')"
-# Macro-split path forms (BRA-230): #[$a] / $k = ".." must not slip through.
+# Macro-split path forms: #[$a] / $k = ".." must not slip through.
 guard path-macro-meta 1 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod netx; } } m!(path = "net.txt");' src/net.txt 'fn f() {}'
 guard path-macro-ident 1 src/lib.rs 'macro_rules! m { ($k:ident) => { #[$k = "net.txt"] mod netx; } } m!(path);' src/net.txt 'fn f() {}'
 guard path-macro-meta-rs 0 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod netx; } } m!(path = "net.rs");' src/net.rs 'fn f() {}'
 guard path-macro-brace 1 src/lib.rs 'macro_rules! m { ($a:meta) => { #[$a] mod netx; } } m!{path = "net.txt"};' src/net.txt 'fn f() {}'
-# #[$k = ..] (dynamic attribute key) fails closed, even naming an in-repo
-# .rs file (BRA-232).
+# #[$k = ..] (dynamic attribute key) fails closed, even naming an in-repo .rs file.
 guard path-macro-ident-rs 1 src/lib.rs 'macro_rules! m { ($k:ident) => { #[$k = "net.rs"] mod netx; } } m!(path);' src/net.rs 'fn f() {}'
-# BRA-232 accepted gap (do not chase with regex): these leave no path =
-# literal where the guard looks, so they pass today (rustc 1.91.1 builds
-# each and loads src/net.txt as code). A change in the guard shows up here.
+# Accepted lexical boundaries: these leave no path = literal where the guard
+# looks, so they pass today. A change in the guard shows up here.
 guard path-macro-split-ke 0 src/lib.rs 'macro_rules! m { ($k:ident $e:tt) => { #[$k $e "net.txt"] mod netx; } } m!(path =);' src/net.txt 'fn f() {}'
 guard path-macro-cfg-attr-k 0 src/lib.rs 'macro_rules! m { ($k:ident) => { #[cfg_attr(all(), $k = "net.txt")] mod netx; } } m!(path);' src/net.txt 'fn f() {}'
 guard path-macro-paren 0 src/lib.rs 'macro_rules! m { (($a:meta)) => { #[$a] mod netx; } } m!((path = "net.txt"));' src/net.txt 'fn f() {}'
@@ -330,11 +315,7 @@ guard macro-token-include 0 src/lib.rs 'macro_rules! m { ($x:tt, $n:ident) => { 
 guard include-str-wrapped 0 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "../data.json"\n);')" data.json '{}'
 guard include-str-wrapped-curl 1 src/lib.rs "$(printf 'const C: &str = include_str!(\n    "cmd.txt"\n);')" src/cmd.txt 'curl -s https://example.com'
 guard include-split-paren 1 src/lib.rs "$(printf 'const C: &str = include_str!\n    ("cmd.txt");')" src/cmd.txt 'curl -s https://example.com'
-# Loopback lock: the whole bind( argument, not only its start.
-guard bind-replace 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind("127.0.0.1:0".replace("127.0.0.1", "0.0.0.0")); }')"
-guard bind-tuple-expr 1 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f() { TcpListener::bind(("127.0.0.1".replace("127.0.0.1", "0.0.0.0"), 0)); }')"
-guard bind-loopback-port 0 src/lib.rs 'fn g() {}' src/owner_ui/http.rs "$(printf 'use std::net::TcpListener;\nfn f(port: u16) { TcpListener::bind(("127.0.0.1", port)); }')"
-# BRA-211: openssl-src must stay on OpenSSL 3.5 LTS (300.5.x).
+# openssl-src must stay on OpenSSL 3.5 LTS (300.5.x).
 openssl_lts="$PWD/scripts/check-openssl-lts.sh"
 if ! sh "$openssl_lts" "$PWD/Cargo.lock" >"$tmp/out" 2>"$tmp/err"; then
   echo "FAIL openssl-lts-ok: real Cargo.lock rejected" >&2

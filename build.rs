@@ -39,8 +39,8 @@ fn main() {
     }
     println!("cargo:rustc-env=FATFISH_SQLCIPHER_AMALGAMATION_SHA256={AMALGAMATION_SHA256}");
     // An unoptimised Cargo profile (dev/test, OPT_LEVEL=0) compiles SQLCipher at
-    // -O0 to keep cold builds short (BRA-179). Every other profile, including
-    // release (OPT_LEVEL=3), keeps exactly the previous -O2.
+    // -O0 to keep cold builds short. Every other profile, including release
+    // (OPT_LEVEL=3), keeps -O2.
     let level = if std::env::var("OPT_LEVEL").as_deref() == Ok("0") {
         0
     } else {
@@ -73,7 +73,7 @@ fn main() {
 /// workspace-member unit, this build script's run included, so clippy gets its
 /// own OUT_DIR and would compile the amalgamation a second time. That run only
 /// feeds check-mode rustc, which never links, so the archive is skipped there.
-/// Build and test runs have no wrapper and still compile and link it (BRA-213).
+/// Build and test runs have no wrapper and still compile and link it.
 fn clippy_check() -> bool {
     std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|wrapper| {
         std::path::Path::new(&wrapper).file_stem() == Some("clippy-driver".as_ref())

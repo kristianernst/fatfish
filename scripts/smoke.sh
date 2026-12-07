@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end smoke test of a fatfish binary in a throwaway home (BRA-235).
+# End-to-end smoke test of a fatfish binary in a throwaway home.
 # Usage: sh scripts/smoke.sh path/to/fatfish
 # Runs init, ingest (stdin JSON), recent, search, status --json, context,
 # forget --dry-run, forget and a second init, each in its own process, and

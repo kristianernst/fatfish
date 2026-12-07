@@ -1,6 +1,5 @@
 /target/
 /.cache/
-/probe-output/
 *.dSYM/
 .DS_Store
 /dist/

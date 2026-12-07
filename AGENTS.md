@@ -15,8 +15,8 @@ Follow the coding philosophy in `.agents/skills/coding-philosophy/SKILL.md`.
 - **Merge gate:** `sh scripts/check.sh` exiting 0 on the PR's head is the merge gate. Run it yourself and report the exit code; on Linux, see `CONTRIBUTING.md` for prerequisites. Never enable auto-merge.
 - **PRs:** one plain branch per change, opened as a PR against `main`. Bring a branch up to date by merging `main` into it. Never force-push or rebase a pushed branch.
 - **Synthetic data only.** Tests, fixtures and proofs use synthetic inputs. Capture stays default-deny: no real-work recording, and no personal data or Keychain on a real Mac to prove a change.
-- Prefer Linux fake-lane / synthetic / pure Rust / docs proofs. Use native macOS capture proofs only when the task explicitly requires them. Run the changed flow and inspect its output before reporting success; start with `.agents/skills/synthetic-feedback/SKILL.md`.
-- Use `fatfish` in new product text. Preserve checksummed handoff artifacts (`shasum -a 256 -c SHA256SUMS.txt`).
+- Prefer synthetic / pure Rust / docs proofs. Use native macOS capture proofs only when the task explicitly requires them. Run the changed flow and inspect its output before reporting success; start with `.agents/skills/synthetic-feedback/SKILL.md`.
+- Use `fatfish` in new product text.
 - Any UI work in `native/FatfishApp` uses its existing design tokens (`DesignTokens.swift` / `Palette.swift`): cool grays, optional steel on Primary only, pill/radius ~28, system/Inter type scale, sentence case, lime for live/allowed only, crimson for irreversible forget only.
 - Commands: `sh scripts/install.sh` (build and install from this checkout), `sh scripts/build-app.sh` (macOS app), `FATFISH_LINUX_PROOF=1 sh scripts/check.sh` (adds the Linux capture proof), `sh scripts/supply-chain.sh` (cargo deny; needs network, not part of the gate), `sh scripts/package.sh` (release archives; see `CONTRIBUTING.md`).
 
