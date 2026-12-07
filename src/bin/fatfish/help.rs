@@ -32,6 +32,7 @@ Commands
   embed     Fill vectors, or install files
   onboard   Guided task briefing and capture
   session   Bounded work capture session
+  rpc       Serve JSONL requests on stdin/stdout
   version   Show which release is running
 
 Options for every command
@@ -69,6 +70,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("embed", EMBED),
     ("onboard", ONBOARD),
     ("session", SESSION),
+    ("rpc", RPC),
     ("version", VERSION),
 ];
 
@@ -80,7 +82,7 @@ pub fn command(name: &str) -> Option<&'static str> {
 }
 
 const CAPTURE: &str = "\
-Usage: fatfish capture [--dry-run] [--json]
+Usage: fatfish capture [--image] [--dry-run] [--json]
 
 Store one window capture. The fatfish app sends the
 front window's accessibility tree on stdin as JSON.
@@ -98,6 +100,8 @@ On a terminal it prints one summary line. Piped or
 with --json, it prints one JSON result, like ingest.
 
 Options
+  --image     Store a redacted paired appshot (needs
+              fatfish source enable window --images)
   --dry-run   Print what would be stored, and store
               nothing
 ";
@@ -432,6 +436,7 @@ Options
                      for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
+  --moments          Group items into calm moments
   --json             Print JSON on a terminal too
 
 Example
@@ -439,19 +444,26 @@ Example
 ";
 
 const SHOW: &str = "\
-Usage: fatfish show --id ID [--json]
+Usage: fatfish show --id ID [--id ID...] [--image]
+       [--out PATH] [--json]
 
-Print one stored item with its whole text, not the
-snippet search and recent print.
+Print one or more stored items with their whole text,
+not the snippet search and recent print. With --image,
+also write one item's retained image to an owner-only
+file under the cache views folder (or --out PATH).
 
-On a terminal it prints the item's time, feeder and
+On a terminal it prints each item's time, feeder and
 locator, a blank line, then the text. Piped or with
---json, it prints one JSON line with id, feeder, ref,
-locator, at and text. An unknown id exits 1.
+--json, it prints one JSON line per found item with
+id, feeder, ref, locator, at and text. When no id
+matches, show exits 1.
 
 Options
-  --id ID   The item's id in search or recent JSON
-  --json    Print JSON on a terminal too
+  --id ID     The item's id in search or recent JSON;
+              repeat for more
+  --image     Materialize the item's retained image
+  --out PATH  Write --image to PATH (must not exist)
+  --json      Print JSON on a terminal too
 
 Example
   fatfish show \\
@@ -489,6 +501,7 @@ Example
 const SOURCE: &str = "\
 Usage: fatfish source enable|disable|pause|resume
        git|notes|window|shell|transcripts|codex|cursor
+       [--images]
 
 Turn one source on, off, or pause it. enable and
 disable set consent. pause holds a source that is
@@ -503,7 +516,9 @@ A source never configured is left out of status.
 Ingest from it is refused until you enable it.
 
 Options
-  --json   Print JSON on a terminal too
+  --images  With enable|disable window, opt in or out
+            of window pixel capture (default off)
+  --json    Print JSON on a terminal too
 
 Example
   fatfish source enable notes
@@ -571,18 +586,23 @@ Example
 
 const EMBED: &str = "\
 Usage: fatfish embed [--backfill]
+       fatfish embed --worker [--idle-secs N]
        fatfish embed --install-model DIR
        fatfish embed --install-runtime FILE
 
-Fill missing vectors, or install the model
-or the ONNX Runtime library. Search uses
-bm25 until both are installed. Capture
-never waits on an embedding: with both
-installed, ingest, capture and feed-git
-start --backfill in the background.
+Fill missing vectors, run the keyless worker, or
+install the model or ONNX Runtime library. Search
+uses bm25 until both are installed. Capture never
+waits on an embedding: with both installed, ingest,
+capture and feed-git start --backfill in the
+background.
 
 --backfill is safe to repeat. A forgotten
 item is not embedded again.
+
+--worker serves embeddings over an owner-only local
+socket with no journal key or database access, and
+exits after --idle-secs of idle time (default 90).
 
 --install-model checks each file's sha256
 and copies it under the home directory.
@@ -595,6 +615,10 @@ fatfish does not download a runtime.
 
 Options
   --backfill   Fill vectors for stored text
+  --worker     Run the keyless embedding worker
+  --idle-secs N
+               Worker idle timeout, 1 to 3600
+               (default 90)
   --install-model DIR
                Copy a checked model into
                the home directory
@@ -652,6 +676,17 @@ Options
   --duration D      Duration up to 2h (e.g. 30m, 1h)
   --allow-apps A,B  Comma-separated allowed apps
   --json            Print JSON on a terminal too
+";
+
+const RPC: &str = "\
+Usage: fatfish rpc [--home DIR] [--wait SECS]
+
+Serve newline-delimited JSON requests on stdin and
+write one JSON reply line per request on stdout.
+Uses stdio pipes only, with no network or sockets.
+
+Commands: status, recent, search, show, note,
+capture. Closes cleanly on EOF.
 ";
 
 const VERSION: &str = "\

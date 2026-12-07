@@ -673,7 +673,11 @@
                 ]
               },
               "mime_type": {
-                "const": "image/png"
+                "type": "string",
+                "enum": [
+                  "image/png",
+                  "image/webp"
+                ]
               },
               "capture_mode": {
                 "type": "string",
@@ -914,6 +918,15 @@
         "properties": {
           "kind": {
             "const": "agent"
+          },
+          "agent": {
+            "properties": {
+              "feeder": {
+                "not": {
+                  "const": "window"
+                }
+              }
+            }
           }
         }
       }

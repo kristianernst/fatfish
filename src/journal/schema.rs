@@ -87,7 +87,9 @@ fn validate(
     error: &'static str,
 ) -> Result<(), &'static str> {
     // Ahead of the schema, whose agent if/then would report only `error`. Reject-only.
+    // `window` is the sole agent feeder permitted to carry paired appshot images (FAT-29).
     if value["source"]["kind"] == "agent"
+        && value["source"]["agent"]["feeder"] != "window"
         && value["representations"]
             .as_array()
             .is_some_and(|r| r.iter().any(|r| r["kind"] == "image"))
@@ -120,6 +122,7 @@ fn validate(
     if value["source"]["identity_method"] != identity_method {
         return Err("source_identity_mismatch");
     }
+    let agent_feeder = value["source"]["agent"]["feeder"].as_str();
     let mut present = BTreeSet::new();
     let mut times = Vec::with_capacity(2);
     for representation in representations {
@@ -133,7 +136,7 @@ fn validate(
         }
         times.push(captured);
         if modality == "image" {
-            image_geometry(representation, kind)?;
+            image_geometry(representation, kind, agent_feeder)?;
         }
     }
     for modality in ["text", "image"] {
@@ -191,22 +194,53 @@ fn interval(value: &Value, boot: &str) -> Result<(i64, i64), &'static str> {
     Ok((start, end))
 }
 
-fn image_geometry(value: &Value, source_kind: &str) -> Result<(), &'static str> {
-    if value["capture_mode"] == "automatic_native" && source_kind != "native" {
+fn image_geometry(
+    value: &Value,
+    source_kind: &str,
+    agent_feeder: Option<&str>,
+) -> Result<(), &'static str> {
+    let window_agent = source_kind == "agent" && agent_feeder == Some("window");
+    if value["capture_mode"] == "automatic_native" && source_kind != "native" && !window_agent {
         return Err("automatic_image_source");
     }
     let width = unsigned(&value["original_width"])?;
     let height = unsigned(&value["original_height"])?;
-    if width.checked_mul(height).is_none_or(|n| n > 8_000_000) {
+    if width
+        .checked_mul(height)
+        .is_none_or(|n| n > crate::appshot::MAX_ORIGINAL_PIXELS)
+    {
         return Err("image_pixel_limit");
     }
     rectangle(&value["crop_in_source_pixels"], width, height)?;
+    let crop_w = unsigned(&value["crop_in_source_pixels"]["width"])?;
+    let crop_h = unsigned(&value["crop_in_source_pixels"]["height"])?;
     let stored_width = unsigned(&value["stored_width"])?;
     let stored_height = unsigned(&value["stored_height"])?;
-    if stored_width != unsigned(&value["crop_in_source_pixels"]["width"])?
-        || stored_height != unsigned(&value["crop_in_source_pixels"]["height"])?
-    {
-        return Err("image_crop_dimensions");
+    let max_edge = u64::from(crate::appshot::MAX_STORED_LONG_EDGE);
+    if stored_width > max_edge || stored_height > max_edge {
+        return Err("image_pixel_limit");
+    }
+    let mime = value["mime_type"].as_str().unwrap_or("");
+    let encoded_bytes = unsigned(&value["encoded_bytes"])?;
+    match mime {
+        "image/webp" => {
+            if encoded_bytes > crate::appshot::MAX_WEBP_BYTES as u64 {
+                return Err("image_pixel_limit");
+            }
+            if stored_width > crop_w || stored_height > crop_h {
+                return Err("image_crop_dimensions");
+            }
+        }
+        "image/png" => {
+            if window_agent {
+                if stored_width > crop_w || stored_height > crop_h {
+                    return Err("image_crop_dimensions");
+                }
+            } else if stored_width != crop_w || stored_height != crop_h {
+                return Err("image_crop_dimensions");
+            }
+        }
+        _ => return Err("invalid_image_geometry"),
     }
     for mask in value["opaque_masks_in_stored_pixels"]
         .as_array()
@@ -377,6 +411,55 @@ fn text_value(bytes: &[u8]) -> Result<(TextValue, usize), &'static str> {
 
 pub(crate) fn text_utf8_bytes(bytes: &[u8]) -> Result<usize, &'static str> {
     text_value(bytes).map(|(_, count)| count)
+}
+
+#[derive(Deserialize)]
+struct TrustedTextPayload {
+    blocks: Vec<TrustedTextBlock>,
+}
+
+#[derive(Deserialize)]
+struct TrustedTextBlock {
+    text: String,
+}
+
+impl Drop for TrustedTextBlock {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+/// Fast text extractor for authenticated, write-validated rows read back from SQLCipher.
+/// Avoids compiling the Draft 2020-12 `jsonschema` validator on cold read processes.
+pub(crate) fn text_body_trusted(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str> {
+    if bytes.len() > TEXT_ENCODED_LIMIT {
+        return Err("text_encoded_limit");
+    }
+    let mut payload: TrustedTextPayload =
+        serde_json::from_slice(bytes).map_err(|_| "invalid_text_payload")?;
+    if payload.blocks.is_empty() {
+        return Err("invalid_text_payload");
+    }
+    let mut utf8_bytes = 0usize;
+    for block in &payload.blocks {
+        utf8_bytes = utf8_bytes
+            .checked_add(block.text.len())
+            .ok_or("text_utf8_limit")?;
+        if utf8_bytes > TEXT_LIMIT {
+            return Err("text_utf8_limit");
+        }
+    }
+    if payload.blocks.len() == 1 {
+        return Ok(Zeroizing::new(std::mem::take(&mut payload.blocks[0].text)));
+    }
+    let mut body = Zeroizing::new(String::with_capacity(utf8_bytes + payload.blocks.len() - 1));
+    for (index, block) in payload.blocks.iter().enumerate() {
+        if index != 0 {
+            body.push('\n');
+        }
+        body.push_str(&block.text);
+    }
+    Ok(body)
 }
 
 pub(crate) fn text_body(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str> {

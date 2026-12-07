@@ -144,6 +144,8 @@ fn legacy_journal(f: &Fixture, rows: i64) -> (Cell, std::time::Duration) {
 }
 
 fn downgrade_format_3(db: &Connection) {
+    db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
+        .unwrap();
     db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
     db.execute("DROP INDEX observations_by_workspace_sequence", &[])
         .unwrap();
@@ -161,7 +163,10 @@ fn downgrade_format_3(db: &Connection) {
 /// Leaves a quiescent raw-key file at format 3. `broken` keeps `locator`, so format 4's
 /// `ADD COLUMN` fails and the upgrade stops after the copy.
 fn seal_format_3(j: &Journal, broken: bool) {
+    super::stored_envelope::to_format_5(&j.db);
     if broken {
+        j.db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
+            .unwrap();
         j.db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
         j.db.execute("DROP INDEX observations_by_workspace_sequence", &[])
             .unwrap();
@@ -187,6 +192,14 @@ fn format3_journal(f: &Fixture, broken: bool) {
     seal_format_3(&j, broken);
 }
 
+fn expiry_tables(db: &Connection) -> &'static [&'static str] {
+    if scalar(db, VERSION) == Cell::Text("6".into()) {
+        &["observation_expiry", "observation_payloads", "observations"]
+    } else {
+        &["observation_expiry", "observation_payloads"]
+    }
+}
+
 fn format3_rows(f: &Fixture, days: &[i64]) {
     let mut j = f.create();
     for (i, day) in days.iter().enumerate() {
@@ -194,7 +207,7 @@ fn format3_rows(f: &Fixture, days: &[i64]) {
         register(&mut j, &s);
         let (id, _) = commit(&mut j, s);
         let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*day));
-        for table in ["observation_expiry", "observation_payloads"] {
+        for table in expiry_tables(&j.db) {
             j.db.execute(
                 &format!("UPDATE {table} SET expires_at_utc=?1 WHERE observation_id=?2"),
                 &[Param::Text(&at), Param::Text(&id)],
@@ -243,7 +256,7 @@ const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'"
 /// Expire drops the copy whenever it deletes records, so fixtures that test the copy itself
 /// keep their rows past any test clock.
 fn never_expire(db: &Connection) {
-    for table in ["observation_expiry", "observation_payloads"] {
+    for table in expiry_tables(db) {
         db.execute(
             &format!("UPDATE {table} SET expires_at_utc='2099-01-01T00:00:00.000000000Z'"),
             &[],
@@ -312,6 +325,7 @@ fn rekey_crash_child() {
         key.as_ref(),
         false,
         day.ok().and_then(days),
+        None,
     );
     kill_test_process();
 }
@@ -542,7 +556,14 @@ fn days(n: u64) -> Option<Box<dyn WallClock>> {
 }
 
 fn open_on(f: &Fixture, day: u64) -> Result<Journal, String> {
-    Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), false, days(day))
+    Journal::open_clocked(
+        &f.cipher,
+        &f.directory,
+        f.key.as_ref(),
+        false,
+        days(day),
+        None,
+    )
 }
 
 #[test]
@@ -961,7 +982,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     f.create()
         .db
         .execute(
-            "UPDATE schema_meta SET value='6' WHERE key='schema_version'",
+            "UPDATE schema_meta SET value='7' WHERE key='schema_version'",
             &[],
         )
         .unwrap();
@@ -978,7 +999,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
     assert_eq!(snapshot(&f.directory), before);
     assert_eq!(
         newer_format_line(&stored).as_deref(),
-        Some("Journal format 6 is newer than this build. Upgrade fatfish")
+        Some("Journal format 7 is newer than this build. Upgrade fatfish")
     );
     for other in ["4", "3", "2", "04", "+4", "", "x"] {
         assert_eq!(newer_format_line(other), None, "{other}");
@@ -993,6 +1014,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
 fn format_5_upgrade_survives_a_kill_after_the_copy() {
     let f = Fixture::new();
     let journal = f.create();
+    super::stored_envelope::to_format_5(&journal.db);
     journal.db.execute("DROP TABLE embedding", &[]).unwrap();
     journal
         .db
@@ -1024,12 +1046,25 @@ fn format_5_upgrade_survives_a_kill_after_the_copy() {
         Cell::Text(CURRENT_FORMAT.into())
     );
     let fresh = Fixture::new().create();
-    let catalog = |db: &Connection| {
+    let catalog = |db: &Connection| -> Vec<(String, String, String)> {
         db.query(
             "SELECT type, name, ifnull(sql,'') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2",
             &[],
         )
         .unwrap()
+        .into_iter()
+        .map(|row| {
+            let sql = text(&row[2])
+                .unwrap()
+                .replace("CREATE TABLE \"", "CREATE TABLE ")
+                .replace("\" (", " (");
+            (
+                text(&row[0]).unwrap().to_owned(),
+                text(&row[1]).unwrap().to_owned(),
+                sql,
+            )
+        })
+        .collect()
     };
     assert_eq!(catalog(&journal.db), catalog(&fresh.db));
 }
@@ -1040,13 +1075,13 @@ fn format_5_upgrade_survives_a_kill_after_the_copy() {
 /// `recover` (`fatfish init`) checks the format read-only first: a newer store with WAL
 /// frames is refused and `journal.db`, `-wal` and `-shm` stay byte-identical. With its index
 /// the format is read through the WAL (here it lives only there); without one, from the main
-/// file (here format 6 is checkpointed, and later frames follow).
+/// file (here format 7 is checkpointed, and later frames follow).
 #[test]
 fn recover_refuses_a_newer_format_before_any_wal_write() {
     for index in [true, false] {
         let live = Fixture::new();
         let j = live.create();
-        let newer = "UPDATE schema_meta SET value='6' WHERE key='schema_version'";
+        let newer = "UPDATE schema_meta SET value='7' WHERE key='schema_version'";
         j.db.execute(newer, &[]).unwrap();
         if !index {
             assert!(checkpoint(&j.db).unwrap());
@@ -1115,7 +1150,7 @@ fn expiry_that_deletes_records_drops_the_copy() {
         format3_journal(&f, false);
         let mut j = f.reopen();
         let original = fs::read(copy(&f)).unwrap();
-        for table in ["observation_expiry", "observation_payloads"] {
+        for table in expiry_tables(&j.db) {
             j.db.execute(
                 &format!("UPDATE {table} SET expires_at_utc='2026-11-02T00:00:00.000000000Z'"),
                 &[],
@@ -1193,7 +1228,7 @@ fn legacy_rows(f: &Fixture, days: &[i64]) {
         register(&mut j, &s);
         let (id, _) = commit(&mut j, s);
         let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*day));
-        for table in ["observation_expiry", "observation_payloads"] {
+        for table in expiry_tables(&j.db) {
             j.db.execute(
                 &format!("UPDATE {table} SET expires_at_utc=?1 WHERE observation_id=?2"),
                 &[Param::Text(&at), Param::Text(&id)],
@@ -1256,7 +1291,7 @@ fn copy_rows(f: &Fixture) -> [Cell; 4] {
 }
 
 fn past_expiry(db: &Connection) {
-    for table in ["observation_expiry", "observation_payloads"] {
+    for table in expiry_tables(db) {
         db.execute(
             &format!("UPDATE {table} SET expires_at_utc='2026-01-01T00:00:00.000000000Z'"),
             &[],
@@ -1537,7 +1572,7 @@ fn a_dry_run_reads_without_writing() {
         register(&mut j, &s);
         ids.push(commit(&mut j, s).0);
     }
-    for table in ["observation_expiry", "observation_payloads"] {
+    for table in expiry_tables(&j.db) {
         j.db.execute(
             &format!("UPDATE {table} SET expires_at_utc='2026-01-01T00:00:00.000000000Z' WHERE observation_id=?1"),
             &[Param::Text(&ids[0])],
@@ -1921,6 +1956,37 @@ fn sigkill_during_each_schema_step_is_safe() {
             point: "after_commit",
             after: None,
         },
+        // 5 -> 6 (table rebuilds, compacting copy, f32->i8 vector migration, swap)
+        Case {
+            from: "5",
+            to: "6",
+            point: "fk_off",
+            after: None,
+        },
+        Case {
+            from: "5",
+            to: "6",
+            point: "before_script",
+            after: None,
+        },
+        Case {
+            from: "5",
+            to: "6",
+            point: "mid_copy",
+            after: None,
+        },
+        Case {
+            from: "5",
+            to: "6",
+            point: "mid_embed",
+            after: None,
+        },
+        Case {
+            from: "5",
+            to: "6",
+            point: "after_commit",
+            after: None,
+        },
     ];
 
     let content = |db: &Connection| {
@@ -2027,6 +2093,18 @@ fn sigkill_during_each_schema_step_is_safe() {
         assert_eq!(fmt(&j.db), CURRENT_FORMAT);
         assert_eq!(content(&j.db), expected);
         assert_eq!(scalar(&j.db, "PRAGMA foreign_keys"), Cell::Integer(1));
+        assert_eq!(scalar(&j.db, "PRAGMA freelist_count"), Cell::Integer(0));
+        if case.from == "5" {
+            assert_eq!(
+                scalar(
+                    &j.db,
+                    "SELECT count(*) FROM embedding WHERE length(vec_i8)=260"
+                ),
+                Cell::Integer(1),
+                "from=5 point={}: embedding must migrate to 260-byte vec_i8",
+                case.point
+            );
+        }
         assert!(!j.db.legacy_key());
         assert!(
             !marker.exists() && !partial.exists(),
@@ -2117,6 +2195,7 @@ fn seal_at(from: &str) -> (Fixture, Cell) {
             register(&mut j, &s);
             commit(&mut j, s);
             never_expire(&j.db);
+            super::stored_envelope::to_format_5(&j.db);
             j.db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
             j.db.execute(
                 "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
@@ -2128,6 +2207,33 @@ fn seal_at(from: &str) -> (Fixture, Cell) {
             drop(j);
             let db = raw_open(&f);
             assert_eq!(scalar(&db, VERSION), Cell::Text("4".into()));
+            assert_eq!(content(&db), expected);
+            drop(db);
+            (f, expected)
+        }
+        "5" => {
+            let f = Fixture::new();
+            let mut j = f.create();
+            let s = submitted(&j, CANARY, "personal", DATE, true);
+            register(&mut j, &s);
+            commit(&mut j, s);
+            never_expire(&j.db);
+            drop(j);
+            assert_eq!(
+                backfill(&f.directory, f.key.as_ref(), &FakeEncoder).unwrap(),
+                1
+            );
+            let j = f.reopen();
+            super::stored_envelope::to_format_5(&j.db);
+            assert!(super::super::checkpoint(&j.db).unwrap());
+            let expected = content(&j.db);
+            drop(j);
+            let db = raw_open(&f);
+            assert_eq!(scalar(&db, VERSION), Cell::Text("5".into()));
+            assert_eq!(
+                scalar(&db, "SELECT count(*) FROM embedding WHERE length(vec)=1024"),
+                Cell::Integer(1)
+            );
             assert_eq!(content(&db), expected);
             drop(db);
             (f, expected)

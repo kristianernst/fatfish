@@ -283,6 +283,7 @@ fn resolve_paths(home: Option<&Path>) -> Result<Paths, CmdFail> {
     Ok(Paths {
         key: xdg("XDG_CONFIG_HOME", ".config")?.join("fatfish/agents.key"),
         journal: xdg("XDG_DATA_HOME", ".local/share")?.join("fatfish/agents"),
+        views: xdg("XDG_CACHE_HOME", ".cache")?.join("fatfish/views"),
     })
 }
 
