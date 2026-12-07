@@ -242,13 +242,14 @@ impl Journal {
         Ok(journal)
     }
 
-    /// For the read commands (BRA-187): the store as `forget --dry-run` reads it, under the
-    /// writer lock and through a read-only connection, so nothing is registered, resumed,
+    /// For the read commands (BRA-187): the store as `forget --dry-run` reads it, under a shared
+    /// lock on `writer.lock` and through a read-only connection, so nothing is registered, resumed,
     /// checkpointed, recovered or upgraded; an older format is read at its stored format. Rows
-    /// due to expire still go first (privacy before a byte-identical store): expiry alone runs,
-    /// with its copy-drop rule, and if it fails the reads leave due rows out themselves. WAL
-    /// frames without their index are refused (`journal_snapshot_unavailable`); `recover`
-    /// (`fatfish init`) fixes that.
+    /// due to expire still go first (privacy before a byte-identical store): expiry alone tries a
+    /// brief exclusive upgrade (skipped if another reader holds the shared lock), with its
+    /// copy-drop rule, then downgrades back to shared; if expiry cannot run the reads leave due
+    /// rows out themselves. WAL frames without their index are refused
+    /// (`journal_snapshot_unavailable`); `recover` (`fatfish init`) fixes that.
     pub fn open_read(
         directory: &Path,
         key: &[u8],
@@ -264,13 +265,21 @@ impl Journal {
         let now = canonical(&wall_utc(clock.wall_ns()))?;
         let due = read::expired(&db, &now)?;
         if due != (false, false) {
-            // The only writer connection a read opens; it closes before the reads start.
+            // Drop the snapshot before touching locks: LOCK_SH <-> LOCK_EX conversions are not
+            // atomic on Linux/BSD and may transiently release the lock.
             drop(db);
             let path = directory.join("journal.db");
-            let _ = cipher
-                .open(&path, key, false)
-                .and_then(|writer| read::expire_due(&writer, &directory, &now));
-            db = cipher.open_snapshot(&path, key)?;
+            if _lock.try_exclusive() {
+                // Re-verify store invariants under LOCK_EX before opening a writer connection.
+                drop(open_verified_snapshot(&cipher, &path, key)?);
+                let _ = cipher
+                    .open(&path, key, false)
+                    .and_then(|writer| read::expire_due(&writer, &directory, &now));
+            }
+            // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
+            // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
+            _lock.relock_shared()?;
+            db = open_verified_snapshot(&cipher, &path, key)?;
         }
         let owner = text(&db.scalar(
             "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
@@ -404,10 +413,15 @@ impl Journal {
     /// One coverage gap at the journal clock: the feeder failed, so nothing was stored.
     pub(crate) fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<(), String> {
         let now = canonical(&self.now())?;
-        let feeder = feeder.id();
+        // TODO(FAT-26): Format 5's `coverage_gaps.feeder` CHECK only permits `'git'` and `'note'`
+        // (plus NULL). Store NULL for other feeders (such as `window`) until Format 6 relaxes it.
+        let stored = match feeder {
+            Feeder::Git | Feeder::Note => Some(feeder.id()),
+            _ => None,
+        };
         let id = random_id()?;
-        let insert = || {
-            self.db.execute(
+        let insert = || match stored {
+            Some(feeder) => self.db.execute(
                 "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,'adapter_unavailable','all',?4)",
                 &[
                     Param::Text(&id),
@@ -415,7 +429,15 @@ impl Journal {
                     Param::Text(&now),
                     Param::Text(feeder),
                 ],
-            )
+            ),
+            None => self.db.execute(
+                "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,'adapter_unavailable','all',NULL)",
+                &[
+                    Param::Text(&id),
+                    Param::Text(SYNTHETIC_DEVICE),
+                    Param::Text(&now),
+                ],
+            ),
         };
         // The engine only writes gaps inside a batch; this keeps a direct call outside one
         // atomic on its own rather than leaving the INSERT in autocommit.
@@ -532,6 +554,25 @@ impl Journal {
         source: &SourceId,
     ) -> Result<bool, String> {
         Ok(self.approved_identity(workspace, source)?.is_some())
+    }
+
+    /// Registered sources for `workspace`: `source_id -> (kind, approved_identity_json)`.
+    pub(crate) fn registered_sources(
+        &self,
+        workspace: &WorkspaceId,
+    ) -> Result<BTreeMap<String, (String, String)>, String> {
+        let rows = Zeroizing::new(self.db.query(
+            "SELECT source_id, kind, approved_identity_json FROM sources WHERE workspace_id=?1",
+            &[Param::Text(workspace.as_str())],
+        )?);
+        let mut out = BTreeMap::new();
+        for row in rows.iter() {
+            out.insert(
+                text(&row[0])?.to_owned(),
+                (text(&row[1])?.to_owned(), text(&row[2])?.to_owned()),
+            );
+        }
+        Ok(out)
     }
 
     pub fn approved_identity(
@@ -671,13 +712,21 @@ impl Journal {
     }
 }
 
-/// Held `writer.lock` flock. Close alone would not release it while a child
-/// forked meanwhile still holds the inherited fd (until its exec), so a prompt
-/// reopen after a failed open or drop would see `journal_writer_already_open`.
+/// Held `writer.lock` flock (exclusive for writers, shared for readers). Close alone would not
+/// release it while a child forked meanwhile still holds the inherited fd (until its exec), so a
+/// prompt reopen after a failed open or drop would see `journal_writer_already_open`.
 struct WriterLock(File);
 
 impl WriterLock {
     fn take(directory: &Path, create: bool) -> Result<Self, String> {
+        Self::open(directory, create, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    fn take_shared(directory: &Path) -> Result<Self, String> {
+        Self::open(directory, false, libc::LOCK_SH | libc::LOCK_NB)
+    }
+
+    fn open(directory: &Path, create: bool, op: libc::c_int) -> Result<Self, String> {
         // flock needs no write access, so a read-only journal directory can still be read.
         let lock = OpenOptions::new()
             .read(true)
@@ -688,16 +737,29 @@ impl WriterLock {
             .open(directory.join("writer.lock"))
             .map_err(|_| "journal_file_unavailable_no_reset")?;
         // SAFETY: the file descriptor stays open for as long as this guard lives.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if unsafe { libc::flock(lock.as_raw_fd(), op) } != 0 {
             return Err("journal_writer_already_open".into());
         }
         Ok(Self(lock))
+    }
+
+    fn try_exclusive(&self) -> bool {
+        // SAFETY: this fd stays open for as long as this guard lives.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    fn relock_shared(&self) -> Result<(), String> {
+        // SAFETY: this fd stays open for as long as this guard lives.
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return Err("journal_writer_already_open".into());
+        }
+        Ok(())
     }
 }
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
-        // SAFETY: this fd holds the exclusive writer lock until this guard drops.
+        // SAFETY: this fd holds the flock until this guard drops.
         unsafe {
             libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
@@ -836,10 +898,10 @@ pub fn newer_format_line(stored: &str) -> Option<String> {
         .then(|| format!("Journal format {n} is newer than this build. Upgrade fatfish"))
 }
 
-/// The stored format, read without upgrading the store. It takes the writer
+/// The stored format, read without upgrading the store. It takes a shared
 /// lock first, so the read can never busy-fail another process's upgrade.
 pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
-    let _lock = WriterLock::take(directory, false)?;
+    let _lock = WriterLock::take_shared(directory)?;
     stored_format_with(&VerifiedCipher::linked()?, directory, key)
 }
 
@@ -858,7 +920,8 @@ fn stored_format_with(
 
 /// The stored format, with nothing written beside the store (`journal.db`, `-wal` and `-shm`
 /// stay byte-identical): through the dry run's snapshot, the WAL included, or with frames but
-/// no `-shm`, which that refuses, from the main file. Call under the writer lock.
+/// no `-shm`, which that refuses, from the main file. Call under a shared or exclusive
+/// `writer.lock`.
 fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<Cell, String> {
     let opened = cipher.open_snapshot(path, key);
     #[cfg(test)]
@@ -876,10 +939,10 @@ fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<
     )
 }
 
-/// A read-only view for `forget --dry-run` (BRA-199). It takes the writer lock and opens the
-/// store query_only, so it never upgrades, expires, checkpoints or repairs anything. It reads
-/// the store at its stored format and key form: the forget predicates use only `observations`
-/// and `observation_expiry` columns that every format this build opens has.
+/// A read-only view for `forget --dry-run` (BRA-199). It takes a shared lock on `writer.lock`
+/// and opens the store query_only, so it never upgrades, expires, checkpoints or repairs anything.
+/// It reads the store at its stored format and key form: the forget predicates use only
+/// `observations` and `observation_expiry` columns that every format this build opens has.
 pub struct Snapshot {
     db: Connection,
     directory: PathBuf,
@@ -907,15 +970,8 @@ impl Snapshot {
         let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
         let path = directory.join("journal.db");
         refuse_missing_or_empty_journal(&path)?;
-        let lock = WriterLock::take(&directory, false)?;
-        refuse_plaintext_journal(&path)?;
-        let db = cipher.open_snapshot(&path, key)?;
-        if !supported_format(&db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[],
-        )?) {
-            return Err("journal_schema_version_blocked".into());
-        }
+        let lock = WriterLock::take_shared(&directory)?;
+        let db = open_verified_snapshot(cipher, &path, key)?;
         Ok(Self {
             db,
             directory,
@@ -923,6 +979,25 @@ impl Snapshot {
             _lock: lock,
         })
     }
+}
+
+/// Opens a verified read-only snapshot under a held `writer.lock`: checks presence, non-plaintext
+/// header, and supported schema format before returning the connection.
+fn open_verified_snapshot(
+    cipher: &VerifiedCipher,
+    path: &Path,
+    key: &[u8],
+) -> Result<Connection, String> {
+    refuse_missing_or_empty_journal(path)?;
+    refuse_plaintext_journal(path)?;
+    let db = cipher.open_snapshot(path, key)?;
+    if !supported_format(&db.scalar(
+        "SELECT value FROM schema_meta WHERE key='schema_version'",
+        &[],
+    )?) {
+        return Err("journal_schema_version_blocked".into());
+    }
+    Ok(db)
 }
 
 /// `fatfish init` on a journal that exists (BRA-187): under the writer lock, WAL frames a
