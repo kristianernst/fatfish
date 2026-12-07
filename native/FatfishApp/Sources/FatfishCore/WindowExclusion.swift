@@ -199,7 +199,7 @@ public enum WindowExclusion {
         return false
     }
 
-    private static func isBrowserBundle(_ bundleID: String?) -> Bool {
+    public static func isBrowserBundle(_ bundleID: String?) -> Bool {
         guard let bundleID else { return false }
         let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }

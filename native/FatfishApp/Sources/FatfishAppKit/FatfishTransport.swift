@@ -45,6 +45,12 @@ public actor FatfishTransport: FatfishBackend {
         registry.terminateAll(gracePeriodMs: 200)
     }
 
+    /// A `fatfish <arguments>` whose stdin stays open for its caller to write, as `onboard record`
+    /// reads. It is in the same registry, so `shutdown()` ends it too.
+    package nonisolated func spawn(_ arguments: [String]) throws(FatfishError) -> Child {
+        try Child(executable, arguments, registry: registry)
+    }
+
     public func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data? {
         refreshCapabilityIfBinaryChanged()
         guard hasRPC else { return nil }
@@ -196,10 +202,11 @@ private struct ExecutableStamp: Equatable {
     }
 }
 
-private final class CancelFlag: Sendable {
+package final class CancelFlag: Sendable {
     private let state = OSAllocatedUnfairLock(initialState: false)
-    var isCancelled: Bool { state.withLock { $0 } }
-    func cancel() { state.withLock { $0 = true } }
+    package init() {}
+    package var isCancelled: Bool { state.withLock { $0 } }
+    package func cancel() { state.withLock { $0 = true } }
 }
 
 private final class ActiveChildRegistry: Sendable {
@@ -300,7 +307,7 @@ private func pollSliceMs(until deadline: ContinuousClock.Instant) -> Int32 {
 
 /// One `fatfish` process with non-blocking pipes on its stdin and stdout. What it prints on stderr
 /// is for a person at a terminal, and is dropped.
-private final class Child {
+package final class Child {
     enum ExchangeOutcome {
         case completed(Data)
         case oversized
@@ -318,7 +325,7 @@ private final class Child {
     private var finished = false
     private var pending = Data()
 
-    init(_ executable: URL, _ arguments: [String], registry: ActiveChildRegistry) throws(FatfishError) {
+    fileprivate init(_ executable: URL, _ arguments: [String], registry: ActiveChildRegistry) throws(FatfishError) {
         // Normalize UTF-8 and reject NUL bytes before Foundation bridges strings to C argv
         // (preventing uncaught ObjC NSInvalidArgumentException in `Process.run()`).
         var safeArgs: [String] = []
@@ -378,7 +385,7 @@ private final class Child {
         }
     }
 
-    private func closeInput() {
+    package func closeInput() {
         guard !inputClosed else { return }
         inputClosed = true
         try? input.close()
@@ -391,7 +398,7 @@ private final class Child {
     }
 
     /// False when the child left, timed out, or was cancelled before taking all of `data`.
-    func write(_ data: Data, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Bool {
+    package func write(_ data: Data, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Bool {
         guard !inputClosed else { return false }
         let fd = input.fileDescriptor
         return data.withUnsafeBytes { bytes in
@@ -537,7 +544,7 @@ private final class Child {
 
     /// The next line the child prints, without its newline. Nil when the child closes its stdout
     /// first, times out, is cancelled, or when the line runs past `limit`.
-    func readLine(limit: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Data? {
+    package func readLine(limit: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Data? {
         var scanned = 0
         while true {
             if let newline = pending[scanned...].firstIndex(of: 0x0A) {
@@ -562,7 +569,7 @@ private final class Child {
     /// Closes both pipes, waits with bounded `SIGTERM` -> `SIGKILL` escalation, and returns exit
     /// status (or nil if terminated by signal).
     @discardableResult
-    func finish(graceful: Bool) -> Int32? {
+    package func finish(graceful: Bool) -> Int32? {
         guard !finished else {
             return process.terminationReason == .exit ? process.terminationStatus : nil
         }

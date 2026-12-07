@@ -9,6 +9,7 @@ public final class StatusBarController: NSObject {
     private let fish: NSImage
     private let open: () -> Void
     private let capture: () -> Void
+    private let onboard: () -> Void
     private let note = NSMenuItem()
 
     public var state = FishState.idle {
@@ -19,10 +20,13 @@ public final class StatusBarController: NSObject {
     }
 
     /// `fish` is the template silhouette from the bundle.
-    public init(fish: NSImage, open: @escaping @MainActor () -> Void, capture: @escaping @MainActor () -> Void) {
+    public init(
+        fish: NSImage, open: @escaping @MainActor () -> Void, capture: @escaping @MainActor () -> Void, onboard: @escaping @MainActor () -> Void
+    ) {
         self.fish = fish
         self.open = open
         self.capture = capture
+        self.onboard = onboard
         super.init()
         let menu = NSMenu()
         note.isEnabled = false
@@ -31,6 +35,9 @@ public final class StatusBarController: NSObject {
         let shot = menu.addItem(withTitle: "Capture front window", action: #selector(captureWindow), keyEquivalent: "f")
         shot.keyEquivalentModifierMask = [.control, .option, .command]
         shot.target = self
+        let explain = menu.addItem(withTitle: "Explain a task…", action: #selector(explainTask), keyEquivalent: "o")
+        explain.keyEquivalentModifierMask = [.control, .option, .command]
+        explain.target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit fatfish", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
@@ -79,4 +86,5 @@ public final class StatusBarController: NSObject {
 
     @objc private func openApp() { open() }
     @objc private func captureWindow() { capture() }
+    @objc private func explainTask() { onboard() }
 }

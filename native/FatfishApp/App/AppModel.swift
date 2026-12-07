@@ -1,6 +1,7 @@
 import AppKit
 import FatfishAppKit
 import FatfishCore
+import FatfishOnboard
 import SwiftUI
 
 /// How the app was started.
@@ -85,6 +86,10 @@ final class AppModel {
 
     let clock: AppClock
     let isSynthetic: Bool
+    /// `/onboard`: the task being explained, if one is.
+    let onboard: OnboardModel
+    /// The window shows `/onboard` where the timeline was. Capture carries on either way.
+    var isShowingOnboard = false
     @ObservationIgnored private let client: FatfishClient
     @ObservationIgnored private let transport: FatfishTransport?
 
@@ -129,6 +134,7 @@ final class AppModel {
     @ObservationIgnored private var pictureGeneration = 0
     @ObservationIgnored private var isWindowOpen = false
     @ObservationIgnored private var isCapturing = false
+    @ObservationIgnored private var isOpeningOnboard = false
     @ObservationIgnored private var pictureOrder: [MomentItem.ID] = []
     @ObservationIgnored private var pictureLoading: Set<MomentItem.ID> = []
     @ObservationIgnored private var mountedPictures: Set<MomentItem.ID> = []
@@ -139,12 +145,15 @@ final class AppModel {
         isSynthetic = options.synthetic
         clock = options.synthetic ? .synthetic : .system
         if options.synthetic {
+            let synthetic = SyntheticOnboardBackend()
             transport = nil
-            client = FatfishClient(backend: SyntheticBackend())
+            client = FatfishClient(backend: synthetic)
+            onboard = OnboardModel(synthetic: synthetic)
         } else {
             let live = FatfishTransport()
             transport = live
             client = FatfishClient(backend: live)
+            onboard = OnboardModel(transport: live)
         }
     }
 
@@ -174,6 +183,7 @@ final class AppModel {
         inspectTask?.cancel()
         hudTimer?.cancel()
         forgetArmTask?.cancel()
+        onboard.shutdown()
         transport?.shutdown()
     }
 
@@ -401,6 +411,26 @@ final class AppModel {
         guard let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundleURL) else { return }
         guard generation == windowGeneration, iconAttempted.contains(app) else { return }
         icons[app] = image
+    }
+
+    // MARK: Explain a task
+
+    /// ⌃⌥⌘O: opens `/onboard` on what the person was just doing, or shows the one already open.
+    func explainTask() async {
+        isShowingOnboard = true
+        guard !onboard.isOpen, !isOpeningOnboard else { return }
+        isOpeningOnboard = true
+        defer { isOpeningOnboard = false }
+        let recent = moments.isEmpty ? (try? await client.moments()) ?? [] : moments
+        guard !onboard.isOpen else { return }
+        onboard.open(recentWork: Array(recent.prefix(3)))
+    }
+
+    /// ⌘↩: commits the brief, and goes back to the timeline with it in the journal.
+    func commitOnboard() async {
+        guard await onboard.commit() else { return }
+        isShowingOnboard = false
+        await refresh()
     }
 
     // MARK: Capture

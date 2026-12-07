@@ -9,7 +9,7 @@ struct TimelineWindowView: View {
 
     var body: some View {
         @Bindable var model = model
-        TimelineContent(searchActive: searchFocused)
+        content
             .frame(minWidth: 820, minHeight: 520)
             .toolbar { toolbar }
             .searchable(text: $model.query, placement: .toolbar, prompt: "Search")
@@ -32,10 +32,31 @@ struct TimelineWindowView: View {
             }
     }
 
+    /// `/onboard` takes the timeline's place while a task is being explained.
+    private var content: some View {
+        let showsOnboard = model.isShowingOnboard && model.onboard.isOpen
+        return ZStack {
+            if showsOnboard {
+                OnboardView().transition(.opacity)
+            } else {
+                TimelineContent(searchActive: searchFocused).transition(.opacity)
+            }
+        }
+        .animation(Motion.reduced, value: showsOnboard)
+    }
+
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         // A healthy fish says nothing here either.
         if case .attention(let sentence) = model.fishState {
             ToolbarItem(placement: .navigation) { AttentionLabel(sentence: sentence) }
+        }
+        ToolbarItem(placement: .primaryAction) {
+            // With a task open, the same button, filled, goes back to the timeline and returns.
+            if model.isShowingOnboard, model.onboard.isOpen {
+                Button("Timeline", systemImage: "text.bubble.fill") { model.isShowingOnboard = false }.help("Back to the timeline")
+            } else {
+                Button("Explain a task", systemImage: "text.bubble") { Task { await model.explainTask() } }.help("Explain a task (⌃⌥⌘O)")
+            }
         }
         ToolbarItem(placement: .primaryAction) {
             Button("New note", systemImage: "square.and.pencil") { model.sheet = .note }.help("New note (⌘N)")

@@ -36,6 +36,8 @@ targets:
         product: FatfishCore
       - package: FatfishApp
         product: FatfishAppKit
+      - package: FatfishApp
+        product: FatfishOnboard
     info:
       path: App/Info.plist
       properties:
@@ -45,6 +47,9 @@ targets:
         LSApplicationCategoryType: public.app-category.productivity
         # A menu bar app: no Dock icon.
         LSUIElement: true
+        # /onboard asks for the microphone only when the person turns it on.
+        NSMicrophoneUsageDescription: fatfish turns what you say while you explain a task into words, on this Mac. The audio is not kept and nothing is sent anywhere.
+        NSSpeechRecognitionUsageDescription: fatfish recognises what you say while you explain a task on this Mac only. Nothing is sent to Apple or anyone else.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.fatfish.app
@@ -52,6 +57,8 @@ targets:
         SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
         SWIFT_APPROACHABLE_CONCURRENCY: YES
         CODE_SIGN_STYLE: Manual
+        # The hardened runtime gives no microphone without this.
+        CODE_SIGN_ENTITLEMENTS: fatfish.entitlements
         CODE_SIGN_IDENTITY: "-"
         DEVELOPMENT_TEAM: ""
         ENABLE_APP_SANDBOX: NO

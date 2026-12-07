@@ -19,14 +19,16 @@ xcodebuild -project native/FatfishApp/FatfishApp.xcodeproj -scheme FatfishApp -c
 rm -rf "$app"
 mkdir -p "$(dirname "$app")"
 ditto "$build/fatfish.app" "$app"
+# The microphone, for /onboard. Signing again drops entitlements unless they are named.
+entitlements=native/FatfishApp/fatfish.entitlements
 identity=-
 if security find-identity -p codesigning 2>/dev/null | grep '"fatfish"' | grep -vqE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED'; then
-  if codesign --force --sign fatfish --options runtime --timestamp=none "$app" 2>/dev/null; then
+  if codesign --force --sign fatfish --options runtime --timestamp=none --entitlements "$entitlements" "$app" 2>/dev/null; then
     identity=fatfish
   fi
 fi
 if [ "$identity" = - ]; then
-  codesign --force --sign - --options runtime --timestamp=none "$app"
+  codesign --force --sign - --options runtime --timestamp=none --entitlements "$entitlements" "$app"
 fi
 codesign --verify --strict "$app"
 if otool -L "$app/Contents/MacOS/fatfish" | grep -qi webkit; then

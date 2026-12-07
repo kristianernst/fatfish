@@ -30,10 +30,16 @@ extension Font {
     /// Controls, sheets and the HUD.
     static let control = Font.system(size: 13)
     static let controlStrong = Font.system(size: 13, weight: .medium)
+    /// A compact pill set beside 12.5 pt prose or inside a card.
+    static let compactControl = Font.system(size: 12, weight: .medium)
     static let hudAction = Font.system(size: 12, weight: .medium)
     static let sheetTitle = Font.system(size: 15, weight: .semibold)
     /// Provenance, captions and anything else that should stay quiet.
     static let quiet = Font.system(size: 11)
+    /// The desktop orb's surfaces, set tighter: a 13 pt title, 12 pt prose and input, 11 pt controls.
+    static let orbTitle = Font.system(size: 13, weight: .semibold)
+    static let orbBody = Font.system(size: 12)
+    static let orbControl = Font.system(size: 11)
 
     /// An app's initial or a glyph on a tile, in proportion to the tile.
     static func tile(_ side: CGFloat) -> Font { .system(size: (side * 0.56).rounded(), weight: .semibold) }
@@ -67,6 +73,7 @@ enum Metric {
     static let cardRadius: CGFloat = 12
     static let groupRadius: CGFloat = 10
     static let controlHeight: CGFloat = 28
+    static let compactControlHeight: CGFloat = 24
     static let dot: CGFloat = 7
 
     static let hudHeight: CGFloat = 36
@@ -75,6 +82,16 @@ enum Metric {
     /// The clear box the HUD floats in: room to follow a drag before it leaves.
     static let hudPanel = CGSize(width: 720, height: 132)
     static let sheet = CGSize(width: 600, height: 700)
+
+    /// The desktop orb, its note capsule and its notes sheet.
+    static let orb: CGFloat = 40
+    static let orbCapsule = CGSize(width: 300, height: 34)
+    static let orbSheetWidth: CGFloat = 288
+    static let orbGap: CGFloat = 8
+    /// How far the orb sits in from the screen's top right corner.
+    static let orbInset: CGFloat = 12
+    /// A keyframe in the brief's filmstrip.
+    static let evidence = CGSize(width: 136, height: 85)
     static let toolbarHeight: CGFloat = 52
 
     /// The corner of a tile `side` points wide: a squircle at every size.
@@ -91,6 +108,10 @@ enum Motion {
     static let reduced = Animation.easeOut(duration: 0.2)
     /// How long the HUD stays when nobody touches it.
     static let hudLinger = Duration.seconds(4)
+    /// The orb opening into its capsule and sheet, and a keyframe flying into the filmstrip.
+    static let unfold = Animation.spring(response: 0.38, dampingFraction: 0.85)
+    /// The screen's edge coming on and going off with capture.
+    static let edge = Animation.easeInOut(duration: 0.8)
 }
 
 extension EnvironmentValues {
