@@ -244,11 +244,129 @@ cmp -s "$tmp/gtk.dry-run.json" "$golden/gtk.dry-run.json" || {
   diff -u "$golden/gtk.dry-run.json" "$tmp/gtk.dry-run.json" >&2 || true
   fail "gtk dry-run golden"
 }
+
+# FAT-30: synthetic --with-image proof on the GTK content fixture (contains a
+# PasswordEntry with pw-canary-bra280-secret). Runs after golden checks so
+# existing goldens stay untouched.
+"$wl" --with-image >"$tmp/gtk.image.walker.json" 2>"$tmp/gtk.image.walker.err" || {
+  cat "$tmp/gtk.image.walker.err" >&2
+  fail "walker --with-image"
+}
+grep -q 'pw-canary-bra280-secret' "$tmp/gtk.image.walker.json" && fail "password leaked into --with-image JSON"
+grep -q 'pw-canary-bra280-secret' "$tmp/gtk.image.walker.err" && fail "password leaked into --with-image stderr"
+python3 - "$tmp/gtk.image.walker.json" <<'PY' || fail "walker --with-image validation"
+import base64
+import json
+import struct
+import sys
+import zlib
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    raw_text = fh.read()
+assert "pw-canary-bra280-secret" not in raw_text, "password canary in JSON"
+payload = json.loads(raw_text)
+assert payload["v"] == 1
+assert payload["app"] == "Fixture"
+assert payload["bundle"] == "org.fatfish.Fixture"
+
+ms = payload.get("modality_status") or {}
+assert ms.get("ax") == "ok", f"unexpected modality_status.ax: {ms!r}"
+assert ms.get("image") == "ok", f"unexpected modality_status.image: {ms!r}"
+
+img = payload.get("image")
+assert isinstance(img, dict), "missing image payload"
+assert img.get("mime_type") == "image/png", f"unexpected mime_type: {img.get('mime_type')!r}"
+assert img.get("redacted_rects_count", 0) >= 2, f"expected >=2 redacted rects (hidden entry + password entry): {img!r}"
+assert len(img.get("opaque_masks_in_stored_pixels") or []) >= 2
+
+dhash = base64.b64decode(img["tiled_dhash_base64"], validate=True)
+assert len(dhash) == 128, f"expected 128-byte dHash, got {len(dhash)}"
+
+png_bytes = base64.b64decode(img["data_base64"], validate=True)
+assert b"pw-canary-bra280-secret" not in png_bytes, "password canary in PNG bytes"
+assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n", "invalid PNG signature"
+
+pos = 8
+ihdr_w = ihdr_h = 0
+idat = bytearray()
+while pos < len(png_bytes):
+    length = struct.unpack(">I", png_bytes[pos:pos + 4])[0]
+    ctype = png_bytes[pos + 4:pos + 8]
+    chunk = png_bytes[pos + 8:pos + 8 + length]
+    pos += 12 + length
+    assert ctype in (b"IHDR", b"IDAT", b"IEND"), f"unexpected PNG chunk {ctype!r}"
+    if ctype == b"IHDR":
+        ihdr_w, ihdr_h, depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk)
+        assert (depth, color_type, comp, filt, interlace) == (8, 6, 0, 0, 0)
+    elif ctype == b"IDAT":
+        idat.extend(chunk)
+    elif ctype == b"IEND":
+        break
+
+assert ihdr_w == img["width"] and ihdr_h == img["height"], (
+    f"PNG dims {ihdr_w}x{ihdr_h} != payload {img['width']}x{img['height']}"
+)
+assert ihdr_w > 0 and ihdr_h > 0
+
+decompressed = zlib.decompress(bytes(idat))
+bpp = 4
+stride = ihdr_w * bpp
+assert len(decompressed) == ihdr_h * (1 + stride)
+pixels = bytearray(ihdr_h * stride)
+prev = bytes(stride)
+for y in range(ihdr_h):
+    ftype = decompressed[y * (1 + stride)]
+    row = bytearray(decompressed[y * (1 + stride) + 1:(y + 1) * (1 + stride)])
+    if ftype == 1:
+        for i in range(bpp, stride):
+            row[i] = (row[i] + row[i - bpp]) & 0xff
+    elif ftype == 2:
+        for i in range(stride):
+            row[i] = (row[i] + prev[i]) & 0xff
+    elif ftype == 3:
+        for i in range(stride):
+            a = row[i - bpp] if i >= bpp else 0
+            row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xff
+    elif ftype == 4:
+        for i in range(stride):
+            a = row[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            p = a + b - c
+            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+            pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+            row[i] = (row[i] + pr) & 0xff
+    elif ftype != 0:
+        raise AssertionError(f"unsupported PNG filter {ftype}")
+    pixels[y * stride:(y + 1) * stride] = row
+    prev = bytes(row)
+
+# Verify a contiguous solid #080808 (RGBA 8,8,8,255) password mask block exists.
+mask_px = b"\x08\x08\x08\xff"
+solid_rows = 0
+max_solid_run = 0
+for y in range(ihdr_h):
+    row = pixels[y * stride:(y + 1) * stride]
+    if mask_px * 16 in row:
+        solid_rows += 1
+        max_solid_run = max(max_solid_run, solid_rows)
+    else:
+        solid_rows = 0
+assert max_solid_run >= 8, f"expected solid #080808 password box block (>=16x8), got {max_solid_run} rows"
+PY
 stop_gtk
 
 # A fake key shape is rejected whole. The password canary is still absent.
 fixture secret
 "$wl" >"$tmp/secret.walker.json"
+"$wl" --with-image >"$tmp/secret.image.walker.json" 2>"$tmp/secret.image.walker.err" || fail "secret --with-image walker"
+python3 - "$tmp/secret.image.walker.json" <<'PY' || fail "secret --with-image validation"
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    p = json.load(fh)
+assert p.get("image") is None, f"secret window must suppress PNG pixels: {p.get('modality_status')!r}"
+assert (p.get("modality_status") or {}).get("image") == "secret_detected", f"unexpected status: {p.get('modality_status')!r}"
+PY
 grep -q 'pw-canary-bra280-secret' "$tmp/secret.walker.json" && fail "password was read beside a key"
 grep -q 'AKIAIOSFODNN7EXAMPLE' "$tmp/secret.walker.json" || fail "key never reached the walker"
 "$ff" capture-window --home "$tmp/ff" >"$tmp/secret.stored.json" 2>"$tmp/secret.err" || true
@@ -345,6 +463,23 @@ if command -v sway >/dev/null 2>&1 && command -v weston-terminal >/dev/null 2>&1
     }
     "$ff" capture-window --dry-run --json --home "$tmp/ff" >"$tmp/wl.dry-run.json"
     cmp -s "$tmp/wl.dry-run.json" "$golden/gtk.dry-run.json" || fail "wayland dry-run golden"
+    # FAT-30: Wayland --with-image degrades cleanly without popping a portal dialog.
+    "$wl" --with-image >"$tmp/wl.image.walker.json" 2>"$tmp/wl.image.walker.err" || {
+      cat "$tmp/wl.image.walker.err" >&2
+      fail "wayland walker --with-image"
+    }
+    python3 - "$tmp/wl.image.walker.json" <<'PY' || fail "wayland --with-image degradation"
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    payload = json.load(fh)
+ms = payload.get("modality_status") or {}
+assert ms.get("ax") == "ok", f"unexpected wayland ax status: {ms!r}"
+assert ms.get("image") == "unavailable", f"unexpected wayland image status: {ms!r}"
+assert payload.get("image") is None, "wayland must not emit image pixels"
+assert payload.get("nodes"), "wayland AX nodes must still be returned"
+PY
     # A window with no accessibility tree in front: the GTK window behind it is not read.
     setsid weston-terminal >/dev/null 2>&1 &
     weston=$!

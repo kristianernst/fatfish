@@ -1,8 +1,10 @@
 mod adversarial_boundaries;
+mod appshots;
 mod fat1_migration;
 mod fatfish_cli;
 mod feed_git;
 mod journal_contract;
+mod onboard_e2e;
 mod policy_contract;
 mod policy_properties;
 mod probes;

@@ -1,0 +1,299 @@
+//! Carbon H6 512 MiB rolling image ring eviction utility $U(i)$.
+//!
+//! When total unpinned image payload bytes exceed the ring cap (`512 MiB` by default),
+//! unpinned images are greedily evicted in ascending retention utility order:
+//!
+//! $$U(i) = w_R R(i) + w_S \min(S(i), 2.0) + w_N N(i)$$
+//!
+//! - Pinned images ($p_i = 1$) are never evicted ($U = +\infty$), yet still act as
+//!   surviving neighbors for spacing and visual novelty of adjacent unpinned frames.
+//! - Dense bursts thin logarithmically as removing alternate frames doubles surviving
+//!   neighbors' spacing $\Delta t_i$, preserving timeline anchors and recent moments.
+
+use std::collections::HashMap;
+
+use super::dhash::TiledDhash;
+
+/// Default rolling cap on unpinned image payload bytes (`512 MiB`).
+pub const DEFAULT_IMAGE_RING_BYTES: u64 = 512 * 1024 * 1024;
+
+const RECENCY_SCALE_SECS: f64 = 3600.0;
+const MIN_SPACING_SECS: f64 = 60.0;
+const LOG_THIN_ALPHA: f64 = 0.05;
+const WEIGHT_RECENCY: f64 = 0.40;
+const WEIGHT_SPACING: f64 = 0.40;
+const WEIGHT_NOVELTY: f64 = 0.20;
+
+/// One retained image entry eligible for ring accounting.
+#[derive(Clone, Debug)]
+pub struct RingEntry {
+    pub observation_id: String,
+    pub payload_id: String,
+    pub encoded_bytes: u64,
+    /// Capture wall timestamp in seconds since Unix epoch.
+    pub captured_secs: f64,
+    /// Pinned frames ($p_i = 1$) are never evicted.
+    pub pinned: bool,
+    /// Optional $4\times 4$ tiled `dHash` for visual novelty scoring.
+    pub dhash: Option<TiledDhash>,
+}
+
+/// Computes Carbon's retention utility $U(i)$ for entry `idx` among currently surviving items
+/// sorted chronologically. Returns `f64::INFINITY` for pinned items.
+pub fn retention_utility(entries: &[RingEntry], alive: &[bool], idx: usize, now_secs: f64) -> f64 {
+    let item = &entries[idx];
+    if item.pinned {
+        return f64::INFINITY;
+    }
+    let age = (now_secs - item.captured_secs).max(0.0);
+    let recency = 1.0 / (1.0 + (1.0 + age / RECENCY_SCALE_SECS).ln());
+
+    let prev = (0..idx).rev().find(|&j| alive[j]);
+    let next = (idx + 1..entries.len()).find(|&j| alive[j]);
+
+    // Removing `idx` merges `[prev, idx]` and `[idx, next]` into a gap of `left + right`.
+    // Scoring by half that resulting hole `(left + right) / 2` makes greedy eviction thin
+    // dense bursts evenly (alternating frames) instead of collapsing them from one edge.
+    let dt = match (prev, next) {
+        (Some(p), Some(n)) => {
+            let left = (item.captured_secs - entries[p].captured_secs).max(0.0);
+            let right = (entries[n].captured_secs - item.captured_secs).max(0.0);
+            0.5 * (left + right)
+        }
+        (Some(p), None) => (item.captured_secs - entries[p].captured_secs).max(0.0),
+        (None, Some(n)) => (entries[n].captured_secs - item.captured_secs).max(0.0),
+        (None, None) => f64::MAX,
+    };
+
+    let spacing = if dt == f64::MAX {
+        2.0
+    } else {
+        let target = MIN_SPACING_SECS + LOG_THIN_ALPHA * age;
+        let denom = (1.0 + target / MIN_SPACING_SECS).ln().max(1e-6);
+        ((1.0 + dt / MIN_SPACING_SECS).ln() / denom).min(2.0)
+    };
+
+    let novelty = match (prev, next) {
+        (Some(p), Some(n)) => pair_novelty(item.dhash, entries[p].dhash)
+            .min(pair_novelty(item.dhash, entries[n].dhash)),
+        (Some(p), None) => pair_novelty(item.dhash, entries[p].dhash),
+        (None, Some(n)) => pair_novelty(item.dhash, entries[n].dhash),
+        (None, None) => 1.0,
+    };
+
+    WEIGHT_RECENCY * recency + WEIGHT_SPACING * spacing + WEIGHT_NOVELTY * novelty
+}
+
+fn pair_novelty(a: Option<TiledDhash>, b: Option<TiledDhash>) -> f64 {
+    match (a, b) {
+        (Some(ha), Some(hb)) => ha.normalized_distance(&hb),
+        _ => 0.5,
+    }
+}
+
+/// Selects `observation_id`s whose `image` payloads should be evicted so total unpinned image
+/// bytes fall at or below `cap_bytes`. Pinned entries are never returned.
+pub fn select_evictions(entries: &[RingEntry], now_secs: f64, cap_bytes: u64) -> Vec<String> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut ordered: Vec<RingEntry> = entries.to_vec();
+    ordered.sort_by(|a, b| {
+        a.captured_secs
+            .total_cmp(&b.captured_secs)
+            .then_with(|| a.observation_id.cmp(&b.observation_id))
+    });
+
+    // Track ref counts per payload_id (pinned vs unpinned) so deduplicated image payloads
+    // are accounted accurately and only count against the unpinned quota when not pinned.
+    let mut payload_bytes: HashMap<&str, u64> = HashMap::new();
+    let mut pinned_refs: HashMap<&str, usize> = HashMap::new();
+    let mut unpinned_refs: HashMap<&str, usize> = HashMap::new();
+    for entry in &ordered {
+        payload_bytes.insert(entry.payload_id.as_str(), entry.encoded_bytes);
+        if entry.pinned {
+            *pinned_refs.entry(entry.payload_id.as_str()).or_insert(0) += 1;
+        } else {
+            *unpinned_refs.entry(entry.payload_id.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut unpinned_total: u64 = unpinned_refs
+        .iter()
+        .filter(|(pid, count)| **count > 0 && pinned_refs.get(*pid).copied().unwrap_or(0) == 0)
+        .map(|(pid, _)| payload_bytes[pid])
+        .sum();
+
+    if unpinned_total <= cap_bytes {
+        return Vec::new();
+    }
+
+    let effective_now = ordered
+        .iter()
+        .map(|e| e.captured_secs)
+        .fold(now_secs, f64::max);
+    let mut alive = vec![true; ordered.len()];
+    let mut evicted = Vec::new();
+
+    while unpinned_total > cap_bytes {
+        let victim = (0..ordered.len())
+            .filter(|&i| alive[i] && !ordered[i].pinned)
+            .min_by(|&a, &b| {
+                let ua = retention_utility(&ordered, &alive, a, effective_now);
+                let ub = retention_utility(&ordered, &alive, b, effective_now);
+                ua.total_cmp(&ub)
+                    .then_with(|| {
+                        ordered[a]
+                            .captured_secs
+                            .total_cmp(&ordered[b].captured_secs)
+                    })
+                    .then_with(|| ordered[a].observation_id.cmp(&ordered[b].observation_id))
+            });
+        let Some(idx) = victim else {
+            break;
+        };
+        alive[idx] = false;
+        evicted.push(ordered[idx].observation_id.clone());
+
+        let pid = ordered[idx].payload_id.as_str();
+        if let Some(refs) = unpinned_refs.get_mut(pid) {
+            *refs = refs.saturating_sub(1);
+            if *refs == 0 && pinned_refs.get(pid).copied().unwrap_or(0) == 0 {
+                unpinned_total = unpinned_total.saturating_sub(payload_bytes[pid]);
+            }
+        }
+    }
+
+    evicted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash_from_seed(seed: u64) -> TiledDhash {
+        let mut tiles = [0u64; 16];
+        for (i, slot) in tiles.iter_mut().enumerate() {
+            *slot = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((i as u64 + 1) << 3);
+        }
+        TiledDhash(tiles)
+    }
+
+    #[test]
+    fn ring_eviction_preserves_all_pinned_and_thins_dense_bursts_logarithmically() {
+        let now = 10.0 * 86_400.0; // Day 10
+        let mut entries = Vec::new();
+
+        // 5 pinned images spread across 6 days (1000 B each).
+        for i in 0..5u32 {
+            entries.push(RingEntry {
+                observation_id: format!("pin-{i}"),
+                payload_id: format!("p-pin-{i}"),
+                encoded_bytes: 1_000,
+                captured_secs: now - f64::from(i + 1) * 86_400.0,
+                pinned: true,
+                dhash: Some(hash_from_seed(100 + u64::from(i))),
+            });
+        }
+
+        // Dense burst of 40 visually near-identical frames 2 seconds apart, 3 days ago.
+        let burst_base = hash_from_seed(777);
+        for i in 0..40u32 {
+            let mut h = burst_base;
+            h.0[0] ^= u64::from(i % 2); // tiny 1-bit jitter
+            entries.push(RingEntry {
+                observation_id: format!("burst-{i:02}"),
+                payload_id: format!("p-burst-{i:02}"),
+                encoded_bytes: 1_000,
+                captured_secs: now - 3.0 * 86_400.0 + f64::from(i) * 2.0,
+                pinned: false,
+                dhash: Some(h),
+            });
+        }
+
+        // 6 isolated anchor frames 12 hours apart with distinct visuals.
+        for i in 0..6u32 {
+            entries.push(RingEntry {
+                observation_id: format!("anchor-{i}"),
+                payload_id: format!("p-anchor-{i}"),
+                encoded_bytes: 1_000,
+                captured_secs: now - (5.0 * 86_400.0) + f64::from(i) * 12.0 * 3600.0,
+                pinned: false,
+                dhash: Some(hash_from_seed(2000 + u64::from(i) * 97)),
+            });
+        }
+
+        // 8 recent high-value frames in the last 16 minutes (120 s apart).
+        for i in 0..8u32 {
+            entries.push(RingEntry {
+                observation_id: format!("recent-{i}"),
+                payload_id: format!("p-recent-{i}"),
+                encoded_bytes: 1_000,
+                captured_secs: now - f64::from(8 - i) * 120.0,
+                pinned: false,
+                dhash: Some(hash_from_seed(5000 + u64::from(i) * 31)),
+            });
+        }
+
+        // Cap unpinned images to 20 KB (20 unpinned survivors out of 54 unpinned).
+        let evicted = select_evictions(&entries, now, 20_000);
+        assert_eq!(evicted.len(), 34);
+
+        // 100% of pinned images survive.
+        for i in 0..5 {
+            assert!(!evicted.contains(&format!("pin-{i}")), "pinned evicted");
+        }
+        // All 8 recent frames survive.
+        let recent_kept = (0..8)
+            .filter(|i| !evicted.contains(&format!("recent-{i}")))
+            .count();
+        assert_eq!(recent_kept, 8, "all recent frames should survive");
+
+        // All 6 isolated anchors survive.
+        let anchors_kept = (0..6)
+            .filter(|i| !evicted.contains(&format!("anchor-{i}")))
+            .count();
+        assert_eq!(anchors_kept, 6, "all isolated anchors should survive");
+
+        // The 40-frame burst thinned logarithmically down to 6 spread-out keyframes,
+        // NOT leaving a contiguous lump at one edge.
+        let mut burst_kept_indices: Vec<u32> = (0..40u32)
+            .filter(|i| !evicted.contains(&format!("burst-{i:02}")))
+            .collect();
+        assert_eq!(burst_kept_indices.len(), 6);
+        burst_kept_indices.sort();
+        // Adjacent surviving burst indices are well spaced (min gap >= 3 frames instead of 1).
+        let min_gap = burst_kept_indices
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .min()
+            .unwrap();
+        assert!(
+            min_gap >= 3,
+            "burst should thin across time, kept indices: {burst_kept_indices:?}"
+        );
+    }
+
+    #[test]
+    fn pinned_images_never_evict_even_when_cap_is_zero() {
+        let entries = vec![
+            RingEntry {
+                observation_id: "pinned".into(),
+                payload_id: "p1".into(),
+                encoded_bytes: 500_000,
+                captured_secs: 100.0,
+                pinned: true,
+                dhash: None,
+            },
+            RingEntry {
+                observation_id: "unpinned".into(),
+                payload_id: "p2".into(),
+                encoded_bytes: 1_000,
+                captured_secs: 200.0,
+                pinned: false,
+                dhash: None,
+            },
+        ];
+        assert_eq!(select_evictions(&entries, 300.0, 0), vec!["unpinned"]);
+    }
+}

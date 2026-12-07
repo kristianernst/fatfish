@@ -1435,6 +1435,10 @@ impl Cli {
 mod tests {
     use super::*;
 
+    /// Tests that point `HOME` elsewhere hold this: it is one variable for the whole
+    /// process, and tests run in parallel.
+    static HOME_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn now() -> OffsetDateTime {
         OffsetDateTime::parse("2026-10-14T12:00:00Z", &Rfc3339).unwrap()
     }
@@ -1724,6 +1728,7 @@ mod tests {
 
     #[test]
     fn codex_home_uses_temp_env_never_real_agent_dirs() {
+        let _home = HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let real_home = std::env::var_os("HOME");
         let real_codex = std::env::var_os("CODEX_HOME");
         let tmp = std::env::temp_dir().join(format!("fatfish-codex-home-{}", std::process::id()));
@@ -1806,6 +1811,7 @@ mod tests {
 
     #[test]
     fn codex_files_skip_zst_and_read_jsonl_under_temp() {
+        let _home = HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("fatfish-codex-files-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let day = tmp.join("2026").join("10").join("14");
@@ -2070,6 +2076,7 @@ mod tests {
 
     #[test]
     fn cursor_home_uses_temp_env_never_real_agent_dirs() {
+        let _home = HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let real_home = std::env::var_os("HOME");
         let real_cursor = std::env::var_os("CURSOR_CONFIG_DIR");
         let tmp = std::env::temp_dir().join(format!("fatfish-cursor-home-{}", std::process::id()));

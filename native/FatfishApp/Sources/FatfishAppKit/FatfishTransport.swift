@@ -1,0 +1,603 @@
+import Darwin
+import FatfishCore
+import Foundation
+import os
+
+/// The `fatfish` installed on this Mac, reached only by running it: one `fatfish rpc` child kept
+/// open over anonymous pipes, and one run per request for what `rpc` doesn't carry or for a fatfish
+/// that has no `rpc`. It never opens the key or the journal itself, and never a socket.
+///
+/// Its work performs bounded non-blocking `poll()` I/O on a queue of its own, never blocking the
+/// cooperative pool and never wedging indefinitely on a stalled child.
+public actor FatfishTransport: FatfishBackend {
+    private let executable: URL
+    private let maxReplyBytes: Int
+    private let requestTimeout: Duration
+    private let queue = DispatchSerialQueue(label: "org.fatfish.transport")
+    private let registry = ActiveChildRegistry()
+    private var child: Child?
+    private var hasRPC = true
+    private var answered = false
+    private var lastExecutableStamp: ExecutableStamp?
+    private var consecutiveRPCFailures = 0
+    private var rpcBackoffUntil: ContinuousClock.Instant?
+
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    public nonisolated var capabilityVersion: UInt64 {
+        ExecutableStamp.of(executable)?.versionHash ?? 0
+    }
+
+    /// `maxReplyBytes` is more than any reply the app asks for. A longer one is dropped, not buffered.
+    public init(
+        executable: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/fatfish"),
+        maxReplyBytes: Int = 16 * 1024 * 1024,
+        requestTimeout: Duration = .seconds(15)
+    ) {
+        self.executable = executable
+        self.maxReplyBytes = maxReplyBytes
+        self.requestTimeout = requestTimeout
+    }
+
+    /// Bounded synchronous teardown safe to call from `applicationWillTerminate(_:)` without
+    /// waiting behind a wedged request on the transport queue.
+    public nonisolated func shutdown() {
+        registry.terminateAll(gracePeriodMs: 200)
+    }
+
+    /// A `fatfish <arguments>` whose stdin stays open for its caller to write, as `onboard record`
+    /// reads. It is in the same registry, so `shutdown()` ends it too.
+    package nonisolated func spawn(_ arguments: [String]) throws(FatfishError) -> Child {
+        try Child(executable, arguments, registry: registry)
+    }
+
+    public func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data? {
+        refreshCapabilityIfBinaryChanged()
+        guard hasRPC else { return nil }
+        if let until = rpcBackoffUntil, ContinuousClock.now < until {
+            throw .unreadable
+        }
+        let cancel = CancelFlag()
+        let deadline = ContinuousClock.now + requestTimeout
+        let result: Result<Data?, FatfishError> = await withTaskCancellationHandler {
+            Result { () throws(FatfishError) in
+                try self.rpcLocked(line, id: id, deadline: deadline, cancel: cancel)
+            }
+        } onCancel: {
+            cancel.cancel()
+        }
+        return try result.get()
+    }
+
+    public func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data {
+        refreshCapabilityIfBinaryChanged()
+        let cancel = CancelFlag()
+        let deadline = ContinuousClock.now + requestTimeout
+        let result: Result<Data, FatfishError> = await withTaskCancellationHandler {
+            Result { () throws(FatfishError) in
+                try self.runLocked(arguments, stdin: stdin, deadline: deadline, cancel: cancel)
+            }
+        } onCancel: {
+            cancel.cancel()
+        }
+        return try result.get()
+    }
+
+    private func rpcLocked(_ line: Data, id: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag) throws(FatfishError) -> Data? {
+        var retried = false
+        while true {
+            if cancel.isCancelled { throw .busy }
+            // A child that left while idle is replaced before anything is sent.
+            if child?.process.isRunning != true {
+                stop(graceful: true)
+                child = try Child(executable, ["rpc"], registry: registry)
+            }
+            guard let active = child else { throw .unreadable }
+            let sent = active.write(line, deadline: deadline, cancel: cancel)
+            if sent, let reply = active.readLine(limit: maxReplyBytes, deadline: deadline, cancel: cancel), RPCCodec.replyID(reply) == id {
+                answered = true
+                consecutiveRPCFailures = 0
+                rpcBackoffUntil = nil
+                return reply
+            }
+            // The child is gone, timed out, cancelled, or printed what answers nothing asked.
+            let wasCancelled = cancel.isCancelled
+            let timedOut = ContinuousClock.now >= deadline
+            let exitCode = stop(graceful: !wasCancelled && !timedOut)
+            if exitCode == 64, !answered {
+                hasRPC = false
+                consecutiveRPCFailures = 0
+                rpcBackoffUntil = nil
+                return nil
+            }
+            if wasCancelled { throw .busy }
+            if timedOut {
+                recordRPCFailure()
+                throw .busy
+            }
+            // A line the child never took in full was never run, so it goes to a new child once.
+            // One it took may have been run: that is not sent twice.
+            guard !sent, !retried else {
+                recordRPCFailure()
+                throw .unreadable
+            }
+            retried = true
+        }
+    }
+
+    private func runLocked(
+        _ arguments: [String], stdin: Data?, deadline: ContinuousClock.Instant, cancel: CancelFlag
+    ) throws(FatfishError) -> Data {
+        if cancel.isCancelled { throw .busy }
+        let processChild = try Child(executable, arguments, registry: registry)
+        let outcome = processChild.exchange(stdin: stdin, maxReplyBytes: maxReplyBytes, deadline: deadline, cancel: cancel)
+        switch outcome {
+        case .completed(let data):
+            processChild.finish(graceful: true)
+            return data
+        case .oversized:
+            processChild.finish(graceful: false)
+            throw .unreadable
+        case .timedOut, .cancelled:
+            processChild.finish(graceful: false)
+            throw .busy
+        }
+    }
+
+    private func recordRPCFailure() {
+        consecutiveRPCFailures += 1
+        if consecutiveRPCFailures >= 2 {
+            let delaySeconds = min(8.0, 0.5 * pow(2.0, Double(consecutiveRPCFailures - 2)))
+            rpcBackoffUntil = ContinuousClock.now + .milliseconds(Int(delaySeconds * 1000))
+        }
+    }
+
+    private func refreshCapabilityIfBinaryChanged() {
+        let stamp = ExecutableStamp.of(executable)
+        if let last = lastExecutableStamp, stamp != last {
+            hasRPC = true
+            answered = false
+            consecutiveRPCFailures = 0
+            rpcBackoffUntil = nil
+            stop(graceful: true)
+        }
+        lastExecutableStamp = stamp
+    }
+
+    /// Ends the rpc child and says how it exited. Closing its stdin is how `fatfish rpc` is asked to leave.
+    @discardableResult
+    private func stop(graceful: Bool) -> Int32? {
+        guard let child else { return nil }
+        self.child = nil
+        return child.finish(graceful: graceful)
+    }
+}
+
+private struct ExecutableStamp: Equatable {
+    let inode: UInt64
+    let mtimeSec: Int64
+    let mtimeNsec: Int64
+    let size: UInt64
+
+    var versionHash: UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for part in [inode, UInt64(bitPattern: mtimeSec), UInt64(bitPattern: mtimeNsec), size] {
+            h ^= part
+            h &*= 0x0000_0100_0000_01b3
+        }
+        return h
+    }
+
+    static func of(_ url: URL) -> ExecutableStamp? {
+        let resolved = url.resolvingSymlinksInPath()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+            let inode = attrs[.systemFileNumber] as? UInt64,
+            let mtime = attrs[.modificationDate] as? Date,
+            let size = attrs[.size] as? UInt64
+        else { return nil }
+        let ti = mtime.timeIntervalSince1970
+        let sec = Int64(ti)
+        let nsec = Int64((ti - Double(sec)) * 1_000_000_000)
+        return ExecutableStamp(inode: inode, mtimeSec: sec, mtimeNsec: nsec, size: size)
+    }
+}
+
+package final class CancelFlag: Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: false)
+    package init() {}
+    package var isCancelled: Bool { state.withLock { $0 } }
+    package func cancel() { state.withLock { $0 = true } }
+}
+
+private final class ActiveChildRegistry: Sendable {
+    private struct State {
+        var isShutDown = false
+        var nextToken: UInt64 = 1
+        var processes: [UInt64: Process] = [:]
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var isShutDown: Bool { state.withLock(\.isShutDown) }
+
+    func allocateToken() -> UInt64 {
+        state.withLock { s in
+            let token = s.nextToken
+            s.nextToken &+= 1
+            return token
+        }
+    }
+
+    /// Returns `false` if shutdown has already begun (caller must terminate and fail fast).
+    /// Skips inserting if the process already exited before registration.
+    func register(token: UInt64, process: Process) -> Bool {
+        state.withLock { s in
+            guard !s.isShutDown else { return false }
+            if process.isRunning {
+                s.processes[token] = process
+            }
+            return true
+        }
+    }
+
+    func unregister(token: UInt64) {
+        state.withLock { _ = $0.processes.removeValue(forKey: token) }
+    }
+
+    func terminateAll(gracePeriodMs: Int) {
+        let snapshot = state.withLock { s -> [Process] in
+            s.isShutDown = true
+            let list = Array(s.processes.values)
+            s.processes.removeAll()
+            return list
+        }
+        guard !snapshot.isEmpty else { return }
+        for process in snapshot where process.isRunning {
+            process.terminate()
+        }
+        let deadline = ContinuousClock.now + .milliseconds(gracePeriodMs)
+        while ContinuousClock.now < deadline {
+            if !snapshot.contains(where: \.isRunning) { break }
+            usleep(10_000)
+        }
+        for process in snapshot where process.isRunning {
+            let pid = process.processIdentifier
+            if pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+    }
+}
+
+/// Minimal subprocess environment allowlist: strips ambient secrets and `DYLD_*`/`LD_*` injectors,
+/// normalizes UTF-8, and drops any value containing NUL bytes before `Process.run()`.
+private func sanitizedEnvironment() -> [String: String] {
+    func clean(_ value: String) -> String? {
+        let utf8 = String(decoding: value.utf8, as: UTF8.self)
+        return utf8.contains("\0") ? nil : utf8
+    }
+    let inherited = ProcessInfo.processInfo.environment
+    var env: [String: String] = [
+        "HOME": clean(inherited["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path)
+            ?? FileManager.default.homeDirectoryForCurrentUser.path,
+        "PATH": "/usr/bin:/bin",
+    ]
+    for key in ["TZ", "LANG", "FATFISH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
+        if let raw = inherited[key], !raw.isEmpty, let safe = clean(raw) {
+            env[key] = safe
+        }
+    }
+    return env
+}
+
+private func setNonBlocking(_ fd: Int32) {
+    let flags = fcntl(fd, F_GETFL)
+    if flags >= 0 {
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    }
+}
+
+private func pollSliceMs(until deadline: ContinuousClock.Instant) -> Int32 {
+    let remaining = deadline - ContinuousClock.now
+    let (sec, atto) = remaining.components
+    if sec < 0 || (sec == 0 && atto <= 0) { return 0 }
+    let ms = sec * 1000 + atto / 1_000_000_000_000_000
+    return Int32(max(1, min(50, ms)))
+}
+
+/// One `fatfish` process with non-blocking pipes on its stdin and stdout. What it prints on stderr
+/// is for a person at a terminal, and is dropped.
+package final class Child {
+    enum ExchangeOutcome {
+        case completed(Data)
+        case oversized
+        case timedOut
+        case cancelled
+    }
+
+    let process = Process()
+    private let input: FileHandle
+    private let output: FileHandle
+    private let registry: ActiveChildRegistry
+    private let registryToken: UInt64
+    private var inputClosed = false
+    private var outputClosed = false
+    private var finished = false
+    private var pending = Data()
+
+    fileprivate init(_ executable: URL, _ arguments: [String], registry: ActiveChildRegistry) throws(FatfishError) {
+        // Normalize UTF-8 and reject NUL bytes before Foundation bridges strings to C argv
+        // (preventing uncaught ObjC NSInvalidArgumentException in `Process.run()`).
+        var safeArgs: [String] = []
+        safeArgs.reserveCapacity(arguments.count)
+        for arg in arguments {
+            let normalized = String(decoding: arg.utf8, as: UTF8.self)
+            guard !normalized.contains("\0") else { throw .usage }
+            safeArgs.append(normalized)
+        }
+        self.registry = registry
+        let token = registry.allocateToken()
+        self.registryToken = token
+        let stdin = Pipe(), stdout = Pipe()
+        process.executableURL = executable
+        process.arguments = safeArgs
+        process.currentDirectoryURL = URL(fileURLWithPath: "/")
+        process.environment = sanitizedEnvironment()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        input = stdin.fileHandleForWriting
+        output = stdout.fileHandleForReading
+        // A write to a child that has left fails with EPIPE. It does not end this app with SIGPIPE.
+        _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
+        setNonBlocking(input.fileDescriptor)
+        setNonBlocking(output.fileDescriptor)
+        guard !registry.isShutDown else {
+            try? input.close()
+            try? output.close()
+            inputClosed = true
+            outputClosed = true
+            finished = true
+            throw .busy
+        }
+        process.terminationHandler = { [registry] _ in
+            registry.unregister(token: token)
+        }
+        do {
+            try process.run()
+        } catch {
+            try? input.close()
+            try? output.close()
+            inputClosed = true
+            outputClosed = true
+            finished = true
+            throw .notInstalled
+        }
+        if !registry.register(token: token, process: process) {
+            finish(graceful: false)
+            throw .busy
+        }
+    }
+
+    deinit {
+        if !finished {
+            finish(graceful: true)
+        }
+    }
+
+    package func closeInput() {
+        guard !inputClosed else { return }
+        inputClosed = true
+        try? input.close()
+    }
+
+    private func closeOutput() {
+        guard !outputClosed else { return }
+        outputClosed = true
+        try? output.close()
+    }
+
+    /// False when the child left, timed out, or was cancelled before taking all of `data`.
+    package func write(_ data: Data, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Bool {
+        guard !inputClosed else { return false }
+        let fd = input.fileDescriptor
+        return data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return true }
+            var sent = 0
+            while sent < bytes.count {
+                if cancel.isCancelled || ContinuousClock.now >= deadline { return false }
+                let count = Darwin.write(fd, base + sent, bytes.count - sent)
+                if count > 0 {
+                    sent += count
+                } else if count < 0 && errno == EINTR {
+                    continue
+                } else if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let slice = pollSliceMs(until: deadline)
+                    if slice <= 0 { return false }
+                    let ready = Darwin.poll(&pfd, 1, slice)
+                    if ready < 0 && errno != EINTR { return false }
+                    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { return false }
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    /// Multiplexes stdin writes and stdout reads via `poll()` so a >64 KiB payload can never
+    /// deadlock both pipes.
+    func exchange(stdin: Data?, maxReplyBytes: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> ExchangeOutcome {
+        let stdinData = stdin ?? Data()
+        var sent = 0
+        if stdinData.isEmpty {
+            closeInput()
+        }
+        var printed = Data()
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        let outFD = output.fileDescriptor
+
+        while true {
+            if cancel.isCancelled { return .cancelled }
+            if ContinuousClock.now >= deadline { return .timedOut }
+
+            var pfds: [pollfd] = [pollfd(fd: outFD, events: Int16(POLLIN), revents: 0)]
+            let writing = !inputClosed && sent < stdinData.count
+            if writing {
+                pfds.append(pollfd(fd: input.fileDescriptor, events: Int16(POLLOUT), revents: 0))
+            }
+
+            let slice = pollSliceMs(until: deadline)
+            if slice <= 0 { return .timedOut }
+            let ready = pfds.withUnsafeMutableBufferPointer { buf in
+                Darwin.poll(buf.baseAddress, nfds_t(buf.count), slice)
+            }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return .completed(printed)
+            }
+            if ready == 0 { continue }
+
+            // Drain stdout whenever readable.
+            let outEvents = pfds[0].revents
+            if (outEvents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                var eof = false
+                while true {
+                    let count = Darwin.read(outFD, &chunk, chunk.count)
+                    if count > 0 {
+                        if printed.count + count > maxReplyBytes {
+                            return .oversized
+                        }
+                        printed.append(contentsOf: chunk[..<count])
+                    } else if count == 0 {
+                        eof = true
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                        break
+                    } else {
+                        eof = true
+                        break
+                    }
+                }
+                if eof {
+                    closeInput()
+                    return .completed(printed)
+                }
+            }
+
+            // Push stdin whenever writable.
+            if writing, pfds.count > 1 {
+                let inEvents = pfds[1].revents
+                if (inEvents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                    closeInput()
+                } else if (inEvents & Int16(POLLOUT)) != 0 {
+                    let inFD = input.fileDescriptor
+                    stdinData.withUnsafeBytes { bytes in
+                        guard let base = bytes.baseAddress else { return }
+                        while sent < bytes.count {
+                            let count = Darwin.write(inFD, base + sent, bytes.count - sent)
+                            if count > 0 {
+                                sent += count
+                            } else if count < 0 && errno == EINTR {
+                                continue
+                            } else if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                break
+                            } else {
+                                closeInput()
+                                break
+                            }
+                        }
+                    }
+                    if sent >= stdinData.count {
+                        closeInput()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads one non-blocking chunk from stdout within `deadline`, or nil on EOF/timeout/cancel.
+    private func readChunk(deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Data? {
+        guard !outputClosed else { return nil }
+        let fd = output.fileDescriptor
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            if cancel.isCancelled || ContinuousClock.now >= deadline { return nil }
+            let count = Darwin.read(fd, &chunk, chunk.count)
+            if count > 0 { return Data(chunk[..<count]) }
+            if count == 0 { return nil }
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let slice = pollSliceMs(until: deadline)
+                if slice <= 0 { return nil }
+                let ready = Darwin.poll(&pfd, 1, slice)
+                if ready < 0 && errno != EINTR { return nil }
+                continue
+            }
+            return nil
+        }
+    }
+
+    /// The next line the child prints, without its newline. Nil when the child closes its stdout
+    /// first, times out, is cancelled, or when the line runs past `limit`.
+    package func readLine(limit: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Data? {
+        var scanned = 0
+        while true {
+            if let newline = pending[scanned...].firstIndex(of: 0x0A) {
+                guard newline <= limit else {
+                    pending = Data()
+                    return nil
+                }
+                let line = Data(pending[..<newline])
+                pending.removeSubrange(...newline)
+                if pending.isEmpty { pending = Data() }
+                return line
+            }
+            scanned = pending.count
+            guard scanned <= limit, let chunk = readChunk(deadline: deadline, cancel: cancel) else {
+                pending = Data()
+                return nil
+            }
+            pending.append(chunk)
+        }
+    }
+
+    /// Closes both pipes, waits with bounded `SIGTERM` -> `SIGKILL` escalation, and returns exit
+    /// status (or nil if terminated by signal).
+    @discardableResult
+    package func finish(graceful: Bool) -> Int32? {
+        guard !finished else {
+            return process.terminationReason == .exit ? process.terminationStatus : nil
+        }
+        finished = true
+        closeInput()
+        closeOutput()
+        pending = Data()
+
+        let pid = process.processIdentifier
+        if graceful {
+            waitForExit(upToMs: 300)
+        }
+        if process.isRunning {
+            process.terminate()
+            waitForExit(upToMs: 300)
+        }
+        if process.isRunning, pid > 0 {
+            _ = Darwin.kill(pid, SIGKILL)
+        }
+        registry.unregister(token: registryToken)
+        process.waitUntilExit()
+        return process.terminationReason == .exit ? process.terminationStatus : nil
+    }
+
+    private func waitForExit(upToMs: Int) {
+        let deadline = ContinuousClock.now + .milliseconds(upToMs)
+        while process.isRunning && ContinuousClock.now < deadline {
+            usleep(10_000)
+        }
+    }
+}
