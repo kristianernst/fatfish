@@ -13,7 +13,8 @@ public final class FloatingHUDPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = false
         hidesOnDeactivate = false
-        isReleasedWhenClosed = true
+        // Swift ARC owns the panel via AppDelegate.hud; false avoids AppKit's unbalanced autorelease on close().
+        isReleasedWhenClosed = false
     }
 
     public override var canBecomeKey: Bool { false }

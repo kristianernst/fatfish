@@ -93,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.model.windowClosed()
         }
         timelineWindow = controller
+        model.windowOpened()
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
     }
@@ -133,7 +134,8 @@ private final class TimelineWindowController: NSWindowController, NSWindowDelega
         window.minSize = NSSize(width: 820, height: 520)
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.toolbarStyle = .unified
-        window.isReleasedWhenClosed = true
+        // Swift ARC owns the window via TimelineWindowController; false prevents unbalanced autorelease.
+        window.isReleasedWhenClosed = false
         window.center()
         super.init(window: window)
         window.delegate = self

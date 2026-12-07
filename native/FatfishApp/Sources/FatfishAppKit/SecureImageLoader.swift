@@ -34,8 +34,9 @@ public enum SecureImageLoader {
         guard (st.st_mode & 0o077) == 0 else { return nil }
         guard st.st_size > 0, st.st_size <= Int64(maxImageBytes) else { return nil }
 
-        // Verified as our own owner-only regular file; always remove plaintext view file on exit.
-        defer { _ = Darwin.unlink(path) }
+        // Verified as our own owner-only regular file; unlink immediately while `fd` holds the inode
+        // alive until `close(fd)`, minimizing plaintext disk lifetime and avoiding races with `inspect()`.
+        _ = Darwin.unlink(path)
 
         let expected = Int(st.st_size)
         var data = Data()

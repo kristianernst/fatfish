@@ -106,7 +106,7 @@ public enum WindowCaptureBridge {
 
         // Check window title for private/incognito browsing or OS auth prompts BEFORE walking children.
         let windowTitle = sanitizeText(attribute(window, kAXTitleAttribute) as? String ?? "")
-        if let reason = WindowExclusion.checkWindowTitle(windowTitle) {
+        if let reason = WindowExclusion.checkWindowTitle(windowTitle, bundleID: app.bundleID) {
             switch reason {
             case .privateWindow: throw .privateWindow
             case .excludedApp: throw .excludedApp
@@ -183,7 +183,7 @@ public enum WindowCaptureBridge {
     }
 
     private static func sanitizeText(_ text: String) -> String {
-        String(decoding: Array(text.utf8), as: UTF8.self)
+        String(decoding: text.utf8, as: UTF8.self)
     }
 
     private static func isSecure(role: AnyObject?, subrole: AnyObject?) -> Bool {

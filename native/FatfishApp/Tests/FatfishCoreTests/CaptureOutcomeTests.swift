@@ -138,6 +138,8 @@ import Testing
 
         for title in [
             "Search — Private Browsing",
+            "New Private Tab - Brave",
+            "Private Window",
             "Docs - Google Chrome (Incognito)",
             "Page [InPrivate]",
             "Window — Private",
@@ -146,7 +148,12 @@ import Testing
         ] {
             #expect(WindowExclusion.checkWindowTitle(title) == .privateWindow, "expected private: \(title)")
         }
+        #expect(WindowExclusion.checkWindowTitle("New Incognito Tab - Google Chrome", bundleID: "com.google.Chrome") == .privateWindow)
+        #expect(WindowExclusion.checkWindowTitle("InPrivate browsing", bundleID: "com.microsoft.edgemac") == .privateWindow)
         #expect(WindowExclusion.checkWindowTitle("Unlock Login Keychain") == .excludedApp)
-        #expect(WindowExclusion.checkWindowTitle("Release notes — Safari") == nil)
+        #expect(WindowExclusion.checkWindowTitle("Unlock your vault") == .excludedApp)
+        #expect(WindowExclusion.checkWindowTitle("Sign in with passkey") == .excludedApp)
+        #expect(WindowExclusion.checkWindowTitle("Release notes — Safari", bundleID: "com.apple.Safari") == nil)
+        #expect(WindowExclusion.isExcludedApp(bundleID: "com.apple.systempreferences.security.extension", appName: "Privacy"))
     }
 }

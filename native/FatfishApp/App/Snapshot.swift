@@ -13,6 +13,7 @@ enum Snapshot {
         // ImageRenderer leaves glass out, and what is on it, until the process has a window that
         // hosts SwiftUI. This one is never put on screen. Measured on macOS 27.2, screen locked.
         let stage = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: .borderless, backing: .buffered, defer: false)
+        stage.isReleasedWhenClosed = false
         stage.contentView = NSHostingView(rootView: Text(""))
         defer { stage.close() }
         let model = AppModel(options: .current)

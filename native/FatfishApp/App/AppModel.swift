@@ -119,8 +119,11 @@ final class AppModel {
     @ObservationIgnored private var forgetArmTask: Task<Void, Never>?
     @ObservationIgnored private var syntheticCaptures = 0
     @ObservationIgnored private var refreshGeneration = 0
+    @ObservationIgnored private var windowGeneration = 0
+    @ObservationIgnored private var isWindowOpen = false
     @ObservationIgnored private var isCapturing = false
     @ObservationIgnored private var pictureOrder: [MomentItem.ID] = []
+    @ObservationIgnored private var pictureLoading: Set<MomentItem.ID> = []
     @ObservationIgnored private var iconAttempted: Set<String> = []
     @ObservationIgnored private var iconOrder: [String] = []
 
@@ -177,8 +180,10 @@ final class AppModel {
         do {
             nextStatus = .success(try await client.status())
         } catch {
+            guard !Task.isCancelled else { return }
             nextStatus = .failure(error)
         }
+        guard !Task.isCancelled else { return }
         if status != nextStatus { status = nextStatus }
     }
 
@@ -204,11 +209,17 @@ final class AppModel {
         if selected == nil { selection = sections.first?.moments.first?.id }
     }
 
-    /// Reads status and timeline together (used by snapshots, after captures/notes/settings changes).
+    /// Reads status and (when the timeline window is open or in synthetic mode) the timeline.
     func refresh() async {
         await refreshStatus()
         guard !Task.isCancelled else { return }
-        await refreshTimeline()
+        if isWindowOpen || isSynthetic {
+            await refreshTimeline()
+        }
+    }
+
+    func windowOpened() {
+        isWindowOpen = true
     }
 
     /// Keeps status fresh for the fish while the app runs, window or no window. The timeline is
@@ -225,10 +236,15 @@ final class AppModel {
 
     /// The window closed: release everything read from the journal and cached bitmaps.
     func windowClosed() {
+        isWindowOpen = false
+        windowGeneration += 1
         refreshGeneration += 1
+        selection = nil
+        itemSelection = nil
         sections = []
         pictures = [:]
         pictureOrder = []
+        pictureLoading = []
         icons = [:]
         iconAttempted = []
         iconOrder = []
@@ -236,6 +252,12 @@ final class AppModel {
         notice = nil
         cancelForget()
         inspect(nil)
+    }
+
+    func clearPictures() {
+        pictures = [:]
+        pictureOrder = []
+        pictureLoading = []
     }
 
     func move(_ delta: Int) {
@@ -262,32 +284,36 @@ final class AppModel {
         scope = .all
     }
 
-    /// Loads downsampled thumbnails for the selected moment's windows off MainActor, unlinking
-    /// materialized view files immediately after decoding, and evicts previous moment's images.
-    func loadPictures() async {
-        pictures = [:]
-        pictureOrder = []
-        guard let moment = selected else { return }
-        let momentID = moment.id
-        for item in moment.items where item.hasImage {
-            guard !Task.isCancelled, selection == momentID else { return }
-            guard let url = await client.image(of: item.id) else {
-                guard !Task.isCancelled, selection == momentID else { return }
-                continue
-            }
-            // Always unlink & decode off MainActor (even if selection changed mid-fetch, clean up the view file).
-            let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 960)
-            guard !Task.isCancelled, selection == momentID else { return }
-            if let decoded {
-                storePicture(decoded, for: item.id)
-            }
+    /// Lazily loads a single visible card's downsampled thumbnail off MainActor, unlinking the
+    /// materialized view file immediately after `fstat` and maintaining a bounded LRU cache.
+    func ensurePicture(for item: MomentItem) async {
+        guard !isSynthetic, item.hasImage else { return }
+        if pictures[item.id] != nil {
+            touchPictureLRU(item.id)
+            return
         }
+        guard !pictureLoading.contains(item.id), let momentID = selection else { return }
+        let generation = windowGeneration
+        pictureLoading.insert(item.id)
+        defer { pictureLoading.remove(item.id) }
+
+        guard let url = await client.image(of: item.id) else { return }
+        // Always unlink & decode off MainActor so no materialized view file is left behind.
+        let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 960)
+        guard generation == windowGeneration, selection == momentID else { return }
+        if let decoded {
+            storePicture(decoded, for: item.id)
+        }
+    }
+
+    private func touchPictureLRU(_ id: MomentItem.ID) {
+        pictureOrder.removeAll { $0 == id }
+        pictureOrder.append(id)
     }
 
     private func storePicture(_ image: NSImage, for id: MomentItem.ID) {
         pictures[id] = image
-        pictureOrder.removeAll { $0 == id }
-        pictureOrder.append(id)
+        touchPictureLRU(id)
         while pictureOrder.count > Self.maxCachedPictures {
             let evicted = pictureOrder.removeFirst()
             pictures.removeValue(forKey: evicted)
@@ -323,14 +349,13 @@ final class AppModel {
     }
 
     /// Asynchronously resolves and caches a 36x36 rasterized icon for `app` off MainActor.
+    /// Guarded by `windowGeneration` (not `Task.isCancelled`) so a scrolled-away row still delivers
+    /// its decoded icon to remaining rows without poisoning `iconAttempted`. Tracks misses in LRU
+    /// order so `iconAttempted` stays strictly bounded to `maxCachedIcons`.
     func ensureIcon(for app: String) async {
         guard !isSynthetic, !iconAttempted.contains(app) else { return }
+        let generation = windowGeneration
         iconAttempted.insert(app)
-        guard SecureImageLoader.isSafeAppName(app) else { return }
-        let runningBundleURL = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.bundleURL
-        guard let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundleURL) else { return }
-        guard !Task.isCancelled else { return }
-        icons[app] = image
         iconOrder.removeAll { $0 == app }
         iconOrder.append(app)
         while iconOrder.count > Self.maxCachedIcons {
@@ -338,6 +363,11 @@ final class AppModel {
             icons.removeValue(forKey: evicted)
             iconAttempted.remove(evicted)
         }
+        guard SecureImageLoader.isSafeAppName(app) else { return }
+        let runningBundleURL = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.bundleURL
+        guard let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundleURL) else { return }
+        guard generation == windowGeneration else { return }
+        icons[app] = image
     }
 
     // MARK: Capture

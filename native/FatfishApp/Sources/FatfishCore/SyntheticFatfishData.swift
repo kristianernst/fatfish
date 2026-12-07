@@ -138,7 +138,17 @@ public actor SyntheticBackend: FatfishBackend {
         case "show":
             return Self.reply(show(options.one("--id")))
         case "ingest":
-            return Self.reply(store("note", locator: nil, text: options.one("--text") ?? "").map(Self.oneShot))
+            let text: String
+            if let argText = options.one("--text") {
+                text = argText
+            } else if let stdin, let json = (try? JSONSerialization.jsonObject(with: stdin)) as? [String: Any],
+                let body = json["text"] as? String
+            {
+                text = body
+            } else {
+                text = ""
+            }
+            return Self.reply(store("note", locator: nil, text: text).map(Self.oneShot))
         case "capture":
             return Self.reply(capture(stdin ?? Data()).map(Self.oneShot))
         case "source":

@@ -2,11 +2,17 @@ import Foundation
 
 /// A `fatfish` to talk to. FatfishTransport is the one installed on this Mac; SyntheticBackend is made up.
 public protocol FatfishBackend: Sendable {
+    /// Changes when the underlying `fatfish` binary is upgraded so cached capability latches reset.
+    nonisolated var capabilityVersion: UInt64 { get }
     /// One `fatfish rpc` request line, and the reply line that answers `id`. Nil when this
     /// fatfish has no `rpc`.
     func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data?
     /// One `fatfish <arguments>` run to its end: what it printed. A refusal is a line of that.
     func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data
+}
+
+public extension FatfishBackend {
+    nonisolated var capabilityVersion: UInt64 { 0 }
 }
 
 public enum SourceAction: String, Hashable, Sendable {
@@ -33,8 +39,21 @@ public actor FatfishClient {
     private var hasRPC = true
     /// Cleared the first time this fatfish turns `recent --moments` down.
     private var serverGroupsMoments = true
+    private var lastCapabilityVersion: UInt64
 
-    public init(backend: any FatfishBackend) { self.backend = backend }
+    public init(backend: any FatfishBackend) {
+        self.backend = backend
+        self.lastCapabilityVersion = backend.capabilityVersion
+    }
+
+    private func syncBackendCapabilities() {
+        let current = backend.capabilityVersion
+        if current != lastCapabilityVersion {
+            lastCapabilityVersion = current
+            hasRPC = true
+            serverGroupsMoments = true
+        }
+    }
 
     public func status() async throws(FatfishError) -> JournalStatus {
         try await send(.status, as: StatusReply.self).status
@@ -42,6 +61,7 @@ public actor FatfishClient {
 
     /// The newest moments, newest first.
     public func moments(in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
+        syncBackendCapabilities()
         let recent = RPCRequest.recent(RPCQuery(feeders: scope.feeders))
         let items = try await items(recent)
         guard !items.isEmpty else { return [] }
@@ -135,6 +155,7 @@ public actor FatfishClient {
     }
 
     private func send<R: Decodable>(_ request: RPCRequest, as type: R.Type) async throws(FatfishError) -> R {
+        syncBackendCapabilities()
         if hasRPC {
             nextID += 1
             if let reply = try await backend.rpc(request.line(id: nextID), id: nextID) {

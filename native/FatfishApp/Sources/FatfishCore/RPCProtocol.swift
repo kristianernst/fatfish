@@ -33,8 +33,10 @@ public enum RPCRequest: Hashable, Sendable {
     case capture(window: Data)
 
     /// Search takes plain words, eight at most. A leading dash would read as an option in a one-shot run.
+    /// Normalizes UTF-8 and strips NUL bytes so `Process.arguments` never encounters lone surrogates or NULs.
     public static func words(_ terms: String) -> [String] {
-        terms.split(whereSeparator: \.isWhitespace).map { String($0.drop { $0 == "-" }) }.filter { !$0.isEmpty }.prefix(8).map { $0 }
+        let safe = String(decoding: terms.utf8, as: UTF8.self).replacingOccurrences(of: "\0", with: "")
+        return safe.split(whereSeparator: \.isWhitespace).map { String($0.drop { $0 == "-" }) }.filter { !$0.isEmpty }.prefix(8).map { $0 }
     }
 
     /// One `fatfish rpc` request: a JSON object and a newline. The window travels as a string,
@@ -88,20 +90,38 @@ public enum RPCRequest: Hashable, Sendable {
         return encoded
     }
 
-    /// The same request as one run of a fatfish without `rpc`.
+    /// The same request as one run of a fatfish without `rpc`. Notes travel over anonymous-pipe
+    /// `stdin` rather than `argv` so plaintext notes and pasted secrets never appear in `ps` / `KERN_PROCARGS2`.
     public var arguments: [String] {
         switch self {
         case .status: ["status", "--json"]
         case .recent(let query): ["recent", "--json"] + query.arguments
         case .search(let terms, let query): ["search", "--json"] + query.arguments + Self.words(terms)
         case .show(let id): ["show", "--json", "--id", id]
-        case .note(let text): ["ingest", "--json", "--feeder", "note", "--text", text]
+        case .note: ["ingest", "--json"]
         case .capture: ["capture", "--json"]
         }
     }
 
     public var stdin: Data? {
-        if case .capture(let window) = self { window } else { nil }
+        switch self {
+        case .capture(let window):
+            return window
+        case .note(let text):
+            struct NoteLine: Encodable {
+                let v: Int
+                let feeder: String
+                let text: String
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            var encoded = (try? encoder.encode(NoteLine(v: 1, feeder: "note", text: String(decoding: text.utf8, as: UTF8.self))))
+                ?? Data(#"{"feeder":"note","text":"","v":1}"#.utf8)
+            encoded.append(0x0A)
+            return encoded
+        default:
+            return nil
+        }
     }
 
     /// `recent` and `search` print one JSON line per item when run once.

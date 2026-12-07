@@ -24,6 +24,10 @@ public actor FatfishTransport: FatfishBackend {
 
     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
+    public nonisolated var capabilityVersion: UInt64 {
+        ExecutableStamp.of(executable)?.versionHash ?? 0
+    }
+
     /// `maxReplyBytes` is more than any reply the app asks for. A longer one is dropped, not buffered.
     public init(
         executable: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/fatfish"),
@@ -165,16 +169,30 @@ public actor FatfishTransport: FatfishBackend {
 
 private struct ExecutableStamp: Equatable {
     let inode: UInt64
-    let mtime: Date
+    let mtimeSec: Int64
+    let mtimeNsec: Int64
     let size: UInt64
 
+    var versionHash: UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for part in [inode, UInt64(bitPattern: mtimeSec), UInt64(bitPattern: mtimeNsec), size] {
+            h ^= part
+            h &*= 0x0000_0100_0000_01b3
+        }
+        return h
+    }
+
     static func of(_ url: URL) -> ExecutableStamp? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+        let resolved = url.resolvingSymlinksInPath()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
             let inode = attrs[.systemFileNumber] as? UInt64,
             let mtime = attrs[.modificationDate] as? Date,
             let size = attrs[.size] as? UInt64
         else { return nil }
-        return ExecutableStamp(inode: inode, mtime: mtime, size: size)
+        let ti = mtime.timeIntervalSince1970
+        let sec = Int64(ti)
+        let nsec = Int64((ti - Double(sec)) * 1_000_000_000)
+        return ExecutableStamp(inode: inode, mtimeSec: sec, mtimeNsec: nsec, size: size)
     }
 }
 
@@ -185,54 +203,69 @@ private final class CancelFlag: Sendable {
 }
 
 private final class ActiveChildRegistry: Sendable {
-    private struct Entry {
-        let pid: pid_t
-        let stdinFD: Int32
+    private struct State {
+        var isShutDown = false
+        var processes: [ObjectIdentifier: Process] = [:]
     }
 
-    private let entries = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: Entry]())
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
-    func register(key: ObjectIdentifier, pid: pid_t, stdinFD: Int32) {
-        entries.withLock { $0[key] = Entry(pid: pid, stdinFD: stdinFD) }
+    var isShutDown: Bool { state.withLock(\.isShutDown) }
+
+    /// Returns `false` if shutdown has already begun (caller must terminate and fail fast).
+    func register(key: ObjectIdentifier, process: Process) -> Bool {
+        state.withLock { s in
+            guard !s.isShutDown else { return false }
+            s.processes[key] = process
+            return true
+        }
     }
 
     func unregister(key: ObjectIdentifier) {
-        entries.withLock { _ = $0.removeValue(forKey: key) }
+        state.withLock { _ = $0.processes.removeValue(forKey: key) }
     }
 
     func terminateAll(gracePeriodMs: Int) {
-        let snapshot = entries.withLock { current -> [Entry] in
-            let list = Array(current.values)
-            current.removeAll()
+        let snapshot = state.withLock { s -> [Process] in
+            s.isShutDown = true
+            let list = Array(s.processes.values)
+            s.processes.removeAll()
             return list
         }
         guard !snapshot.isEmpty else { return }
-        for entry in snapshot {
-            _ = Darwin.kill(entry.pid, SIGTERM)
+        for process in snapshot where process.isRunning {
+            process.terminate()
         }
         let deadline = ContinuousClock.now + .milliseconds(gracePeriodMs)
         while ContinuousClock.now < deadline {
-            let alive = snapshot.contains { Darwin.kill($0.pid, 0) == 0 }
-            if !alive { break }
+            if !snapshot.contains(where: \.isRunning) { break }
             usleep(10_000)
         }
-        for entry in snapshot where Darwin.kill(entry.pid, 0) == 0 {
-            _ = Darwin.kill(entry.pid, SIGKILL)
+        for process in snapshot where process.isRunning {
+            let pid = process.processIdentifier
+            if pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
         }
     }
 }
 
-/// Minimal subprocess environment allowlist: strips ambient secrets and `DYLD_*`/`LD_*` injectors
-/// while preserving user home, timezone, locale, and fatfish path overrides.
+/// Minimal subprocess environment allowlist: strips ambient secrets and `DYLD_*`/`LD_*` injectors,
+/// normalizes UTF-8, and drops any value containing NUL bytes before `Process.run()`.
 private func sanitizedEnvironment() -> [String: String] {
+    func clean(_ value: String) -> String? {
+        let utf8 = String(decoding: value.utf8, as: UTF8.self)
+        return utf8.contains("\0") ? nil : utf8
+    }
     let inherited = ProcessInfo.processInfo.environment
     var env: [String: String] = [
-        "HOME": inherited["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path,
+        "HOME": clean(inherited["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path)
+            ?? FileManager.default.homeDirectoryForCurrentUser.path,
         "PATH": "/usr/bin:/bin",
     ]
     for key in ["TZ", "LANG", "FATFISH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
-        if let value = inherited[key], !value.isEmpty {
-            env[key] = value
+        if let raw = inherited[key], !raw.isEmpty, let safe = clean(raw) {
+            env[key] = safe
         }
     }
     return env
@@ -247,9 +280,10 @@ private func setNonBlocking(_ fd: Int32) {
 
 private func pollSliceMs(until deadline: ContinuousClock.Instant) -> Int32 {
     let remaining = deadline - ContinuousClock.now
-    let ms = remaining.components.seconds * 1000 + remaining.components.attoseconds / 1_000_000_000_000_000
-    if ms <= 0 { return 0 }
-    return Int32(min(50, ms))
+    let (sec, atto) = remaining.components
+    if sec < 0 || (sec == 0 && atto <= 0) { return 0 }
+    let ms = sec * 1000 + atto / 1_000_000_000_000_000
+    return Int32(max(1, min(50, ms)))
 }
 
 /// One `fatfish` process with non-blocking pipes on its stdin and stdout. What it prints on stderr
@@ -272,10 +306,19 @@ private final class Child {
     private var pending = Data()
 
     init(_ executable: URL, _ arguments: [String], registry: ActiveChildRegistry) throws(FatfishError) {
+        // Normalize UTF-8 and reject NUL bytes before Foundation bridges strings to C argv
+        // (preventing uncaught ObjC NSInvalidArgumentException in `Process.run()`).
+        var safeArgs: [String] = []
+        safeArgs.reserveCapacity(arguments.count)
+        for arg in arguments {
+            let normalized = String(decoding: arg.utf8, as: UTF8.self)
+            guard !normalized.contains("\0") else { throw .usage }
+            safeArgs.append(normalized)
+        }
         self.registry = registry
         let stdin = Pipe(), stdout = Pipe()
         process.executableURL = executable
-        process.arguments = arguments
+        process.arguments = safeArgs
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
         process.environment = sanitizedEnvironment()
         process.standardInput = stdin
@@ -287,6 +330,18 @@ private final class Child {
         _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
         setNonBlocking(input.fileDescriptor)
         setNonBlocking(output.fileDescriptor)
+        let key = ObjectIdentifier(self)
+        guard !registry.isShutDown else {
+            try? input.close()
+            try? output.close()
+            inputClosed = true
+            outputClosed = true
+            finished = true
+            throw .busy
+        }
+        process.terminationHandler = { [registry] _ in
+            registry.unregister(key: key)
+        }
         do {
             try process.run()
         } catch {
@@ -297,7 +352,16 @@ private final class Child {
             finished = true
             throw .notInstalled
         }
-        registry.register(key: ObjectIdentifier(self), pid: process.processIdentifier, stdinFD: input.fileDescriptor)
+        if !registry.register(key: key, process: process) {
+            try? input.close()
+            try? output.close()
+            inputClosed = true
+            outputClosed = true
+            finished = true
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+            throw .busy
+        }
     }
 
     deinit {
@@ -510,8 +574,8 @@ private final class Child {
         if process.isRunning, pid > 0 {
             _ = Darwin.kill(pid, SIGKILL)
         }
-        process.waitUntilExit()
         registry.unregister(key: ObjectIdentifier(self))
+        process.waitUntilExit()
         return process.terminationReason == .exit ? process.terminationStatus : nil
     }
 

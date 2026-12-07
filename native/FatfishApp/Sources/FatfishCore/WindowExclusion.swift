@@ -61,6 +61,8 @@ public enum WindowExclusion {
         "com.apple.localauthentication",
         "com.apple.authkit",
         "com.apple.authenticationservices",
+        "com.apple.coreauthui",
+        "com.apple.systempreferences.security",
         "com.apple.security.",
     ]
 
@@ -114,17 +116,40 @@ public enum WindowExclusion {
         "trezor suite",
     ]
 
+    private static let browserBundleMarkers: [String] = [
+        "com.apple.safari",
+        "com.google.chrome",
+        "org.chromium.chromium",
+        "com.brave.browser",
+        "org.mozilla.firefox",
+        "com.microsoft.edgemac",
+        "company.thebrowser.browser",
+        "com.kagi.kagimacos",
+        "com.vivaldi.vivaldi",
+        "com.operasoftware.opera",
+        "app.zen-browser.zen",
+        "org.mozilla.nightly",
+    ]
+
     private static let excludedAuthTitles: [String] = [
         "unlock login keychain",
         "unlock keychain",
+        "unlock your vault",
+        "sign in with passkey",
         "wants to make changes",
+        "wants to use your confidential information",
         "touch id",
         "enter your password",
+        "enter passphrase",
         "authentication required",
     ]
 
     private static let privateWindowMarkers: [String] = [
         "private browsing",
+        "private window",
+        "private tab",
+        "new private",
+        "new incognito",
         "(incognito)",
         "[incognito]",
         "— incognito",
@@ -174,12 +199,30 @@ public enum WindowExclusion {
         return false
     }
 
-    /// Classifies a window title before walking child AX nodes.
-    public static func checkWindowTitle(_ title: String) -> Reason? {
+    private static func isBrowserBundle(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return browserBundleMarkers.contains { lower == $0 || lower.hasPrefix($0 + ".") }
+    }
+
+    /// Classifies a window title (with optional browser `bundleID` scoping) before walking child AX nodes.
+    public static func checkWindowTitle(_ title: String, bundleID: String? = nil) -> Reason? {
         let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return nil }
         if privateWindowMarkers.contains(where: { lower.contains($0) }) {
             return .privateWindow
+        }
+        if isBrowserBundle(bundleID) {
+            if lower.contains("incognito")
+                || lower.contains("incógnito")
+                || lower.contains("inkognito")
+                || lower.contains("inprivate")
+                || lower.hasSuffix(" - private")
+                || lower.hasSuffix(" — private")
+            {
+                return .privateWindow
+            }
         }
         if excludedAuthTitles.contains(where: { lower.contains($0) }) {
             return .excludedApp

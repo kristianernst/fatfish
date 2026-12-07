@@ -33,7 +33,10 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
                 == ["recent", "--json", "--limit", "50", "--snippet-bytes", "2000", "--feeder", "git", "--feeder", "shell"])
         #expect(RPCRequest.search(terms: "auth token", RPCQuery()).arguments.suffix(2) == ["auth", "token"])
         #expect(RPCRequest.show(id: "x").arguments == ["show", "--json", "--id", "x"])
-        #expect(RPCRequest.note(text: "--help").arguments == ["ingest", "--json", "--feeder", "note", "--text", "--help"])
+        // One-shot notes travel over stdin JSON, never in argv.
+        let noteReq = RPCRequest.note(text: "--help")
+        #expect(noteReq.arguments == ["ingest", "--json"])
+        #expect(noteReq.stdin.map { String(decoding: $0, as: UTF8.self) } == #"{"feeder":"note","text":"--help","v":1}"# + "\n")
         #expect(RPCRequest.capture(window: Data("{}".utf8)).arguments == ["capture", "--json"])
         #expect(RPCRequest.capture(window: Data("{}".utf8)).stdin == Data("{}".utf8))
         #expect(RPCRequest.status.stdin == nil)

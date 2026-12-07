@@ -204,7 +204,7 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         #expect(try await transport.run(["status"], stdin: nil) == Data("ok\n".utf8))
     }
 
-    /// Subprocesses run with CWD `/` and an explicit minimal environment allowlist.
+    /// Subprocesses run with CWD `/` and an explicit minimal environment allowlist, and reject NUL/surrogate hazards cleanly.
     @Test func subprocessHasSanitizedEnvironmentAndRootCwd() async throws {
         setenv("FATFISH_AUDIT_LEAK_CHECK", "must-not-inherit", 1)
         defer { unsetenv("FATFISH_AUDIT_LEAK_CHECK") }
@@ -213,6 +213,21 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         let transport = FatfishTransport(executable: fake.executable)
         let out = String(decoding: try await transport.run(["env"], stdin: nil), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(out == "/|/usr/bin:/bin|clean")
+        // NUL byte in argv throws `.usage` rather than crashing Process.run() with NSInvalidArgumentException.
+        await #expect(throws: FatfishError.usage) { _ = try await transport.run(["bad\0arg"], stdin: nil) }
+        // Lone UTF-16 surrogate in argv is UTF-8 normalized without crashing Process.run().
+        let lone = NSString(characters: [0xD800], length: 1) as String
+        _ = try await transport.run([lone], stdin: nil)
+    }
+
+    /// Closing and dropping `FloatingHUDPanel` under ARC never triggers AppKit's unbalanced autorelease.
+    @MainActor
+    @Test func floatingHUDPanelClosesCleanlyUnderARC() {
+        autoreleasepool {
+            let panel = FloatingHUDPanel()
+            #expect(!panel.isReleasedWhenClosed)
+            panel.hide()
+        }
     }
 
     /// The client, the transport, a process and the codec together, over both kinds of fatfish.

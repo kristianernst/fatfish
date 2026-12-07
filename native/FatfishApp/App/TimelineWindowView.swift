@@ -299,7 +299,7 @@ private struct ReadingColumn: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
-        .task(id: model.selection) { await model.loadPictures() }
+        .onChange(of: model.selection) { _, _ in model.clearPictures() }
     }
 
     private func page(_ moment: Moment) -> some View {
@@ -378,6 +378,7 @@ private struct ItemEntry: View {
                     AppshotFrame(item: item, picture: model.pictures[item.id])
                         .frame(maxWidth: Metric.pictureWidth, alignment: .leading)
                         .padding(.vertical, 4)
+                        .task(id: item.id) { await model.ensurePicture(for: item) }
                         .onTapGesture { model.inspect(item) }
                         .accessibilityAddTraits(.isButton)
                         .accessibilityLabel("Picture of \(item.title)")
