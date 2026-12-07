@@ -1,0 +1,9 @@
+{"v":1,"feeder":"note","text":"Clock test notes for the auth suite","ref":"auth\u001bclock","locator":"fatfish"}
+{"v":1,"feeder":"git","text":"Fix footer links on narrow screens","ref":"3f1c9a7e5b2d4c6e8a0f1b3d5c7e9a2b4d6f8a0c","locator":".."}
+{"v":1,"feeder":"note","text":"Handoff: release notes drafted","item":{}}
+{"v":1,"feeder":"note","text":"Checked the site build on a slow link","item":{"ref":"site-slow-link","locator":"."}}
+{"v":1,"feeder":"git","text":"Rename snippet cut for clarity","ref":"8e2a4c6b0d1f3e5a7c9b2d4f6a8c0e1b3d5f7a9c","locator":"fat\u0085fish"}
+{"v":1,"feeder":"note","text":"Infra runbook reviewed","item":{"ref":"infra\u007frunbook","locator":"infra"}}
+{"v":1,"feeder":"note","text":"Deploy window moved to Thursday","item":{"locator":"in\tfra"}}
+{"v":1,"feeder":"note","text":"Pairing notes for the snippet cut","ref":"a\n","locator":"fatfish"}
+{"v":1,"feeder":"git","text":"Fix trailer count when nothing is cut","ref":"5d7f9b1c3e5a7c9e1b3d5f7a9c2e4b6d8f0a1c3e","locator":"a\n"}

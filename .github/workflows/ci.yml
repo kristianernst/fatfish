@@ -1,0 +1,91 @@
+# Advisory only. `sh scripts/check.sh` exit 0 on the PR's head is the merge gate
+# (AGENTS.md, docs/ci/README.md). This is a partial mirror of check.sh. GitHub
+# Actions fails on billing within seconds, before any step runs, so this runs only
+# when started by hand; a red, missing or green run neither blocks nor clears a merge.
+name: CI (advisory)
+on:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: fatfish-clippy
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  fake-lane-reports:
+    name: fake lane report self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: linux_fake_lane_reports self-test
+        run: python3 -B scripts/linux_fake_lane_reports.py --self-test
+
+  test:
+    name: test
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: fatfish-macos
+      - name: cargo test
+        run: cargo test --locked
+
+  probes:
+    name: probes
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: fatfish-macos
+      - name: Synthetic fixtures
+        run: cargo run --locked -- fixtures
+      - name: Ad-hoc app build
+        run: sh scripts/build-app.sh
+      - name: Verify frozen handoff checksums
+        run: shasum -a 256 -c SHA256SUMS.txt

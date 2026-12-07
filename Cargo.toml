@@ -1,0 +1,89 @@
+[workspace]
+members = [".", "walker"]
+
+[package]
+name = "fatfish-spikes"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+build = "build.rs"
+default-run = "fatfish-spikes"
+
+[features]
+# Local owner-ui HTTP inspector (`owner-ui serve`). Off by default so
+# fatfish-spikes does not link TcpListener/bind. Enable:
+#   cargo run --features owner-ui -- owner-ui serve /path [port]
+owner-ui = []
+# EmbeddingGemma via ort. Loads the vendored ONNX Runtime library at
+# startup. No feature here downloads a binary or a model.
+default = ["embed-ort"]
+embed-ort = ["dep:ort", "dep:tokenizers"]
+
+
+# rlib only (BRA-213). The Swift SP-03 probe that linked it as a staticlib is
+# gone (FAT-1).
+
+[dependencies]
+hmac = { version = "=0.13.0", features = ["zeroize"] }
+jsonschema = { version = "=0.58.6", default-features = false }
+png = "=0.18.1"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = { version = "=0.11.1", features = ["zeroize"] }
+time = { version = "=0.3.55", features = ["parsing", "formatting"] }
+zeroize = "=1.9.1"
+ort = { version = "=2.0.0-rc.13", optional = true, default-features = false, features = ["std", "load-dynamic"] }
+tokenizers = { version = "=0.23.2", optional = true, default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+# Same pin as fatfish-walker. Linux capture-window only; macOS does not link it.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+openssl-sys = { version = "=0.9.117", features = ["vendored"] }
+
+# openssl-src 300.5.x builds OpenSSL 3.5.x (LTS). SQLCipher crypto only via
+# openssl-sys's vendored feature — not TLS (BRA-211). Constrains the transitive
+# build-dep openssl-sys pulls in; keep features = ["legacy"] to match it.
+[target.'cfg(not(target_os = "macos"))'.build-dependencies]
+openssl-src = { version = "~300.5", features = ["legacy"] }
+
+# Tests only, so a copy edit in the walker cannot drop the capture-window notice.
+# The fatfish binary does not link this crate.
+[dev-dependencies]
+fatfish-walker = { path = "walker", version = "0.1.0" }
+
+[build-dependencies]
+cc = "=1.8.0"
+sha2 = "=0.11.1"
+
+# Line tables keep file:line in panics and backtraces without full debuginfo's
+# link time and target size (BRA-213). `test` inherits `dev`.
+[profile.dev]
+debug = "line-tables-only"
+
+# Explicit, so cargo doesn't defer it. Deferred, a build-dep that is also a
+# normal dep (typenum, cfg-if, ...) takes dev's level under `cargo build` but
+# drops to 0 under `cargo check`/`clippy`. That re-hashes build.rs and compiles
+# SQLCipher again in a new OUT_DIR (BRA-213).
+[profile.dev.build-override]
+debug = "line-tables-only"
+
+[profile.release]
+panic = "abort"
+# Drop the symbol table (-2 MB).
+strip = true
+
+# Keep host proc-macros and build scripts unstripped (rust-lang/rust#157750).
+[profile.release.build-override]
+strip = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

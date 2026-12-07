@@ -1,0 +1,346 @@
+import AppKit
+import FatfishAppKit
+import FatfishCore
+import SwiftUI
+
+/// What fatfish may read, what macOS lets it read, and how to make it forget. Every switch is the
+/// person's own yes or no; nothing here turns itself on.
+struct SettingsSheetView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isSnapshot) private var isSnapshot
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Settings").font(.sheetTitle).foregroundStyle(palette.ink.color)
+                Spacer()
+                Button("Done") { model.sheet = nil }
+                    .buttonStyle(PillButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            if isSnapshot {
+                sections
+            } else {
+                ScrollView { sections }
+                    .scrollIndicators(.automatic)
+            }
+            if let notice = model.notice {
+                Text(notice).font(.control).foregroundStyle(palette.ink2.color).padding(.top, 10)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
+        .frame(width: Metric.sheet.width, height: Metric.sheet.height, alignment: .top)
+        .background(palette.canvas.color)
+        .onDisappear(perform: model.cancelForget)
+        .task {
+            // While Settings stays open beside System Settings, watch for permissions flipping on
+            // as soon as fatfish.app is dropped into the Privacy list.
+            guard !isSnapshot, !model.isSynthetic else { return }
+            while !Task.isCancelled {
+                model.refreshPermissionsOnly()
+                if model.permissions.allAllowed {
+                    try? await Task.sleep(for: .seconds(5))
+                } else {
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var sections: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            section("Sources") {
+                ForEach(Feeder.allCases, id: \.self) { feeder in
+                    if feeder != Feeder.allCases.first { RowDivider() }
+                    SourceRow(source: model.source(feeder))
+                    if feeder == .window {
+                        RowDivider(indent: subIndent)
+                        WindowPicturesRow(source: model.source(.window))
+                    }
+                }
+            }
+            section("Permissions") {
+                PermissionRow(
+                    name: "Accessibility", detail: "Reads the front window's text when you capture it",
+                    allowed: model.permissions.accessibility, permission: .accessibility)
+                RowDivider()
+                PermissionRow(
+                    name: "Screen Recording", detail: "Window pictures and /onboard screen sharing",
+                    allowed: model.permissions.screenRecording, permission: .screenRecording)
+                RowDivider()
+                PermissionRow(
+                    name: "Microphone", detail: "Turns what you say in /onboard into words, on this Mac",
+                    allowed: model.permissions.microphone, permission: .microphone)
+                if !model.permissions.allCaptureAllowed {
+                    RowDivider()
+                    PermissionDropHintRow()
+                }
+            }
+            section("Forget") { ForgetRow() }
+        }
+    }
+
+    /// A titled group of rows, inset on the surface with a hairline edge.
+    private func section(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
+        let palette = AppPalette.of(scheme)
+        let group = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.dayHeader)
+                .foregroundStyle(palette.ink3.color)
+                .padding(.leading, 14)
+                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 0) { rows() }
+                .padding(.horizontal, 14)
+                .background(palette.surface.color, in: group)
+                .overlay { group.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
+        }
+        .padding(.top, 16)
+    }
+}
+
+/// The hairline between two rows of a group, from where the words start.
+private struct RowDivider: View {
+    @Environment(\.colorScheme) private var scheme
+    var indent: CGFloat = 0
+
+    var body: some View {
+        AppPalette.of(scheme).line.color.frame(height: Metric.hairline).padding(.leading, indent)
+    }
+}
+
+/// How far a setting that belongs to the one above it is set in.
+private let subIndent: CGFloat = 18
+
+/// A row of settings: what it is, a line about it, and its control at the trailing edge.
+private struct SettingRow<Control: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let name: String
+    let detail: String
+    var indent: CGFloat = 0
+    @ViewBuilder let control: Control
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.controlStrong).foregroundStyle(palette.ink.color)
+                Text(detail).font(.quiet).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            control
+        }
+        .padding(.leading, indent)
+        .padding(.vertical, 7)
+        .frame(minHeight: 44)
+    }
+}
+
+private struct SourceRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    let source: SourceStatus
+
+    var body: some View {
+        SettingRow(name: source.feeder.label, detail: source.feeder.summary) {
+            Text(state).font(.quiet).foregroundStyle(AppPalette.of(scheme).ink3.color)
+            Toggle(source.feeder.label, isOn: Binding(get: { source.isOn }, set: { on in Task { await model.setSource(source.feeder, on: on) } }))
+                .toggleStyle(SwitchToggleStyle())
+        }
+    }
+
+    /// When it last stored something, or why it is not storing now.
+    private var state: String {
+        switch source.state {
+        case .paused: "Paused"
+        case .failed: "Stopped"
+        case .off: ""
+        case .live, .idle, .enabled: source.lastActiveAt.map(model.clock.ago) ?? ""
+        }
+    }
+}
+
+/// Pixels are their own consent, apart from a window's text.
+private struct WindowPicturesRow: View {
+    @Environment(AppModel.self) private var model
+    let source: SourceStatus
+
+    var body: some View {
+        SettingRow(name: "Window pictures", detail: "Keep a picture beside a window's text", indent: subIndent) {
+            Toggle("Window pictures", isOn: Binding(get: { source.imagesEnabled }, set: { on in Task { await model.setWindowImages(on) } }))
+                .toggleStyle(SwitchToggleStyle())
+        }
+        .disabled(!source.isOn)
+        .opacity(source.isOn ? 1 : 0.5)
+    }
+}
+
+private struct PermissionRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    let name: String
+    let detail: String
+    let allowed: Bool
+    let permission: PermissionProbe.Permission
+
+    var body: some View {
+        SettingRow(name: name, detail: detail) {
+            if allowed {
+                HStack(spacing: 6) {
+                    StatusDot(color: AppPalette.of(scheme).live)
+                    Text("Allowed").font(.control).foregroundStyle(AppPalette.of(scheme).ink2.color)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    if permission.acceptsAppDrop {
+                        DraggableAppChip(permission: permission)
+                    }
+                    Button("Open Settings") { model.openSettings(for: permission) }.buttonStyle(PillButtonStyle())
+                }
+            }
+        }
+    }
+}
+
+/// Draggable `fatfish.app` pill placed inside each macOS Privacy row that accepts `.app` drops
+/// (Accessibility, Screen Recording). Dragging drops the real `.app` file URL into System Settings.
+private struct DraggableAppChip: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isSnapshot) private var isSnapshot
+    @State private var hovered = false
+    let permission: PermissionProbe.Permission
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        let appURL = model.draggableAppURL
+        let icon = PermissionProbe.appIconImage(for: appURL)
+        let pill = RoundedRectangle(cornerRadius: Metric.pillRadius, style: .continuous)
+
+        HStack(spacing: 6) {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 18, height: 18)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            Text("Drag app")
+                .font(.compactControl)
+                .foregroundStyle(palette.ink2.color)
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(palette.ink3.color)
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
+        .frame(height: Metric.controlHeight)
+        .background(hovered ? palette.selection.color : palette.canvas.color, in: pill)
+        .overlay {
+            pill.strokeBorder(
+                palette.border.color.opacity(hovered ? 0.95 : 0.65),
+                lineWidth: Metric.hairline)
+        }
+        .overlay {
+            if !isSnapshot, let appURL {
+                DraggableAppBundleSurface(appURL: appURL, icon: icon) {
+                    model.openSettings(for: permission)
+                }
+            }
+        }
+        .onHover { hovered = $0 }
+        .help("Drag fatfish.app and drop it into macOS System Settings")
+        .accessibilityLabel("Drag fatfish.app into System Settings")
+    }
+}
+
+/// Quiet one-line setup tip at the bottom of Permissions whenever a drop-capable permission is off.
+private struct PermissionDropHintRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        HStack(spacing: 8) {
+            Text("Open Settings, then drag the fatfish icon straight into the list.")
+                .font(.quiet)
+                .foregroundStyle(palette.ink3.color)
+            Spacer(minLength: 8)
+            Button("Show in Finder") { model.revealAppInFinder() }
+                .buttonStyle(.plain)
+                .font(.quiet)
+                .foregroundStyle(palette.ink2.color)
+        }
+        .padding(.vertical, 8)
+    }
+}
+
+/// Forgetting is for good, so it is shown first and asked twice.
+private struct ForgetRow: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        switch model.forget {
+        case .idle:
+            SettingRow(name: "Forget everything", detail: "Delete all that fatfish has stored on this Mac. See what would go first.") {
+                Button("Preview") { Task { await model.previewForget() } }.buttonStyle(PillButtonStyle())
+            }
+        case .previewed(let preview):
+            SettingRow(name: Self.scopeSummary(preview) + " would be deleted", detail: detail(preview, ending: "Nothing is deleted yet.")) {
+                Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
+                Button("Forget…") { model.confirmForget() }
+                    .id("forget-preview")
+                    .buttonStyle(PillButtonStyle())
+                    .disabled(!preview.hasAnythingToForget)
+            }
+        case .confirming(let preview):
+            SettingRow(name: "Forget " + Self.scopeSummary(preview) + " for good?", detail: detail(preview, ending: "This can't be undone.")) {
+                Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
+                Button("Forget for good") { Task { await model.forgetEverything() } }
+                    .id("forget-confirm")
+                    .buttonStyle(PillButtonStyle(kind: .danger))
+                    .disabled(!model.forgetConfirmArmed)
+            }
+        case .done(let items):
+            SettingRow(name: Self.count(items) + " forgotten", detail: "Backups made before this still hold them, encrypted.") {
+                Button("Done", action: model.cancelForget).buttonStyle(PillButtonStyle())
+            }
+        }
+    }
+
+    private static func count(_ items: Int) -> String { items == 1 ? "1 item" : "\(items) items" }
+
+    private static func gapCount(_ gaps: Int) -> String { gaps == 1 ? "1 gap" : "\(gaps) gaps" }
+
+    private static func scopeSummary(_ preview: ForgetPreview) -> String {
+        switch (preview.items, preview.gaps) {
+        case (0, let g) where g > 0: gapCount(g)
+        case (let n, let g) where n > 0 && g > 0: "\(count(n)) and \(gapCount(g))"
+        case (0, 0) where preview.preUpgradeCopy: "the pre-upgrade copy"
+        default: count(preview.items)
+        }
+    }
+
+    private func detail(_ preview: ForgetPreview, ending: String) -> String {
+        var parts = span(preview)
+        if preview.preUpgradeCopy && (preview.items > 0 || preview.gaps > 0) {
+            parts += "Includes the pre-upgrade copy. "
+        }
+        return parts + ending
+    }
+
+    private func span(_ preview: ForgetPreview) -> String {
+        guard let first = preview.firstAt, let last = preview.lastAt else { return "" }
+        let start = model.clock.day(first).lowercasedDay
+        let end = model.clock.day(last).lowercasedDay
+        return start == end ? "From \(start). " : "From \(start) to \(end). "
+    }
+}
+
+extension String {
+    /// "Today" inside a sentence is "today". "Dec 5" stays as it is.
+    fileprivate var lowercasedDay: String { self == "Today" || self == "Yesterday" ? lowercased() : self }
+}

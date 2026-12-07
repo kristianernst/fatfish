@@ -1,0 +1,65 @@
+# fatfish.app: the native SwiftUI app over the installed fatfish CLI (FAT-32). No WebKit.
+# scripts/build-app.sh turns this into FatfishApp.xcodeproj (not tracked) and builds it.
+name: FatfishApp
+options:
+  bundleIdPrefix: org.fatfish
+  createIntermediateGroups: true
+  deploymentTarget:
+    macOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  FatfishApp:
+    path: .
+targets:
+  FatfishApp:
+    type: application
+    platform: macOS
+    scheme: {}
+    deploymentTarget: "26.0"
+    sources:
+      - path: App
+        excludes: ["Info.plist"]
+      - path: ../AppIcon.icns
+        buildPhase: resources
+      - path: ../MenuBarIcon.png
+        buildPhase: resources
+      - path: ../MenuBarIcon@2x.png
+        buildPhase: resources
+    dependencies:
+      - package: FatfishApp
+        product: FatfishCore
+      - package: FatfishApp
+        product: FatfishAppKit
+      - package: FatfishApp
+        product: FatfishOnboard
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: fatfish
+        CFBundleIconFile: AppIcon
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        LSApplicationCategoryType: public.app-category.productivity
+        # A menu bar app: no Dock icon.
+        LSUIElement: true
+        # /onboard asks for the microphone only when the person turns it on.
+        NSMicrophoneUsageDescription: fatfish turns what you say while you explain a task into words, on this Mac. The audio is not kept and nothing is sent anywhere.
+        NSSpeechRecognitionUsageDescription: fatfish recognises what you say while you explain a task on this Mac only. Nothing is sent to Apple or anyone else.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.fatfish.app
+        PRODUCT_NAME: fatfish
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        CODE_SIGN_STYLE: Manual
+        # The hardened runtime gives no microphone without this.
+        CODE_SIGN_ENTITLEMENTS: fatfish.entitlements
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: YES

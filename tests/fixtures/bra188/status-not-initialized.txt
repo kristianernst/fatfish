@@ -1,0 +1,1 @@
+Not set up on this machine. Run fatfish init to start

@@ -1,0 +1,87 @@
+import Foundation
+
+public struct SourceStatus: Identifiable, Hashable, Sendable {
+    public enum State: String, Hashable, Sendable {
+        case live, idle, failed, enabled, paused, off
+    }
+
+    public let feeder: Feeder
+    public let state: State
+    public let lastActiveAt: Date?
+    /// Windows only: pixels are kept beside the text.
+    public let imagesEnabled: Bool
+
+    public var id: Feeder { feeder }
+
+    /// The person said yes and has not paused it.
+    public var isOn: Bool { state != .off && state != .paused }
+
+    public init(feeder: Feeder, state: State, lastActiveAt: Date? = nil, imagesEnabled: Bool = false) {
+        self.feeder = feeder
+        self.state = state
+        self.lastActiveAt = lastActiveAt
+        self.imagesEnabled = imagesEnabled
+    }
+}
+
+/// `fatfish status`: whether capture is on and whole.
+public struct JournalStatus: Hashable, Sendable {
+    public enum Continuity: Hashable, Sendable {
+        /// Nothing captured yet.
+        case firstRun
+        case healthy
+        /// Some capture may be missing since then.
+        case gap(since: Date?, feeder: Feeder?)
+    }
+
+    public let captureEnabled: Bool
+    public let continuity: Continuity
+    /// The sources the person has turned on, off or paused. One never configured is left out.
+    public let sources: [SourceStatus]
+
+    public init(captureEnabled: Bool, continuity: Continuity, sources: [SourceStatus]) {
+        self.captureEnabled = captureEnabled
+        self.continuity = continuity
+        self.sources = sources
+    }
+
+    /// Off for a source the person never configured.
+    public func source(_ feeder: Feeder) -> SourceStatus {
+        sources.first { $0.feeder == feeder } ?? SourceStatus(feeder: feeder, state: .off)
+    }
+}
+
+/// `fatfish forget --dry-run`: what would go.
+public struct ForgetPreview: Hashable, Sendable {
+    public let items: Int
+    public let gaps: Int
+    public let preUpgradeCopy: Bool
+    public let firstAt: Date?
+    public let lastAt: Date?
+
+    public var hasAnythingToForget: Bool { items > 0 || gaps > 0 || preUpgradeCopy }
+
+    public init(items: Int, gaps: Int = 0, preUpgradeCopy: Bool = false, firstAt: Date? = nil, lastAt: Date? = nil) {
+        self.items = items
+        self.gaps = gaps
+        self.preUpgradeCopy = preUpgradeCopy
+        self.firstAt = firstAt
+        self.lastAt = lastAt
+    }
+}
+
+/// What macOS lets this app do, read without asking.
+public struct PermissionStatus: Hashable, Sendable {
+    public let accessibility: Bool
+    public let screenRecording: Bool
+    public let microphone: Bool
+
+    public var allCaptureAllowed: Bool { accessibility && screenRecording }
+    public var allAllowed: Bool { accessibility && screenRecording && microphone }
+
+    public init(accessibility: Bool, screenRecording: Bool, microphone: Bool = false) {
+        self.accessibility = accessibility
+        self.screenRecording = screenRecording
+        self.microphone = microphone
+    }
+}

@@ -1,0 +1,20 @@
+{
+  "status": "PINNED SOURCE. Statically linked from the vendored amalgamation (see linked); native release gates require separate evidence.",
+  "candidate_version": "4.19.0",
+  "repository": "https://github.com/sqlcipher/sqlcipher",
+  "tag": "v4.19.0",
+  "commit": "c4b275a47932888216bade83aff2bbc73df0ff85",
+  "tarball_url": "https://github.com/sqlcipher/sqlcipher/archive/refs/tags/v4.19.0.tar.gz",
+  "tarball_sha256": "7075f96cbabe45b4ecfc2e6b1745a625f856f695b0827a5506ce9ed85b906aa0",
+  "sqlite_source_id": "2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e0945alt1",
+  "sqlite_minimum_number": 3051003,
+  "required_compile_options": ["HAS_CODEC", "ENABLE_FTS5", "TEMP_STORE=3", "THREADSAFE=1", "OMIT_LOAD_EXTENSION"],
+  "linked": {
+    "amalgamation_sha256": "8640c653acadf665cce6331646f60b5b74a4690746f2c4a2d8f688a0570a0c0c",
+    "defines": ["SQLITE_HAS_CODEC", "SQLITE_TEMP_STORE=3", "SQLITE_THREADSAFE=1", "SQLITE_ENABLE_FTS5", "SQLITE_OMIT_LOAD_EXTENSION", "SQLITE_ENABLE_DBPAGE_VTAB", "SQLITE_ENABLE_MATH_FUNCTIONS", "SQLITE_ENABLE_PERCENTILE", "HAVE_ISNAN=1", "HAVE_USLEEP=1", "HAVE_LOCALTIME_R=1", "HAVE_GMTIME_R=1", "SQLITE_EXTRA_INIT=sqlcipher_extra_init", "SQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown"],
+    "crypto": {"macos": "commoncrypto", "other": "openssl"},
+    "openssl": "openssl-sys vendored feature (openssl-src), never the system library"
+  },
+  "license": "SQLCipher Community BSD-style; LICENSE.md of the pinned tag applies",
+  "release_approved": false
+}

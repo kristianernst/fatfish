@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:fatfish:m1:gap:1",
+  "title": "Content-free coverage gap",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "gap_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "device_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "wall_start": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "wall_end": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "reason": {
+      "type": "string",
+      "enum": [
+        "policy_excluded",
+        "paused",
+        "session_unverified",
+        "source_changed",
+        "permission_missing",
+        "adapter_unavailable",
+        "timeout",
+        "queue_full",
+        "storage_blocked",
+        "size_limit",
+        "sampling_gap"
+      ]
+    },
+    "modality": {
+      "type": "string",
+      "enum": [
+        "text",
+        "image",
+        "all"
+      ]
+    },
+    "detail_level": {
+      "const": "coarse_no_source_content"
+    }
+  },
+  "required": [
+    "schema_version",
+    "gap_id",
+    "device_id",
+    "wall_start",
+    "wall_end",
+    "reason",
+    "modality",
+    "detail_level"
+  ]
+}

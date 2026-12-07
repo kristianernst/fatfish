@@ -1,0 +1,11 @@
+fatfish
+Stored on this machine, encrypted
+
+Journal                                                  Healthy
+  Continuous since Oct 1, no gaps
+
+Sources
+Git                                                         Live
+  3 repos
+Notes                                                       Live
+  This machine

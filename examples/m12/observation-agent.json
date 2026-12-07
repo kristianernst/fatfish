@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "observation_id": "00000000-0000-4000-8000-00000000000a",
+  "device_id": "00000000-0000-4000-8000-000000000001",
+  "device_sequence": "1",
+  "boot_id": "00000000-0000-4000-8000-000000000003",
+  "workspace_id": "agents",
+  "adapter": {"name": "synthetic-runtime", "version": "0.1.0-spec", "submission_id": "00000000-0000-4000-8000-00000000000b"},
+  "source": {
+    "source_id": "00000000-0000-4000-8000-000000000004",
+    "kind": "agent",
+    "identity_method": "agent_feeder",
+    "agent": {"feeder": "git"},
+    "approved_label": null,
+    "approved_locator": null
+  },
+  "authorization": {
+    "class": "capture",
+    "policy_version": 1,
+    "policy_epoch": "4",
+    "session_epoch": "2",
+    "source_epoch": "7",
+    "grant_ids": ["agents-git-text"]
+  },
+  "time": {"wall_start": "2026-09-11T08:15:00.100Z", "wall_end": "2026-09-11T08:15:00.180Z", "monotonic_start_ns": "1000000000", "monotonic_end_ns": "1080000000", "clock_domain_id": "00000000-0000-4000-8000-000000000003"},
+  "trigger": "manual",
+  "actor": "unknown",
+  "capture_group_id": null,
+  "temporal_relation": "single_modality",
+  "representations": [
+    {
+      "representation_id": "00000000-0000-4000-8000-00000000000c",
+      "payload_id": "00000000-0000-4000-8000-000000000014",
+      "time": {"wall_start": "2026-09-11T08:15:00.100Z", "wall_end": "2026-09-11T08:15:00.180Z", "monotonic_start_ns": "1000000000", "monotonic_end_ns": "1080000000", "clock_domain_id": "00000000-0000-4000-8000-000000000003"},
+      "projection_version": "synthetic-text/1",
+      "quality": {"status": "complete_for_extent", "reasons": [], "redacted_regions": 0, "limits_reached": []},
+      "kind": "text",
+      "extent": "explicit_document",
+      "approved_text_utf8_bytes": 48,
+      "editable_state": "unknown"
+    }
+  ],
+  "modality_status": {"text": "available", "image": "not_enabled"}
+}

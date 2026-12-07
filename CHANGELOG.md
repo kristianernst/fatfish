@@ -1,0 +1,11 @@
+# Changelog
+
+High-level notes for shipped releases.
+
+## v0.1.0 (2026-12-07)
+
+- **Encrypted local journal (Format 6):** SQLCipher 4.19.0 encrypted store with owner-only `0600` key file (`~/.config/fatfish/agents.key`, `O_EXCL` + `link(2)` atomic publish, dead-pid temp reaping, macOS Time Machine exclusion), default-deny per-source consent (`fatfish source enable|disable|pause`), and a compile-time no-network guard (`scripts/no-network.sh`).
+- **Feeders & capture:** `note`, `git` (`feed-git` + per-repo and `--global` hooks), `shell` (`feed-shell` with secret filtering), `transcript` (Claude Code), `codex`, `cursor`, and explicit front-window + appshot capture (`capture-window`, 4-layer redaction, dHash deduplication, 512 MiB ring eviction) on macOS and Linux (X11/Wayland via `fatfish-walker`).
+- **Native macOS 26 SwiftUI app (`fatfish.app`):** Calm timeline + reading column, floating appshot capture HUD, `/onboard` task-explanation companion with desktop orb, drag-and-drop `fatfish.app` permission setup chips with live polling, and double-confirmed forget preview. Zero WebKit.
+- **Calibrated local hybrid search:** FTS5 bm25 (with ranked threshold cuts) plus optional local EmbeddingGemma 2 (`int8` 256-dim vectors stored inside SQLCipher) via NuGet ONNX Runtime 1.31.0 (`ORT_DISABLE_TELEMETRY=1`), raw-cosine MAD extreme-value gating + centered-cosine candidate ranking (`1.00` no-answer clean rate on v1 and v2), keyless `embed --worker` with idle exit, and `scripts/fetch-model.sh` / `scripts/vendor-ort.sh`.
+- **Agent context & packaging:** `fatfish context` token-budgeted briefs, `fatfish rpc` JSON-lines bridge, Claude Code / Codex plugin (`plugins/fatfish`), and prebuilt release tarballs for `macos-arm64` and `linux-x86_64` (`GLIBC_2.30+`).

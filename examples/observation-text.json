@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "observation_id": "00000000-0000-4000-8000-00000000000a",
+  "device_id": "00000000-0000-4000-8000-000000000001",
+  "device_sequence": "1",
+  "boot_id": "00000000-0000-4000-8000-000000000003",
+  "workspace_id": "personal",
+  "adapter": {
+    "name": "chromium-dom",
+    "version": "0.1.0-spec",
+    "submission_id": "00000000-0000-4000-8000-00000000000b"
+  },
+  "source": {
+    "source_id": "00000000-0000-4000-8000-000000000004",
+    "kind": "browser",
+    "application": {
+      "bundle_id": "com.google.Chrome",
+      "process_instance_id": "fixture-process-01"
+    },
+    "identity_method": "browser_sender_document",
+    "source_token": "fixture-tab-7-document-01",
+    "approved_label": "Atlas capture experiment",
+    "approved_locator": "https://work.example.test/atlas",
+    "browser": {
+      "profile_id": "fixture-profile",
+      "tab_id": 7,
+      "document_id": "fixture-document-01",
+      "origin": "https://work.example.test",
+      "private_mode": false
+    }
+  },
+  "authorization": {
+    "policy_version": 1,
+    "policy_epoch": "4",
+    "session_epoch": "2",
+    "source_epoch": "7",
+    "grant_ids": [
+      "example-origin-text"
+    ]
+  },
+  "time": {
+    "wall_start": "2026-09-11T08:15:00.100Z",
+    "wall_end": "2026-09-11T08:15:00.180Z",
+    "monotonic_start_ns": "1000000000",
+    "monotonic_end_ns": "1080000000",
+    "clock_domain_id": "00000000-0000-4000-8000-000000000003"
+  },
+  "trigger": "source_changed",
+  "actor": "unknown",
+  "capture_group_id": null,
+  "temporal_relation": "single_modality",
+  "representations": [
+    {
+      "representation_id": "00000000-0000-4000-8000-00000000000c",
+      "payload_id": "00000000-0000-4000-8000-000000000014",
+      "time": {
+        "wall_start": "2026-09-11T08:15:00.100Z",
+        "wall_end": "2026-09-11T08:15:00.180Z",
+        "monotonic_start_ns": "1000000000",
+        "monotonic_end_ns": "1080000000",
+        "clock_domain_id": "00000000-0000-4000-8000-000000000003"
+      },
+      "projection_version": "browser-dom/1",
+      "quality": {
+        "status": "complete_for_extent",
+        "reasons": [],
+        "redacted_regions": 0,
+        "limits_reached": []
+      },
+      "kind": "text",
+      "extent": "viewport_estimate",
+      "approved_text_utf8_bytes": 125,
+      "editable_state": "not_editable"
+    }
+  ],
+  "modality_status": {
+    "text": "available",
+    "image": "not_enabled"
+  }
+}

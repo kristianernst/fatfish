@@ -1,0 +1,86 @@
+use fatfish_spikes::{
+    fixtures::FixtureRunner,
+    session::{SessionProbe, Signal},
+    window::{Geometry, WindowProbe},
+};
+use std::sync::{Arc, Barrier, Mutex};
+
+#[test]
+fn all_declared_synthetic_fixtures_pass() {
+    let report = FixtureRunner::run().unwrap();
+    assert_eq!(report["session_trace"].as_array().unwrap().len(), 13);
+    assert_eq!(report["geometry"].as_array().unwrap().len(), 8);
+    assert_eq!(report["m13_callins"]["status"], "M13_CALLINS_PASS");
+    assert_eq!(report["m13_callins"]["live_ax"], false);
+    assert_eq!(report["m13_callins"]["paths"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn late_worker_cannot_pass_after_block_acknowledgment() {
+    let state = Arc::new(Mutex::new(SessionProbe::new()));
+    state.lock().unwrap().enable_synthetic_fixture();
+    let ticket = state.lock().unwrap().begin().unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let worker_state = state.clone();
+    let worker_barrier = barrier.clone();
+    let worker = std::thread::spawn(move || {
+        worker_barrier.wait();
+        worker_state
+            .lock()
+            .unwrap()
+            .accepts_synthetic_callback(ticket)
+    });
+    state.lock().unwrap().signal(Signal::Sleep);
+    barrier.wait();
+    assert!(!worker.join().unwrap());
+    assert!(state.lock().unwrap().begin().is_none());
+}
+
+#[test]
+fn every_block_position_rejects_old_source_and_epoch() {
+    for changes_before in 0..5 {
+        for changes_after in 0..5 {
+            let mut state = SessionProbe::new();
+            state.enable_synthetic_fixture();
+            let ticket = state.begin().unwrap();
+            for _ in 0..changes_before {
+                state.source_changed();
+            }
+            state.signal(Signal::Unknown);
+            state.enable_synthetic_fixture();
+            for _ in 0..changes_after {
+                state.source_changed();
+            }
+            assert!(!state.accepts_synthetic_callback(ticket));
+        }
+    }
+}
+
+#[test]
+fn pixel_oracle_rejects_foreign_content_and_wrong_source() {
+    let mut pixels = [0, 255, 0, 255].repeat(16);
+    assert!(WindowProbe::pixels_match(&pixels, 4, 4, 1));
+    assert!(!WindowProbe::pixels_match(&pixels, 4, 4, 2));
+    pixels[0] = 255; // forbidden magenta overlay marker
+    assert!(!WindowProbe::pixels_match(&pixels, 4, 4, 1));
+}
+
+#[test]
+fn malformed_pixels_and_unknown_geometry_are_denied() {
+    assert!(!WindowProbe::pixels_match(&[], 0, 0, 1));
+    assert!(!WindowProbe::pixels_match(&[0; 4], usize::MAX, 2, 1));
+    assert!(!WindowProbe::pixels_match(&[0; 4], 1, 1, 99));
+    for scale in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+        assert!(
+            WindowProbe::dimensions(Geometry {
+                x: 0.0,
+                y: 0.0,
+                width: 640.0,
+                height: 400.0,
+                scale,
+                mixed_scale: false
+            })
+            .is_none()
+        );
+    }
+}

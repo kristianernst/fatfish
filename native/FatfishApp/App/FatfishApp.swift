@@ -1,0 +1,280 @@
+import AppKit
+import FatfishAppKit
+import FatfishCore
+import FatfishOnboard
+import SwiftUI
+
+// fatfish.app: the timeline window, the fish in the menu bar, ⌃⌥⌘F to capture the front window
+// and ⌃⌥⌘O to explain a task. All of its data comes from the installed fatfish CLI
+// (FatfishTransport). Unattended modes:
+//   --synthetic, or FATFISH_SYNTHETIC=1   made-up data; no fatfish, journal, key or window is read
+//   --snapshot-dir <dir>                  write every surface as a PNG over synthetic data, then quit
+@main
+struct FatfishApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+
+    var body: some Scene {
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") {
+                        delegate.showTimeline()
+                        delegate.model.sheet = .settings
+                    }.keyboardShortcut(",")
+                }
+                CommandGroup(replacing: .newItem) {
+                    Button("New note") {
+                        delegate.showTimeline()
+                        delegate.model.sheet = .note
+                    }.keyboardShortcut("n")
+                }
+                CommandGroup(after: .textEditing) {
+                    Button("Search") {
+                        delegate.showTimeline()
+                        delegate.model.focusSearch()
+                    }.keyboardShortcut("k")
+                }
+                CommandMenu("Capture") {
+                    Button("Capture front window") { Task { await delegate.model.capture() } }
+                        .keyboardShortcut("f", modifiers: [.control, .option, .command])
+                    Button("Explain a task…") { delegate.explainTask() }
+                        .keyboardShortcut("o", modifiers: [.control, .option, .command])
+                }
+            }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = AppModel(options: .current)
+    private var statusBar: StatusBarController?
+    private var timelineWindow: TimelineWindowController?
+    private var hud: FloatingHUDPanel?
+    private var edgeGlow: OnboardEdgeGlowPanel?
+    private var orb: OnboardHUDPanel?
+    private var screenObserver: (any NSObjectProtocol)?
+    private var orbShrinkTask: Task<Void, Never>?
+    private var edgeGlowTeardownTask: Task<Void, Never>?
+
+    func applicationDidFinishLaunching(_: Notification) {
+        if let directory = LaunchOptions.current.snapshotDirectory {
+            Task { exit(await Snapshot.write(to: directory)) }
+            return
+        }
+        // The fish silhouette from the bundle, drawn in the menu bar's own colour.
+        let fish = NSImage(named: "MenuBarIcon") ?? NSImage(systemSymbolName: "fish", accessibilityDescription: nil) ?? NSImage()
+        statusBar = StatusBarController(
+            fish: fish,
+            open: { [weak self] in self?.showTimeline() },
+            capture: { [model] in Task { await model.capture() } },
+            onboard: { [weak self] in self?.explainTask() }
+        )
+        GlobalHotkey.register(.capture) { [model] in Task { await model.capture() } }
+        GlobalHotkey.register(.onboard) { [weak self] in self?.explainTask() }
+        model.start()
+        follow()
+        if !LaunchOptions.current.background {
+            showTimeline()
+        }
+    }
+
+    /// A quit that would lose an uncommitted draft is held once: the window says so, and asks.
+    func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        guard !model.onboard.mayQuit() else { return .terminateNow }
+        model.isShowingOnboard = true
+        showTimeline()
+        return .terminateCancel
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        hud?.hide()
+        hud = nil
+        hideOrb()
+        timelineWindow?.close()
+        timelineWindow = nil
+        model.shutdown()
+    }
+
+    /// A menu bar app stays when its window closes.
+    func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        showTimeline()
+        return false
+    }
+
+    func showTimeline() {
+        NSApp.activate()
+        if let existing = timelineWindow {
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = TimelineWindowController(model: model) { [weak self] in
+            self?.timelineWindow = nil
+            self?.model.windowClosed()
+        }
+        timelineWindow = controller
+        model.windowOpened()
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    func explainTask() {
+        Task { await model.explainTask() }
+        showTimeline()
+    }
+
+    /// Resolves the display holding the shared window (in CG top-left points), falling back to main/first.
+    private func targetScreen() -> NSScreen? {
+        if let rect = model.onboard.sharedContentRect, !rect.isEmpty,
+            let primaryHeight = NSScreen.screens.first?.frame.height
+        {
+            let center = NSPoint(x: rect.midX, y: primaryHeight - rect.midY)
+            if let match = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+                return match
+            }
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    /// Keeps HUD and edge-glow panels aligned after display changes, Dock/menu bar shifts, or resolution changes.
+    private func repositionOnboardPanels() {
+        guard model.onboard.flow.showsHUD, let screen = targetScreen() else { return }
+        edgeGlow?.setFrame(screen.frame, display: true)
+        orb?.place(size: OrbHUD.size(of: model.onboard.surface), in: screen.visibleFrame, inset: Metric.orbInset)
+        // Explicit z-order: orb must always stay above the full-screen edge glow panel.
+        orb?.orderFrontRegardless()
+    }
+
+    /// The orb and the edge glow are on the desktop from the first share until capture stops.
+    private func followOnboard() {
+        guard model.onboard.flow.showsHUD, let screen = targetScreen() else { return hideOrb() }
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.repositionOnboardPanels() }
+            }
+        }
+        if model.onboard.flow.isCaptureActive {
+            edgeGlowTeardownTask?.cancel()
+            edgeGlowTeardownTask = nil
+            if edgeGlow == nil {
+                let panel = OnboardEdgeGlowPanel()
+                panel.show(EdgeGlowHost().environment(model), covering: screen.frame)
+                edgeGlow = panel
+                orb?.orderFrontRegardless()
+            } else if edgeGlow?.frame != screen.frame {
+                edgeGlow?.setFrame(screen.frame, display: true)
+                orb?.orderFrontRegardless()
+            }
+        } else if edgeGlow != nil, edgeGlowTeardownTask == nil {
+            // Reclaim the full-screen Retina backing IOSurface once the 0.8s fade-out completes during pause.
+            edgeGlowTeardownTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(850))
+                guard let self, !Task.isCancelled, !self.model.onboard.flow.isCaptureActive else { return }
+                self.edgeGlow?.hide()
+                self.edgeGlow = nil
+                self.edgeGlowTeardownTask = nil
+            }
+        }
+        let size = OrbHUD.size(of: model.onboard.surface)
+        guard let orb else {
+            let panel = OnboardHUDPanel()
+            panel.show(OrbHUDHost { [weak self] in self?.explainTask() }.environment(model), size: size, in: screen.visibleFrame, inset: Metric.orbInset)
+            orb = panel
+            return
+        }
+        guard orb.frame.size != size else { return }
+        orbShrinkTask?.cancel()
+        orbShrinkTask = nil
+        if size.width >= orb.frame.width, size.height >= orb.frame.height {
+            orb.place(size: size, in: screen.visibleFrame, inset: Metric.orbInset)
+            orb.orderFrontRegardless()
+        } else {
+            // Shrinking waits for what is folding away to finish.
+            let surface = model.onboard.surface
+            orbShrinkTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(450))
+                guard let self, !Task.isCancelled,
+                    self.model.onboard.flow.showsHUD,
+                    self.model.onboard.surface == surface,
+                    let currentScreen = self.targetScreen()
+                else { return }
+                self.orb?.place(size: size, in: currentScreen.visibleFrame, inset: Metric.orbInset)
+                self.orb?.orderFrontRegardless()
+                self.orbShrinkTask = nil
+            }
+        }
+    }
+
+    private func hideOrb() {
+        orbShrinkTask?.cancel()
+        orbShrinkTask = nil
+        edgeGlowTeardownTask?.cancel()
+        edgeGlowTeardownTask = nil
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
+        edgeGlow?.hide()
+        edgeGlow = nil
+        orb?.hide()
+        orb = nil
+    }
+
+    /// Keeps the fish and the lazy panels in step with the model.
+    private func follow() {
+        withObservationTracking {
+            followOnboard()
+            statusBar?.state = model.fishState
+            if model.hud != nil {
+                if hud == nil {
+                    let panel = FloatingHUDPanel()
+                    panel.show(AppshotHUDHost().environment(model), size: Metric.hudPanel)
+                    hud = panel
+                }
+            } else if let existing = hud {
+                existing.hide()
+                hud = nil
+            }
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.follow() }
+        }
+    }
+}
+
+/// On-demand AppKit window controller hosting `TimelineWindowView`. Tears down the window,
+/// `NSHostingController`, toolbar, and backing buffers completely on close so menu-bar idle
+/// `phys_footprint` drops cleanly.
+private final class TimelineWindowController: NSWindowController, NSWindowDelegate {
+    private let onClose: () -> Void
+    private var closed = false
+
+    init(model: AppModel, onClose: @escaping () -> Void) {
+        self.onClose = onClose
+        let hosting = NSHostingController(rootView: TimelineWindowView().environment(model))
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "fatfish"
+        window.setContentSize(Metric.window)
+        window.minSize = NSSize(width: 820, height: 520)
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.toolbarStyle = .unified
+        // Swift ARC owns the window via TimelineWindowController; false prevents unbalanced autorelease.
+        window.isReleasedWhenClosed = false
+        window.center()
+        super.init(window: window)
+        window.delegate = self
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    func windowWillClose(_: Notification) {
+        guard !closed else { return }
+        closed = true
+        window?.delegate = nil
+        window?.toolbar = nil
+        window?.contentViewController = nil
+        onClose()
+    }
+}

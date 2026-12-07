@@ -1,0 +1,11 @@
+fatfish
+Stored on this machine, encrypted
+
+Journal                                                      Gap
+  Gap since 09:40
+
+Sources
+Git                                                         Live
+  3 repos
+Notes                                                       Live
+  This machine
