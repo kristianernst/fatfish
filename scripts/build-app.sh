@@ -21,14 +21,19 @@ mkdir -p "$(dirname "$app")"
 ditto "$build/fatfish.app" "$app"
 # The microphone, for /onboard. Signing again drops entitlements unless they are named.
 entitlements=native/FatfishApp/fatfish.entitlements
-identity=-
-if security find-identity -p codesigning 2>/dev/null | grep '"fatfish"' | grep -vqE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED'; then
-  if codesign --force --sign fatfish --options runtime --timestamp=none --entitlements "$entitlements" "$app" 2>/dev/null; then
-    identity=fatfish
+identity=${FATFISH_CODESIGN_IDENTITY:-}
+if [ -n "$identity" ]; then
+  codesign --force --sign "$identity" --options runtime --timestamp=none --entitlements "$entitlements" "$app"
+else
+  identity=-
+  if security find-identity -p codesigning 2>/dev/null | grep '"fatfish"' | grep -vqE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED'; then
+    if codesign --force --sign fatfish --options runtime --timestamp=none --entitlements "$entitlements" "$app" 2>/dev/null; then
+      identity=fatfish
+    fi
   fi
-fi
-if [ "$identity" = - ]; then
-  codesign --force --sign - --options runtime --timestamp=none --entitlements "$entitlements" "$app"
+  if [ "$identity" = - ]; then
+    codesign --force --sign - --options runtime --timestamp=none --entitlements "$entitlements" "$app"
+  fi
 fi
 codesign --verify --strict "$app"
 if otool -L "$app/Contents/MacOS/fatfish" | grep -qi webkit; then

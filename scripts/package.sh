@@ -30,7 +30,8 @@ if [ "$target" = linux-x86_64 ]; then
   glibc="$(objdump -T "$stage/fatfish" "$stage/fatfish-walker" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
   echo "package: needs $glibc or newer"
 else
-  sh scripts/build-app.sh "$stage/fatfish.app"
+  # Ship an ad-hoc signed app so release tarballs do not embed a builder's local self-signed cert.
+  FATFISH_CODESIGN_IDENTITY=- sh scripts/build-app.sh "$stage/fatfish.app"
 fi
 cp scripts/install-bin.sh "$stage/install.sh"
 cp LICENSE "$stage/"
