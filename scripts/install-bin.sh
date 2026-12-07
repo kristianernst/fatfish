@@ -91,6 +91,19 @@ if [ -d "$dir/fatfish.app" ]; then
   echo "Installed $apps/fatfish.app"
 fi
 
+# A first install says what comes next. Only the key file's presence is checked,
+# never its contents. FATFISH_HOME puts it elsewhere, so then nothing is said.
+if [ -z "${FATFISH_HOME:-}" ]; then
+  case "${XDG_CONFIG_HOME:-}" in
+    /*) config="$XDG_CONFIG_HOME" ;;
+    *) config="$HOME/.config" ;;
+  esac
+  if [ ! -e "$config/fatfish/agents.key" ]; then
+    echo "Next: run fatfish init to set up your encrypted journal on this machine."
+    [ -d "$dir/fatfish.app" ] && echo "Then open fatfish from ~/Applications. It lives in the menu bar."
+  fi
+fi
+
 # PATH hint, only when no PATH entry is the install dir. Compare without
 # trailing slashes and with symlinks resolved (pwd -P), so ~/.local/bin/ or a
 # symlink to it counts as on PATH.

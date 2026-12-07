@@ -424,6 +424,43 @@ fn snapshot_opens_follow_a_symlinked_parent_but_not_a_symlinked_store() {
 }
 
 #[test]
+fn open_snapshot_sees_wal_through_symlinked_parent_and_refuses_symlinked_wal() {
+    let cipher = VerifiedCipher::test_fixture().unwrap();
+    let fixture = Fixture::new();
+    let key = StorageProbe::random_key().unwrap();
+    {
+        let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
+        db.execute("CREATE TABLE snap(v TEXT)", &[]).unwrap();
+        db.execute("INSERT INTO snap VALUES('main')", &[]).unwrap();
+    }
+    // Leave an uncheckpointed write in -wal while opening snapshot via a symlinked parent.
+    let writer = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
+    writer
+        .execute("INSERT INTO snap VALUES('wal')", &[])
+        .unwrap();
+    let parent = fixture.0.join("parent-wal");
+    std::os::unix::fs::symlink(&fixture.0, &parent).unwrap();
+    let through = parent.join("encrypted.db");
+    let snap = cipher.open_snapshot(&through, key.as_slice()).unwrap();
+    assert_eq!(
+        snap.scalar("SELECT count(*) FROM snap", &[]).unwrap(),
+        Cell::Integer(2)
+    );
+    drop(snap);
+    drop(writer);
+
+    // A symlinked -wal must fail closed (journal_snapshot_unavailable), never fall back to immutable=1.
+    let wal = fixture.0.join("encrypted.db-wal");
+    let _ = fs::remove_file(&wal);
+    std::os::unix::fs::symlink(fixture.path(), &wal).unwrap();
+    assert_eq!(
+        cipher.open_snapshot(&fixture.path(), key.as_slice()).err(),
+        Some("journal_snapshot_unavailable".into())
+    );
+    let _ = fs::remove_file(&wal);
+}
+
+#[test]
 fn the_storage_probe_passes_through_a_symlinked_parent() {
     let fixture = Fixture::new();
     let key = StorageProbe::random_key().unwrap();

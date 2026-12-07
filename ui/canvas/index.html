@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-motion="full">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+    <title>fatfish design canvas</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="../space/tokens.css">
+    <link rel="stylesheet" href="canvas.css">
+    <link rel="stylesheet" href="previews/previews.css">
+    <script type="module" src="canvas.js"></script>
+</head>
+<body>
+    <main id="canvas" class="cv" tabindex="0" aria-roledescription="canvas"
+        aria-label="fatfish design canvas. Drag empty space, or hold Space and drag, to pan. Pinch, or Ctrl or Command with the wheel, to zoom. With the canvas focused, arrow keys pan, plus and minus zoom, 0 resets and 1 fits all.">
+        <div class="cv-world"></div>
+    </main>
+    <div class="cv-controls is-view" role="toolbar" aria-label="View">
+        <div class="cv-seg" role="radiogroup" aria-label="Theme">
+            <button class="cv-btn" type="button" role="radio" data-theme-choice="dark">Dark</button>
+            <button class="cv-btn" type="button" role="radio" data-theme-choice="light">Light</button>
+        </div>
+        <button class="cv-btn" type="button" data-act="motion" aria-pressed="false">Reduce motion</button>
+    </div>
+    <div class="cv-controls is-camera" role="toolbar" aria-label="Camera">
+        <button class="cv-btn is-icon" type="button" data-act="zoom-out" aria-label="Zoom out" title="Zoom out">
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 8h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+        <output id="cv-zoom" class="cv-zoom" aria-label="Zoom level">100%</output>
+        <button class="cv-btn is-icon" type="button" data-act="zoom-in" aria-label="Zoom in" title="Zoom in">
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 8h8M8 4v8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+        <button class="cv-btn is-icon" type="button" data-act="fit" aria-label="Fit all" title="Fit all">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/></svg>
+        </button>
+        <button class="cv-btn is-icon" type="button" data-act="reset" aria-label="Reset camera to 100%" title="Reset camera to 100%">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="1.25" fill="currentColor" stroke="none"/></svg>
+        </button>
+    </div>
+    <p id="cv-status" class="cv-sr" role="status" aria-live="polite"></p>
+    <p id="cv-copy-help" hidden>Copies this exploration's name.</p>
+    <p id="cv-move-help" hidden>Drag to move this exploration. Arrow keys move it too; hold Shift to move farther.</p>
+</body>
+</html>

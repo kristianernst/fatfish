@@ -51,6 +51,15 @@ pub fn error(code: &str) -> &'static str {
         }
         "budget_invalid" => "Budget must be between 100 and 4000",
         "not_found" => "No item with that id. See fatfish recent --json",
+        "appshot_excluded_app" => "That app is on the privacy denylist; nothing was stored",
+        "appshot_private_window" => "Private or incognito windows are never captured",
+        "window_images_disabled" => {
+            "Window images are off. Run fatfish source enable window --images"
+        }
+        "invalid_image" => "Image failed validation (bad format, metadata or size); nothing stored",
+        "image_not_found" => "This item has no retained image",
+        "view_exists" => "Output path already exists; choose a new --out path",
+        "view_unsafe" => "Refused unsafe output path or symlink",
         _ => "fatfish hit an internal error. Run fatfish version to report it",
     }
 }
@@ -86,6 +95,12 @@ pub fn rejected(reject: &Reject) -> String {
         "empty_text" => "text is empty. Add text and resend",
         "write_failed" => "the journal couldn't store it. Retry this line",
         "source_state_unreadable" => "couldn't read whether that source is on. Retry this line",
+        "appshot_excluded_app" => "app is on the privacy denylist; nothing stored",
+        "appshot_private_window" => "private browser window; nothing stored",
+        "window_images_disabled" => {
+            "window images are off. Run fatfish source enable window --images"
+        }
+        "invalid_image" => "image failed validation (bad format, metadata or size)",
         _ => return reject.field.map_or_else(|| error("internal").into(), field),
     };
     line.into()

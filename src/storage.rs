@@ -10,19 +10,26 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use zeroize::Zeroizing;
 
 const BUILD: &str = include_str!("../native/sqlcipher-build.json");
 const CANARY: &str = "FATFISH_SYNTHETIC_ONLY_SP03_91D752C0";
+
+pub(super) fn build_pin() -> Result<&'static Value, String> {
+    static PIN: OnceLock<Result<Value, &'static str>> = OnceLock::new();
+    PIN.get_or_init(|| serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest"))
+        .as_ref()
+        .map_err(|e| (*e).to_owned())
+}
 
 pub struct StorageProbe;
 
 impl StorageProbe {
     /// Fail-closed self-check of the statically linked SQLCipher; content-free manifest.
     pub fn inspect_linked() -> Result<Value, String> {
-        let cipher = VerifiedCipher::linked()?;
-        let pin: Value = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
-        Self::inspect_loaded(&cipher.api, &pin)
+        let api = SqlCipher::linked();
+        Self::inspect_loaded(&api, build_pin()?)
     }
 
     fn inspect_loaded(api: &Rc<SqlCipher>, pin: &Value) -> Result<Value, String> {

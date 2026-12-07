@@ -149,10 +149,8 @@ fn fails(body: &str) {
     assert!(apply(body).is_err());
 }
 
-fn envelope(class: &str, workspace: &str) -> String {
-    format!(
-        r#"{{"observation_id":"o1","workspace_id":"{workspace}","device_id":"d1","device_sequence":"1","boot_id":"b1","adapter":{{"submission_id":"sub1"}},"source":{{"source_id":"s1"}},"authorization":{{"class":"{class}","policy_epoch":"4","source_epoch":"7","session_epoch":"2"}},"time":{{"clock_domain_id":"b1"}}}}"#
-    )
+fn compact_envelope() -> &'static str {
+    r#"{"adapter":{},"source":{},"authorization":{}}"#
 }
 
 fn observe(seq: i64, env: &str) -> String {
@@ -164,7 +162,7 @@ INSERT INTO sources VALUES('s1','personal','native','{{}}');
 INSERT INTO observations VALUES(
   'o1','personal','s1','d1',{seq},'b1','sub1',4,7,2,
   '2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.180Z',1000000000,1080000000,'b1',
-  '{env}',NULL);
+  '{env}',NULL,NULL,'2026-10-11T08:15:00Z');
 "
     )
 }
@@ -173,10 +171,10 @@ fn seed() -> String {
     format!(
         "
 {}
-INSERT INTO payloads VALUES('p-text','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z');
-INSERT INTO payloads VALUES('p-image','personal','image','window-png/1','image/png',1,{ONE32},X'69',1,'2026-09-11T08:15:00Z');
+INSERT INTO payloads VALUES('p-text','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z',NULL);
+INSERT INTO payloads VALUES('p-image','personal','image','window-png/1','image/png',1,{ONE32},X'69',1,'2026-09-11T08:15:00Z',NULL);
 ",
-        observe(1, &envelope("capture", "personal"))
+        observe(1, compact_envelope())
     )
 }
 
@@ -292,15 +290,15 @@ fn custodian_digest_scheme_composite_fks_and_envelope_agreement() {
     ok(&format!(
         "
 INSERT INTO workspaces VALUES('personal','personal','local-custodian-01');
-INSERT INTO payloads VALUES('p1','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z');
-INSERT INTO payloads VALUES('p2','personal','text','native-ax/1','approved-text-json',2,{ZERO32},X'74',1,'2026-09-11T08:15:00Z');
+INSERT INTO payloads VALUES('p1','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z',NULL);
+INSERT INTO payloads VALUES('p2','personal','text','native-ax/1','approved-text-json',2,{ZERO32},X'74',1,'2026-09-11T08:15:00Z',NULL);
 "
     ));
     fails(&format!(
         "
 INSERT INTO workspaces VALUES('personal','personal','local-custodian-01');
-INSERT INTO payloads VALUES('p1','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z');
-INSERT INTO payloads VALUES('p2','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'75',1,'2026-09-11T08:15:00Z');
+INSERT INTO payloads VALUES('p1','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z',NULL);
+INSERT INTO payloads VALUES('p2','personal','text','native-ax/1','approved-text-json',1,{ZERO32},X'75',1,'2026-09-11T08:15:00Z',NULL);
 "
     ));
 
@@ -309,43 +307,97 @@ INSERT INTO payloads VALUES('p2','personal','text','native-ax/1','approved-text-
 INSERT INTO workspaces VALUES('personal','personal','local-custodian-01');
 INSERT INTO workspaces VALUES('other','other','local-custodian-02');
 INSERT INTO sources VALUES('s1','personal','native','{{}}');
-INSERT INTO payloads VALUES('p-text','other','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z');
+INSERT INTO payloads VALUES('p-text','other','text','native-ax/1','approved-text-json',1,{ZERO32},X'74',1,'2026-09-11T08:15:00Z',NULL);
 INSERT INTO observations VALUES(
   'o1','personal','s1','d1',1,'b1','sub1',4,7,2,
   '2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.180Z',1000000000,1080000000,'b1',
-  '{env}',NULL);
+  '{env}',NULL,NULL,'2026-10-11T08:15:00Z');
 INSERT INTO observation_payloads VALUES('o1','personal','r-text','text','p-text','2026-09-11T08:15:00.100Z','2026-09-11T08:15:00.140Z',1000000000,1040000000,'b1','2026-10-11T08:15:00Z');
 ",
-        env = envelope("capture", "personal").replace('\'', "''")
+        env = compact_envelope()
     ));
 
-    fails(&observe(1, &envelope("publish", "personal")));
-    fails(&observe(1, &envelope("capture", "other")));
+    // Format 6: column-owned fields are refused in envelope_json so the two can never disagree.
+    fails(&observe(1, r#"{"authorization":{"class":"publish"}}"#));
+    fails(&observe(1, r#"{"workspace_id":"other"}"#));
 }
 
 #[test]
-fn envelope_agreement_rejects_missing_null_and_lossy_counters() {
-    fails(&observe(1, "{}"));
-    fails(&observe(
-        1,
-        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":"1","boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
+fn format_6_compact_checks_webp_dhash_embeddings_and_sessions() {
+    // Redundant column-owned fields are rejected in stored envelope_json.
+    for redundant in [
+        r#"{"observation_id":"o1"}"#,
+        r#"{"workspace_id":"personal"}"#,
+        r#"{"device_id":"d1"}"#,
+        r#"{"device_sequence":"1"}"#,
+        r#"{"boot_id":"b1"}"#,
+        r#"{"adapter":{"submission_id":"sub1"}}"#,
+        r#"{"source":{"source_id":"s1"}}"#,
+        r#"{"authorization":{"class":"capture"}}"#,
+        r#"{"authorization":{"policy_epoch":"4"}}"#,
+        r#"{"authorization":{"source_epoch":"7"}}"#,
+        r#"{"authorization":{"session_epoch":"2"}}"#,
+        r#"{"time":{"clock_domain_id":"other-boot"}}"#,
+        r#"{"source":{"agent":{"feeder":"note"}}}"#,
+    ] {
+        fails(&observe(1, redundant));
+    }
+    // Same-clock time block is allowed when columns cannot rebuild it verbatim.
+    ok(&observe(1, r#"{"time":{"clock_domain_id":"b1"}}"#));
+
+    // image/webp + 8B and 128B dhash are accepted; invalid dhash lengths or text dhash refused.
+    ok(&format!(
+        "{}INSERT INTO payloads VALUES('p-webp','personal','image','window-webp/1','image/webp',1,X'0200000000000000000000000000000000000000000000000000000000000000',X'5249',2,'2026-09-11T08:15:00Z',zeroblob(8));
+INSERT INTO payloads VALUES('p-webp2','personal','image','window-webp/1','image/webp',1,X'0300000000000000000000000000000000000000000000000000000000000000',X'5249',2,'2026-09-11T08:15:00Z',zeroblob(128));",
+        seed()
     ));
-    fails(&observe(
-        1,
-        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":"1","boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"class":null,"policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
+    fails(&format!(
+        "{}INSERT INTO payloads VALUES('p-bad','personal','image','window-webp/1','image/webp',1,X'0400000000000000000000000000000000000000000000000000000000000000',X'5249',2,'2026-09-11T08:15:00Z',zeroblob(16));",
+        seed()
     ));
-    fails(&observe(
-        1,
-        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":1,"boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"class":"capture","policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
+    fails(&format!(
+        "{}INSERT INTO payloads VALUES('p-badt','personal','text','native-ax/1','approved-text-json',1,X'0500000000000000000000000000000000000000000000000000000000000000',X'74',1,'2026-09-11T08:15:00Z',zeroblob(8));",
+        seed()
     ));
-    fails(&observe(
-        1,
-        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":"1abc","boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"class":"capture","policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
+
+    // coverage_gaps allows all 7 feeders and rejects unknown ones.
+    for feeder in [
+        "git",
+        "note",
+        "window",
+        "shell",
+        "transcript",
+        "codex",
+        "cursor",
+    ] {
+        ok(&format!(
+            "INSERT INTO coverage_gaps VALUES('g-{feeder}','d1','2026-09-11T08:15:00Z','2026-09-11T08:15:00Z','adapter_unavailable','all','{feeder}');"
+        ));
+    }
+    fails(
+        "INSERT INTO coverage_gaps VALUES('g-bad','d1','2026-09-11T08:15:00Z','2026-09-11T08:15:00Z','adapter_unavailable','all','cron');",
+    );
+
+    // WITHOUT ROWID symmetric int8 embedding enforces 260 bytes.
+    ok(&format!(
+        "{}INSERT INTO embedding VALUES('personal','p-text','embeddinggemma-300m-q4-256',zeroblob(260),'2026-09-11T08:15:00Z');",
+        seed()
     ));
-    fails(&observe(
-        9223372036854775807,
-        r#"{"observation_id":"o1","workspace_id":"personal","device_id":"d1","device_sequence":"9223372036854775808","boot_id":"b1","adapter":{"submission_id":"sub1"},"source":{"source_id":"s1"},"authorization":{"class":"capture","policy_epoch":"4","source_epoch":"7","session_epoch":"2"},"time":{"clock_domain_id":"b1"}}"#,
+    fails(&format!(
+        "{}INSERT INTO embedding VALUES('personal','p-text','embeddinggemma-300m-q4-256',zeroblob(1024),'2026-09-11T08:15:00Z');",
+        seed()
     ));
+
+    // sessions + session_links + session_frames enforce FKs (ON DELETE CASCADE).
+    let remaining = ok(&format!(
+        "{}INSERT INTO sessions VALUES('sess-1','personal','slug','committed','walkthrough','o1','2026-09-11T08:15:00Z','2026-09-11T08:15:00Z','2026-09-11T08:15:00Z');
+INSERT INTO session_links VALUES('sess-1','o1',NULL,'evidence','cap','2026-09-11T08:15:00Z');
+INSERT INTO session_frames VALUES('f-1','sess-1','o1',1,1,1,1,'pinned','cap',X'89504e47','2026-09-11T08:15:00Z');
+DELETE FROM observations WHERE observation_id='o1';
+SELECT (SELECT count(*) FROM sessions) || ':' || (SELECT count(*) FROM session_links) || ':' || (SELECT count(*) FROM session_frames);",
+        seed()
+    ));
+    assert_eq!(remaining, "0:0:0");
 }
 
 #[test]
