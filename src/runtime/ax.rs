@@ -11,10 +11,6 @@ use crate::runtime::{CaptureOutcome, adapter::Candidate};
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(test, target_os = "macos"))]
-mod selection;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::NewWindowEnrollment;
 
 pub const FIRST_SUPPORTED_BUNDLE: &str = "com.apple.TextEdit";
 pub const MAX_VISITED_NODES: usize = 2_000;
@@ -192,8 +188,6 @@ enum Source {
     Tree(AxNode),
     #[cfg(target_os = "macos")]
     Macos,
-    #[cfg(target_os = "macos")]
-    Bound(macos::BoundWindow),
 }
 
 pub struct LiveAx {
@@ -226,14 +220,6 @@ impl LiveAx {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn bound(window: macos::BoundWindow) -> Self {
-        Self {
-            source: Source::Bound(window),
-            ..Self::macos()
-        }
-    }
-
     pub fn acquire_count(&self) -> u64 {
         self.acquires
     }
@@ -242,7 +228,7 @@ impl LiveAx {
         match self.source {
             Source::Tree(_) => false,
             #[cfg(target_os = "macos")]
-            Source::Macos | Source::Bound(_) => true,
+            Source::Macos => true,
         }
     }
 
@@ -251,8 +237,6 @@ impl LiveAx {
             Source::Tree(root) => bound_tree_window(root, target).map(|_| ()),
             #[cfg(target_os = "macos")]
             Source::Macos => macos::validate_target(target),
-            #[cfg(target_os = "macos")]
-            Source::Bound(window) => window.validate(target),
         }
     }
 
@@ -281,8 +265,6 @@ impl LiveAx {
             Source::Tree(root) => snapshot(root, target, now_ns),
             #[cfg(target_os = "macos")]
             Source::Macos => macos::snapshot(target, now_ns),
-            #[cfg(target_os = "macos")]
-            Source::Bound(window) => window.snapshot(target, now_ns),
         };
         self.outstanding = 0;
         if matches!(result, Err(BoundAcquireError::Timeout)) {
@@ -301,7 +283,7 @@ impl LiveAx {
         match &mut self.source {
             Source::Tree(root) => edit_text(root, window_token, text),
             #[cfg(target_os = "macos")]
-            Source::Macos | Source::Bound(_) => false,
+            Source::Macos => false,
         }
     }
 
@@ -309,7 +291,7 @@ impl LiveAx {
         match &self.source {
             Source::Tree(root) => Some(root.clone()),
             #[cfg(target_os = "macos")]
-            Source::Macos | Source::Bound(_) => None,
+            Source::Macos => None,
         }
     }
 

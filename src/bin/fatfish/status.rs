@@ -99,15 +99,25 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, global_hook: boo
             ]),
         ),
     };
-    let source = |id: &str, label: &str, state: &str, detail: Option<String>, last, failed| {
-        object(&[
+    let source = |id: &str,
+                  label: &str,
+                  state: &str,
+                  detail: Option<String>,
+                  last,
+                  failed,
+                  images_enabled: bool| {
+        let mut fields = vec![
             ("id", json!(id).to_string()),
             ("label", json!(label).to_string()),
             ("state", json!(state).to_string()),
             ("detail", json!(detail).to_string()),
             ("last_event_at", at(last)),
             ("failed_at", at(failed)),
-        ])
+        ];
+        if images_enabled {
+            fields.push(("images_enabled", "true".to_owned()));
+        }
+        object(&fields)
     };
     let sources: Vec<String> = health
         .sources
@@ -122,7 +132,15 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, global_hook: boo
                 State::Off => ("off", detail(s)),
             };
             let (last, failed) = (s.last_event_at.as_deref(), s.failed_at.as_deref());
-            source(s.feeder.id(), label(s.feeder), state, detail, last, failed)
+            source(
+                s.feeder.id(),
+                label(s.feeder),
+                state,
+                detail,
+                last,
+                failed,
+                s.images_enabled,
+            )
         })
         .collect();
     let captured = health.capture_enabled;
@@ -223,6 +241,7 @@ fn detail(source: &Source) -> Option<String> {
         return Some(format!("fatfish source enable {}", cli_name(source.feeder)));
     }
     match (source.feeder, source.locators) {
+        (Feeder::Window, _) if source.images_enabled => Some("This machine (with images)".into()),
         (
             Feeder::Note
             | Feeder::Window
@@ -251,14 +270,20 @@ pub fn gap_since(gap: &Gap, generated_at: &str, offset: &dyn Fn(i64) -> UtcOffse
 }
 
 /// Line 2 of `fatfish context` while a gap is open.
+pub fn gap_line(gap: &Gap, generated_at: &str, offset: &dyn Fn(i64) -> UtcOffset) -> String {
+    format!(
+        "{}. Some history may be missing.",
+        gap_since(gap, generated_at, offset)
+    )
+}
+
+/// Line 2 of `fatfish context` while a gap is open.
+#[cfg(test)]
 pub fn gap_context_line(health: &Health, offset: &dyn Fn(i64) -> UtcOffset) -> String {
     let Continuity::Gap(gap) = &health.continuity else {
         return String::new();
     };
-    format!(
-        "{}. Some history may be missing.",
-        gap_since(gap, &health.generated_at, offset)
-    )
+    gap_line(gap, &health.generated_at, offset)
 }
 
 /// The gap line sits on line 2, after the brief's existing first line.
@@ -306,6 +331,7 @@ mod tests {
             locators,
             last_event_at: last.map(str::to_owned),
             failed_at: None,
+            images_enabled: false,
         }
     }
 
