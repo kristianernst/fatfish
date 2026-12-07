@@ -2204,6 +2204,7 @@ fn gap_output_write_errors_still_exit_2() {
     assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), ""));
     #[cfg(target_os = "linux")]
     {
+        use std::io::Write;
         let full = File::options().write(true).open("/dev/full").unwrap();
         let (code, err) = write_result(&home, &args, full);
         assert_eq!((code, err.as_str()), (Some(STDOUT_EXIT), INTERNAL_LINE));
