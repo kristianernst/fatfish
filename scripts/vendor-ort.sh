@@ -13,10 +13,18 @@ mkdir -p "$dest"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+check_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s  %s\n' "$1" "$2" | sha256sum -c -
+    else
+        printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
+    fi
+}
+
 # Microsoft's NuGet package. The GitHub release tarballs are gone.
 curl -fsSL -o "$tmp/ort.nupkg" \
     https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg
-echo "7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b  $tmp/ort.nupkg" | sha256sum -c -
+check_sha256 7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b "$tmp/ort.nupkg"
 
 take() {
     inner=$1
@@ -24,7 +32,7 @@ take() {
     pin=$3
     unzip -q -o "$tmp/ort.nupkg" "$inner" -d "$tmp"
     cp "$tmp/$inner" "$dest/$out"
-    echo "$pin  $dest/$out" | sha256sum -c -
+    check_sha256 "$pin" "$dest/$out"
 }
 
 take runtimes/linux-x64/native/libonnxruntime.so libonnxruntime.so \
