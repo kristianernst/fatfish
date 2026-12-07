@@ -7,7 +7,7 @@ import FatfishCore
 @MainActor
 public enum PermissionProbe {
     public enum Permission: Sendable {
-        case accessibility, screenRecording
+        case accessibility, screenRecording, microphone
     }
 
     public static func read() -> PermissionStatus {
@@ -26,6 +26,9 @@ public enum PermissionProbe {
         case .screenRecording:
             _ = CGRequestScreenCaptureAccess()
             pane = "Privacy_ScreenCapture"
+        case .microphone:
+            // Asked for where the microphone is turned on. Here the pane is only opened.
+            pane = "Privacy_Microphone"
         }
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
     }

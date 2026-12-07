@@ -1,10 +1,12 @@
 import AppKit
 import FatfishAppKit
 import FatfishCore
+import FatfishOnboard
 import SwiftUI
 
-// fatfish.app: the timeline window, the fish in the menu bar, and ⌃⌥⌘F to capture the front
-// window. All of its data comes from the installed fatfish CLI (FatfishTransport). Unattended modes:
+// fatfish.app: the timeline window, the fish in the menu bar, ⌃⌥⌘F to capture the front window
+// and ⌃⌥⌘O to explain a task. All of its data comes from the installed fatfish CLI
+// (FatfishTransport). Unattended modes:
 //   --synthetic, or FATFISH_SYNTHETIC=1   made-up data; no fatfish, journal, key or window is read
 //   --snapshot-dir <dir>                  write every surface as a PNG over synthetic data, then quit
 @main
@@ -35,6 +37,8 @@ struct FatfishApp: App {
                 CommandMenu("Capture") {
                     Button("Capture front window") { Task { await delegate.model.capture() } }
                         .keyboardShortcut("f", modifiers: [.control, .option, .command])
+                    Button("Explain a task…") { delegate.explainTask() }
+                        .keyboardShortcut("o", modifiers: [.control, .option, .command])
                 }
             }
     }
@@ -45,6 +49,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBar: StatusBarController?
     private var timelineWindow: TimelineWindowController?
     private var hud: FloatingHUDPanel?
+    private var edgeGlow: OnboardEdgeGlowPanel?
+    private var orb: OnboardHUDPanel?
 
     func applicationDidFinishLaunching(_: Notification) {
         if let directory = LaunchOptions.current.snapshotDirectory {
@@ -56,9 +62,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBar = StatusBarController(
             fish: fish,
             open: { [weak self] in self?.showTimeline() },
-            capture: { [model] in Task { await model.capture() } }
+            capture: { [model] in Task { await model.capture() } },
+            onboard: { [weak self] in self?.explainTask() }
         )
-        GlobalHotkey.register { [model] in Task { await model.capture() } }
+        GlobalHotkey.register(.capture) { [model] in Task { await model.capture() } }
+        GlobalHotkey.register(.onboard) { [weak self] in self?.explainTask() }
         model.start()
         follow()
         if !LaunchOptions.current.background {
@@ -66,9 +74,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A quit that would lose an uncommitted draft is held once: the window says so, and asks.
+    func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        guard !model.onboard.mayQuit() else { return .terminateNow }
+        model.isShowingOnboard = true
+        showTimeline()
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_: Notification) {
         hud?.hide()
         hud = nil
+        hideOrb()
         timelineWindow?.close()
         timelineWindow = nil
         model.shutdown()
@@ -98,9 +115,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.window?.makeKeyAndOrderFront(nil)
     }
 
-    /// Keeps the fish and the lazy HUD panel in step with the model.
+    func explainTask() {
+        Task { await model.explainTask() }
+        showTimeline()
+    }
+
+    /// The orb and the edge glow are on the desktop from the first share until capture stops.
+    private func followOnboard() {
+        guard model.onboard.flow.showsHUD, let screen = NSScreen.main ?? NSScreen.screens.first else { return hideOrb() }
+        if edgeGlow == nil {
+            let panel = OnboardEdgeGlowPanel()
+            panel.show(EdgeGlowHost().environment(model), covering: screen.frame)
+            edgeGlow = panel
+        }
+        let size = OrbHUD.size(of: model.onboard.surface)
+        guard let orb else {
+            let panel = OnboardHUDPanel()
+            panel.show(OrbHUDHost { [weak self] in self?.explainTask() }.environment(model), size: size, in: screen.visibleFrame, inset: Metric.orbInset)
+            orb = panel
+            return
+        }
+        guard orb.frame.size != size else { return }
+        if size.width >= orb.frame.width, size.height >= orb.frame.height {
+            orb.place(size: size, in: screen.visibleFrame, inset: Metric.orbInset)
+        } else {
+            // Shrinking waits for what is folding away to finish.
+            let surface = model.onboard.surface
+            Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                if model.onboard.surface == surface { self.orb?.place(size: size, in: screen.visibleFrame, inset: Metric.orbInset) }
+            }
+        }
+    }
+
+    private func hideOrb() {
+        edgeGlow?.hide()
+        edgeGlow = nil
+        orb?.hide()
+        orb = nil
+    }
+
+    /// Keeps the fish and the lazy panels in step with the model.
     private func follow() {
         withObservationTracking {
+            followOnboard()
             statusBar?.state = model.fishState
             if model.hud != nil {
                 if hud == nil {

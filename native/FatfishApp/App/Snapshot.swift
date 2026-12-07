@@ -21,18 +21,35 @@ enum Snapshot {
         await model.previewForget()
         // The settings plates show forgetting's last step: the only crimson in the app.
         model.confirmForget(immediate: true)
-        let plates: [(name: String, scheme: ColorScheme, solid: Bool, view: AnyView)] = [
-            ("timeline-light", .light, false, AnyView(TimelinePlate())),
-            ("timeline-dark", .dark, false, AnyView(TimelinePlate())),
-            ("timeline-reduced-transparency", .light, true, AnyView(TimelinePlate())),
-            ("appshot-hud-light", .light, false, AnyView(HUDPlate())),
-            ("appshot-hud-dark", .dark, false, AnyView(HUDPlate())),
-            ("settings-light", .light, false, AnyView(SettingsPlate())),
-            ("settings-dark", .dark, false, AnyView(SettingsPlate())),
+        let onboard = model.onboard
+        // `before` puts the made-up `/onboard` in the state a plate shows.
+        let plates: [(name: String, scheme: ColorScheme, solid: Bool, view: AnyView, before: () async -> Void)] = [
+            ("timeline-light", .light, false, AnyView(TimelinePlate()), {}),
+            ("timeline-dark", .dark, false, AnyView(TimelinePlate()), {}),
+            ("timeline-reduced-transparency", .light, true, AnyView(TimelinePlate()), {}),
+            ("appshot-hud-light", .light, false, AnyView(HUDPlate()), {}),
+            ("appshot-hud-dark", .dark, false, AnyView(HUDPlate()), {}),
+            ("settings-light", .light, false, AnyView(SettingsPlate()), {}),
+            ("settings-dark", .dark, false, AnyView(SettingsPlate()), {}),
+            ("onboard-inapp-light", .light, false, AnyView(OnboardInAppPlate()), {
+                await model.explainTask()
+                await onboard.shareFrontWindow()
+                onboard.surface = .sheet
+            }),
+            ("onboard-inapp-dark", .dark, false, AnyView(OnboardInAppPlate()), {}),
+            ("onboard-hud-dark", .dark, false, AnyView(OnboardHUDPlate()), {}),
+            // Light shows the orb listening.
+            ("onboard-hud-light", .light, false, AnyView(OnboardHUDPlate()), { await onboard.toggleMic() }),
+            ("onboard-hud-paused-dark", .dark, false, AnyView(OnboardHUDPlate()), {
+                await onboard.toggleMic()
+                onboard.togglePause()
+            }),
+            ("onboard-edge-states-dark", .dark, false, AnyView(OnboardEdgeStatesPlate()), {}),
         ]
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             for plate in plates {
+                await plate.before()
                 let renderer = ImageRenderer(
                     content: plate.view
                         .environment(model)
@@ -46,6 +63,12 @@ enum Snapshot {
                 }
                 try png.write(to: directory.appendingPathComponent("\(plate.name).png"))
                 print("\(plate.name).png \(image.width)x\(image.height)")
+            }
+            // The made-up walkthrough ends as a real one does: committed, and back at the timeline.
+            await model.commitOnboard()
+            guard !onboard.isOpen, !model.isShowingOnboard else {
+                print("onboard: the made-up brief was not committed")
+                return 1
             }
             return 0
         } catch {
@@ -67,7 +90,7 @@ private struct TimelinePlate: View {
 }
 
 /// The toolbar's items where the native toolbar puts them. A plate only: the window uses NSToolbar.
-private struct ToolbarStandIn: View {
+struct ToolbarStandIn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
 
@@ -86,7 +109,7 @@ private struct ToolbarStandIn: View {
             .padding(.horizontal, 10)
             .frame(width: 220, height: Metric.controlHeight)
             .glassSurface()
-            ForEach(["square.and.pencil", "gearshape"], id: \.self) { symbol in
+            ForEach([model.isShowingOnboard ? "list.bullet" : "text.bubble", "square.and.pencil", "gearshape"], id: \.self) { symbol in
                 Image(systemName: symbol)
                     .font(.control)
                     .foregroundStyle(palette.ink.color)

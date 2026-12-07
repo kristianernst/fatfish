@@ -1,0 +1,122 @@
+import Testing
+
+@testable import FatfishCore
+
+@Suite struct TaskBriefTests {
+    static let frame = EvidenceFrame(tsMs: 1_000, app: "Design", windowTitle: "Payment step")
+
+    var brief = TaskBrief(
+        title: "Brief",
+        sentences: [
+            BriefSentence(id: "1", section: .goal, text: "Checked.", state: .confirmed),
+            BriefSentence(id: "2", section: .goal, text: "Guessed.", state: .inferred, evidence: frame.id),
+            BriefSentence(id: "3", section: .doNotTouch, text: "Also checked.", state: .confirmed),
+        ],
+        evidence: [frame])
+
+    @Test func theBriefHasItsFiveSectionsInOrder() {
+        #expect(TaskBrief.Section.allCases.map(\.rawValue) == ["Goal", "Why", "Done when", "Do not touch", "Open questions"])
+    }
+
+    @Test func aGuessNeverLeavesTheDraft() {
+        #expect(brief.markdown == "## Goal\nChecked.\n\n## Do not touch\nAlso checked.")
+        #expect(brief.canCommit && brief.hasGuesses)
+    }
+
+    @Test mutating func confirmingASentencePutsItInTheBriefInPlace() {
+        let confirmed = brief.confirm("2")
+        #expect(confirmed)
+        #expect(brief.markdown == "## Goal\nChecked. Guessed.\n\n## Do not touch\nAlso checked.")
+        #expect(brief.canCommit && !brief.hasGuesses)
+    }
+
+    @Test mutating func aRedactedSentenceStaysInTheDraftAndOutOfTheBrief() {
+        let redacted = [brief.redact("1"), brief.redact("2")]
+        #expect(redacted == [true, true])
+        #expect(brief.sentences.map(\.state) == [.redacted, .redacted, .confirmed])
+        #expect(brief.markdown == "## Do not touch\nAlso checked.")
+        #expect(brief.canCommit && !brief.hasGuesses)
+    }
+
+    @Test mutating func editingMakesTheSentenceThePersonsOwn() {
+        let edited = brief.edit("2", text: "  Rewritten by hand. ")
+        #expect(edited)
+        #expect(brief.sentences[1].text == "Rewritten by hand.")
+        #expect(brief.sentences[1].state == .confirmed)
+        #expect(brief.sentences[1].evidence == Self.frame.id)
+        let emptied = brief.edit("1", text: "   ")
+        #expect(emptied)
+        #expect(brief.sentences[0].state == .redacted)
+        #expect(brief.sentences[0].text == "Checked.")
+    }
+
+    @Test mutating func aNewSentenceJoinsTheEndOfItsSection() {
+        let goal = brief.add("One more goal.", to: .goal, state: .confirmed)
+        let why = brief.add("Because.", to: .why, state: .inferred, evidence: Self.frame.id)
+        let last = brief.add("Undecided.", to: .openQuestions, state: .inferred, evidence: 404)
+        #expect(brief.sentences.map(\.text) == ["Checked.", "Guessed.", "One more goal.", "Because.", "Also checked.", "Undecided."])
+        #expect(Set([goal, why, last].compactMap { $0 }).count == 3)
+        #expect(brief.sentences[3].evidence == Self.frame.id)
+        // A frame the brief does not hold is not a source.
+        #expect(brief.sentences[5].evidence == nil)
+        let blank = brief.add(" \n", to: .goal, state: .confirmed)
+        #expect(blank == nil)
+        #expect(brief.sentences.count == 6)
+    }
+
+    @Test mutating func aDeletedSentenceLeavesNoWordsBehind() {
+        let deleted = brief.delete("2")
+        #expect(deleted)
+        #expect(brief.sentences.map(\.id) == ["1", "3"])
+        #expect(!brief.hasGuesses)
+    }
+
+    @Test mutating func anUnknownIdChangesNothing() {
+        let before = brief
+        let changed = [brief.confirm("missing"), brief.redact("missing"), brief.edit("missing", text: "x"), brief.delete("missing"), brief.pin(7), brief.mask(7), brief.remove(7)]
+        #expect(changed == Array(repeating: false, count: 7))
+        #expect(brief == before)
+    }
+
+    @Test func anEmptyBriefOrOneOfGuessesHandsOverNothing() {
+        #expect(!TaskBrief(title: "Brief").canCommit)
+        let guesses = TaskBrief(title: "Brief", sentences: [BriefSentence(id: "1", section: .goal, text: "Guessed.", state: .inferred)])
+        #expect(guesses.markdown.isEmpty)
+        #expect(!guesses.canCommit && guesses.hasGuesses)
+    }
+
+    @Test mutating func aFrameCanBePinnedAndMasked() {
+        let marked = [brief.pin(Self.frame.id), brief.mask(Self.frame.id)]
+        #expect(marked == [true, true])
+        #expect(brief.evidence[0].isPinned && brief.evidence[0].isMasked)
+        #expect(brief.frame(Self.frame.id)?.provenance == "Design · Payment step")
+    }
+
+    @Test mutating func removingAFrameLeavesItsSentenceWithoutASource() {
+        let removed = brief.remove(Self.frame.id)
+        #expect(removed)
+        #expect(brief.evidence.isEmpty)
+        #expect(brief.sentences[1].text == "Guessed.")
+        #expect(brief.sentences[1].evidence == nil)
+    }
+
+    @Test mutating func theFilmstripKeepsTheNewestFramesAndEveryPinnedOne() {
+        brief.pin(Self.frame.id)
+        for index in 1...6 { brief.capture(EvidenceFrame(tsMs: 1_000 + Int64(index), app: "Editor", windowTitle: ""), limit: 4) }
+        #expect(brief.evidence.map(\.tsMs) == [1_000, 1_004, 1_005, 1_006])
+        // The same frame twice is one frame.
+        brief.capture(EvidenceFrame(tsMs: 1_006, app: "Editor", windowTitle: ""), limit: 4)
+        #expect(brief.evidence.count == 4)
+        #expect(brief.frame(1_006)?.provenance == "Editor")
+    }
+
+    @Test func theSyntheticBriefShowsEveryState() {
+        let brief = SyntheticOnboardData.brief
+        #expect(Set(brief.sentences.map(\.state)) == [.confirmed, .inferred, .redacted])
+        #expect(Set(brief.sentences.map(\.section)) == Set(TaskBrief.Section.allCases))
+        #expect(brief.evidence.contains(where: \.isPinned) && brief.evidence.contains(where: \.isMasked))
+        #expect(brief.sentences.compactMap(\.evidence).allSatisfy { brief.frame($0) != nil })
+        #expect(!brief.markdown.contains("order summary"))
+        #expect(brief.evidence.allSatisfy { SyntheticOnboardData.pictures[$0.id] != nil })
+    }
+}
