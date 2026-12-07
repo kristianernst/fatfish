@@ -4,7 +4,7 @@
   "lines": 9,
   "command": "fatfish ingest < ingest-reject.v1.jsonl",
   "exit": 1,
-  "note": "BRA-188 v1.6 (George ruling 2026-10-08). Each line breaks exactly one engine rule (PR #133 at ad6be246) and is otherwise valid, so the only possible code is field_invalid. Nothing is stored. TTY lines come from CLI copy v1.4 (field_invalid variants) with the real line number. v1.6 adds lines 8 and 9: a ref and a locator that end in a newline (\"a\\n\"), a C0 control character that a regex $ matching before a final newline would miss.",
+  "note": "Each line breaks exactly one engine rule and is otherwise valid, so the only possible code is field_invalid. Nothing is stored. Lines 8 and 9 test a ref and a locator ending in a trailing newline (\"a\\n\"), a C0 control character.",
   "piped_stdout": [
     "{\"v\":1,\"line\":1,\"status\":\"rejected\",\"code\":\"field_invalid\"}",
     "{\"v\":1,\"line\":2,\"status\":\"rejected\",\"code\":\"field_invalid\"}",

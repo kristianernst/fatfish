@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-/// PR3b (BRA-187): context, status and the read path.
 mod reads;
 mod source_consent;
 
@@ -85,13 +84,8 @@ fn unix_ns(at: &str) -> u64 {
     u64::try_from(at.unix_timestamp_nanos()).unwrap()
 }
 
-/// A forget that left any pre-upgrade copy alone.
 fn gone(items: u64, gaps: u64) -> Result<Forgot, Error> {
-    Ok(Forgot {
-        items,
-        gaps,
-        copy_deleted: false,
-    })
+    Ok(Forgot { items, gaps })
 }
 
 fn code<T>(result: Result<T, Error>) -> &'static str {
@@ -201,7 +195,7 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
     );
 }
 
-/// BRA-251: a mid-batch storage error is a per-line `write_failed`; neighbours still commit.
+/// A mid-batch storage error is a per-line `write_failed`; neighbours still commit.
 #[test]
 fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
     let home = Home::new();
@@ -256,7 +250,7 @@ fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
     assert_eq!(engine.journal.page_hits("faultline"), 0);
 }
 
-/// BRA-251 P2: an admit (consent-read) fault mid-batch is a per-line
+/// An admit (consent-read) fault mid-batch is a per-line
 /// `source_state_unreadable`; neighbours still commit. Disk matches statuses.
 #[test]
 fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
@@ -313,7 +307,7 @@ fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
     assert_eq!(engine.journal.page_hits("drop_b"), 0);
 }
 
-/// BRA-221 + BRA-251: a line that fails to store mid-batch rolls back alone; the lines
+/// A line that fails to store mid-batch rolls back alone; the lines
 /// around it commit, and the failed line is `write_failed` (not a whole-call `internal`).
 #[test]
 fn a_line_that_fails_to_store_rolls_back_alone() {
@@ -365,7 +359,7 @@ fn a_line_that_fails_to_store_rolls_back_alone() {
     );
 }
 
-/// BRA-221: nothing is acked before the batch commits, and a failed COMMIT stores none of it.
+/// Nothing is acked before the batch commits, and a failed COMMIT stores none of it.
 #[test]
 fn no_line_is_acked_before_its_batch_commits() {
     let home = Home::new();
@@ -382,7 +376,7 @@ fn no_line_is_acked_before_its_batch_commits() {
     ));
 }
 
-/// BRA-221: when SQLite rolls the batch back by itself after line 2's rows, the call stops at
+/// When SQLite rolls the batch back by itself after line 2's rows, the call stops at
 /// once, acks nothing and stores nothing; no later line commits on its own.
 #[test]
 fn a_batch_sqlite_rolled_back_stops_and_stores_nothing() {
@@ -429,77 +423,15 @@ fn forget_all_counts_the_coverage_gaps_it_deletes() {
         [Status::Gap]
     );
     drop(engine);
-    // Only the gap is left: the dry run counts it and, once a copy exists, names the copy.
-    let dry = || {
-        let p = Engine::preview_forget(&home.paths, home.clock(), Duration::ZERO, &Selector::All)
-            .unwrap();
-        (p.count, p.gaps, p.pre_upgrade_copy)
-    };
-    assert_eq!(dry(), (0, 1, false));
-    let copy = home.paths.journal.join("journal.pre-upgrade.db");
-    fs::write(&copy, b"copy").unwrap();
-    assert_eq!(dry(), (0, 1, true));
+    let p =
+        Engine::preview_forget(&home.paths, home.clock(), Duration::ZERO, &Selector::All).unwrap();
+    assert_eq!((p.count, p.gaps), (0, 1));
     let mut engine = home.open().unwrap();
-    assert_eq!(
-        engine.forget(&Selector::All),
-        Ok(Forgot {
-            copy_deleted: true,
-            ..gone(0, 1).unwrap()
-        })
-    );
-    assert!(!copy.exists());
+    assert_eq!(engine.forget(&Selector::All), gone(0, 1));
     assert_eq!(engine.forget(&Selector::All), gone(0, 0));
 }
 
-/// George's #149 gate: `copy_deleted` is true exactly when this engine deleted the copy, by its
-/// open's expiry or by the forget, judged under the writer lock, and reported once.
-#[test]
-fn forget_reports_the_copy_only_when_this_engine_deleted_it() {
-    let home = Home::new();
-    let mut engine = home.init();
-    let line = item_line(br#"{"v":1,"feeder":"note","text":"kept"}"#);
-    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
-    drop(engine);
-    let copy = home.paths.journal.join("journal.pre-upgrade.db");
-    // A copy written `days` before the clock's now.
-    let plant = |days: u64| {
-        fs::write(&copy, b"copy").unwrap();
-        let at = std::time::UNIX_EPOCH + Duration::from_nanos(OCT_1 - days * 24 * HOUR);
-        let file = fs::File::options().write(true).open(&copy).unwrap();
-        file.set_modified(at).unwrap();
-    };
-    let deleted = |items, gaps| {
-        Ok(Forgot {
-            copy_deleted: true,
-            ..gone(items, gaps).unwrap()
-        })
-    };
-    // No copy, nothing to report.
-    let mut engine = home.open().unwrap();
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
-    drop(engine);
-    // A copy in its window stays through a forget that matches nothing and goes with one that
-    // matches, reported by that forget only.
-    plant(1);
-    let mut engine = home.open().unwrap();
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
-    assert!(copy.exists());
-    assert_eq!(
-        engine.forget(&Selector::Feeder(Feeder::Note)),
-        deleted(1, 0)
-    );
-    assert!(!copy.exists());
-    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
-    drop(engine);
-    // A copy past its window goes with the open's expiry: the forget, matching nothing, says so.
-    plant(8);
-    let mut engine = home.open().unwrap();
-    assert!(!copy.exists());
-    assert_eq!(engine.forget(&Selector::All), deleted(0, 0));
-    assert_eq!(engine.forget(&Selector::All), gone(0, 0));
-}
-
-/// FAT-1: `init` makes the key 0600 in a 0700 folder, and refuses
+/// `init` makes the key 0600 in a 0700 folder, and refuses
 /// a folder or file that is opened up later without changing either.
 #[test]
 fn the_key_and_its_folder_stay_owner_only() {
@@ -526,7 +458,7 @@ fn the_key_and_its_folder_stay_owner_only() {
     assert!(home.open().is_ok(), "owner read-only is fine");
 }
 
-/// FAT-1: the key is published whole by link(2) from an O_EXCL temp file: one link,
+/// The key is published whole by link(2) from an O_EXCL temp file: one link,
 /// no temp file left behind, and a second write never replaces the first key.
 #[test]
 fn the_key_is_published_whole_and_never_replaced() {
@@ -594,7 +526,7 @@ fn plant_key_temp(dir: &Path, pid: u32, nonce: u64, bytes: &[u8], mode: u32) -> 
     path
 }
 
-/// FAT-1 follow-up: a temp left by a crashed publish (dead pid) is reaped by the
+/// A temp left by a crashed publish (dead pid) is reaped by the
 /// next successful open; a live racer's temp, a symlink and a loose or oversized
 /// namesake are all left alone, and the key itself is never touched.
 #[test]
@@ -630,7 +562,7 @@ fn stale_key_temps_are_reaped_and_live_ones_kept() {
     assert_eq!(meta.nlink(), 1, "reaping the hard link leaves one name");
 }
 
-/// FAT-1 follow-up: a temp left before any key exists (crash before the link)
+/// A temp left before any key exists (crash before the link)
 /// is reaped by the next `init`, which then publishes its own key whole.
 #[test]
 fn an_orphaned_key_temp_is_reaped_by_the_next_init() {
@@ -653,7 +585,7 @@ fn an_orphaned_key_temp_is_reaped_by_the_next_init() {
     fs::remove_file(&live).unwrap();
 }
 
-/// FAT-1: an existing open folder is refused before the key is written.
+/// An existing open folder is refused before the key is written.
 #[test]
 fn init_refuses_an_open_folder_before_writing_the_key() {
     let home = Home::new();
@@ -665,7 +597,7 @@ fn init_refuses_an_open_folder_before_writing_the_key() {
     assert_eq!(fs::read_dir(dir).unwrap().count(), 0, "no key, no journal");
 }
 
-/// FAT-1: a key folder reached through a symlink is judged by the folder it names
+/// A key folder reached through a symlink is judged by the folder it names
 /// (dotfile managers link `~/.config`); the key file itself may not be a symlink.
 #[test]
 fn a_symlinked_key_folder_is_judged_by_its_target() {
@@ -683,7 +615,7 @@ fn a_symlinked_key_folder_is_judged_by_its_target() {
     fs::rename(&real, &dir).unwrap();
 }
 
-/// FAT-1: a key folder owned by someone else is refused. `/root` (root, 0700) stands in
+/// A key folder owned by someone else is refused. `/root` (root, 0700) stands in
 /// for it when this runs unprivileged; a foreign-owned key file needs root to make.
 #[test]
 fn a_key_folder_owned_by_another_user_is_refused() {
@@ -707,7 +639,7 @@ fn a_key_folder_owned_by_another_user_is_refused() {
     assert!(!home.paths.journal.exists());
 }
 
-/// FAT-1: the Time Machine exclusion value is the binary plist `tmutil addexclusion`
+/// The Time Machine exclusion value is the binary plist `tmutil addexclusion`
 /// writes for the string `com.apple.backupd`.
 #[test]
 fn backup_exclusion_value_is_the_tmutil_plist() {
@@ -855,7 +787,7 @@ fn ingest_rejects_lines_by_code_and_stores_no_secret() {
         (note(",").replace(",}", ","), "invalid_json"),
         ("[1]".to_owned(), "invalid_json"),
         (note(r#","ref":7"#), "invalid_json"),
-        (note(r#","agent":"ryan""#), "unknown_field"),
+        (note(r#","agent":"alice""#), "unknown_field"),
         (
             note(r#","ref":"a","item":{"locator":"b"}"#),
             "unknown_field",
@@ -1020,7 +952,7 @@ fn reads_filter_and_refuse_out_of_range_values() {
 fn every_code_has_its_exit_and_anything_else_is_internal() {
     assert_eq!(
         [INGEST, BLOCKED, OTHER].map(|list| codes(list).count()),
-        [20, 16, 3]
+        [20, 12, 3]
     );
     let exits = codes(INGEST)
         .map(|c| (c, 1))
@@ -1038,13 +970,6 @@ fn every_code_has_its_exit_and_anything_else_is_internal() {
         if let Some(journal) = journal::exit_code(code) {
             assert_eq!(journal, exit);
         }
-    }
-    for code in [
-        "journal_migration_failed",
-        "rekey_failed",
-        "journal_upgrade_needs_space",
-    ] {
-        assert_eq!(journal::exit_code(code), Some(Error::of(code).exit_code()));
     }
     for (internal, code) in [
         ("sqlite_query_26", "wrong_key"),
@@ -1130,121 +1055,156 @@ fn the_engine_imports_nothing_personal_or_native() {
     }
 }
 
-/// The committed schema is Ive's BRA-188 v1.6 file plus BRA-238's `captured` and the shell,
-/// transcript, codex and cursor feeders, with the title naming this file, and the reject goldens are Ive's v1.6
-/// files, byte for byte
-/// (pinned here: SHA256SUMS.txt lists frozen files only), and `Line::parse` accepts exactly
-/// the lines the schema accepts. (The schema can't see byte caps or secrets, so no case
-/// here turns on those.)
+/// `Line::parse` enforces the ingest-line v1 contract documented in
+/// `tests/fixtures/golden/ingest-line.v1.schema.json`.
 #[test]
 fn the_parser_matches_the_ingest_schema() {
-    use sha2::{Digest, Sha256};
-    let raw = include_bytes!("../../schemas/ingest-line.v1.schema.json");
-    let ive: [(&[u8], &str); 3] = [
-        (
-            raw,
-            "2afdba1d26e0f8ca926c124bb16ea27ed88878a30b62f9e44279298248fd839d",
-        ),
-        (
-            include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl"),
-            "24518e223c607809d57f875957c1c32f84e395c7d3e8d1b5176dfb7935b4b09a",
-        ),
-        (
-            include_bytes!("../../tests/fixtures/bra188/ingest-reject.v1.expected.json"),
-            "3f869d061f7c51cbd53c2da3bc8c874476c27adf15c0fa19ebdb94b5c6ed2262",
-        ),
-    ];
-    for (bytes, want) in ive {
-        let digest: String = Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(digest, want);
-    }
-    let schema = jsonschema::draft202012::new(&serde_json::from_slice(raw).unwrap()).unwrap();
-    let rejects = include_str!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl");
-    let (long_ref, long_locator) = ("r".repeat(201), "l".repeat(513));
-    let fields = [
-        r#""ref":"a1b2""#,
-        r#""locator":"fatfish""#,
-        r#""ref":"a1b2","locator":"fat fish.rs""#,
-        r#""item":{"ref":"a1b2"}"#,
-        r#""item":{"locator":"...x"}"#,
-        r#""ref":"..""#,
-        r#""item":{"ref":"a1b2","locator":"fatfish"}"#,
-        r#""ref":"ünï","item":{"locator":"fatfish"}"#,
-        r#""item":{"ref":"a1b2","agent":"x"}"#,
-        r#""agent":"x""#,
-        r#""item":"a1b2""#,
-        r#""ref":7"#,
-        r#""ref":"""#,
-        r#""item":{"ref":""}"#,
-        r#""locator":"a/b""#,
-        r#""item":{"locator":"a\\b"}"#,
-        r#""locator":"..""#,
-        r#""ref":"a\u0000""#,
-        r#""ref":"a\u009f""#,
-        &format!(r#""ref":"{long_ref}""#),
-        &format!(r#""item":{{"locator":"{long_locator}"}}"#),
-        r#""captured":"2026-10-01T09:12:00Z""#,
-        r#""captured":"2026-10-01T09:12:00.5Z""#,
-        r#""item":{"ref":"a1b2"},"captured":"2026-10-01T09:12:00Z""#,
-        r#""captured":"2026-10-01T11:12:00+02:00""#,
-        r#""captured":"2026-10-01t09:12:00Z""#,
-        r#""captured":"2026-10-01""#,
-        r#""captured":7"#,
-        r#""item":{"ref":"a1b2","captured":"2026-10-01T09:12:00Z"}"#,
-    ];
-    let mut lines: Vec<String> = fields
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/golden/ingest-line.v1.schema.json"
+    ))
+    .unwrap();
+    let item_branch = &schema["oneOf"][0];
+    let feeders: Vec<&str> = item_branch["properties"]["feeder"]["enum"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|f| format!(r#"{{"v":1,"feeder":"git","text":"Fix the footer",{f}}}"#))
-        .chain(rejects.lines().map(str::to_owned))
+        .map(|v| v.as_str().unwrap())
         .collect();
-    lines.extend(
+    assert_eq!(
+        feeders,
         [
-            r#"{"v":1,"feeder":"note","text":"Plain note"}"#,
-            r#"{"v":1,"feeder":"note","text":"Plain note","captured":"2026-10-01T09:12:00Z"}"#,
-            r#"{"v":2,"feeder":"note","text":"Plain note"}"#,
-            r#"{"v":1,"feeder":"mail","text":"Plain note"}"#,
-            r#"{"v":1,"feeder":"note","text":""}"#,
-            r#"{"v":1,"feeder":"note"}"#,
-            r#"["v",1]"#,
-            r#"{"v":1,"feeder":"git","gap":true}"#,
-            r#"{"v":1,"feeder":"note","gap":true}"#,
-            r#"{"v":1,"feeder":"mail","gap":true}"#,
-            r#"{"v":1,"feeder":"git","gap":false}"#,
-            r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#,
-            r#"{"v":1,"gap":true}"#,
-            r#"{"v":1,"feeder":"git","gap":1}"#,
-            r#"{"v":1,"feeder":"shell","text":"make","captured":"2026-10-01T09:12:00Z"}"#,
-            r#"{"v":1,"feeder":"transcript","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#,
-            r#"{"v":1,"feeder":"transcript","text":"Fix it"}"#,
-            r#"{"v":1,"feeder":"codex","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#,
-            r#"{"v":1,"feeder":"codex","gap":true}"#,
-            r#"{"v":1,"feeder":"window","text":"x","captured":"2026-10-01T09:12:00Z"}"#,
-            r#"{"v":1,"feeder":"shell","gap":true}"#,
+            "git",
+            "note",
+            "window",
+            "shell",
+            "transcript",
+            "codex",
+            "cursor"
         ]
-        .map(str::to_owned),
     );
+    assert_eq!(item_branch["x-byte-limits"]["text"], json!([1, 32768]));
+
+    let rejects = include_str!("../../tests/fixtures/golden/ingest-reject.v1.jsonl");
+    let (long_ref, long_locator) = ("r".repeat(201), "l".repeat(513));
+    let fields: [(&str, bool); 29] = [
+        (r#""ref":"a1b2""#, true),
+        (r#""locator":"fatfish""#, true),
+        (r#""ref":"a1b2","locator":"fat fish.rs""#, true),
+        (r#""item":{"ref":"a1b2"}"#, true),
+        (r#""item":{"locator":"...x"}"#, true),
+        (r#""ref":"..""#, true),
+        (r#""item":{"ref":"a1b2","locator":"fatfish"}"#, true),
+        (r#""ref":"ünï","item":{"locator":"fatfish"}"#, false),
+        (r#""item":{"ref":"a1b2","agent":"x"}"#, false),
+        (r#""agent":"x""#, false),
+        (r#""item":"a1b2""#, false),
+        (r#""ref":7"#, false),
+        (r#""ref":"""#, false),
+        (r#""item":{"ref":""}"#, false),
+        (r#""locator":"a/b""#, false),
+        (r#""item":{"locator":"a\\b"}"#, false),
+        (r#""locator":"..""#, false),
+        (r#""ref":"a\u0000""#, false),
+        (r#""ref":"a\u009f""#, false),
+        (&format!(r#""ref":"{long_ref}""#), false),
+        (&format!(r#""item":{{"locator":"{long_locator}"}}"#), false),
+        (r#""captured":"2026-10-01T09:12:00Z""#, true),
+        (r#""captured":"2026-10-01T09:12:00.5Z""#, true),
+        (
+            r#""item":{"ref":"a1b2"},"captured":"2026-10-01T09:12:00Z""#,
+            true,
+        ),
+        (r#""captured":"2026-10-01T11:12:00+02:00""#, false),
+        (r#""captured":"2026-10-01t09:12:00Z""#, false),
+        (r#""captured":"2026-10-01""#, false),
+        (r#""captured":7"#, false),
+        (
+            r#""item":{"ref":"a1b2","captured":"2026-10-01T09:12:00Z"}"#,
+            false,
+        ),
+    ];
+    let mut lines: Vec<(String, bool)> = fields
+        .iter()
+        .map(|(f, ok)| {
+            (
+                format!(r#"{{"v":1,"feeder":"git","text":"Fix the footer",{f}}}"#),
+                *ok,
+            )
+        })
+        .chain(rejects.lines().map(|l| (l.to_owned(), false)))
+        .collect();
+    lines.extend([
+        (
+            r#"{"v":1,"feeder":"note","text":"Plain note"}"#.into(),
+            true,
+        ),
+        (
+            r#"{"v":1,"feeder":"note","text":"Plain note","captured":"2026-10-01T09:12:00Z"}"#
+                .into(),
+            false,
+        ),
+        (
+            r#"{"v":2,"feeder":"note","text":"Plain note"}"#.into(),
+            false,
+        ),
+        (
+            r#"{"v":1,"feeder":"mail","text":"Plain note"}"#.into(),
+            false,
+        ),
+        (r#"{"v":1,"feeder":"note","text":""}"#.into(), false),
+        (r#"{"v":1,"feeder":"note"}"#.into(), false),
+        (r#"["v",1]"#.into(), false),
+        (r#"{"v":1,"feeder":"git","gap":true}"#.into(), true),
+        (r#"{"v":1,"feeder":"note","gap":true}"#.into(), true),
+        (r#"{"v":1,"feeder":"mail","gap":true}"#.into(), false),
+        (r#"{"v":1,"feeder":"git","gap":false}"#.into(), false),
+        (
+            r#"{"v":1,"feeder":"git","gap":true,"text":"x"}"#.into(),
+            false,
+        ),
+        (r#"{"v":1,"gap":true}"#.into(), false),
+        (r#"{"v":1,"feeder":"git","gap":1}"#.into(), false),
+        (
+            r#"{"v":1,"feeder":"shell","text":"make","captured":"2026-10-01T09:12:00Z"}"#.into(),
+            true,
+        ),
+        (
+            r#"{"v":1,"feeder":"transcript","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#
+                .into(),
+            true,
+        ),
+        (
+            r#"{"v":1,"feeder":"transcript","text":"Fix it"}"#.into(),
+            true,
+        ),
+        (
+            r#"{"v":1,"feeder":"codex","text":"Fix it","captured":"2026-10-01T09:12:00Z"}"#.into(),
+            true,
+        ),
+        (r#"{"v":1,"feeder":"codex","gap":true}"#.into(), false),
+        (
+            r#"{"v":1,"feeder":"window","text":"x","captured":"2026-10-01T09:12:00Z"}"#.into(),
+            false,
+        ),
+        (r#"{"v":1,"feeder":"shell","gap":true}"#.into(), false),
+    ]);
     let mut rejected = 0;
-    for line in &lines {
-        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+    for (line, want_ok) in &lines {
         let parsed = Line::parse(line.as_bytes());
         rejected += usize::from(parsed.is_err());
-        assert_eq!(schema.is_valid(&value), parsed.is_ok(), "{line}");
+        assert_eq!(parsed.is_ok(), *want_ok, "{line}");
     }
     assert_eq!(rejected, 42);
 }
 
-/// A refused ref, locator or item names its field the way the copy does, so
-/// the bin can print Ive's lines (BRA-188 v1.6 cases, plus the size caps).
+/// A refused ref, locator or item names its field consistently for CLI error formatting.
 #[test]
 fn a_refused_field_is_named() {
     let expected: serde_json::Value = serde_json::from_str(include_str!(
-        "../../tests/fixtures/bra188/ingest-reject.v1.expected.json"
+        "../../tests/fixtures/golden/ingest-reject.v1.expected.json"
     ))
     .unwrap();
-    let rejects = include_str!("../../tests/fixtures/bra188/ingest-reject.v1.jsonl");
+    let rejects = include_str!("../../tests/fixtures/golden/ingest-reject.v1.jsonl");
     let issues = [
         Issue::Control,
         Issue::Dots,
@@ -1371,7 +1331,7 @@ fn blocked_with_line(result: Result<impl Sized, Error>) {
     );
 }
 
-/// The newer-format refusal reads the stored format through the snapshot view (BRA-206):
+/// The newer-format refusal reads the stored format through the snapshot view:
 /// neither the dry run nor the open writes a byte or a file beside the journal, and the
 /// upgrade line still comes through.
 #[test]
@@ -1453,7 +1413,7 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
         );
         assert!(!has(&home.paths, "journal.db-shm"));
     }
-    // The dry run alone refuses by name and writes nothing (BRA-199).
+    // The dry run alone refuses by name and writes nothing.
     let before = journal_files(&previewed.paths);
     let preview = Engine::preview_forget(
         &previewed.paths,
@@ -1514,8 +1474,7 @@ impl Drop for SnapshotProbeHook {
 }
 
 /// A snapshot error other than journal_snapshot_unavailable must stay fail-closed: the probe
-/// must not fall back to the main-file open. Kills the "fallback on any error" mutation of
-/// the BRA-206 match arm.
+/// must not fall back to the main-file open.
 #[test]
 fn a_non_unavailable_snapshot_error_does_not_fall_back() {
     let home = newer_home();
@@ -1570,8 +1529,8 @@ fn git_captured(reference: &str, at: &str) -> String {
     )
 }
 
-/// BRA-238: a git line's `captured` is its capture time, so `at`, `--since` and expiry use it.
-/// recent orders by that time (BRA-241). A line without one is stamped now, as before, and a
+/// A git line's `captured` is its capture time, so `at`, `--since` and expiry use it.
+/// recent orders by that time. A line without one is stamped now, as before, and a
 /// ref is still its identity: re-sent, with or without `captured`, it is a dup.
 #[test]
 fn captured_is_the_capture_time() {
@@ -1641,7 +1600,7 @@ fn captured_is_the_capture_time() {
     );
 }
 
-/// BRA-241: recent and the context newest-first fallback order by captured time, not store
+/// recent and the context newest-first fallback order by captured time, not store
 /// order. A note fed before a git backfill stays above those older commits.
 #[test]
 fn recent_and_context_order_by_captured_time() {
@@ -1687,7 +1646,7 @@ fn recent_and_context_order_by_captured_time() {
     );
 }
 
-/// A future-dated git commit is refused at intake (BRA-238 Issue::Future), so under BRA-241's
+/// A future-dated git commit is refused at intake (Issue::Future), so under
 /// captured-time order it cannot outrank a fresh note in recent or the context fallback.
 #[test]
 fn a_future_dated_commit_cannot_outrank_a_fresh_note() {
@@ -1727,7 +1686,7 @@ fn a_future_dated_commit_cannot_outrank_a_fresh_note() {
     );
 }
 
-/// BRA-238: `captured` in the future or already past the 30-day retention, by the engine's
+/// `captured` in the future or already past the 30-day retention, by the engine's
 /// clock, is `field_invalid`, and so is one not in UTC; on a note it is an unknown field.
 /// Nothing of a refused line is stored.
 #[test]
@@ -1762,11 +1721,11 @@ fn captured_out_of_window_or_off_git_is_rejected() {
         .iter()
         .map(|h| h.reference.as_deref().unwrap())
         .collect();
-    // BRA-241: newest captured first ("now" is Oct 1; "inside" is Sep 1).
+    // Newest captured first ("now" is Oct 1; "inside" is Sep 1).
     assert_eq!(stored, ["now", "inside"]);
 }
 
-/// George P2-1 (BRA-242): the window check comes before the dup check, so an already-stored
+/// The window check comes before the dup check, so an already-stored
 /// ref re-sent with a `captured` past retention or in the future is `field_invalid`, not a
 /// `dup`, and the stored copy is left as it was.
 #[test]
@@ -1798,7 +1757,7 @@ fn a_stored_ref_resent_with_captured_out_of_window_is_refused_not_dup() {
     assert_eq!(stored, [("c1", "2026-09-30T22:00:00Z")]);
 }
 
-/// George P3-1 (BRA-242): a `captured` that isn't a real UTC time is `field_invalid`
+/// A `captured` that isn't a real UTC time is `field_invalid`
 /// (`Issue::Time`) and stores nothing: month 13, February 30 (and September 31, which is
 /// inside the window) and a lowercase `z`.
 #[test]

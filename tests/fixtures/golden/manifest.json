@@ -1,13 +1,8 @@
 {
   "v": 1,
-  "ticket": "BRA-188",
-  "docs": [
-    "BRA-183 fatfish CLI status contract v1.2",
-    "BRA-185 fatfish context output v1.2"
-  ],
   "frozen_now": "2026-10-08T09:30:00+02:00",
   "frozen_now_utc": "2026-10-08T07:30:00Z",
-  "clock_note": "Context fixtures and corpus use frozen_now. Each status scenario lists its own frozen_now (from the BRA-183 examples); status fixtures are scenarios, not derived from the corpus, because gap records and capture times come from the engine, not from ingest lines.",
+  "clock_note": "Context fixtures and corpus use frozen_now. Each status scenario lists its own frozen_now; status fixtures are scenarios, not derived from the corpus, because gap records and capture times come from the engine, not from ingest lines.",
   "harness": {
     "home": "Run every command with --home <fresh temp dir> (or FATFISH_HOME).",
     "substitutions": {
@@ -35,7 +30,7 @@
     "expected": "ingest-reject.v1.expected.json",
     "lines": 9,
     "ingest": "fatfish init, then fatfish ingest with the whole file (fresh --home, or after the corpus). Expect every line rejected with field_invalid, nothing stored, exit 1.",
-    "rules": "BRA-188 v1.6: George ruling 2026-10-08, engine PR #133 at ad6be246. Lines 8 and 9 end in a newline (control character)."
+    "rules": "Lines 8 and 9 end in a newline (control character)."
   },
   "status": [
     {
@@ -72,7 +67,7 @@
       "state": "gap",
       "exit": 4,
       "frozen_now": "2026-10-08T10:05:00+02:00",
-      "setup": "Gap record: wall_start 2026-10-08T07:40:00Z, reason adapter_unavailable, feeder git. PENDING Ryan's PR2 schema v2: contracts/gap.schema.json has no feeder field today (additionalProperties false). Git last event 09:38, note 08:50.",
+      "setup": "Gap record: wall_start 2026-10-08T07:40:00Z, reason adapter_unavailable, feeder git. Git last event 09:38, note 08:50.",
       "tty": {
         "argv": [
           "status"
@@ -522,7 +517,7 @@
       "stdout": "context-budget-50.json",
       "stderr": "context-budget-50.stderr.txt",
       "bytes": 61,
-      "note": "Piped (agents run without a TTY). Code name budget_invalid is approved (George, BRA-186)."
+      "note": "Piped (agents run without a TTY). Error code budget_invalid."
     }
   ]
 }

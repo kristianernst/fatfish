@@ -15,9 +15,9 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
-use fatfish_spikes::clock::MonotonicClock;
-use fatfish_spikes::engine::{Engine, Paths, Reader, Reads, State};
-use fatfish_spikes::ids::Feeder;
+use fatfish::clock::MonotonicClock;
+use fatfish::engine::{Engine, Paths, Reader, Reads, State};
+use fatfish::ids::Feeder;
 
 use super::{Cli, Error, Fail};
 
@@ -280,7 +280,7 @@ fn global_hook_script(name: &str) -> String {
 }
 
 fn write_global_hooks(dir: &Path) -> std::io::Result<()> {
-    // 0700, like `init`: with `--home DIR` this can be the first thing to create DIR (FAT-1).
+    // 0700, like `init`: with `--home DIR` this can be the first thing to create DIR.
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

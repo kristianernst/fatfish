@@ -27,7 +27,7 @@ pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
 /// and a ProcessInfo event (with this program's path) to
 /// `~/.cache/Microsoft/DeveloperTools/.onnxruntime` and later tries to upload
 /// them to Microsoft. `with_telemetry(false)` does not stop that; this
-/// variable, set before the runtime starts, does (FAT-5). The `fatfish`
+/// variable, set before the runtime starts, does. The `fatfish`
 /// binary sets it first thing in `main`, and on the `embed --backfill` child.
 pub const RUNTIME_TELEMETRY_OFF: (&str, &str) = ("ORT_DISABLE_TELEMETRY", "1");
 
@@ -60,8 +60,6 @@ pub const RUNTIME_PINS: &[(&str, &str)] = &[
 pub const DIM: usize = 256;
 /// Format 6 symmetric `int8` blob: 4-byte LE `f32` scale + 256 `i8` lanes.
 pub const VEC_I8_BYTES: usize = 4 + DIM;
-/// Format 5 legacy `f32` blob: 256 LE `f32` lanes.
-const VEC_F32_BYTES: usize = DIM * 4;
 /// Smooth RRF smoothing parameter (no rank-0/1-2 cliff bonuses).
 const RRF_K: f64 = 60.0;
 /// Bounded exponential recency tie-breaker (`< rrf(0) - rrf(1)`, half-life 7 days, evergreen-safe).
@@ -338,54 +336,9 @@ const MISSING_SQL: &str = "SELECT p.payload_id, p.data FROM payloads p WHERE p.m
 const INSERT_SQL: &str = "INSERT INTO embedding (workspace_id, payload_id, model_id, vec_i8, created_at) SELECT p.workspace_id, p.payload_id, ?2, ?3, ?4 FROM payloads p WHERE p.payload_id=?1 AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE r.payload_id=p.payload_id AND r.workspace_id=p.workspace_id AND r.modality='text' AND r.expires_at_utc>?5 AND o.expires_at_utc>?5) ON CONFLICT(workspace_id, payload_id) DO UPDATE SET model_id=excluded.model_id, vec_i8=excluded.vec_i8, created_at=excluded.created_at WHERE embedding.model_id<>excluded.model_id RETURNING payload_id";
 
 /// Format 6 vector load: sequential PK scan of `WITHOUT ROWID` `embedding(workspace_id, payload_id)`,
-/// covering lookup on `observation_payloads`, PK lookup on `observations`, zero `json_extract`,
-/// zero `observation_expiry` join. Plan pinned by `journal::tests::plans`.
+/// covering lookup on `observation_payloads`, PK lookup on `observations`, zero `json_extract`.
+/// Plan pinned by `journal::tests::plans`.
 pub(super) const LOAD_SQL: &str = "SELECT e.payload_id, r.observation_id, o.device_sequence, o.wall_start_utc, coalesce(o.feeder,''), e.vec_i8 FROM embedding e CROSS JOIN observation_payloads r ON r.payload_id=e.payload_id AND r.workspace_id=e.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE e.workspace_id=?1 AND e.model_id=?2 AND e.payload_id>=?3 AND (e.payload_id>?3 OR r.observation_id>?4) AND r.expires_at_utc>?5 AND o.expires_at_utc>?5 ORDER BY e.payload_id, r.observation_id LIMIT 500";
-
-/// Format 5 read-only compatibility load (1024 B `f32` vectors).
-const LOAD_V5_SQL: &str = "SELECT e.payload_id, r.observation_id, o.device_sequence, o.wall_start_utc, coalesce(json_extract(o.envelope_json,'$.source.agent.feeder'),''), e.vec FROM embedding e JOIN observation_payloads r ON r.payload_id=e.payload_id AND r.modality='text' AND r.expires_at_utc>?1 JOIN observation_expiry x ON x.observation_id=r.observation_id AND x.expires_at_utc>?1 JOIN observations o ON o.observation_id=r.observation_id WHERE o.workspace_id=?2 AND e.model_id=?3 AND r.observation_id>?4 ORDER BY r.observation_id LIMIT 500";
-
-/// Migrates every format-5 `f32` vector in `embedding` into `embedding_v6` (`WITHOUT ROWID` `vec_i8`).
-pub(super) fn migrate_embeddings_to_i8(db: &Connection) -> Result<(), String> {
-    let mut after = String::new();
-    loop {
-        let rows = db.query(
-            "SELECT p.workspace_id, e.payload_id, e.model_id, e.vec, e.created_at FROM embedding e JOIN payloads p ON p.payload_id=e.payload_id WHERE e.payload_id>?1 ORDER BY e.payload_id LIMIT 500",
-            &[Param::Text(&after)],
-        )?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        for row in &rows {
-            let workspace = text(&row[0])?;
-            let payload_id = text(&row[1])?;
-            let model_id = text(&row[2])?;
-            let Cell::Blob(vec_bytes) = &row[3] else {
-                return Err("journal_column_type".into());
-            };
-            let created_at = text(&row[4])?;
-            let f32s =
-                unpack_f32(vec_bytes).ok_or_else(|| "journal_embedding_invalid".to_owned())?;
-            let quantized = QuantizedVec::quantize(&f32s)?;
-            let packed = quantized.to_bytes();
-            db.execute(
-                "INSERT INTO embedding_v6(workspace_id, payload_id, model_id, vec_i8, created_at) VALUES(?1,?2,?3,?4,?5)",
-                &[
-                    Param::Text(workspace),
-                    Param::Text(payload_id),
-                    Param::Text(model_id),
-                    Param::Blob(&packed),
-                    Param::Text(created_at),
-                ],
-            )?;
-            after.clear();
-            after.push_str(payload_id);
-        }
-        if rows.len() < 500 {
-            return Ok(());
-        }
-    }
-}
 
 impl Journal {
     pub fn set_encoder(&self, encoder: Arc<dyn Encoder>) {
@@ -615,10 +568,6 @@ impl Journal {
         now: &str,
         cap: usize,
     ) -> Result<Option<Vec<String>>, String> {
-        let version = self.format_version()?;
-        if version < 5 {
-            return Ok(None);
-        }
         let (since, feeders) = super::read::filter_params(filter)?;
         let model = self
             .embed
@@ -626,17 +575,10 @@ impl Journal {
             .encoder
             .as_ref()
             .map_or(MODEL_ID.to_owned(), |encoder| encoder.model_id().to_owned());
-        let has_vec = if version >= 6 {
-            self.db.scalar(
-                "SELECT 1 FROM embedding WHERE workspace_id=?1 AND model_id=?2 LIMIT 1",
-                &[Param::Text(workspace.as_str()), Param::Text(&model)],
-            )?
-        } else {
-            self.db.scalar(
-                "SELECT 1 FROM embedding WHERE model_id=?1 LIMIT 1",
-                &[Param::Text(&model)],
-            )?
-        };
+        let has_vec = self.db.scalar(
+            "SELECT 1 FROM embedding WHERE workspace_id=?1 AND model_id=?2 LIMIT 1",
+            &[Param::Text(workspace.as_str()), Param::Text(&model)],
+        )?;
         if has_vec == Cell::Null {
             return Ok(None);
         }
@@ -708,7 +650,7 @@ impl Journal {
     ) -> Result<Vec<(String, String, i64)>, String> {
         let limit = pool.min(i64::MAX as usize) as i64;
         let rows = self.ranked(
-            self.search_sql()?,
+            super::read::SEARCH_SQL,
             &[
                 Param::Text(fts),
                 Param::Text(workspace.as_str()),
@@ -865,91 +807,46 @@ impl Journal {
 
     fn load_vectors(&self, generation: u64, workspace: &str, model: &str) -> Result<Cache, String> {
         let now = canonical(&self.now())?;
-        let v6 = self.format_version()? >= 6;
         let mut raw_rows: Vec<(String, String, i64, String, String, QuantizedVec)> = Vec::new();
-        if v6 {
-            let mut after_payload = String::new();
-            let mut after_obs = String::new();
-            loop {
-                let batch = self.db.query(
-                    LOAD_SQL,
-                    &[
-                        Param::Text(workspace),
-                        Param::Text(model),
-                        Param::Text(&after_payload),
-                        Param::Text(&after_obs),
-                        Param::Text(&now),
-                    ],
-                )?;
-                if batch.is_empty() {
-                    break;
-                }
-                for row in &batch {
-                    let payload_id = text(&row[0])?.to_owned();
-                    let obs_id = text(&row[1])?.to_owned();
-                    after_payload.clone_from(&payload_id);
-                    after_obs.clone_from(&obs_id);
-                    let Cell::Blob(bytes) = &row[5] else {
-                        continue;
-                    };
-                    let Some(raw) = QuantizedVec::from_bytes(bytes) else {
-                        continue;
-                    };
-                    raw_rows.push((
-                        obs_id,
-                        payload_id,
-                        integer(row[2].clone())?,
-                        text(&row[3])?.to_owned(),
-                        text(&row[4])?.to_owned(),
-                        raw,
-                    ));
-                }
-                if batch.len() < 500 {
-                    break;
-                }
+        let mut after_payload = String::new();
+        let mut after_obs = String::new();
+        loop {
+            let batch = self.db.query(
+                LOAD_SQL,
+                &[
+                    Param::Text(workspace),
+                    Param::Text(model),
+                    Param::Text(&after_payload),
+                    Param::Text(&after_obs),
+                    Param::Text(&now),
+                ],
+            )?;
+            if batch.is_empty() {
+                break;
             }
-        } else {
-            let mut after = String::new();
-            loop {
-                let batch = self.db.query(
-                    LOAD_V5_SQL,
-                    &[
-                        Param::Text(&now),
-                        Param::Text(workspace),
-                        Param::Text(model),
-                        Param::Text(&after),
-                    ],
-                )?;
-                if batch.is_empty() {
-                    break;
-                }
-                for row in &batch {
-                    let payload_id = text(&row[0])?.to_owned();
-                    let obs_id = text(&row[1])?.to_owned();
-                    after.clone_from(&obs_id);
-                    let Cell::Blob(bytes) = &row[5] else {
-                        continue;
-                    };
-                    let Some(vec) = unpack_f32(bytes) else {
-                        continue;
-                    };
-                    let Ok(raw) = QuantizedVec::quantize(&vec) else {
-                        continue;
-                    };
-                    raw_rows.push((
-                        obs_id,
-                        payload_id,
-                        integer(row[2].clone())?,
-                        text(&row[3])?.to_owned(),
-                        text(&row[4])?.to_owned(),
-                        raw,
-                    ));
-                }
-                if batch.len() < 500 {
-                    break;
-                }
+            for row in &batch {
+                let payload_id = text(&row[0])?.to_owned();
+                let obs_id = text(&row[1])?.to_owned();
+                after_payload.clone_from(&payload_id);
+                after_obs.clone_from(&obs_id);
+                let Cell::Blob(bytes) = &row[5] else {
+                    continue;
+                };
+                let Some(raw) = QuantizedVec::from_bytes(bytes) else {
+                    continue;
+                };
+                raw_rows.push((
+                    obs_id,
+                    payload_id,
+                    integer(row[2].clone())?,
+                    text(&row[3])?.to_owned(),
+                    text(&row[4])?.to_owned(),
+                    raw,
+                ));
             }
-            raw_rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            if batch.len() < 500 {
+                break;
+            }
         }
 
         // Compute per-workspace centroid over unique payload vectors.
@@ -1296,7 +1193,7 @@ fn file_matches_pin(path: &Path, pin: &str) -> bool {
 }
 
 /// Missing dirs are made 0700: these live under the key's folder, and an install before
-/// `fatfish init` must not leave that folder open to others (FAT-1).
+/// `fatfish init` must not leave that folder open to others.
 fn private_dirs(dir: &Path) -> std::io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
@@ -1380,18 +1277,6 @@ fn load_installed(dir: &Path) -> Option<Arc<dyn Encoder>> {
     }
 }
 
-fn unpack_f32(bytes: &[u8]) -> Option<Vec<f32>> {
-    if bytes.len() != VEC_F32_BYTES {
-        return None;
-    }
-    Some(
-        bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect(),
-    )
-}
-
 fn hex(bytes: &[u8]) -> String {
     const NIBBLE: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -1405,11 +1290,4 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(feature = "embed-ort")]
 pub(super) fn load_gemma(dir: &Path) -> Result<super::gemma::Gemma, String> {
     super::gemma::load(dir)
-}
-
-/// What the format-4 build opened. Format 5 and 6 are not in that list, so that
-/// build refuses them (`journal_schema_version_blocked`, exit 2).
-#[cfg(test)]
-pub fn format_4_build_opens(stored: &str) -> bool {
-    matches!(stored, "2" | "3" | "4")
 }

@@ -2,11 +2,9 @@
 mod connection;
 pub(crate) mod host;
 
-use connection::SqlCipher;
 pub(crate) use connection::{Cell, Connection, Param, VerifiedCipher};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::OnceLock;
 use zeroize::Zeroizing;
 
@@ -19,21 +17,34 @@ pub(super) fn build_pin() -> Result<&'static Value, String> {
         .map_err(|e| (*e).to_owned())
 }
 
+/// Content-free result of the statically linked SQLCipher self-check.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CipherInfo {
+    pub cipher_version: String,
+    pub crypto_provider: String,
+    pub crypto_provider_version: String,
+    pub sqlite_version: String,
+    pub sqlite_source_id: String,
+    pub compile_options: Vec<String>,
+    pub build_pinned: bool,
+    pub eligible: bool,
+    pub self_check_error: Option<String>,
+}
+
 pub struct StorageProbe;
 
 impl StorageProbe {
-    /// Fail-closed self-check of the statically linked SQLCipher; content-free manifest.
-    pub fn inspect_linked() -> Result<Value, String> {
-        let api = SqlCipher::linked();
-        Self::inspect_loaded(&api, build_pin()?)
+    /// Fail-closed self-check of the statically linked SQLCipher.
+    pub fn inspect_linked() -> Result<CipherInfo, String> {
+        Self::inspect_pinned(build_pin()?)
     }
 
-    fn inspect_loaded(api: &Rc<SqlCipher>, pin: &Value) -> Result<Value, String> {
-        let db = api.connection(Path::new(":memory:"), false)?;
-        let cipher = db.scalar_text("PRAGMA cipher_version")?;
-        let sqlite = db.scalar_text("SELECT sqlite_version()")?;
-        let source = db.scalar_text("SELECT sqlite_source_id()")?;
-        let options: Vec<String> = db
+    pub(super) fn inspect_pinned(pin: &Value) -> Result<CipherInfo, String> {
+        let db = Connection::open_raw(Path::new(":memory:"), false)?;
+        let cipher_version = db.scalar_text("PRAGMA cipher_version")?;
+        let sqlite_version = db.scalar_text("SELECT sqlite_version()")?;
+        let sqlite_source_id = db.scalar_text("SELECT sqlite_source_id()")?;
+        let compile_options: Vec<String> = db
             .query("PRAGMA compile_options", &[])?
             .into_iter()
             .flatten()
@@ -42,35 +53,32 @@ impl StorageProbe {
                 _ => None,
             })
             .collect();
-        let version: Vec<u32> = sqlite.split('.').filter_map(|p| p.parse().ok()).collect();
+        let version: Vec<u32> = sqlite_version
+            .split('.')
+            .filter_map(|p| p.parse().ok())
+            .collect();
         let number = match version.as_slice() {
             [a, b, c] => a * 1_000_000 + b * 1000 + c,
             _ => 0,
         };
-        let missing: Vec<&str> = pin["required_compile_options"]
+        let missing = pin["required_compile_options"]
             .as_array()
             .ok_or("invalid_build_manifest")?
             .iter()
             .filter_map(Value::as_str)
-            .filter(|o| !options.iter().any(|v| v == o))
-            .collect();
+            .any(|o| !compile_options.iter().any(|v| v == o));
         // cipher_provider names the crypto provider compiled into the linked
         // SQLCipher, but only once keying has created a codec context. Read it
         // last: a failed key call must leave an unknown provider (so the pin
         // fails closed), not a failed inspection. The database is in memory and
         // discarded; nothing reaches disk.
-        let (provider, provider_version, self_check_error) = if api.key.is_some() {
-            Self::provider_reads(
-                db.key(Self::random_key()?.as_slice(), true),
-                || db.scalar_text("PRAGMA cipher_provider"),
-                || db.scalar_text("PRAGMA cipher_provider_version"),
-            )
-        } else {
-            (String::new(), String::new(), None)
-        };
-        let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
-        let source_pinned = pin["sqlite_source_id"].as_str() == Some(source.as_str())
-            && cipher.split_whitespace().next() == pin["candidate_version"].as_str();
+        let (crypto_provider, crypto_provider_version, self_check_error) = Self::provider_reads(
+            db.key(Self::random_key()?.as_slice()),
+            || db.scalar_text("PRAGMA cipher_provider"),
+            || db.scalar_text("PRAGMA cipher_provider_version"),
+        );
+        let source_pinned = pin["sqlite_source_id"].as_str() == Some(sqlite_source_id.as_str())
+            && cipher_version.split_whitespace().next() == pin["candidate_version"].as_str();
         // Linked bytes come from the hash-gated amalgamation (build.rs), so the pin
         // is the source identity plus the crypto provider compiled in.
         let host = if cfg!(target_os = "macos") {
@@ -79,21 +87,23 @@ impl StorageProbe {
             "other"
         };
         // An empty provider from a read that succeeded is a pin miss (generic code), not a step.
-        let pinned =
-            source_pinned && pin["linked"]["crypto"][host].as_str() == Some(provider.as_str());
-        let encryption_present = !cipher.is_empty() && api.key.is_some();
-        let eligible = encryption_present
-            && pinned
-            && missing.is_empty()
+        let build_pinned = source_pinned
+            && pin["linked"]["crypto"][host].as_str() == Some(crypto_provider.as_str());
+        let eligible = !cipher_version.is_empty()
+            && build_pinned
+            && !missing
             && number >= pin["sqlite_minimum_number"].as_u64().unwrap_or(u64::MAX) as u32;
-        Ok(
-            json!({"spike":"SP-03","kind":"runtime_manifest","status":if eligible {"ELIGIBLE_FOR_SYNTHETIC_TEST"} else {"BLOCKED"},
-            "platform":platform,"backend":"linked","cipher_version":cipher,
-            "crypto_provider":provider,"crypto_provider_version":provider_version,"sqlite_version":sqlite,
-            "sqlite_source_id":source,"compile_options":options,"missing_compile_options":missing,
-            "encryption_present":encryption_present,"build_pinned":pinned,"storage_test_eligible":eligible,
-            "self_check_error":self_check_error,"capture_enabled":false,"disk_database_opened":false}),
-        )
+        Ok(CipherInfo {
+            cipher_version,
+            crypto_provider,
+            crypto_provider_version,
+            sqlite_version,
+            sqlite_source_id,
+            compile_options,
+            build_pinned,
+            eligible,
+            self_check_error,
+        })
     }
 
     /// The self-check key call and provider reads, in order. A failure leaves the

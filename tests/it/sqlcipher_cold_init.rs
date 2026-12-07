@@ -1,15 +1,15 @@
-//! BRA-201: the first SQLite use in a process must not race SQLCipher's own init.
+//! The first SQLite use in a process must not race SQLCipher's own init.
 //!
 //! Each trial is a fresh child process (this binary re-run with `CHILD` set to a
 //! marker naming its parent's pid), where `THREADS` threads leave a barrier together
 //! and run the linked self-check first thing. A child that passes prints `SENTINEL`
 //! on stdout, and the parent counts a trial as passed only with that line, so a child
 //! that ran no test (for example, `TEST` drifted from the fn name) fails. Without the
-//! once-guard in `SqlCipher::connect`, 0.4-3% of cold trials failed with
+//! once-guard in `connection::linked_ready`, cold trials raced with
 //! `selfcheck_key_status_1`.
 //! The default `DEFAULT_TRIALS` (500) is the gate; `FATFISH_COLD_INIT_TRIALS` overrides
 //! it with a positive integer.
-use fatfish_spikes::storage::StorageProbe;
+use fatfish::storage::StorageProbe;
 use std::env::VarError;
 use std::process::Command;
 use std::sync::{Arc, Barrier};
@@ -30,8 +30,8 @@ fn trial() -> Vec<String> {
             std::thread::spawn(move || {
                 barrier.wait();
                 match StorageProbe::inspect_linked() {
-                    Ok(manifest) if manifest["storage_test_eligible"] == true => None,
-                    Ok(manifest) => Some(format!("ineligible:{}", manifest["self_check_error"])),
+                    Ok(info) if info.eligible => None,
+                    Ok(info) => Some(format!("ineligible:{:?}", info.self_check_error)),
                     Err(reason) => Some(reason),
                 }
             })

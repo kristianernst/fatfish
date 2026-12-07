@@ -1,4 +1,4 @@
-//! End-to-end synthetic integration proofs for FAT-29 (Appshots Core):
+//! End-to-end synthetic integration proofs for appshots:
 //! (a) `AXSecureTextField` +4 px `#080808` pixel redaction before OCR & encode
 //! (b) Unified expanded `looks_secret` across AX and OCR text dropping BOTH text and image
 //! (c) Pre-capture bundle & private-window denylist aborting BOTH text and image
@@ -8,94 +8,47 @@
 //! (g) Separate `window --images` consent, `[appshot]` context tag, safe `show --image` (`0600`/`0700`/xattr/no-symlink), atomic `forget` & 7d/30d expiry view unlink.
 
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use fatfish_spikes::appshot::webp::{synthetic_webp_vp8, synthetic_webp_vp8l, wrap_riff_chunks};
-use fatfish_spikes::appshot::{
+use crate::common::{Run, TempHome as BaseTempHome, run_command};
+use fatfish::appshot::webp::{synthetic_webp_vp8, synthetic_webp_vp8l, wrap_riff_chunks};
+use fatfish::appshot::{
     AppshotInput, DedupConfig, ImageInput, REDACT_RGBA, Rect, RgbaFrame, TiledDhash, WebpError,
     encode_base64, evaluate_dedup, prepare_appshot, prepare_appshot_with_ocr, validate_webp,
 };
-use fatfish_spikes::clock::ManualClock;
-use fatfish_spikes::engine::{AppshotStore, Brief, Engine, Paths, Query, Reader, Reads};
-use serde_json::{Value, json};
+use fatfish::clock::ManualClock;
+use fatfish::engine::{AppshotStore, Brief, Engine, Paths, Query, Reader, Reads};
+use serde_json::json;
 use zeroize::Zeroizing;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempHome(PathBuf);
+struct TempHome(BaseTempHome);
 
 impl TempHome {
     fn new(tag: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("fatfish-appshot-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(BaseTempHome::new(&format!("appshot-{tag}")))
     }
 
     fn home_dir(&self) -> PathBuf {
-        self.0.join("h")
+        self.0.home()
     }
 
     fn views_dir(&self) -> PathBuf {
         self.home_dir().join("cache/views")
     }
 
-    fn run(&self, args: &[&str], stdin: &str) -> Out {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fatfish"));
+    fn run(&self, args: &[&str], stdin: &str) -> Run {
+        let mut cmd = self.0.command();
         cmd.arg("--home")
             .arg(self.home_dir())
             .args(args)
             .env_clear()
-            .env("HOME", &self.0)
+            .env("HOME", self.0.root())
             .env("PATH", "/usr/bin:/bin")
-            .env("TZ", "UTC")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        Out {
-            code: output.status.code().unwrap_or(255),
-            out: String::from_utf8_lossy(&output.stdout).into_owned(),
-            err: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
-    }
-}
-
-impl Drop for TempHome {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Out {
-    code: i32,
-    out: String,
-    err: String,
-}
-
-impl Out {
-    fn json(&self) -> Value {
-        serde_json::from_str(self.out.lines().next().unwrap_or("")).unwrap_or_else(|e| {
-            panic!(
-                "invalid JSON ({e}): stdout={:?} stderr={:?}",
-                self.out, self.err
-            )
-        })
+            .env("TZ", "UTC");
+        run_command(cmd, stdin, false)
     }
 }
 
@@ -127,7 +80,7 @@ fn has_backup_exclude_xattr(path: &Path) -> bool {
     let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    let Ok(cname) = std::ffi::CString::new(fatfish_spikes::engine::BACKUP_EXCLUDE_XATTR) else {
+    let Ok(cname) = std::ffi::CString::new(fatfish::engine::BACKUP_EXCLUDE_XATTR) else {
         return false;
     };
     let mut buf = [0u8; 128];
@@ -142,8 +95,8 @@ fn has_backup_exclude_xattr(path: &Path) -> bool {
             libc::XATTR_NOFOLLOW,
         )
     };
-    len == fatfish_spikes::engine::BACKUP_EXCLUDE_VALUE.len() as isize
-        && buf[..len as usize] == fatfish_spikes::engine::BACKUP_EXCLUDE_VALUE
+    len == fatfish::engine::BACKUP_EXCLUDE_VALUE.len() as isize
+        && buf[..len as usize] == fatfish::engine::BACKUP_EXCLUDE_VALUE
 }
 
 /// (a) AXSecureTextField rect (+4 px padded, clamped) painted `#080808` BEFORE OCR and
@@ -269,7 +222,7 @@ fn criterion_a_secure_rect_painted_080808_before_ocr_and_verified_pixel_by_pixel
 
     let cap = home.run(&["capture", "--image"], &payload);
     assert_eq!(cap.code, 0, "stderr={}", cap.err);
-    let cap_json = cap.json();
+    let cap_json = cap.first_json();
     assert_eq!(cap_json["status"], "ok");
     assert_eq!(cap_json["image"], true);
     assert_eq!(cap_json["opaque_masks"], 1);
@@ -277,7 +230,7 @@ fn criterion_a_secure_rect_painted_080808_before_ocr_and_verified_pixel_by_pixel
 
     let shown = home.run(&["show", "--id", &id, "--image"], "");
     assert_eq!(shown.code, 0, "stderr={}", shown.err);
-    let shown_json = shown.json();
+    let shown_json = shown.first_json();
     let img_path = PathBuf::from(shown_json["image_path"].as_str().unwrap());
     let stored_bytes = fs::read(&img_path).unwrap();
     let (decoded, dw, dh) = decode_png_rgba(&stored_bytes);
@@ -335,7 +288,7 @@ fn criterion_b_secrets_in_ax_or_ocr_drop_both_text_and_image() {
         .to_string();
         let res = home.run(&["capture", "--image"], &ax_payload);
         assert_eq!(res.code, 1, "AX secret #{idx} must be rejected");
-        assert_eq!(res.json()["code"], "secret_detected");
+        assert_eq!(res.first_json()["code"], "secret_detected");
 
         // 2) Secret in OCR visible screen text ONLY (AX text is benign).
         let ocr_payload = json!({
@@ -355,7 +308,7 @@ fn criterion_b_secrets_in_ax_or_ocr_drop_both_text_and_image() {
         .to_string();
         let res = home.run(&["capture", "--image"], &ocr_payload);
         assert_eq!(res.code, 1, "OCR secret #{idx} must be rejected");
-        assert_eq!(res.json()["code"], "secret_detected");
+        assert_eq!(res.first_json()["code"], "secret_detected");
     }
 
     // Zero observations stored in the journal!
@@ -407,7 +360,7 @@ fn criterion_c_excluded_bundles_and_private_windows_abort_completely() {
         let res = home.run(&["capture", "--image"], &payload);
         assert_eq!(res.code, 1, "bundle {bundle} must abort");
         assert_eq!(
-            res.json()["code"],
+            res.first_json()["code"],
             "appshot_excluded_app",
             "bundle {bundle}"
         );
@@ -439,7 +392,7 @@ fn criterion_c_excluded_bundles_and_private_windows_abort_completely() {
         .to_string();
         let res = home.run(&["capture", "--image"], &payload);
         assert_eq!(res.code, 1, "private window {bundle} / {title} must abort");
-        assert_eq!(res.json()["code"], "appshot_private_window");
+        assert_eq!(res.first_json()["code"], "appshot_private_window");
     }
 
     let recent = home.run(&["recent"], "");
@@ -510,7 +463,7 @@ fn criterion_d_webp_validator_rejects_bad_containers_and_stores_clean_webp() {
         .to_string();
         let res = home.run(&["capture", "--image"], &payload);
         assert_eq!(res.code, 1, "{label} must be rejected by CLI");
-        assert_eq!(res.json()["code"], "invalid_image", "{label}");
+        assert_eq!(res.first_json()["code"], "invalid_image", "{label}");
     }
     assert_eq!(
         validate_webp(&synthetic_webp_vp8(1600, 900)),
@@ -538,7 +491,7 @@ fn criterion_d_webp_validator_rejects_bad_containers_and_stores_clean_webp() {
     .to_string();
     let res = home.run(&["capture", "--image"], &payload);
     assert_eq!(res.code, 0, "stderr={}", res.err);
-    let cap_json = res.json();
+    let cap_json = res.first_json();
     assert_eq!(cap_json["status"], "ok");
     assert_eq!(cap_json["mime_type"], "image/webp");
     assert_eq!(cap_json["width"], 1568);
@@ -547,7 +500,7 @@ fn criterion_d_webp_validator_rejects_bad_containers_and_stores_clean_webp() {
 
     let shown = home.run(&["show", "--id", id, "--image"], "");
     assert_eq!(shown.code, 0, "stderr={}", shown.err);
-    let shown_json = shown.json();
+    let shown_json = shown.first_json();
     assert_eq!(shown_json["mime_type"], "image/webp");
     assert_eq!(shown_json["width"], 1568);
     assert_eq!(shown_json["height"], 882);
@@ -713,7 +666,7 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
 
     // 1. Default-deny: enabling `window` alone allows text-only capture, refuses `--image`.
     assert_eq!(home.run(&["source", "enable", "window"], "").code, 0);
-    let status_no_img = home.run(&["status"], "").json();
+    let status_no_img = home.run(&["status"], "").first_json();
     assert!(status_no_img["sources"][0].get("images_enabled").is_none());
 
     let text_window = json!({
@@ -745,7 +698,7 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
     .to_string();
     let denied = home.run(&["capture", "--image"], &img_payload);
     assert_eq!(denied.code, 1);
-    assert_eq!(denied.json()["code"], "window_images_disabled");
+    assert_eq!(denied.first_json()["code"], "window_images_disabled");
 
     // Bad usage: `--images` on non-window or pause/resume exits 64.
     assert_eq!(
@@ -762,13 +715,13 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
     // 2. Enable `window --images`: status reports it, paired capture succeeds.
     let enable_img = home.run(&["source", "enable", "window", "--images"], "");
     assert_eq!(enable_img.code, 0, "stderr={}", enable_img.err);
-    assert_eq!(enable_img.json()["images"], true);
-    let status_img = home.run(&["status"], "").json();
+    assert_eq!(enable_img.first_json()["images"], true);
+    let status_img = home.run(&["status"], "").first_json();
     assert_eq!(status_img["sources"][0]["images_enabled"], true);
 
     let cap_img = home.run(&["capture", "--image"], &img_payload);
     assert_eq!(cap_img.code, 0, "stderr={}", cap_img.err);
-    let img_id = cap_img.json()["id"].as_str().unwrap().to_owned();
+    let img_id = cap_img.first_json()["id"].as_str().unwrap().to_owned();
 
     // 3. `fatfish context` tags appshot-backed items with `[appshot]`, keeps text-only untagged.
     let ctx = home.run(&["context", "architecture", "--budget", "800"], "");
@@ -796,7 +749,7 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
     );
     let shown = home.run(&["show", "--id", &img_id, "--image"], "");
     assert_eq!(shown.code, 0, "stderr={}", shown.err);
-    let view_path = PathBuf::from(shown.json()["image_path"].as_str().unwrap());
+    let view_path = PathBuf::from(shown.first_json()["image_path"].as_str().unwrap());
     assert!(view_path.starts_with(home.views_dir()));
     assert_eq!(
         fs::metadata(home.views_dir()).unwrap().mode() & 0o777,
@@ -825,7 +778,7 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
         "",
     );
     assert_eq!(clobber.code, 1);
-    assert_eq!(clobber.json()["code"], "view_exists");
+    assert_eq!(clobber.first_json()["code"], "view_exists");
     assert_eq!(fs::read(&existing_out).unwrap(), b"precious");
 
     // Refuses writing through a symlink on `--out`.
@@ -844,7 +797,7 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
         "",
     );
     assert_eq!(sym.code, 1);
-    assert_eq!(sym.json()["code"], "view_unsafe");
+    assert_eq!(sym.first_json()["code"], "view_unsafe");
     assert!(!symlink_target.exists());
 
     // Fresh `--out` succeeds with 0600 permissions.
@@ -867,9 +820,9 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
     // 5. Revoking pixels (`source disable window --images`) refuses pixels while keeping text-only!
     let dis = home.run(&["source", "disable", "window", "--images"], "");
     assert_eq!(dis.code, 0, "stderr={}", dis.err);
-    assert_eq!(dis.json()["images"], false);
+    assert_eq!(dis.first_json()["images"], false);
     assert_eq!(
-        home.run(&["capture", "--image"], &img_payload).json()["code"],
+        home.run(&["capture", "--image"], &img_payload).first_json()["code"],
         "window_images_disabled"
     );
     assert_eq!(home.run(&["capture"], &text_window).code, 0);
@@ -878,7 +831,7 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
     assert!(view_path.exists());
     let forgot = home.run(&["forget", "--id", &img_id], "");
     assert_eq!(forgot.code, 0, "stderr={}", forgot.err);
-    assert_eq!(forgot.json()["forgotten"], 1);
+    assert_eq!(forgot.first_json()["forgotten"], 1);
     assert!(
         !view_path.exists(),
         "forget must unlink materialized view {}",
@@ -960,14 +913,14 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
 }
 
 #[test]
-fn carbon_review_security_and_edge_regressions() {
-    use fatfish_spikes::appshot::{
+fn security_and_edge_regressions() {
+    use fatfish::appshot::{
         AppshotInput, ImageInput, MAX_OPAQUE_MASKS, MAX_PNG_BYTES, REDACT_RGBA, Rect,
         check_window_exclusion, encode_base64, encode_stripped_png, parse_capture_json,
         prepare_appshot,
     };
-    use fatfish_spikes::engine::{AppshotStore, Ask, Engine, Paths, Reader, looks_secret};
-    use fatfish_spikes::ids::Feeder;
+    use fatfish::engine::{AppshotStore, Ask, Engine, Paths, Reader, looks_secret};
+    use fatfish::ids::Feeder;
     use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
     use std::time::Duration;

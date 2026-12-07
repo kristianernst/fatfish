@@ -6,24 +6,24 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
-use fatfish_spikes::clock::MonotonicClock;
-use fatfish_spikes::engine::{Brief, Engine, Paths, Reader, Reads};
-use fatfish_spikes::onboard::compact::{
+use fatfish::clock::MonotonicClock;
+use fatfish::engine::{Brief, Engine, Paths, Reader, Reads};
+use fatfish::onboard::compact::{
     CommitOptions, DEFAULT_SOFT_BYTE_BUDGET, DEFAULT_TARGET_FRAMES, MAX_BRIEF_BYTES,
     commit_to_journal, select_keyframes_celf, show_committed_session, validate_task_brief_v1,
 };
-use fatfish_spikes::onboard::detector::DEFAULT_HOLDBACK_MS;
-use fatfish_spikes::onboard::hot::{
+use fatfish::onboard::detector::DEFAULT_HOLDBACK_MS;
+use fatfish::onboard::hot::{
     HOLD_24H_MS, HotMeta, HotStore, export_view_png, onboard_root, shred_hot_session,
     sweep_expired_sessions,
 };
-use fatfish_spikes::onboard::ipc::{bind_turn_listener, send_turn, serve_turns};
-use fatfish_spikes::onboard::record::PipeRecorder;
-use fatfish_spikes::onboard::segment::{group_utterances, segment_and_align};
-use fatfish_spikes::onboard::session::{
+use fatfish::onboard::ipc::{bind_turn_listener, send_turn, serve_turns};
+use fatfish::onboard::record::PipeRecorder;
+use fatfish::onboard::segment::{group_utterances, segment_and_align};
+use fatfish::onboard::session::{
     DEFAULT_SESSION_DURATION_SECS, parse_duration_secs, start_session, status_session, stop_session,
 };
-use fatfish_spikes::onboard::{contains_secret_anywhere, now_wall_ms, slugify, validate_slug};
+use fatfish::onboard::{contains_secret_anywhere, now_wall_ms, slugify, validate_slug};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -78,7 +78,7 @@ impl CmdFail {
         }
     }
 
-    fn from_engine(err: fatfish_spikes::engine::Error) -> Self {
+    fn from_engine(err: fatfish::engine::Error) -> Self {
         Self {
             exit: u8::try_from(err.exit_code()).unwrap_or(2),
             code: err.code,
@@ -443,7 +443,7 @@ fn require_human_confirm(action: &str, slug: &str) -> Result<(), CmdFail> {
 }
 
 fn read_agents_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, CmdFail> {
-    fatfish_spikes::engine::read_key_bytes(paths).map_err(CmdFail::from_engine)
+    fatfish::engine::read_key_bytes(paths).map_err(CmdFail::from_engine)
 }
 
 fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdFail> {

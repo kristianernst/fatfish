@@ -144,7 +144,7 @@ public actor SyntheticBackend: FatfishBackend {
         [
             "v": 1, "generated_at": SyntheticFatfishData.now.formatted(.iso8601), "stored_on": "this_device", "encrypted": true,
             "capture_enabled": sources.contains(where: \.isOn), "continuity": "healthy", "continuous_since": NSNull(),
-            "paused": NSNull(), "gap": NSNull(),
+            "gap": NSNull(),
             "sources": sources.map { source -> [String: Any] in
                 var object: [String: Any] = [
                     "id": source.feeder.rawValue, "label": source.feeder.label, "state": source.state.rawValue, "detail": NSNull(),
@@ -253,7 +253,7 @@ public actor SyntheticBackend: FatfishBackend {
         if options.has("--dry-run") {
             return .success([
                 "v": 1, "ok": true, "dry_run": true, "would_forget": going.count, "would_forget_gaps": 0,
-                "first_at": going.last?.at ?? NSNull(), "last_at": going.first?.at ?? NSNull(), "pre_upgrade_copy": false,
+                "first_at": going.last?.at ?? NSNull(), "last_at": going.first?.at ?? NSNull(),
             ])
         }
         hits.removeAll { hit in going.contains { $0.id == hit.id } }

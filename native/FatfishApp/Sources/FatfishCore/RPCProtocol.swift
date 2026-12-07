@@ -427,7 +427,6 @@ struct InitReply: Decodable {
 struct ForgetPreviewReply: Decodable {
     let wouldForget: Int
     let wouldForgetGaps: Int?
-    let preUpgradeCopy: Bool?
     let firstAt: String?
     let lastAt: String?
 
@@ -435,7 +434,6 @@ struct ForgetPreviewReply: Decodable {
         ForgetPreview(
             items: wouldForget,
             gaps: wouldForgetGaps ?? 0,
-            preUpgradeCopy: preUpgradeCopy ?? false,
             firstAt: firstAt.flatMap(Timestamp.date),
             lastAt: lastAt.flatMap(Timestamp.date)
         )

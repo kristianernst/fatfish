@@ -2,7 +2,7 @@ use super::super::hybrid::LOAD_SQL;
 use super::read::{
     ACTIVITY_LAST_SQL, ACTIVITY_LOCATORS_SQL, ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, ITEMS_SQL,
     LATEST_SOURCE_EVENT_SQL, LATEST_WORKSPACE_EVENT_SQL, OLDEST_EVIDENCE_SQL, READ_RECORD_SQL,
-    READ_RECORDS_SQL, SEARCH_SQL,
+    READ_RECORDS_SQL, RECENT_SQL, SEARCH_SQL,
 };
 use super::*;
 
@@ -133,8 +133,8 @@ fn assert_context_plan(journal: &Journal, since: &str, feeders: &str) {
     assert_fts_first(journal, CONTEXT_SQL, &params);
 }
 
-/// FTS matches drive; r (covering index) and o (keyed on observation_id) follow in that order
-/// with zero observation_expiry join; the feeder filter's json_each subquery is the only other loop.
+/// FTS matches drive; r (covering index) and o (keyed on observation_id) follow in that order;
+/// the feeder filter's json_each subquery is the only other loop.
 fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
     assert!(
         !sql.contains("json_extract"),
@@ -218,9 +218,9 @@ fn skew(journal: &Journal, stats: &[(&str, &str, &str)]) {
 
 #[test]
 fn search_join_order_holds_whatever_the_statistics() {
-    // The schema alone already gives f, r, o, e; each CROSS JOIN keeps that order should
-    // statistics ever say otherwise. Few refs and expiry rows tempt r ahead of f; an
-    // unselective observations key tempts e ahead of o.
+    // The schema alone already gives f, r, o; each CROSS JOIN keeps that order should
+    // statistics ever say otherwise. Few refs tempt r ahead of f; an unselective
+    // observations key tests that o stays inner.
     let few_refs = [
         ("observation_payloads", "payload_refs_by_payload", "2 1"),
         ("observation_payloads", "payload_refs_by_expiry", "2 1"),
@@ -233,11 +233,6 @@ fn search_join_order_holds_whatever_the_statistics() {
             "observations",
             "sqlite_autoindex_observations_2",
             "1000000 1 1",
-        ),
-        (
-            "observation_expiry",
-            "sqlite_autoindex_observation_expiry_1",
-            "1 1",
         ),
     ];
     let loose_observations = [
@@ -255,11 +250,6 @@ fn search_join_order_holds_whatever_the_statistics() {
             "observations",
             "sqlite_autoindex_observations_2",
             "1000000 1000000 1000000",
-        ),
-        (
-            "observation_expiry",
-            "sqlite_autoindex_observation_expiry_1",
-            "1000000 1",
         ),
     ];
     for stats in [&few_refs[..], &loose_observations[..]] {
@@ -286,10 +276,10 @@ fn search_join_order_holds_whatever_the_statistics() {
 }
 
 /// Format 6: the workspace's observations drive alone via observations_by_scope_time
-/// (covering wall_start_utc, device_sequence, expires_at_utc, feeder) with zero expiry join
-/// and zero temp B-tree; the feeder filter's json_each is the only other loop.
+/// (covering wall_start_utc, device_sequence, expires_at_utc, feeder) with zero temp B-tree;
+/// the feeder filter's json_each is the only other loop.
 fn assert_recent_plan(journal: &Journal, since: Option<&str>, feeders: &str) {
-    let sql = journal.recent_sql(since).unwrap();
+    let sql = RECENT_SQL;
     let params = [
         Param::Text("personal"),
         Param::Integer(20),
@@ -335,12 +325,7 @@ fn recent_is_driven_by_the_workspace_whatever_the_statistics() {
             "observations_by_workspace_sequence",
             "1000000 1000000 1",
         ),
-        ("observation_expiry", "metadata_by_expiry", "10 10"),
-        (
-            "observation_expiry",
-            "sqlite_autoindex_observation_expiry_1",
-            "10 1",
-        ),
+        ("observations", "observations_by_expiry", "10 10"),
     ];
     for stats in [&[][..], &loose_expiry_index[..]] {
         let fixture = Fixture::new();
@@ -393,9 +378,8 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
             "observations_by_scope_time",
             "1000000 2 1 1",
         ),
-        ("observation_expiry", "metadata_by_expiry", "10 10"),
+        ("observations", "observations_by_expiry", "10 10"),
     ];
-    // A selective-looking expiry index alone tempts e ahead of o.
     let tight_expiry = [
         (
             "observations",
@@ -407,7 +391,7 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
             "observations_by_source_locator",
             "1000000 1000000 1000000 1000000 1000000 1",
         ),
-        ("observation_expiry", "metadata_by_expiry", "10 1"),
+        ("observations", "observations_by_expiry", "10 1"),
     ];
     for stats in [&[][..], &loose_source_index[..], &tight_expiry[..]] {
         let fixture = Fixture::new();
@@ -525,7 +509,7 @@ fn fast_activity_skip_scan_and_batched_reads_use_indexes() {
     assert!(
         latest_ws
             .iter()
-            .any(|d| d.contains("USING INDEX observations_by_scope_time")),
+            .any(|d| d.contains("USING COVERING INDEX observations_by_scope_time")),
         "{latest_ws:?}"
     );
 
@@ -552,6 +536,6 @@ fn fast_activity_skip_scan_and_batched_reads_use_indexes() {
         ],
     );
     let aliases: Vec<_> = batch_items.iter().map(|(a, _)| a.as_str()).collect();
-    assert_eq!(aliases, ["j", "o", "e"], "{batch_items:?}");
+    assert_eq!(aliases, ["j", "o"], "{batch_items:?}");
     inner_loops_are_keyed(&batch_items);
 }

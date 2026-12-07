@@ -1,7 +1,7 @@
 //! search and recent on a terminal:
 //! `<time>  <feeder>  <locator>  <snippet>`, at most 64 columns.
 
-use fatfish_spikes::engine::{Hit, Moment, Preview};
+use fatfish::engine::{Hit, Moment, Preview};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -99,8 +99,7 @@ pub fn day(at: &str, offset: &dyn Fn(i64) -> UtcOffset) -> String {
     )
 }
 
-/// `forget --dry-run` on a terminal: Ive's BRA-199 v1.1 lines, no trailing
-/// periods. The copy is named only when the forget would delete it.
+/// `forget --dry-run` on a terminal: no trailing periods.
 pub fn preview(preview: &Preview, offset: &dyn Fn(i64) -> UtcOffset) -> Vec<String> {
     let day = |at: &Option<String>| day(at.as_deref().unwrap_or(""), offset);
     let (first, last) = (day(&preview.first_at), day(&preview.last_at));
@@ -120,23 +119,13 @@ pub fn preview(preview: &Preview, offset: &dyn Fn(i64) -> UtcOffset) -> Vec<Stri
             some(preview.gaps, "coverage gap")
         ));
     }
-    if preview.pre_upgrade_copy {
-        lines.push("Would also delete the pre-upgrade copy".to_owned());
-    }
     lines.push("Dry run, nothing was forgotten".to_owned());
     lines
 }
 
-/// The real forget's copy line, the past tense of the dry run's "Would also delete the
-/// pre-upgrade copy" (CLI copy v1.11).
-pub const COPY_DELETED: &str = "Also deleted the pre-upgrade copy.";
-
 /// A real forget on a terminal: what it deleted (only `--all` deletes
-/// coverage gaps), the copy line when the pre-upgrade copy went (with a match,
-/// or by the open's expiry when nothing matched, as the dry run predicts), then
-/// the leftovers note after any forget that deleted something, the copy alone
-/// included (George, 2026-10-08; CLI copy v1.12).
-pub fn forgot(items: u64, gaps: u64, copy_deleted: bool) -> String {
+/// coverage gaps), then the leftovers note after any forget that deleted something.
+pub fn forgot(items: u64, gaps: u64) -> String {
     let mut lines = vec![match (items, gaps) {
         (0, 0) => "Nothing matched, nothing forgotten.".to_owned(),
         (_, 0) => format!("Forgot {}.", some(items, "item")),
@@ -147,10 +136,7 @@ pub fn forgot(items: u64, gaps: u64, copy_deleted: bool) -> String {
             some(gaps, "coverage gap")
         ),
     }];
-    if copy_deleted {
-        lines.push(COPY_DELETED.to_owned());
-    }
-    if items > 0 || gaps > 0 || copy_deleted {
+    if items > 0 || gaps > 0 {
         lines.push(crate::copy::LEFTOVERS.to_owned());
     }
     lines.join("\n")
@@ -185,7 +171,7 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fatfish_spikes::ids::Feeder;
+    use fatfish::ids::Feeder;
 
     fn hit(at: &str, feeder: Feeder, locator: Option<&str>, snippet: &str) -> Hit {
         Hit {
@@ -250,38 +236,29 @@ mod tests {
     fn dry_run_lines() {
         let cest = |_| UtcOffset::from_hms(2, 0, 0).unwrap();
         let at = |s: &str| Some(s.to_owned());
-        let p = |count, gaps, first_at, last_at, pre_upgrade_copy| Preview {
+        let p = |count, gaps, first_at, last_at| Preview {
             count,
             gaps,
             first_at,
             last_at,
-            pre_upgrade_copy,
         };
         let range = p(
             39,
             0,
             at("2026-09-12T08:00:00Z"),
             at("2026-10-07T22:30:00Z"),
-            true,
         );
         assert_eq!(
             preview(&range, &|_| UtcOffset::UTC),
             [
                 "Would forget 39 items, captured Sep 12 to Oct 7",
-                "Would also delete the pre-upgrade copy",
                 "Dry run, nothing was forgotten",
             ]
         );
         // Local days: 22:30 UTC on Oct 7 is Oct 8 in CEST.
         let range = preview(&range, &cest);
         assert_eq!(range[0], "Would forget 39 items, captured Sep 12 to Oct 8");
-        let one = p(
-            1,
-            0,
-            at("2026-10-07T09:12:00Z"),
-            at("2026-10-07T09:12:00Z"),
-            false,
-        );
+        let one = p(1, 0, at("2026-10-07T09:12:00Z"), at("2026-10-07T09:12:00Z"));
         assert_eq!(
             preview(&one, &cest),
             [
@@ -289,49 +266,26 @@ mod tests {
                 "Dry run, nothing was forgotten"
             ]
         );
-        let same_day = p(
-            2,
-            0,
-            at("2026-10-07T06:00:00Z"),
-            at("2026-10-07T21:00:00Z"),
-            false,
-        );
+        let same_day = p(2, 0, at("2026-10-07T06:00:00Z"), at("2026-10-07T21:00:00Z"));
         assert_eq!(
             preview(&same_day, &cest)[0],
             "Would forget 2 items, captured Oct 7"
         );
-        let none = p(0, 0, None, None, false);
+        let none = p(0, 0, None, None);
         assert_eq!(
             preview(&none, &cest),
             ["Would forget 0 items", "Dry run, nothing was forgotten"]
         );
-        let gaps = p(0, 3, None, None, true);
+        let gaps = p(0, 3, None, None);
         assert_eq!(
             preview(&gaps, &cest),
             [
                 "Would forget 0 items",
                 "Would also forget 3 coverage gaps",
-                "Would also delete the pre-upgrade copy",
                 "Dry run, nothing was forgotten"
             ]
         );
-        // Nothing matches, but the open's expiry deletes the copy.
-        let due = p(0, 0, None, None, true);
-        assert_eq!(
-            preview(&due, &cest),
-            [
-                "Would forget 0 items",
-                "Would also delete the pre-upgrade copy",
-                "Dry run, nothing was forgotten"
-            ]
-        );
-        let mixed = p(
-            1,
-            1,
-            at("2026-10-07T09:12:00Z"),
-            at("2026-10-07T09:12:00Z"),
-            false,
-        );
+        let mixed = p(1, 1, at("2026-10-07T09:12:00Z"), at("2026-10-07T09:12:00Z"));
         assert_eq!(
             preview(&mixed, &cest),
             [
@@ -345,23 +299,14 @@ mod tests {
     #[test]
     fn forgot_lines() {
         let leftovers = |line: &str| format!("{line}\n{}", crate::copy::LEFTOVERS);
-        assert_eq!(forgot(0, 0, false), "Nothing matched, nothing forgotten.");
-        assert_eq!(forgot(1, 0, false), leftovers("Forgot 1 item."));
-        assert_eq!(forgot(2, 0, false), leftovers("Forgot 2 items."));
-        assert_eq!(forgot(0, 1, false), leftovers("Forgot 1 coverage gap."));
-        assert_eq!(forgot(0, 3, false), leftovers("Forgot 3 coverage gaps."));
+        assert_eq!(forgot(0, 0), "Nothing matched, nothing forgotten.");
+        assert_eq!(forgot(1, 0), leftovers("Forgot 1 item."));
+        assert_eq!(forgot(2, 0), leftovers("Forgot 2 items."));
+        assert_eq!(forgot(0, 1), leftovers("Forgot 1 coverage gap."));
+        assert_eq!(forgot(0, 3), leftovers("Forgot 3 coverage gaps."));
         assert_eq!(
-            forgot(2, 1, false),
+            forgot(2, 1),
             leftovers("Forgot 2 items and 1 coverage gap.")
-        );
-        // The copy alone went: the leftovers note too (George, 2026-10-08).
-        assert_eq!(
-            forgot(0, 0, true),
-            leftovers("Nothing matched, nothing forgotten.\nAlso deleted the pre-upgrade copy.")
-        );
-        assert_eq!(
-            forgot(1, 0, true),
-            leftovers("Forgot 1 item.\nAlso deleted the pre-upgrade copy.")
         );
     }
 

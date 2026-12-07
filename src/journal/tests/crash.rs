@@ -1,7 +1,4 @@
 use super::*;
-use std::io::Write;
-use std::os::unix::process::ExitStatusExt;
-use std::process::Stdio;
 
 #[test]
 fn crash_child() {
@@ -39,34 +36,14 @@ fn process_crash_before_during_after_commit_recovers_atomically() {
         let s = submitted(&j, CANARY, "personal", DATE, false);
         register(&mut j, &s);
         drop(j);
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
+        let dir = f.directory.to_str().unwrap();
+        spawn_crash_child(
             "journal::tests::crash::crash_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("FATFISH_CRASH_DIRECTORY", &f.directory)
-        .env("FATFISH_CRASH_POINT", point)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-        close_inherited(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(f.key.as_ref())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(
-            output.status.signal(),
-            Some(libc::SIGKILL),
-            "point={point} code={:?} signal={:?} stderr={}",
-            output.status.code(),
-            output.status.signal(),
-            String::from_utf8_lossy(&output.stderr)
+            &[
+                ("FATFISH_CRASH_DIRECTORY", dir),
+                ("FATFISH_CRASH_POINT", point),
+            ],
+            f.key.as_ref(),
         );
         let j = f.reopen();
         let expected = i64::from(point == "after_commit");

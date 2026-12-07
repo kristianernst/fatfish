@@ -45,6 +45,32 @@ fn close_inherited(cmd: &mut Command) {
     }
 }
 
+fn spawn_crash_child(test_name: &str, envs: &[(&str, &str)], key: &[u8]) {
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    close_inherited(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(key).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "test={test_name} envs={envs:?} code={:?} signal={:?} stderr={}",
+        output.status.code(),
+        output.status.signal(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 mod adversarial;
 mod agent;
 mod batch;
@@ -56,8 +82,8 @@ mod maintenance;
 mod plans;
 mod quota;
 mod ranked;
-pub(super) mod rekey;
 mod seams;
+mod snapshot;
 mod stored_envelope;
 
 const CANARY: &str = "journalcanaryeightyseven";
@@ -901,9 +927,9 @@ fn wall_clock_rollback_orders_recent_by_captured_time() {
     s.metadata["representations"][0]["time"] = s.metadata["time"].clone();
     commit(&mut j, s);
     let rows = j.timeline(&workspace(), 10).unwrap();
-    // FAIL-10 / BRA-241: recent follows captured wall time, so a wall-clock rollback reorders
-    // it. Intended: a backfill must not bury a newer note. Boot/monotonic/device_sequence stay
-    // consistent; a future captured is still refused at intake (BRA-238).
+    // Recent follows captured wall time, so a wall-clock rollback reorders it.
+    // Intended: a backfill must not bury a newer note. Boot/monotonic/device_sequence stay
+    // consistent; a future captured time is still refused at intake.
     assert!(rows[0].envelope["device_sequence"] == "1");
     assert!(rows[0].envelope["time"]["wall_start"] == DATE);
     assert!(rows[1].envelope["device_sequence"] == "2");

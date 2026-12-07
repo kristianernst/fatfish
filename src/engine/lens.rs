@@ -1738,7 +1738,7 @@ mod tests {
     }
 
     /// gedit (Linux): the open file's text, not the language list beside it.
-    /// Trimmed from a real AT-SPI dump of gedit 48.1 on synthetic lorem (FAT-6).
+    /// Trimmed from a real AT-SPI dump of gedit 48.1 on synthetic lorem.
     #[test]
     fn gedit_keeps_the_open_file_not_the_language_list() {
         let w = tree(

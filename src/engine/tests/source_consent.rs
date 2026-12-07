@@ -160,64 +160,6 @@ fn an_enabled_source_stays_listed_after_forget_all() {
     assert_eq!(states(&engine), [(Feeder::Note, "enabled")]);
 }
 
-/// Items and no consent row stay off. Status names each source and writes nothing.
-#[test]
-fn an_old_journal_with_items_and_no_consent_lists_sources_off() {
-    let git = br#"{"v":1,"feeder":"git","text":"Fix footer","ref":"abc","locator":"site"}"#;
-    let note = br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#;
-
-    let home = Home::new();
-    let mut engine = home.created();
-    engine.set_source(Feeder::Git, Ask::Enable).unwrap();
-    assert!(matches!(engine.ingest(git).unwrap()[..], [Status::Ok(_)]));
-    engine.journal.clear_source_consent().unwrap();
-    let health = engine.status().unwrap();
-    assert!(!health.capture_enabled);
-    assert_eq!(raw(&engine), None);
-    assert_eq!(states(&engine), [(Feeder::Git, "off")]);
-    assert_eq!(
-        upgrade_line(&health.upgraded),
-        "Sources were turned off by the consent upgrade. Run fatfish source enable git"
-    );
-    assert!(matches!(
-        engine.ingest(git).unwrap()[..],
-        [Status::Refused {
-            feeder: Feeder::Git,
-            hold: Hold::Off
-        }]
-    ));
-    assert_eq!(raw(&engine), None);
-
-    let home = Home::new();
-    let mut engine = home.created();
-    engine.set_source(Feeder::Git, Ask::Enable).unwrap();
-    engine.set_source(Feeder::Note, Ask::Enable).unwrap();
-    assert!(matches!(engine.ingest(git).unwrap()[..], [Status::Ok(_)]));
-    assert!(matches!(engine.ingest(note).unwrap()[..], [Status::Ok(_)]));
-    engine.journal.clear_source_consent().unwrap();
-    let health = engine.status().unwrap();
-    assert!(!health.capture_enabled);
-    assert!(matches!(health.continuity, Continuity::Healthy { .. }));
-    assert_eq!(raw(&engine), None);
-    assert_eq!(
-        states(&engine),
-        [(Feeder::Git, "off"), (Feeder::Note, "off")]
-    );
-    assert!(health.sources.iter().all(|s| s.feeder != Feeder::Window));
-    assert_eq!(
-        upgrade_line(&health.upgraded),
-        "Sources were turned off by the consent upgrade. Run fatfish source enable git and fatfish source enable notes"
-    );
-    assert_eq!(
-        upgrade_line(&[Feeder::Git, Feeder::Note, Feeder::Window]),
-        "Sources were turned off by the consent upgrade. Run fatfish source enable git, fatfish source enable notes, and fatfish source enable window"
-    );
-    drop(engine);
-    let engine = home.open().unwrap();
-    assert_eq!(raw(&engine), None);
-    assert!(!engine.status().unwrap().capture_enabled);
-}
-
 /// A gap on a source that was never configured is still a gap, and not consent.
 #[test]
 fn a_never_configured_source_with_a_gap_is_not_listed() {

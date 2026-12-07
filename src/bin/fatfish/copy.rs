@@ -1,8 +1,9 @@
 //! Messages: one line each, with its own next step.
 
-use fatfish_spikes::engine::{Issue, Reject};
+use fatfish::engine::{Issue, Reject};
+use fatfish::ids::Feeder;
 
-/// Under a forget that deleted something (George, BRA-199), wrapped at 64 columns.
+/// Under a forget that deleted something, wrapped at 64 columns.
 pub const LEFTOVERS: &str = "Leftover disk blocks stay encrypted and are unreadable
 without your key. Backups made before this still contain
 them, encrypted.";
@@ -10,7 +11,7 @@ them, encrypted.";
 /// TTY line when `journal.db` is a symlink. The code stays `journal_missing`.
 pub const JOURNAL_SYMLINK: &str = "Journal file is a symlink. Replace it with the real file";
 
-/// TTY lines when `key_permissions_too_open` is about the key's folder, not the file (FAT-1).
+/// TTY lines when `key_permissions_too_open` is about the key's folder, not the file.
 pub const KEY_DIR_OPEN: &str = "Key folder is open to others";
 pub const KEY_DIR_NOT_YOURS: &str = "Key folder belongs to another user";
 
@@ -26,16 +27,6 @@ pub fn error(code: &str) -> &'static str {
         "wrong_key" => "This key does not open the journal. Restore the matching key",
         "journal_schema_version_blocked" => {
             "This build can't open this journal format. See fatfish version"
-        }
-        "journal_migration_failed" => {
-            "Upgrade failed; journal left as it was. Keep using the old build"
-        }
-        "rekey_failed" => "Key upgrade didn't finish; key file unchanged. Retry or report",
-        "journal_pre_upgrade_copy_not_removed" => {
-            "Couldn't delete the pre-upgrade copy; nothing forgotten. Retry"
-        }
-        "journal_upgrade_needs_space" => {
-            "Not enough disk to upgrade; journal untouched. Free space, retry"
         }
         "sqlcipher_build_not_verified" => "Encryption self-check failed. Reinstall fatfish",
         "workspace_mismatch" => "Journal has data outside agents. Point --home elsewhere",
@@ -72,11 +63,7 @@ pub fn source_line(feeder: &str, paused: bool) -> String {
             false => "Window capture is off. Run fatfish source enable window.".into(),
         };
     }
-    let name = match feeder {
-        "note" => "notes",
-        "transcript" => "transcripts",
-        other => other,
-    };
+    let name = Feeder::parse(feeder).map_or(feeder, |f| f.cli_name());
     match paused {
         true => format!("{name} is paused. Run fatfish source resume {name}"),
         false => format!("{name} is off. Run fatfish source enable {name}"),
@@ -142,8 +129,7 @@ mod tests {
     fn every_refusal_has_its_own_line() {
         let internal = error("internal");
         for code in "not_initialized key_missing key_permissions_too_open key_invalid wrong_key \
-            journal_schema_version_blocked journal_migration_failed rekey_failed \
-            journal_pre_upgrade_copy_not_removed journal_upgrade_needs_space \
+            journal_schema_version_blocked \
             sqlcipher_build_not_verified workspace_mismatch journal_missing \
             journal_snapshot_unavailable journal_gap_feeder_unknown"
             .split_whitespace()

@@ -1,4 +1,5 @@
 mod appshots;
+mod common;
 mod fatfish_cli;
 mod feed_git;
 mod key_file;

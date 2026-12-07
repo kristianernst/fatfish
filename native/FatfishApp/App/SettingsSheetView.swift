@@ -373,17 +373,12 @@ private struct ForgetRow: View {
         switch (preview.items, preview.gaps) {
         case (0, let g) where g > 0: gapCount(g)
         case (let n, let g) where n > 0 && g > 0: "\(count(n)) and \(gapCount(g))"
-        case (0, 0) where preview.preUpgradeCopy: "the pre-upgrade copy"
         default: count(preview.items)
         }
     }
 
     private func detail(_ preview: ForgetPreview, ending: String) -> String {
-        var parts = span(preview)
-        if preview.preUpgradeCopy && (preview.items > 0 || preview.gaps > 0) {
-            parts += "Includes the pre-upgrade copy. "
-        }
-        return parts + ending
+        span(preview) + ending
     }
 
     private func span(_ preview: ForgetPreview) -> String {

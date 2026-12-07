@@ -1,6 +1,5 @@
--- Illustrative structural migration, not encrypted connection initialization.
--- Actual app MUST first key and verify its pinned SQLCipher connection.
--- Writer MUST maintain FTS and control/epoch barriers transactionally.
+-- Format 6 encrypted journal schema. Connection must be keyed and verified first.
+-- Writer maintains FTS and control barriers transactionally.
 PRAGMA foreign_keys = ON;
 PRAGMA temp_store = MEMORY;
 PRAGMA secure_delete = ON;
@@ -9,7 +8,7 @@ CREATE TABLE schema_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 ) STRICT;
-INSERT INTO schema_meta VALUES ('schema_version', '2');
+INSERT INTO schema_meta VALUES ('schema_version', '6');
 INSERT INTO schema_meta VALUES ('digest_scheme_version', '1');
 
 CREATE TABLE workspaces (
@@ -201,3 +200,9 @@ CREATE TABLE session_frames (
 CREATE INDEX session_frames_by_session ON session_frames(session_id, seq);
 
 CREATE TABLE appshot_meta (observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE, tiled_dhash BLOB CHECK(tiled_dhash IS NULL OR length(tiled_dhash)=128), pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))) STRICT;
+
+CREATE TABLE journal_maintenance (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  cleanup_pending INTEGER NOT NULL CHECK(cleanup_pending IN (0,1))
+) STRICT;
+INSERT INTO journal_maintenance VALUES (1, 0);

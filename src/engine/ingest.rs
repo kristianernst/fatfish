@@ -1,7 +1,7 @@
-//! One ingest line (schema v1, BRA-188): `v`, `feeder`, `text`, and an
+//! One ingest line (schema v1): `v`, `feeder`, `text`, and an
 //! optional `ref` and `locator`, at the top level or inside `item`, not both.
-//! A git, shell, transcript or codex line may also carry `captured` at the top level
-//! (BRA-238): a backfilled item keeps the time it happened. A line
+//! A git, shell, transcript, codex or cursor line may also carry `captured` at
+//! the top level: a backfilled item keeps the time it happened. A line
 //! with `gap: true` and only `v` and `feeder` records a coverage gap.
 
 use serde_json::{Map, Value};

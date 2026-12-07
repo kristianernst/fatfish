@@ -1,8 +1,5 @@
-//! BRA-221: one transaction per ingest batch, a savepoint per item, FULL sync.
+//! One transaction per ingest batch, a savepoint per item, FULL sync.
 use super::*;
-use std::io::Write;
-use std::os::unix::process::ExitStatusExt;
-use std::process::Stdio;
 
 fn sequences(j: &Journal) -> Vec<Cell> {
     j.db.query(
@@ -29,12 +26,7 @@ fn found(j: &Journal, marker: &str) -> i64 {
 
 /// Every row of the batch that committed is there; nothing else is, not even half an item.
 fn assert_clean(j: &Journal, items: i64) {
-    for table in [
-        "observations",
-        "payloads",
-        "text_search",
-        "observation_expiry",
-    ] {
+    for table in ["observations", "payloads", "text_search"] {
         assert_eq!(count(j, table), items, "{table}");
     }
     assert_eq!(
@@ -176,32 +168,14 @@ fn a_killed_batch_leaves_all_of_it_or_none() {
         commit(&mut j, s);
         j.commit_batch().unwrap();
         drop(j);
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
+        let dir = f.directory.to_str().unwrap();
+        spawn_crash_child(
             "journal::tests::batch::batch_crash_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("FATFISH_BATCH_CRASH_DIRECTORY", &f.directory)
-        .env("FATFISH_BATCH_CRASH_POINT", point)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-        close_inherited(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(f.key.as_ref())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(
-            output.status.signal(),
-            Some(libc::SIGKILL),
-            "point={point} stderr={}",
-            String::from_utf8_lossy(&output.stderr)
+            &[
+                ("FATFISH_BATCH_CRASH_DIRECTORY", dir),
+                ("FATFISH_BATCH_CRASH_POINT", point),
+            ],
+            f.key.as_ref(),
         );
         let j = f.reopen();
         assert_clean(&j, 2 + killed);

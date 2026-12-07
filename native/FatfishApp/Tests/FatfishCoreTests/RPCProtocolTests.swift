@@ -88,12 +88,11 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(RPCCodec.replyID(Data("Usage: fatfish".utf8)) == nil)
     }
 
-    @Test func forgetPreviewDecodesGapsAndPreUpgradeCopy() throws {
-        let json = #"{"v":1,"ok":true,"dry_run":true,"would_forget":0,"would_forget_gaps":2,"pre_upgrade_copy":true,"first_at":null,"last_at":null}"#
+    @Test func forgetPreviewDecodesGaps() throws {
+        let json = #"{"v":1,"ok":true,"dry_run":true,"would_forget":0,"would_forget_gaps":2,"first_at":null,"last_at":null}"#
         let preview = try RPCCodec.result(ForgetPreviewReply.self, stdout: Data(json.utf8)).preview
         #expect(preview.items == 0)
         #expect(preview.gaps == 2)
-        #expect(preview.preUpgradeCopy)
         #expect(preview.hasAnythingToForget)
     }
 
@@ -146,11 +145,11 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
 /// Status lines matching `fatfish status --json`.
 @Suite struct StatusTests {
     static let healthy =
-        #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"healthy","continuous_since":"2026-10-01T09:12:00+02:00","paused":null,"gap":null,"sources":[{"id":"git","label":"Git","state":"live","detail":"3 repos","last_event_at":"2026-10-08T14:56:00+02:00","failed_at":null},{"id":"note","label":"Notes","state":"live","detail":"This machine","last_event_at":"2026-10-08T14:00:00+02:00","failed_at":null}]}"#
+        #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"healthy","continuous_since":"2026-10-01T09:12:00+02:00","gap":null,"sources":[{"id":"git","label":"Git","state":"live","detail":"3 repos","last_event_at":"2026-10-08T14:56:00+02:00","failed_at":null},{"id":"note","label":"Notes","state":"live","detail":"This machine","last_event_at":"2026-10-08T14:00:00+02:00","failed_at":null}]}"#
     static let gap =
-        #"{"v":1,"generated_at":"2026-10-08T10:05:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"gap","continuous_since":null,"paused":null,"gap":{"gap_id":"00000000-0000-4000-8000-000000000042","since":"2026-10-08T09:40:00+02:00","feeder":"git","reason":"adapter_unavailable"},"sources":[{"id":"git","label":"Git","state":"failed","detail":"3 repos","last_event_at":"2026-10-08T09:38:00+02:00","failed_at":"2026-10-08T09:40:00+02:00"},{"id":"note","label":"Notes","state":"live","detail":"This machine","last_event_at":"2026-10-08T08:50:00+02:00","failed_at":null}]}"#
+        #"{"v":1,"generated_at":"2026-10-08T10:05:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"gap","continuous_since":null,"gap":{"gap_id":"00000000-0000-4000-8000-000000000042","since":"2026-10-08T09:40:00+02:00","feeder":"git","reason":"adapter_unavailable"},"sources":[{"id":"git","label":"Git","state":"failed","detail":"3 repos","last_event_at":"2026-10-08T09:38:00+02:00","failed_at":"2026-10-08T09:40:00+02:00"},{"id":"note","label":"Notes","state":"live","detail":"This machine","last_event_at":"2026-10-08T08:50:00+02:00","failed_at":null}]}"#
     static let empty =
-        #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":false,"continuity":null,"continuous_since":null,"paused":null,"gap":null,"sources":[]}"#
+        #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":false,"continuity":null,"continuous_since":null,"gap":null,"sources":[]}"#
 
     static func status(_ line: String) throws -> JournalStatus {
         try RPCCodec.result(StatusReply.self, stdout: Data(line.utf8)).status

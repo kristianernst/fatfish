@@ -1,21 +1,20 @@
-//! `fatfish context` and `status`, and the read path they share with search and recent
-//! (BRA-187).
+//! `fatfish context` and `status`, and the read path they share with search and recent.
 
 use super::*;
 
-fn bra188(name: &str) -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bra188/");
+fn golden(name: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/golden/");
     fs::read_to_string(format!("{path}{name}")).unwrap()
 }
 
-/// BRA-188's corpus, each line ingested at its captured_at; the clock ends at frozen_now,
+/// The golden corpus, each line ingested at its captured_at; the clock ends at frozen_now,
 /// 2026-10-08T09:30:00+02:00.
 fn corpus() -> (Home, Engine) {
-    let captured = bra188("corpus.captured_at.txt");
+    let captured = golden("corpus.captured_at.txt");
     let times: Vec<&str> = captured.lines().collect();
     let home = Home::at(unix_ns(times[0]));
     let mut engine = home.init();
-    for (line, at) in bra188("corpus.jsonl").lines().zip(&times) {
+    for (line, at) in golden("corpus.jsonl").lines().zip(&times) {
         home.set(at);
         let results = engine.ingest(line.as_bytes()).unwrap();
         assert!(matches!(results[..], [Status::Ok(_)]), "{line}");
@@ -33,10 +32,9 @@ fn brief(since: Option<&str>, budget: usize) -> Brief {
     }
 }
 
-/// BRA-188's context goldens, byte for byte: Ive's regenerated fixtures index one FTS row per
-/// distinct text, as the journal does (George's ruling at the BRA-186 restack).
+/// Context goldens, byte for byte: one FTS row per distinct text.
 #[test]
-fn context_matches_the_bra188_goldens() {
+fn context_matches_the_goldens() {
     let (_home, engine) = corpus();
     let fix = "fix auth token refresh test";
     let release = "release notes v0.4";
@@ -55,7 +53,7 @@ fn context_matches_the_bra188_goldens() {
         ("context-empty-800.md", "deploy kubernetes", None, 800),
     ] {
         let brief = engine.context(terms, &brief(since, budget)).unwrap();
-        assert_eq!(brief, bra188(file), "{file}");
+        assert_eq!(brief, golden(file), "{file}");
         assert!(brief.len() <= budget * 4, "{file}");
     }
     // n027, injection-like text kept for the secret gate, is only ever a quoted bullet
@@ -71,15 +69,15 @@ fn context_matches_the_bra188_goldens() {
     assert!(n027[0].starts_with("- [note n027] Pasted from an old auth token issue: "));
 }
 
-/// The BRA-188 manifest matches its files: every context `bytes` is the file's size (the
-/// "this machine" regeneration left them one short), and every file it names exists.
+/// The golden manifest matches its files: every context `bytes` is the file's size,
+/// and every file it names exists.
 #[test]
-fn bra188_manifest_matches_the_files() {
-    let manifest: serde_json::Value = serde_json::from_str(&bra188("manifest.json")).unwrap();
+fn golden_manifest_matches_the_files() {
+    let manifest: serde_json::Value = serde_json::from_str(&golden("manifest.json")).unwrap();
     for entry in manifest["context"].as_array().unwrap() {
         let file = entry["file"].as_str().unwrap();
         assert_eq!(
-            bra188(file).len() as u64,
+            golden(file).len() as u64,
             entry["bytes"].as_u64().unwrap(),
             "{file}"
         );
@@ -88,7 +86,7 @@ fn bra188_manifest_matches_the_files() {
         for run in ["tty", "piped", "json_flag"] {
             for stream in ["stdout", "stderr"] {
                 if let Some(file) = scenario[run][stream].as_str().filter(|f| !f.is_empty()) {
-                    bra188(file);
+                    golden(file);
                 }
             }
         }
@@ -138,7 +136,7 @@ fn sources(health: &Health) -> Vec<Row<'_>> {
         .collect()
 }
 
-/// BRA-188 status-healthy: created Oct 1 09:12 local, no gaps, git last at 14:56 across 3
+/// status-healthy: created Oct 1 09:12 local, no gaps, git last at 14:56 across 3
 /// repos, note last at 14:00; now 15:00 (all +02:00).
 #[test]
 fn status_healthy() {
@@ -183,7 +181,6 @@ fn status_healthy() {
             (Feeder::Window, "enabled", 0, None, None),
         ]
     );
-    assert_eq!(health.upgrade_marker, None);
     // 24 hours after its last event a source is still live; a second later it is idle.
     home.set("2026-10-09T12:00:00Z");
     assert_eq!(sources(&engine.status().unwrap())[1].1, "live");
@@ -191,7 +188,7 @@ fn status_healthy() {
     assert_eq!(sources(&engine.status().unwrap())[1].1, "idle");
 }
 
-/// BRA-188 status-gap and status-gap-no-feeder: git last at 09:38, note at 08:50, a gap
+/// status-gap and status-gap-no-feeder: git last at 09:38, note at 08:50, a gap
 /// record at 09:40; now 10:05 (+02:00).
 #[test]
 fn status_gap_with_and_without_a_feeder() {
@@ -365,7 +362,7 @@ fn a_gap_line_records_a_feeder_gap_and_stores_nothing() {
 }
 
 /// A gap line in a batch with items is one savepoint in the batch's transaction: the
-/// item and the gap both commit, in order, at the one COMMIT (BRA-221 with BRA-239).
+/// item and the gap both commit, in order, at the one COMMIT.
 #[test]
 fn a_gap_line_commits_inside_a_batch_with_items() {
     let (_home, mut engine) = home_at("2026-10-08T08:00:00Z");
@@ -388,7 +385,7 @@ fn a_gap_line_commits_inside_a_batch_with_items() {
     assert_eq!(gap.feeder, Some(Feeder::Git));
 }
 
-/// BRA-258 + BRA-251: a `coverage_gaps` insert that `RAISE(ABORT)`s mid-batch keeps
+/// A `coverage_gaps` insert that `RAISE(ABORT)`s mid-batch keeps
 /// the batch alive. The gap line is `write_failed`, the later note is stored, and
 /// a following ingest still runs. This pins batch survival, not the savepoint.
 #[test]
@@ -471,31 +468,18 @@ fn context_on_an_empty_journal_and_out_of_range_budgets() {
     }
 }
 
-/// BRA-188 status-empty: set up, nothing stored. A stuck upgrade marker is surfaced.
+/// Set up, nothing stored.
 #[test]
-fn status_first_run_and_a_stuck_marker() {
+fn status_first_run() {
     let home = Home::at(unix_ns("2026-10-08T13:00:00Z"));
     let engine = home.created();
     let health = engine.status().unwrap();
     assert!(matches!(health.continuity, Continuity::FirstRun));
     assert_eq!(sources(&health), []);
-    assert_eq!(health.upgrade_marker, None);
-    // The file that is actually left is named.
-    for name in ["journal.upgrade-pending", "journal.rekey-pending"] {
-        let marker = home.paths.journal.join(name);
-        fs::File::create(&marker).unwrap();
-        // The journal's own directory is canonical (macOS /var -> /private/var).
-        assert_eq!(
-            engine.status().unwrap().upgrade_marker,
-            Some(fs::canonicalize(&marker).unwrap())
-        );
-        fs::remove_file(&marker).unwrap();
-    }
 }
 
-/// A note from Sep 1 with a gap after it, a note from Sep 20, gaps either side of 7 days, and
-/// a pre-upgrade copy; the writer is closed and the clock is at Oct 8, past the first note's
-/// 30 days and the first gap's 7.
+/// A note from Sep 1 with a gap after it, a note from Sep 20, and gaps either side of 7 days;
+/// the writer is closed and the clock is at Oct 8, past the first note's 30 days and the first gap's 7.
 fn store_with_rows_due() -> Home {
     let (home, mut engine) = home_at("2026-09-01T06:00:00Z");
     ingest_at(
@@ -517,7 +501,6 @@ fn store_with_rows_due() -> Home {
     journal.insert_gap("g-edge", "2026-10-01T07:00:00Z", "paused", None);
     journal.insert_gap("g-kept", "2026-10-01T07:00:01Z", "paused", None);
     drop(engine);
-    fs::write(home.paths.journal.join("journal.pre-upgrade.db"), b"copy").unwrap();
     home.set("2026-10-08T07:00:00Z");
     home
 }
@@ -554,7 +537,7 @@ fn texts(hits: &[Hit]) -> Vec<&str> {
     hits.iter().map(|hit| hit.snippet.as_str()).collect()
 }
 
-/// BRA-187: with rows due, a read runs expiry alone. The due rows and the copy are gone;
+/// With rows due, a read runs expiry alone. The due rows are gone;
 /// every other row is as it was (only expiry's cleanup flag moves), sources and control
 /// state included.
 #[test]
@@ -568,7 +551,6 @@ fn a_read_with_rows_due_only_expires_them() {
     );
     assert_eq!(gap_ids(&reader), ["g-kept"]);
     drop(reader);
-    assert!(!home.paths.journal.join("journal.pre-upgrade.db").exists());
     let after = tables(&home);
     let names = |t: &[(String, Vec<Vec<Cell>>)]| -> Vec<String> {
         t.iter().map(|(name, _)| name.clone()).collect()
@@ -591,7 +573,6 @@ fn a_read_with_rows_due_only_expires_them() {
         changed,
         [
             ("coverage_gaps", 2),
-            ("observation_expiry", 1),
             ("observation_payloads", 1),
             ("observations", 1),
             ("payloads", 1),
@@ -599,7 +580,7 @@ fn a_read_with_rows_due_only_expires_them() {
     );
 }
 
-/// Gaps due alone are expired too, and the copy goes with them (#147's rows rule).
+/// Gaps due alone are expired too.
 #[test]
 fn a_read_with_only_gaps_due_expires_them() {
     let (home, mut engine) = home_at("2026-10-01T06:00:00Z");
@@ -607,11 +588,8 @@ fn a_read_with_only_gaps_due_expires_them() {
     let journal = &engine.journal;
     journal.insert_gap("g", "2026-09-20T06:00:00Z", "paused", None);
     drop(engine);
-    let copy = home.paths.journal.join("journal.pre-upgrade.db");
-    fs::write(&copy, b"copy").unwrap();
     home.set("2026-10-08T07:00:00Z");
     drop(reader(&home));
-    assert!(!copy.exists());
     let gaps = tables(&home)
         .into_iter()
         .find(|(name, _)| name == "coverage_gaps");
@@ -629,51 +607,8 @@ fn files(home: &Home) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
-/// A store a format behind is read at its stored format and never upgraded: with nothing
-/// due, all four reads leave the directory byte for byte (no -wal or -shm either).
-#[test]
-fn reads_of_an_older_store_write_nothing() {
-    let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
-    ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("Handoff"));
-    drop(engine);
-    let cipher = VerifiedCipher::linked().unwrap();
-    let path = home.paths.journal.join("journal.db");
-    let db = cipher.open(&path, &home.key(), false).unwrap();
-    // Format 2's gap table, which names no feeder.
-    db.execute("ALTER TABLE coverage_gaps DROP COLUMN feeder", &[])
-        .unwrap();
-    db.execute(
-        "UPDATE schema_meta SET value='2' WHERE key='schema_version'",
-        &[],
-    )
-    .unwrap();
-    drop(db);
-    let before = files(&home);
-    let reader = reader(&home);
-    assert!(matches!(
-        reader.status().unwrap().continuity,
-        Continuity::Healthy { .. }
-    ));
-    assert_eq!(
-        texts(&reader.recent(&Query::default()).unwrap()),
-        ["Handoff"]
-    );
-    assert_eq!(
-        reader.search("handoff", &Query::default()).unwrap().len(),
-        1
-    );
-    assert!(
-        reader
-            .context("handoff", &brief(None, 800))
-            .unwrap()
-            .contains("Handoff")
-    );
-    drop(reader);
-    assert_eq!(files(&home), before);
-}
-
 /// `init` on an existing journal recovers WAL frames and changes nothing else: a paused
-/// journal stays paused, and nothing is registered, expired or upgraded.
+/// journal stays paused, and nothing is registered or expired.
 #[test]
 fn init_on_an_existing_journal_changes_nothing() {
     let (home, mut engine) = home_at("2026-09-01T06:00:00Z");
@@ -779,7 +714,6 @@ fn reads_never_show_due_rows_when_expiry_fails() {
     assert_eq!(since, "2026-10-01T07:00:01Z");
     drop(reader);
     mode(0o700).unwrap();
-    assert!(home.paths.journal.join("journal.pre-upgrade.db").exists());
     assert!(tables(&home) == before, "the failed expiry deleted rows");
 }
 
@@ -881,7 +815,7 @@ fn prefix_matches_without_letting_the_query_inject_operators() {
     }
 }
 
-/// Items tied on bm25 go newest captured first (George, 2026-10-08; BRA-241).
+/// Items tied on bm25 go newest captured first.
 #[test]
 fn context_ties_go_newest_first() {
     let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
@@ -903,8 +837,8 @@ fn context_ties_go_newest_first() {
     assert_eq!(snippets, ["alpha six", "alpha two", "alpha one"]);
 }
 
-/// BRA-242 (a): after a git backfill, continuous-since is the oldest backfilled commit and
-/// git's last event is the newest commit, not the time they were fed (BRA-238 `captured`).
+/// After a git backfill, continuous-since is the oldest backfilled commit and
+/// git's last event is the newest commit, not the time they were fed.
 #[test]
 fn status_after_a_git_backfill_uses_commit_times() {
     let (_home, mut engine) = home_at("2026-10-08T07:00:00Z");
@@ -939,7 +873,7 @@ fn status_after_a_git_backfill_uses_commit_times() {
     );
 }
 
-/// BRA-242 (b): a note sending `captured` is refused `unknown_field` and stores nothing, so
+/// A note sending `captured` is refused `unknown_field` and stores nothing, so
 /// continuous-since and status are as they were.
 #[test]
 fn a_note_with_captured_is_refused_and_status_is_unchanged() {
@@ -974,11 +908,10 @@ fn a_note_with_captured_is_refused_and_status_is_unchanged() {
     assert_eq!(results, [Status::Rejected(Reject::from("unknown_field"))]);
 }
 
-/// FAT-24: Format 5's coverage_gaps CHECK only permits 'git' and 'note' (plus NULL).
-/// A window gap line records cleanly without triggering SQLITE_CONSTRAINT_CHECK,
-/// surfaces as an open gap in status/open_gap, and closes on the next item.
+/// A window gap line records `'window'` cleanly, surfaces as an open gap in
+/// status/open_gap, and closes on the next item.
 #[test]
-fn window_gap_line_records_cleanly_under_format_5() {
+fn window_gap_line_records_cleanly() {
     let (home, mut engine) = home_at("2026-10-08T08:00:00Z");
     let gap = engine
         .ingest(br#"{"v":1,"feeder":"window","gap":true}"#)
@@ -988,7 +921,10 @@ fn window_gap_line_records_cleanly_under_format_5() {
     let Continuity::Gap(g) = &health.continuity else {
         panic!("expected open gap")
     };
-    assert_eq!((g.feeder, g.reason.as_str()), (None, "adapter_unavailable"));
+    assert_eq!(
+        (g.feeder, g.reason.as_str()),
+        (Some(Feeder::Window), "adapter_unavailable")
+    );
     let (fast_gap, _) = engine.open_gap().unwrap().expect("fast open gap");
     assert_eq!(fast_gap.gap_id, g.gap_id);
     assert_eq!(fast_gap.reason, g.reason);
@@ -1005,7 +941,7 @@ fn window_gap_line_records_cleanly_under_format_5() {
     assert!(engine.open_gap().unwrap().is_none());
 }
 
-/// FAT-25 #2: fast skip-scan activity agrees with the expired-row fallback on distinct
+/// Fast skip-scan activity agrees with the expired-row fallback on distinct
 /// locators, NULL locators, empty sources, and expired rows in a read-only journal.
 #[test]
 fn activity_skip_scan_matches_expired_and_null_locators() {
@@ -1071,7 +1007,7 @@ fn activity_skip_scan_matches_expired_and_null_locators() {
     );
 }
 
-/// FAT-25 #1: concurrent readers holding LOCK_SH do not block each other even when expired
+/// Concurrent readers holding LOCK_SH do not block each other even when expired
 /// rows are present; the second reader skips exclusive purge and still filters due rows out.
 /// Also verifies that a Reader downgrades back to LOCK_SH after attempting expiry (both when
 /// expiry succeeds on 0o700 and when it fails on a 0o500 read-only dir), so a second concurrent

@@ -1,6 +1,6 @@
-//! `fatfish`, the agents CLI (BRA-186, BRA-187): init, ingest, feed-git, capture,
+//! `fatfish`, the agents CLI: init, ingest, feed-git, capture,
 //! search, recent, show, context, status, forget and version over the engine. Std-only arguments.
-//! Help screens are CLI copy v1.14 (BRA-248). Text on a terminal, JSON when piped or with `--json`.
+//! Text on a terminal, JSON when piped or with `--json`.
 
 mod copy;
 #[cfg(target_os = "linux")]
@@ -20,14 +20,14 @@ use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
-use fatfish_spikes::appshot;
-use fatfish_spikes::clock::MonotonicClock;
-use fatfish_spikes::engine::{
+use fatfish::appshot;
+use fatfish::clock::MonotonicClock;
+use fatfish::engine::{
     AppshotStore, Ask, Brief, Consent, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
     Reader, Reads, Reject, Selector, Status, Window,
 };
-use fatfish_spikes::ids::Feeder;
-use fatfish_spikes::journal::RUNTIME_TELEMETRY_OFF;
+use fatfish::ids::Feeder;
+use fatfish::journal::RUNTIME_TELEMETRY_OFF;
 use serde::Serialize;
 use serde_json::json;
 use time::{OffsetDateTime, UtcOffset};
@@ -85,20 +85,12 @@ fn options(command: &str) -> &'static [&'static str] {
     }
 }
 
-/// Commands that are named but not shipped in this version.
-const UNAVAILABLE: &[&str] = &["served"];
-
-/// A command with no help and no "not available" line.
 fn unknown(command: &str) -> bool {
-    help::command(command).is_none() && !UNAVAILABLE.contains(&command)
+    help::command(command).is_none()
 }
 
 fn unknown_line(command: &str) -> String {
     format!("Unknown command: {command}. See fatfish --help")
-}
-
-fn not_available_line(command: &str) -> String {
-    format!("{command} is not available in this version. See fatfish --help")
 }
 
 enum Fail {
@@ -161,8 +153,6 @@ impl Args {
                             "" => format!("Unknown option: {option}. See fatfish --help"),
                             // An unknown command says so, flags or not.
                             _ if unknown(command) => unknown_line(command),
-                            // pause/resume/served have no help page; don't point at one.
-                            c if UNAVAILABLE.contains(&c) => not_available_line(command),
                             _ => format!(
                                 "Unknown option for {command}: {option}. See fatfish {command} --help"
                             ),
@@ -223,7 +213,7 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    // FAT-5: ONNX Runtime reads ORT_DISABLE_TELEMETRY when it starts, which is
+    // ONNX Runtime reads ORT_DISABLE_TELEMETRY when it starts, which is
     // later and on demand (ort's load-dynamic), possibly on another thread.
     // SAFETY: this is the first statement of main, so this process has one
     // thread: std starts none before main, nothing linked here starts one
@@ -250,7 +240,7 @@ fn main() -> ExitCode {
 
 /// The background `embed --backfill`. It sets ORT_DISABLE_TELEMETRY itself
 /// too, so the child that loads ONNX Runtime has it from its first
-/// instruction, whatever its own `main` does (FAT-5).
+/// instruction, whatever its own `main` does.
 fn backfill_command(exe: &Path, home: Option<&Path>) -> Command {
     let mut child = Command::new(exe);
     child.args(["embed", "--backfill"]);
@@ -282,12 +272,9 @@ impl Cli {
             return Err(Fail::Usage(String::new()));
         }
         if help::command(&command).is_none() {
-            return Err(Fail::Usage(match command.as_str() {
-                c if UNAVAILABLE.contains(&c) => not_available_line(&command),
-                _ => unknown_line(&command),
-            }));
+            return Err(Fail::Usage(unknown_line(&command)));
         }
-        // context always prints markdown, so it has no --json (CLI copy v1.14).
+        // context always prints markdown, so it has no --json.
         if command == "context" && self.args.json {
             return Err(Fail::Usage(
                 "Unknown option for context: --json. See fatfish context --help".into(),
@@ -359,7 +346,7 @@ impl Cli {
             let selector = selector.expect("forget selector");
             return self.preview(&Engine::preview_forget(paths, clock, wait, &selector)?);
         }
-        // Reads never write the journal (BRA-187); only ingest and forget open it to write.
+        // Reads never write the journal; only ingest and forget open it to write.
         let reader = || Reader::open(paths, clock.clone(), wait);
         match command.as_str() {
             "ingest" => {
@@ -544,9 +531,6 @@ impl Cli {
                 Ok(0)
             }
             _ => {
-                // The copy goes with a match, or with the open's expiry when nothing matched
-                // (the dry run's "Would also delete the pre-upgrade copy"); say so either way.
-                // The engine judges that under the writer lock, so it is this run's delete.
                 let mut engine = Engine::open(paths, clock, wait)?;
                 let forgot = engine.forget(&selector.expect("forget selector"))?;
                 let (items, gaps) = (forgot.items, forgot.gaps);
@@ -558,7 +542,7 @@ impl Cli {
                         ("forgotten_gaps", json!(gaps)),
                     ]))?;
                 } else {
-                    say(&rows::forgot(items, gaps, forgot.copy_deleted))?;
+                    say(&rows::forgot(items, gaps))?;
                 }
                 Ok(0)
             }
@@ -567,10 +551,10 @@ impl Cli {
 
     fn embed(&self, wait: Duration) -> Result<u8, Fail> {
         let paths = self.paths.as_ref().expect("resolved");
-        let dest = fatfish_spikes::journal::model_dir(&paths.key);
+        let dest = fatfish::journal::model_dir(&paths.key);
         if let Some(source) = self.args.one("--install-runtime") {
-            let runtime = fatfish_spikes::journal::runtime_dir(&paths.key);
-            match fatfish_spikes::journal::install_runtime(&runtime, Path::new(source)) {
+            let runtime = fatfish::journal::runtime_dir(&paths.key);
+            match fatfish::journal::install_runtime(&runtime, Path::new(source)) {
                 Ok(()) => say("Runtime installed.\n")?,
                 Err(message) => {
                     eprintln!("{message}");
@@ -582,7 +566,7 @@ impl Cli {
             }
         }
         if let Some(source) = self.args.one("--install-model") {
-            return match fatfish_spikes::journal::install_model(&dest, Path::new(source)) {
+            return match fatfish::journal::install_model(&dest, Path::new(source)) {
                 Ok(()) => {
                     say("Model installed.\n")?;
                     Ok(0)
@@ -611,12 +595,12 @@ impl Cli {
                     1..=3600,
                     "--idle-secs must be 1 to 3600, for example --idle-secs 90",
                 )?
-                .unwrap_or(fatfish_spikes::journal::DEFAULT_IDLE_SECS);
-            if !fatfish_spikes::journal::model_installed(&dest) {
+                .unwrap_or(fatfish::journal::DEFAULT_IDLE_SECS);
+            if !fatfish::journal::model_installed(&dest) {
                 eprintln!("embedding model is not installed");
                 return Ok(2);
             }
-            if !fatfish_spikes::journal::embedding_runtime(&dest) {
+            if !fatfish::journal::embedding_runtime(&dest) {
                 eprintln!("embedding runtime is not installed");
                 return Ok(2);
             }
@@ -625,7 +609,7 @@ impl Cli {
                 .key
                 .parent()
                 .ok_or(Fail::Engine(Error::of("internal")))?;
-            if let Err(message) = fatfish_spikes::journal::run_embed_worker(base_dir, idle_secs) {
+            if let Err(message) = fatfish::journal::run_embed_worker(base_dir, idle_secs) {
                 if message == "embed_worker_already_running" {
                     return Ok(0);
                 }
@@ -634,11 +618,11 @@ impl Cli {
             }
             return Ok(0);
         }
-        if !fatfish_spikes::journal::model_installed(&dest) {
+        if !fatfish::journal::model_installed(&dest) {
             eprintln!("embedding model is not installed; using bm25 only");
             return Ok(0);
         }
-        if !fatfish_spikes::journal::embedding_runtime(&dest) {
+        if !fatfish::journal::embedding_runtime(&dest) {
             eprintln!("embedding runtime is not installed; using bm25 only");
             return Ok(0);
         }
@@ -654,11 +638,10 @@ impl Cli {
         let Some(paths) = &self.paths else {
             return;
         };
-        let runtime = fatfish_spikes::journal::runtime_dir(&paths.key)
-            .join(fatfish_spikes::journal::runtime_file());
-        if !fatfish_spikes::journal::model_installed(&fatfish_spikes::journal::model_dir(
-            &paths.key,
-        )) || !runtime.is_file()
+        let runtime =
+            fatfish::journal::runtime_dir(&paths.key).join(fatfish::journal::runtime_file());
+        if !fatfish::journal::model_installed(&fatfish::journal::model_dir(&paths.key))
+            || !runtime.is_file()
         {
             return;
         }
@@ -681,11 +664,7 @@ impl Cli {
             Fail::Usage(line) => ("usage", false, 64, None, vec![line]),
             Fail::Engine(error) => {
                 let code = error.code;
-                // forget deletes nothing when the copy stays, so a person can retry it (George,
-                // BRA-199); this code is not retryable anywhere else.
-                let retryable = error.retryable()
-                    || (self.args.command == "forget"
-                        && code == "journal_pre_upgrade_copy_not_removed");
+                let retryable = error.retryable();
                 let exit = u8::try_from(error.exit_code()).unwrap_or(2);
                 let lines = match error.newer_format {
                     Some(line) => vec![line],
@@ -714,7 +693,7 @@ impl Cli {
             lines[0] = copy::JOURNAL_SYMLINK.to_owned();
         }
         // `key_permissions_too_open` covers the key file and its folder; say which, with
-        // the path and the fix, as OpenSSH does for its keys. Nothing is chmodded (FAT-1).
+        // the path and the fix, as OpenSSH does for its keys. Nothing is chmodded.
         let key_fix = match (code, self.paths.as_ref()) {
             ("key_permissions_too_open", Some(paths)) => {
                 let (headline, fix) = key_fix(paths);
@@ -1093,7 +1072,7 @@ impl Cli {
 
     fn apply_source(&self, engine: &mut Engine, feeder: Feeder, ask: Ask) -> Result<u8, Fail> {
         let set = engine.set_source(feeder, ask)?;
-        let name = status::cli_name(feeder);
+        let name = feeder.cli_name();
         let state = match set.state {
             Consent::Enabled => "enabled",
             Consent::Paused => "paused",
@@ -1134,7 +1113,7 @@ impl Cli {
         Ok(0)
     }
 
-    fn moments(&self, moments: &[fatfish_spikes::engine::Moment], empty: &str) -> Result<u8, Fail> {
+    fn moments(&self, moments: &[fatfish::engine::Moment], empty: &str) -> Result<u8, Fail> {
         if self.json {
             emit(Ordered(&[
                 ("schema_version", json!(1)),
@@ -1163,7 +1142,6 @@ impl Cli {
                 ("would_forget_gaps", json!(preview.gaps)),
                 ("first_at", json!(preview.first_at)),
                 ("last_at", json!(preview.last_at)),
-                ("pre_upgrade_copy", json!(preview.pre_upgrade_copy)),
             ]))?;
             return Ok(0);
         }
@@ -1217,7 +1195,7 @@ impl Cli {
         let feeder = |name: &str| {
             Feeder::parse(name).ok_or_else(|| {
                 Fail::Usage(
-                    "--feeder must be git, note, window, shell, transcript or codex, \
+                    "--feeder must be git, note, window, shell, transcript, codex or cursor, \
                      for example --feeder git"
                         .into(),
                 )
@@ -1353,7 +1331,7 @@ fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
     };
     let Some(feeder) = Feeder::ALL
         .into_iter()
-        .find(|feeder| status::cli_name(*feeder) == source)
+        .find(|feeder| feeder.cli_name() == source)
     else {
         return Err(Fail::Usage(format!(
             "Unknown source: {source}. Use git, notes, window, shell, transcripts, codex or cursor"
@@ -1575,8 +1553,8 @@ fn local_offset(unix: i64) -> UtcOffset {
         .unwrap_or(UtcOffset::UTC)
 }
 
-/// Color is off when NO_COLOR is set and not empty, or TERM is dumb
-/// (BRA-183 v1.4); status calls this only on a terminal.
+/// Color is off when NO_COLOR is set and not empty, or TERM is dumb;
+/// status calls this only on a terminal.
 fn color() -> bool {
     let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     !set("NO_COLOR") && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
@@ -1659,7 +1637,7 @@ mod tests {
 
     use super::*;
 
-    /// FAT-5: the background child that loads ONNX Runtime is started with
+    /// The background child that loads ONNX Runtime is started with
     /// ORT_DISABLE_TELEMETRY=1 in its own environment.
     #[test]
     fn the_backfill_child_turns_runtime_telemetry_off() {
@@ -1783,7 +1761,7 @@ mod tests {
 
     #[test]
     fn journal_window_is_closed_unless_the_source_is_on() {
-        use fatfish_spikes::clock::ManualClock;
+        use fatfish::clock::ManualClock;
         let dir = std::env::temp_dir().join(format!("fatfish-window-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::under(&dir).unwrap();
@@ -1847,7 +1825,7 @@ mod tests {
     /// lives in a temp dir; HOME is never read.
     #[test]
     fn context_with_gap_matches_golden() {
-        use fatfish_spikes::clock::ManualClock;
+        use fatfish::clock::ManualClock;
         let at = |rfc: &str| {
             let t = OffsetDateTime::parse(rfc, &time::format_description::well_known::Rfc3339);
             u64::try_from(t.unwrap().unix_timestamp_nanos()).unwrap()
@@ -1884,7 +1862,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             out,
-            include_str!("../../../tests/fixtures/bra188/context-with-gap.md")
+            include_str!("../../../tests/fixtures/golden/context-with-gap.md")
         );
         assert_eq!(exit, 4);
     }

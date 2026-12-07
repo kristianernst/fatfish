@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use fatfish_spikes::clock::{MonotonicClock, WallClock};
-use fatfish_spikes::engine::{Ask, Brief, Engine, Paths, Query, Reads, Status};
-use fatfish_spikes::ids::Feeder;
+use fatfish::clock::{MonotonicClock, WallClock};
+use fatfish::engine::{Ask, Brief, Engine, Paths, Query, Reads, Status};
+use fatfish::ids::Feeder;
 
 const NOTES: u32 = 20_000;
 const SEED: u64 = 276;
@@ -85,7 +85,7 @@ fn run() -> Result<Vec<String>, String> {
 fn timed(
     command: &str,
     query: &str,
-    mut call: impl FnMut() -> Result<bool, fatfish_spikes::engine::Error>,
+    mut call: impl FnMut() -> Result<bool, fatfish::engine::Error>,
 ) -> Result<bool, String> {
     let mut hit = false;
     for _ in 0..WARMUP {

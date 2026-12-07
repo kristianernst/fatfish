@@ -1,6 +1,5 @@
 //! Leskovec–Krause 2-pass CELF submodular keyframe compaction, Task Brief v1 validation,
-//! idempotent `sessions`/`session_links`/`session_frames` schema, atomic cold `journal.db` commit,
-//! and 1-hop anchor lookup for `fatfish context`.
+//! atomic cold `journal.db` commit, and 1-hop anchor lookup for `fatfish context`.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -23,73 +22,12 @@ use crate::engine::{Engine, Line, Reads, Status};
 use crate::ids::Feeder;
 use crate::journal::Journal;
 use crate::storage::host::random_uuid;
-use crate::storage::{Cell, Connection, Param};
+use crate::storage::{Cell, Param};
 
 pub const DEFAULT_TARGET_FRAMES: usize = 16;
 pub const MIN_TARGET_FRAMES: usize = 8;
 pub const MAX_TARGET_FRAMES: usize = 25;
 pub const DEFAULT_SOFT_BYTE_BUDGET: usize = 3 * 1024 * 1024;
-
-const ONBOARD_COLD_DDL: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS sessions (
-  session_id TEXT PRIMARY KEY,
-  workspace_id TEXT NOT NULL DEFAULT 'agents' REFERENCES workspaces(workspace_id),
-  slug TEXT NOT NULL,
-  status TEXT NOT NULL CHECK(status IN ('draft','active','paused','committed','discarded','expired')),
-  mode TEXT NOT NULL DEFAULT 'walkthrough',
-  brief_item_id TEXT REFERENCES observations(observation_id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  committed_at TEXT,
-  UNIQUE(workspace_id, slug)
-) STRICT",
-    "CREATE INDEX IF NOT EXISTS sessions_by_workspace_updated ON sessions(workspace_id,updated_at)",
-    "CREATE TABLE IF NOT EXISTS session_links (
-  session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-  item_id TEXT REFERENCES observations(observation_id) ON DELETE CASCADE,
-  anchor TEXT,
-  relation TEXT NOT NULL CHECK(relation IN ('anchor','evidence','pinned','cited','produced')),
-  caption TEXT,
-  created_at TEXT NOT NULL
-) STRICT",
-    "CREATE TABLE IF NOT EXISTS session_frames (
-  frame_id TEXT PRIMARY KEY,
-  session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-  item_id TEXT REFERENCES observations(observation_id) ON DELETE CASCADE,
-  seq INTEGER NOT NULL,
-  scene_id INTEGER,
-  width INTEGER NOT NULL,
-  height INTEGER NOT NULL,
-  relation TEXT NOT NULL CHECK(relation IN ('pinned','cited','evidence')),
-  caption TEXT NOT NULL,
-  png_bytes BLOB NOT NULL,
-  created_at TEXT NOT NULL
-) STRICT",
-    "CREATE INDEX IF NOT EXISTS session_links_by_session ON session_links(session_id)",
-    "CREATE INDEX IF NOT EXISTS session_links_by_item ON session_links(item_id)",
-    "CREATE INDEX IF NOT EXISTS session_links_by_anchor ON session_links(anchor)",
-    "CREATE INDEX IF NOT EXISTS session_frames_by_session ON session_frames(session_id, seq)",
-];
-
-/// Idempotently creates `sessions`, `session_links`, and `session_frames` on `journal.db`
-/// without altering Format 5 `schema_version` or breaking Format 2-5 migration tests.
-pub(crate) fn ensure_onboard_tables(db: &Connection) -> Result<(), String> {
-    if db.scalar("PRAGMA foreign_keys", &[])? != Cell::Integer(1) {
-        db.execute("PRAGMA foreign_keys=ON", &[])?;
-    }
-    for stmt in ONBOARD_COLD_DDL {
-        db.execute(stmt, &[])?;
-    }
-    Ok(())
-}
-
-pub(crate) fn has_onboard_tables(db: &Connection) -> Result<bool, String> {
-    let count = db.scalar(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','session_links')",
-        &[],
-    )?;
-    Ok(count == Cell::Integer(2))
-}
 
 #[derive(Clone, Copy, Debug)]
 struct OrderedF64(f64);
@@ -754,16 +692,12 @@ pub fn commit_to_journal(
     };
     let created_rfc3339 = crate::journal::format_utc_ms(meta.created_at_ms);
 
-    // Ensure tables BEFORE opening the batch transaction (so SQLite schema cache is ready),
-    // OR inside the transaction: `CREATE TABLE IF NOT EXISTS` is transactional in SQLite.
     engine
         .journal_mut()
         .begin_batch(est_bytes)
         .map_err(|e| format!("batch_begin_failed:{e}"))?;
 
     let commit_body = (|| -> Result<(String, usize, usize, usize), String> {
-        ensure_onboard_tables(engine.journal().db())?;
-
         // 1. Write Task Brief observation (`Feeder::Note`, `ref = "onboard:<slug>"`).
         let brief_ref = format!("onboard:{}", meta.slug);
         let brief_line = Line::new(
@@ -1003,9 +937,6 @@ pub fn show_committed_session(
 ) -> Result<CommittedSessionView, String> {
     validate_slug(slug)?;
     let db = journal.db();
-    if !has_onboard_tables(db)? {
-        return Err("session_not_found".into());
-    }
     let rows = db.query(
         "SELECT session_id,slug,status,mode,brief_item_id,committed_at \
          FROM sessions WHERE workspace_id='agents' AND slug=?1",
@@ -1052,50 +983,44 @@ pub fn show_committed_session(
     }
 
     let mut exported_images = Vec::new();
-    let has_frames = db.scalar(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_frames'",
-        &[],
-    )? == Cell::Integer(1);
-    if has_frames {
-        let now_utc = crate::journal::format_utc_ns(journal.wall_now_ns());
-        let images_after = crate::journal::expiry(&now_utc, -7)?;
-        let frows = db.query(
-            "SELECT seq,scene_id,width,height,relation,caption \
-             FROM session_frames WHERE session_id=?1 AND created_at>?2 ORDER BY seq ASC LIMIT 500",
-            &[Param::Text(&session_id), Param::Text(&images_after)],
-        )?;
-        for fr in &frows {
-            let seq = cell_i64(&fr[0])?;
-            let scene_id = cell_opt_i64(&fr[1])?;
-            let width = cell_i64(&fr[2])? as u32;
-            let height = cell_i64(&fr[3])? as u32;
-            let relation = cell_str(&fr[4])?;
-            let caption = cell_str(&fr[5])?;
-            let path = if with_images {
-                if let Cell::Blob(raw) = db.scalar(
-                    "SELECT png_bytes FROM session_frames WHERE session_id=?1 AND seq=?2",
-                    &[Param::Text(&session_id), Param::Integer(seq)],
-                )? {
-                    let bytes = Zeroizing::new(raw);
-                    let filename = format!("cold-f-{seq:04}.png");
-                    let p = export_view_png(onboard_root, &session_id, &filename, &bytes)?;
-                    Some(p.display().to_string())
-                } else {
-                    None
-                }
+    let now_utc = crate::journal::format_utc_ns(journal.wall_now_ns());
+    let images_after = crate::journal::expiry(&now_utc, -7)?;
+    let frows = db.query(
+        "SELECT seq,scene_id,width,height,relation,caption \
+         FROM session_frames WHERE session_id=?1 AND created_at>?2 ORDER BY seq ASC LIMIT 500",
+        &[Param::Text(&session_id), Param::Text(&images_after)],
+    )?;
+    for fr in &frows {
+        let seq = cell_i64(&fr[0])?;
+        let scene_id = cell_opt_i64(&fr[1])?;
+        let width = cell_i64(&fr[2])? as u32;
+        let height = cell_i64(&fr[3])? as u32;
+        let relation = cell_str(&fr[4])?;
+        let caption = cell_str(&fr[5])?;
+        let path = if with_images {
+            if let Cell::Blob(raw) = db.scalar(
+                "SELECT png_bytes FROM session_frames WHERE session_id=?1 AND seq=?2",
+                &[Param::Text(&session_id), Param::Integer(seq)],
+            )? {
+                let bytes = Zeroizing::new(raw);
+                let filename = format!("cold-f-{seq:04}.png");
+                let p = export_view_png(onboard_root, &session_id, &filename, &bytes)?;
+                Some(p.display().to_string())
             } else {
                 None
-            };
-            exported_images.push(ExportedFrameView {
-                seq,
-                scene_id,
-                width,
-                height,
-                relation,
-                caption,
-                path,
-            });
-        }
+            }
+        } else {
+            None
+        };
+        exported_images.push(ExportedFrameView {
+            seq,
+            scene_id,
+            width,
+            height,
+            relation,
+            caption,
+            path,
+        });
     }
 
     Ok(CommittedSessionView {
@@ -1127,9 +1052,6 @@ pub fn lookup_one_hop_briefs(
         "test", "tests", "app", "file", "repo", "host", "main", "index",
     ];
     let db = journal.db();
-    if !has_onboard_tables(db)? {
-        return Ok(Vec::new());
-    }
 
     let id_set: BTreeSet<&str> = candidate_ids.iter().copied().collect();
     let lower_terms: Vec<String> = query_terms

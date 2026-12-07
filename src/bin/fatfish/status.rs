@@ -1,8 +1,7 @@
-//! `fatfish status` (BRA-183 v1.4, BRA-188 goldens): text on a terminal, one
-//! JSON line when piped or with `--json`.
+//! `fatfish status`: text on a terminal, one JSON line when piped or with `--json`.
 
-use fatfish_spikes::engine::{Continuity, Gap, Health, Source, State, upgrade_line};
-use fatfish_spikes::ids::Feeder;
+use fatfish::engine::{Continuity, Gap, Health, Source, State};
+use fatfish::ids::Feeder;
 use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -28,9 +27,6 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
         at.map_or_else(|| "-".into(), |at| rows::when(at, Some(at.date()) == today))
     };
     let mut lines = vec!["fatfish".into(), "Stored on this machine, encrypted".into()];
-    if !health.upgraded.is_empty() {
-        lines.push(upgrade_line(&health.upgraded));
-    }
     let mut journal = Vec::new();
     match &health.continuity {
         Continuity::FirstRun if health.sources.is_empty() => {
@@ -46,13 +42,6 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
             let detail = gap_since(gap, &health.generated_at, offset);
             journal.extend(row("Journal", Some(("Gap", None)), Some(&detail)));
         }
-    }
-    if let Some(marker) = &health.upgrade_marker {
-        let marker = crate::shown(marker, false);
-        let detail = format!(
-            "{marker} is left from an unfinished upgrade. Remove it so the pre-upgrade copy can expire."
-        );
-        journal.extend(row("Upgrade marker stuck", None, Some(&detail)));
     }
     if !journal.is_empty() {
         lines.push(String::new());
@@ -77,11 +66,8 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
     lines
 }
 
-/// The status line, fields in the contract's order (serde_json's maps sort
-/// their keys). `upgrade_marker_stuck` is added only when the marker is
-/// stuck, so the goldens stand.
-/// `global_git_hook` is added only while `feed-git hook install --global` is in
-/// place, for the same reason.
+/// The status line, fields in contract order (serde_json's maps sort their keys).
+/// `global_git_hook` is added only while `feed-git hook install --global` is in place.
 pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, global_hook: bool) -> String {
     let at = |at: Option<&str>| json!(at.and_then(|at| iso(at, offset))).to_string();
     let null = || "null".to_owned();
@@ -152,13 +138,9 @@ pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, global_hook: boo
         ("capture_enabled", json!(captured).to_string()),
         ("continuity", continuity),
         ("continuous_since", since),
-        ("paused", null()),
         ("gap", gap),
         ("sources", format!("[{}]", sources.join(","))),
     ];
-    if health.upgrade_marker.is_some() {
-        fields.push(("upgrade_marker_stuck", "true".to_owned()));
-    }
     if global_hook {
         fields.push(("global_git_hook", json!("installed").to_string()));
     }
@@ -224,21 +206,12 @@ fn label(feeder: Feeder) -> &'static str {
     }
 }
 
-pub(super) fn cli_name(feeder: Feeder) -> &'static str {
-    match feeder {
-        Feeder::Git => "git",
-        Feeder::Note => "notes",
-        Feeder::Window => "window",
-        Feeder::Shell => "shell",
-        Feeder::Transcript => "transcripts",
-        Feeder::Codex => "codex",
-        Feeder::Cursor => "cursor",
-    }
-}
-
 fn detail(source: &Source) -> Option<String> {
     if source.state == State::Off {
-        return Some(format!("fatfish source enable {}", cli_name(source.feeder)));
+        return Some(format!(
+            "fatfish source enable {}",
+            source.feeder.cli_name()
+        ));
     }
     match (source.feeder, source.locators) {
         (Feeder::Window, _) if source.images_enabled => Some("This machine (with images)".into()),
@@ -318,7 +291,7 @@ fn iso(at: &str, offset: &dyn Fn(i64) -> UtcOffset) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fatfish_spikes::engine::Gap;
+    use fatfish::engine::Gap;
 
     fn cest(_: i64) -> UtcOffset {
         UtcOffset::from_hms(2, 0, 0).unwrap()
@@ -342,8 +315,6 @@ mod tests {
             continuity,
             capture_enabled,
             sources,
-            upgraded: Vec::new(),
-            upgrade_marker: None,
         }
     }
 
@@ -391,30 +362,30 @@ mod tests {
 
     /// Byte for byte, text and JSON, at +02:00 as the goldens are.
     #[test]
-    fn status_matches_the_bra188_goldens() {
+    fn status_matches_the_goldens() {
         let cases = [
             (
                 healthy(),
-                include_str!("../../../tests/fixtures/bra188/status-healthy.txt"),
-                include_str!("../../../tests/fixtures/bra188/status-healthy.json"),
+                include_str!("../../../tests/fixtures/golden/status-healthy.txt"),
+                include_str!("../../../tests/fixtures/golden/status-healthy.json"),
                 0,
             ),
             (
                 gap(Some(Feeder::Git)),
-                include_str!("../../../tests/fixtures/bra188/status-gap.txt"),
-                include_str!("../../../tests/fixtures/bra188/status-gap.json"),
+                include_str!("../../../tests/fixtures/golden/status-gap.txt"),
+                include_str!("../../../tests/fixtures/golden/status-gap.json"),
                 4,
             ),
             (
                 gap(None),
-                include_str!("../../../tests/fixtures/bra188/status-gap-no-feeder.txt"),
-                include_str!("../../../tests/fixtures/bra188/status-gap-no-feeder.json"),
+                include_str!("../../../tests/fixtures/golden/status-gap-no-feeder.txt"),
+                include_str!("../../../tests/fixtures/golden/status-gap-no-feeder.json"),
                 4,
             ),
             (
                 empty(),
-                include_str!("../../../tests/fixtures/bra188/status-empty.txt"),
-                include_str!("../../../tests/fixtures/bra188/status-empty.json"),
+                include_str!("../../../tests/fixtures/golden/status-empty.txt"),
+                include_str!("../../../tests/fixtures/golden/status-empty.json"),
                 0,
             ),
         ];
@@ -499,25 +470,6 @@ mod tests {
         );
     }
 
-    /// The stuck marker gets its own Journal row and a JSON key that is there only then.
-    #[test]
-    fn a_stuck_marker_is_surfaced() {
-        for (mut h, at) in [(healthy(), 5), (empty(), 4)] {
-            assert!(!json(&h, &cest, false).contains("upgrade_marker_stuck"));
-            h.upgrade_marker = Some("/var/fatfish/agents/journal.upgrade-pending".into());
-            let lines = text(&h, &cest, None);
-            assert_eq!(
-                lines[at..at + 2],
-                [
-                    "Upgrade marker stuck",
-                    "  /var/fatfish/agents/journal.upgrade-pending is left from an unfinished upgrade. Remove it so the pre-upgrade copy can expire."
-                ]
-            );
-            assert!(json(&h, &cest, false).ends_with(r#"],"upgrade_marker_stuck":true}"#));
-            assert_eq!(exit(&h), 0);
-        }
-    }
-
     /// Off names the enable command. Paused and enabled stay on the right edge.
     /// `capture_enabled` is the field, not "this source has an event".
     #[test]
@@ -584,28 +536,6 @@ mod tests {
         assert!(line.contains(r#""capture_enabled":true"#), "{line}");
         let lit = super::text(&paused, &cest, Some("L"));
         assert!(lit.iter().all(|l| !l.contains('L')), "{lit:?}");
-
-        let mut upgraded = health(
-            "2026-10-08T13:00:00Z",
-            Continuity::Healthy {
-                since: "2026-10-01T07:12:00Z".into(),
-            },
-            vec![source(
-                Feeder::Git,
-                State::Off,
-                1,
-                Some("2026-10-08T12:00:00Z"),
-            )],
-        );
-        upgraded.capture_enabled = false;
-        upgraded.upgraded = vec![Feeder::Git];
-        let page = page(&upgraded);
-        assert!(page.contains(
-            "Sources were turned off by the consent upgrade. Run fatfish source enable git\n"
-        ));
-        assert!(!page.contains("Capture is off until you connect a source"));
-        assert!(json(&upgraded, &cest, false).contains(r#""capture_enabled":false"#));
-        assert!(!json(&upgraded, &cest, false).contains("consent upgrade"));
     }
 
     #[test]

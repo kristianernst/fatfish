@@ -63,50 +63,6 @@ impl Encoder for Gate {
 }
 
 #[test]
-fn a_format_4_build_refuses_format_5() {
-    assert!(!super::super::hybrid::format_4_build_opens("5"));
-    assert!(super::super::hybrid::format_4_build_opens("4"));
-    assert!(super::super::hybrid::format_4_build_opens("3"));
-    assert!(super::super::hybrid::format_4_build_opens("2"));
-    assert!(!super::super::hybrid::format_4_build_opens("6"));
-    assert_eq!(exit_code("journal_schema_version_blocked"), Some(2));
-}
-
-#[test]
-fn failed_format_5_migration_rolls_back_to_format_4() {
-    let f = Fixture::new();
-    let journal = f.create();
-    journal.db.execute("DROP TABLE embedding", &[]).unwrap();
-    journal
-        .db
-        .execute("CREATE TABLE embedding (payload_id TEXT PRIMARY KEY)", &[])
-        .unwrap();
-    journal
-        .db
-        .execute(
-            "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
-            &[],
-        )
-        .unwrap();
-    assert!(super::super::checkpoint(&journal.db).unwrap());
-    drop(journal);
-    let opened = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
-    assert_eq!(opened.err().as_deref(), Some("journal_migration_failed"));
-    let db = f
-        .cipher
-        .open(&f.directory.join("journal.db"), f.key.as_ref(), false)
-        .unwrap();
-    assert_eq!(
-        db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[]
-        )
-        .unwrap(),
-        Cell::Text("4".into())
-    );
-}
-
-#[test]
 fn prefix_stays_quoted_when_vectors_are_fused() {
     let f = Fixture::new();
     let mut journal = f.create();
@@ -325,7 +281,7 @@ fn real_model_smoke() {
         eprintln!("real model smoke skipped: model or runtime missing");
         return;
     }
-    // The harness is multi-threaded, so it cannot set this itself (FAT-5).
+    // The harness is multi-threaded, so it cannot set this itself.
     if std::env::var_os("ORT_DISABLE_TELEMETRY").is_none_or(|value| value != "1") {
         eprintln!("real model smoke skipped: run it with ORT_DISABLE_TELEMETRY=1");
         return;
@@ -431,7 +387,7 @@ fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() 
     fs::remove_dir_all(&models).unwrap();
 }
 
-/// FAT-5: ONNX Runtime is only started with its telemetry off.
+/// ONNX Runtime is only started with its telemetry off.
 #[test]
 fn runtime_telemetry_must_be_off_to_load() {
     use super::super::hybrid::{RUNTIME_TELEMETRY_OFF, runtime_telemetry_off};
@@ -444,7 +400,7 @@ fn runtime_telemetry_must_be_off_to_load() {
     }
 }
 
-/// FAT-5: the check runs before the library is opened. The test harness does
+/// The check runs before the library is opened. The test harness does
 /// not set ORT_DISABLE_TELEMETRY, so the runtime init path refuses here
 /// without ever loading anything (the path does not exist either).
 #[cfg(feature = "embed-ort")]
@@ -667,47 +623,6 @@ fn cone_centered_extreme_value_gate_rejects_anisotropic_noise_and_admits_matches
     );
 }
 
-/// Format 5 stores opened read-only via `open_read` still execute hybrid search cleanly
-/// without upgrading the database on disk.
-#[test]
-fn format_5_read_only_hybrid_search_works_without_upgrade() {
-    use crate::clock::ManualClock;
-    let f = Fixture::new();
-    let mut j = f.create();
-    let id = note(&mut j, "canary-v5-hybrid");
-    for table in ["observation_expiry", "observation_payloads", "observations"] {
-        j.db.execute(
-            &format!("UPDATE {table} SET expires_at_utc='2099-01-01T00:00:00.000000000Z'"),
-            &[],
-        )
-        .unwrap();
-    }
-    drop(j);
-    assert_eq!(
-        backfill(&f.directory, f.key.as_ref(), &FakeEncoder).unwrap(),
-        1
-    );
-    let j = f.reopen();
-    super::stored_envelope::to_format_5(&j.db);
-    assert!(checkpoint(&j.db).unwrap());
-    drop(j);
-
-    let clock = Box::new(ManualClock::new(1_791_446_400_000_000_000));
-    let ro = Journal::open_read(&f.directory, f.key.as_ref(), clock).unwrap();
-    ro.set_encoder(Arc::new(FakeEncoder));
-    let found = ids(&ro, "canary");
-    assert_eq!(found, vec![id]);
-    assert_eq!(
-        ro.db
-            .scalar(
-                "SELECT value FROM schema_meta WHERE key='schema_version'",
-                &[]
-            )
-            .unwrap(),
-        Cell::Text("5".into())
-    );
-}
-
 /// Regression: backfill under a pinned clock older than the 30-day retention window must
 /// respect that clock instead of expiring every row against real system time.
 #[test]
@@ -741,7 +656,7 @@ fn backfill_at_respects_caller_clock_and_does_not_expire_past_items() {
     assert_eq!(count(&reopened, "embedding"), 1);
 }
 
-/// Regression (FAT-13 real EmbeddingGemma calibration): on a clustered corpus (dominant
+/// Regression: on a clustered corpus (dominant
 /// topic cluster + a few off-topic notes), out-of-cluster no-answer queries must not
 /// trigger spurious matches via `-mean` alignment under centroid subtraction.
 #[test]

@@ -16,7 +16,7 @@ pub(crate) use ingest::Item;
 pub use ingest::{Ingested, Issue, Line, Reject, looks_secret};
 pub use lens::Window;
 pub use moments::{Moment, group_moments, group_moments_with_images};
-pub use status::{Continuity, Gap, Health, Source, State, upgrade_line};
+pub use status::{Continuity, Gap, Health, Source, State};
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -57,8 +57,7 @@ const INGEST: &str = "secret_detected text_too_large unknown_field invalid_json 
 /// Exit 2: carry on without fatfish, do not retry. The journal's own
 /// refusals (`journal::exit_code`) are all here, so none reads as `internal`.
 const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_invalid \
-    wrong_key journal_schema_version_blocked journal_migration_failed rekey_failed \
-    journal_pre_upgrade_copy_not_removed journal_upgrade_needs_space \
+    wrong_key journal_schema_version_blocked \
     sqlcipher_build_not_verified workspace_mismatch internal journal_missing \
     journal_snapshot_unavailable journal_gap_feeder_unknown";
 /// Exit 3 and 64.
@@ -226,15 +225,13 @@ pub enum Selector {
     All,
 }
 
-/// `fatfish forget --dry-run`: how many items and coverage gaps match, the
-/// items' first and last capture times, and whether the forget would delete
-/// the pre-upgrade copy.
+/// `fatfish forget --dry-run`: how many items and coverage gaps match, and the
+/// items' first and last capture times.
 pub struct Preview {
     pub count: u64,
     pub gaps: u64,
     pub first_at: Option<String>,
     pub last_at: Option<String>,
-    pub pre_upgrade_copy: bool,
 }
 
 /// `fatfish context` options. Out-of-range budgets are `budget_invalid`.
@@ -273,10 +270,6 @@ pub struct Version {
 pub struct Forgot {
     pub items: u64,
     pub gaps: u64,
-    /// A pre-upgrade copy was there when this engine took the writer lock (or at its last
-    /// forget) and is gone now: its open's expiry or this forget deleted it, never another
-    /// writer, which can't run while this engine holds the lock.
-    pub copy_deleted: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -402,8 +395,8 @@ impl Engine {
     /// One result per stdin line, in order. Over 500 lines or 8 MiB, nothing
     /// is stored (`batch_too_large`). The lines commit in one transaction and no
     /// result is returned before it does. A line that fails to store rolls back
-    /// alone (BRA-221): the others still commit, and that line is
-    /// `Status::Rejected` with `write_failed` (BRA-251). If SQLite rolls the
+    /// alone: the others still commit, and that line is
+    /// `Status::Rejected` with `write_failed`. If SQLite rolls the
     /// whole batch back by itself, nothing is acked and the call returns
     /// `internal`.
     pub fn ingest(&mut self, input: &[u8]) -> Result<Vec<Status>, Error> {
@@ -432,7 +425,7 @@ impl Engine {
                 Ok(hold) => hold,
                 Err(error) => {
                     // Admit is a consent read. Once a batch is open, a later admit
-                    // failure must not drop neighbours' statuses (BRA-251 P2).
+                    // failure must not drop neighbours' statuses.
                     if !self.journal.batch_open() {
                         failed.get_or_insert(error);
                         break;
@@ -460,13 +453,13 @@ impl Engine {
                 Ok(status) => statuses.push(status),
                 Err(error) => {
                     // SQLite rolled the whole batch back by itself: write nothing
-                    // more, nothing is acked, and the COMMIT below fails (BRA-221).
+                    // more, nothing is acked, and the COMMIT below fails.
                     if !self.journal.batch_open() {
                         failed.get_or_insert(error);
                         break;
                     }
-                    // Savepoint rolled back alone: report this line, keep going
-                    // (BRA-251). The others still commit.
+                    // Savepoint rolled back alone: report this line, keep going.
+                    // The others still commit.
                     ingest_diag(line_no, &error);
                     statuses.push(Status::Rejected(Reject::from("write_failed")));
                 }
@@ -635,7 +628,7 @@ impl Engine {
             .map_err(Error::from)
     }
 
-    /// Runs Carbon's rolling image ring eviction utility $U(i)$ against `cap_bytes`.
+    /// Runs the rolling image ring eviction utility $U(i)$ against `cap_bytes`.
     pub fn evict_image_ring(&mut self, cap_bytes: u64) -> Result<Vec<String>, Error> {
         self.journal
             .evict_image_ring(cap_bytes)
@@ -892,24 +885,16 @@ impl Engine {
         self.admit(feeder)
     }
 
-    /// Returns how many items and coverage gaps were forgotten, and whether this engine deleted
-    /// the pre-upgrade copy. A forget that matches anything first deletes the copy; if it
-    /// can't, nothing is forgotten.
+    /// Returns how many items and coverage gaps were forgotten.
     pub fn forget(&mut self, selector: &Selector) -> Result<Forgot, Error> {
         // Nothing is in flight between calls: each line commits before the next.
         let (items, gaps) = self.journal.forget_counted(&scope(selector), || Ok(()))?;
-        let copy_deleted = self.journal.pre_upgrade_copy_dropped();
         cleanup_forgotten_onboard_views(&self.journal, selector);
-        Ok(Forgot {
-            items,
-            gaps,
-            copy_deleted,
-        })
+        Ok(Forgot { items, gaps })
     }
 
-    /// What `forget` would delete, read without opening the engine: no upgrade, expiry,
-    /// checkpoint or maintenance, so the journal stays byte for byte as it was (BRA-199). A
-    /// store that still needs an upgrade is read at its stored format.
+    /// What `forget` would delete, read without opening the engine: no expiry,
+    /// checkpoint or maintenance, so the journal stays byte for byte as it was.
     pub fn preview_forget(
         paths: &Paths,
         clock: Rc<dyn WallClock>,
@@ -932,36 +917,28 @@ impl Engine {
             gaps,
             first_at: first.as_deref().and_then(second),
             last_at: last.as_deref().and_then(second),
-            pre_upgrade_copy: snapshot.forget_drops_copy(count, gaps)?,
         })
     }
 
     /// Which build is running. Fails closed when the SQLCipher self-check does.
     pub fn version() -> Result<Version, Error> {
-        let report = StorageProbe::inspect_linked()?;
-        if report["storage_test_eligible"] != true {
+        let info = StorageProbe::inspect_linked()?;
+        if !info.eligible {
             return Err(Error::of("sqlcipher_build_not_verified"));
         }
-        let field = |name: &str| {
-            report[name]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| Error::of("internal"))
-        };
         Ok(Version {
             version: env!("CARGO_PKG_VERSION"),
             git_sha: option_env!("FATFISH_GIT_SHA").unwrap_or("unknown"),
             journal_format: journal::journal_format(),
-            cipher_version: field("cipher_version")?,
-            sqlite_source_id: field("sqlite_source_id")?,
-            crypto_provider: field("crypto_provider")?,
+            cipher_version: info.cipher_version,
+            sqlite_source_id: info.sqlite_source_id,
+            crypto_provider: info.crypto_provider,
             self_check: "ok",
         })
     }
 }
 
-/// The read commands (BRA-187), over the writer's journal (`Engine`) or a read-only one
-/// (`Reader`).
+/// The read commands, over the writer's journal (`Engine`) or a read-only one (`Reader`).
 pub trait Reads {
     fn journal(&self) -> &Journal;
 
@@ -1079,7 +1056,7 @@ pub trait Reads {
             .collect()
     }
 
-    /// A markdown brief for a task (BRA-185 v1.2): items matching any term,
+    /// A markdown brief for a task: items matching any term,
     /// best bm25 first (ties newest first, then by id), or with no terms the
     /// newest since `brief.since`, packed to `brief.budget` x 4 bytes.
     fn context(&self, terms: &str, brief: &Brief) -> Result<String, Error> {
@@ -1259,7 +1236,7 @@ enum KeyPublish {
     LostRace,
 }
 
-/// Writes the key so it appears whole or not at all (FAT-1). The bytes go to a
+/// Writes the key so it appears whole or not at all. The bytes go to a
 /// temp file made `O_EXCL` 0600 (never a chmod after; umask can only narrow it) in
 /// the key's folder and are fsynced; `link(2)` then publishes it under the real name,
 /// failing if anything is already there, so a crash never leaves a short key and an
@@ -1299,7 +1276,7 @@ fn write_key(path: &Path, key: &[u8; 32]) -> Result<KeyPublish, Error> {
     Ok(KeyPublish::Published)
 }
 
-/// Removes key temp files whose creating pid is gone (FAT-1 follow-up). Best
+/// Removes key temp files whose creating pid is gone. Best
 /// effort: a failure or an unprovable temp never fails the caller. A temp counts
 /// as ours only when its name is `.agents.key.<pid>.<nonce>`, it is a regular
 /// file (never a symlink) owned by the euid with no group/other bits and at most
@@ -1409,7 +1386,7 @@ fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
 }
 
 /// The key's folder, symlinks followed (a dotfile manager may link `~/.config`), must
-/// be ours and closed to group and others, as OpenSSH wants of its key folder (FAT-1).
+/// be ours and closed to group and others, as OpenSSH wants of its key folder.
 /// Nothing is chmodded: `key_permissions_too_open`, and the CLI names the folder and fix.
 fn key_dir_private(paths: &Paths) -> Result<(), Error> {
     let dir = paths.key.parent().ok_or_else(|| Error::of("key_invalid"))?;
@@ -1455,8 +1432,8 @@ fn exclude_from_backup(key: &Path) {
 #[cfg(not(target_os = "macos"))]
 fn exclude_from_backup(_key: &Path) {}
 
-/// `init` on a setup that exists (BRA-187): WAL recovery under the writer lock and nothing
-/// else (no upgrade, expiry, source registration or unpause), then the read-only checks an
+/// `init` on a setup that exists: WAL recovery under the writer lock and nothing
+/// else (no expiry, source registration or unpause), then the read-only checks an
 /// open makes (key, format, workspace).
 fn already_initialized(
     paths: &Paths,
@@ -1732,27 +1709,25 @@ fn cleanup_forgotten_onboard_views(journal: &Journal, selector: &Selector) {
         return;
     };
     let mut live_sessions = std::collections::BTreeSet::new();
-    if crate::onboard::compact::has_onboard_tables(journal.db()).unwrap_or(false) {
-        let mut cursor = String::new();
-        loop {
-            let Ok(rows) = journal.db().query(
-                "SELECT session_id FROM sessions WHERE session_id>?1 ORDER BY session_id ASC LIMIT 500",
-                &[crate::storage::Param::Text(&cursor)],
-            ) else {
-                break;
-            };
-            if rows.is_empty() {
-                break;
+    let mut cursor = String::new();
+    loop {
+        let Ok(rows) = journal.db().query(
+            "SELECT session_id FROM sessions WHERE session_id>?1 ORDER BY session_id ASC LIMIT 500",
+            &[crate::storage::Param::Text(&cursor)],
+        ) else {
+            break;
+        };
+        if rows.is_empty() {
+            break;
+        }
+        for r in &rows {
+            if let Some(crate::storage::Cell::Text(s)) = r.first() {
+                cursor = s.clone();
+                live_sessions.insert(s.clone());
             }
-            for r in &rows {
-                if let Some(crate::storage::Cell::Text(s)) = r.first() {
-                    cursor = s.clone();
-                    live_sessions.insert(s.clone());
-                }
-            }
-            if rows.len() < 500 {
-                break;
-            }
+        }
+        if rows.len() < 500 {
+            break;
         }
     }
     for entry in entries.flatten() {

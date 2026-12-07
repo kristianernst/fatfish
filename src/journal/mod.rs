@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -58,7 +58,6 @@ pub(crate) const SYNTHETIC_BOOT: &str = "00000000-0000-4000-8000-000000000003";
 
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
-const PRE_UPGRADE_COPY_DAYS: i64 = 7;
 /// How long text and its observation stay: from the capture time, `expires_at_utc`.
 pub const TEXT_RETENTION_DAYS: i64 = 30;
 /// How long image payloads stay: from the capture time, `expires_at_utc`.
@@ -91,12 +90,6 @@ fn wal_ceiling() -> u64 {
 }
 
 const SCHEMA: &str = include_str!("schema.sql");
-const EXTENSION: &str = include_str!("maintenance.sql");
-const MIGRATE_3: &str = include_str!("migrate_3.sql");
-const MIGRATE_4: &str = include_str!("migrate_4.sql");
-const MIGRATE_5: &str = include_str!("migrate_5.sql");
-const MIGRATE_6: &str = include_str!("migrate_6.sql");
-const MIGRATE_6_SWAP: &str = include_str!("migrate_6_swap.sql");
 pub(crate) type Live<'a> = &'a dyn Fn(&SourceId) -> Result<(), GapReason>;
 
 pub struct Journal {
@@ -113,9 +106,6 @@ pub struct Journal {
     maintenance_failed: bool,
     write_failed: u64,
     clock: Option<Box<dyn WallClock>>,
-    /// Whether a pre-upgrade copy was there when this handle took the writer lock, then at its
-    /// last `pre_upgrade_copy_dropped`.
-    copy_seen: bool,
     /// Inside `begin_batch`..`commit_batch`: items commit as savepoints.
     batch: bool,
     /// Last SQLite/journal cause for a per-item storage failure (content-free).
@@ -213,21 +203,17 @@ impl Journal {
         let lock = WriterLock::take(&directory, create)?;
         #[cfg(test)]
         tests::inherit_writer_lock(&lock.0);
-        // Under the lock, before this open's upgrade or expiry can drop it: no other writer can
-        // delete the copy from here on, so a copy gone later went by this handle's hand.
-        let copy_seen = fs::symlink_metadata(directory.join("journal.pre-upgrade.db")).is_ok();
         if !create {
             refuse_plaintext_journal(&path)?;
         }
         let now = clock
             .as_ref()
             .map_or_else(now_utc, |c| wall_utc(c.wall_ns()));
-        let mut db = cipher.open(&path, key, false)?;
+        let db = cipher.open(&path, key, false)?;
         let owner_principal_id = if create {
             let owner = random_id()?;
             transaction(&db, || {
                 execute_script(&db, SCHEMA)?;
-                execute_script(&db, EXTENSION)?;
                 db.execute(
                     "INSERT INTO schema_meta VALUES('owner_principal_id', ?1)",
                     &[Param::Text(&owner)],
@@ -235,8 +221,6 @@ impl Journal {
             })?;
             owner
         } else {
-            // Only format 2 upgrades, after it proves to be a journal. Never
-            // reinterpret a contract-only, newer or interrupted database.
             let version = db.scalar(
                 "SELECT value FROM schema_meta WHERE key='schema_version'",
                 &[],
@@ -248,15 +232,13 @@ impl Journal {
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
                 &[],
             )?;
-            let owner = match db.scalar(
+            match db.scalar(
                 "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
                 &[],
             )? {
                 Cell::Text(value) if (8..=128).contains(&value.len()) => value,
                 _ => return Err("journal_schema_version_blocked".into()),
-            };
-            db = upgrade_store(cipher, &path, key, db, &version, &now)?;
-            owner
+            }
         };
         verify_control_state(&db)?;
         let mut journal = Self::assemble(
@@ -268,7 +250,6 @@ impl Journal {
             clock,
             views_dir,
         );
-        journal.copy_seen = copy_seen;
         if journal.expire(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
             // deletion available even when storage cannot complete maintenance.
@@ -277,14 +258,13 @@ impl Journal {
         Ok(journal)
     }
 
-    /// For the read commands (BRA-187): the store as `forget --dry-run` reads it, under a shared
-    /// lock on `writer.lock` and through a read-only connection, so nothing is registered, resumed,
-    /// checkpointed, recovered or upgraded; an older format is read at its stored format. Rows
-    /// due to expire still go first (privacy before a byte-identical store): expiry alone tries a
-    /// brief exclusive upgrade (skipped if another reader holds the shared lock), with its
-    /// copy-drop rule, then downgrades back to shared; if expiry cannot run the reads leave due
-    /// rows out themselves. WAL frames without their index are refused
-    /// (`journal_snapshot_unavailable`); `recover` (`fatfish init`) fixes that.
+    /// For the read commands: the store as `forget --dry-run` reads it, under a shared lock on
+    /// `writer.lock` and through a read-only connection, so nothing is registered, checkpointed,
+    /// or recovered. Rows due to expire still go first (privacy before a byte-identical store):
+    /// expiry alone tries a brief exclusive upgrade (skipped if another reader holds the shared
+    /// lock), then downgrades back to shared; if expiry cannot run the reads leave due rows out
+    /// themselves. WAL frames without their index are refused (`journal_snapshot_unavailable`);
+    /// `recover` (`fatfish init`) fixes that.
     pub fn open_read(
         directory: &Path,
         key: &[u8],
@@ -316,9 +296,9 @@ impl Journal {
             if _lock.try_exclusive() {
                 // Re-verify store invariants under LOCK_EX before opening a writer connection.
                 drop(open_verified_snapshot(&cipher, &path, key)?);
-                let _ = cipher.open(&path, key, false).and_then(|writer| {
-                    read::expire_due(&writer, &directory, views_dir.as_deref(), &now)
-                });
+                let _ = cipher
+                    .open(&path, key, false)
+                    .and_then(|writer| read::expire_due(&writer, views_dir.as_deref(), &now));
             }
             // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
             // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
@@ -364,7 +344,6 @@ impl Journal {
             maintenance_failed: false,
             write_failed: 0,
             clock,
-            copy_seen: false,
             batch: false,
             last_storage_error: None,
             #[cfg(test)]
@@ -527,31 +506,17 @@ impl Journal {
     /// One coverage gap at the journal clock: the feeder failed, so nothing was stored.
     pub(crate) fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<(), String> {
         let now = canonical(&self.now())?;
-        // TODO(FAT-26): Format 5's `coverage_gaps.feeder` CHECK only permits `'git'` and `'note'`
-        // (plus NULL). Store NULL for other feeders (such as `window`) until Format 6 relaxes it.
-        let stored = match feeder {
-            Feeder::Git | Feeder::Note => Some(feeder.id()),
-            _ => None,
-        };
         let id = random_id()?;
-        let insert = || match stored {
-            Some(feeder) => self.db.execute(
+        let insert = || {
+            self.db.execute(
                 "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,'adapter_unavailable','all',?4)",
                 &[
                     Param::Text(&id),
                     Param::Text(SYNTHETIC_DEVICE),
                     Param::Text(&now),
-                    Param::Text(feeder),
+                    Param::Text(feeder.id()),
                 ],
-            ),
-            None => self.db.execute(
-                "INSERT INTO coverage_gaps VALUES(?1,?2,?3,?3,'adapter_unavailable','all',NULL)",
-                &[
-                    Param::Text(&id),
-                    Param::Text(SYNTHETIC_DEVICE),
-                    Param::Text(&now),
-                ],
-            ),
+            )
         };
         // The engine only writes gaps inside a batch; this keeps a direct call outside one
         // atomic on its own rather than leaving the INSERT in autocommit.
@@ -640,15 +605,6 @@ impl Journal {
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 &[Param::Text(json)],
             )
-        })
-    }
-
-    /// Test hook: drop the consent row so status can see an old journal.
-    #[cfg(test)]
-    pub(crate) fn clear_source_consent(&mut self) -> Result<(), String> {
-        transaction(&self.db, || {
-            self.db
-                .execute("DELETE FROM schema_meta WHERE key='source_consent'", &[])
         })
     }
 
@@ -911,7 +867,7 @@ fn kill_test_process() -> ! {
 #[cfg(test)]
 thread_local! {
     /// When set, `format_read_only` pretends `open_snapshot` failed with this reason so tests
-    /// can pin fail-closed behaviour on non-`journal_snapshot_unavailable` errors (BRA-206).
+    /// can pin fail-closed behaviour on non-`journal_snapshot_unavailable` errors.
     static SNAPSHOT_PROBE_ERROR: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }
@@ -927,7 +883,7 @@ enum CommitError {
     Revoked(GapReason),
     /// Structural failure with no SQLite/journal string (validation, missing fields).
     Storage,
-    /// A journal/SQLite string cause; kept for ingest diagnostics (BRA-251 P3).
+    /// A journal/SQLite string cause; kept for ingest diagnostics.
     StorageCause(String),
 }
 impl From<String> for CommitError {
@@ -979,33 +935,18 @@ fn transaction<T>(db: &Connection, body: impl FnOnce() -> Result<T, String>) -> 
     }
 }
 
-type Step = fn(&Connection) -> Result<(), String>;
-/// Ordered schema steps: (stored format, step to the next format). Together with
-/// CURRENT_FORMAT this is the only list of formats a build opens.
-const SCHEMA_STEPS: &[(&str, Step)] = &[
-    ("2", migrate_3),
-    ("3", migrate_4),
-    ("4", migrate_5),
-    ("5", migrate_6),
-];
 const CURRENT_FORMAT: &str = "6";
 
 fn supported_format(version: &Cell) -> bool {
-    let at = |format: &str| *version == Cell::Text(format.into());
-    at(CURRENT_FORMAT) || SCHEMA_STEPS.iter().any(|(from, _)| at(from))
+    *version == Cell::Text(CURRENT_FORMAT.into())
 }
 
-/// Exit code for the journal refusals the CLI allowlists (BRA-186), so neither
+/// Exit code for the journal refusals the CLI allowlists, so neither
 /// ever reports as `internal`.
 pub fn exit_code(code: &str) -> Option<i32> {
     matches!(
         code,
-        "journal_schema_version_blocked"
-            | "journal_migration_failed"
-            | "journal_upgrade_needs_space"
-            | "rekey_failed"
-            | "journal_pre_upgrade_copy_not_removed"
-            | "journal_snapshot_unavailable"
+        "journal_schema_version_blocked" | "journal_snapshot_unavailable"
     )
     .then_some(2)
 }
@@ -1016,7 +957,7 @@ pub fn journal_format() -> u32 {
 }
 
 /// The TTY line for `journal_schema_version_blocked` when the stored format is
-/// newer than this build; the CLI (BRA-186) prints JSON when piped.
+/// newer than this build; the CLI prints JSON when piped.
 pub fn newer_format_line(stored: &str) -> Option<String> {
     let (Ok(n), Ok(current)) = (stored.parse::<u32>(), CURRENT_FORMAT.parse::<u32>()) else {
         return None;
@@ -1025,8 +966,7 @@ pub fn newer_format_line(stored: &str) -> Option<String> {
         .then(|| format!("Journal format {n} is newer than this build. Upgrade fatfish"))
 }
 
-/// The stored format, read without upgrading the store. It takes a shared
-/// lock first, so the read can never busy-fail another process's upgrade.
+/// The stored format, read without modifying the store. Takes a shared lock first.
 pub fn stored_format(directory: &Path, key: &[u8]) -> Result<String, String> {
     let _lock = WriterLock::take_shared(directory)?;
     stored_format_with(&VerifiedCipher::linked()?, directory, key)
@@ -1066,10 +1006,8 @@ fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<
     )
 }
 
-/// A read-only view for `forget --dry-run` (BRA-199). It takes a shared lock on `writer.lock`
-/// and opens the store query_only, so it never upgrades, expires, checkpoints or repairs anything.
-/// It reads the store at its stored format and key form: the forget predicates use only
-/// `observations` and `observation_expiry` columns that every format this build opens has.
+/// A read-only view for `forget --dry-run`. It takes a shared lock on `writer.lock`
+/// and opens the store query_only, so it never expires, checkpoints, or repairs anything.
 pub struct Snapshot {
     db: Connection,
     directory: PathBuf,
@@ -1109,7 +1047,7 @@ impl Snapshot {
 }
 
 /// Opens a verified read-only snapshot under a held `writer.lock`: checks presence, non-plaintext
-/// header, and supported schema format before returning the connection.
+/// header, and Format 6 schema version before returning the connection.
 fn open_verified_snapshot(
     cipher: &VerifiedCipher,
     path: &Path,
@@ -1127,15 +1065,14 @@ fn open_verified_snapshot(
     Ok(db)
 }
 
-/// `fatfish init` on a journal that exists (BRA-187): under the writer lock, WAL frames a
-/// killed writer left behind are recovered by a writer's open (which rebuilds a missing index)
-/// and checkpointed by its close. Nothing else is written: no upgrade, expiry, checkpoint of
-/// maintenance, source or control change. With no frames nothing is opened for writing.
-/// Format is checked read-only first: a newer store is refused before any recovery or
-/// checkpoint, so `journal.db`, `-wal` and `-shm` stay byte-identical, unless the newer format
-/// is only in WAL frames with no `-shm`: then the WAL is merged and `-wal`/`-shm` removed
-/// before the refusal. Nothing is lost, but the files change (contracts/journal-handoff.md).
-/// Returns whether there were frames to recover.
+/// `fatfish init` on a journal that exists: under the writer lock, WAL frames a killed writer
+/// left behind are recovered by a writer's open (which rebuilds a missing index) and checkpointed
+/// by its close. Nothing else is written: no expiry, maintenance, source, or control change.
+/// With no frames nothing is opened for writing. Format is checked read-only first: a newer
+/// store is refused before any recovery or checkpoint, so `journal.db`, `-wal` and `-shm` stay
+/// byte-identical, unless the newer format is only in WAL frames with no `-shm`: then the WAL
+/// is merged and `-wal`/`-shm` removed before the refusal. Returns whether there were frames to
+/// recover.
 pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
     let cipher = VerifiedCipher::linked()?;
     if key.len() != 32 || !directory.is_absolute() {
@@ -1165,387 +1102,6 @@ pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
         }
     }
     Ok(frames)
-}
-
-/// The one store-upgrade entry point, run under the writer lock only after the
-/// store proves to be a journal: key format first, then the schema steps.
-fn upgrade_store(
-    cipher: &VerifiedCipher,
-    path: &Path,
-    key: &[u8],
-    mut db: Connection,
-    version: &Cell,
-    now: &str,
-) -> Result<Connection, String> {
-    let marker = path.with_extension("upgrade-pending");
-    let from = SCHEMA_STEPS
-        .iter()
-        .position(|(from, _)| *version == Cell::Text((*from).into()));
-    let mut finishing = upgrading(path.parent().unwrap_or(path));
-    if db.legacy_key() || from.is_some() {
-        finishing = true;
-        // Expired rows never reach the copy: expire the old store first, in its own transaction
-        // (secure_delete scrubs the freed pages), and the checkpoint below truncates the WAL.
-        // If that fails nothing is copied or marked, and the rollback leaves the store as it was.
-        let at = canonical(now)?;
-        let (records, gaps) = read::expired(&db, &at).map_err(|_| "journal_migration_failed")?;
-        // An older copy predates this expiry. Until the rekey commits the store is still the
-        // original, so the copy goes first (durably, failing closed) and the fresh one below is
-        // as good a restore point. After it, the older copy may be the only one the previous
-        // build opens, so as at the current format only an expiry that deletes rows (records or
-        // gaps) drops it.
-        if db.legacy_key() || records || gaps {
-            drop_pre_upgrade_copy(path.parent().unwrap_or(path), None)?;
-        }
-        if records || gaps {
-            read::delete_expired(&db, &at).map_err(|_| "journal_migration_failed")?;
-        }
-        // Fold the WAL in and close first: the copy is then complete, and its
-        // descriptor cannot drop SQLite's POSIX locks on the live file.
-        if !checkpoint(&db)? {
-            return Err("journal_migration_failed".into());
-        }
-        drop(db);
-        keep_pre_upgrade_copy(path)?;
-        // From here the store may differ from its copy, which must then stay.
-        create_durably(&marker, None).map_err(|_| "journal_migration_failed")?;
-        #[cfg(test)]
-        tests::rekey::crash_point("copied");
-        db = cipher.open(path, key, false)?;
-    }
-    let db = upgrade_key(cipher, path, key, db)?;
-    for (_, step) in &SCHEMA_STEPS[from.unwrap_or(SCHEMA_STEPS.len())..] {
-        step(&db)?;
-    }
-    // The store is at the current format now, so nothing below is a failed migration: if
-    // finishing fails, the marker stays (keeping the copy) and the next open retries it.
-    if finishing {
-        // Reclaim freed pages from any table rebuild (e.g., 5 -> 6, including reopen after
-        // a crash at after_commit) so the migrated file shrinks on disk.
-        let _ = reclaim_freelist(&db);
-        // The copy's 7 days count from here, when the upgrade is complete.
-        if restamp(&path.with_extension("pre-upgrade.db"), now).is_err() {
-            return Ok(db);
-        }
-    }
-    // Unlinked and synced, or a power loss can bring the marker back and the next open would
-    // restamp the copy again, keeping it up to another window. An unlink or sync that fails
-    // leaves that to the next open.
-    #[cfg(test)]
-    let marker = tests::rekey::unlink_target(&marker);
-    let directory = path.parent().unwrap_or(path);
-    #[cfg(test)]
-    let directory = &tests::rekey::sync_target(directory);
-    if fs::remove_file(&marker).is_ok() && File::open(directory).and_then(|d| d.sync_all()).is_ok()
-    {
-        #[cfg(test)]
-        tests::rekey::marker_synced();
-    }
-    Ok(db)
-}
-
-fn restamp(copy: &Path, now: &str) -> std::io::Result<()> {
-    #[cfg(test)]
-    tests::rekey::restamp_fault()?;
-    let now = OffsetDateTime::parse(now, &Rfc3339).map_err(std::io::Error::other)?;
-    let file = match OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(copy)
-    {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        file => file?,
-    };
-    file.set_modified(now.into())?;
-    file.sync_all()?;
-    File::open(copy.parent().unwrap_or(copy))?.sync_all()
-}
-
-/// Passphrase form to raw-key form. The pending marker makes a crash after the
-/// commit re-run verification on the next open.
-fn upgrade_key(
-    cipher: &VerifiedCipher,
-    path: &Path,
-    key: &[u8],
-    mut db: Connection,
-) -> Result<Connection, String> {
-    let pending = path.with_extension("rekey-pending");
-    if db.legacy_key() {
-        create_durably(&pending, None).map_err(|_| "rekey_failed")?;
-        #[cfg(test)]
-        tests::rekey::crash_point("rekey");
-        // One write transaction: a crash leaves either form, never a mix.
-        db.rekey(key, true)?;
-        drop(db);
-        #[cfg(test)]
-        tests::rekey::crash_point("rekeyed");
-        db = cipher.open(path, key, false)?;
-        if db.legacy_key() {
-            return Err("rekey_failed".into());
-        }
-    }
-    // cipher_integrity_check reads the main file, so it runs after the checkpoint.
-    if fs::symlink_metadata(&pending).is_ok() {
-        if !checkpoint(&db)?
-            || db.query("PRAGMA quick_check", &[])? != [vec![Cell::Text("ok".into())]]
-            || !db.query("PRAGMA cipher_integrity_check", &[])?.is_empty()
-        {
-            return Err("rekey_failed".into());
-        }
-        #[cfg(test)]
-        tests::rekey::crash_point("verified");
-        fs::remove_file(&pending).map_err(|_| "rekey_failed")?;
-    }
-    Ok(db)
-}
-
-fn checkpoint(db: &Connection) -> Result<bool, String> {
-    let rows = db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
-    Ok(rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0)))
-}
-
-/// The restore point for every store upgrade: written under the writer lock
-/// and verified byte-identical (journal-handoff.md). A copy still here is one
-/// `upgrade_store` kept for a store already rekeyed, and it stays.
-fn keep_pre_upgrade_copy(path: &Path) -> Result<(), String> {
-    let copy = path.with_extension("pre-upgrade.db");
-    let directory = path.parent().unwrap_or(path);
-    // A crash mid-copy leaves a `.partial`; the space check must not count it.
-    let partial = path.with_extension("pre-upgrade.db.partial");
-    remove_durably(directory, [partial.clone()])?;
-    if fs::symlink_metadata(&copy).is_ok() {
-        return Ok(());
-    }
-    let failed = |error: std::io::Error| match error.kind() {
-        std::io::ErrorKind::StorageFull => "journal_upgrade_needs_space",
-        _ => "journal_migration_failed",
-    };
-    let free = free_bytes(directory).map_err(|_| "journal_migration_failed")?;
-    #[cfg(test)]
-    let free = tests::rekey::simulated_free(free, directory);
-    if free < FREE_RESERVE.saturating_add(fs::metadata(path).map_err(failed)?.len()) {
-        return Err("journal_upgrade_needs_space".into());
-    }
-    let written = create_durably(&partial, Some(path)).and_then(|()| {
-        #[cfg(test)]
-        tests::rekey::crash_point("partial");
-        #[cfg(test)]
-        tests::rekey::copy_fault()?;
-        if same_bytes(path, &partial)? {
-            Ok(())
-        } else {
-            Err(std::io::ErrorKind::InvalidData.into())
-        }
-    });
-    if let Err(error) = written {
-        let _ = fs::remove_file(&partial);
-        return Err(failed(error).into());
-    }
-    fs::rename(&partial, &copy)
-        .and_then(|()| File::open(directory)?.sync_all())
-        .map_err(|error| failed(error).into())
-}
-
-fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
-    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
-    if a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
-    }
-    let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
-    loop {
-        let n = a.read(&mut x)?;
-        if n == 0 {
-            return Ok(true);
-        }
-        b.read_exact(&mut y[..n])?;
-        if x[..n] != y[..n] {
-            return Ok(false);
-        }
-    }
-}
-
-/// Dropped `PRE_UPGRADE_COPY_DAYS` after it was written (mtime), or by any forget; a leftover
-/// `.partial` always goes. Mid-upgrade the copy may be the only restore point, so
-/// it never expires then.
-fn drop_pre_upgrade_copy(directory: &Path, now: Option<&str>) -> Result<(), String> {
-    let copy = directory.join("journal.pre-upgrade.db");
-    let partial = directory.join("journal.pre-upgrade.db.partial");
-    let doomed = match now {
-        Some(now) if upgrading(directory) || !copy_expired(&copy, now)? => vec![partial],
-        _ => vec![partial, copy],
-    };
-    remove_durably(directory, doomed)
-}
-
-fn copy_expired(copy: &Path, now: &str) -> Result<bool, String> {
-    match fs::symlink_metadata(copy).and_then(|m| m.modified()) {
-        Ok(written) => {
-            Ok(expiry(&format_utc(written.into()), PRE_UPGRADE_COPY_DAYS)? <= canonical(now)?)
-        }
-        Err(_) => Ok(false),
-    }
-}
-
-/// An upgrade started and has not finished verifying.
-fn upgrading(directory: &Path) -> bool {
-    upgrade_marker(directory).is_some()
-}
-
-/// The marker an upgrade or rekey left in `directory`, if any.
-fn upgrade_marker(directory: &Path) -> Option<PathBuf> {
-    ["journal.upgrade-pending", "journal.rekey-pending"]
-        .iter()
-        .map(|marker| directory.join(marker))
-        .find(|marker| fs::symlink_metadata(marker).is_ok())
-}
-
-/// The unlinks count only once the directory is synced.
-fn remove_durably(
-    directory: &Path,
-    files: impl IntoIterator<Item = PathBuf>,
-) -> Result<(), String> {
-    let mut removed = false;
-    for file in files {
-        match fs::remove_file(file) {
-            Ok(()) => removed = true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("journal_pre_upgrade_copy_not_removed".into()),
-        }
-    }
-    if removed {
-        #[cfg(test)]
-        let directory = &tests::rekey::sync_target(directory);
-        File::open(directory)
-            .and_then(|d| d.sync_all())
-            .map_err(|_| "journal_pre_upgrade_copy_not_removed")?;
-    }
-    Ok(())
-}
-
-/// A 0600 file, durable with its directory entry before any upgrade step.
-fn create_durably(to: &Path, from: Option<&Path>) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(to)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    if let Some(from) = from {
-        std::io::copy(&mut File::open(from)?, &mut file)?;
-    }
-    file.sync_all()?;
-    File::open(to.parent().unwrap_or(to))?.sync_all()
-}
-
-/// Rebuilding `sources` needs foreign keys off; it is a no-op inside a transaction.
-fn migrate_3(db: &Connection) -> Result<(), String> {
-    migrate_step(db, MIGRATE_3)
-}
-
-/// Format 3 -> 4. Same transaction boundary as `migrate_3`: a failure rolls back to format 3.
-fn migrate_4(db: &Connection) -> Result<(), String> {
-    migrate_step(db, MIGRATE_4)
-}
-
-/// Format 4 -> 5. Same transaction boundary: a failure rolls back to format 4.
-fn migrate_5(db: &Connection) -> Result<(), String> {
-    migrate_step(db, MIGRATE_5)
-}
-
-/// One schema step. `foreign_keys` OFF/ON sits outside the transaction because
-/// SQLite ignores that pragma inside a txn (it is a no-op until commit/rollback).
-/// That is not a durability window: the setting is per-connection, every open
-/// sets `foreign_keys=ON`, and a SIGKILL ends the process so no later work runs
-/// on this handle with FKs off (BRA-190).
-fn migrate_step(db: &Connection, sql: &str) -> Result<(), String> {
-    migrate_with(db, || {
-        #[cfg(test)]
-        if let Ok(after) = std::env::var("FATFISH_MIGRATE_AFTER") {
-            let n: usize = after
-                .parse()
-                .map_err(|_| "journal_migration_failed".to_owned())?;
-            return migrate_script_killable(db, sql, n);
-        }
-        execute_script(db, sql).map_err(|_| "journal_migration_failed".to_owned())
-    })
-}
-
-/// Format 5 -> 6: compacted envelopes, denormalized `feeder`/`expires_at_utc`,
-/// `image/webp` + `dhash` on `payloads`, expanded `coverage_gaps.feeder`, `WITHOUT ROWID`
-/// symmetric `int8` embeddings, and `sessions`/`session_links`. Same transaction boundary
-/// (failures roll back to format 5), followed by `PRAGMA incremental_vacuum` + checkpoint
-/// so freed pages from the rebuild are reclaimed immediately.
-fn migrate_6(db: &Connection) -> Result<(), String> {
-    migrate_with(db, || {
-        execute_script(db, MIGRATE_6).map_err(|_| "journal_migration_failed".to_owned())?;
-        compact::copy_compacted(db).map_err(|_| "journal_migration_failed".to_owned())?;
-        #[cfg(test)]
-        tests::rekey::crash_point("mid_copy");
-        hybrid::migrate_embeddings_to_i8(db).map_err(|_| "journal_migration_failed".to_owned())?;
-        #[cfg(test)]
-        tests::rekey::crash_point("mid_embed");
-        execute_script(db, MIGRATE_6_SWAP).map_err(|_| "journal_migration_failed".to_owned())
-    })
-}
-
-fn reclaim_freelist(db: &Connection) -> Result<(), String> {
-    if db.scalar("PRAGMA freelist_count", &[])? != Cell::Integer(0) {
-        db.execute("PRAGMA incremental_vacuum", &[])?;
-        let _ = checkpoint(db)?;
-    }
-    Ok(())
-}
-
-fn migrate_with(db: &Connection, body: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    db.execute("PRAGMA foreign_keys=OFF", &[])?;
-    #[cfg(test)]
-    tests::rekey::crash_point("fk_off");
-    let migrated = transaction(db, || {
-        #[cfg(test)]
-        tests::rekey::crash_point("before_script");
-        body()?;
-        if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
-            Ok(())
-        } else {
-            Err("journal_migration_failed".into())
-        }
-    });
-    #[cfg(test)]
-    tests::rekey::crash_point("after_commit");
-    db.execute("PRAGMA foreign_keys=ON", &[])?;
-    if db.scalar("PRAGMA foreign_keys", &[])? != Cell::Integer(1) {
-        return Err("journal_migration_failed".into());
-    }
-    migrated
-}
-
-/// Test-only: run the step statement-by-statement and SIGKILL after statement `n`
-/// (1-based) when `FATFISH_REKEY_CRASH=mid_rebuild`. Release builds never compile this.
-#[cfg(test)]
-fn migrate_script_killable(db: &Connection, sql: &str, n: usize) -> Result<(), String> {
-    let sql = sql
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let stmts: Vec<_> = sql
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    for (i, statement) in stmts.iter().enumerate() {
-        db.execute(statement, &[])?;
-        if i + 1 == n {
-            tests::rekey::crash_point("mid_rebuild");
-        }
-    }
-    if db.query("PRAGMA foreign_key_check", &[])?.is_empty() {
-        Ok(())
-    } else {
-        Err("journal_migration_failed".into())
-    }
 }
 
 fn execute_script(db: &Connection, sql: &str) -> Result<(), String> {

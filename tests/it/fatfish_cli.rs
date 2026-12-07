@@ -1,27 +1,24 @@
-//! The `fatfish` binary end to end: Ive's BRA-188 v1.6 reject goldens, the
-//! acceptance smoke test, and CLI copy through v1.14, on a pipe and on a terminal.
+//! The `fatfish` binary end to end: reject goldens, acceptance smoke test,
+//! and CLI copy on a pipe and on a terminal.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::common::{Run, TempHome, cloexec, run_command as run};
 use serde_json::Value;
 
 const LEFTOVERS: &str = "Leftover disk blocks stay encrypted and are unreadable\n\
     without your key. Backups made before this still contain\n\
     them, encrypted.\n";
 
-struct Home(PathBuf);
+struct Home(TempHome);
 
 impl Home {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("fatfish-cli-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(fs::canonicalize(dir).unwrap())
+        Self(TempHome::new(&format!("cli-{name}")))
     }
 
     /// `fatfish --home <home>/h ARGS`, with HOME at the temp dir.
@@ -32,7 +29,7 @@ impl Home {
     }
 
     fn raw(&self, args: &[&str], stdin: &str, tty: bool) -> Run {
-        let home = self.0.join("h");
+        let home = self.0.home();
         let mut command = self.command();
         command.arg("--home").arg(&home).args(args);
         run(command, stdin, tty)
@@ -71,39 +68,7 @@ impl Home {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fatfish"));
-        command.current_dir(&self.0).env("HOME", &self.0);
-        command.env_remove("FATFISH_HOME");
-        command
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME");
-        command
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-#[derive(Debug)]
-struct Run {
-    code: i32,
-    out: String,
-    err: String,
-}
-
-impl Run {
-    fn lines(&self) -> Vec<&str> {
-        self.out.lines().collect()
-    }
-
-    fn json(&self) -> Vec<Value> {
-        self.out
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        self.0.command()
     }
 }
 
@@ -113,71 +78,6 @@ fn cli_source(feeder: &str) -> Option<&'static str> {
         "note" => Some("notes"),
         "window" => Some("window"),
         _ => None,
-    }
-}
-
-/// On a terminal, stdout is a pseudo-terminal; stderr is always a pipe.
-fn run(mut command: Command, stdin: &str, tty: bool) -> Run {
-    command.stdin(Stdio::piped()).stderr(Stdio::piped());
-    let mut terminal = None;
-    if tty {
-        let (mut m, mut s) = (0, 0);
-        let null = std::ptr::null_mut();
-        // SAFETY: openpty writes two new descriptors into `m` and `s`; the
-        // name, termios and winsize pointers may be null.
-        let opened = unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) };
-        assert_eq!(opened, 0);
-        cloexec(m);
-        cloexec(s);
-        // SAFETY: both descriptors were just opened and are owned only here.
-        let (mut m, s) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
-        command.stdout(s.try_clone().unwrap());
-        // macOS drops unread terminal output when the last slave closes, so the
-        // master is read while the child runs and the slave stays open here
-        // until a NUL written after the child's exit marks the end.
-        let reader = std::thread::spawn(move || {
-            let (mut out, mut chunk) = (Vec::new(), [0u8; 4096]);
-            while out.last() != Some(&0) {
-                let n = m.read(&mut chunk).unwrap();
-                assert_ne!(n, 0, "the terminal closed before the end mark");
-                out.extend_from_slice(&chunk[..n]);
-            }
-            out.pop();
-            out
-        });
-        terminal = Some((s, reader));
-    } else {
-        command.stdout(Stdio::piped());
-    }
-    let mut child = command.spawn().unwrap();
-    drop(command);
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let mut err = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut err)
-        .unwrap();
-    let code = child.wait().unwrap().code().unwrap();
-    let mut out = Vec::new();
-    match (terminal, child.stdout.take()) {
-        (Some((mut s, reader)), _) => {
-            s.write_all(b"\0").unwrap();
-            out = reader.join().unwrap();
-        }
-        (None, Some(mut pipe)) => drop(pipe.read_to_end(&mut out).unwrap()),
-        (None, None) => unreachable!(),
-    }
-    Run {
-        code,
-        out: String::from_utf8(out).unwrap().replace('\r', ""),
-        err,
     }
 }
 
@@ -195,7 +95,7 @@ fn a_terminal_keeps_what_the_child_wrote_before_exiting() {
 fn fixture(name: &str) -> String {
     fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/bra188")
+            .join("tests/fixtures/golden")
             .join(name),
     )
     .unwrap()
@@ -376,7 +276,7 @@ fn search_with_zero_hits_exits_1() {
     assert!(brief.out.contains("Nothing"), "{brief:?}");
 }
 
-/// BRA-221: a refused line mid-batch drops only itself, with the same output and exit.
+/// A refused line mid-batch drops only itself, with the same output and exit.
 #[test]
 fn a_refused_line_mid_batch_drops_only_itself() {
     let home = Home::new("midbatch");
@@ -476,7 +376,7 @@ fn notes_from_flags_name_the_field() {
     );
 }
 
-/// BRA-242: the final copy for a refused git `captured`, word for word after the line
+/// The copy for a refused git `captured`, word for word after the line
 /// number; piped or with --json each is `field_invalid`. On a note, `captured` is an unknown
 /// field. The good line is stored either way, and ingest exits 1.
 #[test]
@@ -542,7 +442,7 @@ fn captured_rejects_say_why() {
     assert_eq!(stored[0]["ref"], "a4");
 }
 
-/// BRA-242: ingest --help says what `captured` is, and its first paragraph keeps to 55
+/// ingest --help says what `captured` is, and its first paragraph keeps to 55
 /// characters a line.
 #[test]
 fn ingest_help_names_captured() {
@@ -581,7 +481,7 @@ fn usage_lines_exit_64() {
             "Unknown command: note. See fatfish --help",
         ),
         (&["pause"], "Unknown command: pause. See fatfish --help"),
-        // Flags on an unknown command, or on served, must not invent a help page.
+        // Flags on an unknown command must not invent a help page.
         (
             &["pause", "--text", "x"],
             "Unknown command: pause. See fatfish --help",
@@ -592,7 +492,7 @@ fn usage_lines_exit_64() {
         ),
         (
             &["served", "--limit", "1"],
-            "served is not available in this version. See fatfish --help",
+            "Unknown command: served. See fatfish --help",
         ),
         (
             &["context"],
@@ -937,7 +837,7 @@ fn a_too_open_key_wins_over_a_symlinked_journal() {
     );
 }
 
-/// `forget --dry-run` says what would go and deletes nothing, the copy included.
+/// `forget --dry-run` says what would go and deletes nothing.
 #[test]
 fn forget_dry_run_deletes_nothing() {
     let home = Home::new("dry");
@@ -946,8 +846,6 @@ fn forget_dry_run_deletes_nothing() {
         let note = ["ingest", "--feeder", "note", "--text", text];
         assert_eq!(home.run(&note, "", false).code, 0);
     }
-    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
-    fs::write(&copy, b"copy bytes").unwrap();
     let ats: Vec<String> = home
         .run(&["recent"], "", false)
         .json()
@@ -969,7 +867,7 @@ fn forget_dry_run_deletes_nothing() {
     assert_eq!(
         all.out,
         format!(
-            "{{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":2,\"would_forget_gaps\":0,\"first_at\":{:?},\"last_at\":{:?},\"pre_upgrade_copy\":true}}\n",
+            "{{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":2,\"would_forget_gaps\":0,\"first_at\":{:?},\"last_at\":{:?}}}\n",
             ats[1], ats[0]
         )
     );
@@ -984,40 +882,30 @@ fn forget_dry_run_deletes_nothing() {
         day.len() <= 6 && !day.contains(" to ") && !day.ends_with('.'),
         "{tty:?}"
     );
-    assert_eq!(
-        lines[1..],
-        [
-            "Would also delete the pre-upgrade copy",
-            "Dry run, nothing was forgotten"
-        ]
-    );
+    assert_eq!(lines[1..], ["Dry run, nothing was forgotten"]);
     let none = home.run(&["forget", "--feeder", "git", "--dry-run"], "", true);
     assert_eq!(
         none.out,
         "Would forget 0 items\nDry run, nothing was forgotten\n"
     );
-    // The copy exists, but a forget that matches nothing keeps it.
     let id = home.run(&["forget", "--id", "nope", "--dry-run", "--json"], "", true);
     assert!(
         id.out.contains(
-            "\"would_forget\":0,\"would_forget_gaps\":0,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":false"
+            "\"would_forget\":0,\"would_forget_gaps\":0,\"first_at\":null,\"last_at\":null"
         ),
         "{id:?}"
     );
-    // The dry runs wrote nothing: not the store, its WAL state or the copy.
+    // The dry runs wrote nothing: not the store or its WAL state.
     assert_eq!(journal(&home), before);
     assert_eq!(home.run(&["recent"], "", false).lines().len(), 2);
-    assert_eq!(fs::read(&copy).unwrap(), b"copy bytes");
-    // The real forget matches, so the copy goes, and it says so (George's #147 gate, P3).
     assert_eq!(
         home.run(&["forget", "--feeder", "note"], "", true).out,
-        format!("Forgot 2 items.\nAlso deleted the pre-upgrade copy.\n{LEFTOVERS}")
+        format!("Forgot 2 items.\n{LEFTOVERS}")
     );
-    assert!(!copy.exists());
 }
 
-/// `--all` over coverage gaps alone: the dry run counts them, names the copy only when one
-/// exists, and the real forget reports the gaps it deleted (George's #147 parity).
+/// `--all` over coverage gaps alone: the dry run counts them and the real forget reports
+/// the gaps it deleted.
 #[test]
 fn forget_dry_run_counts_coverage_gaps() {
     let home = Home::new("gaps-dry");
@@ -1034,33 +922,18 @@ fn forget_dry_run_counts_coverage_gaps() {
     assert_eq!(dry.code, 0);
     assert_eq!(
         dry.out,
-        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":false}\n"
+        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null}\n"
     );
     let tty = home.run(&["forget", "--all", "--dry-run"], "", true);
     assert_eq!(
         tty.out,
         "Would forget 0 items\nWould also forget 1 coverage gap\nDry run, nothing was forgotten\n"
     );
-    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
-    fs::write(&copy, b"copy").unwrap();
-    let with_copy = home.run(&["forget", "--all", "--dry-run"], "", false);
-    assert_eq!(
-        with_copy.out,
-        "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":1,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":true}\n"
-    );
-    let tty_copy = home.run(&["forget", "--all", "--dry-run"], "", true);
-    assert_eq!(
-        tty_copy.out,
-        "Would forget 0 items\nWould also forget 1 coverage gap\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
-    );
-    // Dry runs wrote nothing: the copy and the gap stay.
-    assert_eq!(fs::read(&copy).unwrap(), b"copy");
     let real = home.run(&["forget", "--all", "--yes"], "", false);
     assert_eq!(
         real.out,
         "{\"v\":1,\"ok\":true,\"forgotten\":0,\"forgotten_gaps\":1}\n"
     );
-    assert!(!copy.exists());
     assert_eq!(
         home.run(&["forget", "--all", "--yes"], "", true).out,
         "Nothing matched, nothing forgotten.\n"
@@ -1070,8 +943,8 @@ fn forget_dry_run_counts_coverage_gaps() {
 /// A store and its WAL, not its index, copied while a writer holds them, as a writer killed
 /// after its index was removed leaves them.
 fn wal_without_index(name: &str) -> Home {
-    use fatfish_spikes::clock::MonotonicClock;
-    use fatfish_spikes::engine::{Engine, Paths};
+    use fatfish::clock::MonotonicClock;
+    use fatfish::engine::{Engine, Paths};
     use std::os::unix::fs::DirBuilderExt;
     let live = Home::new(&format!("{name}-live"));
     assert_eq!(live.run(&["init"], "", false).code, 0);
@@ -1080,10 +953,7 @@ fn wal_without_index(name: &str) -> Home {
     let mut engine =
         Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
     engine
-        .set_source(
-            fatfish_spikes::ids::Feeder::Note,
-            fatfish_spikes::engine::Ask::Enable,
-        )
+        .set_source(fatfish::ids::Feeder::Note, fatfish::engine::Ask::Enable)
         .unwrap();
     let note = br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#;
     engine.ingest(note).unwrap();
@@ -1103,7 +973,7 @@ fn wal_without_index(name: &str) -> Home {
     home
 }
 
-/// BRA-187, CLI copy v1.9: WAL frames with no -shm can't be read without writing an index, so
+/// WAL frames with no -shm can't be read without writing an index, so
 /// the four read commands and the dry run refuse by name (exit 2, retryable) and write
 /// nothing. `fatfish init` recovers the WAL and says so; then they read, and a second init
 /// recovers nothing.
@@ -1112,7 +982,7 @@ fn reads_refuse_a_wal_without_its_index_until_init() {
     let home = wal_without_index("wal");
     let agents = home.0.join("h/agents");
     let before = files(&agents);
-    // BRA-188 goldens: the same refusal for every read and the dry run.
+    // The same refusal for every read and the dry run.
     let (refused, line) = (
         fixture("status-journal-snapshot-unavailable.json"),
         fixture("status-journal-snapshot-unavailable.txt"),
@@ -1647,7 +1517,7 @@ fn init_on_an_intact_journal_changes_nothing() {
     assert_eq!(files(&agents), before);
 }
 
-/// BRA-188's status error goldens, piped and on a terminal, and status-empty, whose text has
+/// Status error goldens, piped and on a terminal, and status-empty, whose text has
 /// no times (its JSON is compared without generated_at).
 #[test]
 fn status_goldens() {
@@ -1836,66 +1706,6 @@ fn context_prints_markdown() {
     );
 }
 
-/// A forget that can't delete the pre-upgrade copy forgets nothing, and is retryable.
-#[test]
-fn forget_says_retry_when_the_copy_stays() {
-    let home = Home::new("copy");
-    assert_eq!(home.run(&["init"], "", false).code, 0);
-    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
-    assert_eq!(home.run(&note, "", false).code, 0);
-    // A directory in the copy's place cannot be unlinked as a file.
-    let copy = home.0.join("h/agents/journal.pre-upgrade.db");
-    fs::create_dir(&copy).unwrap();
-    let forget = ["forget", "--all", "--yes"];
-    let piped = home.run(&forget, "", false);
-    assert_eq!(
-        (piped.code, piped.out.as_str()),
-        (
-            2,
-            "{\"v\":1,\"ok\":false,\"code\":\"journal_pre_upgrade_copy_not_removed\",\"retryable\":true}\n"
-        )
-    );
-    let tty = home.run(&forget, "", true);
-    assert_eq!(
-        (tty.code, tty.out.as_str(), tty.err.as_str()),
-        (
-            2,
-            "",
-            "Couldn't delete the pre-upgrade copy; nothing forgotten. Retry\n"
-        )
-    );
-    assert_eq!(home.run(&["recent"], "", false).lines().len(), 1);
-    fs::remove_dir(&copy).unwrap();
-    assert_eq!(
-        home.run(&forget, "", true).out,
-        format!("Forgot 1 item.\n{LEFTOVERS}")
-    );
-}
-
-/// The journal reports canonical paths, so under a symlinked HOME the stuck marker is still
-/// shown from `~` (George's P2 on #149).
-#[test]
-fn a_stuck_marker_reads_from_a_symlinked_home() {
-    let home = Home::new("linked-home");
-    let link = home.0.join("link");
-    std::os::unix::fs::symlink(&home.0, &link).unwrap();
-    let fatfish = |arg: &str, tty: bool| {
-        let mut command = home.command();
-        command.env("HOME", &link).arg(arg);
-        run(command, "", tty)
-    };
-    assert_eq!(fatfish("init", false).code, 0);
-    let agents = home.0.join(".local/share/fatfish/agents");
-    File::create(agents.join("journal.upgrade-pending")).unwrap();
-    let status = fatfish("status", true);
-    assert!(
-        status.out.contains(
-            "\n  ~/.local/share/fatfish/agents/journal.upgrade-pending is left from an unfinished upgrade."
-        ),
-        "{status:?}"
-    );
-}
-
 /// `--home`, then `FATFISH_HOME`, then the XDG config and data homes.
 #[test]
 fn paths_follow_home_then_fatfish_home_then_xdg() {
@@ -1953,13 +1763,13 @@ fn files(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
-/// BRA-187: search, recent, context and status never write the journal. With nothing due,
-/// the store, its -wal and -shm (missing or not) and the copy stay byte for byte, whether the
+/// search, recent, context and status never write the journal. With nothing due,
+/// the store, its -wal and -shm (missing or not) stay byte for byte, whether the
 /// last writer closed cleanly or left its WAL and index behind.
 #[test]
 fn reads_change_nothing_when_nothing_is_due() {
-    use fatfish_spikes::clock::MonotonicClock;
-    use fatfish_spikes::engine::{Engine, Paths};
+    use fatfish::clock::MonotonicClock;
+    use fatfish::engine::{Engine, Paths};
     use std::os::unix::fs::DirBuilderExt;
     let closed = Home::new("reads-closed");
     assert_eq!(closed.run(&["init"], "", false).code, 0);
@@ -1970,10 +1780,7 @@ fn reads_change_nothing_when_nothing_is_due() {
     let mut engine =
         Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
     engine
-        .set_source(
-            fatfish_spikes::ids::Feeder::Git,
-            fatfish_spikes::engine::Ask::Enable,
-        )
+        .set_source(fatfish::ids::Feeder::Git, fatfish::engine::Ask::Enable)
         .unwrap();
     let git = br#"{"v":1,"feeder":"git","text":"Fix the sleep","ref":"75567e8","locator":"site"}"#;
     engine.ingest(git).unwrap();
@@ -1998,7 +1805,6 @@ fn reads_change_nothing_when_nothing_is_due() {
     assert!(fs::metadata(agents.join("journal.db-wal")).unwrap().len() > 0);
     for home in [&closed, &open] {
         let agents = home.0.join("h/agents");
-        fs::write(agents.join("journal.pre-upgrade.db"), b"copy bytes").unwrap();
         let before = files(&agents);
         for args in [
             &["search", "sleep"][..],
@@ -2016,7 +1822,7 @@ fn reads_change_nothing_when_nothing_is_due() {
 
 impl Home {
     /// A byte-for-byte copy of this home's key and journal in a new home, so a dry run and a
-    /// real forget can run on identical journals. The copy's mtime is set by the caller.
+    /// real forget can run on identical journals.
     fn twin(&self, name: &str) -> Home {
         use std::os::unix::fs::DirBuilderExt;
         let twin = Home::new(name);
@@ -2036,28 +1842,10 @@ impl Home {
         }
         twin
     }
-
-    fn copy(&self) -> PathBuf {
-        self.0.join("h/agents/journal.pre-upgrade.db")
-    }
-
-    /// A pre-upgrade copy written `days` ago.
-    fn plant_copy(&self, days: u64) {
-        let copy = self.copy();
-        fs::write(&copy, b"copy bytes").unwrap();
-        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
-        File::options()
-            .write(true)
-            .open(&copy)
-            .unwrap()
-            .set_modified(at)
-            .unwrap();
-    }
 }
 
-/// George's #147 gate, P2: the dry run and the real forget agree on identical journals for
-/// `--id`, `--feeder note` and a selector that matches nothing, not only `--all`: the same
-/// counts, and the copy line exactly when the real forget deletes the copy.
+/// The dry run and the real forget agree on identical journals for
+/// `--id`, `--feeder note` and a selector that matches nothing, not only `--all`.
 #[test]
 fn forget_dry_run_and_forget_agree_on_identical_journals() {
     let base = Home::new("parity");
@@ -2078,7 +1866,6 @@ fn forget_dry_run_and_forget_agree_on_identical_journals() {
         (&["--id", "nope"], 0),
     ];
     for (n, (selector, items)) in cases.into_iter().enumerate() {
-        base.plant_copy(0);
         let (dry, real) = (
             base.twin(&format!("parity-dry-{n}")),
             base.twin(&format!("parity-real-{n}")),
@@ -2101,14 +1888,10 @@ fn forget_dry_run_and_forget_agree_on_identical_journals() {
             preview["would_forget_gaps"], forgot["forgotten_gaps"],
             "{selector:?}"
         );
-        // A fresh copy goes only with a match.
-        assert_eq!(preview["pre_upgrade_copy"], items > 0, "{selector:?}");
-        assert_eq!(real.copy().exists(), items == 0, "{selector:?}");
         let left = real.run(&["recent"], "", false).json().len() as u64;
         assert_eq!(left, 3 - items, "{selector:?}");
     }
     // The terminal lines say the same on both sides.
-    base.plant_copy(0);
     let (dry, real) = (base.twin("parity-dry-tty"), base.twin("parity-real-tty"));
     let preview = dry.run(&["forget", "--feeder", "note", "--dry-run"], "", true);
     let lines = preview.lines();
@@ -2116,127 +1899,19 @@ fn forget_dry_run_and_forget_agree_on_identical_journals() {
         lines[0].starts_with("Would forget 2 items, captured "),
         "{preview:?}"
     );
-    assert_eq!(
-        lines[1..],
-        [
-            "Would also delete the pre-upgrade copy",
-            "Dry run, nothing was forgotten"
-        ]
-    );
+    assert_eq!(lines[1..], ["Dry run, nothing was forgotten"]);
     assert_eq!(
         real.run(&["forget", "--feeder", "note"], "", true).out,
-        format!("Forgot 2 items.\nAlso deleted the pre-upgrade copy.\n{LEFTOVERS}")
+        format!("Forgot 2 items.\n{LEFTOVERS}")
     );
     let nothing = base.twin("parity-nothing-tty");
     assert_eq!(
         nothing.run(&["forget", "--id", "nope"], "", true).out,
         "Nothing matched, nothing forgotten.\n"
     );
-    assert!(nothing.copy().exists());
 }
 
-/// George's #149 gate: "Also deleted the pre-upgrade copy." is judged under the writer lock. A
-/// forget that starts while another writer holds the lock, and sees the copy, then waits while
-/// that writer deletes it (a forget that matched), deleted nothing itself and says only that.
-#[test]
-fn a_copy_another_writer_deleted_is_not_claimed() {
-    use fatfish_spikes::clock::MonotonicClock;
-    use fatfish_spikes::engine::{Engine, Paths, Selector};
-    use std::time::Duration;
-    let home = Home::new("copy-race");
-    assert_eq!(home.run(&["init"], "", false).code, 0);
-    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
-    assert_eq!(home.run(&note, "", false).code, 0);
-    home.plant_copy(0);
-    let paths = Paths::under(&home.0.join("h")).unwrap();
-    let clock = std::rc::Rc::new(MonotonicClock::default());
-    let mut other = Engine::open(&paths, clock, Duration::ZERO).unwrap();
-    let mut command = home.command();
-    command
-        .arg("--home")
-        .arg(home.0.join("h"))
-        .args(["forget", "--all", "--yes", "--wait", "30"]);
-    let waiting = std::thread::spawn(move || run(command, "", true));
-    // A sleep, not a signal: the waiting forget is the real binary in another process, and
-    // while it waits it retries a non-blocking flock with backoff, closing the lock file in
-    // between, so it leaves nothing to observe (no flock waiter in /proc/locks, no held fd,
-    // no output). A deterministic signal would need a test hook in the shipped binary. The
-    // sleep only gives the B12 break time to look at the copy before the lock; this code
-    // passes however late the forget starts.
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(
-        !waiting.is_finished(),
-        "the forget did not wait for the lock"
-    );
-    let forgot = other.forget(&Selector::All).unwrap();
-    assert_eq!((forgot.items, forgot.copy_deleted), (1, true));
-    drop(other);
-    let run = waiting.join().unwrap();
-    assert_eq!(
-        (run.code, run.out.as_str()),
-        (0, "Nothing matched, nothing forgotten.\n"),
-        "{run:?}"
-    );
-    assert!(!home.copy().exists());
-}
-
-/// George's #147 gate, P2 and P3: a copy past its own window with nothing matched. The dry
-/// run predicts the open's expiry deletes it, and the real forget says it did, in the same
-/// words in the past tense (CLI copy v1.11), then the leftovers note, since the copy's disk
-/// blocks are left over too (George, 2026-10-08). The CLI golden for the copy-only run.
-#[test]
-fn a_due_copy_goes_and_both_forgets_say_so() {
-    let base = Home::new("due-copy");
-    assert_eq!(base.run(&["init"], "", false).code, 0);
-    let note = ["ingest", "--feeder", "note", "--text", "Swapped the sleep"];
-    assert_eq!(base.run(&note, "", false).code, 0);
-    let (dry, tty, piped) = (
-        base.twin("due-dry"),
-        base.twin("due-tty"),
-        base.twin("due-piped"),
-    );
-    for home in [&dry, &tty, &piped] {
-        home.plant_copy(9);
-    }
-    let before = files(&dry.0.join("h/agents"));
-    let preview = dry.run(&["forget", "--id", "nope", "--dry-run"], "", false);
-    assert_eq!(
-        (preview.code, preview.out.as_str()),
-        (
-            0,
-            "{\"v\":1,\"ok\":true,\"dry_run\":true,\"would_forget\":0,\"would_forget_gaps\":0,\"first_at\":null,\"last_at\":null,\"pre_upgrade_copy\":true}\n"
-        )
-    );
-    assert_eq!(
-        dry.run(&["forget", "--id", "nope", "--dry-run"], "", true)
-            .out,
-        "Would forget 0 items\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
-    );
-    assert_eq!(files(&dry.0.join("h/agents")), before);
-    let real = tty.run(&["forget", "--id", "nope"], "", true);
-    assert_eq!(
-        (real.code, real.out.as_str()),
-        (
-            0,
-            format!("Nothing matched, nothing forgotten.\nAlso deleted the pre-upgrade copy.\n{LEFTOVERS}")
-                .as_str()
-        )
-    );
-    assert!(!tty.copy().exists());
-    let real = piped.run(&["forget", "--id", "nope"], "", false);
-    assert_eq!(
-        real.out,
-        "{\"v\":1,\"ok\":true,\"forgotten\":0,\"forgotten_gaps\":0}\n"
-    );
-    assert!(!piped.copy().exists());
-    assert_eq!(tty.run(&["recent"], "", false).json().len(), 1);
-    // forget --help says so too (CLI copy v1.14 (BRA-248)).
-    let help = tty.run(&["forget", "--help"], "", true).out;
-    assert!(help.contains("A\nforget that matches anything, or runs when the rollback\ncopy has expired, also deletes journal.pre-upgrade.db,"), "{help}");
-    assert!(help.contains("  --dry-run    Show how many items and coverage gaps\n               would go, their first and last capture\n               dates, and whether the pre-upgrade copy\n               would be deleted; delete nothing\n"), "{help}");
-}
-
-/// CLI copy v1.14 (BRA-248): every help screen, including the top help an
+/// Every help screen, including the top help an
 /// error prints, stays within 55 characters and has no trailing whitespace.
 /// The command list is the Commands block of `fatfish --help`, the same list
 /// `help::command` serves.
@@ -2284,64 +1959,38 @@ fn help_lines_are_at_most_55() {
     width("top-on-error", &bare.err);
 }
 
-/// CLI copy v1.12 (BRA-186 comment 710b2f1a), the real forget's terminal goldens: match
-/// without the copy, match plus the copy, the copy alone (nothing matched, the expired copy
-/// deleted) and nothing deleted. The leftovers note follows exactly the runs that deleted
-/// something; a dry run never gets it.
+/// Real forget terminal goldens: match and nothing deleted.
+/// The leftovers note follows runs that deleted something; a dry run never gets it.
 #[test]
-fn forget_tty_goldens_v1_12() {
+fn forget_tty_goldens() {
     const NOTE: &str = "Leftover disk blocks stay encrypted and are unreadable\n\
 without your key. Backups made before this still contain\n\
 them, encrypted.\n";
-    let base = Home::new("v112");
+    let base = Home::new("tty-goldens");
     assert_eq!(base.run(&["init"], "", false).code, 0);
     for text in ["Swapped the sleep", "Checked the clock"] {
         let note = ["ingest", "--feeder", "note", "--text", text];
         assert_eq!(base.run(&note, "", false).code, 0);
     }
-    let golden = |name: &str, copy_days: Option<u64>, args: &[&str], want: String| {
-        let home = base.twin(&format!("v112-{name}"));
-        if let Some(days) = copy_days {
-            home.plant_copy(days);
-        }
+    let golden = |name: &str, args: &[&str], want: String| {
+        let home = base.twin(&format!("tty-{name}"));
         let run = home.run(args, "", true);
         assert_eq!((run.code, run.out), (0, want), "{name}");
-        home
     };
     golden(
         "match",
-        None,
         &["forget", "--feeder", "note"],
         format!("Forgot 2 items.\n{NOTE}"),
     );
-    let both = golden(
-        "match-copy",
-        Some(0),
-        &["forget", "--feeder", "note"],
-        format!("Forgot 2 items.\nAlso deleted the pre-upgrade copy.\n{NOTE}"),
-    );
-    assert!(!both.copy().exists());
-    let copy_only = golden(
-        "copy-only",
-        Some(9),
-        &["forget", "--id", "nope"],
-        format!("Nothing matched, nothing forgotten.\nAlso deleted the pre-upgrade copy.\n{NOTE}"),
-    );
-    assert!(!copy_only.copy().exists());
-    assert_eq!(copy_only.run(&["recent"], "", false).json().len(), 2);
-    let nothing = golden(
+    golden(
         "nothing",
-        Some(0),
         &["forget", "--id", "nope"],
         "Nothing matched, nothing forgotten.\n".to_owned(),
     );
-    assert!(nothing.copy().exists());
     golden(
-        "dry-copy-only",
-        Some(9),
+        "dry-nothing",
         &["forget", "--id", "nope", "--dry-run"],
-        "Would forget 0 items\nWould also delete the pre-upgrade copy\nDry run, nothing was forgotten\n"
-            .to_owned(),
+        "Would forget 0 items\nDry run, nothing was forgotten\n".to_owned(),
     );
 }
 
@@ -2669,17 +2318,6 @@ fn stopped_tty() -> (File, File) {
     unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
 }
 
-/// `openpty` leaves the new descriptors inheritable. A parallel test's child
-/// can hold one open across the spawn window and stop a write from failing.
-fn cloexec(fd: i32) {
-    // SAFETY: `fd` is a descriptor this test just opened and still owns.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    assert!(flags >= 0);
-    // SAFETY: `fd` is still open; F_SETFD changes only its descriptor flags.
-    let set = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-    assert_eq!(set, 0);
-}
-
 /// The read end is closed before the child is spawned, so the first write is EPIPE.
 /// `std::io::pipe` sets CLOEXEC on both ends.
 fn closed_pipe() -> File {
@@ -2690,10 +2328,10 @@ fn closed_pipe() -> File {
 
 const SOURCE_USAGE: &str = "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts|codex|cursor\n";
 
-/// George's BRA-277 rulings: the source command, Off with its hint, omitted
+/// Source consent: the source command, Off with its hint, omitted
 /// sources, and paused/off leaving status and context at exit 0.
 #[test]
-fn source_consent_matches_georges_rulings() {
+fn source_consent_command_and_status() {
     let home = Home::new("consent");
     for args in [
         &["source"][..],
@@ -2970,7 +2608,7 @@ fn feed_shell_and_transcripts_store_once_after_consent() {
     assert!(status.out.contains("Agent transcripts"), "{status:?}");
 }
 
-/// FAT-1 fresh device: a new HOME with default XDG paths gets a 0600 key in a 0700
+/// Fresh device: a new HOME with default XDG paths gets a 0600 key in a 0700
 /// folder, and a note goes in and comes back out after the process ends.
 #[test]
 fn fresh_home_gets_a_private_key_and_round_trips() {
@@ -3022,7 +2660,7 @@ fn fresh_home_gets_a_private_key_and_round_trips() {
     assert_eq!(status.code, 0, "{status:?}");
 }
 
-/// FAT-1: a key folder open to group or others is refused on every command, as OpenSSH does,
+/// A key folder open to group or others is refused on every command, as OpenSSH does,
 /// naming the folder and the chmod. Nothing is chmodded for you.
 #[test]
 fn an_open_key_folder_is_refused_with_its_fix() {
@@ -3063,7 +2701,7 @@ fn an_open_key_folder_is_refused_with_its_fix() {
     assert_eq!(home.run(&["status"], "", false).code, 0);
 }
 
-/// FAT-1: a 0644, 0640 or 0604 key is refused on every command, not only init, with the
+/// A 0644, 0640 or 0604 key is refused on every command, not only init, with the
 /// path and the chmod; the mode is left as it was.
 #[test]
 fn a_readable_key_file_is_refused_with_its_fix() {
@@ -3103,7 +2741,7 @@ fn a_readable_key_file_is_refused_with_its_fix() {
     );
 }
 
-/// FAT-1: `init` into a folder that already exists open to others writes no key.
+/// `init` into a folder that already exists open to others writes no key.
 #[test]
 fn init_into_an_open_folder_writes_nothing() {
     use std::os::unix::fs::PermissionsExt;
@@ -3488,7 +3126,7 @@ fn feed_cursor_off_does_not_read_projects() {
     );
 }
 
-/// FAT-30: `fatfish recent --moments` clusters synthetic observations into calm day-grouped
+/// `fatfish recent --moments` clusters synthetic observations into calm day-grouped
 /// moments (TTY human text and `{ "schema_version": 1, "moments": [...] }` JSON), leaving
 /// existing `fatfish recent` and `fatfish recent --json` unchanged.
 #[test]
@@ -3658,12 +3296,12 @@ fn recent_moments_human_and_json_contract() {
     }
 }
 
-/// FAT-25 #1: 16 parallel reader processes with `--wait 0` complete with 0 busy errors,
+/// 16 parallel reader processes with `--wait 0` complete with 0 busy errors,
 /// both on a checkpointed journal and on one with a live WAL + `-shm`.
 #[test]
 fn sixteen_concurrent_readers_never_busy() {
-    use fatfish_spikes::clock::MonotonicClock;
-    use fatfish_spikes::engine::{Engine, Paths};
+    use fatfish::clock::MonotonicClock;
+    use fatfish::engine::{Engine, Paths};
     use std::os::unix::fs::DirBuilderExt;
 
     let closed = Home::new("concurrent-closed");
@@ -3705,7 +3343,7 @@ fn sixteen_concurrent_readers_never_busy() {
 
     let bin = env!("CARGO_BIN_EXE_fatfish");
     for home in [&closed, &live_wal] {
-        let dir = home.0.clone();
+        let dir = home.0.root().to_path_buf();
         let handles: Vec<_> = (0..16)
             .map(|i| {
                 let dir = dir.clone();
@@ -3738,7 +3376,7 @@ fn sixteen_concurrent_readers_never_busy() {
     }
 }
 
-/// FAT-25 #5: `fatfish show` supports repeated `--id ID` flags, returning one JSON line per
+/// `fatfish show` supports repeated `--id ID` flags, returning one JSON line per
 /// found item in caller order while preserving single-id output.
 #[test]
 fn show_supports_repeated_ids() {
@@ -3779,7 +3417,7 @@ fn show_supports_repeated_ids() {
     );
 }
 
-/// FAT-25 #5: `fatfish rpc` serves JSONL requests over stdio pipes and drops locks between
+/// `fatfish rpc` serves JSONL requests over stdio pipes and drops locks between
 /// requests so external CLI commands never hit `journal_writer_already_open`.
 #[test]
 fn rpc_serves_jsonl_over_stdio_and_never_holds_lock() {

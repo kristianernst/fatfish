@@ -192,7 +192,6 @@ impl Journal {
         compact::insert(
             &self.db,
             "observations",
-            None,
             &columns,
             &serialized,
             &obs_expires,
@@ -235,10 +234,6 @@ impl Journal {
                 ],
             )?;
         }
-        self.db.execute(
-            "INSERT INTO observation_expiry VALUES(?1,?2)",
-            &[Param::Text(&observation), Param::Text(&obs_expires)],
-        )?;
         if let Some(meta) = &submission.appshot_meta {
             let pinned = i64::from(meta.pinned);
             match &meta.tiled_dhash {

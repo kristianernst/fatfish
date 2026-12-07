@@ -8,7 +8,7 @@ pub mod storage;
 
 #[cfg(test)]
 mod tests {
-    /// `[profile.dev] debug = "line-tables-only"` (BRA-213) must still resolve
+    /// `[profile.dev] debug = "line-tables-only"` must still resolve
     /// backtrace frames in this crate to file:line. With `debug = 0` this fails.
     #[test]
     fn backtrace_keeps_file_and_line() {

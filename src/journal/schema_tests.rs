@@ -52,66 +52,14 @@ fn frozen_examples_validate_and_derive_the_submit_shape() {
 }
 
 #[test]
-fn derivation_removes_exactly_the_frozen_writer_properties_and_requirements() {
-    let original: Value = serde_json::from_str(OBSERVATION).unwrap();
-    let mut derived = original.clone();
-    remove_writer_fields(&mut derived);
-    let mut expected = original;
-    let root = expected.as_object_mut().unwrap();
-    for field in ["observation_id", "device_sequence"] {
-        root["properties"].as_object_mut().unwrap().remove(field);
-        root["required"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|v| v != field);
-    }
-    let authorization = root["properties"]["authorization"].as_object_mut().unwrap();
-    authorization["properties"]
-        .as_object_mut()
-        .unwrap()
-        .remove("class");
-    authorization["required"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|v| v != "class");
-    for shape in root["properties"]["representations"]["items"]["oneOf"]
-        .as_array_mut()
-        .unwrap()
-    {
-        for field in ["representation_id", "payload_id"] {
-            shape["properties"].as_object_mut().unwrap().remove(field);
-            shape["required"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|v| v != field);
-        }
-    }
-    assert_eq!(derived, expected);
-}
-
-#[test]
-fn derivation_handles_defs_references_and_all_of() {
-    let source = json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object", "additionalProperties": false,
-        "properties": {"payload_id": {"type": "string"}, "body": {"$ref": "#/$defs/body"}},
-        "required": ["payload_id", "body"],
-        "$defs": {"body": {
-            "type": "object", "additionalProperties": false,
-            "properties": {"observation_id": {"type": "string"}, "kept": {"const": "yes"}},
-            "allOf": [{"required": ["observation_id", "kept"]}]
-        }}
-    });
-    let validator = compile(&source.to_string(), true).unwrap();
-    assert!(validator.is_valid(&json!({"body": {"kept": "yes"}})));
-    assert!(!validator.is_valid(&json!({"body": {"kept": "no"}})));
-    assert!(!validator.is_valid(&json!({"body": {"kept": "yes", "observation_id": "x"}})));
-    assert!(!validator.is_valid(&json!({"body": {"kept": "yes"}, "payload_id": "x"})));
-}
-
-#[test]
 fn writer_fields_are_rejected_at_every_injection_site() {
-    for field in WRITER_FIELDS {
+    for field in [
+        "observation_id",
+        "device_sequence",
+        "representation_id",
+        "payload_id",
+        "class",
+    ] {
         for pointer in ["", "/source", "/representations/0"] {
             let mut value = submitted(persisted());
             value.pointer_mut(pointer).unwrap()[field] =
@@ -217,8 +165,8 @@ fn checked_integer_ranges_and_monotonic_domains_are_enforced() {
     }
 }
 
-/// FAIL-10: wall time may go backwards; monotonic bounds and schema checks still hold.
-/// Recent order is a separate concern (BRA-241 captured-time order in journal::tests).
+/// Wall time may go backwards; monotonic bounds and schema checks still hold.
+/// Recent order follows captured time (tested in journal::tests).
 #[test]
 fn wall_clock_rollback_does_not_change_monotonic_order() {
     let mut value = submitted(persisted());

@@ -8,33 +8,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use serde_json::Value;
+use crate::common::{Run, TempHome, run_command};
 
-struct Home(PathBuf);
+struct Home(TempHome);
 
 impl Home {
-    /// Exclusive `0700` temp root. Never `remove_dir_all` a predictable path first.
     fn new(tag: &str) -> Self {
-        let mut last = String::new();
-        for attempt in 0..32u32 {
-            let name = format!(
-                "fatfish-keyfile-{}-{}-{:08x}-{}",
-                tag,
-                std::process::id(),
-                nonce(attempt),
-                attempt
-            );
-            let dir = std::env::temp_dir().join(name);
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Self(fs::canonicalize(dir).unwrap()),
-                Err(e) => last = e.to_string(),
-            }
-        }
-        panic!("exclusive temp home: {last}");
+        Self(TempHome::new(&format!("keyfile-{tag}")))
     }
 
     fn home(&self) -> PathBuf {
-        self.0.join("h")
+        self.0.home()
     }
 
     fn key(&self) -> PathBuf {
@@ -50,35 +34,14 @@ impl Home {
     }
 
     fn run(&self, args: &[&str]) -> Run {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fatfish"));
-        command
-            .current_dir(&self.0)
-            .env("HOME", &self.0)
-            .env_remove("FATFISH_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .arg("--home")
-            .arg(self.home())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let output = command.output().unwrap();
-        Run {
-            code: output.status.code().unwrap_or(-1),
-            out: String::from_utf8_lossy(&output.stdout).into_owned(),
-            err: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
+        let mut command = self.0.command();
+        command.arg("--home").arg(self.home()).args(args);
+        run_command(command, "", false)
     }
 
     fn spawn_init(&self) -> std::process::Child {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fatfish"));
+        let mut command = self.0.command();
         command
-            .current_dir(&self.0)
-            .env("HOME", &self.0)
-            .env_remove("FATFISH_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
             .arg("--home")
             .arg(self.home())
             .arg("init")
@@ -88,39 +51,6 @@ impl Home {
             .process_group(0);
         command.spawn().unwrap()
     }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-#[derive(Debug)]
-struct Run {
-    code: i32,
-    out: String,
-    err: String,
-}
-
-impl Run {
-    fn json_code(&self) -> Option<String> {
-        let line = self.out.lines().next()?;
-        let v: Value = serde_json::from_str(line).ok()?;
-        v.get("code").and_then(|c| c.as_str()).map(str::to_owned)
-    }
-}
-
-fn nonce(attempt: u32) -> u32 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    std::process::id().hash(&mut h);
-    attempt.hash(&mut h);
-    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        dur.as_nanos().hash(&mut h);
-    }
-    h.finish() as u32
 }
 
 fn mode(path: &Path) -> u32 {

@@ -127,6 +127,19 @@ impl Feeder {
         }
     }
 
+    /// The CLI source name (`fatfish source enable <name>`).
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::Note => "notes",
+            Self::Window => "window",
+            Self::Shell => "shell",
+            Self::Transcript => "transcripts",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+        }
+    }
+
     pub fn parse(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|feeder| feeder.id() == id)
     }
