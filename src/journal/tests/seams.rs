@@ -212,7 +212,7 @@ fn item_caps_are_bytes_and_a_locator_is_a_basename() {
         (json!({"ref": "a", "locator": "fatfish\n"}), false),
         (json!({"ref": "a\u{7f}b"}), false),
         (json!({"ref": "a\u{a0}b"}), true),
-        (json!({"ref": "a", "agent": "ryan"}), false),
+        (json!({"ref": "a", "agent": "helper"}), false),
         (json!({}), false),
     ] {
         envelope["item"] = item;

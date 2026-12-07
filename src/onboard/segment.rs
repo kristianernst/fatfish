@@ -140,7 +140,7 @@ fn clean_token(word: &str) -> String {
 }
 
 /// Detects English & Danish deictic cues in transcript utterances and aligns `[-800 ms, +1500 ms]`
-/// against click/dwell/visual frames using Carbon's asymmetric speech-action kernel.
+/// against click/dwell/visual frames using an asymmetric speech-action kernel.
 pub fn score_deictic_frames(
     frames: &[HotFrameRow],
     events: &[HotEventRow],

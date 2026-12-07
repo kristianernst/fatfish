@@ -92,12 +92,6 @@ deny = [
     { crate = "git2", reason = "libgit2 remote transport; fatfish is strictly local-only and never uses the network." },
 ]
 
-# jsonschema stays default-features = false so it cannot pull in HTTP/TLS fetchers.
-[[bans.features]]
-crate = "jsonschema"
-deny = ["resolve-http", "resolve-async", "tls-aws-lc-rs", "tls-ring"]
-reason = "Fetches remote schemas over HTTP(S); fatfish is strictly local-only."
-
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

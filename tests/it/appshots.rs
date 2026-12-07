@@ -926,7 +926,7 @@ fn security_and_edge_regressions() {
     use std::time::Duration;
     use zeroize::Zeroizing;
 
-    // P0-1: Secret in secondary split pane (dropped by Window::parse) must be rejected BEFORE storage.
+    // Secret in secondary split pane (dropped by Window::parse) must be rejected BEFORE storage.
     let mut small_png = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut small_png, 32, 32);
@@ -958,7 +958,7 @@ fn security_and_edge_regressions() {
     };
     assert_eq!(err.code, "secret_detected");
 
-    // P0-4: 16-bit RGBA PNG must strip to 8-bit and redact exact coordinates without 2x offset shift.
+    // 16-bit RGBA PNG must strip to 8-bit and redact exact coordinates without 2x offset shift.
     let (w16, h16) = (40u32, 20u32);
     let mut rgba16 = Vec::with_capacity((w16 * h16 * 8) as usize);
     for y in 0..h16 {
@@ -1020,7 +1020,7 @@ fn security_and_edge_regressions() {
     let mask_off = (3 * w16 as usize + 5) * 4;
     assert_eq!(&out16[mask_off..mask_off + 4], &REDACT_RGBA);
 
-    // P0-5: Tor Browser, Safari "— Private", Brave "(Private)", and localized private titles.
+    // Tor Browser, Safari "— Private", Brave "(Private)", and localized private titles.
     assert!(
         check_window_exclusion(
             "org.torproject.torbrowser",
@@ -1039,7 +1039,7 @@ fn security_and_edge_regressions() {
         check_window_exclusion("com.google.Chrome", "Seite — Privates Surfen", false).is_some()
     );
 
-    // P1-4: Unpainted spoofed opaque_masks on <=1568px PNG must be rejected; >128 masks union-merge.
+    // Unpainted spoofed opaque_masks on <=1568px PNG must be rejected; >128 masks union-merge.
     let mut red_rgba = vec![0u8; 64 * 64 * 4];
     for px in red_rgba.chunks_exact_mut(4) {
         px.copy_from_slice(&[255, 0, 0, 255]);
@@ -1103,7 +1103,7 @@ fn security_and_edge_regressions() {
     .unwrap();
     assert_eq!(merged.opaque_masks.len(), MAX_OPAQUE_MASKS);
 
-    // P1-5: >4 MiB PNG rejected in prepare_appshot up front.
+    // >4 MiB PNG rejected in prepare_appshot up front.
     let huge_png = vec![0u8; MAX_PNG_BYTES + 1];
     let over = prepare_appshot(AppshotInput {
         app: "Huge".into(),
@@ -1127,7 +1127,7 @@ fn security_and_edge_regressions() {
     });
     assert_eq!(over.err().unwrap().code, "invalid_image");
 
-    // P2-1: ax_text > 32 KiB rejected even when OCR is non-empty.
+    // ax_text > 32 KiB rejected even when OCR is non-empty.
     let big_ax = prepare_appshot(AppshotInput {
         app: "BigAx".into(),
         bundle_id: "dev.synthetic.app".into(),
@@ -1150,12 +1150,12 @@ fn security_and_edge_regressions() {
     });
     assert_eq!(big_ax.err().unwrap().code, "text_too_large");
 
-    // P2-2: OCR gutter line-numbered spaced .env & AWS ASIA tokens detected.
+    // OCR gutter line-numbered spaced .env & AWS ASIA tokens detected.
     assert!(looks_secret("12 API_KEY = supersecret99"));
     assert!(looks_secret("42: SECRET_TOKEN = abcdef1234567890"));
     assert!(looks_secret("aws_key=ASIA1234567890ABCDEF"));
 
-    // P1-2: source disable window must also revoke window_images so re-enabling window stays text-only.
+    // source disable window must also revoke window_images so re-enabling window stays text-only.
     let consent_home = TempHome::new("consent-resurrect");
     let cpaths = Paths::under(&consent_home.home_dir()).unwrap();
     let clock = Rc::new(ManualClock::new(1_760_000_000 * 1_000_000_000));
@@ -1170,7 +1170,7 @@ fn security_and_edge_regressions() {
         "re-enabling window without --images must not resurrect pixel consent"
     );
 
-    // P1-3: Symlinked / world-writable parent <cache> dir rejected with view_unsafe.
+    // Symlinked / world-writable parent <cache> dir rejected with view_unsafe.
     eng.set_window_images(true).unwrap();
     let prep = prepare_appshot(AppshotInput {
         app: "SafeApp".into(),

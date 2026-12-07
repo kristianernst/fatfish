@@ -232,7 +232,7 @@ mod webp_tests {
 
     #[test]
     fn valid_webp_rejects_vp8x_decompression_bomb_empty_iccp_and_nonzero_pad() {
-        // P0-1 counterexample 1: VP8X 1x1 + VP8L 16384x16384 + illegal 0xFF pad byte.
+        // Reject VP8X 1x1 + VP8L 16384x16384 + illegal 0xFF pad byte.
         let mut bomb = b"RIFF\x22\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
         bomb.extend_from_slice(&[0u8; 10]);
         bomb.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\xff\xff\xff\x0f\xff");
@@ -241,7 +241,7 @@ mod webp_tests {
             &json!({"encoded_bytes": bomb.len(), "stored_width": 1, "stored_height": 1})
         ));
 
-        // P0-1 counterexample 2: VP8X with zero image chunks.
+        // Reject VP8X with zero image chunks.
         let mut empty = b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
         empty.extend_from_slice(&[0u8; 10]);
         assert!(!valid_webp(

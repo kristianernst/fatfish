@@ -1,4 +1,4 @@
-//! Quality-first `/onboard` subsystem (FAT-31):
+//! Quality-first `/onboard` subsystem:
 //! - Sibling encrypted hot SQLCipher recorder (`hot`, `record`)
 //! - Hot visual change detector, 2-frame blink-XOR, 2.5 s holdback & pre-click ring (`detector`)
 //! - Deterministic 1D-DP scene segmentation & deictic alignment (`segment`)

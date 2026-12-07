@@ -210,7 +210,7 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
 
     /// The client, the transport, a process and the codec together over `fatfish rpc`.
     @Test func statusReadsThroughARealProcess() async throws {
-        let status = #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"healthy","continuous_since":"2026-10-01T09:12:00+02:00","paused":null,"gap":null,"sources":[{"id":"git","label":"Git","state":"live","detail":"3 repos","last_event_at":"2026-10-08T14:56:00+02:00","failed_at":null}]}"#
+        let status = #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"healthy","continuous_since":"2026-10-01T09:12:00+02:00","gap":null,"sources":[{"id":"git","label":"Git","state":"live","detail":"3 repos","last_event_at":"2026-10-08T14:56:00+02:00","failed_at":null}]}"#
         let script = """
             if [ "$1" = rpc ]; then
               while IFS= read -r line; do

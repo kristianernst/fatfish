@@ -40,6 +40,10 @@ jobs:
         run: sh scripts/test-supply-chain.sh
       - name: Reproducible release script tests
         run: sh scripts/test-repro-release.sh
+      - name: Search eval script tests
+        run: sh scripts/test-search-eval.sh
+      - name: Golden fixture checksums
+        run: (cd tests/fixtures/golden && sha256sum -c --quiet SHA256SUMS)
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy

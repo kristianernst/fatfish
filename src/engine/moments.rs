@@ -1041,17 +1041,17 @@ mod tests {
         assert!(!capped.ends_with("..."));
         assert!(!capped.ends_with('…'));
 
-        // P0-5: Non-ASCII multi-byte locators never panic on suffix check.
+        // Non-ASCII multi-byte locators never panic on suffix check.
         assert_eq!(clean_app_label("日本語"), Some("日本語".to_owned()));
         assert_eq!(clean_app_label("aé🎂"), Some("aé🎂".to_owned()));
         assert_eq!(clean_app_label("日本語.app"), Some("日本語".to_owned()));
 
-        // P1-3: Placeholder/feeder locators never leak as human app labels.
+        // Placeholder/feeder locators never leak as human app labels.
         for raw in ["window", "git", "note", "notes", "transcript", "-"] {
             assert_eq!(clean_app_label(raw), None, "feeder word leaked: {raw}");
         }
 
-        // P1-3: Real has_image propagates from records.
+        // Real has_image propagates from records.
         let with_img = [(
             hit(
                 "img1",
@@ -1065,9 +1065,9 @@ mod tests {
         let grouped_img = group_moments_with_images(&with_img, now, &utc);
         assert!(grouped_img[0].has_image);
 
-        // P2-1: Short acronyms are preserved cleanly.
+        // Short acronyms are preserved cleanly.
         assert_eq!(sentence_case("PR #312"), "PR #312");
-        assert_eq!(sentence_case("FAT-30"), "FAT-30");
+        assert_eq!(sentence_case("ABC-30"), "ABC-30");
         assert_eq!(sentence_case("SSH"), "SSH");
         assert_eq!(
             sentence_case("FIX BROKEN AUTH TOKEN"),
