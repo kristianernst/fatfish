@@ -237,11 +237,20 @@ impl Cli {
                         .collect::<Result<_, _>>()?;
                     let mut hits = Reader::open(paths, clock, wait)?.show_many(&ids)?;
                     let mut out = SensitiveValue(Value::Array(Vec::with_capacity(hits.len())));
+                    let mut err = None;
                     if let Value::Array(arr) = &mut out.0 {
                         for hit in &mut hits {
-                            arr.push(show_value(hit).take());
+                            if err.is_none() {
+                                match show_value(hit) {
+                                    Ok(mut v) => arr.push(v.take()),
+                                    Err(e) => err = Some(e),
+                                }
+                            }
                             zeroize_hit(hit);
                         }
+                    }
+                    if let Some(e) = err {
+                        return Err(e);
                     }
                     return Ok(out);
                 }
@@ -252,7 +261,7 @@ impl Cli {
                 let mut hit = Reader::open(paths, clock, wait)?.show(id)?;
                 let out = show_value(&hit);
                 zeroize_hit(&mut hit);
-                Ok(out)
+                out
             }
             "note" => {
                 let text = req
@@ -350,7 +359,7 @@ fn hits_value(hits: &[Hit]) -> Result<SensitiveValue, Error> {
     Ok(out)
 }
 
-fn show_value(hit: &Hit) -> SensitiveValue {
+fn show_value(hit: &Hit) -> Result<SensitiveValue, Error> {
     let mut fields = [
         ("v", json!(1)),
         ("id", json!(hit.id)),
@@ -360,7 +369,9 @@ fn show_value(hit: &Hit) -> SensitiveValue {
         ("at", json!(hit.at)),
         ("text", json!(hit.snippet)),
     ];
-    let value = SensitiveValue(serde_json::to_value(Ordered(&fields)).unwrap_or(Value::Null));
+    let value = serde_json::to_value(Ordered(&fields))
+        .map(SensitiveValue)
+        .map_err(|_| Error::of("internal"));
     for (_, v) in &mut fields {
         zeroize_value(v);
     }

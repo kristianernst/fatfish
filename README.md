@@ -24,7 +24,7 @@ curl -fsSL https://github.com/kristianernst/fatfish/releases/latest/download/ins
 
 This verifies the release SHA-256 and installs `fatfish` to `~/.local/bin`, plus `fatfish.app` to `~/Applications` on macOS or `fatfish-walker` beside `fatfish` on Linux. Override with `FATFISH_VERSION`, `FATFISH_BIN_DIR`, or `FATFISH_APP_DIR`. Add `~/.local/bin` to your `PATH` if prompted.
 
-> Prefer building from source? See [CONTRIBUTING.md](CONTRIBUTING.md#building-from-source--macos-app) (`sh scripts/install.sh` and `sh scripts/build-app.sh`).
+> Prefer building from source? Run `sh scripts/install.sh` and `sh scripts/build-app.sh`.
 
 ### 2. Set up your encrypted journal
 
@@ -77,10 +77,10 @@ Every source is **default-deny** (`off` until enabled with `fatfish source enabl
 
 ## Privacy & security
 
-- **Encrypted at rest (SQLCipher 4.19.0):** All text, FTS indexes, vectors, and snapshots live in an AES-256 encrypted journal keyed by 32 random bytes in `~/.config/fatfish/agents.key` (`0600` in a `0700` folder, Time Machine excluded on macOS). fatfish refuses loose key permissions rather than modifying them silently. See [Key file and threat model](docs/scope.md#key-file-and-threat-model).
+- **Encrypted at rest (SQLCipher 4.19.0):** All text, FTS indexes, vectors, and snapshots live in an AES-256 encrypted journal keyed by 32 random bytes in `~/.config/fatfish/agents.key` (`0600` in a `0700` folder, Time Machine excluded on macOS). fatfish refuses loose key permissions rather than modifying them silently.
 - **Default-deny & fail-closed redaction:** Nothing is stored until you explicitly enable a source. Password fields (`AXSecureTextField`), excluded apps/private tabs, and secret-shaped payloads are redacted (`#080808`) or dropped whole before hitting SQLCipher.
 - **Verified zero-network architecture:** Network crates are banned across the dependency graph ([deny.toml](deny.toml)), TCP/UDP/IP sockets and network commands are banned in Rust sources ([scripts/no-network.sh](scripts/no-network.sh)), and Linux `unshare -rn` proofs verify zero outbound calls at runtime. Note: anything you hand an agent via `fatfish context` goes wherever that agent sends it.
-- **Optional offline hybrid search:** Works out of the box with FTS5 BM25. For semantic + BM25 hybrid retrieval, install the SHA-256-pinned EmbeddingGemma 2 (`int8`, 256-dim) model and ONNX Runtime 1.31.0 manually (`ORT_DISABLE_TELEMETRY=1` is enforced before load). See [docs/embeddings.md](docs/embeddings.md).
+- **Optional offline hybrid search:** Works out of the box with FTS5 BM25. For semantic + BM25 hybrid retrieval, install the SHA-256-pinned EmbeddingGemma 2 (`int8`, 256-dim) model (`scripts/fetch-model.sh`) and ONNX Runtime 1.31.0 (`scripts/vendor-ort.sh`) manually (`ORT_DISABLE_TELEMETRY=1` is enforced before load).
 
 ## CLI reference
 
@@ -117,8 +117,4 @@ Your key (`~/.config/fatfish/agents.key`) and journal (`~/.local/share/fatfish/a
 
 ## Documentation
 
-- [Architecture & Roadmap](docs/architecture.md) — system overview and planned opt-in automatic all-app capture + adapter architecture
-- [Scope & Threat Model](docs/scope.md) — shipped capabilities, key-file guarantees, and platform details
-- [Local Embeddings & Hybrid Search](docs/embeddings.md) — EmbeddingGemma 2 + ONNX Runtime setup, telemetry lock-out, and eval numbers
-- [Linux Window Capture](docs/linux-capture.md) — X11 and Wayland AT-SPI architecture (`fatfish-walker`)
-- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License (MIT)](LICENSE)
+- [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [License (MIT)](LICENSE)

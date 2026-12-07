@@ -32,6 +32,10 @@ jobs:
           shared-key: fatfish-linux
       - name: No-network source guard
         run: sh scripts/no-network.sh
+      - name: Docs, hygiene & Swift source guard
+        run: |
+          sh scripts/check-docs-and-hygiene.sh
+          sh scripts/test-hygiene.sh
       - name: OpenSSL 3.5 LTS pin check
         run: sh scripts/check-openssl-lts.sh
       - name: Install & smoke script tests

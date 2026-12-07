@@ -21,7 +21,7 @@ struct AppshotHUDView: View {
         GlassEffectContainer {
             HStack(spacing: 8) {
                 mark(palette)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.controlStrong)
                     .frame(width: 16, height: 16)
                     .accessibilityHidden(true)
                 Text(preview.outcome.sentence)

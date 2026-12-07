@@ -1,12 +1,11 @@
 #!/bin/sh
 # Download the pinned EmbeddingGemma 2 files into DEST and check their
-# sha256 against MODEL_FILES in src/journal/hybrid.rs. Does not write into
+# sha256 against MODEL_FILES in src/journal/install.rs. Does not write into
 # the repo. fatfish does not run this script and does not download a model:
 # you run it, then `fatfish embed --install-model DEST` checks the pins again
 # and copies the files under the fatfish home. About 330 MB.
 # Source: huggingface.co/onnx-community/embeddinggemma-2-ONNX at a fixed
-# revision (the text model, int8). License: Apache 2.0, see
-# docs/embeddings.md.
+# revision (the text model, int8). License: Apache 2.0.
 # Usage: sh scripts/fetch-model.sh DEST
 set -eu
 if [ $# -ne 1 ]; then

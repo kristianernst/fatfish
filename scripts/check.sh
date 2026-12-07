@@ -8,6 +8,9 @@ if ! command -v rg >/dev/null 2>&1; then
   exit 2
 fi
 sh scripts/no-network.sh
+# Repo hygiene, markdown link/path integrity, and Swift zero-network/Keychain guard.
+sh scripts/check-docs-and-hygiene.sh
+sh scripts/test-hygiene.sh
 # openssl-src must stay on OpenSSL 3.5 LTS (300.5.x). Offline lock check.
 sh scripts/check-openssl-lts.sh
 # install.sh / smoke.sh: parse + fake-toolchain cases, no build.
