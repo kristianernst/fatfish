@@ -16,6 +16,7 @@ impl Journal {
             projection_version: projection_version.into(),
             keyed_digest: [0; 32],
             bytes: Zeroizing::new(bytes),
+            dhash: None,
         };
         payload.keyed_digest = self.digest(workspace, &payload);
         payload
@@ -99,18 +100,27 @@ impl Journal {
                 && match payload.modality {
                     Modality::Text => {
                         payload.encoding == "approved-text-json"
+                            && payload.dhash.is_none()
                             && schema::text_utf8_bytes(&payload.bytes)
                                 .is_ok_and(|n| rep["approved_text_utf8_bytes"] == n)
                     }
-                    Modality::Image => match payload.encoding.as_str() {
-                        "image/png" => {
-                            rep["mime_type"] == "image/png" && valid_png(&payload.bytes, rep)
-                        }
-                        "image/webp" => {
-                            rep["mime_type"] == "image/webp" && valid_webp(&payload.bytes, rep)
-                        }
-                        _ => false,
-                    },
+                    Modality::Image => {
+                        payload
+                            .dhash
+                            .as_ref()
+                            .is_none_or(|d| d.len() == 8 || d.len() == 128)
+                            && match payload.encoding.as_str() {
+                                "image/png" => {
+                                    rep["mime_type"] == "image/png"
+                                        && valid_png(&payload.bytes, rep)
+                                }
+                                "image/webp" => {
+                                    rep["mime_type"] == "image/webp"
+                                        && valid_webp(&payload.bytes, rep)
+                                }
+                                _ => false,
+                            }
+                    }
                 };
             if valid {
                 match payload.modality {
@@ -225,4 +235,65 @@ fn stripped_png(bytes: &[u8]) -> bool {
         offset = end;
     }
     false
+}
+
+#[cfg(test)]
+mod webp_tests {
+    use super::valid_webp;
+    use serde_json::json;
+
+    #[test]
+    fn valid_webp_rejects_vp8x_decompression_bomb_empty_iccp_and_nonzero_pad() {
+        // P0-1 counterexample 1: VP8X 1x1 + VP8L 16384x16384 + illegal 0xFF pad byte.
+        let mut bomb = b"RIFF\x22\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        bomb.extend_from_slice(&[0u8; 10]);
+        bomb.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\xff\xff\xff\x0f\xff");
+        assert!(!valid_webp(
+            &bomb,
+            &json!({"encoded_bytes": bomb.len(), "stored_width": 1, "stored_height": 1})
+        ));
+
+        // P0-1 counterexample 2: VP8X with zero image chunks.
+        let mut empty = b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        empty.extend_from_slice(&[0u8; 10]);
+        assert!(!valid_webp(
+            &empty,
+            &json!({"encoded_bytes": empty.len(), "stored_width": 1, "stored_height": 1})
+        ));
+
+        // Clean minimal 2x2 VP8L with legal 0x00 odd pad byte passes.
+        let bits: u32 = 1 | (1 << 14);
+        let mut payload = vec![0x2f];
+        payload.extend_from_slice(&bits.to_le_bytes());
+        let mut good = Vec::new();
+        let riff_len = (4 + 8 + payload.len() + 1) as u32;
+        good.extend_from_slice(b"RIFF");
+        good.extend_from_slice(&riff_len.to_le_bytes());
+        good.extend_from_slice(b"WEBP");
+        good.extend_from_slice(b"VP8L");
+        good.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        good.extend_from_slice(&payload);
+        good.push(0x00);
+        assert!(valid_webp(
+            &good,
+            &json!({"encoded_bytes": good.len(), "stored_width": 2, "stored_height": 2})
+        ));
+
+        // Flipping odd pad byte to 0x01 fails.
+        let mut bad_pad = good;
+        *bad_pad.last_mut().unwrap() = 0x01;
+        assert!(!valid_webp(
+            &bad_pad,
+            &json!({"encoded_bytes": bad_pad.len(), "stored_width": 2, "stored_height": 2})
+        ));
+
+        // VP8X ANIMATION_FLAG (0x02) must be rejected.
+        let mut anim_flag = b"RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        anim_flag.extend_from_slice(&[0x02, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        anim_flag.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\x01\x40\x00\x00\x00");
+        assert!(!valid_webp(
+            &anim_flag,
+            &json!({"encoded_bytes": anim_flag.len(), "stored_width": 2, "stored_height": 2})
+        ));
+    }
 }

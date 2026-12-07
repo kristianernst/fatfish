@@ -1253,11 +1253,11 @@ fn newer_home() -> Home {
         .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
         .unwrap();
     drop(engine);
-    bump_to_newer(&home);
+    bump_to_seven(&home);
     home
 }
 
-fn bump_to_newer(home: &Home) {
+fn bump_to_seven(home: &Home) {
     let cipher = VerifiedCipher::linked().unwrap();
     let db = cipher
         .open(&home.paths.journal.join("journal.db"), &home.key(), false)
@@ -1325,7 +1325,7 @@ fn newer_format_refusal_writes_nothing() {
     engine
         .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
         .unwrap();
-    bump_to_newer(&live);
+    bump_to_seven(&live);
     let names = [
         "journal.db",
         "journal.db-wal",
@@ -1364,7 +1364,7 @@ fn a_wal_without_its_index_is_still_probed_and_recovered() {
     engine
         .ingest(br#"{"v":1,"feeder":"note","text":"Swapped the sleep"}"#)
         .unwrap();
-    bump_to_newer(&live);
+    bump_to_seven(&live);
     let names = ["journal.db", "journal.db-wal", "writer.lock"];
     let probed = copied_home(&live, &names);
     let opened = copied_home(&live, &names);

@@ -413,6 +413,55 @@ pub(crate) fn text_utf8_bytes(bytes: &[u8]) -> Result<usize, &'static str> {
     text_value(bytes).map(|(_, count)| count)
 }
 
+#[derive(Deserialize)]
+struct TrustedTextPayload {
+    blocks: Vec<TrustedTextBlock>,
+}
+
+#[derive(Deserialize)]
+struct TrustedTextBlock {
+    text: String,
+}
+
+impl Drop for TrustedTextBlock {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+/// Fast text extractor for authenticated, write-validated rows read back from SQLCipher.
+/// Avoids compiling the Draft 2020-12 `jsonschema` validator on cold read processes.
+pub(crate) fn text_body_trusted(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str> {
+    if bytes.len() > TEXT_ENCODED_LIMIT {
+        return Err("text_encoded_limit");
+    }
+    let mut payload: TrustedTextPayload =
+        serde_json::from_slice(bytes).map_err(|_| "invalid_text_payload")?;
+    if payload.blocks.is_empty() {
+        return Err("invalid_text_payload");
+    }
+    let mut utf8_bytes = 0usize;
+    for block in &payload.blocks {
+        utf8_bytes = utf8_bytes
+            .checked_add(block.text.len())
+            .ok_or("text_utf8_limit")?;
+        if utf8_bytes > TEXT_LIMIT {
+            return Err("text_utf8_limit");
+        }
+    }
+    if payload.blocks.len() == 1 {
+        return Ok(Zeroizing::new(std::mem::take(&mut payload.blocks[0].text)));
+    }
+    let mut body = Zeroizing::new(String::with_capacity(utf8_bytes + payload.blocks.len() - 1));
+    for (index, block) in payload.blocks.iter().enumerate() {
+        if index != 0 {
+            body.push('\n');
+        }
+        body.push_str(&block.text);
+    }
+    Ok(body)
+}
+
 pub(crate) fn text_body(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str> {
     let (value, count) = text_value(bytes)?;
     let blocks = value.0["blocks"].as_array().ok_or("invalid_text_payload")?;

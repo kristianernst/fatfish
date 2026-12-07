@@ -1,4 +1,6 @@
-use super::{BUILD, StorageProbe};
+#[cfg(test)]
+use super::BUILD;
+use super::{StorageProbe, build_pin};
 use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
@@ -31,6 +33,7 @@ type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
 type BindText = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, Destructor) -> c_int;
 type BindBlob = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, Destructor) -> c_int;
 type BindInteger = unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
+type BindNull = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type Key = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
 type Limit = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 
@@ -81,6 +84,7 @@ mod linked {
             d: Destructor,
         ) -> c_int;
         pub(super) fn sqlite3_bind_int64(stmt: *mut c_void, i: c_int, v: i64) -> c_int;
+        pub(super) fn sqlite3_bind_null(stmt: *mut c_void, i: c_int) -> c_int;
         pub(super) fn sqlite3_limit(db: *mut c_void, id: c_int, v: c_int) -> c_int;
         pub(super) fn sqlite3_key(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
         pub(super) fn sqlite3_rekey(db: *mut c_void, k: *const c_void, n: c_int) -> c_int;
@@ -104,6 +108,7 @@ pub(super) struct SqlCipher {
     bind_text: BindText,
     bind_blob: BindBlob,
     bind_integer: BindInteger,
+    bind_null: BindNull,
     limit: Limit,
     autocommit: Count,
     pub(super) key: Option<Key>,
@@ -130,6 +135,7 @@ impl SqlCipher {
             bind_text: sqlite3_bind_text,
             bind_blob: sqlite3_bind_blob,
             bind_integer: sqlite3_bind_int64,
+            bind_null: sqlite3_bind_null,
             limit: sqlite3_limit,
             autocommit: sqlite3_get_autocommit,
             key: Some(sqlite3_key),
@@ -221,6 +227,7 @@ pub(crate) enum Param<'a> {
     Text(&'a str),
     Blob(&'a [u8]),
     Integer(i64),
+    Null,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -357,6 +364,7 @@ impl Connection {
                         None,
                     ),
                     Param::Integer(value) => (self.api.bind_integer)(handle, index, *value),
+                    Param::Null => (self.api.bind_null)(handle, index),
                     _ => return Err("parameter_limit".into()),
                 }
             };
@@ -548,12 +556,21 @@ pub(crate) struct VerifiedCipher {
 }
 
 impl VerifiedCipher {
-    /// Fail-closed self-check of the linked build against the source pin.
+    /// Fail-closed self-check of the linked build against the source pin, cached once per process.
     pub(crate) fn linked() -> Result<Self, String> {
-        let pin = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
-        Self::linked_pinned(&pin)
+        static VERIFIED: OnceLock<Result<(), String>> = OnceLock::new();
+        VERIFIED
+            .get_or_init(|| {
+                let api = SqlCipher::linked();
+                Self::verdict(&StorageProbe::inspect_loaded(&api, build_pin()?)?)
+            })
+            .clone()?;
+        Ok(Self {
+            api: SqlCipher::linked(),
+        })
     }
 
+    #[cfg(test)]
     fn linked_pinned(pin: &Value) -> Result<Self, String> {
         let api = SqlCipher::linked();
         Self::verdict(&StorageProbe::inspect_loaded(&api, pin)?)?;
@@ -586,18 +603,27 @@ impl VerifiedCipher {
         }
     }
 
-    /// Reads a store without writing anything beside it (`forget --dry-run`). With no WAL
-    /// frames the file is complete and opens `immutable=1`; with frames, `readonly_shm=1` reads
+    /// Reads a store without writing anything beside it (`forget --dry-run` and readers). With no
+    /// WAL frames the file is complete and opens `immutable=1`; with frames, `readonly_shm=1` reads
     /// the WAL into heap memory. Either way SQLite creates and changes no `-wal` or `-shm`, and
-    /// the caller holds the writer lock, so neither file changes meanwhile.
+    /// the caller holds a shared or exclusive lock on `writer.lock`, so neither file changes meanwhile.
     pub(crate) fn open_snapshot(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
-        let mut wal = path.as_os_str().to_owned();
+        let canonical = canonical_store_path(path);
+        if !canonical.is_absolute() {
+            return Err("reserved_database_required".into());
+        }
+        let mut wal = canonical.as_os_str().to_owned();
         wal.push("-wal");
-        let query = match fs::metadata(wal) {
-            Ok(wal) if wal.len() > 0 => "readonly_shm=1",
-            _ => "immutable=1",
+        // Fail closed on symlinked/non-regular WAL or non-NotFound stat errors: falling back
+        // to `immutable=1` would ignore WAL frames and could serve stale pre-forget data.
+        let query = match fs::symlink_metadata(&wal) {
+            Ok(meta) if !meta.is_file() => return Err("journal_snapshot_unavailable".into()),
+            Ok(meta) if meta.len() > 0 => "readonly_shm=1",
+            Ok(_) => "immutable=1",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "immutable=1",
+            Err(_) => return Err("journal_snapshot_unavailable".into()),
         };
-        let open = |raw| self.keyed(path, key, true, raw, Some(query));
+        let open = |raw| self.keyed(&canonical, key, true, raw, Some(query));
         let opened = match open(true) {
             Err(reason) if reason == "sqlite_query_26" => open(false),
             opened => opened,

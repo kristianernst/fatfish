@@ -72,10 +72,10 @@ pub struct Health {
 
 pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
     let now = time(&wall_utc(journal.wall_now_ns()))?;
-    let inspection = journal.inspect(&agents())?;
-    let mut last = Vec::new();
-    for feeder in Feeder::ALL {
-        let (at, locators) = journal.activity(&agents(), &source(feeder))?;
+    let source_ids: Vec<_> = Feeder::ALL.iter().copied().map(source).collect();
+    let activities = journal.activities(&agents(), &source_ids)?;
+    let mut last = Vec::with_capacity(Feeder::ALL.len());
+    for (feeder, (at, locators)) in Feeder::ALL.iter().copied().zip(activities) {
         last.push((feeder, at.as_deref().map(time).transpose()?, locators));
     }
     let newest = last.iter().filter_map(|(_, at, _)| *at).max();
@@ -145,7 +145,9 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
         (None, Some(newest)) => Continuity::Healthy {
             since: match gaps.iter().map(|g| &g.wall_end_utc).max() {
                 Some(end) => format(time(end)?),
-                None => (inspection.oldest_evidence_utc.as_deref())
+                None => journal
+                    .oldest_evidence(&agents())?
+                    .as_deref()
                     .map_or(Ok(newest), time)
                     .map(format)?,
             },
@@ -159,6 +161,54 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
         upgraded,
         upgrade_marker: journal.upgrade_marker(),
     })
+}
+
+/// Fast path for `fatfish context`: check `coverage_gaps` first, skipping `activity()` and
+/// `oldest_evidence()` completely when no non-paused gap exists. Returns `(gap, generated_at)`
+/// when a gap is open.
+pub(super) fn open_gap(journal: &Journal) -> Result<Option<(Gap, String)>, Error> {
+    let gaps = journal.gaps()?;
+    let active: Vec<_> = gaps.iter().filter(|g| g.reason != "paused").collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let parsed: Vec<_> = active
+        .into_iter()
+        .map(|gap| {
+            let f = gap.feeder.as_deref().map(feeder).transpose()?;
+            Ok((gap, f))
+        })
+        .collect::<Result<_, Error>>()?;
+    let mut latest: Vec<(Option<Feeder>, Option<OffsetDateTime>)> = Vec::new();
+    for (gap, f) in parsed {
+        let committed = match latest.iter().find(|(k, _)| *k == f) {
+            Some((_, at)) => *at,
+            None => {
+                let src = f.map(source);
+                let at = journal
+                    .latest_event(&agents(), src.as_ref())?
+                    .as_deref()
+                    .map(time)
+                    .transpose()?;
+                latest.push((f, at));
+                at
+            }
+        };
+        let start = time(&gap.wall_start_utc)?;
+        if committed.is_none_or(|at| start > at) {
+            let now = time(&wall_utc(journal.wall_now_ns()))?;
+            return Ok(Some((
+                Gap {
+                    gap_id: gap.gap_id.clone(),
+                    since: format(start),
+                    feeder: f,
+                    reason: gap.reason.clone(),
+                },
+                format(now),
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// The status hint for sources that still have items and no consent row.

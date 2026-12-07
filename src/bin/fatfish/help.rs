@@ -30,6 +30,7 @@ Commands
   status    Show whether capture is healthy
   forget    Delete stored items
   embed     Fill vectors, or install files
+  rpc       Serve JSONL requests on stdin/stdout
   version   Show which release is running
 
 Options for every command
@@ -65,6 +66,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("status", STATUS),
     ("forget", FORGET),
     ("embed", EMBED),
+    ("rpc", RPC),
     ("version", VERSION),
 ];
 
@@ -437,21 +439,23 @@ Example
 ";
 
 const SHOW: &str = "\
-Usage: fatfish show --id ID [--image] [--out PATH]
-       [--json]
+Usage: fatfish show --id ID [--id ID...] [--image]
+       [--out PATH] [--json]
 
-Print one stored item with its whole text, not the
-snippet search and recent print. With --image, also
-write the item's retained image to an owner-only file
-under the cache views folder (or --out PATH).
+Print one or more stored items with their whole text,
+not the snippet search and recent print. With --image,
+also write one item's retained image to an owner-only
+file under the cache views folder (or --out PATH).
 
-On a terminal it prints the item's time, feeder and
+On a terminal it prints each item's time, feeder and
 locator, a blank line, then the text. Piped or with
---json, it prints one JSON line with id, feeder, ref,
-locator, at and text. An unknown id exits 1.
+--json, it prints one JSON line per found item with
+id, feeder, ref, locator, at and text. When no id
+matches, show exits 1.
 
 Options
-  --id ID     The item's id in search or recent JSON
+  --id ID     The item's id in search or recent JSON;
+              repeat for more
   --image     Materialize the item's retained image
   --out PATH  Write --image to PATH (must not exist)
   --json      Print JSON on a terminal too
@@ -577,18 +581,23 @@ Example
 
 const EMBED: &str = "\
 Usage: fatfish embed [--backfill]
+       fatfish embed --worker [--idle-secs N]
        fatfish embed --install-model DIR
        fatfish embed --install-runtime FILE
 
-Fill missing vectors, or install the model
-or the ONNX Runtime library. Search uses
-bm25 until both are installed. Capture
-never waits on an embedding: with both
-installed, ingest, capture and feed-git
-start --backfill in the background.
+Fill missing vectors, run the keyless worker, or
+install the model or ONNX Runtime library. Search
+uses bm25 until both are installed. Capture never
+waits on an embedding: with both installed, ingest,
+capture and feed-git start --backfill in the
+background.
 
 --backfill is safe to repeat. A forgotten
 item is not embedded again.
+
+--worker serves embeddings over an owner-only local
+socket with no journal key or database access, and
+exits after --idle-secs of idle time (default 90).
 
 --install-model checks each file's sha256
 and copies it under the home directory.
@@ -601,6 +610,10 @@ fatfish does not download a runtime.
 
 Options
   --backfill   Fill vectors for stored text
+  --worker     Run the keyless embedding worker
+  --idle-secs N
+               Worker idle timeout, 1 to 3600
+               (default 90)
   --install-model DIR
                Copy a checked model into
                the home directory
@@ -610,6 +623,17 @@ Options
 
 Example
   fatfish embed --backfill
+";
+
+const RPC: &str = "\
+Usage: fatfish rpc [--home DIR] [--wait SECS]
+
+Serve newline-delimited JSON requests on stdin and
+write one JSON reply line per request on stdout.
+Uses stdio pipes only, with no network or sockets.
+
+Commands: status, recent, search, show, note,
+capture. Closes cleanly on EOF.
 ";
 
 const VERSION: &str = "\

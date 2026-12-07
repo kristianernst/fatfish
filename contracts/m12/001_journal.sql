@@ -38,13 +38,18 @@ CREATE TABLE payloads (
   data BLOB NOT NULL,
   encoded_bytes INTEGER NOT NULL CHECK(encoded_bytes=length(data)),
   created_at_utc TEXT NOT NULL,
-  CHECK((modality='text' AND encoding='approved-text-json' AND encoded_bytes BETWEEN 1 AND 524288)
+  dhash BLOB CHECK(dhash IS NULL OR length(dhash) IN (8,128)),
+  CHECK((modality='text' AND encoding='approved-text-json' AND encoded_bytes BETWEEN 1 AND 524288 AND dhash IS NULL)
      OR (modality='image' AND encoding='image/png' AND encoded_bytes BETWEEN 1 AND 4194304)
      OR (modality='image' AND encoding='image/webp' AND encoded_bytes BETWEEN 1 AND 1048576)),
   UNIQUE(workspace_id, modality, projection_version, encoding, digest_scheme_version, keyed_digest),
   UNIQUE(payload_id, workspace_id, modality)
 ) STRICT;
 
+-- `locator` mirrors json_extract(envelope_json,'$.item.locator'); `feeder` mirrors
+-- json_extract(envelope_json,'$.source.agent.feeder'). Column-owned envelope fields
+-- live in their columns only, so the two can never disagree; a time the columns do not
+-- rebuild (another wall-time form) stays, on the same clock.
 CREATE TABLE observations (
   observation_id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
@@ -62,24 +67,26 @@ CREATE TABLE observations (
   monotonic_end_ns INTEGER NOT NULL CHECK(monotonic_end_ns>=monotonic_start_ns),
   clock_domain_id TEXT NOT NULL,
   envelope_json TEXT NOT NULL CHECK(json_valid(envelope_json)),
-  -- Same value as json_extract(envelope_json,'$.item.locator'); NULL when the item has none.
   locator TEXT,
+  feeder TEXT CHECK(feeder IS NULL OR feeder IN ('git','note','window','shell','transcript','codex','cursor')),
+  expires_at_utc TEXT NOT NULL,
   FOREIGN KEY(source_id,workspace_id) REFERENCES sources(source_id,workspace_id),
   UNIQUE(observation_id,workspace_id),
   UNIQUE(device_id,device_sequence),
   UNIQUE(workspace_id,source_id,adapter_submission_id),
-  CHECK(json_type(envelope_json,'$.observation_id') IS 'text' AND json_extract(envelope_json,'$.observation_id') IS observation_id),
-  CHECK(json_type(envelope_json,'$.workspace_id') IS 'text' AND json_extract(envelope_json,'$.workspace_id') IS workspace_id),
-  CHECK(json_type(envelope_json,'$.source.source_id') IS 'text' AND json_extract(envelope_json,'$.source.source_id') IS source_id),
-  CHECK(json_type(envelope_json,'$.device_id') IS 'text' AND json_extract(envelope_json,'$.device_id') IS device_id),
-  CHECK(json_type(envelope_json,'$.boot_id') IS 'text' AND json_extract(envelope_json,'$.boot_id') IS boot_id),
-  CHECK(json_type(envelope_json,'$.adapter.submission_id') IS 'text' AND json_extract(envelope_json,'$.adapter.submission_id') IS adapter_submission_id),
-  CHECK(json_type(envelope_json,'$.time.clock_domain_id') IS 'text' AND json_extract(envelope_json,'$.time.clock_domain_id') IS clock_domain_id),
-  CHECK(json_type(envelope_json,'$.authorization.class') IS 'text' AND json_extract(envelope_json,'$.authorization.class') IS 'capture'),
-  CHECK(json_type(envelope_json,'$.device_sequence') IS 'text' AND json_extract(envelope_json,'$.device_sequence') IS CAST(device_sequence AS TEXT)),
-  CHECK(json_type(envelope_json,'$.authorization.policy_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.policy_epoch') IS CAST(policy_epoch AS TEXT)),
-  CHECK(json_type(envelope_json,'$.authorization.source_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.source_epoch') IS CAST(source_epoch AS TEXT)),
-  CHECK(json_type(envelope_json,'$.authorization.session_epoch') IS 'text' AND json_extract(envelope_json,'$.authorization.session_epoch') IS CAST(session_epoch AS TEXT))
+  CHECK(json_type(envelope_json,'$.observation_id') IS NULL),
+  CHECK(json_type(envelope_json,'$.workspace_id') IS NULL),
+  CHECK(json_type(envelope_json,'$.source.source_id') IS NULL),
+  CHECK(json_type(envelope_json,'$.device_id') IS NULL),
+  CHECK(json_type(envelope_json,'$.boot_id') IS NULL),
+  CHECK(json_type(envelope_json,'$.adapter.submission_id') IS NULL),
+  CHECK(json_type(envelope_json,'$.authorization.class') IS NULL),
+  CHECK(json_type(envelope_json,'$.device_sequence') IS NULL),
+  CHECK(json_type(envelope_json,'$.authorization.policy_epoch') IS NULL),
+  CHECK(json_type(envelope_json,'$.authorization.source_epoch') IS NULL),
+  CHECK(json_type(envelope_json,'$.authorization.session_epoch') IS NULL),
+  CHECK(json_type(envelope_json,'$.time') IS NULL OR json_extract(envelope_json,'$.time.clock_domain_id') IS clock_domain_id),
+  CHECK(json_extract(envelope_json,'$.source.agent.feeder') IS feeder)
 ) STRICT;
 
 CREATE TABLE observation_payloads (
@@ -99,6 +106,7 @@ CREATE TABLE observation_payloads (
   FOREIGN KEY(payload_id,workspace_id,modality) REFERENCES payloads(payload_id,workspace_id,modality)
 ) STRICT;
 
+-- No source title, URL, input text, or path in a suppressed gap.
 CREATE TABLE coverage_gaps (
   gap_id TEXT PRIMARY KEY,
   device_id TEXT NOT NULL,
@@ -109,9 +117,7 @@ CREATE TABLE coverage_gaps (
     'permission_missing','adapter_unavailable','timeout','queue_full',
     'storage_blocked','size_limit','sampling_gap')),
   modality TEXT NOT NULL CHECK(modality IN ('text','image','all')),
-  -- `git` or `note` on a feeder-failure gap; NULL on other gaps (BRA-187).
-  feeder TEXT CHECK(feeder IN ('git','note'))
-  -- No source title, URL, input text, or path in a suppressed gap.
+  feeder TEXT CHECK(feeder IN ('git','note','window','shell','transcript','codex','cursor'))
 ) STRICT;
 
 CREATE TABLE control_state (
@@ -133,13 +139,44 @@ CREATE VIRTUAL TABLE text_search USING fts5(
 -- Structural validators on older SQLite may skip ONLY this line and must report it.
 INSERT INTO text_search(text_search,rank) VALUES('secure-delete',1);
 
-CREATE INDEX observations_by_scope_time ON observations(workspace_id,wall_start_utc,device_sequence);
+CREATE INDEX observations_by_scope_time ON observations(workspace_id,wall_start_utc,device_sequence,expires_at_utc,feeder);
 CREATE INDEX observations_by_workspace_sequence ON observations(workspace_id,device_sequence);
 CREATE INDEX observations_by_source_time ON observations(source_id,wall_start_utc);
-CREATE INDEX observations_by_source_locator ON observations(source_id,workspace_id,locator,wall_start_utc,observation_id);
+CREATE INDEX observations_by_source_locator ON observations(source_id,workspace_id,locator,wall_start_utc,expires_at_utc,observation_id);
+CREATE INDEX observations_by_expiry ON observations(expires_at_utc);
 CREATE INDEX payload_refs_by_expiry ON observation_payloads(expires_at_utc);
-CREATE INDEX payload_refs_by_payload ON observation_payloads(payload_id);
+CREATE INDEX payload_refs_by_payload ON observation_payloads(payload_id,workspace_id,modality,observation_id,expires_at_utc);
 -- M1 one-text+one-image validator. Identity is representation_id; drop this index to admit more than one per modality.
 CREATE UNIQUE INDEX observation_payloads_m1_one_per_modality ON observation_payloads(observation_id, modality);
-CREATE TABLE embedding (payload_id TEXT PRIMARY KEY REFERENCES payloads(payload_id), model_id TEXT NOT NULL, dim INTEGER NOT NULL CHECK(dim=256), dtype TEXT NOT NULL CHECK(dtype='f32'), vec BLOB NOT NULL CHECK(length(vec)=1024), created_at TEXT NOT NULL) STRICT;
+
+CREATE TABLE embedding (
+  workspace_id TEXT NOT NULL,
+  payload_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  vec_i8 BLOB NOT NULL CHECK(length(vec_i8)=260),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(workspace_id, payload_id),
+  FOREIGN KEY(payload_id) REFERENCES payloads(payload_id)
+) WITHOUT ROWID, STRICT;
+
+CREATE TABLE sessions (
+  session_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+  slug TEXT NOT NULL,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at_utc TEXT NOT NULL,
+  updated_at_utc TEXT NOT NULL,
+  brief_observation_id TEXT REFERENCES observations(observation_id) ON DELETE SET NULL
+) STRICT;
+CREATE INDEX sessions_by_workspace_updated ON sessions(workspace_id,updated_at_utc);
+
+CREATE TABLE session_links (
+  session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  observation_id TEXT NOT NULL REFERENCES observations(observation_id) ON DELETE CASCADE,
+  relation TEXT NOT NULL,
+  created_at_utc TEXT NOT NULL,
+  PRIMARY KEY(session_id,observation_id,relation)
+) WITHOUT ROWID, STRICT;
+
 CREATE TABLE appshot_meta (observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE, tiled_dhash BLOB CHECK(tiled_dhash IS NULL OR length(tiled_dhash)=128), pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))) STRICT;

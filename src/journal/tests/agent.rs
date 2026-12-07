@@ -56,11 +56,13 @@ fn format_2() -> (Fixture, Connection) {
 }
 
 /// Every row of every table over its format-2 columns, with rowids where they exist.
+/// Envelopes are compared whole, as reads rebuild them, keys sorted.
 fn snapshot(db: &Connection, tables: &[Vec<Cell>]) -> Vec<Vec<Vec<Cell>>> {
     let rows = |table: &[Cell]| {
         let [Cell::Text(name), Cell::Text(columns)] = table else {
             panic!("table shape")
         };
+        let columns = columns.replace("\"envelope_json\"", "NULL");
         let select = |rowid| {
             db.query(
                 &format!("SELECT {rowid}{columns} FROM \"{name}\" ORDER BY 1"),
@@ -71,7 +73,15 @@ fn snapshot(db: &Connection, tables: &[Vec<Cell>]) -> Vec<Vec<Vec<Cell>>> {
         rows.retain(|row| !row.contains(&Cell::Text("schema_version".into())));
         rows
     };
-    tables.iter().map(|table| rows(table)).collect()
+    let mut all: Vec<_> = tables.iter().map(|table| rows(table)).collect();
+    let envelopes = super::stored_envelope::whole(db);
+    all.push(
+        envelopes
+            .into_iter()
+            .map(|(id, envelope)| vec![Cell::Text(id), Cell::Text(envelope)])
+            .collect(),
+    );
+    all
 }
 
 fn files(directory: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
@@ -167,8 +177,18 @@ fn format_2_journal_migrates_every_row_and_rowid_once() {
     let gap = |feeder: &str| {
         j.db.execute(&format!("INSERT INTO coverage_gaps VALUES('{feeder}','d1','{LATER}','{LATER}','adapter_unavailable','all','{feeder}')"), &[])
     };
-    gap("git").unwrap();
-    assert!(gap("shell").is_err());
+    for feeder in [
+        "git",
+        "note",
+        "window",
+        "shell",
+        "transcript",
+        "codex",
+        "cursor",
+    ] {
+        gap(feeder).unwrap();
+    }
+    assert!(gap("cron").is_err());
     j.register_source(&agents(), &agent_source(), &approved("note"))
         .unwrap();
     let dump = "SELECT group_concat(sql, ';') FROM sqlite_master";
@@ -185,10 +205,11 @@ fn sql_format_stamps_match_current_format() {
     // New stores and the last schema step both land on CURRENT_FORMAT.
     let stamp =
         format!("UPDATE schema_meta SET value='{CURRENT_FORMAT}' WHERE key='schema_version';");
-    for sql in [EXTENSION, MIGRATE_6] {
+    for sql in [EXTENSION, MIGRATE_6_SWAP] {
         assert_eq!(sql.matches("key='schema_version'").count(), 1);
         assert!(sql.contains(&stamp));
     }
+    assert!(MIGRATE_5.contains("UPDATE schema_meta SET value='5' WHERE key='schema_version';"));
     assert!(MIGRATE_4.contains("UPDATE schema_meta SET value='4' WHERE key='schema_version';"));
     assert!(MIGRATE_5.contains("UPDATE schema_meta SET value='5' WHERE key='schema_version';"));
 }
@@ -314,7 +335,14 @@ fn index_catalog(db: &Connection) -> Vec<String> {
 
 fn flat(sql: &[String]) -> Vec<String> {
     sql.iter()
-        .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|statement| {
+            statement
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace("CREATE TABLE \"", "CREATE TABLE ")
+                .replace("\" (", " (")
+        })
         .collect()
 }
 
@@ -363,10 +391,9 @@ fn recent_rows(j: &Journal) -> Vec<String> {
         .collect()
 }
 
-/// Drop format 4/5/6's column and tables so the next open is a real 3 -> 4 -> 5 -> 6 migration.
+/// Drop format 6/5/4 additions so the next open is a real 3 -> 4 -> 5 -> 6 migration.
 fn strip_to_format_3(j: &Journal) {
-    j.db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
-        .unwrap();
+    super::stored_envelope::to_format_5(&j.db);
     j.db.execute("DROP TABLE embedding", &[]).unwrap();
     j.db.execute("DROP INDEX observations_by_workspace_sequence", &[])
         .unwrap();
@@ -386,29 +413,26 @@ fn a_fresh_store_is_format_6() {
     let j = Fixture::new().create();
     assert_eq!(scalar(&j, VERSION), Cell::Text("6".into()));
     assert_eq!(CURRENT_FORMAT, "6");
-    assert_eq!(
-        scalar(
-            &j,
-            "SELECT count(*) FROM sqlite_master WHERE name='embedding'"
-        ),
-        Cell::Integer(1)
-    );
-    assert_eq!(
-        scalar(
-            &j,
-            "SELECT count(*) FROM sqlite_master WHERE name='appshot_meta'"
-        ),
-        Cell::Integer(1)
-    );
+    for table in ["embedding", "sessions", "session_links", "appshot_meta"] {
+        assert_eq!(
+            scalar(
+                &j,
+                &format!("SELECT count(*) FROM sqlite_master WHERE name='{table}'")
+            ),
+            Cell::Integer(1),
+            "{table}"
+        );
+    }
     assert!(has_index(&j.db, "observations_by_workspace_sequence"));
     assert!(has_index(&j.db, "observations_by_source_locator"));
+    assert!(has_index(&j.db, "observations_by_expiry"));
     let cols =
         j.db.query(
             "SELECT name FROM pragma_table_info('observations') ORDER BY cid DESC LIMIT 1",
             &[],
         )
         .unwrap();
-    assert_eq!(text(&cols[0][0]).unwrap(), "locator");
+    assert_eq!(text(&cols[0][0]).unwrap(), "expires_at_utc");
 }
 
 #[test]

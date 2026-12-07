@@ -163,6 +163,7 @@ fn downgrade_format_3(db: &Connection) {
 /// Leaves a quiescent raw-key file at format 3. `broken` keeps `locator`, so format 4's
 /// `ADD COLUMN` fails and the upgrade stops after the copy.
 fn seal_format_3(j: &Journal, broken: bool) {
+    super::stored_envelope::to_format_5(&j.db);
     if broken {
         j.db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
             .unwrap();
@@ -191,6 +192,14 @@ fn format3_journal(f: &Fixture, broken: bool) {
     seal_format_3(&j, broken);
 }
 
+fn expiry_tables(db: &Connection) -> &'static [&'static str] {
+    if scalar(db, VERSION) == Cell::Text("6".into()) {
+        &["observation_expiry", "observation_payloads", "observations"]
+    } else {
+        &["observation_expiry", "observation_payloads"]
+    }
+}
+
 fn format3_rows(f: &Fixture, days: &[i64]) {
     let mut j = f.create();
     for (i, day) in days.iter().enumerate() {
@@ -198,7 +207,7 @@ fn format3_rows(f: &Fixture, days: &[i64]) {
         register(&mut j, &s);
         let (id, _) = commit(&mut j, s);
         let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*day));
-        for table in ["observation_expiry", "observation_payloads"] {
+        for table in expiry_tables(&j.db) {
             j.db.execute(
                 &format!("UPDATE {table} SET expires_at_utc=?1 WHERE observation_id=?2"),
                 &[Param::Text(&at), Param::Text(&id)],
@@ -247,7 +256,7 @@ const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'"
 /// Expire drops the copy whenever it deletes records, so fixtures that test the copy itself
 /// keep their rows past any test clock.
 fn never_expire(db: &Connection) {
-    for table in ["observation_expiry", "observation_payloads"] {
+    for table in expiry_tables(db) {
         db.execute(
             &format!("UPDATE {table} SET expires_at_utc='2099-01-01T00:00:00.000000000Z'"),
             &[],
@@ -1005,10 +1014,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
 fn format_5_upgrade_survives_a_kill_after_the_copy() {
     let f = Fixture::new();
     let journal = f.create();
-    journal
-        .db
-        .execute("DROP TABLE IF EXISTS appshot_meta", &[])
-        .unwrap();
+    super::stored_envelope::to_format_5(&journal.db);
     journal.db.execute("DROP TABLE embedding", &[]).unwrap();
     journal
         .db
@@ -1040,12 +1046,25 @@ fn format_5_upgrade_survives_a_kill_after_the_copy() {
         Cell::Text(CURRENT_FORMAT.into())
     );
     let fresh = Fixture::new().create();
-    let catalog = |db: &Connection| {
+    let catalog = |db: &Connection| -> Vec<(String, String, String)> {
         db.query(
             "SELECT type, name, ifnull(sql,'') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2",
             &[],
         )
         .unwrap()
+        .into_iter()
+        .map(|row| {
+            let sql = text(&row[2])
+                .unwrap()
+                .replace("CREATE TABLE \"", "CREATE TABLE ")
+                .replace("\" (", " (");
+            (
+                text(&row[0]).unwrap().to_owned(),
+                text(&row[1]).unwrap().to_owned(),
+                sql,
+            )
+        })
+        .collect()
     };
     assert_eq!(catalog(&journal.db), catalog(&fresh.db));
 }
@@ -1056,7 +1075,7 @@ fn format_5_upgrade_survives_a_kill_after_the_copy() {
 /// `recover` (`fatfish init`) checks the format read-only first: a newer store with WAL
 /// frames is refused and `journal.db`, `-wal` and `-shm` stay byte-identical. With its index
 /// the format is read through the WAL (here it lives only there); without one, from the main
-/// file (here format 6 is checkpointed, and later frames follow).
+/// file (here format 7 is checkpointed, and later frames follow).
 #[test]
 fn recover_refuses_a_newer_format_before_any_wal_write() {
     for index in [true, false] {
@@ -1131,7 +1150,7 @@ fn expiry_that_deletes_records_drops_the_copy() {
         format3_journal(&f, false);
         let mut j = f.reopen();
         let original = fs::read(copy(&f)).unwrap();
-        for table in ["observation_expiry", "observation_payloads"] {
+        for table in expiry_tables(&j.db) {
             j.db.execute(
                 &format!("UPDATE {table} SET expires_at_utc='2026-11-02T00:00:00.000000000Z'"),
                 &[],
@@ -1209,7 +1228,7 @@ fn legacy_rows(f: &Fixture, days: &[i64]) {
         register(&mut j, &s);
         let (id, _) = commit(&mut j, s);
         let at = format_utc(OffsetDateTime::now_utc() + Duration::days(*day));
-        for table in ["observation_expiry", "observation_payloads"] {
+        for table in expiry_tables(&j.db) {
             j.db.execute(
                 &format!("UPDATE {table} SET expires_at_utc=?1 WHERE observation_id=?2"),
                 &[Param::Text(&at), Param::Text(&id)],
@@ -1272,7 +1291,7 @@ fn copy_rows(f: &Fixture) -> [Cell; 4] {
 }
 
 fn past_expiry(db: &Connection) {
-    for table in ["observation_expiry", "observation_payloads"] {
+    for table in expiry_tables(db) {
         db.execute(
             &format!("UPDATE {table} SET expires_at_utc='2026-01-01T00:00:00.000000000Z'"),
             &[],
@@ -1553,7 +1572,7 @@ fn a_dry_run_reads_without_writing() {
         register(&mut j, &s);
         ids.push(commit(&mut j, s).0);
     }
-    for table in ["observation_expiry", "observation_payloads"] {
+    for table in expiry_tables(&j.db) {
         j.db.execute(
             &format!("UPDATE {table} SET expires_at_utc='2026-01-01T00:00:00.000000000Z' WHERE observation_id=?1"),
             &[Param::Text(&ids[0])],
@@ -1937,7 +1956,7 @@ fn sigkill_during_each_schema_step_is_safe() {
             point: "after_commit",
             after: None,
         },
-        // 5 → 6 (6 stmts: CREATE payloads_v6, INSERT, DROP, RENAME, CREATE appshot_meta, version)
+        // 5 -> 6 (table rebuilds, compacting copy, f32->i8 vector migration, swap)
         Case {
             from: "5",
             to: "6",
@@ -1953,15 +1972,15 @@ fn sigkill_during_each_schema_step_is_safe() {
         Case {
             from: "5",
             to: "6",
-            point: "mid_rebuild",
-            after: Some("3"),
-        }, // after DROP payloads
+            point: "mid_copy",
+            after: None,
+        },
         Case {
             from: "5",
             to: "6",
-            point: "mid_rebuild",
-            after: Some("5"),
-        }, // before version
+            point: "mid_embed",
+            after: None,
+        },
         Case {
             from: "5",
             to: "6",
@@ -2074,6 +2093,18 @@ fn sigkill_during_each_schema_step_is_safe() {
         assert_eq!(fmt(&j.db), CURRENT_FORMAT);
         assert_eq!(content(&j.db), expected);
         assert_eq!(scalar(&j.db, "PRAGMA foreign_keys"), Cell::Integer(1));
+        assert_eq!(scalar(&j.db, "PRAGMA freelist_count"), Cell::Integer(0));
+        if case.from == "5" {
+            assert_eq!(
+                scalar(
+                    &j.db,
+                    "SELECT count(*) FROM embedding WHERE length(vec_i8)=260"
+                ),
+                Cell::Integer(1),
+                "from=5 point={}: embedding must migrate to 260-byte vec_i8",
+                case.point
+            );
+        }
         assert!(!j.db.legacy_key());
         assert!(
             !marker.exists() && !partial.exists(),
@@ -2164,8 +2195,7 @@ fn seal_at(from: &str) -> (Fixture, Cell) {
             register(&mut j, &s);
             commit(&mut j, s);
             never_expire(&j.db);
-            j.db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
-                .unwrap();
+            super::stored_envelope::to_format_5(&j.db);
             j.db.execute("DROP TABLE IF EXISTS embedding", &[]).unwrap();
             j.db.execute(
                 "UPDATE schema_meta SET value='4' WHERE key='schema_version'",
@@ -2184,49 +2214,26 @@ fn seal_at(from: &str) -> (Fixture, Cell) {
         "5" => {
             let f = Fixture::new();
             let mut j = f.create();
-            let s = submitted(&j, CANARY, "personal", DATE, false);
+            let s = submitted(&j, CANARY, "personal", DATE, true);
             register(&mut j, &s);
             commit(&mut j, s);
             never_expire(&j.db);
-            j.db.execute("DROP TABLE IF EXISTS appshot_meta", &[])
-                .unwrap();
-            j.db.execute("PRAGMA foreign_keys = OFF", &[]).unwrap();
-            for stmt in [
-                "CREATE TEMP TABLE payloads_v5_bak AS SELECT rowid AS rid, * FROM payloads",
-                "DROP TABLE payloads",
-                "CREATE TABLE payloads (\
-                   payload_id TEXT PRIMARY KEY,\
-                   workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),\
-                   modality TEXT NOT NULL CHECK(modality IN ('text','image')),\
-                   projection_version TEXT NOT NULL,\
-                   encoding TEXT NOT NULL CHECK(encoding IN ('approved-text-json','image/png')),\
-                   digest_scheme_version INTEGER NOT NULL CHECK(digest_scheme_version>=1),\
-                   keyed_digest BLOB NOT NULL CHECK(length(keyed_digest)=32),\
-                   data BLOB NOT NULL,\
-                   encoded_bytes INTEGER NOT NULL CHECK(encoded_bytes=length(data)),\
-                   created_at_utc TEXT NOT NULL,\
-                   CHECK((modality='text' AND encoding='approved-text-json' AND encoded_bytes BETWEEN 1 AND 524288)\
-                      OR (modality='image' AND encoding='image/png' AND encoded_bytes BETWEEN 1 AND 4194304)),\
-                   UNIQUE(workspace_id, modality, projection_version, encoding, digest_scheme_version, keyed_digest),\
-                   UNIQUE(payload_id, workspace_id, modality)\
-                 ) STRICT",
-                "INSERT INTO payloads(rowid,payload_id,workspace_id,modality,projection_version,encoding,digest_scheme_version,keyed_digest,data,encoded_bytes,created_at_utc)\
-                   SELECT rid,payload_id,workspace_id,modality,projection_version,encoding,digest_scheme_version,keyed_digest,data,encoded_bytes,created_at_utc FROM payloads_v5_bak",
-                "DROP TABLE payloads_v5_bak",
-            ] {
-                j.db.execute(stmt, &[]).unwrap();
-            }
-            j.db.execute("PRAGMA foreign_keys = ON", &[]).unwrap();
-            j.db.execute(
-                "UPDATE schema_meta SET value='5' WHERE key='schema_version'",
-                &[],
-            )
-            .unwrap();
+            drop(j);
+            assert_eq!(
+                backfill(&f.directory, f.key.as_ref(), &FakeEncoder).unwrap(),
+                1
+            );
+            let j = f.reopen();
+            super::stored_envelope::to_format_5(&j.db);
             assert!(super::super::checkpoint(&j.db).unwrap());
             let expected = content(&j.db);
             drop(j);
             let db = raw_open(&f);
             assert_eq!(scalar(&db, VERSION), Cell::Text("5".into()));
+            assert_eq!(
+                scalar(&db, "SELECT count(*) FROM embedding WHERE length(vec)=1024"),
+                Cell::Integer(1)
+            );
             assert_eq!(content(&db), expected);
             drop(db);
             (f, expected)

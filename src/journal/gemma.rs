@@ -1,6 +1,7 @@
 //! EmbeddingGemma 2, text only, 256 dimensions.
 //! Image, video and audio inputs are empty `[0, 512]` tensors.
-//! The ONNX Runtime library is a pinned local file. Nothing is downloaded.
+//! The ONNX Runtime library and model files are pinned local files verified
+//! once at startup. Nothing is downloaded.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -13,12 +14,14 @@ use tokenizers::{Tokenizer, TruncationParams};
 
 use super::hybrid::{
     Encoder, MODEL_ID, RUNTIME_TELEMETRY_OFF, runtime_library, runtime_telemetry_off,
+    verify_model_pins,
 };
 
 const DIM: usize = 256;
 const WIDE: usize = 768;
 const FEATURES: usize = 512;
 const MAX_TOKENS: usize = 512;
+const MAX_BATCH: usize = 16;
 
 pub struct Gemma {
     tokenizer: Tokenizer,
@@ -26,6 +29,7 @@ pub struct Gemma {
 }
 
 pub fn load(dir: &Path) -> Result<Gemma, String> {
+    verify_model_pins(dir)?;
     let lib = runtime_library(dir).ok_or_else(|| "onnx runtime is not installed".to_owned())?;
     init_runtime(&lib)?;
     let mut tokenizer =
@@ -79,35 +83,71 @@ impl Encoder for Gemma {
     }
 
     fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
-        self.embed(&format!("title: none | text: {text}"))
+        let mut out = self.embed_batch(&[format!("title: none | text: {text}")])?;
+        out.pop().ok_or_else(|| "embedding output is empty".into())
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
-        self.embed(&format!("task: search result | query: {text}"))
+        let mut out = self.embed_batch(&[format!("task: search result | query: {text}")])?;
+        out.pop().ok_or_else(|| "embedding output is empty".into())
+    }
+
+    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(MAX_BATCH) {
+            let formatted: Vec<String> = chunk
+                .iter()
+                .map(|t| format!("title: none | text: {t}"))
+                .collect();
+            out.extend(self.embed_batch(&formatted)?);
+        }
+        Ok(out)
     }
 }
 
 impl Gemma {
-    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
-        let encoding = self
-            .tokenizer
-            .encode(text, true)
-            .map_err(|err| err.to_string())?;
-        let ids: Vec<i64> = encoding.get_ids().iter().map(|id| i64::from(*id)).collect();
-        let mask: Vec<i64> = encoding
-            .get_attention_mask()
-            .iter()
-            .map(|value| i64::from(*value))
-            .collect();
-        let seq = i64::try_from(ids.len()).map_err(|_| "embedding input is too long")?;
-        if seq == 0 {
-            return Err("embedding input is empty".into());
+    /// Batched `[B, seq]` (`B = 1..=16`) ONNX inference with right-padding and attention mask.
+    pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        let batch = texts.len();
+        if batch == 0 || batch > MAX_BATCH {
+            return Err("embedding batch size out of range".into());
+        }
+        let mut encoded = Vec::with_capacity(batch);
+        let mut max_seq = 0usize;
+        for text in texts {
+            let enc = self
+                .tokenizer
+                .encode(text.as_str(), true)
+                .map_err(|err| err.to_string())?;
+            let len = enc.get_ids().len();
+            if len == 0 {
+                return Err("embedding input is empty".into());
+            }
+            if len > max_seq {
+                max_seq = len;
+            }
+            encoded.push(enc);
+        }
+        let seq = i64::try_from(max_seq).map_err(|_| "embedding input is too long")?;
+        let mut ids = vec![0i64; batch * max_seq];
+        let mut mask = vec![0i64; batch * max_seq];
+        for (row, enc) in encoded.iter().enumerate() {
+            let base = row * max_seq;
+            for (col, (&id, &m)) in enc
+                .get_ids()
+                .iter()
+                .zip(enc.get_attention_mask().iter())
+                .enumerate()
+            {
+                ids[base + col] = i64::from(id);
+                mask[base + col] = i64::from(m);
+            }
         }
         let mut session = self.session.lock().map_err(|_| "embedding lock")?;
         let outputs = session
             .run(ort::inputs![
-                "input_ids" => tensor_i64(seq, ids)?,
-                "attention_mask" => tensor_i64(seq, mask)?,
+                "input_ids" => tensor_i64(batch as i64, seq, ids)?,
+                "attention_mask" => tensor_i64(batch as i64, seq, mask)?,
                 "image_features" => empty_features()?,
                 "video_features" => empty_features()?,
                 "audio_features" => empty_features()?,
@@ -116,15 +156,20 @@ impl Gemma {
         let (_, data) = outputs["sentence_embedding"]
             .try_extract_tensor::<f32>()
             .map_err(|err| err.to_string())?;
-        if data.len() < WIDE {
+        if data.len() < batch * WIDE {
             return Err("embedding output is short".into());
         }
-        Ok(unit(&data[..DIM]))
+        let mut result = Vec::with_capacity(batch);
+        for row in 0..batch {
+            let start = row * WIDE;
+            result.push(unit(&data[start..start + DIM]));
+        }
+        Ok(result)
     }
 }
 
-fn tensor_i64(seq: i64, data: Vec<i64>) -> Result<Tensor<i64>, String> {
-    Tensor::from_array((vec![1, seq], data)).map_err(|err| err.to_string())
+fn tensor_i64(batch: i64, seq: i64, data: Vec<i64>) -> Result<Tensor<i64>, String> {
+    Tensor::from_array((vec![batch, seq], data)).map_err(|err| err.to_string())
 }
 
 fn empty_features() -> Result<Tensor<f32>, String> {

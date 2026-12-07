@@ -368,19 +368,31 @@ impl Engine {
         if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
             return Err(Error::of("workspace_mismatch"));
         }
+        let workspace = agents();
+        let existing = journal.registered_sources(&workspace)?;
         for feeder in Feeder::ALL {
-            let approved = json!({"source_id": source(feeder).as_str(), "kind": "agent",
+            let src = source(feeder);
+            let approved = json!({"source_id": src.as_str(), "kind": "agent",
                 "identity_method": "agent_feeder", "agent": {"feeder": feeder},
                 "approved_label": null, "approved_locator": null});
-            journal.register_source(&agents(), &source(feeder), &approved)?;
+            let encoded = serde_json::to_string(&approved).map_err(|_| Error::of("internal"))?;
+            if existing
+                .get(src.as_str())
+                .is_none_or(|(kind, json)| kind != "agent" || json != &encoded)
+            {
+                journal.register_source(&workspace, &src, &approved)?;
+            }
         }
         let mut authority = PolicyAuthority::new(MonotonicClock::default());
         authority
             .activate_policy(POLICY)
             .map_err(|_| Error::of("internal"))?;
-        let mut runtime = CaptureRuntime::with_sink(authority, journal);
-        runtime.gate_mut().verify_session();
-        runtime.resume().map_err(|_| Error::of("internal"))?;
+        authority.verify_session();
+        authority.resume().map_err(|_| Error::of("internal"))?;
+        journal
+            .persist_resume()
+            .map_err(|_| Error::of("internal"))?;
+        let runtime = CaptureRuntime::with_sink(authority, journal);
         Ok(Self { runtime })
     }
 
@@ -1034,6 +1046,15 @@ pub trait Reads {
         })
     }
 
+    /// Retained items matching `ids`, in caller order, each with its whole text.
+    fn show_many(&self, ids: &[&str]) -> Result<Vec<Hit>, Error> {
+        self.journal()
+            .items(&agents(), ids)?
+            .iter()
+            .map(|record| hit(record, usize::MAX))
+            .collect()
+    }
+
     /// A markdown brief for a task (BRA-185 v1.2): items matching any term,
     /// best bm25 first (ties newest first, then by id), or with no terms the
     /// newest since `brief.since`, packed to `brief.budget` x 4 bytes.
@@ -1056,17 +1077,7 @@ pub trait Reads {
         let journal = self.journal();
         let terms = (!words.is_empty()).then_some(terms);
         let (records, more) = journal.context(&agents(), terms, &filter)?;
-        let fields: Vec<_> = records.iter().filter_map(fields).collect();
-        let items: Vec<_> = fields
-            .iter()
-            .map(|(feeder, reference, id, text, has_image)| context::Item {
-                feeder: *feeder,
-                reference: reference.as_deref(),
-                id,
-                text,
-                has_image: *has_image,
-            })
-            .collect();
+        let items: Vec<_> = records.iter().filter_map(fields).collect();
         let empty =
             items.is_empty() && journal.recent(&agents(), &Filter::default(), 1)?.is_empty();
         Ok(context::pack(
@@ -1081,6 +1092,11 @@ pub trait Reads {
 
     fn status(&self) -> Result<Health, Error> {
         status::status(self.journal())
+    }
+
+    /// The oldest open coverage gap and the journal's formatted `generated_at`, if any.
+    fn open_gap(&self) -> Result<Option<(Gap, String)>, Error> {
+        status::open_gap(self.journal())
     }
 }
 
@@ -1478,9 +1494,9 @@ fn write_view_atomically(dest: &Path, bytes: &[u8], explicit_out: bool) -> Resul
     Ok(())
 }
 
-/// Retries a busy journal with jittered backoff, 50 ms doubling to 800 ms,
+/// Retries a busy journal with jittered backoff, 5 ms doubling to 800 ms,
 /// until `wait` runs out. A newer journal also reports its format, read
-/// under the writer lock.
+/// under a shared lock.
 fn waiting<T>(
     paths: &Paths,
     key: &[u8; 32],
@@ -1488,7 +1504,7 @@ fn waiting<T>(
     mut open: impl FnMut() -> Result<T, String>,
 ) -> Result<T, Error> {
     let start = Instant::now();
-    let mut delay = Duration::from_millis(50);
+    let mut delay = Duration::from_millis(5);
     loop {
         match open() {
             Err(code)
@@ -1531,20 +1547,22 @@ fn second(at: &str) -> Option<String> {
     at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok()
 }
 
-/// A record's feeder, ref, id, text, and whether an image is currently retained;
+/// A record's feeder, ref, locator, id, text, and whether an image is currently retained;
 /// none when its text has expired.
-fn fields(record: &Record) -> Option<(Feeder, Option<String>, &str, &str, bool)> {
+fn fields(record: &Record) -> Option<context::Item<'_>> {
     let envelope = &record.envelope;
     let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone()).ok()?;
-    let reference = envelope["item"]["ref"].as_str().map(str::to_owned);
+    let reference = envelope["item"]["ref"].as_str();
+    let locator = envelope["item"]["locator"].as_str();
     let id = envelope["observation_id"].as_str()?;
-    Some((
+    Some(context::Item {
         feeder,
         reference,
+        locator,
         id,
-        record.text.as_ref()?.as_str(),
-        record.image_availability == "retained",
-    ))
+        text: record.text.as_ref()?.as_str(),
+        has_image: record.image_availability == "retained",
+    })
 }
 
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
