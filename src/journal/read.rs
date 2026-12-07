@@ -1,12 +1,31 @@
+use super::compact::{self, stored};
 use super::*;
 
 impl Journal {
+    pub(super) fn format_version(&self) -> Result<u32, String> {
+        format_version_of(&self.db)
+    }
+
     pub fn inspect(&self, workspace: &WorkspaceId) -> Result<Inspection, String> {
         let now = canonical(&self.now())?;
         let params = [Param::Text(workspace.as_str()), Param::Text(&now)];
-        let oldest = self.db.scalar("SELECT min(o.wall_start_utc) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2)", &params)?;
-        let mut report=Inspection {
-            observations: integer(self.db.scalar("SELECT count(*) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2",&params)?)? as u64,
+        let v6 = self.format_version()? >= 6;
+        let (oldest_sql, count_sql, payloads_sql) = if v6 {
+            (
+                "SELECT min(o.wall_start_utc) FROM observations o WHERE o.workspace_id=?1 AND o.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2)",
+                "SELECT count(*) FROM observations o WHERE o.workspace_id=?1 AND o.expires_at_utc>?2",
+                "SELECT modality,count(*),sum(encoded_bytes) FROM payloads p WHERE workspace_id=?1 AND EXISTS(SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id WHERE r.payload_id=p.payload_id AND r.expires_at_utc>?2 AND o.expires_at_utc>?2) GROUP BY modality",
+            )
+        } else {
+            (
+                "SELECT min(o.wall_start_utc) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2)",
+                "SELECT count(*) FROM observations o JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2",
+                "SELECT modality,count(*),sum(encoded_bytes) FROM payloads p WHERE workspace_id=?1 AND EXISTS(SELECT 1 FROM observation_payloads r JOIN observation_expiry e USING(observation_id) WHERE r.payload_id=p.payload_id AND r.expires_at_utc>?2 AND e.expires_at_utc>?2) GROUP BY modality",
+            )
+        };
+        let oldest = self.db.scalar(oldest_sql, &params)?;
+        let mut report = Inspection {
+            observations: integer(self.db.scalar(count_sql, &params)?)? as u64,
             text_payloads: 0,
             image_payloads: 0,
             text_bytes: 0,
@@ -16,14 +35,15 @@ impl Journal {
                 _ => None,
             },
             directory_bytes: directory_bytes(&self.directory)?,
-            cleanup_pending: self.maintenance_failed || self.db.scalar(
-                "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
-                &[],
-            )? != Cell::Integer(0),
+            cleanup_pending: self.maintenance_failed
+                || self.db.scalar(
+                    "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
+                    &[],
+                )? != Cell::Integer(0),
             paused: self.paused,
             upgrade_marker_stuck: upgrading(&self.directory),
         };
-        let rows=self.db.query("SELECT modality,count(*),sum(encoded_bytes) FROM payloads p WHERE workspace_id=?1 AND EXISTS(SELECT 1 FROM observation_payloads r JOIN observation_expiry e USING(observation_id) WHERE r.payload_id=p.payload_id AND r.expires_at_utc>?2 AND e.expires_at_utc>?2) GROUP BY modality",&params)?;
+        let rows = self.db.query(payloads_sql, &params)?;
         for row in rows {
             let count = integer(row[1].clone())? as u64;
             let bytes = integer(row[2].clone())? as u64;
@@ -54,19 +74,35 @@ impl Journal {
         self.recent(workspace, &Filter::default(), limit)
     }
 
-    /// Format 4 and 5 walk captured time (`wall_start_utc`), newest first (BRA-241).
+    /// Format 4–6 walk captured time (`wall_start_utc`), newest first (BRA-241).
+    /// Format 6 reads denormalized `feeder` and `expires_at_utc` without joining `observation_expiry`.
     /// Formats 2 and 3 have no wall index; reads do not migrate.
     pub(super) fn recent_sql(&self, since: Option<&str>) -> Result<&'static str, String> {
-        let indexed = indexed_store(&self.db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[],
-        )?)?;
-        Ok(if indexed && since.is_none() {
+        let version = self.format_version()?;
+        Ok(if version >= 6 && since.is_none() {
             RECENT_SQL
-        } else if indexed {
+        } else if version >= 6 {
             RECENT_SINCE_SQL
+        } else if version >= 4 {
+            RECENT_V4_SQL
         } else {
             RECENT_LEGACY_SQL
+        })
+    }
+
+    pub(super) fn search_sql(&self) -> Result<&'static str, String> {
+        Ok(if self.format_version()? >= 6 {
+            SEARCH_SQL
+        } else {
+            SEARCH_LEGACY_SQL
+        })
+    }
+
+    pub(super) fn context_sql(&self) -> Result<&'static str, String> {
+        Ok(if self.format_version()? >= 6 {
+            CONTEXT_SQL
+        } else {
+            CONTEXT_LEGACY_SQL
         })
     }
 
@@ -98,19 +134,18 @@ impl Journal {
         limit: i64,
     ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
+        let now = canonical(&self.now())?;
         let rows = Zeroizing::new(self.db.query(
             self.recent_sql((!since.is_empty()).then_some(since.as_str()))?,
             &[
                 Param::Text(workspace.as_str()),
                 Param::Integer(limit),
-                Param::Text(&canonical(&self.now())?),
+                Param::Text(&now),
                 Param::Text(&since),
                 Param::Text(&feeders),
             ],
         )?);
-        rows.iter()
-            .map(|row| self.read_record(workspace, text(&row[0])?))
-            .collect()
+        self.read_records(workspace, &rows, &now)
     }
 
     pub fn search(
@@ -141,7 +176,7 @@ impl Journal {
         }
         let (since, feeders) = filter_params(filter)?;
         let rows = Zeroizing::new(self.db.query(
-            SEARCH_SQL,
+            self.search_sql()?,
             &[
                 Param::Text(&fts),
                 Param::Text(workspace.as_str()),
@@ -151,24 +186,218 @@ impl Journal {
                 Param::Integer(limit),
             ],
         )?);
-        rows.iter()
-            .map(|row| self.read_record(workspace, text(&row[0])?))
-            .collect()
+        self.read_records(workspace, &rows, &now)
     }
 
     /// One item by its observation id (the primary key), unless it is due to expire.
     pub fn item(&self, workspace: &WorkspaceId, id: &str) -> Result<Option<Record>, String> {
+        let sql = if self.format_version()? >= 6 {
+            ITEM_SQL
+        } else {
+            ITEM_LEGACY_SQL
+        };
+        let now = canonical(&self.now())?;
         let rows = Zeroizing::new(self.db.query(
-            "SELECT o.envelope_json FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.observation_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3",
+            sql,
             &[
                 Param::Text(id),
                 Param::Text(workspace.as_str()),
-                Param::Text(&canonical(&self.now())?),
+                Param::Text(&now),
             ],
         )?);
         rows.first()
-            .map(|row| self.read_record(workspace, text(&row[0])?))
+            .map(|row| self.read_record(workspace, row, &now))
             .transpose()
+    }
+
+    /// One live retained image payload for `id`, if the observation exists and its image
+    /// has not expired or been evicted.
+    pub fn item_image(
+        &self,
+        workspace: &WorkspaceId,
+        id: &str,
+    ) -> Result<Option<StoredImage>, String> {
+        let now = canonical(&self.now())?;
+        let mut rows = Zeroizing::new(self.db.query(
+            "SELECT p.encoding, p.data, o.envelope_json \
+             FROM observations o \
+             CROSS JOIN observation_expiry e USING(observation_id) \
+             CROSS JOIN observation_payloads r ON r.observation_id=o.observation_id AND r.workspace_id=o.workspace_id AND r.modality='image' \
+             CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality='image' \
+             WHERE o.observation_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3 AND r.expires_at_utc>?3",
+            &[
+                Param::Text(id),
+                Param::Text(workspace.as_str()),
+                Param::Text(&now),
+            ],
+        )?);
+        let Some(row) = rows.first_mut() else {
+            return Ok(None);
+        };
+        let encoding = text(&row[0])?.to_owned();
+        let Cell::Blob(raw) = &mut row[1] else {
+            return Err("journal_payload_type".into());
+        };
+        let bytes = Zeroizing::new(std::mem::take(raw));
+        let envelope = model::SensitiveJson(
+            serde_json::from_str(text(&row[2])?).map_err(|_| "journal_envelope_invalid")?,
+        );
+        let rep = envelope.0["representations"]
+            .as_array()
+            .and_then(|rs| rs.iter().find(|r| r["kind"] == "image"))
+            .ok_or("journal_envelope_invalid")?;
+        let width = rep["stored_width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("journal_envelope_invalid")?;
+        let height = rep["stored_height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("journal_envelope_invalid")?;
+        Ok(Some(StoredImage {
+            observation_id: id.to_owned(),
+            encoding,
+            width,
+            height,
+            bytes,
+        }))
+    }
+
+    /// Pins or unpins an observation's image so ring eviction never drops pinned frames.
+    pub fn set_image_pinned(&mut self, observation_id: &str, pinned: bool) -> Result<(), String> {
+        let flag = i64::from(pinned);
+        transaction(&self.db, || {
+            self.db.execute(
+                "INSERT INTO appshot_meta(observation_id, tiled_dhash, pinned) VALUES(?1, NULL, ?2) \
+                 ON CONFLICT(observation_id) DO UPDATE SET pinned=excluded.pinned",
+                &[Param::Text(observation_id), Param::Integer(flag)],
+            )
+        })?;
+        if !pinned {
+            let _ = self.evict_image_ring(self.image_ring_cap);
+        }
+        Ok(())
+    }
+
+    /// Enforces Carbon's rolling image ring cap (`512 MiB` default) over unpinned live image
+    /// payloads. Drops ONLY the `image` payload link (and orphaned blob) plus any materialized
+    /// `<views_dir>/<id>.*` file, keeping the observation and its text intact (`image_availability = "expired"`).
+    pub fn evict_image_ring(&mut self, cap_bytes: u64) -> Result<Vec<String>, String> {
+        let now = canonical(&self.now())?;
+        let has_meta = self.db.scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='appshot_meta'",
+            &[],
+        )? == Cell::Integer(1);
+        let quick_sql = "SELECT COALESCE(SUM(p.encoded_bytes), 0) FROM payloads p \
+             WHERE p.modality='image' \
+             AND EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id AND r.modality='image' AND r.expires_at_utc>?1)";
+        let total = integer(self.db.scalar(quick_sql, &[Param::Text(&now)])?)? as u64;
+        if total <= cap_bytes {
+            return Ok(Vec::new());
+        }
+        let rows_sql = if has_meta {
+            "SELECT r.observation_id, r.payload_id, p.encoded_bytes, o.wall_start_utc, COALESCE(m.pinned, 0), m.tiled_dhash \
+             FROM observation_payloads r \
+             JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality='image' \
+             JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id \
+             LEFT JOIN appshot_meta m ON m.observation_id=r.observation_id \
+             WHERE r.modality='image' AND r.expires_at_utc>?1 \
+             ORDER BY o.wall_start_utc ASC, o.device_sequence ASC"
+        } else {
+            "SELECT r.observation_id, r.payload_id, p.encoded_bytes, o.wall_start_utc, 0, NULL \
+             FROM observation_payloads r \
+             JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality='image' \
+             JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id \
+             WHERE r.modality='image' AND r.expires_at_utc>?1 \
+             ORDER BY o.wall_start_utc ASC, o.device_sequence ASC"
+        };
+        let rows = self.db.query(rows_sql, &[Param::Text(&now)])?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let obs_id = text(&row[0])?.to_owned();
+            let payload_id = text(&row[1])?.to_owned();
+            let encoded_bytes = integer(row[2].clone())? as u64;
+            let wall = text(&row[3])?;
+            let captured_secs = OffsetDateTime::parse(wall, &Rfc3339)
+                .map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
+                .unwrap_or(0.0);
+            let pinned = integer(row[4].clone())? != 0;
+            let dhash = match &row[5] {
+                Cell::Blob(blob) if blob.len() == 128 => {
+                    let arr: [u8; 128] = blob.as_slice().try_into().expect("128 bytes");
+                    Some(crate::appshot::TiledDhash::from_bytes(&arr))
+                }
+                _ => None,
+            };
+            entries.push(crate::appshot::RingEntry {
+                observation_id: obs_id,
+                payload_id,
+                encoded_bytes,
+                captured_secs,
+                pinned,
+                dhash,
+            });
+        }
+        let now_secs = OffsetDateTime::parse(&now, &Rfc3339)
+            .map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
+            .unwrap_or(0.0);
+        let evicted = crate::appshot::select_evictions(&entries, now_secs, cap_bytes);
+        if evicted.is_empty() {
+            return Ok(Vec::new());
+        }
+        transaction(&self.db, || {
+            for id in &evicted {
+                self.db.execute(
+                    "DELETE FROM observation_payloads WHERE observation_id=?1 AND modality='image'",
+                    &[Param::Text(id)],
+                )?;
+            }
+            collect_orphans(&self.db)
+        })?;
+        if let Some(views_dir) = &self.views_dir {
+            unlink_views(views_dir, &evicted, false);
+        }
+        let _ = self.checkpoint();
+        Ok(evicted)
+    }
+
+    /// Retained items matching `ids`, in caller order (duplicates deduplicated, missing ids omitted).
+    pub fn items(&self, workspace: &WorkspaceId, ids: &[&str]) -> Result<Vec<Record>, String> {
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for &id in ids {
+            if seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() == 1 {
+            return Ok(self.item(workspace, unique[0])?.into_iter().collect());
+        }
+        let now = canonical(&self.now())?;
+        let mut by_id: BTreeMap<String, Vec<Cell>> = BTreeMap::new();
+        for chunk in unique.chunks(READ_BATCH_CHUNK) {
+            let encoded = serde_json::to_string(chunk).map_err(|_| "journal_read_failed")?;
+            let rows = Zeroizing::new(self.db.query(
+                ITEMS_SQL,
+                &[
+                    Param::Text(workspace.as_str()),
+                    Param::Text(&now),
+                    Param::Text(&encoded),
+                ],
+            )?);
+            for row in rows.iter() {
+                if row.len() < 2 {
+                    return Err("journal_read_failed".into());
+                }
+                by_id.insert(text(&row[1])?.to_owned(), row.clone());
+            }
+        }
+        let ordered: Zeroizing<Vec<Vec<Cell>>> =
+            Zeroizing::new(unique.iter().filter_map(|id| by_id.remove(*id)).collect());
+        self.read_records(workspace, &ordered, &now)
     }
 
     /// `fatfish context` candidates: up to 100 records matching any term, best bm25 first,
@@ -205,7 +434,7 @@ impl Journal {
                     return Ok((Vec::new(), false));
                 };
                 self.db.query(
-                    CONTEXT_SQL,
+                    self.context_sql()?,
                     &[
                         Param::Text(&expr),
                         Param::Text(workspace.as_str()),
@@ -227,9 +456,48 @@ impl Journal {
             )?,
         });
         let more = rows.len() as i64 > CONTEXT_ROWS;
-        let records = rows.iter().take(CONTEXT_ROWS as usize);
-        let records = records.map(|row| self.read_record(workspace, text(&row[0])?));
-        Ok((records.collect::<Result<_, _>>()?, more))
+        let kept = &rows[..rows.len().min(CONTEXT_ROWS as usize)];
+        Ok((self.read_records(workspace, kept, &now)?, more))
+    }
+
+    /// Oldest retained observation with at least one retained payload (wall start, canonical).
+    pub fn oldest_evidence(&self, workspace: &WorkspaceId) -> Result<Option<String>, String> {
+        let now = canonical(&self.now())?;
+        let cell = self.db.scalar(
+            OLDEST_EVIDENCE_SQL,
+            &[Param::Text(workspace.as_str()), Param::Text(&now)],
+        )?;
+        Ok(match cell {
+            Cell::Text(at) => Some(at),
+            _ => None,
+        })
+    }
+
+    /// Newest retained observation for one source, or any source in the workspace.
+    pub fn latest_event(
+        &self,
+        workspace: &WorkspaceId,
+        source: Option<&SourceId>,
+    ) -> Result<Option<String>, String> {
+        let now = canonical(&self.now())?;
+        let cell = match source {
+            Some(source) => self.db.scalar(
+                LATEST_SOURCE_EVENT_SQL,
+                &[
+                    Param::Text(source.as_str()),
+                    Param::Text(workspace.as_str()),
+                    Param::Text(&now),
+                ],
+            )?,
+            None => self.db.scalar(
+                LATEST_WORKSPACE_EVENT_SQL,
+                &[Param::Text(workspace.as_str()), Param::Text(&now)],
+            )?,
+        };
+        Ok(match cell {
+            Cell::Text(at) => Some(at),
+            _ => None,
+        })
     }
 
     /// A source's newest retained item (wall start, canonical) and how many distinct
@@ -240,18 +508,74 @@ impl Journal {
         source: &SourceId,
     ) -> Result<(Option<String>, u64), String> {
         let now = canonical(&self.now())?;
+        let (indexed, fast) = self.activity_mode(&now)?;
+        self.activity_with(workspace, source, &now, indexed, fast)
+    }
+
+    /// Batched `activity()` across multiple sources: checks `schema_version` and
+    /// `observation_expiry` once for the whole set instead of once per source.
+    pub fn activities(
+        &self,
+        workspace: &WorkspaceId,
+        sources: &[SourceId],
+    ) -> Result<Vec<(Option<String>, u64)>, String> {
+        let now = canonical(&self.now())?;
+        let (indexed, fast) = self.activity_mode(&now)?;
+        sources
+            .iter()
+            .map(|source| self.activity_with(workspace, source, &now, indexed, fast))
+            .collect()
+    }
+
+    fn activity_mode(&self, now: &str) -> Result<(bool, bool), String> {
+        // Format 2 and 3 have no locator column. Reads do not migrate, so they
+        // still count from the envelope; a writer open runs the schema steps first.
+        let indexed = self.format_version()? >= 4;
+        // Only observation expiry affects `observations`: gap-only expiry does not disable
+        // the covering-index skip-scan.
+        let fast = indexed && !has_expired_observations(&self.db, now)?;
+        Ok((indexed, fast))
+    }
+
+    fn activity_with(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+        now: &str,
+        indexed: bool,
+        fast: bool,
+    ) -> Result<(Option<String>, u64), String> {
+        // When no observation is due to expire, skip-scan the covering indexes: 1 seek for
+        // max(wall_start_utc) and D+1 seeks for count(DISTINCT locator) instead of scanning
+        // every row. Fall back to ACTIVITY_SQL when expired observations remain so expiry
+        // filtering stays exact.
+        if fast {
+            let params = [
+                Param::Text(source.as_str()),
+                Param::Text(workspace.as_str()),
+            ];
+            let last = match self.db.scalar(ACTIVITY_LAST_SQL, &params)? {
+                Cell::Text(at) => Some(at),
+                _ => None,
+            };
+            if last.is_none() {
+                return Ok((None, 0));
+            }
+            let locators = integer(self.db.scalar(ACTIVITY_LOCATORS_SQL, &params)?)? as u64;
+            return Ok((last, locators));
+        }
         let params = [
             Param::Text(source.as_str()),
             Param::Text(workspace.as_str()),
-            Param::Text(&now),
+            Param::Text(now),
         ];
-        // Format 2 and 3 have no locator column. Reads do not migrate, so they
-        // still count from the envelope; a writer open runs the schema steps first.
-        let sql = if indexed_store(&self.db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[],
-        )?)? {
-            ACTIVITY_SQL
+        // Format 6 covers locator, wall_start_utc and expires_at_utc in one index scan.
+        // Formats 4–5 join observation_expiry; formats 2–3 extract locator from the envelope.
+        let sql = if indexed {
+            match self.format_version()? {
+                6.. => ACTIVITY_SQL,
+                _ => ACTIVITY_V4_SQL,
+            }
         } else {
             ACTIVITY_LEGACY_SQL
         };
@@ -292,58 +616,73 @@ impl Journal {
             .collect()
     }
 
-    fn read_record(&self, workspace: &WorkspaceId, encoded: &str) -> Result<Record, String> {
-        let mut envelope = model::SensitiveJson(
-            serde_json::from_str(encoded).map_err(|_| "journal_envelope_invalid")?,
-        );
-        let id = envelope.0["observation_id"]
-            .as_str()
-            .ok_or("journal_envelope_invalid")?;
+    /// From a `stored!()` row (formats 2–6).
+    fn read_record(
+        &self,
+        workspace: &WorkspaceId,
+        row: &[Cell],
+        now: &str,
+    ) -> Result<Record, String> {
+        let (id, mut record) = parse_row(row)?;
         let mut rows = Zeroizing::new(self.db.query(
             READ_RECORD_SQL,
             &[
-                Param::Text(id),
+                Param::Text(&id),
                 Param::Text(workspace.as_str()),
-                Param::Text(&canonical(&self.now())?),
+                Param::Text(now),
             ],
         )?);
-        let historical = |kind: &str| {
-            if envelope.0["representations"]
-                .as_array()
-                .is_some_and(|rs| rs.iter().any(|r| r["kind"] == kind))
-            {
-                "expired"
-            } else {
-                "unavailable"
-            }
-        };
-        let mut record = Record {
-            text_availability: historical("text"),
-            image_availability: historical("image"),
-            envelope: envelope.0.take(),
-            text: None,
-        };
         for row in rows.iter_mut() {
-            match text(&row[0])? {
-                "text" => {
-                    let Cell::Blob(bytes) = &mut row[1] else {
-                        return Err("journal_payload_type".into());
-                    };
-                    let bytes = Zeroizing::new(std::mem::take(bytes));
-                    record.text =
-                        Some(schema::text_body(&bytes).map_err(|_| "journal_payload_invalid")?);
-                    record.text_availability = "retained";
-                }
-                "image" => {
-                    record.image_availability = "retained";
-                    if let Cell::Blob(bytes) = &mut row[1] {
-                        bytes.zeroize();
-                    }
-                }
-                _ => return Err("journal_payload_type".into()),
-            }
+            let [modality, data] = row.as_mut_slice() else {
+                return Err("journal_read_failed".into());
+            };
+            apply_payload(&mut record, modality, data)?;
         }
         Ok(record)
+    }
+
+    fn read_records(
+        &self,
+        workspace: &WorkspaceId,
+        stored_rows: &[Vec<Cell>],
+        now: &str,
+    ) -> Result<Vec<Record>, String> {
+        if stored_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        if stored_rows.len() == 1 {
+            return Ok(vec![self.read_record(workspace, &stored_rows[0], now)?]);
+        }
+        let mut records = Vec::with_capacity(stored_rows.len());
+        let mut ids = Vec::with_capacity(stored_rows.len());
+        let mut by_id = BTreeMap::new();
+        for row in stored_rows {
+            let (id, record) = parse_row(row)?;
+            let idx = records.len();
+            by_id.insert(id.clone(), idx);
+            ids.push(id);
+            records.push(record);
+        }
+        for chunk in ids.chunks(READ_BATCH_CHUNK) {
+            let ids_json = serde_json::to_string(chunk).map_err(|_| "journal_read_failed")?;
+            let mut rows = Zeroizing::new(self.db.query(
+                READ_RECORDS_SQL,
+                &[
+                    Param::Text(workspace.as_str()),
+                    Param::Text(now),
+                    Param::Text(&ids_json),
+                ],
+            )?);
+            for row in rows.iter_mut() {
+                let [obs_id, modality, data] = row.as_mut_slice() else {
+                    return Err("journal_read_failed".into());
+                };
+                if let Some(&idx) = by_id.get(text(obs_id)?) {
+                    apply_payload(&mut records[idx], modality, data)?;
+                }
+            }
+        }
+        Ok(records)
     }
 
     pub fn preview_forget(&self, scope: &Forget) -> Result<u64, String> {
@@ -400,6 +739,19 @@ impl Journal {
         let now = canonical(&self.now())?;
         drop_pre_upgrade_copy(&self.directory, (!matched).then_some(now.as_str()))?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
+        let forgotten_ids: Vec<String> =
+            if self.views_dir.is_some() && !matches!(scope, Forget::All) {
+                self.db
+                    .query(
+                        &format!("SELECT observation_id FROM observations WHERE {predicate}"),
+                        &params,
+                    )?
+                    .iter()
+                    .filter_map(|row| text(&row[0]).ok().map(str::to_owned))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         transaction(&self.db, || {
             self.db.execute(
                 &format!("DELETE FROM observations WHERE {predicate}"),
@@ -410,6 +762,9 @@ impl Journal {
             }
             collect_orphans(&self.db)
         })?;
+        if let Some(views_dir) = &self.views_dir {
+            unlink_views(views_dir, &forgotten_ids, matches!(scope, Forget::All));
+        }
         self.invalidate_vectors();
         if matches!(scope, Forget::All) {
             self.pending_gaps.clear();
@@ -451,7 +806,7 @@ impl Journal {
             }
             return Ok(());
         }
-        expire_due(&self.db, &self.directory, &now)?;
+        expire_due(&self.db, &self.directory, self.views_dir.as_deref(), &now)?;
         self.invalidate_vectors();
         let _ = self.checkpoint();
         Ok(())
@@ -502,10 +857,17 @@ impl Snapshot {
         let (predicate, values) = forget_predicate(scope)?;
         let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         params.push(Param::Text(&now));
-        let sql = format!(
-            "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
-            params.len()
-        );
+        let sql = if format_version_of(&self.db)? >= 6 {
+            format!(
+                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND expires_at_utc>?{}",
+                params.len()
+            )
+        } else {
+            format!(
+                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
+                params.len()
+            )
+        };
         let rows = self.db.query(&sql, &params)?;
         let at = |cell: &Cell| match cell {
             Cell::Text(at) => Some(at.clone()),
@@ -537,7 +899,7 @@ impl Snapshot {
             "SELECT value FROM schema_meta WHERE key='schema_version'",
             &[],
         )?;
-        if self.db.legacy_key() || !indexed_store(&version)? {
+        if self.db.legacy_key() || version != Cell::Text(CURRENT_FORMAT.into()) {
             return Ok(matched);
         }
         let now = self.now()?;
@@ -577,11 +939,24 @@ fn forget_gaps(db: &Connection, scope: &Forget, due: Option<&str>) -> Result<u64
     Ok(integer(gaps)? as u64)
 }
 
+fn has_expired_observations(db: &Connection, now: &str) -> Result<bool, String> {
+    Ok(db.scalar(
+        "SELECT EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",
+        &[Param::Text(now)],
+    )? != Cell::Integer(0))
+}
+
 /// What expiry deletes at `now` (canonical): (records, coverage gaps). Every format this build
 /// opens has these tables and columns (format 2 differs only in `sources` and
 /// `coverage_gaps.feeder`), so it also runs on the old store before an upgrade copies it.
 pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String> {
-    let records=db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",&[Param::Text(now)])? != Cell::Integer(0);
+    let v6 = format_version_of(db).unwrap_or(0) >= 6;
+    let records_sql = if v6 {
+        "SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observations WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)"
+    };
+    let records = db.scalar(records_sql, &[Param::Text(now)])? != Cell::Integer(0);
     let gaps = db.scalar(
         "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
         &[Param::Text(&expiry(now, -7)?)],
@@ -589,9 +964,14 @@ pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String
     Ok((records, gaps))
 }
 
-/// What expiry does once rows are due: the copy first, then the DELETE. Shared by every
-/// open and by the read commands (BRA-187).
-pub(super) fn expire_due(db: &Connection, directory: &Path, now: &str) -> Result<(), String> {
+/// What expiry does once rows are due: the copy first, then the DELETE, then view unlinks.
+/// Shared by every open and by the read commands (BRA-187).
+pub(super) fn expire_due(
+    db: &Connection,
+    directory: &Path,
+    views_dir: Option<&Path>,
+    now: &str,
+) -> Result<(), String> {
     // Expired rows (records or gaps) must not live on in the pre-upgrade copy: it goes first,
     // as in forget, so a copy that cannot be removed deletes nothing and the next expire
     // retries both. The journal is open, so its store is at the current format and no
@@ -600,12 +980,81 @@ pub(super) fn expire_due(db: &Connection, directory: &Path, now: &str) -> Result
     // them first and dropped any older copy that held them. Every other copy predates this
     // expiry, so it goes, even on a later open that only removes a stuck marker.
     drop_pre_upgrade_copy(directory, None)?;
-    delete_expired(db, now)
+    let expired_ids: Vec<String> = if views_dir.is_some() {
+        db.query(
+            "SELECT DISTINCT observation_id FROM observation_payloads WHERE modality='image' AND expires_at_utc<=?1 \
+             UNION SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1",
+            &[Param::Text(now)],
+        )?
+        .iter()
+        .filter_map(|row| text(&row[0]).ok().map(str::to_owned))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    delete_expired(db, now)?;
+    if let Some(dir) = views_dir {
+        unlink_views(dir, &expired_ids, false);
+    }
+    Ok(())
+}
+
+/// Atomically unlinks materialized view files in `<cache>/views/` for expired, evicted, or
+/// forgotten items. Never follows symlinks and fsyncs the directory when files are removed.
+pub(crate) fn unlink_views(views_dir: &Path, ids: &[String], all: bool) {
+    let Ok(meta) = fs::symlink_metadata(views_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let mut removed = false;
+    if all {
+        if let Ok(entries) = fs::read_dir(views_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_img = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| matches!(ext, "webp" | "png"));
+                let is_temp = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with(".fatfish-view."));
+                if (is_img || is_temp)
+                    && fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                    && fs::remove_file(&path).is_ok()
+                {
+                    removed = true;
+                }
+            }
+        }
+    } else {
+        for id in ids {
+            if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+                continue;
+            }
+            for ext in ["webp", "png"] {
+                let path = views_dir.join(format!("{id}.{ext}"));
+                if fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                    && fs::remove_file(&path).is_ok()
+                {
+                    removed = true;
+                }
+            }
+        }
+    }
+    if removed {
+        let _ = File::open(views_dir).and_then(|d| d.sync_all());
+    }
 }
 
 /// The expiry DELETE, in its own transaction; secure_delete scrubs the freed pages.
 pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
     let gaps_before = expiry(now, -7)?;
+    let v6 = format_version_of(db).unwrap_or(0) >= 6;
     transaction(db, || {
         db.execute(
             "DELETE FROM observation_payloads WHERE expires_at_utc<=?1",
@@ -613,7 +1062,17 @@ pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
         )?;
         #[cfg(test)]
         tests::rekey::expire_fault()?;
-        db.execute("DELETE FROM observations WHERE observation_id IN (SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1)", &[Param::Text(now)])?;
+        if v6 {
+            db.execute(
+                "DELETE FROM observations WHERE expires_at_utc<=?1 OR observation_id IN (SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1)",
+                &[Param::Text(now)],
+            )?;
+        } else {
+            db.execute(
+                "DELETE FROM observations WHERE observation_id IN (SELECT observation_id FROM observation_expiry WHERE expires_at_utc<=?1)",
+                &[Param::Text(now)],
+            )?;
+        }
         db.execute(
             "DELETE FROM coverage_gaps WHERE wall_end_utc<=?1",
             &[Param::Text(&gaps_before)],
@@ -622,9 +1081,14 @@ pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
     })
 }
 
-fn indexed_store(version: &Cell) -> Result<bool, String> {
-    match version {
-        Cell::Text(stored) => Ok(stored != "2" && stored != "3"),
+pub(super) fn format_version_of(db: &Connection) -> Result<u32, String> {
+    match db.scalar(
+        "SELECT value FROM schema_meta WHERE key='schema_version'",
+        &[],
+    )? {
+        Cell::Text(stored) => stored
+            .parse::<u32>()
+            .map_err(|_| "journal_schema_version_blocked".into()),
         _ => Err("journal_column_type".into()),
     }
 }
@@ -648,42 +1112,83 @@ fn collect_orphans(db: &Connection) -> Result<(), String> {
 }
 
 /// `?4` is the canonical `since` ('' for none), `?5` a JSON array of feeders ('[]' for all).
+/// Format 6 reads denormalized `o.feeder` directly without `json_extract`.
 macro_rules! filter {
+    () => {
+        "o.wall_start_utc>=?4 AND (?5='[]' OR o.feeder IN (SELECT value FROM json_each(?5)))"
+    };
+}
+macro_rules! filter_legacy {
     () => {
         "o.wall_start_utc>=?4 AND (?5='[]' OR json_extract(o.envelope_json,'$.source.agent.feeder') IN (SELECT value FROM json_each(?5)))"
     };
 }
 
-// Format 4/5: observations_by_scope_time is (workspace, wall_start, device_sequence), so
-// ORDER BY wall time does not sort. INDEXED BY keeps that walk whether `since` is set
-// (range) or empty (whole workspace, still wall order). CROSS JOIN keeps o ahead of
-// expiry. Plan pinned by journal::tests::plans.
+// Format 6: observations_by_scope_time is (workspace_id, wall_start_utc, device_sequence,
+// expires_at_utc, feeder), so ORDER BY wall time does not sort and expiry/feeder filter
+// without joining observation_expiry or calling json_extract. Plan pinned by journal::tests::plans.
 // ?1 workspace, ?2 limit, ?3 now, ?4 since, ?5 feeders.
 pub(super) const RECENT_SQL: &str = concat!(
-    "SELECT envelope_json FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
+    "SELECT ",
+    stored!(),
+    " FROM observations o INDEXED BY observations_by_scope_time WHERE o.workspace_id=?1 AND o.expires_at_utc>?3 AND ",
     filter!(),
     " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
 );
 // Same statement; kept so recent_sql can name the since path.
 pub(super) const RECENT_SINCE_SQL: &str = RECENT_SQL;
+const RECENT_V4_SQL: &str = concat!(
+    "SELECT ",
+    stored!(),
+    " FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
+    filter_legacy!(),
+    " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
+);
 const RECENT_LEGACY_SQL: &str = concat!(
-    "SELECT envelope_json FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
-    filter!(),
+    "SELECT ",
+    stored!(),
+    " FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?3 AND ",
+    filter_legacy!(),
     " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
 );
 
-// CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive, every other
-// table is a keyed lookup, and the feeder filter's json_each is the only other scan. The
-// planner's own order scanned the workspace first. Plans pinned by journal::tests::plans.
-// One text payload per observation, so the join does not repeat a row.
+const ITEM_SQL: &str = concat!(
+    "SELECT ",
+    stored!(),
+    " FROM observations o WHERE o.observation_id=?1 AND o.workspace_id=?2 AND o.expires_at_utc>?3"
+);
+const ITEM_LEGACY_SQL: &str = concat!(
+    "SELECT ",
+    stored!(),
+    " FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.observation_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3"
+);
+
+// CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive,
+// payload_refs_by_payload covers r, and o is a PK lookup carrying denormalized feeder
+// and expires_at_utc (no observation_expiry join, no json_extract). Plans pinned by
+// journal::tests::plans.
 // Rank: best bm25 (SQLite's score is lower for a closer match), then newest captured,
 // then device_sequence, then id (BRA-241).
 // ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders. Search passes the limit as ?6.
 macro_rules! ranked_match {
     ($limit:literal) => {
         concat!(
-            "SELECT o.envelope_json FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
+            "SELECT ",
+            stored!(),
+            " FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND o.expires_at_utc>?3 AND ",
             filter!(),
+            " ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
+            $limit
+        )
+    };
+}
+macro_rules! ranked_match_legacy {
+    ($limit:literal) => {
+        concat!(
+            "SELECT ",
+            stored!(),
+            " FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
+            filter_legacy!(),
             " ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
             $limit
         )
@@ -691,24 +1196,98 @@ macro_rules! ranked_match {
 }
 // Search ANDs its terms.
 pub(super) const SEARCH_SQL: &str = ranked_match!("?6");
+pub(super) const SEARCH_LEGACY_SQL: &str = ranked_match_legacy!("?6");
 // Context ORs its terms (BRA-193: the planner's own order was quadratic).
 pub(super) const CONTEXT_SQL: &str = ranked_match!("101");
+const CONTEXT_LEGACY_SQL: &str = ranked_match_legacy!("101");
 /// What `context` uses of the 101 rows it reads; the 101st only says there are more.
 const CONTEXT_ROWS: i64 = 100;
-// observations_by_source_locator covers locator, wall_start_utc and observation_id.
-// The primary key is TEXT, not the rowid, so omitting observation_id reads every
-// envelope. Expiry is a keyed lookup. Plan pinned by journal::tests::plans.
+// Format 6: observations_by_source_locator covers locator, wall_start_utc and expires_at_utc,
+// so activity needs no table lookup and no observation_expiry join. Plan pinned by journal::tests::plans.
 // ?1 source, ?2 workspace, ?3 now.
-pub(super) const ACTIVITY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT o.locator) FROM observations o INDEXED BY observations_by_source_locator CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
+pub(super) const ACTIVITY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT o.locator) FROM observations o INDEXED BY observations_by_source_locator WHERE o.source_id=?1 AND o.workspace_id=?2 AND o.expires_at_utc>?3";
+const ACTIVITY_V4_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT o.locator) FROM observations o INDEXED BY observations_by_source_locator CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
+/// Fast non-expired activity: 1 index seek for latest wall time.
+pub(super) const ACTIVITY_LAST_SQL: &str = "SELECT o.wall_start_utc FROM observations o INDEXED BY observations_by_source_time WHERE o.source_id=?1 AND o.workspace_id=?2 ORDER BY o.wall_start_utc DESC LIMIT 1";
+/// Fast non-expired distinct locators: recursive CTE loose index skip-scan (D+1 seeks).
+pub(super) const ACTIVITY_LOCATORS_SQL: &str = "WITH RECURSIVE loc(v) AS (SELECT (SELECT o.locator FROM observations o INDEXED BY observations_by_source_locator WHERE o.source_id=?1 AND o.workspace_id=?2 AND o.locator IS NOT NULL ORDER BY o.locator ASC LIMIT 1) UNION ALL SELECT (SELECT o.locator FROM observations o INDEXED BY observations_by_source_locator WHERE o.source_id=?1 AND o.workspace_id=?2 AND o.locator > loc.v ORDER BY o.locator ASC LIMIT 1) FROM loc WHERE loc.v IS NOT NULL) SELECT count(v) FROM loc";
+/// Fast oldest retained evidence: 1 index seek over observations_by_scope_time.
+pub(super) const OLDEST_EVIDENCE_SQL: &str = "SELECT o.wall_start_utc FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2) ORDER BY o.wall_start_utc ASC LIMIT 1";
+/// Fast latest retained event for one source (?1 source, ?2 workspace, ?3 now).
+pub(super) const LATEST_SOURCE_EVENT_SQL: &str = "SELECT o.wall_start_utc FROM observations o INDEXED BY observations_by_source_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3 ORDER BY o.wall_start_utc DESC LIMIT 1";
+/// Fast latest retained event across the workspace (?1 workspace, ?2 now).
+pub(super) const LATEST_WORKSPACE_EVENT_SQL: &str = "SELECT o.wall_start_utc FROM observations o INDEXED BY observations_by_scope_time CROSS JOIN observation_expiry e USING(observation_id) WHERE o.workspace_id=?1 AND e.expires_at_utc>?2 ORDER BY o.wall_start_utc DESC LIMIT 1";
 /// Format 2 and 3: the locator still lives only in the envelope.
 const ACTIVITY_LEGACY_SQL: &str = "SELECT max(o.wall_start_utc),count(DISTINCT json_extract(o.envelope_json,'$.item.locator')) FROM observations o CROSS JOIN observation_expiry e USING(observation_id) WHERE o.source_id=?1 AND o.workspace_id=?2 AND e.expires_at_utc>?3";
 // Rate-limited points kept 7 days: a scan of a handful of rows. Plan pinned.
 // ?1 the oldest wall end expiry keeps.
 pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
 const GAPS_FORMAT_2_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,NULL FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
+/// Batch size for `ITEMS_SQL` and `READ_RECORDS_SQL`: 25 max-sized (512 KiB) text payloads stay
+/// well below `Connection::query`'s 16 MiB `MAX_RESULT_BYTES` cap while keeping round-trips low.
+const READ_BATCH_CHUNK: usize = 25;
 // This observation's refs drive and payloads are looked up by key, never scanned by workspace.
+// Image bytes are omitted here (only presence is needed for `image_availability`), keeping large
+// image blobs out of `Connection::query`'s 16 MiB result cap.
 // ?1 observation id, ?2 workspace, ?3 now.
-pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,p.data FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
+pub(super) const READ_RECORD_SQL: &str = "SELECT p.modality,CASE WHEN p.modality='text' THEN p.data END FROM observation_payloads r CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality WHERE r.observation_id=?1 AND r.workspace_id=?2 AND r.expires_at_utc>?3";
+// Batched payload fetch for kept observation ids (eliminates N+1 READ_RECORD_SQL).
+// ?1 workspace, ?2 now, ?3 JSON array of observation ids.
+pub(super) const READ_RECORDS_SQL: &str = "SELECT r.observation_id,p.modality,CASE WHEN p.modality='text' THEN p.data END FROM json_each(?3) j CROSS JOIN observation_payloads r ON r.observation_id=j.value AND r.workspace_id=?1 AND r.expires_at_utc>?2 CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality=r.modality";
+// Batched envelope fetch by observation ids (formats 2–6 via stored!()).
+// ?1 workspace, ?2 now, ?3 JSON array of observation ids.
+pub(super) const ITEMS_SQL: &str = concat!(
+    "SELECT ",
+    stored!(),
+    " FROM json_each(?3) j CROSS JOIN observations o ON o.observation_id=j.value AND o.workspace_id=?1 CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE e.expires_at_utc>?2"
+);
+
+fn parse_row(row: &[Cell]) -> Result<(String, Record), String> {
+    let mut envelope = compact::parse_envelope(row)?;
+    let id = envelope.0["observation_id"]
+        .as_str()
+        .ok_or("journal_envelope_invalid")?
+        .to_owned();
+    let historical = |kind: &str| {
+        if envelope.0["representations"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(|r| r["kind"] == kind))
+        {
+            "expired"
+        } else {
+            "unavailable"
+        }
+    };
+    let record = Record {
+        text_availability: historical("text"),
+        image_availability: historical("image"),
+        envelope: envelope.0.take(),
+        text: None,
+    };
+    Ok((id, record))
+}
+
+fn apply_payload(record: &mut Record, modality: &Cell, data: &mut Cell) -> Result<(), String> {
+    match text(modality)? {
+        "text" => {
+            let Cell::Blob(bytes) = data else {
+                return Err("journal_payload_type".into());
+            };
+            let bytes = Zeroizing::new(std::mem::take(bytes));
+            record.text =
+                Some(schema::text_body_trusted(&bytes).map_err(|_| "journal_payload_invalid")?);
+            record.text_availability = "retained";
+        }
+        "image" => {
+            record.image_availability = "retained";
+            if let Cell::Blob(bytes) = data {
+                bytes.zeroize();
+            }
+        }
+        _ => return Err("journal_payload_type".into()),
+    }
+    Ok(())
+}
 
 pub(super) fn filter_params(filter: &Filter) -> Result<(String, String), String> {
     let since = filter.since.as_deref().map(canonical).transpose()?;

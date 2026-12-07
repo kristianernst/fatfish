@@ -33,7 +33,7 @@ fn source(feeder: Feeder) -> SourceId {
 fn runtime(f: &Fixture, wall: &Rc<ManualClock>) -> Runtime {
     let clock = Some(Box::new(wall.clone()) as Box<dyn WallClock>);
     let mut journal =
-        Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), true, clock).unwrap();
+        Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), true, clock, None).unwrap();
     for feeder in [Feeder::Git, Feeder::Note] {
         let approved = json!({"source_id": source(feeder).as_str(), "kind": "agent",
             "identity_method": "agent_feeder", "agent": {"feeder": feeder},

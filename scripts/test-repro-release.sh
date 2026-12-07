@@ -23,7 +23,10 @@ set +e
 REPRO_WORKDIR="$keep" sh "$root/scripts/repro-release.sh" >"$tmp/out-workdir" 2>"$tmp/err-workdir"
 ec=$?
 set -e
-if [ "$ec" -eq 2 ] && grep -q 'REPRO_WORKDIR is not empty' "$tmp/err-workdir"; then
+# macOS arm64 refuses before the workdir guard (no Mac repro lane yet).
+refusal='REPRO_WORKDIR is not empty'
+[ "$(uname -s)" = Darwin ] && refusal='macOS arm64 is not checked here'
+if [ "$ec" -eq 2 ] && grep -q "$refusal" "$tmp/err-workdir"; then
   ok "workdir-refuse: exit 2 with clear message"
 else
   fail "workdir-refuse" "expected exit 2 and not-empty message, got exit $ec"
@@ -43,6 +46,8 @@ fi
 # --- (b) flags outside git: fail without SOURCE_DATE_EPOCH, pass with it ---
 nogit="$tmp/nogit"
 mkdir -p "$nogit"
+# Match $PWD after cd: macOS TMPDIR ends in /, which leaves a // in $tmp.
+nogit="$(cd "$nogit" && pwd)"
 # Minimal cwd so remaps have a root; no .git.
 unset SOURCE_DATE_EPOCH || true
 set +e

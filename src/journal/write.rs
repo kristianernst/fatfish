@@ -72,6 +72,7 @@ impl Journal {
         if result.is_err() {
             let _ = self.db.execute("ROLLBACK", &[]);
         } else {
+            let _ = self.evict_image_ring(self.image_ring_cap);
             self.enqueue_missing();
         }
         self.flush_gaps();
@@ -115,8 +116,12 @@ impl Journal {
                 None => {
                     let digest = self.digest(&submission.workspace, payload);
                     let payload_id = random_id()?;
+                    let dhash = match &payload.dhash {
+                        Some(bytes) => Param::Blob(bytes),
+                        None => Param::Null,
+                    };
                     self.db.execute(
-                        "INSERT INTO payloads VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                        "INSERT INTO payloads(payload_id,workspace_id,modality,projection_version,encoding,digest_scheme_version,keyed_digest,data,encoded_bytes,created_at_utc,dhash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                         &[
                             Param::Text(&payload_id),
                             Param::Text(submission.workspace.as_str()),
@@ -128,6 +133,7 @@ impl Journal {
                             Param::Blob(&payload.bytes),
                             Param::Integer(payload.bytes.len() as i64),
                             Param::Text(&wall_end),
+                            dhash,
                         ],
                     )?;
                     if payload.modality == Modality::Text {
@@ -151,28 +157,36 @@ impl Journal {
         }
         self.check_fault("after_payloads")?;
         schema::validate_envelope(&envelope.0).map_err(|_| CommitError::Storage)?;
+        let wall_start = canonical(&submission.wall_start_utc)?;
+        let obs_expires = expiry(&wall_end, TEXT_RETENTION_DAYS)?;
+        let columns = compact::Columns {
+            observation_id: &observation,
+            workspace_id: submission.workspace.as_str(),
+            source_id: submission.source.as_str(),
+            device_id: submission.device.as_str(),
+            device_sequence: sequence,
+            boot_id: submission.boot.as_str(),
+            adapter_submission_id: submission.id.as_str(),
+            policy_epoch: submission.epochs.policy.get() as i64,
+            source_epoch: submission.epochs.source.get() as i64,
+            session_epoch: submission.epochs.session.get() as i64,
+            wall_start_utc: &wall_start,
+            wall_end_utc: &wall_end,
+            monotonic_start_ns: submission.monotonic_start_ns as i64,
+            monotonic_end_ns: submission.monotonic_end_ns as i64,
+            clock_domain_id: &clock_domain,
+        };
+        let mut stored = model::SensitiveJson(envelope.0.clone());
+        compact::compact(&mut stored.0, &columns);
         let serialized =
-            Zeroizing::new(serde_json::to_string(&envelope.0).map_err(|_| CommitError::Storage)?);
-        self.db.execute(
-            "INSERT INTO observations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,json_extract(?16,'$.item.locator'))",
-            &[
-                Param::Text(&observation),
-                Param::Text(submission.workspace.as_str()),
-                Param::Text(submission.source.as_str()),
-                Param::Text(submission.device.as_str()),
-                Param::Integer(sequence),
-                Param::Text(submission.boot.as_str()),
-                Param::Text(submission.id.as_str()),
-                Param::Integer(submission.epochs.policy.get() as i64),
-                Param::Integer(submission.epochs.source.get() as i64),
-                Param::Integer(submission.epochs.session.get() as i64),
-                Param::Text(&canonical(&submission.wall_start_utc)?),
-                Param::Text(&wall_end),
-                Param::Integer(submission.monotonic_start_ns as i64),
-                Param::Integer(submission.monotonic_end_ns as i64),
-                Param::Text(&clock_domain),
-                Param::Text(&serialized),
-            ],
+            Zeroizing::new(serde_json::to_string(&stored.0).map_err(|_| CommitError::Storage)?);
+        compact::insert(
+            &self.db,
+            "observations",
+            None,
+            &columns,
+            &serialized,
+            &obs_expires,
         )?;
         let representations = envelope.0["representations"]
             .as_array()
@@ -192,7 +206,7 @@ impl Journal {
                 if modality == "text" {
                     TEXT_RETENTION_DAYS
                 } else {
-                    7
+                    IMAGE_RETENTION_DAYS
                 },
             )?;
             self.db.execute(
@@ -214,11 +228,25 @@ impl Journal {
         }
         self.db.execute(
             "INSERT INTO observation_expiry VALUES(?1,?2)",
-            &[
-                Param::Text(&observation),
-                Param::Text(&expiry(&wall_end, TEXT_RETENTION_DAYS)?),
-            ],
+            &[Param::Text(&observation), Param::Text(&obs_expires)],
         )?;
+        if let Some(meta) = &submission.appshot_meta {
+            let pinned = i64::from(meta.pinned);
+            match &meta.tiled_dhash {
+                Some(dhash) => self.db.execute(
+                    "INSERT INTO appshot_meta VALUES(?1,?2,?3)",
+                    &[
+                        Param::Text(&observation),
+                        Param::Blob(dhash),
+                        Param::Integer(pinned),
+                    ],
+                )?,
+                None => self.db.execute(
+                    "INSERT INTO appshot_meta VALUES(?1,NULL,?2)",
+                    &[Param::Text(&observation), Param::Integer(pinned)],
+                )?,
+            }
+        }
         self.db.execute(
             "UPDATE control_state SET next_device_sequence=?1 WHERE singleton=1",
             &[Param::Integer(next)],
