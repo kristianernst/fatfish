@@ -14,7 +14,7 @@ Include reproduction steps, affected versions or commits, and impact. Reports re
 
 ## Security guarantees and threat model
 
-- **Local-only:** fatfish never transmits data over the network. Network crates are banned in [deny.toml](deny.toml), socket APIs and network commands are banned in Rust sources by [scripts/no-network.sh](scripts/no-network.sh), and Linux runtime proofs verify zero outbound calls under `unshare -rn`.
+- **Local-only core:** the `fatfish` and `fatfish-walker` binaries never transmit data over the network. Network crates are banned in [deny.toml](deny.toml), socket APIs and network commands are banned in Rust sources by [scripts/no-network.sh](scripts/no-network.sh), and Linux runtime proofs verify zero outbound calls under `unshare -rn`. In `fatfish.app`, automatic update checks are **off by default**; when triggered manually or opted in, only `ReleaseUpdater.swift` contacts pinned `github.com/kristianernst/fatfish/releases` URLs over HTTPS with SHA-256 verification and zero access to journal or key data.
 - **Encrypted at rest:** the journal uses SQLCipher 4.19.0 keyed by an owner-only (`0600`) key file in a `0700` directory.
 - **Default-deny:** every capture source starts off and refuses ingest until explicitly enabled.
 

@@ -124,21 +124,49 @@ for dir in tests native/FatfishApp/Tests; do
   fi
 done
 
-# 4. Swift zero-network, zero-WebKit, and zero-Keychain source guard.
-swift_ban='(\bimport\s+(WebKit|Network)\b|\b(WKWebView|URLSession|NWConnection|NWListener|CFStreamCreatePairWithSocketToHost|SecItem[A-Za-z0-9_]*|kSecClass[A-Za-z0-9_]*)\b)'
+# 4. Swift zero-WebKit, zero-Keychain, and isolated-network source guard.
+# WebKit, Network, and Keychain APIs are banned everywhere in Swift app/library sources.
+# URLSession is banned everywhere except the single opt-in ReleaseUpdater.swift, which must
+# never touch journal/key state or plain HTTP.
+swift_hard_ban='(\bimport\s+(WebKit|Network)\b|\b(WKWebView|NWConnection|NWListener|CFStreamCreatePairWithSocketToHost|SecItem[A-Za-z0-9_]*|kSecClass[A-Za-z0-9_]*)\b)'
 for dir in native/FatfishApp/App native/FatfishApp/Sources; do
   [ -d "$dir" ] || continue
   status=0
-  hits="$(rg --no-config --no-heading --line-number --color never --glob '*.swift' -e "$swift_ban" "$dir" 2>/dev/null)" || status=$?
+  hits="$(rg --no-config --no-heading --line-number --color never --glob '*.swift' -e "$swift_hard_ban" "$dir" 2>/dev/null)" || status=$?
   if [ "$status" -eq 0 ]; then
-    echo "hygiene: FAIL forbidden Swift network/WebKit/Keychain API in $dir:" >&2
+    echo "hygiene: FAIL forbidden Swift WebKit/Network/Keychain API in $dir:" >&2
     printf '%s\n' "$hits" | sed 's/^/  /' >&2
     fails=$((fails + 1))
   elif [ "$status" -ne 1 ]; then
-    echo "hygiene: rg failed (exit $status) on Swift guard" >&2
+    echo "hygiene: rg failed (exit $status) on Swift hard guard" >&2
+    exit 2
+  fi
+  status=0
+  hits="$(rg --no-config --no-heading --line-number --color never --glob '*.swift' \
+    --glob '!**/ReleaseUpdater.swift' -e '\bURLSession\b' "$dir" 2>/dev/null)" || status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "hygiene: FAIL URLSession outside audited ReleaseUpdater.swift in $dir:" >&2
+    printf '%s\n' "$hits" | sed 's/^/  /' >&2
+    fails=$((fails + 1))
+  elif [ "$status" -ne 1 ]; then
+    echo "hygiene: rg failed (exit $status) on Swift URLSession guard" >&2
     exit 2
   fi
 done
+updater_file="native/FatfishApp/Sources/FatfishAppKit/ReleaseUpdater.swift"
+if [ -f "$updater_file" ]; then
+  status=0
+  hits="$(rg --no-config --no-heading --line-number --color never \
+    -e '(\bFatfishClient\b|\bFatfishTransport\b|agents\.key|http://)' "$updater_file" 2>/dev/null)" || status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "hygiene: FAIL ReleaseUpdater.swift must stay isolated from journal/key state and plain HTTP:" >&2
+    printf '%s\n' "$hits" | sed 's/^/  /' >&2
+    fails=$((fails + 1))
+  elif [ "$status" -ne 1 ]; then
+    echo "hygiene: rg failed (exit $status) on ReleaseUpdater isolation guard" >&2
+    exit 2
+  fi
+fi
 
 # 5. Rust JSON serialization must propagate errors, never silently turn into null.
 if [ -d src ]; then

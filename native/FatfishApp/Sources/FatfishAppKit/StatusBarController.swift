@@ -5,12 +5,16 @@ import FatfishCore
 /// fish, lime while it runs and amber when something needs the person. Its menu says the rest.
 @MainActor
 public final class StatusBarController: NSObject {
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let item: NSStatusItem?
     private let fish: NSImage
     private let open: () -> Void
     private let capture: () -> Void
     private let onboard: () -> Void
+    private let checkForUpdates: () -> Void
+    private let quit: () -> Void
     private let note = NSMenuItem()
+    let menu: NSMenu
+    let updateItem: NSMenuItem
 
     public var state = FishState.idle {
         didSet {
@@ -19,16 +23,51 @@ public final class StatusBarController: NSObject {
         }
     }
 
+    public var availableUpdate: ReleaseUpdate? {
+        didSet {
+            guard availableUpdate != oldValue else { return }
+            renderUpdateItem()
+        }
+    }
+
     /// `fish` is the template silhouette from the bundle.
-    public init(
-        fish: NSImage, open: @escaping @MainActor () -> Void, capture: @escaping @MainActor () -> Void, onboard: @escaping @MainActor () -> Void
+    public convenience init(
+        fish: NSImage,
+        open: @escaping @MainActor () -> Void,
+        capture: @escaping @MainActor () -> Void,
+        onboard: @escaping @MainActor () -> Void,
+        checkForUpdates: @escaping @MainActor () -> Void = {},
+        quit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
     ) {
+        self.init(
+            fish: fish,
+            statusItem: NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength),
+            open: open,
+            capture: capture,
+            onboard: onboard,
+            checkForUpdates: checkForUpdates,
+            quit: quit)
+    }
+
+    init(
+        fish: NSImage,
+        statusItem: NSStatusItem?,
+        open: @escaping @MainActor () -> Void,
+        capture: @escaping @MainActor () -> Void,
+        onboard: @escaping @MainActor () -> Void,
+        checkForUpdates: @escaping @MainActor () -> Void = {},
+        quit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
+    ) {
+        self.item = statusItem
         self.fish = fish
         self.open = open
         self.capture = capture
         self.onboard = onboard
+        self.checkForUpdates = checkForUpdates
+        self.quit = quit
+        self.menu = NSMenu()
+        self.updateItem = NSMenuItem(title: "Check for updates…", action: #selector(checkUpdates), keyEquivalent: "")
         super.init()
-        let menu = NSMenu()
         note.isEnabled = false
         menu.addItem(note)
         menu.addItem(withTitle: "Open fatfish", action: #selector(openApp), keyEquivalent: "").target = self
@@ -39,9 +78,14 @@ public final class StatusBarController: NSObject {
         explain.keyEquivalentModifierMask = [.control, .option, .command]
         explain.target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit fatfish", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        item.menu = menu
+        updateItem.target = self
+        menu.addItem(updateItem)
+        menu.addItem(.separator())
+        let quitItem = menu.addItem(withTitle: "Quit fatfish", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        item?.menu = menu
         render()
+        renderUpdateItem()
     }
 
     private func render() {
@@ -50,14 +94,22 @@ public final class StatusBarController: NSObject {
         case .live: ((AppPalette.dark.live, AppPalette.light.live), "fatfish: capturing")
         case .attention(let sentence): ((AppPalette.attention, AppPalette.attention), "fatfish: \(sentence)")
         }
-        item.button?.image = Self.image(fish: fish, dot: dot)
-        item.button?.setAccessibilityLabel(label)
+        item?.button?.image = Self.image(fish: fish, dot: dot)
+        item?.button?.setAccessibilityLabel(label)
         // A healthy fish's menu has no status line.
         if case .attention(let sentence) = state {
             note.title = sentence
             note.isHidden = false
         } else {
             note.isHidden = true
+        }
+    }
+
+    private func renderUpdateItem() {
+        if let update = availableUpdate {
+            updateItem.title = "Update available (\(update.tag))…"
+        } else {
+            updateItem.title = "Check for updates…"
         }
     }
 
@@ -87,4 +139,6 @@ public final class StatusBarController: NSObject {
     @objc private func openApp() { open() }
     @objc private func captureWindow() { capture() }
     @objc private func explainTask() { onboard() }
+    @objc private func checkUpdates() { checkForUpdates() }
+    @objc private func quitApp() { quit() }
 }

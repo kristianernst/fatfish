@@ -83,6 +83,7 @@ final class AppModel {
 
     let clock: AppClock
     let isSynthetic: Bool
+    let currentAppVersion: AppVersion
     /// `/onboard`: the task being explained, if one is.
     let onboard: OnboardModel
     let media = MediaCache()
@@ -90,6 +91,7 @@ final class AppModel {
     var isShowingOnboard = false
     @ObservationIgnored private let client: FatfishClient
     @ObservationIgnored private let transport: FatfishTransport?
+    @ObservationIgnored private let updater: ReleaseUpdater
 
     private(set) var sections: [MomentDaySection] = []
     var selection: Moment.ID? {
@@ -127,8 +129,24 @@ final class AppModel {
     private(set) var setupError: String?
     /// Bumped to ask the window to put the cursor in its search field.
     private(set) var searchRequests = 0
+    private(set) var updateState = UpdateCheckState.idle
+    /// Opt-in automatic update checks (default OFF so fresh installs remain strictly zero-network).
+    var automaticUpdateChecksEnabled = false {
+        didSet {
+            guard !isSynthetic, automaticUpdateChecksEnabled != oldValue else { return }
+            UpdatePreferencesStore.setAutomaticCheckEnabled(automaticUpdateChecksEnabled)
+            if automaticUpdateChecksEnabled {
+                startAutomaticUpdateLoop(immediate: true)
+            } else {
+                updatePollTask?.cancel()
+                updatePollTask = nil
+            }
+        }
+    }
 
     @ObservationIgnored private var statusTask: Task<Void, Never>?
+    @ObservationIgnored private var updatePollTask: Task<Void, Never>?
+    @ObservationIgnored private var updateActionTask: Task<Void, Never>?
     @ObservationIgnored private var inspectTask: Task<Void, Never>?
     @ObservationIgnored private var hudTimer: Task<Void, Never>?
     @ObservationIgnored private var forgetArmTask: Task<Void, Never>?
@@ -138,9 +156,12 @@ final class AppModel {
     @ObservationIgnored private var isCapturing = false
     @ObservationIgnored private var isOpeningOnboard = false
 
-    init(options: LaunchOptions) {
+    init(options: LaunchOptions, updater: ReleaseUpdater = ReleaseUpdater()) {
         isSynthetic = options.synthetic
         clock = options.synthetic ? .synthetic : .system
+        self.updater = updater
+        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
+        currentAppVersion = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 2, patch: 0)!
         if options.synthetic {
             let synthetic = SyntheticOnboardBackend()
             transport = nil
@@ -152,8 +173,11 @@ final class AppModel {
             client = FatfishClient(backend: live)
             onboard = OnboardModel(transport: live)
             setupStep = SetupProgressStore.load()
+            automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
         }
     }
+
+    var appVersionString: String { currentAppVersion.description }
 
     var fishState: FishState { FishState(status: status, permissions: permissions) }
     var moments: [Moment] { sections.flatMap(\.moments) }
@@ -201,6 +225,8 @@ final class AppModel {
     /// Bounded synchronous cleanup on app exit.
     func shutdown() {
         statusTask?.cancel()
+        updatePollTask?.cancel()
+        updateActionTask?.cancel()
         inspectTask?.cancel()
         hudTimer?.cancel()
         forgetArmTask?.cancel()
@@ -270,6 +296,9 @@ final class AppModel {
                 await refreshStatus()
                 try? await Task.sleep(for: .seconds(60))
             }
+        }
+        if !isSynthetic && automaticUpdateChecksEnabled {
+            startAutomaticUpdateLoop(immediate: false)
         }
     }
 
@@ -462,6 +491,147 @@ final class AppModel {
         guard !isSynthetic else { return }
         await PermissionProbe.resetAccessibilityEntry()
         refreshPermissionsOnly()
+    }
+
+    func resetScreenRecordingPermission() async {
+        guard !isSynthetic else { return }
+        await PermissionProbe.resetScreenRecordingEntry()
+        refreshPermissionsOnly()
+    }
+
+    /// Cleanly quits and reopens `fatfish.app` so macOS applies newly granted Screen Recording TCC
+    /// permission without playing an error beep on an open Settings sheet.
+    func relaunchApp() {
+        guard !isSynthetic else { return }
+        guard onboard.mayQuit() else {
+            notice = "Finish or cancel your /onboard draft before relaunching."
+            return
+        }
+        guard let appURL = PermissionProbe.appBundleURL() else {
+            notice = "Could not locate fatfish.app to relaunch."
+            return
+        }
+        do {
+            try RelaunchHelper.spawnRelaunchAfterExit(appURL: appURL)
+            sheet = nil
+            RelaunchHelper.dismissModalSheets(in: NSApp.windows)
+            NSApp.terminate(nil)
+        } catch {
+            notice = "Could not relaunch fatfish. Quit and open it again."
+        }
+    }
+
+    // MARK: Updates
+
+    /// Starts the opt-in startup + daily poll loop. Never runs unless opted in and non-synthetic.
+    private func startAutomaticUpdateLoop(immediate: Bool) {
+        updatePollTask?.cancel()
+        guard !isSynthetic && automaticUpdateChecksEnabled else { return }
+        updatePollTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .seconds(5))
+            }
+            guard let self, !Task.isCancelled, self.automaticUpdateChecksEnabled else { return }
+            let now = self.clock.now()
+            let last = UpdatePreferencesStore.lastCheckedAt()
+            if immediate || UpdatePreferencesStore.shouldRunAutomaticCheck(
+                automaticEnabled: true,
+                lastCheckedAt: last,
+                now: now,
+                interval: UpdatePreferencesStore.startupCooldown
+            ) {
+                await self.checkForUpdates(manual: false)
+            }
+            while !Task.isCancelled && self.automaticUpdateChecksEnabled {
+                let remaining = UpdatePreferencesStore.secondsUntilNextPoll(
+                    lastCheckedAt: UpdatePreferencesStore.lastCheckedAt(),
+                    now: self.clock.now())
+                let waitSeconds = max(60, remaining)
+                try? await Task.sleep(for: .seconds(waitSeconds))
+                guard !Task.isCancelled && self.automaticUpdateChecksEnabled else { break }
+                await self.checkForUpdates(manual: false)
+            }
+        }
+    }
+
+    /// Called on system wake so a Mac sleeping past 24 h refreshes promptly once opted in.
+    func checkForUpdatesIfStale() async {
+        guard !isSynthetic, automaticUpdateChecksEnabled else { return }
+        guard UpdatePreferencesStore.shouldRunAutomaticCheck(
+            automaticEnabled: true,
+            lastCheckedAt: UpdatePreferencesStore.lastCheckedAt(),
+            now: clock.now())
+        else { return }
+        await checkForUpdates(manual: false)
+    }
+
+    /// Checks GitHub Releases (`HEAD .../releases/latest`) for a newer stable tag.
+    func checkForUpdates(manual: Bool = true) async {
+        guard !updateState.isBusy else { return }
+        if isSynthetic {
+            updateState = .upToDate(checkedAt: clock.now())
+            return
+        }
+        let previous = updateState
+        if manual {
+            updateState = .checking
+        }
+        do {
+            let update = try await updater.checkForUpdate(currentVersion: currentAppVersion)
+            let checkedAt = clock.now()
+            UpdatePreferencesStore.setLastCheckedAt(checkedAt)
+            if let update {
+                updateState = .available(update)
+            } else {
+                updateState = .upToDate(checkedAt: checkedAt)
+            }
+        } catch {
+            if manual {
+                updateState = .failed(error.sentence)
+            } else {
+                updateState = previous
+            }
+        }
+    }
+
+    /// Downloads the verified release tarball, checks SHA-256, runs `install.sh` atomically, and relaunches.
+    func installAvailableUpdate() {
+        guard !isSynthetic, case .available(let update) = updateState else { return }
+        guard onboard.mayQuit() else {
+            updateState = .failed("Finish or cancel your /onboard draft before updating.")
+            return
+        }
+        updateActionTask?.cancel()
+        updateActionTask = Task { [weak self] in
+            guard let self else { return }
+            let targets = ReleaseUpdater.defaultInstallDirectories()
+            do {
+                let installedApp = try await self.updater.applyUpdate(
+                    update,
+                    appDirectory: targets.appDirectory,
+                    binDirectory: targets.binDirectory
+                ) { stage in
+                    await MainActor.run {
+                        self.updateState = .installing(update, stage: stage)
+                    }
+                }
+                self.updateState = .installing(update, stage: .relaunching)
+                try RelaunchHelper.spawnRelaunchAfterExit(appURL: installedApp)
+                self.sheet = nil
+                RelaunchHelper.dismissModalSheets(in: NSApp.windows)
+                NSApp.terminate(nil)
+            } catch let error as ReleaseUpdateError {
+                self.updateState = .failed(error.sentence)
+            } catch {
+                self.updateState = .failed("Update installed, but automatic relaunch failed. Reopen fatfish manually.")
+            }
+        }
+    }
+
+    func openReleaseNotes(for update: ReleaseUpdate) {
+        if !isSynthetic {
+            NSWorkspace.shared.open(update.releaseURL)
+        }
     }
 
     /// Cheap read-only permission poll used while the Settings sheet stays open beside System Settings,

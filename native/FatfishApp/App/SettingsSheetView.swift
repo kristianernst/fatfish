@@ -34,7 +34,12 @@ struct SettingsSheetView: View {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
-        .frame(width: Metric.sheet.width, height: Metric.sheet.height, alignment: .top)
+        .frame(
+            minWidth: Metric.sheet.width,
+            maxWidth: Metric.sheet.width,
+            minHeight: Metric.sheet.height,
+            maxHeight: isSnapshot ? nil : Metric.sheet.height,
+            alignment: .top)
         .background(palette.canvas.color)
         .onDisappear(perform: model.cancelForget)
         .pollPermissions()
@@ -44,6 +49,7 @@ struct SettingsSheetView: View {
         VStack(alignment: .leading, spacing: 0) {
             section("Sources") { SourcesGroup() }
             section("Permissions") { PermissionsGroup() }
+            section("Updates") { UpdatesGroup() }
             section("Forget") { ForgetRow() }
         }
     }
@@ -327,8 +333,101 @@ struct PermissionDropHintRow: View {
                         .foregroundStyle(palette.ink2.color)
                 }
             }
+            if !model.permissions.screenRecording {
+                HStack(spacing: 8) {
+                    Text("Turned on Screen Recording in System Settings?")
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink3.color)
+                    Spacer(minLength: 8)
+                    Button("Quit & Reopen") { model.relaunchApp() }
+                        .buttonStyle(.plain)
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink2.color)
+                    Text("·")
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink3.color)
+                    Button("Reset Screen Recording") { Task { await model.resetScreenRecordingPermission() } }
+                        .buttonStyle(.plain)
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink2.color)
+                }
+            }
         }
         .padding(.vertical, 8)
+    }
+}
+
+/// Opt-in release update checks against GitHub Releases (default OFF for zero-network fresh installs)
+/// plus manual check and 1-click SHA-256 verified Update & Relaunch.
+struct UpdatesGroup: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        @Bindable var model = model
+        SettingRow(name: title, detail: detail) {
+            updateControl
+        }
+        RowDivider()
+        SettingRow(
+            name: "Check automatically",
+            detail: "Check GitHub Releases on startup and once a day (off by default)"
+        ) {
+            Toggle("Check automatically", isOn: $model.automaticUpdateChecksEnabled)
+                .toggleStyle(SwitchToggleStyle())
+        }
+    }
+
+    private var title: String {
+        switch model.updateState {
+        case .available(let update), .installing(let update, _):
+            "fatfish \(update.version) available"
+        default:
+            "Version \(model.appVersionString)"
+        }
+    }
+
+    private var detail: String {
+        switch model.updateState {
+        case .idle:
+            "Checks GitHub Releases only when you ask or turn automatic checks on"
+        case .checking:
+            "Checking GitHub Releases…"
+        case .upToDate(let checkedAt):
+            model.isSynthetic ? "Up to date" : "Up to date · checked \(model.clock.ago(checkedAt))"
+        case .available(let update):
+            "Version \(update.version) is ready. Downloads from GitHub Releases and verifies SHA-256."
+        case .installing(_, let stage):
+            stage.label
+        case .failed(let message):
+            message
+        }
+    }
+
+    @ViewBuilder private var updateControl: some View {
+        let palette = AppPalette.of(scheme)
+        switch model.updateState {
+        case .idle, .upToDate, .failed:
+            Button("Check now") { Task { await model.checkForUpdates(manual: true) } }
+                .buttonStyle(PillButtonStyle())
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Checking").font(.quiet).foregroundStyle(palette.ink3.color)
+            }
+        case .available(let update):
+            HStack(spacing: 8) {
+                Button("Release notes") { model.openReleaseNotes(for: update) }
+                    .buttonStyle(PillButtonStyle())
+                Button("Update & Relaunch") { model.installAvailableUpdate() }
+                    .buttonStyle(PillButtonStyle(kind: .primary))
+            }
+        case .installing(_, let stage):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(stage.label).font(.quiet).foregroundStyle(palette.ink3.color)
+            }
+        }
     }
 }
 
