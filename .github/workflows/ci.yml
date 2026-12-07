@@ -22,8 +22,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+      - name: Install ripgrep and strace
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep strace
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
       - name: Cache cargo
@@ -51,7 +51,9 @@ jobs:
       - name: cargo test
         run: cargo test --locked --workspace
       - name: Linux unshare no-network smoke
-        run: sh scripts/test-unshare-smoke.sh
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sh scripts/test-unshare-smoke.sh
 
   macos:
     name: macOS (Rust tests)
