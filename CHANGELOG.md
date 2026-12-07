@@ -2,6 +2,12 @@
 
 High-level notes for shipped releases.
 
+## v0.1.3 (2026-12-07)
+
+- **Resume onboarding across Screen Recording Quit & Reopen:** First-run setup now persists its active step (`permissions` / `sources`) until you click **Start using fatfish**, so macOS quitting and reopening `fatfish.app` after granting Screen Recording returns you straight to Step 2 instead of skipping the rest of onboarding.
+- **1-click native Microphone permission:** The Microphone row now shows an **Allow** button when never asked yet, triggering macOS's native system Allow dialog directly instead of opening an empty Microphone System Settings list (falling back to **Open Settings** only if previously denied).
+- **Reliable Accessibility drag-and-drop & stale-entry reset:** Stopped pre-inserting an off Accessibility row on **Open Settings**, standardized `Drag app` file-URL drags with `[.copy, .generic]` operations, and added a **Reset Accessibility** action (`tccutil reset Accessibility <bundleID>`) to clear stale ad-hoc TCC entries after updates.
+
 ## v0.1.2 (2026-12-07)
 
 - **macOS Dock icon & pinning (`fatfish.app`):** Removed `LSUIElement` so `fatfish.app` shows its desktop icon (`AppIcon.icns`) in the macOS Dock and `Cmd+Tab` switcher and can be pinned with right-click → **Options → Keep in Dock**, while keeping the menu bar fish icon and staying active when the window closes. `--background` and `--snapshot-dir` still stay out of the Dock.

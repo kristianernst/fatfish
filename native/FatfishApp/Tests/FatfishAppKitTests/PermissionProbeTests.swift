@@ -1,3 +1,4 @@
+import AppKit
 import FatfishAppKit
 import FatfishCore
 import Foundation
@@ -50,18 +51,32 @@ import Testing
         #expect(!PermissionProbe.Permission.microphone.acceptsAppDrop)
     }
 
+    @Test func dragPasteboardWriterPublishesStandardizedFileURL() {
+        let appURL = URL(fileURLWithPath: "/Users/example/Applications/./fatfish.app", isDirectory: true)
+        let writer = AppBundleDragView.makePasteboardWriter(for: appURL)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        #expect(pasteboard.writeObjects([writer]))
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL]
+        #expect(urls?.first?.path == "/Users/example/Applications/fatfish.app")
+    }
+
     @Test func permissionStatusTracksCaptureAndAllAllowed() {
         let partial = PermissionStatus(accessibility: true, screenRecording: false)
         #expect(!partial.microphone)
+        #expect(partial.microphoneAccess == .notDetermined)
         #expect(!partial.allCaptureAllowed)
         #expect(!partial.allAllowed)
 
-        let captureOnly = PermissionStatus(accessibility: true, screenRecording: true)
-        #expect(captureOnly.allCaptureAllowed)
-        #expect(!captureOnly.allAllowed)
+        let deniedMic = PermissionStatus(accessibility: true, screenRecording: true, microphoneAccess: .denied)
+        #expect(deniedMic.allCaptureAllowed)
+        #expect(!deniedMic.microphone)
+        #expect(deniedMic.microphoneAccess == .denied)
+        #expect(!deniedMic.allAllowed)
 
         let full = PermissionStatus(accessibility: true, screenRecording: true, microphone: true)
         #expect(full.allCaptureAllowed)
+        #expect(full.microphoneAccess == .allowed)
         #expect(full.allAllowed)
     }
 }

@@ -121,16 +121,18 @@ final class AppModel {
     private(set) var forgetConfirmArmed = false
     /// What fatfish said when a setting could not be changed.
     private(set) var notice: String?
-    /// Non-nil while stepping through first-time setup inside the window.
-    var setupStep: SetupStep?
+    /// Non-nil while stepping through first-time setup inside the window. Persisted across macOS's
+    /// Quit & Reopen when granting Screen Recording so onboarding resumes right where it left off.
+    var setupStep: SetupStep? {
+        didSet {
+            guard !isSynthetic, setupStep != oldValue else { return }
+            SetupProgressStore.save(setupStep)
+        }
+    }
     private(set) var isInitializing = false
     private(set) var setupError: String?
     /// Bumped to ask the window to put the cursor in its search field.
     private(set) var searchRequests = 0
-
-    enum SetupStep: Int, CaseIterable, Hashable {
-        case journal, permissions, sources
-    }
 
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var inspectTask: Task<Void, Never>?
@@ -162,6 +164,7 @@ final class AppModel {
             transport = live
             client = FatfishClient(backend: live)
             onboard = OnboardModel(transport: live)
+            setupStep = SetupProgressStore.load()
         }
     }
 
@@ -173,8 +176,15 @@ final class AppModel {
         return false
     }
 
+    private var isJournalBrokenOrMissingCLI: Bool {
+        switch status {
+        case .failure(.notInstalled), .failure(.journalUnavailable): true
+        default: false
+        }
+    }
+
     var showsFirstRunSetup: Bool {
-        isNotInitialized || setupStep != nil
+        isNotInitialized || (setupStep != nil && !isJournalBrokenOrMissingCLI)
     }
 
     var activeSetupStep: SetupStep {
@@ -537,6 +547,18 @@ final class AppModel {
 
     func openSettings(for permission: PermissionProbe.Permission) {
         if !isSynthetic { PermissionProbe.openSettings(for: permission) }
+    }
+
+    func requestMicrophoneAccess() async {
+        guard !isSynthetic else { return }
+        _ = await PermissionProbe.requestMicrophoneAccess()
+        refreshPermissionsOnly()
+    }
+
+    func resetAccessibilityPermission() async {
+        guard !isSynthetic else { return }
+        await PermissionProbe.resetAccessibilityEntry()
+        refreshPermissionsOnly()
     }
 
     /// Cheap read-only permission poll used while the Settings sheet stays open beside System Settings,

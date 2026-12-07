@@ -53,7 +53,7 @@ struct FirstRunSetupView: View {
         }
     }
 
-    private func header(step: AppModel.SetupStep) -> some View {
+    private func header(step: SetupStep) -> some View {
         let palette = AppPalette.of(scheme)
         let icon = PermissionProbe.appIconImage(for: model.draggableAppURL)
         return HStack(spacing: 14) {
@@ -74,9 +74,9 @@ struct FirstRunSetupView: View {
         }
     }
 
-    private func stepIndicator(active: AppModel.SetupStep) -> some View {
+    private func stepIndicator(active: SetupStep) -> some View {
         let palette = AppPalette.of(scheme)
-        let labels: [(AppModel.SetupStep, String)] = [
+        let labels: [(SetupStep, String)] = [
             (.journal, "1. Journal"),
             (.permissions, "2. Permissions"),
             (.sources, "3. Sources"),
@@ -84,7 +84,7 @@ struct FirstRunSetupView: View {
         return HStack(spacing: 8) {
             ForEach(labels, id: \.0) { step, label in
                 let isCurrent = step == active
-                let isDone = step.rawValue < active.rawValue
+                let isDone = step.index < active.index
                 HStack(spacing: 5) {
                     if isDone {
                         StatusDot(color: palette.live)
@@ -185,7 +185,7 @@ struct FirstRunSetupView: View {
         }
     }
 
-    private func footer(step: AppModel.SetupStep) -> some View {
+    private func footer(step: SetupStep) -> some View {
         HStack(spacing: 10) {
             switch step {
             case .journal:
@@ -222,7 +222,7 @@ struct FirstRunSetupView: View {
             .overlay { group.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
     }
 
-    private func title(for step: AppModel.SetupStep) -> String {
+    private func title(for step: SetupStep) -> String {
         switch step {
         case .journal: "Welcome to fatfish"
         case .permissions: "Grant macOS permissions"
@@ -230,10 +230,10 @@ struct FirstRunSetupView: View {
         }
     }
 
-    private func subtitle(for step: AppModel.SetupStep) -> String {
+    private func subtitle(for step: SetupStep) -> String {
         switch step {
         case .journal: "Create your local encrypted journal on this Mac."
-        case .permissions: "Optional—needed for window capture and /onboard. Open Settings, then drag the fatfish icon into the list."
+        case .permissions: "Optional—needed for window capture and /onboard. Grant what you want now, or change anytime in Settings."
         case .sources: "Every source starts off. Turn on only what you want fatfish to keep."
         }
     }

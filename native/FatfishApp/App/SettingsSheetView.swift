@@ -195,6 +195,9 @@ struct PermissionRow: View {
                     StatusDot(color: AppPalette.of(scheme).live)
                     Text("Allowed").font(.control).foregroundStyle(AppPalette.of(scheme).ink2.color)
                 }
+            } else if permission == .microphone, model.permissions.microphoneAccess == .notDetermined {
+                Button("Allow") { Task { await model.requestMicrophoneAccess() } }
+                    .buttonStyle(PillButtonStyle())
             } else {
                 HStack(spacing: 8) {
                     if permission.acceptsAppDrop {
@@ -264,15 +267,29 @@ struct PermissionDropHintRow: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme)
-        HStack(spacing: 8) {
-            Text("Open Settings, then drag the fatfish icon straight into the list.")
-                .font(.quiet)
-                .foregroundStyle(palette.ink3.color)
-            Spacer(minLength: 8)
-            Button("Show in Finder") { model.revealAppInFinder() }
-                .buttonStyle(.plain)
-                .font(.quiet)
-                .foregroundStyle(palette.ink2.color)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Open Settings, then drag the fatfish icon into the list.")
+                    .font(.quiet)
+                    .foregroundStyle(palette.ink3.color)
+                Spacer(minLength: 8)
+                Button("Show in Finder") { model.revealAppInFinder() }
+                    .buttonStyle(.plain)
+                    .font(.quiet)
+                    .foregroundStyle(palette.ink2.color)
+            }
+            if !model.permissions.accessibility {
+                HStack(spacing: 8) {
+                    Text("Updated fatfish and Accessibility won't turn on?")
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink3.color)
+                    Spacer(minLength: 8)
+                    Button("Reset Accessibility") { Task { await model.resetAccessibilityPermission() } }
+                        .buttonStyle(.plain)
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink2.color)
+                }
+            }
         }
         .padding(.vertical, 8)
     }
