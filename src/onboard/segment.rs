@@ -597,7 +597,10 @@ fn build_scene_title(
             .map(|w| w.word.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        return format!("{lead_app} — {head}");
+        let collapsed: String = words.iter().take(8).map(|w| w.word.as_str()).collect();
+        if !contains_secret_anywhere(&[&head, &collapsed]) {
+            return format!("{lead_app} — {head}");
+        }
     }
     format!("Scene {scene_id} ({lead_app})")
 }

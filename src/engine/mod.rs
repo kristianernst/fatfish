@@ -1137,11 +1137,18 @@ fn cleanup_forgotten_onboard_views(journal: &Journal, selector: &Selector) {
         let still_hot = fs::symlink_metadata(root.join(uuid)).is_ok();
         if !still_hot && !live_sessions.contains(uuid) {
             let _ = crate::onboard::hot::cleanup_views(&root, Some(uuid));
-        } else if matches!(selector, Selector::Id(_)) {
-            // Single-item forget may have removed one frame; wipe exported cold view caches
-            // so no forgotten cold frame lingers on disk (re-exported on demand by `show`).
+        } else if !live_sessions.contains(uuid)
+            || matches!(
+                selector,
+                Selector::Id(_) | Selector::Ref(_) | Selector::Feeder(_)
+            )
+        {
+            // Wipe exported cold-frame view PNGs whenever a session is forgotten (even with
+            // `--hold 24h`) or a frame/ref/feeder is forgotten; active hot `f-*.png` views stay intact.
             let sess_views = views_dir.join(uuid);
-            if let Ok(files) = fs::read_dir(&sess_views) {
+            if crate::onboard::verify_private_dir(&sess_views).is_ok()
+                && let Ok(files) = fs::read_dir(&sess_views)
+            {
                 for f in files.flatten() {
                     let fname = f.file_name();
                     if fname.to_str().is_some_and(|n| n.starts_with("cold-f-")) {

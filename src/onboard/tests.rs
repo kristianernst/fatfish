@@ -1412,4 +1412,114 @@ fn carbon_audit_regressions_p0_and_p1() {
         "Soft byte budget must bind on BOTH CELF passes (got {})",
         plan.selected_bytes_estimate
     );
+
+    // 7. P0-6: HotStore::transcript_words preserves all >500 words even when later Pass-2
+    // words carry earlier timestamps (keyset pagination ordered by `seq ASC`).
+    for i in 0..520i64 {
+        let start = 100_000 + i * 200;
+        store
+            .insert_transcript_word(start, start + 150, "p1", 9500, 1)
+            .unwrap();
+    }
+    store
+        .insert_transcript_word(50_000, 50_200, "early_pass2", 9900, 2)
+        .unwrap();
+    let all_words = store.transcript_words(0).unwrap();
+    assert_eq!(
+        all_words.len(),
+        524,
+        "Out-of-order Pass-2 word must never drop intervening words past 500-row page"
+    );
+    assert_eq!(all_words[0].word, "safe1");
+
+    // 8. P0-5a + P0-5b: Snapshot::preview_forget matches Forget::Item cascade count AND
+    // 7-day session_frames retention expires PNGs on Day 8 even while 30-day text stays live!
+    let home2 = ScratchHome::new("carbon-reg-7d");
+    let t0_ns: u64 = 1_791_446_400_000_000_000;
+    let clock2 = Rc::new(ManualClock::new(t0_ns));
+    let _ = Engine::init(&home2.paths, clock2.clone(), Duration::ZERO).unwrap();
+    let mut eng2 = Engine::open(&home2.paths, clock2.clone(), Duration::ZERO).unwrap();
+    eng2.set_source(Feeder::Note, Ask::Enable).unwrap();
+    let key2 = crate::engine::read_key_bytes(&home2.paths).unwrap();
+    let root2 = onboard_root(&home2.paths).unwrap();
+    let uuid2 = random_uuid().unwrap();
+    let brief_7d = "## Goal\nVerify 7-day cold frame expiry.\n## Why\nMatch fatfish retention.\n## Decisions\nExpire session_frames at 7d.\n## Constraints\nKeep 30d text brief.\n## Open questions\nNone.\n## Anchors\n- repo:ret-test\n";
+    let st2 = HotStore::create(
+        &root2,
+        &key2,
+        &HotMeta {
+            session_uuid: uuid2.clone(),
+            slug: "ret-7d".to_owned(),
+            mode: "walkthrough".to_owned(),
+            status: "stopped".to_owned(),
+            created_at_ms: (t0_ns / 1_000_000) as i64,
+            hold_until_ms: None,
+            repo_root: "/tmp/r".to_owned(),
+            initial_guess_json: "{}".to_owned(),
+            draft_brief_md: brief_7d.to_owned(),
+            stopped_at_ms: Some((t0_ns / 1_000_000) as i64 + 1000),
+        },
+    )
+    .unwrap();
+    let (r2, p2) = make_small_png(64, 64, 9);
+    let sig2 = compute_signature(&r2, 64, 64);
+    st2.insert_frame(&HotFrameInsert {
+        ts_ms: (t0_ns / 1_000_000) as i64 + 500,
+        trigger: "click",
+        app: "Cursor",
+        bundle: "com.example.cursor",
+        window_title: "ret.rs",
+        url: "",
+        cursor_x: None,
+        cursor_y: None,
+        dirty_rect_json: "{}",
+        width: 64,
+        height: 64,
+        png_bytes: &p2,
+        crop_png_bytes: None,
+        signature: &sig2,
+        ax_diff: "ret",
+        user_pinned: true,
+    })
+    .unwrap();
+    let receipt2 = commit_to_journal(
+        &mut eng2,
+        &root2,
+        st2,
+        CommitOptions {
+            target_frames: 8,
+            hold_24h: false,
+            now_ms: None,
+        },
+    )
+    .unwrap();
+    drop(eng2);
+    // Dry-run preview_forget via Snapshot MUST match full cascade count (brief + scene + frame = 3).
+    let prev = Engine::preview_forget(
+        &home2.paths,
+        clock2.clone(),
+        Duration::ZERO,
+        &Selector::Id(receipt2.brief_item_id.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        prev.count,
+        1 + receipt2.scenes_committed as u64 + receipt2.frames_committed as u64,
+        "Snapshot::preview_forget must include cascaded child observations"
+    );
+    // Advance clock 8 days: Reader::open MUST expire session_frames PNG while 30-day text brief survives!
+    let eight_days_ns = 8u64 * 86_400 * 1_000_000_000;
+    let clock_d8 = Rc::new(ManualClock::new(t0_ns + eight_days_ns));
+    let reader_d8 = Reader::open(&home2.paths, clock_d8, Duration::ZERO).unwrap();
+    let shown_d8 = show_committed_session(reader_d8.journal(), &root2, "ret-7d", true).unwrap();
+    assert!(shown_d8.brief_markdown.is_some());
+    assert!(
+        shown_d8.exported_images.is_empty(),
+        "Cold session_frames PNGs must expire after 7 days"
+    );
+    let insp = reader_d8
+        .journal()
+        .inspect(&WorkspaceId::parse("agents").unwrap())
+        .unwrap();
+    assert_eq!(insp.image_payloads, 0);
 }

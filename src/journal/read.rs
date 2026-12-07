@@ -528,8 +528,19 @@ impl Snapshot {
         let (predicate, values) = forget_predicate(scope)?;
         let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         params.push(Param::Text(&now));
+        let has_sessions = self.db.scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','session_links')",
+            &[],
+        )? == Cell::Integer(2);
+        let where_clause = if has_sessions && matches!(scope, Forget::Item { .. }) {
+            format!(
+                "(({predicate}) OR (workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)))"
+            )
+        } else {
+            format!("({predicate})")
+        };
         let sql = format!(
-            "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
+            "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {where_clause} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
             params.len()
         );
         let rows = self.db.query(&sql, &params)?;
@@ -607,10 +618,25 @@ fn forget_gaps(db: &Connection, scope: &Forget, due: Option<&str>) -> Result<u64
 /// opens has these tables and columns (format 2 differs only in `sources` and
 /// `coverage_gaps.feeder`), so it also runs on the old store before an upgrade copies it.
 pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String> {
-    let records=db.scalar("SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",&[Param::Text(now)])? != Cell::Integer(0);
+    let mut records = db.scalar(
+        "SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)",
+        &[Param::Text(now)],
+    )? != Cell::Integer(0);
+    let seven_days_ago = expiry(now, -7)?;
+    if !records
+        && db.scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_frames'",
+            &[],
+        )? == Cell::Integer(1)
+    {
+        records = db.scalar(
+            "SELECT EXISTS(SELECT 1 FROM session_frames WHERE created_at<=?1)",
+            &[Param::Text(&seven_days_ago)],
+        )? != Cell::Integer(0);
+    }
     let gaps = db.scalar(
         "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
-        &[Param::Text(&expiry(now, -7)?)],
+        &[Param::Text(&seven_days_ago)],
     )? != Cell::Integer(0);
     Ok((records, gaps))
 }

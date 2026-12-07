@@ -538,6 +538,33 @@ impl HotStore {
         )
     }
 
+    fn with_write_txn<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if !self.db.is_autocommit() {
+            return f();
+        }
+        self.db.execute("BEGIN IMMEDIATE", &[])?;
+        match f() {
+            Ok(v) => {
+                self.db.execute("COMMIT", &[])?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.db.execute("ROLLBACK", &[]);
+                Err(e)
+            }
+        }
+    }
+
+    fn with_read_txn<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if !self.db.is_autocommit() {
+            return f();
+        }
+        self.db.execute("BEGIN", &[])?;
+        let res = f();
+        let _ = self.db.execute("COMMIT", &[]);
+        res
+    }
+
     fn next_poll_seq(&self) -> Result<i64, String> {
         self.db.execute(
             "UPDATE meta SET poll_counter=poll_counter+1 WHERE singleton=1",
@@ -551,66 +578,70 @@ impl HotStore {
     }
 
     pub fn insert_frame(&self, frame: &HotFrameInsert<'_>) -> Result<i64, String> {
-        let poll_seq = self.next_poll_seq()?;
-        let dhash = frame.signature.dhash_to_bytes();
-        let cx = frame
-            .cursor_x
-            .map_or(Param::Null, |v| Param::Integer(i64::from(v)));
-        let cy = frame
-            .cursor_y
-            .map_or(Param::Null, |v| Param::Integer(i64::from(v)));
-        let crop = frame.crop_png_bytes.map_or(Param::Null, Param::Blob);
-        self.db.execute(
-            "INSERT INTO hot_frames(poll_seq,ts_ms,trigger,app,bundle,window_title,url,cursor_x,cursor_y,dirty_rect_json,width,height,png_bytes,crop_png_bytes,tiled_dhash,luma_means,ax_diff,user_pinned) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-            &[
-                Param::Integer(poll_seq),
-                Param::Integer(frame.ts_ms),
-                Param::Text(frame.trigger),
-                Param::Text(frame.app),
-                Param::Text(frame.bundle),
-                Param::Text(frame.window_title),
-                Param::Text(frame.url),
-                cx,
-                cy,
-                Param::Text(frame.dirty_rect_json),
-                Param::Integer(i64::from(frame.width)),
-                Param::Integer(i64::from(frame.height)),
-                Param::Blob(frame.png_bytes),
-                crop,
-                Param::Blob(&dhash),
-                Param::Blob(&frame.signature.luma_means),
-                Param::Text(frame.ax_diff),
-                Param::Integer(i64::from(frame.user_pinned)),
-            ],
-        )?;
-        cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
+        self.with_write_txn(|| {
+            let poll_seq = self.next_poll_seq()?;
+            let dhash = frame.signature.dhash_to_bytes();
+            let cx = frame
+                .cursor_x
+                .map_or(Param::Null, |v| Param::Integer(i64::from(v)));
+            let cy = frame
+                .cursor_y
+                .map_or(Param::Null, |v| Param::Integer(i64::from(v)));
+            let crop = frame.crop_png_bytes.map_or(Param::Null, Param::Blob);
+            self.db.execute(
+                "INSERT INTO hot_frames(poll_seq,ts_ms,trigger,app,bundle,window_title,url,cursor_x,cursor_y,dirty_rect_json,width,height,png_bytes,crop_png_bytes,tiled_dhash,luma_means,ax_diff,user_pinned) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                &[
+                    Param::Integer(poll_seq),
+                    Param::Integer(frame.ts_ms),
+                    Param::Text(frame.trigger),
+                    Param::Text(frame.app),
+                    Param::Text(frame.bundle),
+                    Param::Text(frame.window_title),
+                    Param::Text(frame.url),
+                    cx,
+                    cy,
+                    Param::Text(frame.dirty_rect_json),
+                    Param::Integer(i64::from(frame.width)),
+                    Param::Integer(i64::from(frame.height)),
+                    Param::Blob(frame.png_bytes),
+                    crop,
+                    Param::Blob(&dhash),
+                    Param::Blob(&frame.signature.luma_means),
+                    Param::Text(frame.ax_diff),
+                    Param::Integer(i64::from(frame.user_pinned)),
+                ],
+            )?;
+            cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
+        })
     }
 
     pub fn insert_event(&self, ev: &HotEventInsert<'_>) -> Result<i64, String> {
         if is_keystroke_event(ev.kind) {
             return Err("keystroke_event_rejected".into());
         }
-        let poll_seq = self.next_poll_seq()?;
-        let px = ev.x.map_or(Param::Null, |v| Param::Integer(i64::from(v)));
-        let py = ev.y.map_or(Param::Null, |v| Param::Integer(i64::from(v)));
-        self.db.execute(
-            "INSERT INTO hot_events(poll_seq,ts_ms,kind,app,bundle,window_title,url,x,y,detail_json) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            &[
-                Param::Integer(poll_seq),
-                Param::Integer(ev.ts_ms),
-                Param::Text(ev.kind),
-                Param::Text(ev.app),
-                Param::Text(ev.bundle),
-                Param::Text(ev.window_title),
-                Param::Text(ev.url),
-                px,
-                py,
-                Param::Text(ev.detail_json),
-            ],
-        )?;
-        cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
+        self.with_write_txn(|| {
+            let poll_seq = self.next_poll_seq()?;
+            let px = ev.x.map_or(Param::Null, |v| Param::Integer(i64::from(v)));
+            let py = ev.y.map_or(Param::Null, |v| Param::Integer(i64::from(v)));
+            self.db.execute(
+                "INSERT INTO hot_events(poll_seq,ts_ms,kind,app,bundle,window_title,url,x,y,detail_json) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                &[
+                    Param::Integer(poll_seq),
+                    Param::Integer(ev.ts_ms),
+                    Param::Text(ev.kind),
+                    Param::Text(ev.app),
+                    Param::Text(ev.bundle),
+                    Param::Text(ev.window_title),
+                    Param::Text(ev.url),
+                    px,
+                    py,
+                    Param::Text(ev.detail_json),
+                ],
+            )?;
+            cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
+        })
     }
 
     pub fn insert_transcript_word(
@@ -621,20 +652,22 @@ impl HotStore {
         confidence_bp: i64,
         pass: i64,
     ) -> Result<i64, String> {
-        let poll_seq = self.next_poll_seq()?;
-        self.db.execute(
-            "INSERT INTO hot_transcript_words(poll_seq,start_ms,end_ms,word,confidence,pass) \
-             VALUES(?1,?2,?3,?4,?5,?6)",
-            &[
-                Param::Integer(poll_seq),
-                Param::Integer(start_ms),
-                Param::Integer(end_ms),
-                Param::Text(word),
-                Param::Integer(confidence_bp.clamp(0, 10_000)),
-                Param::Integer(pass),
-            ],
-        )?;
-        cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
+        self.with_write_txn(|| {
+            let poll_seq = self.next_poll_seq()?;
+            self.db.execute(
+                "INSERT INTO hot_transcript_words(poll_seq,start_ms,end_ms,word,confidence,pass) \
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                &[
+                    Param::Integer(poll_seq),
+                    Param::Integer(start_ms),
+                    Param::Integer(end_ms),
+                    Param::Text(word),
+                    Param::Integer(confidence_bp.clamp(0, 10_000)),
+                    Param::Integer(pass),
+                ],
+            )?;
+            cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
+        })
     }
 
     pub fn insert_audio_chunk(
@@ -675,17 +708,19 @@ impl HotStore {
     }
 
     pub fn insert_turn(&self, ts_ms: i64, role: &str, text: &str) -> Result<i64, String> {
-        let poll_seq = self.next_poll_seq()?;
-        self.db.execute(
-            "INSERT INTO hot_turns(poll_seq,ts_ms,role,text) VALUES(?1,?2,?3,?4)",
-            &[
-                Param::Integer(poll_seq),
-                Param::Integer(ts_ms),
-                Param::Text(role),
-                Param::Text(text),
-            ],
-        )?;
-        cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
+        self.with_write_txn(|| {
+            let poll_seq = self.next_poll_seq()?;
+            self.db.execute(
+                "INSERT INTO hot_turns(poll_seq,ts_ms,role,text) VALUES(?1,?2,?3,?4)",
+                &[
+                    Param::Integer(poll_seq),
+                    Param::Integer(ts_ms),
+                    Param::Text(role),
+                    Param::Text(text),
+                ],
+            )?;
+            cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
+        })
     }
 
     /// Retroactively marks any already-committed rows in `[t0_ms, t1_ms]` tainted and scrubs
@@ -987,7 +1022,7 @@ impl HotStore {
         loop {
             let rows = self.db.query(
                 "SELECT seq,start_ms,end_ms,word,confidence,pass \
-                 FROM hot_transcript_words WHERE seq>?1 ORDER BY start_ms ASC, seq ASC LIMIT 500",
+                 FROM hot_transcript_words WHERE seq>?1 ORDER BY seq ASC LIMIT 500",
                 &[Param::Integer(cursor)],
             )?;
             if rows.is_empty() {
@@ -995,7 +1030,7 @@ impl HotStore {
             }
             for r in &rows {
                 let seq = cell_int(&r[0])?;
-                cursor = cursor.max(seq);
+                cursor = seq;
                 out.push(HotWordRow {
                     seq,
                     start_ms: cell_int(&r[1])?,
@@ -1014,6 +1049,10 @@ impl HotStore {
     }
 
     pub fn poll_since(&self, after_poll_seq: i64) -> Result<PollDelta, String> {
+        self.with_read_txn(|| self.poll_since_inner(after_poll_seq))
+    }
+
+    fn poll_since_inner(&self, after_poll_seq: i64) -> Result<PollDelta, String> {
         let mut latest = after_poll_seq;
         let mut frames = Vec::new();
         let mut cursor = after_poll_seq;

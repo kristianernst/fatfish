@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
 use super::detector::{FrameSignature, signature_distance};
@@ -18,11 +17,12 @@ use super::hot::{
 use super::segment;
 use super::{
     COLD_MAX_LONG_EDGE, contains_secret_anywhere, decode_png_rgba, downscale_rgba_max_edge,
-    encode_stripped_png, now_wall_ms, validate_slug,
+    encode_stripped_png, validate_slug,
 };
 use crate::engine::{Engine, Line, Status};
 use crate::journal::Journal;
 use crate::policy::ids::Feeder;
+use crate::runtime::sink::Sink;
 use crate::storage::host::random_uuid;
 use crate::storage::{Cell, Connection, Param};
 
@@ -746,9 +746,13 @@ pub fn commit_to_journal(
         }
     }
 
-    let now_ms = opts.now_ms.unwrap_or_else(now_wall_ms);
-    let now_rfc3339 = format_ms_utc(now_ms);
-    let created_rfc3339 = format_ms_utc(meta.created_at_ms);
+    let journal_now_ns = engine.runtime.sink().wall_now_ns();
+    let now_ms = opts.now_ms.unwrap_or((journal_now_ns / 1_000_000) as i64);
+    let now_rfc3339 = match opts.now_ms {
+        Some(ms) => crate::journal::format_utc_ms(ms),
+        None => crate::journal::format_utc_ns(journal_now_ns),
+    };
+    let created_rfc3339 = crate::journal::format_utc_ms(meta.created_at_ms);
 
     // Ensure tables BEFORE opening the batch transaction (so SQLite schema cache is ready),
     // OR inside the transaction: `CREATE TABLE IF NOT EXISTS` is transactional in SQLite.
@@ -1055,10 +1059,12 @@ pub fn show_committed_session(
         &[],
     )? == Cell::Integer(1);
     if has_frames {
+        let now_utc = crate::journal::format_utc_ns(journal.wall_now_ns());
+        let images_after = crate::journal::expiry(&now_utc, -7)?;
         let frows = db.query(
-            "SELECT seq,scene_id,width,height,relation,caption,png_bytes \
-             FROM session_frames WHERE session_id=?1 ORDER BY seq ASC",
-            &[Param::Text(&session_id)],
+            "SELECT seq,scene_id,width,height,relation,caption \
+             FROM session_frames WHERE session_id=?1 AND created_at>?2 ORDER BY seq ASC LIMIT 500",
+            &[Param::Text(&session_id), Param::Text(&images_after)],
         )?;
         for fr in &frows {
             let seq = cell_i64(&fr[0])?;
@@ -1068,9 +1074,13 @@ pub fn show_committed_session(
             let relation = cell_str(&fr[4])?;
             let caption = cell_str(&fr[5])?;
             let path = if with_images {
-                if let Cell::Blob(bytes) = &fr[6] {
+                if let Cell::Blob(raw) = db.scalar(
+                    "SELECT png_bytes FROM session_frames WHERE session_id=?1 AND seq=?2",
+                    &[Param::Text(&session_id), Param::Integer(seq)],
+                )? {
+                    let bytes = Zeroizing::new(raw);
                     let filename = format!("cold-f-{seq:04}.png");
-                    let p = export_view_png(onboard_root, &session_id, &filename, bytes)?;
+                    let p = export_view_png(onboard_root, &session_id, &filename, &bytes)?;
                     Some(p.display().to_string())
                 } else {
                     None
@@ -1215,14 +1225,6 @@ fn sanitize_locator(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-fn format_ms_utc(ms: i64) -> String {
-    let nanos = i128::from(ms) * 1_000_000;
-    OffsetDateTime::from_unix_timestamp_nanos(nanos)
-        .ok()
-        .and_then(|dt| dt.format(&Rfc3339).ok())
-        .unwrap_or_else(|| "2026-01-01T00:00:00Z".to_owned())
 }
 
 fn cell_str(cell: &Cell) -> Result<String, String> {
