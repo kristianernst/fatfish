@@ -1,0 +1,402 @@
+import AppKit
+import Darwin
+import FatfishCore
+import Foundation
+import Testing
+
+@testable import FatfishAppKit
+
+/// A made-up `fatfish` in a temporary directory cleaned up when the test finishes.
+private struct FakeFatfish {
+    let folder: URL
+    let executable: URL
+
+    init(_ script: String) throws {
+        folder = FileManager.default.temporaryDirectory.appending(path: "fatfish-transport-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        executable = folder.appending(path: "fatfish")
+        try Data("#!/bin/sh\necho \"$1\" >> \"$0.spawns\"\n\(script)\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+    }
+
+    var spawns: [String] {
+        (try? String(contentsOf: URL(fileURLWithPath: executable.path + ".spawns"), encoding: .utf8))?
+            .split(separator: "\n").map(String.init) ?? []
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: folder)
+    }
+}
+
+/// A fatfish reads all of its stdin before it prints. This one prints it back.
+private let runScript = #"""
+    if [ "$1" = capture ]; then input=$(cat); printf '%s' "$input"; else printf '%s\n' "$@"; fi
+    """#
+
+/// Answers each `rpc` line with its own pid and the line's length. A line that says `die` ends it
+/// with no answer, and one that says `stranger` is answered as request 999.
+private let withRPC = #"""
+    if [ "$1" = rpc ]; then
+      exec awk -v pid=$$ '{
+        id = $0; sub(/.*"id":/, "", id); sub(/[,}].*/, "", id)
+        if ($0 ~ /die/) exit 9
+        if ($0 ~ /stranger/) id = 999
+        printf "{\"id\":%s,\"ok\":true,\"result\":{\"pid\":%s,\"bytes\":%d}}\n", id, pid, length($0)
+        fflush()
+      }'
+    fi
+    """# + "\n" + runScript
+
+/// What fatfish on `main` does today: `rpc` is an unknown command, exit 64.
+private let withoutRPC = #"""
+    if [ "$1" = rpc ]; then
+      echo '{"v":1,"ok":false,"code":"usage","retryable":false}'
+      exit 64
+    fi
+    """# + "\n" + runScript
+
+private struct Echo: Decodable {
+    let pid: Int32
+    let bytes: Int
+}
+
+private func line(_ id: Int, _ word: String = "status") -> Data {
+    Data("{\"cmd\":\"\(word)\",\"id\":\(id)}\n".utf8)
+}
+
+private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if Darwin.kill(pid, 0) != 0 { return }
+        try? await Task.sleep(for: .milliseconds(15))
+    }
+}
+
+@Suite struct FatfishTransportTests {
+    @Test func oneChildAnswersEveryRequest() async throws {
+        let fake = try FakeFatfish(withRPC)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let first = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(line(1), id: 1)))
+        let second = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(line(2), id: 2)))
+        #expect(first.pid == second.pid)
+        #expect(first.bytes == line(1).count - 1)
+        #expect(fake.spawns == ["rpc"])
+    }
+
+    @Test func aLargeRequestArrivesWhole() async throws {
+        let fake = try FakeFatfish(withRPC)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let large = Data("{\"cmd\":\"\(String(repeating: "x", count: 1_000_000))\",\"id\":1}\n".utf8)
+        let reply = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(large, id: 1)))
+        #expect(reply.bytes == large.count - 1)
+    }
+
+    @Test func aChildThatLeftWhileIdleIsReplaced() async throws {
+        let fake = try FakeFatfish(withRPC)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let first = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(line(1), id: 1)))
+        kill(first.pid, SIGKILL)
+        await waitForExit(pid: first.pid)
+        let second = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(line(2), id: 2)))
+        #expect(second.pid != first.pid)
+        #expect(fake.spawns == ["rpc", "rpc"])
+    }
+
+    @Test func aChildThatLeavesMidRequestFailsThatRequestOnly() async throws {
+        let fake = try FakeFatfish(withRPC)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        // The request may have run, so it is not sent again.
+        await #expect(throws: FatfishError.unreadable) { try await transport.rpc(line(1, "die"), id: 1) }
+        #expect(fake.spawns == ["rpc"])
+        #expect(try await transport.rpc(line(2), id: 2) != nil)
+        #expect(fake.spawns == ["rpc", "rpc"])
+    }
+
+    @Test func aReplyToAnotherRequestIsNotBelieved() async throws {
+        let fake = try FakeFatfish(withRPC)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        await #expect(throws: FatfishError.unreadable) { try await transport.rpc(line(1, "stranger"), id: 1) }
+        #expect(try await transport.rpc(line(2), id: 2) != nil)
+    }
+
+    @Test func aFatfishWithoutRpcIsFoundOutOnce() async throws {
+        let fake = try FakeFatfish(withoutRPC)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        #expect(try await transport.rpc(line(1), id: 1) == nil)
+        #expect(try await transport.rpc(line(2), id: 2) == nil)
+        #expect(fake.spawns == ["rpc"])
+        #expect(try await transport.run(["status", "--json"], stdin: nil) == Data("status\n--json\n".utf8))
+    }
+
+    /// The child has left before the line is written: the write fails, and the app lives.
+    @Test func writingToAChildThatLeftDoesNotEndTheApp() async throws {
+        let fake = try FakeFatfish(withoutRPC)
+        let unread = try FakeFatfish("exit 0")
+        defer {
+            fake.cleanup()
+            unread.cleanup()
+        }
+        let transport = FatfishTransport(executable: fake.executable)
+        let large = Data("{\"cmd\":\"\(String(repeating: "x", count: 1_000_000))\",\"id\":1}\n".utf8)
+        #expect(try await transport.rpc(large, id: 1) == nil)
+        #expect(try await FatfishTransport(executable: unread.executable).run(["capture"], stdin: large) == Data())
+    }
+
+    @Test func stdinReachesARun() async throws {
+        let fake = try FakeFatfish(withoutRPC)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        let window = Data(String(repeating: "{\"depth\":0}", count: 20_000).utf8)
+        #expect(try await transport.run(["capture", "--json"], stdin: window) == window)
+        #expect(try await transport.run(["capture", "--json"], stdin: nil) == Data())
+    }
+
+    @Test func noFatfishInstalled() async throws {
+        let transport = FatfishTransport(executable: URL(fileURLWithPath: "/nonexistent/fatfish"))
+        await #expect(throws: FatfishError.notInstalled) { try await transport.rpc(line(1), id: 1) }
+        await #expect(throws: FatfishError.notInstalled) { try await transport.run(["status"], stdin: nil) }
+        let client = FatfishClient(backend: transport)
+        #expect(await client.note("A note") == .notInstalled)
+        #expect(await client.capture(window: Data("{}".utf8), app: "Editor") == .notInstalled)
+    }
+
+    @Test func aReplyPastTheLimitIsDropped() async throws {
+        let endless = #"""
+            if [ "$1" = rpc ]; then read -r line; fi
+            head -c 100000 /dev/zero | tr '\0' x
+            echo
+            """#
+        let fake = try FakeFatfish(endless)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable, maxReplyBytes: 4096)
+        defer { transport.shutdown() }
+        await #expect(throws: FatfishError.unreadable) { try await transport.rpc(line(1), id: 1) }
+        await #expect(throws: FatfishError.unreadable) { try await transport.run(["recent"], stdin: nil) }
+    }
+
+    /// A stalled child times out promptly, is terminated, and leaves the transport usable.
+    @Test func stalledChildTimesOutAndRecovers() async throws {
+        let script = #"""
+            if [ "$1" = stall ]; then
+              trap '' TERM
+              sleep 60
+              exit 0
+            fi
+            printf 'ok\n'
+            """#
+        let fake = try FakeFatfish(script)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable, requestTimeout: .milliseconds(250))
+        defer { transport.shutdown() }
+        await #expect(throws: FatfishError.busy) { try await transport.run(["stall"], stdin: nil) }
+        #expect(try await transport.run(["status"], stdin: nil) == Data("ok\n".utf8))
+    }
+
+    /// Subprocesses run with CWD `/` and an explicit minimal environment allowlist, and reject NUL/surrogate hazards cleanly.
+    @Test func subprocessHasSanitizedEnvironmentAndRootCwd() async throws {
+        setenv("FATFISH_AUDIT_LEAK_CHECK", "must-not-inherit", 1)
+        defer { unsetenv("FATFISH_AUDIT_LEAK_CHECK") }
+        let fake = try FakeFatfish(#"printf '%s|%s|%s\n' "$PWD" "$PATH" "${FATFISH_AUDIT_LEAK_CHECK:-clean}""#)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        let out = String(decoding: try await transport.run(["env"], stdin: nil), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(out == "/|/usr/bin:/bin|clean")
+        // NUL byte in argv throws `.usage` rather than crashing Process.run() with NSInvalidArgumentException.
+        await #expect(throws: FatfishError.usage) { _ = try await transport.run(["bad\0arg"], stdin: nil) }
+        // Lone UTF-16 surrogate in argv is UTF-8 normalized without crashing Process.run().
+        let lone = NSString(characters: [0xD800], length: 1) as String
+        _ = try await transport.run([lone], stdin: nil)
+    }
+
+    /// Closing and dropping `FloatingHUDPanel` under ARC never triggers AppKit's unbalanced autorelease.
+    @MainActor
+    @Test func floatingHUDPanelClosesCleanlyUnderARC() {
+        autoreleasepool {
+            let panel = FloatingHUDPanel()
+            #expect(!panel.isReleasedWhenClosed)
+            panel.hide()
+        }
+    }
+
+    /// The client, the transport, a process and the codec together, over both kinds of fatfish.
+    @Test(arguments: [true, false])
+    func statusReadsThroughARealProcess(hasRPC: Bool) async throws {
+        let status = #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"healthy","continuous_since":"2026-10-01T09:12:00+02:00","paused":null,"gap":null,"sources":[{"id":"git","label":"Git","state":"live","detail":"3 repos","last_event_at":"2026-10-08T14:56:00+02:00","failed_at":null}]}"#
+        let script = """
+            if [ "$1" = rpc ]; then
+              \(hasRPC ? "" : "echo '{\"v\":1,\"ok\":false,\"code\":\"usage\",\"retryable\":false}'; exit 64")
+              while IFS= read -r line; do
+                id=${line#*\\"id\\":}; id=${id%%[,\\}]*}
+                printf '{"id":%s,"ok":true,"result":%s}\\n' "$id" '\(status)'
+              done
+              exit 0
+            fi
+            if [ "$1" = status ]; then echo '\(status)'; else echo '{"v":1,"ok":false,"code":"usage","retryable":false}'; exit 64; fi
+            """
+        let fake = try FakeFatfish(script)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let client = FatfishClient(backend: transport)
+        let read = try await client.status()
+        #expect(read.source(.git).state == .live)
+        #expect(read.continuity == .healthy)
+        #expect(try await client.status() == read)
+        #expect(fake.spawns == (hasRPC ? ["rpc"] : ["rpc", "status", "status"]))
+        // This fatfish has no `recent --moments`, and no `recent` either.
+        await #expect(throws: FatfishError.self) { try await client.moments() }
+    }
+}
+
+@Suite struct SecureImageLoaderTests {
+    private static func tinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let png = rep.representation(using: .png, properties: [:]) else {
+            throw FatfishError.unreadable
+        }
+        return png
+    }
+
+    @Test func loadsDownsampledOwnerOnlyImageAndUnlinksImmediately() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "fatfish-img-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = dir.appending(path: "view.png")
+        try Self.tinyPNG(width: 64, height: 32).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+
+        let image = SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: file.path, maxPixelSize: 32)
+        #expect(image != nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func rejectsSymlinksOpenPermissionsAndTraversalPaths() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "fatfish-img-sec-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let target = dir.appending(path: "real.png")
+        try Self.tinyPNG().write(to: target)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+
+        // Symlink rejected via O_NOFOLLOW without unlinking target.
+        let link = dir.appending(path: "link.png")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: link.path, maxPixelSize: 32) == nil)
+        #expect(FileManager.default.fileExists(atPath: target.path))
+
+        // World/group-readable file (0644) rejected.
+        let openFile = dir.appending(path: "open.png")
+        try Self.tinyPNG().write(to: openFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: openFile.path)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: openFile.path, maxPixelSize: 32) == nil)
+
+        // Traversal and relative paths rejected.
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: "relative.png", maxPixelSize: 32) == nil)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: "/tmp/../etc/passwd", maxPixelSize: 32) == nil)
+
+        // App name traversal guard.
+        #expect(!SecureImageLoader.isSafeAppName(""))
+        #expect(!SecureImageLoader.isSafeAppName("."))
+        #expect(!SecureImageLoader.isSafeAppName(".."))
+        #expect(!SecureImageLoader.isSafeAppName("../Applications/Safari"))
+        #expect(!SecureImageLoader.isSafeAppName("a/b"))
+        #expect(SecureImageLoader.isSafeAppName("TextEdit"))
+    }
+}
+
+/// The client and the transport against a real `fatfish`, in a journal made for the test and thrown
+/// away after it. scripts/check.sh sets FATFISH_TEST_BIN to the fatfish it has just built. Use only
+/// a build of this checkout: its `init` writes a key file under the test's own folder, nothing else.
+@Suite(.enabled(if: ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"] != nil))
+struct RealFatfishTests {
+    @Test func aJournalOfItsOwn() async throws {
+        let binary = try #require(ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"])
+        let home = FileManager.default.temporaryDirectory.appending(path: "fatfish-home-\(UUID().uuidString)")
+        let fake = try FakeFatfish("exec '\(binary)' \"$@\" --home '\(home.path)'")
+        defer {
+            fake.cleanup()
+            try? FileManager.default.removeItem(at: home)
+        }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let client = FatfishClient(backend: transport)
+
+        await #expect(throws: FatfishError.journalUnavailable) { try await client.status() }
+        #expect(String(decoding: try await transport.run(["init"], stdin: nil), as: UTF8.self).contains(#""ok":true"#))
+        let fresh = try await client.status()
+        #expect(fresh.continuity == .firstRun)
+        #expect(!fresh.captureEnabled)
+        #expect(fresh.sources.isEmpty)
+        #expect(try await client.moments().isEmpty)
+
+        // Nothing is stored until the person turns the source on.
+        #expect(await client.note("Before consent") == .captureOff)
+        try await client.setSource(.note, .enable)
+        guard case .saved(let note?, "Notes", false) = await client.note("Swapped the sleep for a clock\nNext: watch CI") else {
+            Issue.record("the note was not stored")
+            return
+        }
+        #expect(try await client.text(of: note) == "Swapped the sleep for a clock\nNext: watch CI")
+        #expect(try await client.search("sleep clock").first?.items.map(\.id) == [note])
+        #expect(try await client.search("nothing-like-this").isEmpty)
+        #expect(try await client.moments(in: .appshots).isEmpty)
+
+        let window = Data(#"{"v":1,"app":"TextEdit","bundle":"com.apple.TextEdit","nodes":[{"depth":0,"role":"AXWindow","title":"Release notes"},{"depth":1,"role":"AXTextArea","value":"Ship the HUD"}]}"#.utf8)
+        #expect(await client.capture(window: window, app: "TextEdit") == .captureOff)
+        try await client.setSource(.window, .enable)
+        guard case .saved(let shot?, "TextEdit", _) = await client.capture(window: window, app: "TextEdit") else {
+            Issue.record("the window was not stored")
+            return
+        }
+        let empty = Data(#"{"v":1,"app":"TextEdit","nodes":[]}"#.utf8)
+        #expect(await client.capture(window: empty, app: "TextEdit") == .emptyWindow)
+
+        let listed = try await client.moments()
+        let allItems = listed.flatMap(\.items)
+        #expect(allItems.count == 2)
+        #expect(Set(allItems.map(\.id)) == Set([shot, note]))
+        let firstMoment = try #require(listed.first)
+        // Client grouping titles from newest window ("Release notes"); FAT-30 server grouping scores the note higher.
+        #expect(["Release notes", "Swapped the sleep for a clock"].contains(firstMoment.title))
+        let shotItem = try #require(allItems.first { $0.id == shot })
+        let noteItem = try #require(allItems.first { $0.id == note })
+        #expect(shotItem.app.name == "TextEdit")
+        #expect(shotItem.kind == .appshot)
+        #expect(noteItem.title == "Swapped the sleep for a clock")
+        #expect(noteItem.body == "Next: watch CI")
+
+        try await client.setSource(.note, .pause)
+        #expect(await client.note("While paused") == .capturePaused)
+        let status = try await client.status()
+        #expect(status.captureEnabled)
+        #expect(status.source(.note).state == .paused)
+        #expect(status.source(.window).isOn)
+        #expect(status.source(.git).state == .off)
+        #expect(FishState(status: .success(status), permissions: PermissionStatus(accessibility: true, screenRecording: false)) == .live)
+
+        #expect(try await client.forgetPreview(.everything).items == 2)
+        #expect(try await client.forget(.item(shot)) == 1)
+        await #expect(throws: FatfishError.notFound) { try await client.text(of: shot) }
+        #expect(try await client.forget(.everything) == 1)
+        #expect(try await client.moments().isEmpty)
+        // With `rpc` it is one child for the whole test. Without, it was asked for once.
+        #expect(fake.spawns.filter { $0 == "rpc" }.count == 1)
+    }
+}

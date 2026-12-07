@@ -1,0 +1,134 @@
+import FatfishCore
+import SwiftUI
+
+/// The fatfish orb: a Metal sphere of sky and cloud (OrbShaders.metal) on clear Liquid Glass. It
+/// runs live, holds a single frame under Reduce Motion and in a plate, and blends its state over
+/// half a second when the phase changes.
+struct DreamyOrb: View {
+    /// A representative moment, for every frame that does not move.
+    static let still = 7.0
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isSnapshot) private var isSnapshot
+    let phase: OrbPhase
+    var direction = OrbDirection.recommended
+    var diameter = Metric.orb
+    @State private var start = Date.now
+    @State private var change = (from: SIMD4<Float>.zero, at: Date.distantPast)
+    @State private var pausedSettled = false
+
+    var body: some View {
+        Group {
+            if isSnapshot {
+                orb(time: Self.still, weights: phase.weights)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || pausedSettled)) { context in
+                    orb(
+                        time: Self.still + context.date.timeIntervalSince(start),
+                        weights: (reduceMotion || pausedSettled) ? phase.weights : blend(toward: phase, at: context.date))
+                }
+            }
+        }
+        .onChange(of: phase) { old, next in
+            change = (blend(toward: old, at: .now), .now)
+            if next != .paused { pausedSettled = false }
+        }
+        .task(id: phase) {
+            guard phase == .paused else {
+                pausedSettled = false
+                return
+            }
+            if !reduceMotion {
+                try? await Task.sleep(for: .milliseconds(550))
+            }
+            if !Task.isCancelled, phase == .paused {
+                pausedSettled = true
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("fatfish, \(phase.label)")
+    }
+
+    private func blend(toward phase: OrbPhase, at date: Date) -> SIMD4<Float> {
+        let k = Float(min(1, max(0, date.timeIntervalSince(change.at) / 0.5)))
+        return change.from + (phase.weights - change.from) * (k * k * (3 - 2 * k))
+    }
+
+    private func orb(time: Double, weights w: SIMD4<Float>) -> some View {
+        let palette = OrbPalette.dreamyBlue
+        return Rectangle().fill(.white).colorEffect(
+            ShaderLibrary.default[dynamicMember: direction.shader](
+                .float2(diameter, diameter), .float(time), .float4(w.x, w.y, w.z, w.w),
+                .color(palette.deep.color), .color(palette.core.color), .color(palette.glow.color), .color(palette.mist.color)))
+            .frame(width: diameter, height: diameter)
+            .overlay {
+                if phase == .paused { PauseBars(diameter: diameter) }
+            }
+            // Under the sphere the glass shows only where the shader leaves the edge clear.
+            .glassEffect(.clear.interactive(), in: .circle)
+            // Listening: the sky glows past the sphere, breathing. Skipped completely when idle/capturing.
+            .background {
+                if w.y > 0.001 {
+                    Circle().fill(palette.glow.color)
+                        .blur(radius: diameter * 0.22)
+                        .opacity(Double(w.y) * (0.3 + 0.25 * (0.5 + 0.5 * sin(time * 1.4))))
+                }
+            }
+    }
+}
+
+/// Two hairline bars on the paused orb.
+private struct PauseBars: View {
+    let diameter: CGFloat
+
+    var body: some View {
+        HStack(spacing: diameter * 0.1) {
+            ForEach(0..<2, id: \.self) { _ in
+                Capsule().frame(width: max(1.5, diameter * 0.034), height: diameter * 0.22)
+            }
+        }
+        .foregroundStyle(Color(white: 0.3).opacity(0.38))
+        .allowsHitTesting(false)
+    }
+}
+
+/// The screen's edge while capture runs: a sky-blue hairline and a short bloom (`EdgeGlow`), turned
+/// on the same radius at all four corners.
+///
+/// Its opacity is bound to `isCaptureActive` and to nothing else. It is not told the orb's phase,
+/// so it cannot follow it: it is off while capture is paused or stopped, whatever the orb shows.
+struct DreamyEdgeHue: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isSnapshot) private var isSnapshot
+    let isCaptureActive: Bool
+    @State private var start = Date.now
+
+    var body: some View {
+        Group {
+            if isSnapshot {
+                field(DreamyOrb.still)
+            } else {
+                // Nothing is drawn again while the edge is dark.
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || !isCaptureActive)) { context in
+                    field(DreamyOrb.still + context.date.timeIntervalSince(start))
+                }
+            }
+        }
+        .opacity(EdgeGlow.opacity(isCaptureActive: isCaptureActive, dark: scheme == .dark))
+        .animation(reduceMotion ? Motion.reduced : Motion.edge, value: isCaptureActive)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func field(_ time: Double) -> some View {
+        let palette = OrbPalette.dreamyBlue
+        let r = Float(EdgeGlow.cornerRadius)
+        return GeometryReader { proxy in
+            Rectangle().fill(.white).colorEffect(
+                ShaderLibrary.dreamyEdgeHue(
+                    .float2(proxy.size), .float4(r, r, r, r), .float(time), .floatArray(EdgeGlow.profile), .float(EdgeGlow.resolution),
+                    .color(palette.core.color), .color(palette.glow.color)))
+        }
+    }
+}

@@ -134,16 +134,16 @@ fatfish feed-transcripts
 
 ### The fatfish window (macOS)
 
-A menu-bar app shows your journal's health, sources and recent items, searches them, and adds notes. It runs the installed `~/.local/bin/fatfish` for everything, so install that first. It can't run `init` or `forget`, and it opens no network port. Build it with the Xcode command line tools and install it into `~/Applications`:
+A native menu-bar app for macOS 26 or newer shows a timeline of what was captured, searches it, adds notes, and has a settings sheet where you turn each source on or off. It runs the installed `~/.local/bin/fatfish` for everything, so install that first. It can't run `init`, it forgets only after showing what would go and asking twice, and it opens no network port. Build it with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`) and install it into `~/Applications`:
 
 ```sh
 sh scripts/build-app.sh ~/Applications/fatfish.app
 open ~/Applications/fatfish.app
 ```
 
-The fish icon in the menu bar reopens the window. The app is ad-hoc signed on your Mac, so no Apple developer account is needed.
+The fish icon in the menu bar reopens the window. A lime dot on it means capture is on; an amber dot means something needs you, and its menu says what. The app is ad-hoc signed on your Mac, so no Apple developer account is needed. `fatfish.app/Contents/MacOS/fatfish --synthetic` runs it over made-up data, without reading your journal.
 
-Press Control-Option-Command-F, or choose Capture front window from the fish menu, to store the front window's title and text as a window capture. It captures only when you ask, never in the background, skips password fields, and keeps at most 30 KB. It needs Accessibility permission: System Settings, Privacy & Security, Accessibility. To keep that permission across rebuilds, create a self-signed certificate once: Keychain Access, Certificate Assistant, Create a Certificate, name `fatfish`, type Code Signing. `build-app.sh` signs with it when it's there; without it every rebuild needs the permission granted again. `fatfish forget --feeder window` deletes every window capture.
+Press Control-Option-Command-F, or choose Capture front window from the fish menu, to store the front window's title and text as a window capture. It captures only when you ask, never in the background, skips password fields, and keeps at most 30 KB. It needs Accessibility permission: System Settings, Privacy & Security, Accessibility. The app asks for it only when you press Open Settings in its settings sheet, never at launch. To keep that permission across rebuilds, create a self-signed certificate once: Keychain Access, Certificate Assistant, Create a Certificate, name `fatfish`, type Code Signing. `build-app.sh` signs with it when it's there; without it every rebuild needs the permission granted again. `fatfish forget --feeder window` deletes every window capture.
 
 ### Forget
 
