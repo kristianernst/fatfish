@@ -179,14 +179,20 @@ private struct ForgetRow: View {
                 Button("Preview") { Task { await model.previewForget() } }.buttonStyle(PillButtonStyle())
             }
         case .previewed(let preview):
-            SettingRow(name: Self.count(preview.items) + " would be deleted", detail: span(preview) + "Nothing is deleted yet.") {
+            SettingRow(name: Self.scopeSummary(preview) + " would be deleted", detail: detail(preview, ending: "Nothing is deleted yet.")) {
                 Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
-                Button("Forget…", action: model.confirmForget).buttonStyle(PillButtonStyle()).disabled(preview.items == 0)
+                Button("Forget…") { model.confirmForget() }
+                    .id("forget-preview")
+                    .buttonStyle(PillButtonStyle())
+                    .disabled(!preview.hasAnythingToForget)
             }
         case .confirming(let preview):
-            SettingRow(name: "Forget " + Self.count(preview.items) + " for good?", detail: span(preview) + "This can't be undone.") {
+            SettingRow(name: "Forget " + Self.scopeSummary(preview) + " for good?", detail: detail(preview, ending: "This can't be undone.")) {
                 Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
-                Button("Forget for good") { Task { await model.forgetEverything() } }.buttonStyle(PillButtonStyle(kind: .danger))
+                Button("Forget for good") { Task { await model.forgetEverything() } }
+                    .id("forget-confirm")
+                    .buttonStyle(PillButtonStyle(kind: .danger))
+                    .disabled(!model.forgetConfirmArmed)
             }
         case .done(let items):
             SettingRow(name: Self.count(items) + " forgotten", detail: "Backups made before this still hold them, encrypted.") {
@@ -197,9 +203,30 @@ private struct ForgetRow: View {
 
     private static func count(_ items: Int) -> String { items == 1 ? "1 item" : "\(items) items" }
 
+    private static func gapCount(_ gaps: Int) -> String { gaps == 1 ? "1 gap" : "\(gaps) gaps" }
+
+    private static func scopeSummary(_ preview: ForgetPreview) -> String {
+        switch (preview.items, preview.gaps) {
+        case (0, let g) where g > 0: gapCount(g)
+        case (let n, let g) where n > 0 && g > 0: "\(count(n)) and \(gapCount(g))"
+        case (0, 0) where preview.preUpgradeCopy: "the pre-upgrade copy"
+        default: count(preview.items)
+        }
+    }
+
+    private func detail(_ preview: ForgetPreview, ending: String) -> String {
+        var parts = span(preview)
+        if preview.preUpgradeCopy && (preview.items > 0 || preview.gaps > 0) {
+            parts += "Includes the pre-upgrade copy. "
+        }
+        return parts + ending
+    }
+
     private func span(_ preview: ForgetPreview) -> String {
         guard let first = preview.firstAt, let last = preview.lastAt else { return "" }
-        return "From \(model.clock.day(first).lowercasedDay) to \(model.clock.day(last).lowercasedDay). "
+        let start = model.clock.day(first).lowercasedDay
+        let end = model.clock.day(last).lowercasedDay
+        return start == end ? "From \(start). " : "From \(start) to \(end). "
     }
 }
 

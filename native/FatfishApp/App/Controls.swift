@@ -13,7 +13,7 @@ struct ItemIcon: View {
         let palette = AppPalette.of(scheme)
         let tile = RoundedRectangle(cornerRadius: Metric.iconRadius(size), style: .continuous)
         Group {
-            if item.kind == .appshot, let icon = model.icon(for: item.app.name) {
+            if item.kind == .appshot, let icon = model.icons[item.app.name] {
                 Image(nsImage: icon).resizable().interpolation(.high)
             } else {
                 glyph
@@ -25,6 +25,9 @@ struct ItemIcon: View {
             }
         }
         .frame(width: size, height: size)
+        .task(id: item.kind == .appshot ? item.app.name : "") {
+            if item.kind == .appshot { await model.ensureIcon(for: item.app.name) }
+        }
         .accessibilityLabel(item.app.name)
     }
 

@@ -9,17 +9,25 @@ set -eu
 cd "$(dirname "$0")/.."
 app=${1:-target/native/fatfish.app}
 command -v xcodegen >/dev/null 2>&1 || { echo "BLOCKED: XcodeGen is required: brew install xcodegen" >&2; exit 2; }
+xcodebuild -version >/dev/null 2>&1 || { echo "BLOCKED: Full Xcode is required to build fatfish.app" >&2; exit 2; }
 build=$PWD/target/native/FatfishApp
-(cd native/FatfishApp && xcodegen generate --quiet)
+mkdir -p "$build"
+(cd native/FatfishApp && xcodegen generate --quiet --use-cache --cache-path "$build/xcodegen.cache")
 xcodebuild -project native/FatfishApp/FatfishApp.xcodeproj -scheme FatfishApp -configuration Release \
   -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$build/derived" \
   CONFIGURATION_BUILD_DIR="$build" -quiet build
 rm -rf "$app"
 mkdir -p "$(dirname "$app")"
-cp -R "$build/fatfish.app" "$app"
+ditto "$build/fatfish.app" "$app"
 identity=-
-security find-identity -p codesigning 2>/dev/null | grep -q '"fatfish"' && identity=fatfish
-codesign --force --sign "$identity" --options runtime --timestamp=none "$app"
+if security find-identity -p codesigning 2>/dev/null | grep '"fatfish"' | grep -vqE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED'; then
+  if codesign --force --sign fatfish --options runtime --timestamp=none "$app" 2>/dev/null; then
+    identity=fatfish
+  fi
+fi
+if [ "$identity" = - ]; then
+  codesign --force --sign - --options runtime --timestamp=none "$app"
+fi
 codesign --verify --strict "$app"
 if otool -L "$app/Contents/MacOS/fatfish" | grep -qi webkit; then
   echo "fatfish.app must not link WebKit" >&2

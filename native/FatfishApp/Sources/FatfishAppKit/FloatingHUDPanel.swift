@@ -13,7 +13,7 @@ public final class FloatingHUDPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = false
         hidesOnDeactivate = false
-        isReleasedWhenClosed = false
+        isReleasedWhenClosed = true
     }
 
     public override var canBecomeKey: Bool { false }
@@ -28,8 +28,8 @@ public final class FloatingHUDPanel: NSPanel {
     }
 
     public func hide() {
-        orderOut(nil)
         contentView = nil
+        close()
     }
 }
 

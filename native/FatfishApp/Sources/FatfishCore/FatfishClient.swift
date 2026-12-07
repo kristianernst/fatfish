@@ -44,9 +44,14 @@ public actor FatfishClient {
     public func moments(in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
         let recent = RPCRequest.recent(RPCQuery(feeders: scope.feeders))
         let items = try await items(recent)
+        guard !items.isEmpty else { return [] }
         if serverGroupsMoments {
+            let momentsQuery = RPCQuery(feeders: scope.feeders, limit: min(items.count, 50), snippetBytes: 120)
             do {
-                return try RPCCodec.result(MomentsReply.self, stdout: try await backend.run(recent.arguments + ["--moments"], stdin: nil)).moments(of: items)
+                return try RPCCodec.result(
+                    MomentsReply.self,
+                    stdout: try await backend.run(RPCRequest.recent(momentsQuery).arguments + ["--moments"], stdin: nil)
+                ).moments(of: items)
             } catch .usage, .unreadable {
                 serverGroupsMoments = false
             }
@@ -61,13 +66,18 @@ public actor FatfishClient {
 
     /// One item's whole text, not the snippet a moment carries.
     public func text(of id: String) async throws(FatfishError) -> String {
-        try await send(.show(id: id), as: ShownItem.self).text
+        guard Self.isValidID(id) else { throw .usage }
+        return try await send(.show(id: id), as: ShownItem.self).text
     }
 
     /// Has fatfish write the item's picture to an owner-only file, and says where it is. Nil when
-    /// the item has no picture, or this fatfish keeps none.
+    /// the item has no picture, the path is unsafe, or this fatfish keeps none.
     public func image(of id: String) async -> URL? {
-        (try? await run(["show", "--id", id, "--image"], as: ShownItem.self))?.imagePath.map { URL(fileURLWithPath: $0) }
+        guard Self.isValidID(id) else { return nil }
+        guard let rawPath = (try? await run(["show", "--id", id, "--image"], as: ShownItem.self))?.imagePath,
+            Self.isSafeAbsolutePath(rawPath)
+        else { return nil }
+        return URL(fileURLWithPath: rawPath)
     }
 
     public func note(_ text: String) async -> CaptureOutcome {
@@ -90,13 +100,24 @@ public actor FatfishClient {
 
     /// What `forget` would delete, deleting nothing.
     public func forgetPreview(_ selector: ForgetSelector) async throws(FatfishError) -> ForgetPreview {
-        try await run(["forget"] + selector.arguments + ["--dry-run"], as: ForgetPreviewReply.self).preview
+        if case .item(let id) = selector, !Self.isValidID(id) { throw .usage }
+        return try await run(["forget"] + selector.arguments + ["--dry-run"], as: ForgetPreviewReply.self).preview
     }
 
     /// Deletes for good, and says how many items went.
     @discardableResult
     public func forget(_ selector: ForgetSelector) async throws(FatfishError) -> Int {
-        try await run(["forget"] + selector.arguments + (selector == .everything ? ["--yes"] : []), as: Done.self).forgotten ?? 0
+        if case .item(let id) = selector, !Self.isValidID(id) { throw .usage }
+        return try await run(["forget"] + selector.arguments + (selector == .everything ? ["--yes"] : []), as: Done.self).forgotten ?? 0
+    }
+
+    private static func isValidID(_ id: String) -> Bool {
+        !id.isEmpty && !id.hasPrefix("-") && !id.contains("\0")
+    }
+
+    private static func isSafeAbsolutePath(_ path: String) -> Bool {
+        guard path.hasPrefix("/"), !path.contains("\0") else { return false }
+        return !path.split(separator: "/").contains("..")
     }
 
     private func items(_ request: RPCRequest) async throws(FatfishError) -> [MomentItem] {

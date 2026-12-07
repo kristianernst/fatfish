@@ -122,8 +122,13 @@ struct AppshotHUDHost: View {
     var body: some View {
         ZStack {
             if let preview = model.hud {
-                AppshotHUDView(preview: preview, perform: { action in Task { await model.perform(action) } }, dismiss: model.dismissHUD)
-                    .id(preview.id)
+                let id = preview.id
+                AppshotHUDView(
+                    preview: preview,
+                    perform: { action in Task { await model.perform(action) } },
+                    dismiss: { model.dismissHUD(id: id) }
+                )
+                .id(id)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

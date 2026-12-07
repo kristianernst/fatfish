@@ -96,5 +96,57 @@ import Testing
         var textOnly = SyntheticFatfishData.hud[1]
         let nothingToMask = !textOnly.mask()
         #expect(nothingToMask && !textOnly.isMasked)
+
+        // Real-mode previews default to allowMask == false so unmasked pixels are never claimed masked.
+        var realPreview = AppshotPreview(
+            id: "live-1", app: AppIdentity(name: "Design"), windowTitle: "Mockup",
+            capturedAt: SyntheticFatfishData.now, outcome: .saved(id: "i3", app: "Design", hasImage: true)
+        )
+        #expect(realPreview.actions == [.undo])
+        let realMasked = realPreview.mask()
+        #expect(!realMasked)
+        #expect(!realPreview.isMasked)
+    }
+
+    @Test func windowExclusionBlocksManagersAuthPromptsAndPrivateWindows() {
+        for (bundle, app) in [
+            ("com.apple.Passwords", "Passwords"),
+            ("com.apple.keychainaccess", "Keychain Access"),
+            ("com.apple.SecurityAgent", "SecurityAgent"),
+            ("com.apple.CoreAuthUI", "CoreAuthUI"),
+            ("com.apple.LocalAuthentication.UIAgent", "LocalAuthentication"),
+            ("com.1password.1password", "1Password"),
+            ("com.agilebits.onepassword7", "1Password 7"),
+            ("com.bitwarden.desktop", "Bitwarden"),
+            ("org.keepassxc.keepassxc", "KeePassXC"),
+            ("me.proton.pass", "Proton Pass"),
+            ("org.torproject.torbrowser", "Tor Browser"),
+            ("com.chase.bank", "Chase"),
+            ("com.ledger.live", "Ledger Live"),
+        ] {
+            #expect(WindowExclusion.isExcludedApp(bundleID: bundle, appName: app), "expected excluded: \(bundle) / \(app)")
+        }
+
+        for (bundle, app) in [
+            ("com.apple.TextEdit", "TextEdit"),
+            ("com.figma.Desktop", "Figma"),
+            ("com.microsoft.VSCode", "Code"),
+            ("org.mozilla.firefox", "Firefox"),
+        ] {
+            #expect(!WindowExclusion.isExcludedApp(bundleID: bundle, appName: app), "falsely excluded: \(bundle) / \(app)")
+        }
+
+        for title in [
+            "Search — Private Browsing",
+            "Docs - Google Chrome (Incognito)",
+            "Page [InPrivate]",
+            "Window — Private",
+            "Suchen — Privates Surfen",
+            "Side — Privat vindue",
+        ] {
+            #expect(WindowExclusion.checkWindowTitle(title) == .privateWindow, "expected private: \(title)")
+        }
+        #expect(WindowExclusion.checkWindowTitle("Unlock Login Keychain") == .excludedApp)
+        #expect(WindowExclusion.checkWindowTitle("Release notes — Safari") == nil)
     }
 }

@@ -44,6 +44,13 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(RPCRequest.words("a b c d e f g h i j").count == 8)
         #expect(RPCRequest.words(" -- ").isEmpty)
     }
+
+    @Test func loneUtf16SurrogateSerializesWithoutCrashing() {
+        let loneSurrogate = NSString(characters: [0xD800], length: 1) as String
+        let line = RPCRequest.note(text: "before \(loneSurrogate) after").line(id: 9)
+        #expect(line.last == 0x0A)
+        #expect(String(decoding: line, as: UTF8.self).contains(#""cmd":"note""#))
+    }
 }
 
 @Suite struct ReplyTests {
@@ -86,10 +93,22 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
 
     @Test func aReplyNamesTheRequestItAnswers() {
         #expect(RPCCodec.replyID(Data(#"{"id":12,"ok":true,"result":[]}"#.utf8)) == 12)
+        // Top-level scanner skips nested `"id"` keys inside `result` and finds the outer `"id"`.
+        #expect(RPCCodec.replyID(Data(#"{"ok":true,"result":{"id":99,"nested":[{"id":100}]},"id":12}"#.utf8)) == 12)
         #expect(RPCCodec.replyID(Data(#"{"id":null,"ok":false,"code":"invalid_json","retryable":false}"#.utf8)) == nil)
+        #expect(RPCCodec.replyID(Data(#"{"id":"12","ok":true}"#.utf8)) == nil)
         // What a fatfish without `rpc` prints before it exits 64.
         #expect(RPCCodec.replyID(Data(#"{"v":1,"ok":false,"code":"usage","retryable":false}"#.utf8)) == nil)
         #expect(RPCCodec.replyID(Data("Usage: fatfish".utf8)) == nil)
+    }
+
+    @Test func forgetPreviewDecodesGapsAndPreUpgradeCopy() throws {
+        let json = #"{"v":1,"ok":true,"dry_run":true,"would_forget":0,"would_forget_gaps":2,"pre_upgrade_copy":true,"first_at":null,"last_at":null}"#
+        let preview = try RPCCodec.result(ForgetPreviewReply.self, stdout: Data(json.utf8)).preview
+        #expect(preview.items == 0)
+        #expect(preview.gaps == 2)
+        #expect(preview.preUpgradeCopy)
+        #expect(preview.hasAnythingToForget)
     }
 
     @Test func aReplyThatIsNotTheProtocolIsUnreadable() {
@@ -227,6 +246,9 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
     @Test func anItemStoredBetweenTheTwoReadsWaitsForTheNextRefresh() throws {
         let line = Self.line.replacingOccurrences(of: #""item_ids":["a","b"]"#, with: #""item_ids":["a","b","c"]"#)
         #expect(try Self.reply(line).moments(of: Self.items).first?.items.map(\.id) == ["b", "a"])
+        // Server started_at is preserved even when the oldest item fell outside the recent slice.
+        let onlyB = try Self.reply(Self.line).moments(of: [Self.items[1]])
+        #expect(onlyB.first?.startedAt == Timestamp.date("2026-12-07T14:21:00Z"))
         // A moment of nothing `recent` listed is not shown.
         #expect(try Self.reply(Self.line).moments(of: []).isEmpty)
     }
@@ -252,11 +274,35 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         let commit = try MomentItem(hit: Hit(id: "a", feeder: "git", locator: "checkout-web", at: at, snippet: "Keep Apple Pay above the card form"))
         let note = try MomentItem(hit: Hit(id: "b", feeder: "note", at: at, snippet: "Standup"))
         let window = try MomentItem(hit: Hit(id: "c", feeder: "window", locator: "Design", at: at, snippet: "Checkout redesign"))
+        let namelessWindow = try MomentItem(hit: Hit(id: "d", feeder: "window", locator: nil, at: at, snippet: "Untitled"))
         #expect(commit.provenance == "checkout-web")
         #expect(note.provenance == nil)
         #expect(window.provenance == "Design")
+        #expect(namelessWindow.provenance == nil)
         for item in SyntheticFatfishData.moments.flatMap(\.items) {
             #expect(!Feeder.allCases.map(\.label).contains(item.provenance ?? ""))
         }
+    }
+
+    @Test func clientRejectsUnsafeIDsAndSkipsMomentsWhenRecentIsEmpty() async throws {
+        actor CountingEmptyBackend: FatfishBackend {
+            private(set) var runs: [[String]] = []
+            func rpc(_ line: Data, id: Int) -> Data? { nil }
+            func run(_ arguments: [String], stdin: Data?) -> Data {
+                runs.append(arguments)
+                return Data()
+            }
+        }
+        let backend = CountingEmptyBackend()
+        let client = FatfishClient(backend: backend)
+        #expect(try await client.moments().isEmpty)
+        let runs = await backend.runs
+        #expect(runs.count == 1)
+        #expect(!runs[0].contains("--moments"))
+
+        await #expect(throws: FatfishError.usage) { _ = try await client.text(of: "") }
+        await #expect(throws: FatfishError.usage) { _ = try await client.text(of: "--all") }
+        await #expect(throws: FatfishError.usage) { _ = try await client.forget(.item("-bad")) }
+        #expect(await client.image(of: "--flag") == nil)
     }
 }

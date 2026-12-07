@@ -53,13 +53,13 @@ public struct Moment: Identifiable, Hashable, Sendable {
     /// Nil when there is nothing to show a time for. Without an `id` the oldest item names the
     /// moment, so it keeps its identity while newer items join it. Without a `title` the newest
     /// window names it, else the newest item.
-    public init?(id: String? = nil, title: String? = nil, items: [MomentItem]) {
+    public init?(id: String? = nil, title: String? = nil, items: [MomentItem], startedAt: Date? = nil) {
         let sorted = items.sorted { ($0.capturedAt, $0.id) > ($1.capturedAt, $1.id) }
         guard let newest = sorted.first, let oldest = sorted.last else { return nil }
         self.id = id ?? oldest.id
         self.title = title ?? (sorted.first { $0.kind == .appshot } ?? newest).title
         self.items = sorted
-        self.startedAt = oldest.capturedAt
+        self.startedAt = startedAt ?? oldest.capturedAt
     }
 
     /// The icons a row stacks: one item per app, then one per other kind of thing, three at most.
@@ -102,5 +102,7 @@ public struct MomentDaySection: Identifiable, Hashable, Sendable {
 extension MomentItem {
     /// Where the item came from, in a person's words, for the quiet line under it: the app a window
     /// was in, or the folder a commit or note belongs to. Never the name of the source that stored it.
-    public var provenance: String? { kind == .appshot ? app.name : place }
+    public var provenance: String? {
+        kind == .appshot ? (app.name == Feeder.window.label ? nil : app.name) : place
+    }
 }

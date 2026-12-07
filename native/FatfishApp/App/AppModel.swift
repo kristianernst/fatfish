@@ -10,6 +10,8 @@ struct LaunchOptions {
     let synthetic: Bool
     /// `--snapshot-dir <dir>`: write the plates there and quit. A plate is always synthetic.
     let snapshotDirectory: URL?
+    /// `--background`: launch in the menu bar without presenting the timeline window immediately.
+    let background: Bool
 
     static let current = LaunchOptions(arguments: CommandLine.arguments, environment: ProcessInfo.processInfo.environment)
 
@@ -17,27 +19,38 @@ struct LaunchOptions {
         let flag = arguments.firstIndex(of: "--snapshot-dir")
         snapshotDirectory = flag.flatMap { $0 + 1 < arguments.count ? URL(fileURLWithPath: arguments[$0 + 1]) : nil }
         synthetic = snapshotDirectory != nil || arguments.contains("--synthetic") || environment["FATFISH_SYNTHETIC"] == "1"
+        background = arguments.contains("--background")
     }
 }
 
 /// What time it is and how to say it. The synthetic clock stands still, in UTC, so a plate reads
-/// the same on any Mac.
+/// the same on any Mac. Caches widest-time measurement and relative formatter to avoid per-row churn.
 struct AppClock {
     let now: () -> Date
     let calendar: Calendar
+    let widestTime: String
+    private let locale: Locale
+    private let relativeFormatter: RelativeDateTimeFormatter
 
     static let system = AppClock(now: { .now }, calendar: .current)
     static let synthetic = AppClock(now: { SyntheticFatfishData.now }, calendar: SyntheticFatfishData.calendar)
 
-    private var locale: Locale { calendar.locale ?? .current }
+    init(now: @escaping () -> Date, calendar: Calendar) {
+        self.now = now
+        self.calendar = calendar
+        let locale = calendar.locale ?? .current
+        self.locale = locale
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.dateTimeStyle = .named
+        self.relativeFormatter = formatter
+        let probe = calendar.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: 22, minute: 58)) ?? .distantPast
+        self.widestTime = probe.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar, timeZone: calendar.timeZone))
+    }
 
     func time(_ date: Date) -> String {
         date.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar, timeZone: calendar.timeZone))
-    }
-
-    /// The widest a time gets in this locale, for a column of them.
-    var widestTime: String {
-        time(calendar.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: 22, minute: 58)) ?? .distantPast)
     }
 
     func day(_ date: Date) -> String {
@@ -46,11 +59,7 @@ struct AppClock {
 
     /// "7 minutes ago", "yesterday".
     func ago(_ date: Date) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = locale
-        formatter.calendar = calendar
-        formatter.dateTimeStyle = .named
-        return formatter.localizedString(for: date, relativeTo: now())
+        relativeFormatter.localizedString(for: date, relativeTo: now())
     }
 }
 
@@ -71,9 +80,13 @@ final class AppModel {
         case done(Int)
     }
 
+    private static let maxCachedPictures = 8
+    private static let maxCachedIcons = 64
+
     let clock: AppClock
     let isSynthetic: Bool
     @ObservationIgnored private let client: FatfishClient
+    @ObservationIgnored private let transport: FatfishTransport?
 
     private(set) var sections: [MomentDaySection] = []
     var selection: Moment.ID?
@@ -84,70 +97,125 @@ final class AppModel {
     var sheet: Sheet?
     private(set) var status: Result<JournalStatus, FatfishError>?
     private(set) var permissions = PermissionStatus(accessibility: false, screenRecording: false)
-    /// The pictures of the selected moment's windows.
+    /// Downsampled thumbnails of the selected moment's windows (bounded LRU).
     private(set) var pictures: [MomentItem.ID: NSImage] = [:]
+    /// Rasterized 36x36 app icons loaded asynchronously off MainActor (bounded cache).
+    private(set) var icons: [String: NSImage] = [:]
     private(set) var inspected: MomentItem?
     private(set) var inspectedText: String?
+    private(set) var inspectedPicture: NSImage?
     private(set) var hud: AppshotPreview?
     private(set) var forget = Forget.idle
+    /// Brief guard on entering `.confirming` so a double-click on "Forget…" cannot immediately hit "Forget for good".
+    private(set) var forgetConfirmArmed = false
     /// What fatfish said when a setting could not be changed.
     private(set) var notice: String?
     /// Bumped to ask the window to put the cursor in its search field.
     private(set) var searchRequests = 0
-    /// Brings the timeline window forward. The window sets it when it first appears.
-    @ObservationIgnored var showTimeline: (() -> Void)?
 
+    @ObservationIgnored private var statusTask: Task<Void, Never>?
+    @ObservationIgnored private var inspectTask: Task<Void, Never>?
     @ObservationIgnored private var hudTimer: Task<Void, Never>?
+    @ObservationIgnored private var forgetArmTask: Task<Void, Never>?
     @ObservationIgnored private var syntheticCaptures = 0
-    @ObservationIgnored private var icons: [String: NSImage?] = [:]
+    @ObservationIgnored private var refreshGeneration = 0
+    @ObservationIgnored private var isCapturing = false
+    @ObservationIgnored private var pictureOrder: [MomentItem.ID] = []
+    @ObservationIgnored private var iconAttempted: Set<String> = []
+    @ObservationIgnored private var iconOrder: [String] = []
 
     init(options: LaunchOptions) {
         isSynthetic = options.synthetic
         clock = options.synthetic ? .synthetic : .system
-        client = FatfishClient(backend: options.synthetic ? SyntheticBackend() as any FatfishBackend : FatfishTransport())
+        if options.synthetic {
+            transport = nil
+            client = FatfishClient(backend: SyntheticBackend())
+        } else {
+            let live = FatfishTransport()
+            transport = live
+            client = FatfishClient(backend: live)
+        }
     }
 
     var fishState: FishState { FishState(status: status, permissions: permissions) }
     var moments: [Moment] { sections.flatMap(\.moments) }
-    var selected: Moment? { moments.first { $0.id == selection } }
-    var isFiltered: Bool { !query.isEmpty || scope != .all }
+
+    var selected: Moment? {
+        guard let selection else { return nil }
+        for section in sections {
+            if let found = section.moments.first(where: { $0.id == selection }) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    var isFiltered: Bool { !RPCRequest.words(query).isEmpty || scope != .all }
 
     /// Off for a source the person never configured, and while status is unknown.
     func source(_ feeder: Feeder) -> SourceStatus {
         (try? status?.get())?.source(feeder) ?? SourceStatus(feeder: feeder, state: .off)
     }
 
+    /// Bounded synchronous cleanup on app exit.
+    func shutdown() {
+        statusTask?.cancel()
+        inspectTask?.cancel()
+        hudTimer?.cancel()
+        forgetArmTask?.cancel()
+        transport?.shutdown()
+    }
+
     // MARK: Timeline
 
     /// Reads permissions and status again: all the fish in the menu bar needs.
+    /// Guards assignments so unchanged 60s polls cause zero `@Observable` or status-bar churn.
     func refreshStatus() async {
-        permissions = isSynthetic ? SyntheticFatfishData.permissions : PermissionProbe.read()
+        let nextPermissions = isSynthetic ? SyntheticFatfishData.permissions : PermissionProbe.read()
+        if permissions != nextPermissions { permissions = nextPermissions }
+        let nextStatus: Result<JournalStatus, FatfishError>
         do {
-            status = .success(try await client.status())
+            nextStatus = .success(try await client.status())
         } catch {
-            status = .failure(error)
+            nextStatus = .failure(error)
         }
+        if status != nextStatus { status = nextStatus }
     }
 
-    /// Reads status and the timeline again. The selection stays while its moment does.
-    func refresh() async {
-        await refreshStatus()
+    /// Reads the timeline matching the current `(query, scope)` with a monotonic generation guard
+    /// so stale completions or cancelled tasks never overwrite newer results.
+    func refreshTimeline() async {
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        let activeQuery = query
+        let activeScope = scope
+        let words = RPCRequest.words(activeQuery)
         do {
-            let moments = try await (query.isEmpty ? client.moments(in: scope) : client.search(query, in: scope))
-            guard !Task.isCancelled else { return }
-            sections = MomentDaySection.sections(of: moments, calendar: clock.calendar)
+            let fetched = try await (words.isEmpty ? client.moments(in: activeScope) : client.search(activeQuery, in: activeScope))
+            guard !Task.isCancelled, generation == refreshGeneration, query == activeQuery, scope == activeScope else { return }
+            sections = MomentDaySection.sections(of: fetched, calendar: clock.calendar)
         } catch .busy {
-            // Another fatfish is writing: the timeline stays as it was until the next refresh.
+            // Another fatfish is writing: keep the current timeline until the next refresh.
+            return
         } catch {
+            guard !Task.isCancelled, generation == refreshGeneration, query == activeQuery, scope == activeScope else { return }
             sections = []
         }
-        if selected == nil { selection = moments.first?.id }
+        if selected == nil { selection = sections.first?.moments.first?.id }
+    }
+
+    /// Reads status and timeline together (used by snapshots, after captures/notes/settings changes).
+    func refresh() async {
+        await refreshStatus()
+        guard !Task.isCancelled else { return }
+        await refreshTimeline()
     }
 
     /// Keeps status fresh for the fish while the app runs, window or no window. The timeline is
     /// read only while the window shows it.
     func start() {
-        Task {
+        statusTask?.cancel()
+        statusTask = Task {
             while !Task.isCancelled {
                 await refreshStatus()
                 try? await Task.sleep(for: .seconds(60))
@@ -155,10 +223,18 @@ final class AppModel {
         }
     }
 
-    /// The window closed: what it read from the journal is let go.
+    /// The window closed: release everything read from the journal and cached bitmaps.
     func windowClosed() {
+        refreshGeneration += 1
         sections = []
         pictures = [:]
+        pictureOrder = []
+        icons = [:]
+        iconAttempted = []
+        iconOrder = []
+        sheet = nil
+        notice = nil
+        cancelForget()
         inspect(nil)
     }
 
@@ -186,24 +262,57 @@ final class AppModel {
         scope = .all
     }
 
-    /// Loads the pictures of the selected moment's windows, and lets go of the last moment's.
+    /// Loads downsampled thumbnails for the selected moment's windows off MainActor, unlinking
+    /// materialized view files immediately after decoding, and evicts previous moment's images.
     func loadPictures() async {
         pictures = [:]
+        pictureOrder = []
         guard let moment = selected else { return }
+        let momentID = moment.id
         for item in moment.items where item.hasImage {
-            guard let url = await client.image(of: item.id), selection == moment.id else { continue }
-            pictures[item.id] = NSImage(contentsOf: url)
+            guard !Task.isCancelled, selection == momentID else { return }
+            guard let url = await client.image(of: item.id) else {
+                guard !Task.isCancelled, selection == momentID else { return }
+                continue
+            }
+            // Always unlink & decode off MainActor (even if selection changed mid-fetch, clean up the view file).
+            let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 960)
+            guard !Task.isCancelled, selection == momentID else { return }
+            if let decoded {
+                storePicture(decoded, for: item.id)
+            }
         }
     }
 
-    /// Opens one item large, with its whole text. Nil closes it.
+    private func storePicture(_ image: NSImage, for id: MomentItem.ID) {
+        pictures[id] = image
+        pictureOrder.removeAll { $0 == id }
+        pictureOrder.append(id)
+        while pictureOrder.count > Self.maxCachedPictures {
+            let evicted = pictureOrder.removeFirst()
+            pictures.removeValue(forKey: evicted)
+        }
+    }
+
+    /// Opens one item large, with its whole text and on-demand high-res picture. Nil closes it.
     func inspect(_ item: MomentItem?) {
+        inspectTask?.cancel()
+        inspectTask = nil
         inspected = item
         inspectedText = nil
+        inspectedPicture = nil
         guard let item else { return }
-        Task {
-            let text = try? await client.text(of: item.id)
-            if inspected?.id == item.id { inspectedText = text }
+        let itemID = item.id
+        let wantsImage = item.hasImage && !isSynthetic
+        inspectTask = Task {
+            let text = try? await client.text(of: itemID)
+            guard !Task.isCancelled, inspected?.id == itemID else { return }
+            inspectedText = text
+            if wantsImage, let url = await client.image(of: itemID) {
+                let full = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 2048)
+                guard !Task.isCancelled, inspected?.id == itemID else { return }
+                inspectedPicture = full
+            }
         }
     }
 
@@ -213,22 +322,32 @@ final class AppModel {
         inspect(items.first { $0.id == itemSelection } ?? items.first(where: \.hasImage) ?? items.first)
     }
 
-    func icon(for app: String) -> NSImage? {
-        if isSynthetic { return nil }
-        if let known = icons[app] { return known }
-        let running = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.bundleURL
-        let folders = ["/Applications", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
-        let installed = folders.map { URL(fileURLWithPath: $0).appendingPathComponent(app + ".app") }
-            .first { FileManager.default.fileExists(atPath: $0.path) }
-        let icon = (running ?? installed).map { NSWorkspace.shared.icon(forFile: $0.path) }
-        icons[app] = icon
-        return icon
+    /// Asynchronously resolves and caches a 36x36 rasterized icon for `app` off MainActor.
+    func ensureIcon(for app: String) async {
+        guard !isSynthetic, !iconAttempted.contains(app) else { return }
+        iconAttempted.insert(app)
+        guard SecureImageLoader.isSafeAppName(app) else { return }
+        let runningBundleURL = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.bundleURL
+        guard let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundleURL) else { return }
+        guard !Task.isCancelled else { return }
+        icons[app] = image
+        iconOrder.removeAll { $0 == app }
+        iconOrder.append(app)
+        while iconOrder.count > Self.maxCachedIcons {
+            let evicted = iconOrder.removeFirst()
+            icons.removeValue(forKey: evicted)
+            iconAttempted.remove(evicted)
+        }
     }
 
     // MARK: Capture
 
-    /// Captures the front window and shows what became of it.
+    /// Captures the front window and shows what became of it. Coalesces concurrent presses.
     func capture() async {
+        guard !isCapturing else { return }
+        isCapturing = true
+        defer { isCapturing = false }
+
         let preview: AppshotPreview
         if isSynthetic {
             // Nothing real is read in synthetic mode: each press shows the next made-up outcome.
@@ -252,12 +371,12 @@ final class AppModel {
             } catch {
                 show(AppshotPreview(
                     id: preview.id, app: preview.app, windowTitle: preview.windowTitle, capturedAt: preview.capturedAt,
-                    outcome: .failed(error.sentence)))
+                    outcome: .failed(error.sentence), allowMask: false))
             }
             await refresh()
         case .mask:
-            // fatfish cannot yet mask what it has stored (FAT-29), and this app stores no pixels,
-            // so only a synthetic preview offers Mask. Nothing in a journal is claimed masked.
+            // Strict gate: never claim stored real-mode pixels are masked until backend mask support exists.
+            guard isSynthetic else { return }
             hud?.mask()
         case .openSettings:
             show(nil)
@@ -265,15 +384,19 @@ final class AppModel {
         }
     }
 
-    func dismissHUD() { show(nil) }
+    func dismissHUD(id: String? = nil) {
+        if let id, hud?.id != id { return }
+        show(nil)
+    }
 
     private func show(_ preview: AppshotPreview?) {
         hud = preview
         hudTimer?.cancel()
-        guard preview != nil else { return }
+        guard let preview else { return }
+        let previewID = preview.id
         hudTimer = Task {
             try? await Task.sleep(for: Motion.hudLinger)
-            if !Task.isCancelled { hud = nil }
+            if !Task.isCancelled, hud?.id == previewID { hud = nil }
         }
     }
 
@@ -305,15 +428,33 @@ final class AppModel {
         await change { forget = .previewed(try await client.forgetPreview(.everything)) }
     }
 
-    func confirmForget() {
-        if case .previewed(let preview) = forget { forget = .confirming(preview) }
+    func confirmForget(immediate: Bool = false) {
+        guard case .previewed(let preview) = forget else { return }
+        forgetArmTask?.cancel()
+        forget = .confirming(preview)
+        if immediate {
+            forgetConfirmArmed = true
+        } else {
+            forgetConfirmArmed = false
+            forgetArmTask = Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                if !Task.isCancelled, case .confirming = forget {
+                    forgetConfirmArmed = true
+                }
+            }
+        }
     }
 
-    func cancelForget() { forget = .idle }
+    func cancelForget() {
+        forgetArmTask?.cancel()
+        forgetArmTask = nil
+        forgetConfirmArmed = false
+        forget = .idle
+    }
 
     func forgetEverything() async {
-        guard case .confirming = forget else { return }
-        forget = .idle
+        guard case .confirming = forget, forgetConfirmArmed else { return }
+        cancelForget()
         await change { forget = .done(try await client.forget(.everything)) }
     }
 

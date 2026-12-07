@@ -12,7 +12,10 @@ public final class StatusBarController: NSObject {
     private let note = NSMenuItem()
 
     public var state = FishState.idle {
-        didSet { render() }
+        didSet {
+            guard state != oldValue else { return }
+            render()
+        }
     }
 
     /// `fish` is the template silhouette from the bundle.

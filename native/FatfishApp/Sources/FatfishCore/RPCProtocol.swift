@@ -7,17 +7,15 @@ import Foundation
 
 /// What a `recent` or a `search` asks for. The limits are the most the CLI gives.
 public struct RPCQuery: Hashable, Sendable {
-    public var limit = 50
-    public var snippetBytes = 2000
+    public var limit: Int
+    public var snippetBytes: Int
     /// Empty means every feeder.
     public var feeders: [Feeder]
 
-    public init(feeders: [Feeder] = []) { self.feeders = feeders }
-
-    fileprivate var fields: [String: Any] {
-        var fields: [String: Any] = ["limit": limit, "snippet_bytes": snippetBytes]
-        if !feeders.isEmpty { fields["feeders"] = feeders.map(\.rawValue) }
-        return fields
+    public init(feeders: [Feeder] = [], limit: Int = 50, snippetBytes: Int = 2000) {
+        self.feeders = feeders
+        self.limit = limit
+        self.snippetBytes = snippetBytes
     }
 
     fileprivate var arguments: [String] {
@@ -41,32 +39,53 @@ public enum RPCRequest: Hashable, Sendable {
 
     /// One `fatfish rpc` request: a JSON object and a newline. The window travels as a string,
     /// which rpc.rs takes as readily as an object, so a newline inside it can never split the line.
+    /// Uses `JSONEncoder` over typed Swift structs so bridged strings with lone UTF-16 surrogates
+    /// are repaired to U+FFFD rather than crashing `JSONSerialization`.
     public func line(id: Int) -> Data {
-        var fields: [String: Any] = ["id": id]
-        switch self {
-        case .status:
-            fields["cmd"] = "status"
-        case .recent(let query):
-            fields["cmd"] = "recent"
-            fields.merge(query.fields) { $1 }
-        case .search(let terms, let query):
-            fields["cmd"] = "search"
-            fields["terms"] = Self.words(terms).joined(separator: " ")
-            fields.merge(query.fields) { $1 }
-        case .show(let id):
-            fields["cmd"] = "show"
-            fields["item_id"] = id
-        case .note(let text):
-            fields["cmd"] = "note"
-            fields["text"] = text
-        case .capture(let window):
-            fields["cmd"] = "capture"
-            fields["window"] = String(decoding: window, as: UTF8.self)
+        struct Payload: Encodable {
+            let cmd: String
+            let feeders: [String]?
+            let id: Int
+            let itemId: String?
+            let limit: Int?
+            let snippetBytes: Int?
+            let terms: String?
+            let text: String?
+            let window: String?
+
+            enum CodingKeys: String, CodingKey {
+                case cmd, feeders, id
+                case itemId = "item_id"
+                case limit
+                case snippetBytes = "snippet_bytes"
+                case terms, text, window
+            }
         }
-        // Strings, integers and arrays of strings always serialize.
-        var line = try! JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
-        line.append(0x0A)
-        return line
+        let payload: Payload = switch self {
+        case .status:
+            Payload(cmd: "status", feeders: nil, id: id, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
+        case .recent(let query):
+            Payload(
+                cmd: "recent", feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue), id: id, itemId: nil,
+                limit: query.limit, snippetBytes: query.snippetBytes, terms: nil, text: nil, window: nil)
+        case .search(let terms, let query):
+            Payload(
+                cmd: "search", feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue), id: id, itemId: nil,
+                limit: query.limit, snippetBytes: query.snippetBytes, terms: Self.words(terms).joined(separator: " "), text: nil, window: nil)
+        case .show(let itemID):
+            Payload(cmd: "show", feeders: nil, id: id, itemId: itemID, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
+        case .note(let text):
+            Payload(cmd: "note", feeders: nil, id: id, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: text, window: nil)
+        case .capture(let window):
+            Payload(
+                cmd: "capture", feeders: nil, id: id, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil,
+                window: String(decoding: window, as: UTF8.self))
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var encoded = (try? encoder.encode(payload)) ?? Data("{\"cmd\":\"invalid\",\"id\":\(id)}".utf8)
+        encoded.append(0x0A)
+        return encoded
     }
 
     /// The same request as one run of a fatfish without `rpc`.
@@ -97,9 +116,114 @@ public enum RPCRequest: Hashable, Sendable {
 public enum RPCCodec {
     /// The request a `fatfish rpc` reply line answers. Nil for a line that names none, which is
     /// also what a fatfish without `rpc` prints before it exits 64.
+    /// Scans top-level JSON object keys without parsing the entire reply tree, avoiding a double
+    /// full-JSON decode on every RPC call.
     public static func replyID(_ line: Data) -> Int? {
-        struct Named: Decodable { let id: Int? }
-        return (try? JSONDecoder().decode(Named.self, from: line))?.id
+        line.withUnsafeBytes { raw -> Int? in
+            guard let buf = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            let count = raw.count
+            var i = 0
+            func skipWS() {
+                while i < count {
+                    let b = buf[i]
+                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { i += 1 } else { break }
+                }
+            }
+            func skipString() -> Bool {
+                guard i < count, buf[i] == 0x22 else { return false }
+                i += 1
+                while i < count {
+                    let b = buf[i]
+                    if b == 0x5C {
+                        i += 2
+                    } else if b == 0x22 {
+                        i += 1
+                        return true
+                    } else {
+                        i += 1
+                    }
+                }
+                return false
+            }
+            func skipValue() -> Bool {
+                skipWS()
+                guard i < count else { return false }
+                switch buf[i] {
+                case 0x22:
+                    return skipString()
+                case 0x7B, 0x5B:
+                    var depth = 0
+                    while i < count {
+                        let b = buf[i]
+                        if b == 0x22 {
+                            guard skipString() else { return false }
+                            continue
+                        }
+                        if b == 0x7B || b == 0x5B {
+                            depth += 1
+                        } else if b == 0x7D || b == 0x5D {
+                            depth -= 1
+                            i += 1
+                            if depth == 0 { return true }
+                            continue
+                        }
+                        i += 1
+                    }
+                    return false
+                default:
+                    let start = i
+                    while i < count {
+                        let b = buf[i]
+                        if b == 0x2C || b == 0x7D || b == 0x5D || b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { break }
+                        i += 1
+                    }
+                    return i > start
+                }
+            }
+            skipWS()
+            guard i < count, buf[i] == 0x7B else { return nil }
+            i += 1
+            while true {
+                skipWS()
+                guard i < count else { return nil }
+                if buf[i] == 0x7D { return nil }
+                guard buf[i] == 0x22 else { return nil }
+                let keyStart = i + 1
+                guard skipString() else { return nil }
+                let keyEnd = i - 1
+                let isIDKey = (keyEnd - keyStart == 2) && buf[keyStart] == 0x69 && buf[keyStart + 1] == 0x64
+                skipWS()
+                guard i < count, buf[i] == 0x3A else { return nil }
+                i += 1
+                if isIDKey {
+                    skipWS()
+                    let numStart = i
+                    if i < count, buf[i] == 0x2D { i += 1 }
+                    let digitsStart = i
+                    while i < count, buf[i] >= 0x30 && buf[i] <= 0x39 { i += 1 }
+                    guard i > digitsStart else { return nil }
+                    // Ensure the integer terminates cleanly (not a float or trailing junk).
+                    if i < count {
+                        let next = buf[i]
+                        guard next == 0x2C || next == 0x7D || next == 0x20 || next == 0x09 || next == 0x0A || next == 0x0D else {
+                            return nil
+                        }
+                    }
+                    let slice = UnsafeBufferPointer(start: buf + numStart, count: i - numStart)
+                    return Int(String(decoding: slice, as: UTF8.self))
+                }
+                guard skipValue() else { return nil }
+                skipWS()
+                guard i < count else { return nil }
+                if buf[i] == 0x2C {
+                    i += 1
+                } else if buf[i] == 0x7D {
+                    return nil
+                } else {
+                    return nil
+                }
+            }
+        }
     }
 
     /// The result in a `fatfish rpc` reply: `{"id":1,"ok":true,"result":…}`, or the refusal in
@@ -244,7 +368,14 @@ struct MomentsReply: Decodable {
     func moments(of items: [MomentItem]) throws(FatfishError) -> [Moment] {
         guard schemaVersion == 1 else { throw .unreadable }
         let byID = Dictionary(items.map { ($0.id, $0) }) { first, _ in first }
-        return moments.compactMap { Moment(id: $0.id, title: $0.title, items: $0.itemIds.compactMap { byID[$0] }) }
+        return moments.compactMap { entry in
+            Moment(
+                id: entry.id,
+                title: entry.title,
+                items: entry.itemIds.compactMap { byID[$0] },
+                startedAt: Timestamp.date(entry.startedAt)
+            )
+        }
     }
 }
 
@@ -307,11 +438,19 @@ struct Done: Decodable {
 
 struct ForgetPreviewReply: Decodable {
     let wouldForget: Int
+    let wouldForgetGaps: Int?
+    let preUpgradeCopy: Bool?
     let firstAt: String?
     let lastAt: String?
 
     var preview: ForgetPreview {
-        ForgetPreview(items: wouldForget, firstAt: firstAt.flatMap(Timestamp.date), lastAt: lastAt.flatMap(Timestamp.date))
+        ForgetPreview(
+            items: wouldForget,
+            gaps: wouldForgetGaps ?? 0,
+            preUpgradeCopy: preUpgradeCopy ?? false,
+            firstAt: firstAt.flatMap(Timestamp.date),
+            lastAt: lastAt.flatMap(Timestamp.date)
+        )
     }
 }
 
@@ -331,7 +470,7 @@ extension CaptureOutcome {
         }
     }
 
-    init(error: FatfishError) {
+    public init(error: FatfishError) {
         self = switch error {
         case .notInstalled: .notInstalled
         case .sourceOff: .captureOff

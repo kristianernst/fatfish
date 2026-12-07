@@ -5,7 +5,6 @@ import SwiftUI
 /// its search field.
 struct TimelineWindowView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openWindow) private var openWindow
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -23,16 +22,14 @@ struct TimelineWindowView: View {
             }
             .onChange(of: model.searchRequests) { searchFocused = true }
             .task(id: [model.query, model.scope.rawValue]) {
-                // Typing settles before fatfish is asked.
+                // Typing settles before fatfish is asked; status stays on its own refresh loop.
                 if !model.query.isEmpty { try? await Task.sleep(for: .milliseconds(180)) }
-                if !Task.isCancelled { await model.refresh() }
+                if !Task.isCancelled { await model.refreshTimeline() }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 // Back from System Settings, a permission may have changed.
-                Task { await model.refresh() }
+                Task { await model.refreshStatus() }
             }
-            .onAppear { model.showTimeline = { openWindow(id: FatfishApp.timelineID) } }
-            .onDisappear(perform: model.windowClosed)
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
@@ -323,18 +320,12 @@ private struct ReadingColumn: View {
             }
             .padding(.horizontal, Metric.rowInset)
             .padding(.bottom, 14)
-            ForEach(moment.items) { item in
-                if item.id != moment.items.first?.id {
-                    palette.line.color
-                        .frame(height: Metric.hairline)
-                        .padding(.leading, Metric.rowInset + Metric.entryIndent)
-                        .padding(.trailing, Metric.rowInset)
+            if isSnapshot {
+                itemList(moment, palette: palette)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    itemList(moment, palette: palette)
                 }
-                ItemEntry(item: item, highlighted: highlightsItem && item.id == model.itemSelection)
-                    .onTapGesture {
-                        model.itemSelection = item.id
-                        takeKeyboard()
-                    }
             }
             Text("Stored on this Mac, encrypted")
                 .font(.quiet)
@@ -346,6 +337,23 @@ private struct ReadingColumn: View {
         .padding(.top, 26)
         .padding(.bottom, Metric.readingInset)
         .frame(maxWidth: Metric.readingWidth, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func itemList(_ moment: Moment, palette: AppPalette) -> some View {
+        ForEach(moment.items) { item in
+            if item.id != moment.items.first?.id {
+                palette.line.color
+                    .frame(height: Metric.hairline)
+                    .padding(.leading, Metric.rowInset + Metric.entryIndent)
+                    .padding(.trailing, Metric.rowInset)
+            }
+            ItemEntry(item: item, highlighted: highlightsItem && item.id == model.itemSelection)
+                .onTapGesture {
+                    model.itemSelection = item.id
+                    takeKeyboard()
+                }
+        }
     }
 }
 
@@ -458,7 +466,7 @@ private struct InspectOverlay: View {
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if item.hasImage { AppshotFrame(item: item, picture: model.pictures[item.id]) }
+                        if item.hasImage { AppshotFrame(item: item, picture: model.inspectedPicture ?? model.pictures[item.id]) }
                         Text(model.inspectedText ?? item.body)
                             .font(item.kind == .code ? .readingCode : .readingBody)
                             .lineSpacing(Metric.bodyLineSpacing)
@@ -485,6 +493,7 @@ struct QuickNoteView: View {
     @Environment(\.colorScheme) private var scheme
     @State private var text = ""
     @State private var refusal: String?
+    @State private var isSaving = false
     @FocusState private var editing: Bool
 
     var body: some View {
@@ -505,15 +514,19 @@ struct QuickNoteView: View {
                 Button("Cancel") { model.sheet = nil }
                     .buttonStyle(PillButtonStyle())
                     .keyboardShortcut(.cancelAction)
+                    .disabled(isSaving)
                 Button("Save") {
+                    guard !isSaving else { return }
+                    isSaving = true
                     Task {
                         let outcome = await model.saveNote(text)
+                        isSaving = false
                         refusal = outcome.isStored ? nil : outcome.sentence
                     }
                 }
                 .buttonStyle(PillButtonStyle(kind: .primary))
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(text.allSatisfy(\.isWhitespace))
+                .disabled(isSaving || text.allSatisfy(\.isWhitespace))
             }
         }
         .padding(20)

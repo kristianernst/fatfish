@@ -9,41 +9,42 @@ import SwiftUI
 //   --snapshot-dir <dir>                  write every surface as a PNG over synthetic data, then quit
 @main
 struct FatfishApp: App {
-    static let timelineID = "timeline"
-
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
     var body: some Scene {
-        Window("fatfish", id: Self.timelineID) {
-            TimelineWindowView().environment(delegate.model)
-        }
-        .defaultSize(Metric.window)
-        // The window opens with the app every time, so the menu bar can always bring it back.
-        .restorationBehavior(.disabled)
-        .defaultLaunchBehavior(LaunchOptions.current.snapshotDirectory == nil ? .presented : .suppressed)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { delegate.model.sheet = .settings }.keyboardShortcut(",")
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") {
+                        delegate.showTimeline()
+                        delegate.model.sheet = .settings
+                    }.keyboardShortcut(",")
+                }
+                CommandGroup(replacing: .newItem) {
+                    Button("New note") {
+                        delegate.showTimeline()
+                        delegate.model.sheet = .note
+                    }.keyboardShortcut("n")
+                }
+                CommandGroup(after: .textEditing) {
+                    Button("Search") {
+                        delegate.showTimeline()
+                        delegate.model.focusSearch()
+                    }.keyboardShortcut("k")
+                }
+                CommandMenu("Capture") {
+                    Button("Capture front window") { Task { await delegate.model.capture() } }
+                        .keyboardShortcut("f", modifiers: [.control, .option, .command])
+                }
             }
-            CommandGroup(replacing: .newItem) {
-                Button("New note") { delegate.model.sheet = .note }.keyboardShortcut("n")
-            }
-            CommandGroup(after: .textEditing) {
-                Button("Search") { delegate.model.focusSearch() }.keyboardShortcut("k")
-            }
-            CommandMenu("Capture") {
-                Button("Capture front window") { Task { await delegate.model.capture() } }
-                    .keyboardShortcut("f", modifiers: [.control, .option, .command])
-            }
-        }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel(options: .current)
     private var statusBar: StatusBarController?
-    private let hud = FloatingHUDPanel()
-    private var hudShown = false
+    private var timelineWindow: TimelineWindowController?
+    private var hud: FloatingHUDPanel?
 
     func applicationDidFinishLaunching(_: Notification) {
         if let directory = LaunchOptions.current.snapshotDirectory {
@@ -52,10 +53,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // The fish silhouette from the bundle, drawn in the menu bar's own colour.
         let fish = NSImage(named: "MenuBarIcon") ?? NSImage(systemSymbolName: "fish", accessibilityDescription: nil) ?? NSImage()
-        statusBar = StatusBarController(fish: fish, open: { [weak self] in self?.showTimeline() }, capture: { [model] in Task { await model.capture() } })
+        statusBar = StatusBarController(
+            fish: fish,
+            open: { [weak self] in self?.showTimeline() },
+            capture: { [model] in Task { await model.capture() } }
+        )
         GlobalHotkey.register { [model] in Task { await model.capture() } }
         model.start()
         follow()
+        if !LaunchOptions.current.background {
+            showTimeline()
+        }
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        hud?.hide()
+        hud = nil
+        timelineWindow?.close()
+        timelineWindow = nil
+        model.shutdown()
     }
 
     /// A menu bar app stays when its window closes.
@@ -66,21 +82,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    private func showTimeline() {
+    func showTimeline() {
         NSApp.activate()
-        model.showTimeline?()
+        if let existing = timelineWindow {
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = TimelineWindowController(model: model) { [weak self] in
+            self?.timelineWindow = nil
+            self?.model.windowClosed()
+        }
+        timelineWindow = controller
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
     }
 
-    /// Keeps the fish and the HUD panel in step with the model.
+    /// Keeps the fish and the lazy HUD panel in step with the model.
     private func follow() {
         withObservationTracking {
             statusBar?.state = model.fishState
-            let showing = model.hud != nil
-            if showing, !hudShown { hud.show(AppshotHUDHost().environment(model), size: Metric.hudPanel) }
-            if !showing, hudShown { hud.hide() }
-            hudShown = showing
+            if model.hud != nil {
+                if hud == nil {
+                    let panel = FloatingHUDPanel()
+                    panel.show(AppshotHUDHost().environment(model), size: Metric.hudPanel)
+                    hud = panel
+                }
+            } else if let existing = hud {
+                existing.hide()
+                hud = nil
+            }
         } onChange: { [weak self] in
             Task { @MainActor in self?.follow() }
         }
+    }
+}
+
+/// On-demand AppKit window controller hosting `TimelineWindowView`. Tears down the window,
+/// `NSHostingController`, toolbar, and backing buffers completely on close so menu-bar idle
+/// `phys_footprint` drops cleanly.
+private final class TimelineWindowController: NSWindowController, NSWindowDelegate {
+    private let onClose: () -> Void
+    private var closed = false
+
+    init(model: AppModel, onClose: @escaping () -> Void) {
+        self.onClose = onClose
+        let hosting = NSHostingController(rootView: TimelineWindowView().environment(model))
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "fatfish"
+        window.setContentSize(Metric.window)
+        window.minSize = NSSize(width: 820, height: 520)
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.toolbarStyle = .unified
+        window.isReleasedWhenClosed = true
+        window.center()
+        super.init(window: window)
+        window.delegate = self
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    func windowWillClose(_: Notification) {
+        guard !closed else { return }
+        closed = true
+        window?.delegate = nil
+        window?.toolbar = nil
+        window?.contentViewController = nil
+        onClose()
     }
 }

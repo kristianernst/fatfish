@@ -19,7 +19,7 @@ enum Snapshot {
         await model.refresh()
         await model.previewForget()
         // The settings plates show forgetting's last step: the only crimson in the app.
-        model.confirmForget()
+        model.confirmForget(immediate: true)
         let plates: [(name: String, scheme: ColorScheme, solid: Bool, view: AnyView)] = [
             ("timeline-light", .light, false, AnyView(TimelinePlate())),
             ("timeline-dark", .dark, false, AnyView(TimelinePlate())),

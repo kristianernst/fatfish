@@ -84,7 +84,7 @@ public enum SyntheticFatfishData {
     }
 
     private static func preview(_ id: String, _ app: String, _ title: String, _ outcome: CaptureOutcome) -> AppshotPreview {
-        AppshotPreview(id: id, app: AppIdentity(name: app), windowTitle: title, capturedAt: now, outcome: outcome)
+        AppshotPreview(id: id, app: AppIdentity(name: app), windowTitle: title, capturedAt: now, outcome: outcome, allowMask: true)
     }
 }
 
@@ -292,7 +292,8 @@ public actor SyntheticBackend: FatfishBackend {
 
     private static func line(_ object: [String: Any]) -> Data {
         // The objects above hold strings, numbers, booleans, nulls, arrays and objects only.
-        var line = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+        var line = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]))
+            ?? Data(#"{"v":1,"ok":false,"code":"invalid_json","retryable":false}"#.utf8)
         line.append(0x0A)
         return line
     }
