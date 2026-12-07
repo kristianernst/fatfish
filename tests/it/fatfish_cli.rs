@@ -791,9 +791,11 @@ fn errors_and_version() {
     };
     assert_eq!(version.code, 0);
     assert!(
-        version
-            .out
-            .starts_with("{\"v\":1,\"ok\":true,\"version\":\"0.1.0\",\"git_sha\":\""),
+        version.out.starts_with(concat!(
+            "{\"v\":1,\"ok\":true,\"version\":\"",
+            env!("CARGO_PKG_VERSION"),
+            "\",\"git_sha\":\""
+        )),
         "{}",
         version.out
     );
@@ -812,7 +814,11 @@ fn errors_and_version() {
     let tty = home.run(&["version"], "", true);
     assert_eq!(
         tty.out,
-        format!("fatfish 0.1.0 ({})\n", sha.get(..8).unwrap_or(&sha))
+        format!(
+            "fatfish {} ({})\n",
+            env!("CARGO_PKG_VERSION"),
+            sha.get(..8).unwrap_or(&sha)
+        )
     );
     // --version and -V are `fatfish version`, line for line.
     for alias in ["--version", "-V"] {

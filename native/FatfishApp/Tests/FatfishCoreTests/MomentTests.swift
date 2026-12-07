@@ -189,7 +189,8 @@ private func item(_ id: String, _ time: String, _ kind: ItemKind = .appshot, _ a
 
     @Test func aBrokenSetupIsSaidInWordsAndABusyJournalPasses() {
         #expect(FishState(status: .failure(.notInstalled), permissions: granted) == .attention("fatfish isn't installed yet"))
-        #expect(FishState(status: .failure(.journalUnavailable), permissions: granted) == .attention("fatfish isn't set up on this Mac yet"))
+        #expect(FishState(status: .failure(.notInitialized), permissions: granted) == .attention("fatfish isn't set up on this Mac yet"))
+        #expect(FishState(status: .failure(.journalUnavailable), permissions: granted) == .attention("fatfish couldn't open the journal"))
         #expect(FishState(status: .failure(.busy), permissions: granted) == .idle)
     }
 

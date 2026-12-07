@@ -121,8 +121,16 @@ final class AppModel {
     private(set) var forgetConfirmArmed = false
     /// What fatfish said when a setting could not be changed.
     private(set) var notice: String?
+    /// Non-nil while stepping through first-time setup inside the window.
+    var setupStep: SetupStep?
+    private(set) var isInitializing = false
+    private(set) var setupError: String?
     /// Bumped to ask the window to put the cursor in its search field.
     private(set) var searchRequests = 0
+
+    enum SetupStep: Int, CaseIterable, Hashable {
+        case journal, permissions, sources
+    }
 
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var inspectTask: Task<Void, Never>?
@@ -159,6 +167,20 @@ final class AppModel {
 
     var fishState: FishState { FishState(status: status, permissions: permissions) }
     var moments: [Moment] { sections.flatMap(\.moments) }
+
+    var isNotInitialized: Bool {
+        if case .failure(.notInitialized) = status { return true }
+        return false
+    }
+
+    var showsFirstRunSetup: Bool {
+        isNotInitialized || setupStep != nil
+    }
+
+    var activeSetupStep: SetupStep {
+        if isNotInitialized { return .journal }
+        return setupStep ?? .permissions
+    }
 
     var selected: Moment? {
         guard let selection else { return nil }
@@ -530,6 +552,28 @@ final class AppModel {
 
     func revealAppInFinder() {
         if !isSynthetic { PermissionProbe.revealAppInFinder(appURL: draggableAppURL) }
+    }
+
+    /// Runs `fatfish init --json` ONLY when the person clicks "Set up fatfish" in first-run setup.
+    /// Never called automatically at launch; capture remains off until the person enables a source.
+    func initializeJournal() async {
+        guard !isInitializing else { return }
+        isInitializing = true
+        setupError = nil
+        defer { isInitializing = false }
+        do {
+            _ = try await client.initialize()
+            await refresh()
+            setupStep = .permissions
+        } catch {
+            setupError = error.sentence
+        }
+    }
+
+    func finishSetup() {
+        setupStep = nil
+        setupError = nil
+        Task { await refresh() }
     }
 
     func previewForget() async {

@@ -32,22 +32,26 @@ struct TimelineWindowView: View {
             }
     }
 
-    /// `/onboard` takes the timeline's place while a task is being explained.
+    /// First-run setup or `/onboard` takes the timeline's place when active.
     private var content: some View {
-        let showsOnboard = model.isShowingOnboard && model.onboard.isOpen
+        let showsSetup = model.showsFirstRunSetup
+        let showsOnboard = !showsSetup && model.isShowingOnboard && model.onboard.isOpen
         return ZStack {
-            if showsOnboard {
+            if showsSetup {
+                FirstRunSetupView().transition(.opacity)
+            } else if showsOnboard {
                 OnboardView().transition(.opacity)
             } else {
                 TimelineContent(searchActive: searchFocused).transition(.opacity)
             }
         }
+        .animation(Motion.reduced, value: showsSetup)
         .animation(Motion.reduced, value: showsOnboard)
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        // A healthy fish says nothing here either.
-        if case .attention(let sentence) = model.fishState {
+        // A healthy fish says nothing here either; first-run setup already explains itself in full.
+        if !model.showsFirstRunSetup, case .attention(let sentence) = model.fishState {
             ToolbarItem(placement: .navigation) { AttentionLabel(sentence: sentence) }
         }
         ToolbarItem(placement: .primaryAction) {
@@ -55,14 +59,20 @@ struct TimelineWindowView: View {
             if model.isShowingOnboard, model.onboard.isOpen {
                 Button("Timeline", systemImage: "text.bubble.fill") { model.isShowingOnboard = false }.help("Back to the timeline")
             } else {
-                Button("Explain a task", systemImage: "text.bubble") { Task { await model.explainTask() } }.help("Explain a task (⌃⌥⌘O)")
+                Button("Explain a task", systemImage: "text.bubble") { Task { await model.explainTask() } }
+                    .help("Explain a task (⌃⌥⌘O)")
+                    .disabled(model.isNotInitialized)
             }
         }
         ToolbarItem(placement: .primaryAction) {
-            Button("New note", systemImage: "square.and.pencil") { model.sheet = .note }.help("New note (⌘N)")
+            Button("New note", systemImage: "square.and.pencil") { model.sheet = .note }
+                .help("New note (⌘N)")
+                .disabled(model.isNotInitialized)
         }
         ToolbarItem(placement: .primaryAction) {
-            Button("Settings", systemImage: "gearshape") { model.sheet = .settings }.help("Settings (⌘,)")
+            Button("Settings", systemImage: "gearshape") { model.sheet = .settings }
+                .help("Settings (⌘,)")
+                .disabled(model.isNotInitialized)
         }
     }
 }
@@ -280,10 +290,12 @@ private struct EmptyTimeline: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.controlStrong).foregroundStyle(palette.ink.color)
             Text(detail).font(.control).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
-            if case .failure(.journalUnavailable) = model.status {
+            if case .failure(.notInstalled) = model.status {
                 HStack(spacing: 8) {
-                    Text("fatfish init")
+                    Text("curl -fsSL https://github.com/kristianernst/fatfish/releases/latest/download/install-release.sh | sh")
                         .font(.readingCode)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .foregroundStyle(palette.ink.color)
                         .padding(.horizontal, 10)
                         .frame(height: Metric.controlHeight)
@@ -294,7 +306,9 @@ private struct EmptyTimeline: View {
                         }
                     Button(copiedCommand ? "Copied" : "Copy") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("fatfish init", forType: .string)
+                        NSPasteboard.general.setString(
+                            "curl -fsSL https://github.com/kristianernst/fatfish/releases/latest/download/install-release.sh | sh",
+                            forType: .string)
                         copiedCommand = true
                         Task {
                             try? await Task.sleep(for: .seconds(2))
@@ -304,13 +318,13 @@ private struct EmptyTimeline: View {
                     .buttonStyle(PillButtonStyle(kind: .primary))
                 }
                 .padding(.top, 4)
-                HStack(spacing: 8) {
-                    Button("Check again") { Task { await model.refresh() } }
-                        .buttonStyle(PillButtonStyle())
-                    Button("Set up permissions") { model.sheet = .settings }
-                        .buttonStyle(PillButtonStyle())
-                }
-                .padding(.top, 2)
+                Button("Check again") { Task { await model.refresh() } }
+                    .buttonStyle(PillButtonStyle())
+                    .padding(.top, 2)
+            } else if case .failure(.journalUnavailable) = model.status {
+                Button("Check again") { Task { await model.refresh() } }
+                    .buttonStyle(PillButtonStyle())
+                    .padding(.top, 4)
             } else if case .success = model.status, !model.isFiltered {
                 Button("Choose what to capture") { model.sheet = .settings }
                     .buttonStyle(PillButtonStyle(kind: .primary))
@@ -328,8 +342,9 @@ private struct EmptyTimeline: View {
 
     private var detail: String {
         switch model.status {
-        case .failure(.notInstalled): "Install it from the fatfish README, then come back."
-        case .failure(.journalUnavailable): "Create your encrypted journal once in a terminal, then come back."
+        case .failure(.notInstalled): "Install the fatfish CLI, then click Check again."
+        case .failure(.notInitialized): "Set up fatfish on this Mac to get started."
+        case .failure(.journalUnavailable): "Run fatfish status in a terminal to check your key or journal permissions."
         case .failure: "Run fatfish status in a terminal to see why."
         default: model.isFiltered ? "Try fewer or different words." : "fatfish starts when you say so. What it keeps stays on this Mac, encrypted."
         }

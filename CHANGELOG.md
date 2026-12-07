@@ -2,6 +2,13 @@
 
 High-level notes for shipped releases.
 
+## v0.1.1 (2026-12-07)
+
+- **In-app first-run setup (`fatfish.app`):** Opening `fatfish.app` on an uninitialized Mac now guides you through a 3-step Liquid Glass setup inside the app instead of telling you to run `fatfish init` in a terminal:
+  1. **Journal:** explicit **Set up fatfish** button runs `fatfish init --json` (never auto-run at launch; broken existing setups stay on a separate `.journalUnavailable` error).
+  2. **Permissions:** drag-and-drop **Drag app** chips for Accessibility and Screen Recording, Microphone link, **Show in Finder**, and 1-second live status polling.
+  3. **Sources:** opt-in capture switches (every source starts off) and **Start using fatfish**.
+
 ## v0.1.0 (2026-12-07)
 
 - **Encrypted local journal (Format 6):** SQLCipher 4.19.0 encrypted store with owner-only `0600` key file (`~/.config/fatfish/agents.key`, `O_EXCL` + `link(2)` atomic publish, dead-pid temp reaping, macOS Time Machine exclusion), default-deny per-source consent (`fatfish source enable|disable|pause`), and a compile-time no-network guard (`scripts/no-network.sh`).

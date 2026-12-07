@@ -58,7 +58,7 @@ import Testing
     }
 
     @Test(arguments: [
-        FatfishError.notInstalled, .journalUnavailable, .busy, .usage, .notFound, .sourceOff, .sourcePaused,
+        FatfishError.notInstalled, .notInitialized, .journalUnavailable, .busy, .usage, .notFound, .sourceOff, .sourcePaused,
         .refused(code: "journal_gap_feeder_unknown"), .unreadable,
     ])
     func anErrorIsASentenceToo(error: FatfishError) {

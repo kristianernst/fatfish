@@ -296,7 +296,8 @@ extension FatfishError {
         case "source_disabled": .sourceOff
         case "source_paused": .sourcePaused
         case _ where retryable: .busy
-        case "not_initialized", "workspace_mismatch", "sqlcipher_build_not_verified": .journalUnavailable
+        case "not_initialized": .notInitialized
+        case "workspace_mismatch", "sqlcipher_build_not_verified": .journalUnavailable
         case _ where code.hasPrefix("key_") || code.hasPrefix("journal_"): .journalUnavailable
         default: .refused(code: code)
         }
@@ -454,6 +455,21 @@ struct StoreReply: Decodable {
 struct Done: Decodable {
     let ok: Bool
     let forgotten: Int?
+}
+
+/// `init`: `{"v":1,"ok":true,"key_path":...,"journal_path":...}` or `{"v":1,"ok":true,"status":"already_initialized"}`.
+struct InitReply: Decodable {
+    let ok: Bool
+    let keyPath: String?
+    let journalPath: String?
+    let status: String?
+
+    var result: InitResult {
+        InitResult(
+            keyPath: keyPath,
+            journalPath: journalPath,
+            alreadyInitialized: status == "already_initialized")
+    }
 }
 
 struct ForgetPreviewReply: Decodable {

@@ -1077,7 +1077,11 @@ fn every_code_has_its_exit_and_anything_else_is_internal() {
 fn version_reports_the_build_and_journal_format() {
     let version = serde_json::to_string(&Engine::version().unwrap()).unwrap();
     assert!(
-        version.starts_with(r#"{"version":"0.1.0","git_sha":"#),
+        version.starts_with(concat!(
+            r#"{"version":""#,
+            env!("CARGO_PKG_VERSION"),
+            r#"","git_sha":"#
+        )),
         "{version}"
     );
     let value: serde_json::Value = serde_json::from_str(&version).unwrap();
