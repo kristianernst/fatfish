@@ -446,10 +446,16 @@ impl Engine {
     }
 
     /// Commits a human-confirmed `/onboard` note inside an already-open batch transaction
-    /// without mutating `source_consent` for ordinary agent note ingestion.
+    /// while strictly respecting `source_consent` (`notes` must be enabled and not paused).
     pub(crate) fn store_confirmed_onboard_note(&mut self, line: &Line) -> Result<Status, Error> {
         if line.feeder != Feeder::Note {
             return Err(Error::of("usage"));
+        }
+        if let Some(hold) = self.admit(Feeder::Note)? {
+            return Ok(Status::Refused {
+                feeder: Feeder::Note,
+                hold,
+            });
         }
         self.store_admitted(line)
     }
@@ -1093,30 +1099,56 @@ fn cleanup_forgotten_onboard_views(journal: &Journal, selector: &Selector) {
         return;
     }
     let views_dir = root.join("views");
+    if crate::onboard::verify_private_dir(&root).is_err()
+        || crate::onboard::verify_private_dir(&views_dir).is_err()
+    {
+        return;
+    }
     let Ok(entries) = fs::read_dir(&views_dir) else {
         return;
     };
-    let live_sessions: std::collections::BTreeSet<String> =
-        if crate::onboard::compact::has_onboard_tables(journal.db()).unwrap_or(false) {
-            journal
-                .db()
-                .query("SELECT session_id FROM sessions", &[])
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|r| match r.first() {
-                    Some(crate::storage::Cell::Text(s)) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
+    let mut live_sessions = std::collections::BTreeSet::new();
+    if crate::onboard::compact::has_onboard_tables(journal.db()).unwrap_or(false) {
+        let mut cursor = String::new();
+        loop {
+            let Ok(rows) = journal.db().query(
+                "SELECT session_id FROM sessions WHERE session_id>?1 ORDER BY session_id ASC LIMIT 500",
+                &[crate::storage::Param::Text(&cursor)],
+            ) else {
+                break;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                if let Some(crate::storage::Cell::Text(s)) = r.first() {
+                    cursor = s.clone();
+                    live_sessions.insert(s.clone());
+                }
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+    }
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(uuid) = name.to_str() else { continue };
-        let still_hot = root.join(uuid).exists();
+        let still_hot = fs::symlink_metadata(root.join(uuid)).is_ok();
         if !still_hot && !live_sessions.contains(uuid) {
             let _ = crate::onboard::hot::cleanup_views(&root, Some(uuid));
+        } else if matches!(selector, Selector::Id(_)) {
+            // Single-item forget may have removed one frame; wipe exported cold view caches
+            // so no forgotten cold frame lingers on disk (re-exported on demand by `show`).
+            let sess_views = views_dir.join(uuid);
+            if let Ok(files) = fs::read_dir(&sess_views) {
+                for f in files.flatten() {
+                    let fname = f.file_name();
+                    if fname.to_str().is_some_and(|n| n.starts_with("cold-f-")) {
+                        let _ = fs::remove_file(f.path());
+                    }
+                }
+            }
         }
     }
 }

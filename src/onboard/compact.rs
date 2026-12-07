@@ -238,9 +238,15 @@ pub fn select_keyframes_celf(
             let u = ctx.eval(&mandatory_indices);
             (mandatory_indices.clone(), u, "mandatory_only")
         } else {
-            // Pass 1: unit-cost CELF lazy-greedy.
-            let (a1, u1) = ctx.celf_pass(&mandatory_indices, &soft_indices, target, None, false);
-            // Pass 2: cost-normalized CELF lazy-greedy (gain / byte_cost).
+            // Pass 1: unit-cost CELF lazy-greedy respecting the same byte budget.
+            let (a1, u1) = ctx.celf_pass(
+                &mandatory_indices,
+                &soft_indices,
+                target,
+                max_soft_bytes,
+                false,
+            );
+            // Pass 2: cost-normalized CELF lazy-greedy (gain / byte_cost) under the same byte budget.
             let (a2, u2) = ctx.celf_pass(
                 &mandatory_indices,
                 &soft_indices,
@@ -411,13 +417,19 @@ pub struct ParsedBrief {
     pub anchors: Vec<String>,
 }
 
-/// Validates Task Brief v1 structure and enforces fail-closed `looks_secret` screening.
+pub const MAX_BRIEF_BYTES: usize = 32 * 1024;
+
+/// Validates Task Brief v1 structure and enforces fail-closed `looks_secret` screening
+/// and `Line::new`'s 32 KiB note size ceiling.
 /// Required non-empty sections: `Goal`, `Why`, `Decisions`, `Constraints`/`Do not touch`,
 /// `Open questions`, `Anchors`.
 pub fn validate_task_brief_v1(markdown: &str) -> Result<ParsedBrief, String> {
     let trimmed = markdown.trim();
     if trimmed.is_empty() {
         return Err("brief_empty".into());
+    }
+    if trimmed.len() > MAX_BRIEF_BYTES {
+        return Err("brief_too_large".into());
     }
     if contains_secret_anywhere(&[trimmed]) {
         return Err("secret_detected".into());
@@ -555,7 +567,7 @@ pub struct CommitReceipt {
 pub fn commit_to_journal(
     engine: &mut Engine,
     onboard_root: &Path,
-    store: &HotStore,
+    store: HotStore,
     opts: CommitOptions,
 ) -> Result<CommitReceipt, String> {
     let meta = store.meta()?;
@@ -563,7 +575,7 @@ pub fn commit_to_journal(
 
     // Ensure scenes & deictic alignment exist before compacting.
     let seg = if store.scenes()?.is_empty() && store.total_untainted_frames()? > 0 {
-        segment::segment_and_align(store)?
+        segment::segment_and_align(&store)?
     } else {
         let frames = store.frames(None, 0)?;
         let events = store.events(0)?;
@@ -918,13 +930,16 @@ pub fn commit_to_journal(
         }
     };
 
-    // ONLY AFTER atomic commit succeeds: crypto-shred hot store unless `--hold 24h`.
+    // ONLY AFTER atomic commit succeeds: close `store` cleanly before crypto-shredding
+    // `hot.db` + `salt.bin` (unless `--hold 24h` is explicitly set).
     let (hot_shredded, shred_elapsed_ms, hold_until_ms) = if opts.hold_24h {
         let until = now_ms.saturating_add(HOLD_24H_MS);
         store.update_status("committed")?;
         store.set_hold_until(Some(until))?;
+        drop(store);
         (false, None, Some(until))
     } else {
+        drop(store);
         let report: ShredReport = shred_hot_session(onboard_root, &meta.session_uuid)?;
         (true, Some(report.elapsed_ms), None)
     };
@@ -1092,24 +1107,19 @@ pub fn show_committed_session(
 /// Deterministic 1-hop lookup in `session_links` for `fatfish context`:
 /// given query terms and candidate observation IDs/locators, returns `(brief_item_id, hop_hits)`
 /// for committed parent `onboard:<slug>` Task Briefs matching any linked `item_id` or anchor.
+/// Paginated past `Connection::query`'s 1,000-row hard cap so large session histories never fail.
 pub fn lookup_one_hop_briefs(
     journal: &Journal,
     query_terms: &[&str],
     candidate_ids: &[&str],
     candidate_locators: &[&str],
 ) -> Result<Vec<(String, usize)>, String> {
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "for", "with", "from", "that", "this", "into", "src", "lib", "bin", "mod",
+        "test", "tests", "app", "file", "repo", "host", "main", "index",
+    ];
     let db = journal.db();
     if !has_onboard_tables(db)? {
-        return Ok(Vec::new());
-    }
-    let rows = db.query(
-        "SELECT s.brief_item_id, l.item_id, l.anchor \
-         FROM sessions s JOIN session_links l USING(session_id) \
-         WHERE s.workspace_id='agents' AND s.status='committed' AND s.brief_item_id IS NOT NULL \
-         ORDER BY s.committed_at DESC, s.session_id ASC",
-        &[],
-    )?;
-    if rows.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -1126,38 +1136,65 @@ pub fn lookup_one_hop_briefs(
         .collect();
 
     let mut hits: BTreeMap<String, usize> = BTreeMap::new();
-    for row in &rows {
-        let Ok(brief_id) = cell_str(&row[0]) else {
-            continue;
-        };
-        let item_id = cell_opt_str(&row[1]).ok().flatten();
-        let anchor = cell_opt_str(&row[2]).ok().flatten();
-        let mut matched = false;
-        if let Some(ref iid) = item_id
-            && id_set.contains(iid.as_str())
-        {
-            matched = true;
+    let mut last_rowid = 0i64;
+    loop {
+        let rows = db.query(
+            "SELECT l.rowid, s.brief_item_id, l.item_id, l.anchor \
+             FROM session_links l JOIN sessions s USING(session_id) \
+             WHERE l.rowid>?1 AND s.workspace_id='agents' AND s.status='committed' \
+               AND s.brief_item_id IS NOT NULL \
+             ORDER BY l.rowid ASC LIMIT 500",
+            &[Param::Integer(last_rowid)],
+        )?;
+        if rows.is_empty() {
+            break;
         }
-        if !matched && let Some(ref anc) = anchor {
-            let anc_l = anc.to_ascii_lowercase();
-            let suffix = anc_l
-                .split_once(':')
-                .map_or(anc_l.as_str(), |(_, rest)| rest);
-            let file_base = suffix.rsplit('/').next().unwrap_or(suffix);
-            if lower_terms.iter().any(|t| {
-                t == &anc_l
-                    || t == suffix
-                    || t == file_base
-                    || (t.len() >= 3 && (suffix.contains(t.as_str()) || anc_l == *t))
-            }) || lower_locators
-                .iter()
-                .any(|l| l == suffix || anc_l == format!("repo:{l}") || anc_l == format!("app:{l}"))
+        for row in &rows {
+            if let Ok(rid) = cell_i64(&row[0]) {
+                last_rowid = rid;
+            }
+            let Ok(brief_id) = cell_str(&row[1]) else {
+                continue;
+            };
+            let item_id = cell_opt_str(&row[2]).ok().flatten();
+            let anchor = cell_opt_str(&row[3]).ok().flatten();
+            let mut matched = false;
+            if let Some(ref iid) = item_id
+                && id_set.contains(iid.as_str())
             {
                 matched = true;
             }
+            if !matched && let Some(ref anc) = anchor {
+                let anc_l = anc.to_ascii_lowercase();
+                let suffix = anc_l
+                    .split_once(':')
+                    .map_or(anc_l.as_str(), |(_, rest)| rest);
+                let file_base = suffix.rsplit('/').next().unwrap_or(suffix);
+                let segments: Vec<&str> = suffix
+                    .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if lower_terms.iter().any(|t| {
+                    t == &anc_l
+                        || t == suffix
+                        || t == file_base
+                        || (t.len() >= 4
+                            && !STOPWORDS.contains(&t.as_str())
+                            && segments
+                                .iter()
+                                .any(|seg| *seg == t.as_str() || seg.starts_with(t.as_str())))
+                }) || lower_locators.iter().any(|l| {
+                    l == suffix || anc_l == format!("repo:{l}") || anc_l == format!("app:{l}")
+                }) {
+                    matched = true;
+                }
+            }
+            if matched {
+                *hits.entry(brief_id).or_insert(0) += 1;
+            }
         }
-        if matched {
-            *hits.entry(brief_id).or_insert(0) += 1;
+        if rows.len() < 500 {
+            break;
         }
     }
 

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::contains_secret_anywhere;
 use super::detector::{FrameSignature, signature_distance};
 use super::hot::{HotEventRow, HotFrameRow, HotSceneRow, HotStore, HotWordRow};
 
@@ -17,7 +18,7 @@ pub const DEICTIC_AFTER_MS: i64 = 1_500;
 const SPLIT_COST: f64 = 2.8;
 
 const DEICTIC_UNIGRAMS: &[&str] = &[
-    "this", "here", "that", "these", "those", "denne", "her", "der",
+    "this", "here", "that", "these", "those", "denne", "der", "herovre", "herinde",
 ];
 const DEICTIC_BIGRAMS: &[(&str, &str)] = &[
     ("that", "button"),
@@ -80,38 +81,62 @@ pub struct SegmentationResult {
 }
 
 /// Groups consecutive words separated by `< UTTERANCE_GAP_MS` (1200 ms) into continuous utterances.
+/// Defensively sorts words by `(start_ms, end_ms, seq)` and computes `end_ms = max(end_ms)`.
 pub fn group_utterances(words: &[HotWordRow]) -> Vec<Utterance> {
     if words.is_empty() {
         return Vec::new();
     }
+    let mut order: Vec<usize> = (0..words.len()).collect();
+    order.sort_by_key(|&i| (words[i].start_ms, words[i].end_ms, words[i].seq));
     let mut utterances = Vec::new();
-    let mut start_idx = 0usize;
-    for i in 1..=words.len() {
-        let split = i == words.len()
-            || words[i].start_ms.saturating_sub(words[i - 1].end_ms) >= UTTERANCE_GAP_MS;
+    let mut start_pos = 0usize;
+    let mut cur_max_end = words[order[0]].end_ms.max(words[order[0]].start_ms);
+    for pos in 1..=order.len() {
+        let split = pos == order.len()
+            || words[order[pos]].start_ms.saturating_sub(cur_max_end) >= UTTERANCE_GAP_MS;
         if split {
-            let slice = &words[start_idx..i];
+            let slice = &order[start_pos..pos];
             let text = slice
                 .iter()
-                .map(|w| w.word.as_str())
+                .map(|&idx| words[idx].word.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
+            let start_ms = words[slice[0]].start_ms;
+            let end_ms = slice
+                .iter()
+                .map(|&idx| words[idx].end_ms.max(words[idx].start_ms))
+                .max()
+                .unwrap_or(start_ms);
             utterances.push(Utterance {
                 index: utterances.len(),
-                start_ms: slice[0].start_ms,
-                end_ms: slice[slice.len() - 1].end_ms,
+                start_ms,
+                end_ms,
                 text,
-                word_indices: (start_idx..i).collect(),
+                word_indices: slice.to_vec(),
             });
-            start_idx = i;
+            start_pos = pos;
+            if pos < order.len() {
+                cur_max_end = words[order[pos]].end_ms.max(words[order[pos]].start_ms);
+            }
+        } else {
+            cur_max_end = cur_max_end.max(words[order[pos]].end_ms.max(words[order[pos]].start_ms));
         }
     }
     utterances
 }
 
 fn clean_token(word: &str) -> String {
-    word.trim_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase()
+    let base = word
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    for suffix in ["'s", "’s", "'re", "’re", "'ll", "’ll", "'ve", "’ve"] {
+        if let Some(stem) = base.strip_suffix(suffix)
+            && !stem.is_empty()
+        {
+            return stem.to_owned();
+        }
+    }
+    base
 }
 
 /// Detects English & Danish deictic cues in transcript utterances and aligns `[-800 ms, +1500 ms]`
@@ -234,7 +259,8 @@ pub fn segment_timeline(
     let utterances = group_utterances(words);
     let deictic = score_deictic_frames(frames, events, words);
 
-    let untainted: Vec<&HotFrameRow> = frames.iter().filter(|f| !f.tainted).collect();
+    let mut untainted: Vec<&HotFrameRow> = frames.iter().filter(|f| !f.tainted).collect();
+    untainted.sort_by_key(|f| (f.ts_ms, f.seq));
     let t_start = untainted
         .iter()
         .map(|f| f.ts_ms)
@@ -269,8 +295,28 @@ pub fn segment_timeline(
     raw_cuts.insert(t_start, 0.0);
     raw_cuts.insert(t_end, 0.0);
 
-    // Utterance pauses >= 1200 ms are natural cut points.
+    // Both utterance start (preceding silence boundary) and end pauses >= 1200 ms are natural cut points.
     for (idx, utt) in utterances.iter().enumerate() {
+        let start_cut = utt.start_ms;
+        if start_cut > t_start && start_cut < t_end && !inside_utterance(start_cut) {
+            let lead_gap = if idx == 0 {
+                start_cut.saturating_sub(t_start)
+            } else {
+                start_cut.saturating_sub(utterances[idx - 1].end_ms)
+            };
+            if lead_gap >= UTTERANCE_GAP_MS {
+                let pause_bonus = 1.2 * ((lead_gap as f64) / 2_000.0).min(1.5);
+                let discourse_bonus = utt
+                    .text
+                    .split_whitespace()
+                    .next()
+                    .map(clean_token)
+                    .is_some_and(|tok| DISCOURSE_CUES.contains(&tok.as_str()));
+                let score = pause_bonus + if discourse_bonus { 0.8 } else { 0.0 };
+                let entry = raw_cuts.entry(start_cut).or_insert(0.0);
+                *entry = entry.max(score);
+            }
+        }
         let cut_t = utt.end_ms;
         if cut_t <= t_start || cut_t >= t_end || inside_utterance(cut_t) {
             continue;
@@ -500,7 +546,7 @@ pub fn segment_and_align(store: &HotStore) -> Result<SegmentationResult, String>
             .frame_scores
             .get(&f.seq)
             .copied()
-            .unwrap_or(f.deictic_score);
+            .unwrap_or(0.0);
         store.update_frame_scene_and_deictic(f.seq, sid, score)?;
     }
     Ok(result)
@@ -559,18 +605,21 @@ fn build_scene_title(
 fn build_scene_summary(frames: &[&HotFrameRow], words: &[&HotWordRow]) -> String {
     let mut parts = Vec::new();
     if !words.is_empty() {
-        let text = words
+        let joined = words
             .iter()
             .take(40)
             .map(|w| w.word.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        parts.push(text);
+        let collapsed: String = words.iter().take(40).map(|w| w.word.as_str()).collect();
+        if !contains_secret_anywhere(&[&joined, &collapsed]) {
+            parts.push(joined);
+        }
     }
     let ax_snippets: Vec<&str> = frames
         .iter()
         .map(|f| f.ax_diff.trim())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !contains_secret_anywhere(&[s]))
         .take(3)
         .collect();
     if !ax_snippets.is_empty() {

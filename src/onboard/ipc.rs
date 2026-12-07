@@ -8,15 +8,16 @@
 //! - Fail-closed `looks_secret` screening before persisting turns into `hot.db`.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::hot::HotStore;
 use super::{
@@ -32,6 +33,84 @@ const MAX_UNIX_PATH_BYTES: usize = 96;
 pub struct TurnRequest {
     pub role: String,
     pub text: String,
+}
+
+impl Drop for TurnRequest {
+    fn drop(&mut self) {
+        self.role.zeroize();
+        self.text.zeroize();
+    }
+}
+
+static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+struct UmaskGuard {
+    prev: libc::mode_t,
+}
+
+impl UmaskGuard {
+    fn restrict_private() -> Self {
+        // SAFETY: `umask` is a standard POSIX syscall with no memory-safety preconditions;
+        // callers hold `UMASK_LOCK` to serialize process-wide umask changes.
+        let prev = unsafe { libc::umask(0o077) };
+        Self { prev }
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restoring previously returned umask value while holding `UMASK_LOCK`.
+        unsafe {
+            libc::umask(self.prev);
+        }
+    }
+}
+
+fn read_line_with_deadline(
+    stream: &mut UnixStream,
+    out: &mut Zeroizing<Vec<u8>>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<(), String> {
+    out.clear();
+    let mut chunk = Zeroizing::new([0u8; 1024]);
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("ipc_read_timeout".into());
+        };
+        if remaining.is_zero() {
+            return Err("ipc_read_timeout".into());
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| "ipc_timeout_failed")?;
+        match stream.read(&mut chunk[..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                    if out.len().saturating_add(pos + 1) > max_bytes {
+                        return Err("ipc_message_too_large".into());
+                    }
+                    out.extend_from_slice(&slice[..=pos]);
+                    break;
+                }
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err("ipc_message_too_large".into());
+                }
+                out.extend_from_slice(slice);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err("ipc_read_timeout".into());
+            }
+            Err(_) => return Err("ipc_read_failed".into()),
+        }
+    }
+    if out.is_empty() {
+        return Err("ipc_empty_read".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,15 +208,29 @@ pub fn bind_turn_listener(
 
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_socket() {
-            let _ = fs::remove_file(&path);
+            // Probe first so we never unlink/hijack a live listener's socket.
+            match UnixStream::connect(&path) {
+                Ok(_) => return Err("ipc_already_listening".into()),
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) =>
+                {
+                    let _ = fs::remove_file(&path);
+                }
+                Err(_) => return Err("ipc_socket_path_occupied".into()),
+            }
         } else {
             return Err("ipc_socket_path_occupied".into());
         }
     }
 
-    let listener = UnixListener::bind(&path).map_err(|_| "ipc_bind_failed")?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .map_err(|_| "ipc_chmod_failed")?;
+    let listener = {
+        let _lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = UmaskGuard::restrict_private();
+        let l = UnixListener::bind(&path).map_err(|_| "ipc_bind_failed")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|_| "ipc_chmod_failed")?;
+        l
+    };
     Ok((listener, path))
 }
 
@@ -160,9 +253,11 @@ pub fn serve_turns(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(IO_DEADLINE));
-                let _ = stream.set_write_timeout(Some(IO_DEADLINE));
-                let resp = match handle_turn_connection(&mut stream, store) {
+                let conn_deadline = (Instant::now() + IO_DEADLINE).min(deadline);
+                let _ = stream.set_write_timeout(Some(
+                    conn_deadline.saturating_duration_since(Instant::now()),
+                ));
+                let resp = match handle_turn_connection(&mut stream, store, conn_deadline) {
                     Ok((req, seq)) => {
                         handled.push(req);
                         TurnResponse {
@@ -196,16 +291,11 @@ pub fn serve_turns(
 fn handle_turn_connection(
     stream: &mut UnixStream,
     store: &HotStore,
+    deadline: Instant,
 ) -> Result<(TurnRequest, i64), String> {
     verify_peer_uid(stream)?;
     let mut raw = Zeroizing::new(Vec::new());
-    let mut reader = BufReader::new(stream.take((MAX_TURN_BYTES + 1) as u64));
-    reader
-        .read_until(b'\n', &mut raw)
-        .map_err(|_| "ipc_read_failed")?;
-    if raw.is_empty() || raw.len() > MAX_TURN_BYTES {
-        return Err("ipc_message_too_large".into());
-    }
+    read_line_with_deadline(stream, &mut raw, MAX_TURN_BYTES, deadline)?;
     let req: TurnRequest = serde_json::from_slice(&raw).map_err(|_| "ipc_invalid_json")?;
     if !matches!(req.role.as_str(), "agent" | "human") {
         return Err("ipc_invalid_role".into());
@@ -271,10 +361,8 @@ pub fn send_turn(
         .map_err(|_| "ipc_write_failed")?;
 
     let mut reply = Zeroizing::new(Vec::new());
-    let mut reader = BufReader::new(stream.take((MAX_TURN_BYTES + 1) as u64));
-    reader
-        .read_until(b'\n', &mut reply)
-        .map_err(|_| "ipc_read_failed")?;
+    let reply_deadline = Instant::now() + IO_DEADLINE;
+    read_line_with_deadline(&mut stream, &mut reply, MAX_TURN_BYTES, reply_deadline)?;
     let resp: TurnResponse = serde_json::from_slice(&reply).map_err(|_| "ipc_invalid_response")?;
     Ok(resp)
 }

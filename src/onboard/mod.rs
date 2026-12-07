@@ -16,9 +16,9 @@ pub mod session;
 #[cfg(test)]
 mod tests;
 
-use std::fs::{self, DirBuilder};
-use std::io::Cursor;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Cursor, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -183,6 +183,40 @@ pub fn verify_private_file(path: &Path) -> Result<fs::Metadata, String> {
     Ok(meta)
 }
 
+/// Opens and reads a private regular file with `O_NOFOLLOW | O_CLOEXEC`, verifying `fstat`
+/// ownership (`geteuid()`) and `0600` permissions on the opened descriptor (zero TOCTOU).
+pub fn read_private_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| "private_file_unreadable")?;
+    let meta = file.metadata().map_err(|_| "private_file_unreadable")?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file() {
+        return Err("private_file_not_regular".into());
+    }
+    if meta.uid() != euid {
+        return Err("private_file_wrong_owner".into());
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err("private_file_permissions_too_open".into());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err("private_file_too_large".into());
+    }
+    let mut out = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| "private_file_unreadable")?;
+    if out.len() > max_bytes {
+        return Err("private_file_too_large".into());
+    }
+    Ok(out)
+}
+
 /// Canonicalizes the deepest existing ancestor of `path` while keeping the leaf component(s)
 /// literal so symlinks at the target itself are never followed.
 pub(crate) fn canonical_parent_join(path: &Path) -> Result<PathBuf, String> {
@@ -269,27 +303,50 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Zeroizing<Vec<u8>>), S
     }
     let mut raw = Zeroizing::new(vec![0u8; buf_size]);
     let frame = reader.next_frame(&mut raw).map_err(|_| "invalid_png")?;
+    if frame.bit_depth != png::BitDepth::Eight {
+        return Err("unsupported_png_bit_depth".into());
+    }
     let pixels = &raw[..frame.buffer_size()];
-    let pixel_count = (width as usize) * (height as usize);
-    let mut rgba = Zeroizing::new(Vec::with_capacity(pixel_count * 4));
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("invalid_png_dimensions")?;
+    let expected_rgba = pixel_count.checked_mul(4).ok_or("invalid_png_dimensions")?;
+    let mut rgba = Zeroizing::new(Vec::with_capacity(expected_rgba));
     match frame.color_type {
-        png::ColorType::Rgba => rgba.extend_from_slice(pixels),
+        png::ColorType::Rgba => {
+            if pixels.len() != expected_rgba {
+                return Err("invalid_png_dimensions".into());
+            }
+            rgba.extend_from_slice(pixels);
+        }
         png::ColorType::Rgb => {
+            if pixels.len() != pixel_count.checked_mul(3).ok_or("invalid_png_dimensions")? {
+                return Err("invalid_png_dimensions".into());
+            }
             for px in pixels.chunks_exact(3) {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
         png::ColorType::Grayscale => {
+            if pixels.len() != pixel_count {
+                return Err("invalid_png_dimensions".into());
+            }
             for &g in pixels {
                 rgba.extend_from_slice(&[g, g, g, 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
+            if pixels.len() != pixel_count.checked_mul(2).ok_or("invalid_png_dimensions")? {
+                return Err("invalid_png_dimensions".into());
+            }
             for px in pixels.chunks_exact(2) {
                 rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }
         png::ColorType::Indexed => return Err("unsupported_png_color".into()),
+    }
+    if rgba.len() != expected_rgba {
+        return Err("invalid_png_dimensions".into());
     }
     Ok((width, height, rgba))
 }
@@ -349,8 +406,11 @@ pub fn downscale_rgba_max_edge(
     (nw, nh, out)
 }
 
+pub type CroppedRgba = (u32, u32, u32, u32, Zeroizing<Vec<u8>>);
+
 /// Extracts a clamped `<= crop_edge x crop_edge` RGBA crop centered on `(cx, cy)`.
-/// Returns `(x0, y0, crop_w, crop_h, rgba)`.
+/// Returns `(x0, y0, crop_w, crop_h, rgba)`. Uses `i64` arithmetic so extreme `cx`/`cy`
+/// values (e.g. `i32::MIN`) never underflow or wrap.
 pub fn crop_rgba_centered(
     rgba: &[u8],
     width: u32,
@@ -358,13 +418,23 @@ pub fn crop_rgba_centered(
     cx: i32,
     cy: i32,
     crop_edge: u32,
-) -> (u32, u32, u32, u32, Zeroizing<Vec<u8>>) {
+) -> Result<CroppedRgba, String> {
+    if width == 0 || height == 0 || crop_edge == 0 {
+        return Err("invalid_image_dimensions".into());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("invalid_image_dimensions")?;
+    if rgba.len() != expected {
+        return Err("invalid_rgba_buffer_len".into());
+    }
     let cw = crop_edge.min(width).max(1);
     let ch = crop_edge.min(height).max(1);
-    let max_x = (width - cw) as i32;
-    let max_y = (height - ch) as i32;
-    let x0 = (cx - (cw as i32) / 2).clamp(0, max_x) as u32;
-    let y0 = (cy - (ch as i32) / 2).clamp(0, max_y) as u32;
+    let max_x = i64::from(width - cw);
+    let max_y = i64::from(height - ch);
+    let x0 = (i64::from(cx) - i64::from(cw) / 2).clamp(0, max_x) as u32;
+    let y0 = (i64::from(cy) - i64::from(ch) / 2).clamp(0, max_y) as u32;
     let mut out = Zeroizing::new(Vec::with_capacity((cw as usize) * (ch as usize) * 4));
     let stride = (width as usize) * 4;
     let row_bytes = (cw as usize) * 4;
@@ -372,7 +442,7 @@ pub fn crop_rgba_centered(
         let start = (y0 as usize + row) * stride + (x0 as usize) * 4;
         out.extend_from_slice(&rgba[start..start + row_bytes]);
     }
-    (x0, y0, cw, ch, out)
+    Ok((x0, y0, cw, ch, out))
 }
 
 /// Minimal RFC 4648 base64 decoder (zero external crates).

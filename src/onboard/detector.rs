@@ -224,10 +224,13 @@ impl DetectDecision {
     }
 }
 
+pub const BLINK_MAX_INTERVAL_MS: i64 = 2_500;
+pub const BLINK_MAX_CHANGED_TILES: usize = 2;
+
 #[derive(Clone, Debug)]
 pub struct VisualDetector {
-    prev2: Option<FrameSignature>,
-    prev1: Option<FrameSignature>,
+    prev2: Option<(i64, FrameSignature)>,
+    prev1: Option<(i64, FrameSignature)>,
     last_kept: Option<FrameSignature>,
     mask_clock_tile: bool,
 }
@@ -248,19 +251,28 @@ impl VisualDetector {
         }
     }
 
-    /// Evaluates `curr` against rolling history `(prev2, prev1)` and `last_kept`.
-    /// Rejects 2-frame blink/spinner oscillations (`curr ≈ prev2` while oscillating vs `prev1`)
-    /// and catches subtle flat-color/contrast/checkbox edits via the 4.5 KiB cell-luma sketch.
+    /// Evaluates `curr` at timestamp `ts_ms` against rolling history `(prev2, prev1)` and
+    /// `last_kept`. Rejects localized 2-frame blink/spinner oscillations (`curr ≈ prev2`,
+    /// `<= BLINK_MAX_CHANGED_TILES` differing tiles vs `prev1`, within `BLINK_MAX_INTERVAL_MS`)
+    /// so real `A -> B -> A` modal/app switches are never suppressed, while subtle flat-color /
+    /// contrast / checkbox edits trigger via the 4.5 KiB cell-luma sketch.
     pub fn evaluate(
         &mut self,
+        ts_ms: i64,
         curr: FrameSignature,
         width: u32,
         height: u32,
         ax_delta: f64,
         force_keep: bool,
     ) -> DetectDecision {
-        let is_blink = if let (Some(p2), Some(p1)) = (&self.prev2, &self.prev1) {
-            self.matches_within_blink(&curr, p2) && !self.matches_within_blink(&curr, p1)
+        let is_blink = if let (Some((t2, p2)), Some((_, p1))) = (&self.prev2, &self.prev1) {
+            let dt = ts_ms.saturating_sub(*t2);
+            let localized_tiles = self.changed_tile_count(&curr, p1);
+            (0..=BLINK_MAX_INTERVAL_MS).contains(&dt)
+                && localized_tiles > 0
+                && localized_tiles <= BLINK_MAX_CHANGED_TILES
+                && self.matches_within_blink(&curr, p2)
+                && !self.matches_within_blink(&curr, p1)
         } else {
             false
         };
@@ -292,8 +304,23 @@ impl VisualDetector {
         };
 
         self.prev2 = self.prev1.take();
-        self.prev1 = Some(curr);
+        self.prev1 = Some((ts_ms, curr));
         decision
+    }
+
+    fn changed_tile_count(&self, a: &FrameSignature, b: &FrameSignature) -> usize {
+        let mut count = 0usize;
+        for t in 0..DHASH_TILES {
+            if self.mask_clock_tile && t == CLOCK_TILE {
+                continue;
+            }
+            let dh = tile_dhash_distance(a, b, t);
+            let (shifted, max_delta, _) = tile_luma_diff(a, b, t, 10);
+            if dh > 2 || (shifted >= 2 && max_delta >= 12) {
+                count += 1;
+            }
+        }
+        count
     }
 
     fn matches_within_blink(&self, a: &FrameSignature, b: &FrameSignature) -> bool {
@@ -469,7 +496,7 @@ impl PreClickRing {
         cursor_y: i32,
     ) -> Result<(DirtyRect, Zeroizing<Vec<u8>>), String> {
         let (x, y, cw, ch, crop_rgba) =
-            crop_rgba_centered(rgba, width, height, cursor_x, cursor_y, CLICK_CROP_EDGE);
+            crop_rgba_centered(rgba, width, height, cursor_x, cursor_y, CLICK_CROP_EDGE)?;
         let png = encode_stripped_png(&crop_rgba, cw, ch)?;
         Ok((
             DirtyRect {
@@ -549,11 +576,19 @@ pub enum PendingItem {
 
 impl PendingItem {
     pub fn ts_ms(&self) -> i64 {
+        self.span_ms().0
+    }
+
+    pub fn end_ms(&self) -> i64 {
+        self.span_ms().1
+    }
+
+    pub fn span_ms(&self) -> (i64, i64) {
         match self {
-            Self::Frame(f) => f.ts_ms,
-            Self::Event(e) => e.ts_ms,
-            Self::Word(w) => w.start_ms,
-            Self::Audio(a) => a.start_ms,
+            Self::Frame(f) => (f.ts_ms, f.ts_ms),
+            Self::Event(e) => (e.ts_ms, e.ts_ms),
+            Self::Word(w) => (w.start_ms, w.end_ms.max(w.start_ms)),
+            Self::Audio(a) => (a.start_ms, a.end_ms.max(a.start_ms)),
         }
     }
 }
@@ -600,19 +635,26 @@ impl HoldbackBuffer {
         self.queue.is_empty()
     }
 
-    fn is_tainted(&self, ts_ms: i64) -> bool {
+    fn is_span_tainted(&self, start_ms: i64, end_ms: i64) -> bool {
+        let hi = end_ms.max(start_ms);
         self.taint_windows
             .iter()
-            .any(|&(t0, t1)| ts_ms >= t0 && ts_ms <= t1)
+            .any(|&(t0, t1)| hi >= t0 && start_ms <= t1)
     }
 
     pub fn push_frame(&mut self, frame: PendingFrame) -> Result<bool, &'static str> {
-        if contains_secret_anywhere(&[&frame.window_title, &frame.url, &frame.ax_diff, &frame.app])
-        {
+        if contains_secret_anywhere(&[
+            &frame.window_title,
+            &frame.url,
+            &frame.ax_diff,
+            &frame.app,
+            &frame.bundle,
+            &frame.dirty_rect_json,
+        ]) {
             self.secret_drops += 1;
             return Err("secret_detected");
         }
-        if self.is_tainted(frame.ts_ms) {
+        if self.is_span_tainted(frame.ts_ms, frame.ts_ms) {
             self.taint_drops += 1;
             return Ok(false);
         }
@@ -630,11 +672,12 @@ impl HoldbackBuffer {
             &event.url,
             &event.detail_json,
             &event.app,
+            &event.bundle,
         ]) {
             self.secret_drops += 1;
             return Err("secret_detected");
         }
-        if self.is_tainted(event.ts_ms) {
+        if self.is_span_tainted(event.ts_ms, event.ts_ms) {
             self.taint_drops += 1;
             return Ok(false);
         }
@@ -647,7 +690,7 @@ impl HoldbackBuffer {
             self.secret_drops += 1;
             return Err("secret_detected");
         }
-        if self.is_tainted(word.start_ms) || self.is_tainted(word.end_ms) {
+        if self.is_span_tainted(word.start_ms, word.end_ms) {
             self.taint_drops += 1;
             return Ok(false);
         }
@@ -656,7 +699,7 @@ impl HoldbackBuffer {
     }
 
     pub fn push_audio(&mut self, audio: PendingAudio) -> bool {
-        if self.is_tainted(audio.start_ms) || self.is_tainted(audio.end_ms) {
+        if self.is_span_tainted(audio.start_ms, audio.end_ms) {
             self.taint_drops += 1;
             return false;
         }
@@ -683,15 +726,15 @@ impl HoldbackBuffer {
         false
     }
 
-    /// Retroactively drops every buffered frame/event/word/audio in `[ts_ms - window_ms, ts_ms]`.
+    /// Retroactively drops every buffered frame/event/word/audio overlapping `[ts_ms - window_ms, ts_ms]`.
     pub fn taint(&mut self, ts_ms: i64, window_ms: i64, _reason: &str) -> TaintOutcome {
         let t0_ms = ts_ms.saturating_sub(window_ms.max(0));
         let t1_ms = ts_ms;
         self.taint_windows.push((t0_ms, t1_ms));
         let before = self.queue.len();
         self.queue.retain(|item| {
-            let ts = item.ts_ms();
-            ts < t0_ms || ts > t1_ms
+            let (s, e) = item.span_ms();
+            e < t0_ms || s > t1_ms
         });
         let dropped = before - self.queue.len();
         self.taint_drops += dropped;
@@ -702,14 +745,15 @@ impl HoldbackBuffer {
         }
     }
 
-    /// Drains all items whose timestamp has cleared the holdback window at `now_ms`.
+    /// Drains all items whose end timestamp has cleared the holdback window at `now_ms`.
     pub fn drain_ready(&mut self, now_ms: i64) -> Vec<PendingItem> {
         let cutoff = now_ms.saturating_sub(self.holdback_ms);
         let mut ready = Vec::new();
         let mut keep = VecDeque::with_capacity(self.queue.len());
         while let Some(item) = self.queue.pop_front() {
-            if item.ts_ms() <= cutoff {
-                if self.is_tainted(item.ts_ms()) {
+            let (s, e) = item.span_ms();
+            if e <= cutoff {
+                if self.is_span_tainted(s, e) {
                     self.taint_drops += 1;
                 } else {
                     ready.push(item);
@@ -726,7 +770,8 @@ impl HoldbackBuffer {
     pub fn drain_all(&mut self) -> Vec<PendingItem> {
         let mut ready = Vec::with_capacity(self.queue.len());
         while let Some(item) = self.queue.pop_front() {
-            if self.is_tainted(item.ts_ms()) {
+            let (s, e) = item.span_ms();
+            if self.is_span_tainted(s, e) {
                 self.taint_drops += 1;
             } else {
                 ready.push(item);

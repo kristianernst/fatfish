@@ -2,9 +2,10 @@
 //! newline-delimited JSON messages from stdin (capped at 16 MiB/line in `Zeroizing` memory).
 
 use std::io::BufRead;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::detector::{
     DEFAULT_HOLDBACK_MS, HoldbackBuffer, PendingAudio, PendingEvent, PendingFrame, PendingItem,
@@ -12,6 +13,7 @@ use super::detector::{
 };
 use super::hot::{HotEventInsert, HotFrameInsert, HotStore};
 use super::segment;
+use super::session::{BoundedSessionState, app_allowed, load_state};
 use super::{
     MAX_IMAGE_PIXELS, base64_decode, contains_secret_anywhere, decode_png_rgba,
     encode_stripped_png, is_keystroke_event, now_wall_ms,
@@ -129,6 +131,51 @@ enum WireMessage {
     },
 }
 
+impl Drop for WireMessage {
+    fn drop(&mut self) {
+        match self {
+            Self::Frame {
+                app,
+                bundle,
+                window_title,
+                url,
+                png_b64,
+                rgba_b64,
+                ax_diff,
+                ..
+            } => {
+                app.zeroize();
+                bundle.zeroize();
+                window_title.zeroize();
+                url.zeroize();
+                if let Some(s) = png_b64 {
+                    s.zeroize();
+                }
+                if let Some(s) = rgba_b64 {
+                    s.zeroize();
+                }
+                ax_diff.zeroize();
+            }
+            Self::Event {
+                app,
+                bundle,
+                window_title,
+                url,
+                ..
+            } => {
+                app.zeroize();
+                bundle.zeroize();
+                window_title.zeroize();
+                url.zeroize();
+            }
+            Self::TranscriptWord { word, .. } => word.zeroize(),
+            Self::AudioChunk { pcm_b64, .. } => pcm_b64.zeroize(),
+            Self::Taint { reason, .. } => reason.zeroize(),
+            Self::Pin { .. } | Self::Pause {} | Self::Resume {} | Self::Stop { .. } => {}
+        }
+    }
+}
+
 fn default_trigger() -> String {
     "visual".to_owned()
 }
@@ -147,6 +194,7 @@ fn default_taint_window() -> i64 {
 
 pub struct PipeRecorder<'a> {
     store: &'a HotStore,
+    session_root: Option<PathBuf>,
     detector: VisualDetector,
     ring: PreClickRing,
     holdback: HoldbackBuffer,
@@ -155,6 +203,7 @@ pub struct PipeRecorder<'a> {
     rolling_utterance_start_ms: i64,
     rolling_utterance_end_ms: i64,
     rolling_utterance_text: Zeroizing<String>,
+    rolling_utterance_compact: Zeroizing<String>,
     stats: RecordStats,
 }
 
@@ -162,6 +211,7 @@ impl<'a> PipeRecorder<'a> {
     pub fn new(store: &'a HotStore, holdback_ms: i64) -> Self {
         Self {
             store,
+            session_root: None,
             detector: VisualDetector::default(),
             ring: PreClickRing::new(),
             holdback: HoldbackBuffer::new(holdback_ms),
@@ -170,12 +220,47 @@ impl<'a> PipeRecorder<'a> {
             rolling_utterance_start_ms: 0,
             rolling_utterance_end_ms: 0,
             rolling_utterance_text: Zeroizing::new(String::new()),
+            rolling_utterance_compact: Zeroizing::new(String::new()),
             stats: RecordStats::default(),
         }
     }
 
+    /// Enforces `BoundedSessionState` (`session start|stop|status`, 2h hard cap, `--allow-apps`)
+    /// located under `root`.
+    pub fn with_session_root(mut self, root: PathBuf) -> Self {
+        self.session_root = Some(root);
+        self
+    }
+
+    fn load_active_session(&self) -> Result<Option<BoundedSessionState>, String> {
+        let Some(ref root) = self.session_root else {
+            return Ok(None);
+        };
+        let state = load_state(root)?;
+        let now = now_wall_ms();
+        match state {
+            Some(s) if s.active && !s.paused && now < s.expires_at_ms => Ok(Some(s)),
+            _ => Err("session_not_active".into()),
+        }
+    }
+
+    fn check_session_app(&self, app: &str, bundle: &str) -> Result<bool, String> {
+        let Some(ref root) = self.session_root else {
+            return Ok(true);
+        };
+        let Some(state) = load_state(root)? else {
+            return Ok(false);
+        };
+        let now = now_wall_ms();
+        Ok(app_allowed(&state, app, now)
+            || (!bundle.is_empty() && app_allowed(&state, bundle, now)))
+    }
+
     pub fn run_stream<R: BufRead>(&mut self, mut reader: R) -> Result<RecordStats, String> {
-        let _ = self.store.update_status("active");
+        if self.session_root.is_some() {
+            let _ = self.load_active_session()?;
+            let _ = self.store.update_status("active");
+        }
         let mut line = Zeroizing::new(Vec::new());
         loop {
             line.clear();
@@ -208,11 +293,11 @@ impl<'a> PipeRecorder<'a> {
     }
 
     fn process_line(&mut self, raw: &[u8]) -> Result<bool, String> {
-        let Ok(msg) = serde_json::from_slice::<WireMessage>(raw) else {
+        let Ok(mut msg) = serde_json::from_slice::<WireMessage>(raw) else {
             self.stats.malformed_lines += 1;
             return Ok(false);
         };
-        match msg {
+        match &mut msg {
             WireMessage::Pause { .. } => {
                 self.paused = true;
                 self.store.update_status("paused")?;
@@ -236,14 +321,14 @@ impl<'a> PipeRecorder<'a> {
                 reason,
             } => {
                 self.stats.taint_events += 1;
-                let out = self.holdback.taint(ts_ms, window_ms, &reason);
+                let out = self.holdback.taint(*ts_ms, *window_ms, reason);
                 self.ring.purge_range(out.t0_ms, out.t1_ms);
                 self.store.taint_range(out.t0_ms, out.t1_ms)?;
             }
             WireMessage::Pin { ts_ms, frame_seq } => {
-                if let Some(seq) = frame_seq {
+                if let Some(seq) = *frame_seq {
                     let _ = self.store.pin_frame(seq)?;
-                } else if let Some(ts) = ts_ms
+                } else if let Some(ts) = *ts_ms
                     && !self.holdback.pin_near(ts)
                 {
                     let _ = self.store.pin_nearest_frame(ts)?;
@@ -268,12 +353,27 @@ impl<'a> PipeRecorder<'a> {
                 force_keep,
                 user_pinned,
             } => {
-                if self.paused {
+                let (ts_ms, cursor_x, cursor_y, width, height, ax_delta, force_keep, user_pinned) = (
+                    *ts_ms,
+                    *cursor_x,
+                    *cursor_y,
+                    *width,
+                    *height,
+                    *ax_delta,
+                    *force_keep,
+                    *user_pinned,
+                );
+                if self.paused || !self.check_session_app(app, bundle)? {
                     self.stats.paused_drops += 1;
                     return Ok(false);
                 }
                 self.last_ts_ms = self.last_ts_ms.max(ts_ms);
-                if contains_secret_anywhere(&[&window_title, &url, &ax_diff, &app]) {
+                let dirty_raw = dirty_rect
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                if contains_secret_anywhere(&[window_title, url, ax_diff, app, bundle, &dirty_raw])
+                {
                     self.stats.secret_drops += 1;
                     return Ok(false);
                 }
@@ -289,12 +389,20 @@ impl<'a> PipeRecorder<'a> {
                     self.stats.malformed_lines += 1;
                     return Ok(false);
                 };
+                let trigger = std::mem::take(trigger);
+                let app = std::mem::take(app);
+                let bundle = std::mem::take(bundle);
+                let window_title = std::mem::take(window_title);
+                let url = std::mem::take(url);
+                let ax_diff = std::mem::take(ax_diff);
+                let dirty_rect = dirty_rect.take();
                 let sig = compute_signature(&rgba, w, h);
                 let is_click_trigger = matches!(
                     trigger.as_str(),
                     "click" | "before_click" | "after_click" | "pin" | "dwell"
                 );
                 let decision = self.detector.evaluate(
+                    ts_ms,
                     sig.clone(),
                     w,
                     h,
@@ -420,25 +528,27 @@ impl<'a> PipeRecorder<'a> {
                 y,
                 detail,
             } => {
-                if is_keystroke_event(&kind) {
+                let (ts_ms, x, y) = (*ts_ms, *x, *y);
+                if is_keystroke_event(kind) {
                     self.stats.keystroke_rejects += 1;
                     return Ok(false);
                 }
-                if self.paused {
+                if self.paused || !self.check_session_app(app, bundle)? {
                     self.stats.paused_drops += 1;
                     return Ok(false);
                 }
                 self.last_ts_ms = self.last_ts_ms.max(ts_ms);
                 let detail_json = detail
+                    .take()
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "{}".to_owned());
                 let _ = self.holdback.push_event(PendingEvent {
                     ts_ms,
-                    kind,
-                    app,
-                    bundle,
-                    window_title,
-                    url,
+                    kind: std::mem::take(kind),
+                    app: std::mem::take(app),
+                    bundle: std::mem::take(bundle),
+                    window_title: std::mem::take(window_title),
+                    url: std::mem::take(url),
                     x,
                     y,
                     detail_json: Zeroizing::new(detail_json),
@@ -452,7 +562,8 @@ impl<'a> PipeRecorder<'a> {
                 confidence,
                 pass,
             } => {
-                if self.paused {
+                let (start_ms, end_ms, confidence, pass) = (*start_ms, *end_ms, *confidence, *pass);
+                if self.paused || self.load_active_session().is_err() {
                     self.stats.paused_drops += 1;
                     return Ok(false);
                 }
@@ -461,20 +572,29 @@ impl<'a> PipeRecorder<'a> {
                     || start_ms.saturating_sub(self.rolling_utterance_end_ms) >= UTTERANCE_GAP_MS
                 {
                     self.rolling_utterance_text.clear();
+                    self.rolling_utterance_compact.clear();
                     self.rolling_utterance_start_ms = start_ms;
                 } else {
                     self.rolling_utterance_text.push(' ');
                 }
-                self.rolling_utterance_text.push_str(&word);
+                self.rolling_utterance_text.push_str(word);
+                self.rolling_utterance_compact.push_str(word.trim());
                 self.rolling_utterance_end_ms = end_ms;
 
-                // Screen both individual word and rolling utterance across token boundaries.
-                if contains_secret_anywhere(&[&word, &self.rolling_utterance_text]) {
+                // Screen individual word, space-joined utterance, and whitespace-collapsed window
+                // so secrets tokenized across adjacent ASR words are still caught.
+                if contains_secret_anywhere(&[
+                    word,
+                    &self.rolling_utterance_text,
+                    &self.rolling_utterance_compact,
+                ]) {
                     self.stats.secret_drops += 1;
                     let win = end_ms.saturating_sub(self.rolling_utterance_start_ms);
                     let out = self.holdback.taint(end_ms, win, "transcript_secret");
+                    self.ring.purge_range(out.t0_ms, out.t1_ms);
                     self.store.taint_range(out.t0_ms, out.t1_ms)?;
                     self.rolling_utterance_text.clear();
+                    self.rolling_utterance_compact.clear();
                     return Ok(false);
                 }
 
@@ -482,7 +602,7 @@ impl<'a> PipeRecorder<'a> {
                 let _ = self.holdback.push_word(PendingWord {
                     start_ms,
                     end_ms,
-                    word: Zeroizing::new(word),
+                    word: Zeroizing::new(std::mem::take(word)),
                     confidence_bp: conf_bp,
                     pass,
                 });
@@ -494,12 +614,13 @@ impl<'a> PipeRecorder<'a> {
                 sample_rate,
                 pcm_b64,
             } => {
-                if self.paused {
+                let (start_ms, end_ms, sample_rate) = (*start_ms, *end_ms, *sample_rate);
+                if self.paused || self.load_active_session().is_err() {
                     self.stats.paused_drops += 1;
                     return Ok(false);
                 }
                 self.last_ts_ms = self.last_ts_ms.max(end_ms);
-                let Ok(pcm) = base64_decode(&pcm_b64) else {
+                let Ok(pcm) = base64_decode(pcm_b64) else {
                     self.stats.malformed_lines += 1;
                     return Ok(false);
                 };

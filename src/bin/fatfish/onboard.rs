@@ -1,6 +1,6 @@
 //! CLI handlers for `fatfish onboard` and `fatfish session`.
 
-use std::io::{self, BufReader, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use fatfish_spikes::engine::{Brief, Engine, Paths, Reader, Reads};
 use fatfish_spikes::onboard::compact::{
-    CommitOptions, DEFAULT_TARGET_FRAMES, commit_to_journal, select_keyframes_celf,
-    show_committed_session, validate_task_brief_v1,
+    CommitOptions, DEFAULT_SOFT_BYTE_BUDGET, DEFAULT_TARGET_FRAMES, MAX_BRIEF_BYTES,
+    commit_to_journal, select_keyframes_celf, show_committed_session, validate_task_brief_v1,
 };
 use fatfish_spikes::onboard::detector::DEFAULT_HOLDBACK_MS;
 use fatfish_spikes::onboard::hot::{
@@ -134,7 +134,22 @@ impl SubArgs {
             help: false,
         };
         let mut iter = raw.iter();
+        let mut end_of_options = false;
         while let Some(arg) = iter.next() {
+            if !end_of_options && arg == "--" {
+                end_of_options = true;
+                continue;
+            }
+            if end_of_options {
+                if out.command.is_empty() {
+                    out.command = arg.clone();
+                } else if out.subcommand.is_none() {
+                    out.subcommand = Some(arg.clone());
+                } else {
+                    out.positionals.push(arg.clone());
+                }
+                continue;
+            }
             match arg.as_str() {
                 "-h" | "--help" => out.help = true,
                 "--json" => out.json = true,
@@ -169,7 +184,6 @@ impl SubArgs {
                             | "--export"
                             | "--stdin"
                             | "--confirm"
-                            | "--confirm-human-tty-override"
                             | "--with-images"
                             | "--listen"
                     ) {
@@ -280,6 +294,7 @@ fn run_session(args: &SubArgs, paths: &Paths) -> Result<u8, CmdFail> {
         .ok_or_else(|| CmdFail::usage("Usage: fatfish session start|stop|status"))?;
     match sub {
         "start" => {
+            require_human_tty("Starting a capture session")?;
             let duration_secs = match args.one("--duration") {
                 Some(spec) => parse_duration_secs(spec)
                     .map_err(|e| CmdFail::usage(format!("Invalid --duration ({e}); max is 2h")))?,
@@ -376,13 +391,52 @@ fn require_slug(args: &SubArgs) -> Result<&str, CmdFail> {
     Ok(slug)
 }
 
-fn require_human_tty(args: &SubArgs) -> Result<(), CmdFail> {
-    if io::stdin().is_terminal() || args.has("--confirm-human-tty-override") {
+fn require_human_tty(action: &str) -> Result<(), CmdFail> {
+    if io::stdin().is_terminal() {
         Ok(())
     } else {
         Err(CmdFail::rejected(
             "tty_required",
-            "Confirmation requires an interactive human TTY (agents cannot unilaterally commit or discard).",
+            format!("{action} requires an interactive human TTY."),
+        ))
+    }
+}
+
+fn require_human_confirm(action: &str, slug: &str) -> Result<(), CmdFail> {
+    require_human_tty("Confirmation")?;
+    let mut prompt_line = Zeroizing::new(String::new());
+    let read_res = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    {
+        Ok(mut tty) => {
+            let _ = write!(tty, "Confirm {action} for onboard:{slug}? [yes/no]: ");
+            let _ = tty.flush();
+            BufReader::new(tty).read_line(&mut prompt_line)
+        }
+        Err(_) => {
+            let _ = write!(
+                io::stderr().lock(),
+                "Confirm {action} for onboard:{slug}? [yes/no]: "
+            );
+            let _ = io::stderr().lock().flush();
+            BufReader::new(io::stdin().lock()).read_line(&mut prompt_line)
+        }
+    };
+    if read_res.is_err() {
+        return Err(CmdFail::rejected(
+            "confirmation_aborted",
+            "Confirmation could not be read from TTY.",
+        ));
+    }
+    let answer = prompt_line.trim().to_ascii_lowercase();
+    if matches!(answer.as_str(), "y" | "yes" | "confirm") {
+        Ok(())
+    } else {
+        Err(CmdFail::rejected(
+            "confirmation_declined",
+            "Action cancelled (type 'yes' on an interactive TTY to confirm).",
         ))
     }
 }
@@ -505,19 +559,51 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
                 }
             };
 
+            let safe_repo_name = if contains_secret_anywhere(&[&git_info.repo_name]) {
+                "redacted".to_owned()
+            } else {
+                git_info.repo_name.clone()
+            };
+            let safe_branch = git_info
+                .branch
+                .clone()
+                .filter(|b| !contains_secret_anywhere(&[b]));
+            let safe_dirty: Vec<String> = git_info
+                .dirty_files
+                .iter()
+                .filter(|f| !contains_secret_anywhere(&[f]))
+                .cloned()
+                .collect();
+            let safe_commits: Vec<String> = git_info
+                .recent_commits
+                .iter()
+                .filter(|c| !contains_secret_anywhere(&[c]))
+                .cloned()
+                .collect();
+            let safe_context_lines: Vec<&str> = recent_context
+                .lines()
+                .filter(|l| !contains_secret_anywhere(&[l]))
+                .take(6)
+                .collect();
+            let safe_repo_root = if contains_secret_anywhere(&[&repo_root]) {
+                String::new()
+            } else {
+                repo_root.clone()
+            };
+
             let guess_summary = format!(
                 "Repo: {}, branch: {}, dirty files: {}, recent commits: {}",
-                git_info.repo_name,
-                git_info.branch.as_deref().unwrap_or("none"),
-                git_info.dirty_files.len(),
-                git_info.recent_commits.len()
+                safe_repo_name,
+                safe_branch.as_deref().unwrap_or("none"),
+                safe_dirty.len(),
+                safe_commits.len()
             );
             let initial_guess = json!({
-                "repo": git_info.repo_name,
-                "branch": git_info.branch,
-                "dirty_files": git_info.dirty_files,
-                "recent_commits": git_info.recent_commits,
-                "recent_context_2h": recent_context.lines().take(6).collect::<Vec<_>>(),
+                "repo": safe_repo_name,
+                "branch": safe_branch,
+                "dirty_files": safe_dirty,
+                "recent_commits": safe_commits,
+                "recent_context_2h": safe_context_lines,
                 "guess": guess_summary,
             });
             let meta = HotMeta {
@@ -527,7 +613,7 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
                 status: "waiting_for_person".to_owned(),
                 created_at_ms: now,
                 hold_until_ms: hold_24h.then_some(now.saturating_add(HOLD_24H_MS)),
-                repo_root,
+                repo_root: safe_repo_root,
                 initial_guess_json: initial_guess.to_string(),
                 draft_brief_md: String::new(),
                 stopped_at_ms: None,
@@ -564,10 +650,20 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
             };
             let store = HotStore::find_by_slug(&root, &key, slug, false)
                 .map_err(|e| CmdFail::rejected("not_found", e))?;
-            let mut recorder = PipeRecorder::new(&store, holdback_ms);
+            let mut recorder =
+                PipeRecorder::new(&store, holdback_ms).with_session_root(root.clone());
             let stats = recorder
                 .run_stream(BufReader::new(io::stdin().lock()))
-                .map_err(|e| CmdFail::blocked("internal", e))?;
+                .map_err(|e| {
+                    if e == "session_not_active" {
+                        CmdFail::rejected(
+                            "session_not_active",
+                            "No active bounded capture session. Start one in a human TTY with `fatfish session start`.",
+                        )
+                    } else {
+                        CmdFail::blocked("internal", e)
+                    }
+                })?;
             if args.json {
                 emit_json(&json!({ "v": 1, "ok": true, "slug": slug, "stats": stats }))?;
             } else {
@@ -593,26 +689,9 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
             let store = HotStore::find_by_slug(&root, &key, slug, true)
                 .map_err(|e| CmdFail::rejected("not_found", e))?;
             let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
-            let frames = store
-                .frames(None, after_seq)
+            let (frames, events, words, turns, latest_seq) = store
+                .poll_since(after_seq)
                 .map_err(|e| CmdFail::blocked("internal", e))?;
-            let events = store
-                .events(after_seq)
-                .map_err(|e| CmdFail::blocked("internal", e))?;
-            let words = store
-                .transcript_words(after_seq)
-                .map_err(|e| CmdFail::blocked("internal", e))?;
-            let turns = store
-                .turns(after_seq)
-                .map_err(|e| CmdFail::blocked("internal", e))?;
-            let latest_seq = frames
-                .iter()
-                .map(|f| f.seq)
-                .chain(events.iter().map(|e| e.seq))
-                .chain(words.iter().map(|w| w.seq))
-                .chain(turns.iter().map(|t| t.seq))
-                .max()
-                .unwrap_or(after_seq);
             if args.json {
                 emit_json(&json!({
                     "v": 1,
@@ -1039,7 +1118,7 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
             let text = if args.has("--stdin") {
                 let mut buf = Zeroizing::new(String::new());
                 io::stdin()
-                    .take(512 * 1024)
+                    .take((MAX_BRIEF_BYTES + 1) as u64)
                     .read_to_string(&mut buf)
                     .map_err(|_| CmdFail::blocked("internal", "failed to read brief from stdin"))?;
                 (*buf).clone()
@@ -1148,7 +1227,7 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
                 &seg.deictic.deictic_peaks,
                 &word_times,
                 target_frames,
-                None,
+                Some(DEFAULT_SOFT_BYTE_BUDGET),
             );
             store
                 .update_status("ready_for_confirm")
@@ -1191,8 +1270,8 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
             )
         }
         "discard" => {
-            require_human_tty(args)?;
             let slug = require_slug(args)?;
+            require_human_confirm("discard", slug)?;
             let store = HotStore::find_by_slug(&root, &key, slug, false)
                 .map_err(|e| CmdFail::rejected("not_found", e))?;
             let uuid = store.session_uuid().to_owned();
@@ -1280,7 +1359,7 @@ fn confirm_session(
     clock: Rc<MonotonicClock>,
     wait: Duration,
 ) -> Result<u8, CmdFail> {
-    require_human_tty(args)?;
+    require_human_confirm("commit", slug)?;
     let store = HotStore::find_by_slug(root, key, slug, false)
         .map_err(|e| CmdFail::rejected("not_found", e))?;
     let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
@@ -1289,7 +1368,7 @@ fn confirm_session(
     let receipt = commit_to_journal(
         &mut engine,
         root,
-        &store,
+        store,
         CommitOptions {
             target_frames,
             hold_24h: effective_hold,
@@ -1297,7 +1376,7 @@ fn confirm_session(
         },
     )
     .map_err(|e| {
-        if e.contains("secret_detected") || e.starts_with("brief_") {
+        if e.contains("secret_detected") || e.starts_with("brief_") || e.contains("refused") {
             CmdFail::rejected("rejected", e)
         } else {
             CmdFail::blocked("internal", e)

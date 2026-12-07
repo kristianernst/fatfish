@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{ensure_private_dir, now_wall_ms, verify_private_dir, verify_private_file};
+use super::{ensure_private_dir, now_wall_ms, read_private_file_nofollow, verify_private_dir};
 use crate::storage::host::{fill_random, random_uuid};
 
 pub const DEFAULT_SESSION_DURATION_SECS: u64 = 30 * 60;
@@ -100,12 +100,13 @@ fn state_path(onboard_root: &Path) -> Result<PathBuf, String> {
 
 pub fn load_state(onboard_root: &Path) -> Result<Option<BoundedSessionState>, String> {
     let path = state_path(onboard_root)?;
-    if !path.exists() {
-        return Ok(None);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("session_state_unreadable".into()),
+        Ok(_) => {}
     }
     verify_private_dir(path.parent().ok_or("invalid_path")?)?;
-    verify_private_file(&path)?;
-    let bytes = fs::read(&path).map_err(|_| "session_state_unreadable")?;
+    let bytes = read_private_file_nofollow(&path, 64 * 1024)?;
     let state: BoundedSessionState =
         serde_json::from_slice(&bytes).map_err(|_| "session_state_corrupt")?;
     Ok(Some(state))

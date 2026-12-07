@@ -20,12 +20,12 @@ use super::compact::{
     validate_task_brief_v1,
 };
 use super::detector::{
-    DHASH_TILES, DetectDecision, HoldbackBuffer, PendingEvent, PendingFrame, PreClickRing,
-    RingFrame, VisualDetector, compute_signature, tile_dhash_distance,
+    DHASH_TILES, DetectDecision, HoldbackBuffer, PendingAudio, PendingEvent, PendingFrame,
+    PreClickRing, RingFrame, VisualDetector, compute_signature, tile_dhash_distance,
 };
 use super::hot::{
-    HOLD_24H_MS, HotEventInsert, HotFrameInsert, HotFrameRow, HotMeta, HotStore, ORPHAN_TTL_MS,
-    export_view_png, onboard_root, shred_hot_session, sweep_expired_sessions,
+    HOLD_24H_MS, HotEventInsert, HotFrameInsert, HotFrameRow, HotMeta, HotStore, HotWordRow,
+    ORPHAN_TTL_MS, export_view_png, onboard_root, shred_hot_session, sweep_expired_sessions,
 };
 use super::ipc::{bind_turn_listener, send_turn, serve_turns};
 use super::record::PipeRecorder;
@@ -143,7 +143,10 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
         );
         let s_off = compute_signature(base, w, h);
         let s_on = compute_signature(&caret_on, w, h);
-        assert!(det.evaluate(s_off.clone(), w, h, 0.0, false).should_keep());
+        assert!(
+            det.evaluate(1_000, s_off.clone(), w, h, 0.0, false)
+                .should_keep()
+        );
         for cycle in 0..20 {
             let sig = if cycle % 2 == 0 {
                 s_on.clone()
@@ -151,7 +154,10 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
                 s_off.clone()
             };
             negative_trials += 1;
-            if det.evaluate(sig, w, h, 0.0, false).should_keep() {
+            if det
+                .evaluate(1_500 + (cycle as i64) * 500, sig, w, h, 0.0, false)
+                .should_keep()
+            {
                 false_positives += 1;
             }
         }
@@ -177,13 +183,16 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
         let sa = compute_signature(&spin_a, w, h);
         let sb = compute_signature(&spin_b, w, h);
         // Prime initial frame A and first appearance B (2 frames total).
-        assert!(det.evaluate(sa.clone(), w, h, 0.0, false).should_keep());
-        let _ = det.evaluate(sb.clone(), w, h, 0.0, false);
+        assert!(
+            det.evaluate(1_000, sa.clone(), w, h, 0.0, false)
+                .should_keep()
+        );
+        let _ = det.evaluate(1_250, sb.clone(), w, h, 0.0, false);
         // Subsequent A <-> B oscillations MUST be rejected by the 2-frame blink-XOR filter!
         for i in 0..20 {
             let sig = if i % 2 == 0 { sa.clone() } else { sb.clone() };
             negative_trials += 1;
-            let dec = det.evaluate(sig, w, h, 0.0, false);
+            let dec = det.evaluate(1_500 + (i as i64) * 250, sig, w, h, 0.0, false);
             assert_eq!(dec, DetectDecision::DropBlinkOscillation);
             if dec.should_keep() {
                 false_positives += 1;
@@ -195,7 +204,7 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
     {
         let mut det = VisualDetector::new(true);
         let s0 = compute_signature(&base_dark, w, h);
-        assert!(det.evaluate(s0, w, h, 0.0, false).should_keep());
+        assert!(det.evaluate(1_000, s0, w, h, 0.0, false).should_keep());
         for tick in 0..20u8 {
             let mut f = base_dark.clone();
             fill_rect(
@@ -206,7 +215,10 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
             );
             let s = compute_signature(&f, w, h);
             negative_trials += 1;
-            if det.evaluate(s, w, h, 0.0, false).should_keep() {
+            if det
+                .evaluate(2_000 + i64::from(tick) * 1_000, s, w, h, 0.0, false)
+                .should_keep()
+            {
                 false_positives += 1;
             }
         }
@@ -239,9 +251,9 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
             dhash_only_missed_count += 1;
         }
         let mut det = VisualDetector::new(true);
-        assert!(det.evaluate(sb, w, h, 0.0, false).should_keep());
+        assert!(det.evaluate(1_000, sb, w, h, 0.0, false).should_keep());
         positive_trials += 1;
-        if det.evaluate(sa, w, h, 0.0, false).should_keep() {
+        if det.evaluate(2_000, sa, w, h, 0.0, false).should_keep() {
             true_positives += 1;
         }
     }
@@ -265,9 +277,9 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
         );
         dhash_only_missed_count += 1;
         let mut det = VisualDetector::new(true);
-        assert!(det.evaluate(sb, w, h, 0.0, false).should_keep());
+        assert!(det.evaluate(1_000, sb, w, h, 0.0, false).should_keep());
         positive_trials += 1;
-        let dec = det.evaluate(sa, w, h, 0.0, false);
+        let dec = det.evaluate(2_000, sa, w, h, 0.0, false);
         assert!(
             dec.should_keep(),
             "luma sketch must catch flat contrast shift"
@@ -290,9 +302,9 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
         let sb = compute_signature(&base_dark, w, h);
         let sa = compute_signature(&after, w, h);
         let mut det = VisualDetector::new(true);
-        assert!(det.evaluate(sb, w, h, 0.0, false).should_keep());
+        assert!(det.evaluate(1_000, sb, w, h, 0.0, false).should_keep());
         positive_trials += 1;
-        if det.evaluate(sa, w, h, 0.0, false).should_keep() {
+        if det.evaluate(2_000, sa, w, h, 0.0, false).should_keep() {
             true_positives += 1;
         }
     }
@@ -1087,11 +1099,16 @@ Confirm whether 24h hold should be exposed in preferences.
         .insert_note(1, 1_791_446_420_000, "Replace 50 ms sleep with ManualClock")
         .unwrap();
 
-    // Commit atomically + immediate crypto-shred.
+    // Enable `notes` consent so confirmed onboard notes are admitted (and verify default-deny below).
+    engine
+        .set_source(crate::policy::ids::Feeder::Note, crate::engine::Ask::Enable)
+        .unwrap();
+
+    // Commit atomically + immediate crypto-shred (commit_to_journal closes `store` before shredding).
     let receipt = commit_to_journal(
         &mut engine,
         &root,
-        &store,
+        store,
         CommitOptions {
             target_frames: 16,
             hold_24h: false,
@@ -1099,7 +1116,6 @@ Confirm whether 24h hold should be exposed in preferences.
         },
     )
     .unwrap();
-    drop(store);
     assert!(receipt.hot_shredded);
     assert!(receipt.shred_elapsed_ms.unwrap() < 50.0);
     assert!(!root.join(&uuid).exists());
@@ -1228,4 +1244,172 @@ fn sweep_expired_sessions_and_hold_24h_shreds_past_expiry() {
     );
     assert!(!root.join(&uuid_hold).exists());
     assert!(!root.join(&uuid_orphan).exists());
+}
+
+#[test]
+fn carbon_audit_regressions_p0_and_p1() {
+    // 1. P0-3: HoldbackBuffer interval overlap taint + end_ms flush delay for audio/words.
+    let mut hb = HoldbackBuffer::new(2_500);
+    assert!(hb.push_audio(PendingAudio {
+        start_ms: 900,
+        end_ms: 2_900,
+        sample_rate: 16_000,
+        pcm_i16_le: Zeroizing::new(vec![1, 2, 3, 4]),
+    }));
+    // At t=3400, start_ms+2500 == 3400, but end_ms+2500 == 5400 -> MUST stay held in RAM!
+    assert!(hb.drain_ready(3_400).is_empty());
+    // Taint [1000, 3000] overlaps [900, 2900] -> MUST drop from RAM!
+    let out = hb.taint(3_000, 2_000, "pw_field");
+    assert_eq!(out.dropped_from_ram, 1);
+    assert!(hb.drain_all().is_empty());
+
+    // 2. P0-7: Extreme negative cursor coordinate (i32::MIN) never panics or wraps to opposite edge.
+    let rgba = vec![42u8; 640 * 480 * 4];
+    let (x0, y0, cw, ch, _) =
+        super::crop_rgba_centered(&rgba, 640, 480, i32::MIN, i32::MIN, 512).unwrap();
+    assert_eq!((x0, y0, cw, ch), (0, 0, 512, 480));
+    assert!(super::crop_rgba_centered(&[], 0, 0, 0, 0, 512).is_err());
+
+    // 3. P1-2: Real A -> B -> A full-window switch is NOT suppressed by localized blink filter.
+    let (w, h) = (128u32, 128u32);
+    let img_a = vec![30u8; (w * h * 4) as usize];
+    let img_b = vec![210u8; (w * h * 4) as usize];
+    let sa = compute_signature(&img_a, w, h);
+    let sb = compute_signature(&img_b, w, h);
+    let mut det = VisualDetector::new(true);
+    assert!(
+        det.evaluate(1_000, sa.clone(), w, h, 0.0, false)
+            .should_keep()
+    );
+    assert!(det.evaluate(1_500, sb, w, h, 0.0, false).should_keep());
+    assert!(
+        det.evaluate(2_000, sa, w, h, 0.0, false).should_keep(),
+        "Full-window A->B->A switch must NOT be suppressed as blink oscillation"
+    );
+
+    // 4. P1-4: 15s silence [0, 15_000] followed by 80s continuous utterance [15_000, 95_000]
+    // cleanly splits at utt.start_ms == 15_000 with 0 utterance splits and every scene <= 90s!
+    let words: Vec<HotWordRow> = (0..160)
+        .map(|i| HotWordRow {
+            seq: i + 1,
+            start_ms: 15_000 + i * 500,
+            end_ms: 15_000 + i * 500 + 400,
+            word: "hello".to_owned(),
+            confidence: 0.98,
+            pass: 1,
+        })
+        .collect();
+    let f0 = HotFrameRow {
+        seq: 1,
+        ts_ms: 0,
+        trigger: "visual".to_owned(),
+        app: "Cursor".to_owned(),
+        bundle: String::new(),
+        window_title: "idle".to_owned(),
+        url: String::new(),
+        cursor_x: None,
+        cursor_y: None,
+        dirty_rect_json: "{}".to_owned(),
+        width: 128,
+        height: 128,
+        png_len: 100,
+        has_crop: false,
+        ax_diff: String::new(),
+        tainted: false,
+        user_pinned: false,
+        agent_cited: false,
+        deictic_score: 0.0,
+        scene_id: None,
+    };
+    let mut f1 = f0.clone();
+    f1.seq = 2;
+    f1.ts_ms = 95_000;
+    let res = segment_timeline(&[f0.clone(), f1], &BTreeMap::new(), &[], &words);
+    assert_eq!(res.scenes.len(), 2);
+    assert_eq!(res.scenes[0].end_ms, 15_000);
+    assert_eq!(res.scenes[1].start_ms, 15_000);
+    assert!(res.scenes.iter().all(|s| s.end_ms - s.start_ms <= 90_000));
+
+    // 5. P0-4 + P1-1: Split-token secret in PipeRecorder + unified poll_since cursor.
+    let home = ScratchHome::new("carbon-reg");
+    let clock = Rc::new(ManualClock::new(1_791_446_400_000_000_000));
+    let _engine = Engine::init(&home.paths, clock, Duration::ZERO).unwrap();
+    let key = crate::engine::read_key_bytes(&home.paths).unwrap();
+    let root = onboard_root(&home.paths).unwrap();
+    let uuid = random_uuid().unwrap();
+    let store = HotStore::create(
+        &root,
+        &key,
+        &HotMeta {
+            session_uuid: uuid.clone(),
+            slug: "reg-check".to_owned(),
+            mode: "walkthrough".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_000,
+            hold_until_ms: None,
+            repo_root: "/tmp/r".to_owned(),
+            initial_guess_json: "{}".to_owned(),
+            draft_brief_md: String::new(),
+            stopped_at_ms: None,
+        },
+    )
+    .unwrap();
+    let (_, png) = make_small_png(64, 64, 7);
+    let png_b64 = super::base64_encode(&png);
+    let stream = format!(
+        "{{\"type\":\"transcript_word\",\"start_ms\":1000,\"end_ms\":1200,\"word\":\"sk-\"}}\n\
+         {{\"type\":\"transcript_word\",\"start_ms\":1250,\"end_ms\":1600,\"word\":\"proj1234567890abcdefghijklmnop\"}}\n\
+         {{\"type\":\"transcript_word\",\"start_ms\":5000,\"end_ms\":5300,\"word\":\"safe1\"}}\n\
+         {{\"type\":\"transcript_word\",\"start_ms\":5400,\"end_ms\":5700,\"word\":\"safe2\"}}\n\
+         {{\"type\":\"transcript_word\",\"start_ms\":5800,\"end_ms\":6100,\"word\":\"safe3\"}}\n\
+         {{\"type\":\"frame\",\"ts_ms\":7000,\"trigger\":\"visual\",\"app\":\"Cursor\",\"png_b64\":\"{png_b64}\",\"force_keep\":true}}\n"
+    );
+    let mut rec = PipeRecorder::new(&store, 0);
+    let stats = rec.run_stream(std::io::Cursor::new(stream)).unwrap();
+    assert_eq!(
+        stats.secret_drops, 1,
+        "Split-token secret across adjacent words must drop"
+    );
+    let (f_a, _, w_a, _, c1) = store.poll_since(0).unwrap();
+    assert_eq!(w_a.len(), 3);
+    assert_eq!(f_a.len(), 1);
+    assert!(c1 >= 4);
+    // Now add a single turn (its table seq is 1, far below c1 == 4!) — unified poll_since MUST return it!
+    let _ = store.insert_turn(8_000, "human", "Looks great").unwrap();
+    let (f_b, e_b, w_b, t_b, c2) = store.poll_since(c1).unwrap();
+    assert!(f_b.is_empty() && e_b.is_empty() && w_b.is_empty());
+    assert_eq!(
+        t_b.len(),
+        1,
+        "Unified poll_seq cursor must never drop new turns"
+    );
+    assert!(c2 > c1);
+
+    // 6. P1-3: CELF Pass 1 respects max_soft_bytes too (total soft bytes <= cap).
+    let (r_small, _) = make_small_png(32, 32, 1);
+    let sig_s = compute_signature(&r_small, 32, 32);
+    let mut celf_frames = Vec::new();
+    let mut celf_sigs = BTreeMap::new();
+    for i in 1..=20i64 {
+        let mut fr = f0.clone();
+        fr.seq = i;
+        fr.ts_ms = i * 2_000;
+        fr.scene_id = Some(1);
+        fr.png_len = 500_000; // 500 KB each
+        celf_frames.push(fr);
+        celf_sigs.insert(i, sig_s.clone());
+    }
+    let plan = select_keyframes_celf(
+        &celf_frames,
+        &celf_sigs,
+        &BTreeSet::new(),
+        &[],
+        16,
+        Some(1_100_000),
+    );
+    assert!(
+        plan.selected_bytes_estimate <= 1_100_000,
+        "Soft byte budget must bind on BOTH CELF passes (got {})",
+        plan.selected_bytes_estimate
+    );
 }

@@ -49,6 +49,104 @@ impl CliHome {
             String::from_utf8(out.stderr).unwrap(),
         )
     }
+
+    /// Runs `fatfish` attached to a real interactive PTY (with `setsid` + controlling `/dev/tty`)
+    /// so TTY-gated human commands (`session start`, `onboard confirm`, `onboard discard`) are
+    /// exercised through the genuine production path with zero bypass flags.
+    fn run_in_tty(&self, args: &[&str], tty_input: &str) -> (i32, String) {
+        let script = r#"
+import os, pty, select, sys, time
+
+bin_path = sys.argv[1]
+cwd = sys.argv[2]
+home_dir = sys.argv[3]
+tty_in = sys.argv[4].encode("utf-8")
+cmd_args = [bin_path] + sys.argv[5:]
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(cwd)
+    os.environ["HOME"] = home_dir
+    for k in ("FATFISH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        os.environ.pop(k, None)
+    os.execv(bin_path, cmd_args)
+
+out = bytearray()
+sent = False
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline:
+    if tty_in and not sent:
+        time.sleep(0.05)
+        try:
+            os.write(fd, tty_in)
+        except OSError:
+            pass
+        sent = True
+    r, _, _ = select.select([fd], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            out.extend(chunk)
+        except OSError:
+            break
+    wpid, status = os.waitpid(pid, os.WNOHANG)
+    if wpid == pid:
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if not r:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                out.extend(chunk)
+            except OSError:
+                break
+        os.close(fd)
+        code = os.waitstatus_to_exitcode(status)
+        sys.stdout.buffer.write(bytes(out))
+        sys.exit(code)
+
+os.close(fd)
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(bytes(out))
+sys.exit(os.waitstatus_to_exitcode(status))
+"#;
+        let mut full_args: Vec<String> = vec![
+            "-c".into(),
+            script.into(),
+            env!("CARGO_BIN_EXE_fatfish").into(),
+            self.0.display().to_string(),
+            self.0.display().to_string(),
+            tty_input.into(),
+            "--home".into(),
+            self.home_dir().display().to_string(),
+        ];
+        full_args.extend(args.iter().map(|s| (*s).to_owned()));
+        let out = Command::new("python3")
+            .args(&full_args)
+            .output()
+            .expect("python3 pty helper failed");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+}
+
+fn last_json_line(raw: &str) -> Value {
+    for line in raw.lines().rev() {
+        let t = line.trim();
+        if t.starts_with('{')
+            && t.ends_with('}')
+            && let Ok(v) = serde_json::from_str::<Value>(t)
+        {
+            return v;
+        }
+    }
+    panic!("no JSON object found in output: {raw:?}");
 }
 
 impl Drop for CliHome {
@@ -77,14 +175,24 @@ fn synthetic_png_b64(seed: u8) -> String {
 fn full_synthetic_onboard_cli_e2e_rehearsal() {
     let home = CliHome::new("rehearsal");
 
-    // 0. Init journal and test bounded `fatfish session start|status|stop`.
+    // 0. Init journal, enable `notes` consent, and test bounded `fatfish session start|status|stop`.
     let (code, _, err) = home.run(&["init", "--json"], "");
     assert_eq!(code, 0, "{err}");
 
-    let (code, _, _) = home.run(&["session", "start", "--duration", "3h", "--json"], "");
+    let (code, _, err) = home.run(&["source", "enable", "notes"], "");
+    assert_eq!(code, 0, "{err}");
+
+    // Non-TTY `session start` MUST be refused (agents cannot unilaterally start capture sessions).
+    let (code, out, _) = home.run(&["session", "start", "--duration", "45m", "--json"], "");
+    assert_eq!(code, 1, "Piped non-TTY session start must be refused");
+    let refused: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(refused["code"], "tty_required");
+
+    // In a real human TTY: duration > 2h fails with exit 64.
+    let (code, _) = home.run_in_tty(&["session", "start", "--duration", "3h", "--json"], "");
     assert_eq!(code, 64, "Duration > 2h must fail with exit 64");
 
-    let (code, out, err) = home.run(
+    let (code, out) = home.run_in_tty(
         &[
             "session",
             "start",
@@ -96,8 +204,8 @@ fn full_synthetic_onboard_cli_e2e_rehearsal() {
         ],
         "",
     );
-    assert_eq!(code, 0, "{err}");
-    let sess: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 0, "{out}");
+    let sess = last_json_line(&out);
     assert_eq!(sess["active"], true);
     assert_eq!(sess["duration_secs"], 2700);
 
@@ -133,11 +241,46 @@ fn full_synthetic_onboard_cli_e2e_rehearsal() {
     assert!(sibling_dir.join("hot.db").exists());
     assert!(sibling_dir.join("salt.bin").exists());
 
-    // 2. Piped `fatfish onboard record`: frames, click event, rejected keystroke, English+Danish words, stop.
+    // `onboard record` MUST refuse when no active bounded session exists!
+    let (code, out, _) = home.run(
+        &[
+            "onboard",
+            "record",
+            "--slug",
+            "auth-walkthrough",
+            "--holdback-ms",
+            "0",
+            "--json",
+        ],
+        "{\"type\":\"stop\"}\n",
+    );
+    assert_eq!(code, 1, "Record without active bounded session must fail");
+    let rec_refused: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(rec_refused["code"], "session_not_active");
+
+    // Human starts bounded session in TTY (allowing Cursor & Terminal only).
+    let (code, out) = home.run_in_tty(
+        &[
+            "session",
+            "start",
+            "--duration",
+            "30m",
+            "--allow-apps",
+            "Cursor,Terminal",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+
+    // 2. Piped `fatfish onboard record`: frames (including 1 disallowed app), click event,
+    // rejected keystroke, English+Danish words, stop.
     let f1 = synthetic_png_b64(1);
     let f2 = synthetic_png_b64(2);
     let f3 = synthetic_png_b64(3);
+    let f4 = synthetic_png_b64(4);
     let pipe_stream = [
+        json!({"type":"frame","ts_ms":900,"trigger":"visual","app":"Slack","window_title":"DM","png_b64":f4,"force_keep":true}),
         json!({"type":"frame","ts_ms":1000,"trigger":"visual","app":"Cursor","window_title":"refresh.rs","png_b64":f1,"ax_diff":"retry_budget: 3","force_keep":true}),
         json!({"type":"transcript_word","start_ms":1100,"end_ms":1400,"word":"look","confidence":0.97}),
         json!({"type":"transcript_word","start_ms":1450,"end_ms":1800,"word":"here","confidence":0.97}),
@@ -169,6 +312,10 @@ fn full_synthetic_onboard_cli_e2e_rehearsal() {
     assert_eq!(code, 0, "{err}");
     let rec: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(rec["stats"]["keystroke_rejects"], 1);
+    assert_eq!(
+        rec["stats"]["paused_drops"], 1,
+        "Disallowed app Slack must be dropped"
+    );
     assert!(rec["stats"]["frames_accepted"].as_u64().unwrap() >= 3);
 
     // 3. `poll`, `say`, `scenes`, `scene 1`, `transcript`, `frames`, `frame --export`, `note`, `pin`.
@@ -312,21 +459,18 @@ None remaining after walkthrough.
     let refused: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(refused["code"], "tty_required");
 
-    // 6. Confirm with explicit human override -> atomic commit + immediate crypto-shred!
-    let (code, out, err) = home.run(
-        &[
-            "onboard",
-            "confirm",
-            "--slug",
-            "auth-walkthrough",
-            "--confirm-human-tty-override",
-            "--json",
-        ],
-        "",
+    // 6. Confirm via real interactive human PTY prompt -> atomic commit + immediate crypto-shred!
+    let (code, out) = home.run_in_tty(
+        &["onboard", "confirm", "--slug", "auth-walkthrough", "--json"],
+        "yes\n",
     );
-    assert_eq!(code, 0, "{err}");
-    let conf: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 0, "{out}");
+    let conf = last_json_line(&out);
     assert_eq!(conf["receipt"]["hot_shredded"], true);
+    let brief_id = conf["receipt"]["brief_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(
         !sibling_dir.exists(),
         "Hot session dir must be crypto-shredded"
@@ -362,15 +506,19 @@ None remaining after walkthrough.
     let cold_view = PathBuf::from(imgs[0]["path"].as_str().unwrap());
     assert!(cold_view.exists());
 
-    // 9. `fatfish forget --ref onboard:auth-walkthrough` cascades cleanly and deletes view PNG!
-    let (code, _, err) = home.run(
-        &["forget", "--ref", "onboard:auth-walkthrough", "--json"],
-        "",
-    );
+    // 9. `fatfish forget --id <brief_id>` cascades cleanly to ALL child scenes/frames + deletes view PNG!
+    let (code, _, err) = home.run(&["forget", "--id", &brief_id, "--json"], "");
     assert_eq!(code, 0, "{err}");
     assert!(
         !cold_view.exists(),
         "Cold view PNG must be cleaned on forget"
+    );
+
+    let (code, recent_after, err) = home.run(&["recent", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !recent_after.contains("onboard:auth-walkthrough"),
+        "Forgetting brief_id must cascade to all child onboard observations: {recent_after}"
     );
 
     let (code, _, _) = home.run(&["onboard", "show", "auth-walkthrough", "--json"], "");

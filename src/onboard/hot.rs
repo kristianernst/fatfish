@@ -40,10 +40,12 @@ const HOT_SCHEMA: &[&str] = &[
         repo_root TEXT NOT NULL,
         initial_guess_json TEXT NOT NULL,
         draft_brief_md TEXT NOT NULL,
-        stopped_at_ms INTEGER
+        stopped_at_ms INTEGER,
+        poll_counter INTEGER NOT NULL DEFAULT 0
     ) STRICT",
     "CREATE TABLE hot_frames (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        poll_seq INTEGER NOT NULL DEFAULT 0,
         ts_ms INTEGER NOT NULL,
         trigger TEXT NOT NULL,
         app TEXT NOT NULL,
@@ -68,6 +70,7 @@ const HOT_SCHEMA: &[&str] = &[
     ) STRICT",
     "CREATE TABLE hot_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        poll_seq INTEGER NOT NULL DEFAULT 0,
         ts_ms INTEGER NOT NULL,
         kind TEXT NOT NULL CHECK(lower(kind) NOT IN ('key','keydown','keyup','keystroke','keypress','text_input','key_down','key_up','key_press','raw_key','key_event')),
         app TEXT NOT NULL,
@@ -80,6 +83,7 @@ const HOT_SCHEMA: &[&str] = &[
     ) STRICT",
     "CREATE TABLE hot_transcript_words (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        poll_seq INTEGER NOT NULL DEFAULT 0,
         start_ms INTEGER NOT NULL,
         end_ms INTEGER NOT NULL,
         word TEXT NOT NULL,
@@ -111,14 +115,19 @@ const HOT_SCHEMA: &[&str] = &[
     ) STRICT",
     "CREATE TABLE hot_turns (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        poll_seq INTEGER NOT NULL DEFAULT 0,
         ts_ms INTEGER NOT NULL,
         role TEXT NOT NULL,
         text TEXT NOT NULL
     ) STRICT",
     "CREATE INDEX hot_frames_by_ts ON hot_frames(ts_ms)",
     "CREATE INDEX hot_frames_by_scene ON hot_frames(scene_id, seq)",
+    "CREATE INDEX hot_frames_by_poll ON hot_frames(poll_seq)",
     "CREATE INDEX hot_events_by_ts ON hot_events(ts_ms)",
+    "CREATE INDEX hot_events_by_poll ON hot_events(poll_seq)",
     "CREATE INDEX hot_words_by_start ON hot_transcript_words(start_ms)",
+    "CREATE INDEX hot_words_by_poll ON hot_transcript_words(poll_seq)",
+    "CREATE INDEX hot_turns_by_poll ON hot_turns(poll_seq)",
 ];
 
 /// Sibling `fatfish-onboard` root directory, ALWAYS outside `fatfish/` and `fatfish/agents/`.
@@ -279,6 +288,14 @@ pub struct HotTurnRow {
     pub role: String,
     pub text: String,
 }
+
+pub type PollDelta = (
+    Vec<HotFrameRow>,
+    Vec<HotEventRow>,
+    Vec<HotWordRow>,
+    Vec<HotTurnRow>,
+    i64,
+);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShredReport {
@@ -521,7 +538,20 @@ impl HotStore {
         )
     }
 
+    fn next_poll_seq(&self) -> Result<i64, String> {
+        self.db.execute(
+            "UPDATE meta SET poll_counter=poll_counter+1 WHERE singleton=1",
+            &[],
+        )?;
+        cell_int(
+            &self
+                .db
+                .scalar("SELECT poll_counter FROM meta WHERE singleton=1", &[])?,
+        )
+    }
+
     pub fn insert_frame(&self, frame: &HotFrameInsert<'_>) -> Result<i64, String> {
+        let poll_seq = self.next_poll_seq()?;
         let dhash = frame.signature.dhash_to_bytes();
         let cx = frame
             .cursor_x
@@ -531,9 +561,10 @@ impl HotStore {
             .map_or(Param::Null, |v| Param::Integer(i64::from(v)));
         let crop = frame.crop_png_bytes.map_or(Param::Null, Param::Blob);
         self.db.execute(
-            "INSERT INTO hot_frames(ts_ms,trigger,app,bundle,window_title,url,cursor_x,cursor_y,dirty_rect_json,width,height,png_bytes,crop_png_bytes,tiled_dhash,luma_means,ax_diff,user_pinned) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            "INSERT INTO hot_frames(poll_seq,ts_ms,trigger,app,bundle,window_title,url,cursor_x,cursor_y,dirty_rect_json,width,height,png_bytes,crop_png_bytes,tiled_dhash,luma_means,ax_diff,user_pinned) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             &[
+                Param::Integer(poll_seq),
                 Param::Integer(frame.ts_ms),
                 Param::Text(frame.trigger),
                 Param::Text(frame.app),
@@ -560,12 +591,14 @@ impl HotStore {
         if is_keystroke_event(ev.kind) {
             return Err("keystroke_event_rejected".into());
         }
+        let poll_seq = self.next_poll_seq()?;
         let px = ev.x.map_or(Param::Null, |v| Param::Integer(i64::from(v)));
         let py = ev.y.map_or(Param::Null, |v| Param::Integer(i64::from(v)));
         self.db.execute(
-            "INSERT INTO hot_events(ts_ms,kind,app,bundle,window_title,url,x,y,detail_json) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO hot_events(poll_seq,ts_ms,kind,app,bundle,window_title,url,x,y,detail_json) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             &[
+                Param::Integer(poll_seq),
                 Param::Integer(ev.ts_ms),
                 Param::Text(ev.kind),
                 Param::Text(ev.app),
@@ -588,10 +621,12 @@ impl HotStore {
         confidence_bp: i64,
         pass: i64,
     ) -> Result<i64, String> {
+        let poll_seq = self.next_poll_seq()?;
         self.db.execute(
-            "INSERT INTO hot_transcript_words(start_ms,end_ms,word,confidence,pass) \
-             VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO hot_transcript_words(poll_seq,start_ms,end_ms,word,confidence,pass) \
+             VALUES(?1,?2,?3,?4,?5,?6)",
             &[
+                Param::Integer(poll_seq),
                 Param::Integer(start_ms),
                 Param::Integer(end_ms),
                 Param::Text(word),
@@ -640,9 +675,15 @@ impl HotStore {
     }
 
     pub fn insert_turn(&self, ts_ms: i64, role: &str, text: &str) -> Result<i64, String> {
+        let poll_seq = self.next_poll_seq()?;
         self.db.execute(
-            "INSERT INTO hot_turns(ts_ms,role,text) VALUES(?1,?2,?3)",
-            &[Param::Integer(ts_ms), Param::Text(role), Param::Text(text)],
+            "INSERT INTO hot_turns(poll_seq,ts_ms,role,text) VALUES(?1,?2,?3,?4)",
+            &[
+                Param::Integer(poll_seq),
+                Param::Integer(ts_ms),
+                Param::Text(role),
+                Param::Text(text),
+            ],
         )?;
         cell_int(&self.db.scalar("SELECT last_insert_rowid()", &[])?)
     }
@@ -667,6 +708,10 @@ impl HotStore {
             )?;
             self.db.execute(
                 "DELETE FROM hot_audio_chunks WHERE end_ms>=?1 AND start_ms<=?2",
+                &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
+            )?;
+            self.db.execute(
+                "DELETE FROM hot_turns WHERE ts_ms>=?1 AND ts_ms<=?2",
                 &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
             )
         })();
@@ -968,16 +1013,163 @@ impl HotStore {
         Ok(out)
     }
 
+    pub fn poll_since(&self, after_poll_seq: i64) -> Result<PollDelta, String> {
+        let mut latest = after_poll_seq;
+        let mut frames = Vec::new();
+        let mut cursor = after_poll_seq;
+        loop {
+            let rows = self.db.query(
+                "SELECT seq,poll_seq,ts_ms,trigger,app,bundle,window_title,url,cursor_x,cursor_y,dirty_rect_json,\
+                        width,height,length(png_bytes),crop_png_bytes IS NOT NULL,ax_diff,tainted,\
+                        user_pinned,agent_cited,deictic_score,scene_id \
+                 FROM hot_frames WHERE tainted=0 AND poll_seq>?1 ORDER BY poll_seq ASC LIMIT 500",
+                &[Param::Integer(cursor)],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let pseq = cell_int(&r[1])?;
+                cursor = pseq;
+                latest = latest.max(pseq);
+                frames.push(HotFrameRow {
+                    seq: cell_int(&r[0])?,
+                    ts_ms: cell_int(&r[2])?,
+                    trigger: cell_text(&r[3])?,
+                    app: cell_text(&r[4])?,
+                    bundle: cell_text(&r[5])?,
+                    window_title: cell_text(&r[6])?,
+                    url: cell_text(&r[7])?,
+                    cursor_x: cell_opt_int(&r[8])?.map(|v| v as i32),
+                    cursor_y: cell_opt_int(&r[9])?.map(|v| v as i32),
+                    dirty_rect_json: cell_text(&r[10])?,
+                    width: cell_int(&r[11])? as u32,
+                    height: cell_int(&r[12])? as u32,
+                    png_len: cell_int(&r[13])? as usize,
+                    has_crop: cell_int(&r[14])? != 0,
+                    ax_diff: cell_text(&r[15])?,
+                    tainted: cell_int(&r[16])? != 0,
+                    user_pinned: cell_int(&r[17])? != 0,
+                    agent_cited: cell_int(&r[18])? != 0,
+                    deictic_score: cell_int(&r[19])? as f64 / 10_000.0,
+                    scene_id: cell_opt_int(&r[20])?,
+                });
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+
+        let mut events = Vec::new();
+        let mut cursor = after_poll_seq;
+        loop {
+            let rows = self.db.query(
+                "SELECT seq,poll_seq,ts_ms,kind,app,bundle,window_title,url,x,y,detail_json \
+                 FROM hot_events WHERE poll_seq>?1 ORDER BY poll_seq ASC LIMIT 500",
+                &[Param::Integer(cursor)],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let pseq = cell_int(&r[1])?;
+                cursor = pseq;
+                latest = latest.max(pseq);
+                events.push(HotEventRow {
+                    seq: cell_int(&r[0])?,
+                    ts_ms: cell_int(&r[2])?,
+                    kind: cell_text(&r[3])?,
+                    app: cell_text(&r[4])?,
+                    bundle: cell_text(&r[5])?,
+                    window_title: cell_text(&r[6])?,
+                    url: cell_text(&r[7])?,
+                    x: cell_opt_int(&r[8])?.map(|v| v as i32),
+                    y: cell_opt_int(&r[9])?.map(|v| v as i32),
+                    detail_json: cell_text(&r[10])?,
+                });
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+
+        let mut words = Vec::new();
+        let mut cursor = after_poll_seq;
+        loop {
+            let rows = self.db.query(
+                "SELECT seq,poll_seq,start_ms,end_ms,word,confidence,pass \
+                 FROM hot_transcript_words WHERE poll_seq>?1 ORDER BY poll_seq ASC LIMIT 500",
+                &[Param::Integer(cursor)],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let pseq = cell_int(&r[1])?;
+                cursor = pseq;
+                latest = latest.max(pseq);
+                words.push(HotWordRow {
+                    seq: cell_int(&r[0])?,
+                    start_ms: cell_int(&r[2])?,
+                    end_ms: cell_int(&r[3])?,
+                    word: cell_text(&r[4])?,
+                    confidence: cell_int(&r[5])? as f64 / 10_000.0,
+                    pass: cell_int(&r[6])?,
+                });
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+        words.sort_by_key(|w| (w.start_ms, w.seq));
+
+        let mut turns = Vec::new();
+        let mut cursor = after_poll_seq;
+        loop {
+            let rows = self.db.query(
+                "SELECT seq,poll_seq,ts_ms,role,text \
+                 FROM hot_turns WHERE poll_seq>?1 ORDER BY poll_seq ASC LIMIT 500",
+                &[Param::Integer(cursor)],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let pseq = cell_int(&r[1])?;
+                cursor = pseq;
+                latest = latest.max(pseq);
+                turns.push(HotTurnRow {
+                    seq: cell_int(&r[0])?,
+                    ts_ms: cell_int(&r[2])?,
+                    role: cell_text(&r[3])?,
+                    text: cell_text(&r[4])?,
+                });
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+
+        Ok((frames, events, words, turns, latest))
+    }
+
     pub fn scenes(&self) -> Result<Vec<HotSceneRow>, String> {
-        let rows = self.db.query(
-            "SELECT scene_id,start_ms,end_ms,lead_app,title,summary,frame_count,word_count \
-             FROM hot_scenes ORDER BY scene_id ASC",
-            &[],
-        )?;
-        rows.iter()
-            .map(|r| {
-                Ok(HotSceneRow {
-                    scene_id: cell_int(&r[0])?,
+        let mut out = Vec::new();
+        let mut cursor = 0i64;
+        loop {
+            let rows = self.db.query(
+                "SELECT scene_id,start_ms,end_ms,lead_app,title,summary,frame_count,word_count \
+                 FROM hot_scenes WHERE scene_id>?1 ORDER BY scene_id ASC LIMIT 500",
+                &[Param::Integer(cursor)],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let sid = cell_int(&r[0])?;
+                cursor = sid;
+                out.push(HotSceneRow {
+                    scene_id: sid,
                     start_ms: cell_int(&r[1])?,
                     end_ms: cell_int(&r[2])?,
                     lead_app: cell_text(&r[3])?,
@@ -985,53 +1177,99 @@ impl HotStore {
                     summary: cell_text(&r[5])?,
                     frame_count: cell_int(&r[6])?,
                     word_count: cell_int(&r[7])?,
-                })
-            })
-            .collect()
+                });
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub fn scene_by_id(&self, scene_id: i64) -> Result<Option<HotSceneRow>, String> {
-        Ok(self.scenes()?.into_iter().find(|s| s.scene_id == scene_id))
+        let rows = self.db.query(
+            "SELECT scene_id,start_ms,end_ms,lead_app,title,summary,frame_count,word_count \
+             FROM hot_scenes WHERE scene_id=?1",
+            &[Param::Integer(scene_id)],
+        )?;
+        let Some(r) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(HotSceneRow {
+            scene_id: cell_int(&r[0])?,
+            start_ms: cell_int(&r[1])?,
+            end_ms: cell_int(&r[2])?,
+            lead_app: cell_text(&r[3])?,
+            title: cell_text(&r[4])?,
+            summary: cell_text(&r[5])?,
+            frame_count: cell_int(&r[6])?,
+            word_count: cell_int(&r[7])?,
+        }))
     }
 
     pub fn notes(&self, scene_id: Option<i64>) -> Result<Vec<HotNoteRow>, String> {
-        let rows = match scene_id {
-            Some(sid) => self.db.query(
-                "SELECT id,scene_id,created_at_ms,text FROM hot_notes WHERE scene_id=?1 ORDER BY id ASC",
-                &[Param::Integer(sid)],
-            )?,
-            None => self.db.query(
-                "SELECT id,scene_id,created_at_ms,text FROM hot_notes ORDER BY scene_id ASC, id ASC",
-                &[],
-            )?,
-        };
-        rows.iter()
-            .map(|r| {
-                Ok(HotNoteRow {
-                    id: cell_int(&r[0])?,
+        let mut out = Vec::new();
+        let mut cursor = 0i64;
+        loop {
+            let rows = match scene_id {
+                Some(sid) => self.db.query(
+                    "SELECT id,scene_id,created_at_ms,text FROM hot_notes \
+                     WHERE scene_id=?1 AND id>?2 ORDER BY id ASC LIMIT 500",
+                    &[Param::Integer(sid), Param::Integer(cursor)],
+                )?,
+                None => self.db.query(
+                    "SELECT id,scene_id,created_at_ms,text FROM hot_notes \
+                     WHERE id>?1 ORDER BY id ASC LIMIT 500",
+                    &[Param::Integer(cursor)],
+                )?,
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let id = cell_int(&r[0])?;
+                cursor = id;
+                out.push(HotNoteRow {
+                    id,
                     scene_id: cell_int(&r[1])?,
                     created_at_ms: cell_int(&r[2])?,
                     text: cell_text(&r[3])?,
-                })
-            })
-            .collect()
+                });
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+        out.sort_by_key(|n| (n.scene_id, n.id));
+        Ok(out)
     }
 
     pub fn turns(&self, after_seq: i64) -> Result<Vec<HotTurnRow>, String> {
-        let rows = self.db.query(
-            "SELECT seq,ts_ms,role,text FROM hot_turns WHERE seq>?1 ORDER BY seq ASC LIMIT 500",
-            &[Param::Integer(after_seq)],
-        )?;
-        rows.iter()
-            .map(|r| {
-                Ok(HotTurnRow {
-                    seq: cell_int(&r[0])?,
+        let mut out = Vec::new();
+        let mut cursor = after_seq;
+        loop {
+            let rows = self.db.query(
+                "SELECT seq,ts_ms,role,text FROM hot_turns WHERE seq>?1 ORDER BY seq ASC LIMIT 500",
+                &[Param::Integer(cursor)],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                let seq = cell_int(&r[0])?;
+                cursor = seq;
+                out.push(HotTurnRow {
+                    seq,
                     ts_ms: cell_int(&r[1])?,
                     role: cell_text(&r[2])?,
                     text: cell_text(&r[3])?,
-                })
-            })
-            .collect()
+                });
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub fn audio_chunk_count(&self) -> Result<i64, String> {
@@ -1103,76 +1341,110 @@ pub fn export_view_png(
 /// Removes all exported view PNGs for a specific session (or all sessions if `session_uuid` is `None`).
 pub fn cleanup_views(onboard_root: &Path, session_uuid: Option<&str>) -> Result<(), String> {
     let root = super::canonical_parent_join(onboard_root)?;
-    let views = root.join("views");
-    if !views.exists() {
-        return Ok(());
+    match fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("onboard_dir_unreadable".into()),
+        Ok(_) => verify_private_dir(&root)?,
     }
-    verify_private_dir(&views)?;
+    let views = root.join("views");
+    match fs::symlink_metadata(&views) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("views_dir_unreadable".into()),
+        Ok(_) => verify_private_dir(&views)?,
+    }
     match session_uuid {
         Some(uuid) => {
             validate_session_uuid(uuid)?;
             let dir = views.join(uuid);
-            if dir.exists() {
-                let _ = fs::remove_dir_all(&dir);
+            match fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("views_dir_unreadable".into()),
+                Ok(_) => {
+                    verify_private_dir(&dir)?;
+                    fs::remove_dir_all(&dir).map_err(|_| "views_cleanup_failed")?;
+                }
             }
         }
         None => {
-            let _ = fs::remove_dir_all(&views);
+            fs::remove_dir_all(&views).map_err(|_| "views_cleanup_failed")?;
         }
     }
     Ok(())
 }
 
 /// Cryptographically shreds a hot session in `< 50 ms`:
-/// 1. Zero-overwrites, fsyncs, and unlinks `salt.bin` FIRST (making `hot.db` cryptographically
-///    unrecoverable even if the process dies immediately after),
-/// 2. Unlinks `hot.db`, `hot.db-wal`, `hot.db-shm`, `hot.db-journal`,
-/// 3. Removes exported view PNGs and the `<session_uuid>` directory.
+/// 1. Verifies `onboard_root` and `<session_uuid>` are private non-symlink `0700` dirs,
+/// 2. Zero-overwrites, fsyncs, and unlinks `salt.bin` FIRST (failing closed if any step fails),
+/// 3. Unlinks `hot.db`, `hot.db-wal`, `hot.db-shm`, `hot.db-journal` and removes `<session_uuid>`,
+/// 4. Removes exported view PNGs for this session.
 pub fn shred_hot_session(onboard_root: &Path, session_uuid: &str) -> Result<ShredReport, String> {
     let start = Instant::now();
     validate_session_uuid(session_uuid)?;
     let root = super::canonical_parent_join(onboard_root)?;
+    match fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ShredReport {
+                session_uuid: session_uuid.to_owned(),
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                files_removed: 0,
+            });
+        }
+        Err(_) => return Err("onboard_dir_unreadable".into()),
+        Ok(_) => verify_private_dir(&root)?,
+    }
+
     let session_dir = root.join(session_uuid);
     let mut files_removed = 0usize;
 
-    if session_dir.exists() {
-        verify_private_dir(&session_dir)?;
+    match fs::symlink_metadata(&session_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("hot_session_dir_unreadable".into()),
+        Ok(_) => {
+            verify_private_dir(&session_dir)?;
 
-        // Step 1: overwrite + unlink salt.bin FIRST (O(1) cryptographic erasure).
-        let salt_path = session_dir.join("salt.bin");
-        if fs::symlink_metadata(&salt_path).is_ok() {
-            let mut zeros = [0u8; 32];
-            if let Ok(mut f) = OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&salt_path)
-            {
-                let _ = f.write_all(&zeros);
-                let _ = f.sync_all();
-            }
-            zeros.zeroize();
-            if fs::remove_file(&salt_path).is_ok() {
-                files_removed += 1;
-            }
-        }
-
-        // Step 2: unlink SQLCipher database and WAL sidecars.
-        for name in ["hot.db", "hot.db-wal", "hot.db-shm", "hot.db-journal"] {
-            let p = session_dir.join(name);
-            match fs::remove_file(&p) {
-                Ok(()) => files_removed += 1,
+            // Step 1: overwrite + fsync + unlink salt.bin FIRST (fail-closed O(1) crypto erasure).
+            let salt_path = session_dir.join("salt.bin");
+            match fs::symlink_metadata(&salt_path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err("hot_shred_unlink_failed".into()),
+                Err(_) => return Err("hot_shred_salt_unreadable".into()),
+                Ok(_) => {
+                    verify_private_file(&salt_path)?;
+                    let mut zeros = Zeroizing::new([0u8; 32]);
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .open(&salt_path)
+                        .map_err(|_| "hot_shred_salt_open_failed")?;
+                    f.write_all(&*zeros)
+                        .and_then(|()| f.sync_all())
+                        .map_err(|_| "hot_shred_salt_wipe_failed")?;
+                    drop(f);
+                    zeros.zeroize();
+                    fs::remove_file(&salt_path).map_err(|_| "hot_shred_salt_unlink_failed")?;
+                    files_removed += 1;
+                }
+            }
+
+            // Step 2: unlink SQLCipher database and WAL sidecars.
+            for name in ["hot.db", "hot.db-wal", "hot.db-shm", "hot.db-journal"] {
+                let p = session_dir.join(name);
+                match fs::remove_file(&p) {
+                    Ok(()) => files_removed += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err("hot_shred_unlink_failed".into()),
+                }
+            }
+            match fs::remove_dir_all(&session_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("hot_shred_dir_remove_failed".into()),
             }
         }
-        let _ = fs::remove_dir_all(&session_dir);
     }
 
     // Step 3: wipe exported views for this session and fsync parent dir.
-    let _ = cleanup_views(&root, Some(session_uuid));
-    if root.exists() {
-        let _ = File::open(&root).and_then(|d| d.sync_all());
-    }
+    cleanup_views(&root, Some(session_uuid))?;
+    let _ = File::open(&root).and_then(|d| d.sync_all());
 
     Ok(ShredReport {
         session_uuid: session_uuid.to_owned(),
@@ -1231,24 +1503,40 @@ pub fn sweep_expired_sessions(
 
 pub fn sweep_stale_views(onboard_root: &Path, max_age_secs: u64) -> Result<usize, String> {
     let root = super::canonical_parent_join(onboard_root)?;
-    let views = root.join("views");
-    if !views.exists() {
-        return Ok(0);
+    match fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err("onboard_dir_unreadable".into()),
+        Ok(_) => verify_private_dir(&root)?,
     }
-    verify_private_dir(&views)?;
+    let views = root.join("views");
+    match fs::symlink_metadata(&views) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err("views_dir_unreadable".into()),
+        Ok(_) => verify_private_dir(&views)?,
+    }
     let mut removed = 0usize;
     let now = SystemTime::now();
     let max_age = Duration::from_secs(max_age_secs);
     for entry in fs::read_dir(&views).map_err(|_| "views_dir_unreadable")? {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
-        let expired = fs::symlink_metadata(&path)
-            .and_then(|m| m.modified())
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let expired = meta
+            .modified()
             .ok()
             .and_then(|t| now.duration_since(t).ok())
             .is_some_and(|age| age >= max_age);
-        if expired && fs::remove_dir_all(&path).is_ok() {
-            removed += 1;
+        if expired {
+            let ok = if meta.file_type().is_dir() {
+                fs::remove_dir_all(&path).is_ok()
+            } else {
+                fs::remove_file(&path).is_ok()
+            };
+            if ok {
+                removed += 1;
+            }
         }
     }
     Ok(removed)

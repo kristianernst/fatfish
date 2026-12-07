@@ -674,6 +674,7 @@ impl VerifiedCipher {
             connection.execute("PRAGMA journal_mode=WAL", &[])?;
         }
         if connection.scalar_text("PRAGMA temp_store")? != "2"
+            || connection.scalar_text("PRAGMA secure_delete")? != "1"
             || connection.scalar_text("PRAGMA foreign_keys")? != "1"
             || connection.scalar_text("PRAGMA synchronous")? != "1"
             || (!readonly && connection.scalar_text("PRAGMA journal_mode")? != "wal")
