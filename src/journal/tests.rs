@@ -1,14 +1,7 @@
 use super::*;
-use crate::policy::epoch::{SessionEpoch, SourceEpoch};
-use crate::policy::ids::{BootId, RetentionClass};
+use crate::ids::{BootId, RetentionClass};
 use std::cell::Cell as Counter;
 use std::process::Command;
-// Child modules resolve these through `use super::*`.
-pub use crate::policy::admission::{DenyReason, Want};
-pub use crate::policy::identity::SourceIdentity;
-pub use crate::policy::scripted::ScriptedGate;
-pub use crate::runtime::sink::Sink;
-pub use crate::runtime::{CaptureOutcome, CaptureRuntime, PausePoll};
 
 fn close_inherited(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -55,7 +48,6 @@ fn close_inherited(cmd: &mut Command) {
 mod adversarial;
 mod agent;
 mod batch;
-mod blackbox;
 mod crash;
 mod deletion;
 mod gaps;
@@ -65,8 +57,6 @@ mod plans;
 mod quota;
 mod ranked;
 pub(super) mod rekey;
-mod resume;
-mod retry;
 mod seams;
 mod stored_envelope;
 
@@ -115,44 +105,6 @@ impl Drop for TestCap {
         QUEUE_CAP.with(|cap| cap.set(queue));
         WAL_CAP.with(|cap| cap.set(wal));
     }
-}
-
-#[test]
-fn persist_policy_survives_reopen_and_refuses_unactivatable_documents() {
-    let fixture = Fixture::new();
-    let mut journal = fixture.create();
-    assert_eq!(
-        journal.approved_policy().unwrap(),
-        r#"{"capture_enabled":false}"#
-    );
-    assert!(
-        journal
-            .persist_policy(r#"{"capture_enabled":false}"#)
-            .is_err()
-    );
-    assert!(
-        journal
-            .persist_policy(
-                r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"x","workspace_id":"personal","selector":{"kind":"native_app","bundle_id":"com.apple.Terminal"},"text":true}]}"#
-            )
-            .is_err()
-    );
-    let grant = json!({
-        "schema_version": 1,
-        "capture_enabled": true,
-        "grants": [{
-            "id": "enrolled-notes-text",
-            "workspace_id": "personal",
-            "selector": {"kind": "native_app", "bundle_id": "com.fixture.notes"},
-            "text": true
-        }]
-    })
-    .to_string();
-    journal.persist_policy(&grant).unwrap();
-    drop(journal);
-    let journal = fixture.reopen();
-    assert_eq!(journal.approved_policy().unwrap(), grant);
-    assert!(journal.is_paused());
 }
 
 /// `real/` and `link -> real` in a fresh canonical temp dir: macOS keeps every
@@ -246,7 +198,7 @@ impl Drop for Fixture {
 fn workspace() -> WorkspaceId {
     WorkspaceId::parse("personal").unwrap()
 }
-fn allow(_: &SourceId, _: Epochs) -> Result<(), GapReason> {
+fn allow(_: &SourceId) -> Result<(), GapReason> {
     Ok(())
 }
 
@@ -258,9 +210,9 @@ fn submitted(
     paired: bool,
 ) -> JournalSubmission {
     let mut metadata: Value = serde_json::from_str(if paired {
-        include_str!("../../examples/m12/observation-paired.json")
+        include_str!("../../tests/fixtures/journal/observation-paired.json")
     } else {
-        include_str!("../../examples/m12/observation-text.json")
+        include_str!("../../tests/fixtures/journal/observation-text.json")
     })
     .unwrap();
     metadata.as_object_mut().unwrap().remove("observation_id");
@@ -308,7 +260,7 @@ fn submitted(
                 metadata["representations"][1]["projection_version"]
                     .as_str()
                     .unwrap(),
-                include_bytes!("../../examples/image-payload.png").to_vec(),
+                include_bytes!("../../tests/fixtures/journal/image-payload.png").to_vec(),
             ),
         );
     }
@@ -316,11 +268,6 @@ fn submitted(
         id,
         workspace,
         source: SourceId::parse(metadata["source"]["source_id"].as_str().unwrap()).unwrap(),
-        epochs: Epochs {
-            policy: PolicyEpoch::ZERO,
-            source: SourceEpoch::ZERO,
-            session: SessionEpoch::ZERO,
-        },
         device: DeviceId::parse(metadata["device_id"].as_str().unwrap()).unwrap(),
         boot: BootId::parse(metadata["boot_id"].as_str().unwrap()).unwrap(),
         wall_start_utc: date.into(),
@@ -346,7 +293,6 @@ fn register(journal: &mut Journal, s: &JournalSubmission) {
     journal
         .register_source(&s.workspace, &s.source, &s.metadata["source"])
         .unwrap();
-    journal.persist_resume().unwrap();
 }
 fn commit(journal: &mut Journal, s: JournalSubmission) -> (String, u64) {
     let id = s.id.clone();
@@ -398,7 +344,6 @@ fn scan_encrypted(directory: &Path, marker: &[u8]) {
 fn encrypted_round_trip_fts_dedup_and_workspace_isolation() {
     let f = Fixture::new();
     let mut j = f.create();
-    assert!(j.is_paused());
     let marker = format!("{CANARY} Æble 👩🏽‍💻 שלום e\u{301} <script>alert(1)</script>");
     let s = submitted(&j, &marker, "personal", DATE, false);
     register(&mut j, &s);
@@ -580,7 +525,7 @@ fn final_epoch_recheck_rolls_back_every_row_and_sequence() {
     let id = s.id.clone();
     assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
     let calls = Counter::new(0);
-    let live = |_: &SourceId, _: Epochs| {
+    let live = |_: &SourceId| {
         calls.set(calls.get() + 1);
         if calls.get() == 2 {
             Err(GapReason::SourceChanged)
@@ -791,7 +736,7 @@ fn intake_read_failures_are_retryable_storage_failures() {
             Acceptance::Terminal(Outcome::WriteFailed)
         );
         assert_eq!(j.write_failed_count(), 1);
-        assert_eq!(j.in_flight_count(), 0);
+        assert_eq!(j.pending.len(), 0);
         assert_eq!(j.in_flight_bytes(), 0);
         assert!(j.commit_accepted(&id, &allow).is_none());
         if fault != "json" {
@@ -824,7 +769,6 @@ fn intake_read_failures_are_retryable_storage_failures() {
 fn missing_or_mismatched_scope_stays_a_source_rejection() {
     let f = Fixture::new();
     let mut j = f.create();
-    j.persist_resume().unwrap();
     let s = submitted(&j, CANARY, "personal", DATE, false);
     assert_eq!(
         j.accept(s, &allow),
@@ -967,18 +911,6 @@ fn wall_clock_rollback_orders_recent_by_captured_time() {
 }
 
 #[test]
-fn test_inspector_exercises_the_runtime_without_plaintext_output() {
-    let f = Fixture::new();
-    let report = probe::exercise_with(&f.cipher, &f.directory).unwrap();
-    assert!(report["status"] == "SYNTHETIC_JOURNAL_PASS");
-    assert_eq!(report["run_class"], "fake_acquisition");
-    assert_eq!(report["live_ax"], false);
-    assert_eq!(report["capture_enabled"], false);
-    assert!(!f.directory.exists());
-    crate::Report::emit(report);
-}
-
-#[test]
 fn queued_revocation_cannot_be_reaccepted_under_the_same_id() {
     let f = Fixture::new();
     let mut j = f.create();
@@ -986,9 +918,8 @@ fn queued_revocation_cannot_be_reaccepted_under_the_same_id() {
     register(&mut j, &s);
     let id = s.id.clone();
     assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
-    j.request_revoke_at_or_below(PolicyEpoch::ZERO);
-    j.persist_pause(PolicyEpoch::ZERO).unwrap();
-    j.persist_resume().unwrap();
+    let outcomes = j.revoke_pending(GapReason::Paused, |_| true);
+    j.outcomes.extend(outcomes);
     let mut retry = submitted(&j, CANARY, "personal", DATE, false);
     retry.id = id.clone();
     retry.metadata["adapter"]["submission_id"] = json!(id.as_str());

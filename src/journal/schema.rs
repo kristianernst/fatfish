@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::Modality;
-use crate::runtime::sink::{AX_TEXT_PROJECTION, Submission, TEXT_ENCODING, TEXT_PROJECTION};
+use super::{SYNTHETIC_BOOT, SYNTHETIC_DEVICE, TEXT_PROJECTION};
+use crate::engine::Item;
+use crate::ids::{Feeder, SourceId, SubmissionId, WorkspaceId};
 
-const OBSERVATION: &str = include_str!("../../contracts/m12/observation.schema.json");
-const TEXT: &str = include_str!("../../contracts/text-payload.schema.json");
+const OBSERVATION: &str = include_str!("observation.schema.json");
+const TEXT: &str = include_str!("text-payload.schema.json");
 const WRITER_FIELDS: [&str; 5] = [
     "observation_id",
     "device_sequence",
@@ -475,121 +475,93 @@ pub(crate) fn text_body(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str>
     Ok(body)
 }
 
-/// Submitted metadata for synthetic-text (`synthetic-runtime`) or ax-text (`live-ax`),
-/// from a native window or an agent feeder.
-pub(crate) fn from_runtime(submission: &Submission) -> Result<Value, &'static str> {
-    let source_id = submission.source.as_str();
-    let item = submission.item.json();
-    if item.is_some() && !matches!(submission.identity, SourceIdentity::Agent { .. }) {
-        return Err("runtime_item_unsupported");
-    }
-    let (source, extent) = match &submission.identity {
-        SourceIdentity::Native {
-            bundle_id,
-            process_instance_id,
-            window_token,
-        } => (
-            json!({
-                "source_id": source_id,
-                "kind": "native",
-                "application": {"bundle_id": bundle_id, "process_instance_id": process_instance_id},
-                "identity_method": "native_process_window",
-                "source_token": window_token,
-                "approved_label": null,
-                "approved_locator": null
-            }),
-            "window_text",
-        ),
-        SourceIdentity::Agent { feeder } => (
-            json!({
-                "source_id": source_id,
-                "kind": "agent",
-                "identity_method": "agent_feeder",
-                "agent": {"feeder": feeder},
-                "approved_label": null,
-                "approved_locator": null
-            }),
-            "explicit_document",
-        ),
-        _ => return Err("runtime_provenance_missing"),
-    };
-    if submission.modality != Modality::Text
-        || submission.encoding != TEXT_ENCODING
-        || (submission.projection_version != TEXT_PROJECTION
-            && submission.projection_version != AX_TEXT_PROJECTION)
-        // AX text is live native capture; an agent feeder never carries that provenance.
-        || (submission.projection_version == AX_TEXT_PROJECTION
-            && matches!(submission.identity, SourceIdentity::Agent { .. }))
-    {
-        return Err("runtime_projection_unsupported");
-    }
-    let (adapter_name, trigger, reason) = if submission.projection_version == AX_TEXT_PROJECTION {
-        ("live-ax", "source_changed", "ax_window_text")
-    } else {
-        ("synthetic-runtime", "fallback", "synthetic_projection")
-    };
-    submission
-        .identity
-        .validate()
-        .map_err(|_| "runtime_identity_invalid")?;
-    let utf8_bytes = text_utf8_bytes(&submission.bytes)?;
-    let quality_status = if submission.limits_reached.is_empty() {
-        "partial"
-    } else {
-        "truncated"
-    };
-    let editable_state = if submission.projection_version == AX_TEXT_PROJECTION {
-        "draft_unsubmitted"
-    } else {
-        "unknown"
-    };
+pub(crate) fn approved_text(text: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "encoding": "UTF-8",
+        "stage": "approved_projection",
+        "offset_unit": "utf8_bytes",
+        "blocks": [{
+            "block_id": "b1",
+            "order": 0,
+            "role": "unknown",
+            "text": text,
+            "visibility": "window_text"
+        }]
+    }))
+    .expect("approved text json")
+}
+
+/// Submitted metadata for an agent-feeder text observation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn agent_text_metadata(
+    workspace: &WorkspaceId,
+    source: &SourceId,
+    feeder: Feeder,
+    id: &SubmissionId,
+    text_bytes: &[u8],
+    item: &Item,
+    wall_start: &str,
+    wall_end: &str,
+    mono_start: u64,
+    mono_end: u64,
+) -> Result<Value, &'static str> {
+    let utf8_bytes = text_utf8_bytes(text_bytes)?;
     let captured = json!({
-        "wall_start": submission.wall_start_utc,
-        "wall_end": submission.wall_end_utc,
-        "monotonic_start_ns": submission.monotonic_start_ns.to_string(),
-        "monotonic_end_ns": submission.monotonic_end_ns.to_string(),
-        "clock_domain_id": submission.boot.as_str()
+        "wall_start": wall_start,
+        "wall_end": wall_end,
+        "monotonic_start_ns": mono_start.to_string(),
+        "monotonic_end_ns": mono_end.to_string(),
+        "clock_domain_id": SYNTHETIC_BOOT
     });
+    let grant = format!("agents-{}-text", feeder.id());
     let mut value = json!({
         "schema_version": 1,
-        "device_id": submission.device.as_str(),
-        "boot_id": submission.boot.as_str(),
-        "workspace_id": submission.workspace.as_str(),
+        "device_id": SYNTHETIC_DEVICE,
+        "boot_id": SYNTHETIC_BOOT,
+        "workspace_id": workspace.as_str(),
         "adapter": {
-            "name": adapter_name,
+            "name": "synthetic-runtime",
             "version": env!("CARGO_PKG_VERSION"),
-            "submission_id": submission.id.as_str()
+            "submission_id": id.as_str()
         },
-        "source": source,
+        "source": {
+            "source_id": source.as_str(),
+            "kind": "agent",
+            "identity_method": "agent_feeder",
+            "agent": {"feeder": feeder},
+            "approved_label": null,
+            "approved_locator": null
+        },
         "authorization": {
             "policy_version": 1,
-            "policy_epoch": submission.epochs.policy.get().to_string(),
-            "session_epoch": submission.epochs.session.get().to_string(),
-            "source_epoch": submission.epochs.source.get().to_string(),
-            "grant_ids": submission.grants.iter().map(|id| id.as_str()).collect::<Vec<_>>()
+            "policy_epoch": "0",
+            "session_epoch": "0",
+            "source_epoch": "0",
+            "grant_ids": [grant]
         },
         "time": captured,
-        "trigger": trigger,
+        "trigger": "fallback",
         "actor": "unknown",
         "capture_group_id": null,
         "temporal_relation": "single_modality",
         "representations": [{
             "time": captured,
-            "projection_version": submission.projection_version,
+            "projection_version": TEXT_PROJECTION,
             "quality": {
-                "status": quality_status,
-                "reasons": [reason],
+                "status": "partial",
+                "reasons": ["synthetic_projection"],
                 "redacted_regions": 0,
-                "limits_reached": submission.limits_reached
+                "limits_reached": []
             },
             "kind": "text",
-            "extent": extent,
+            "extent": "explicit_document",
             "approved_text_utf8_bytes": utf8_bytes,
-            "editable_state": editable_state
+            "editable_state": "unknown"
         }],
         "modality_status": {"text": "available", "image": "not_enabled"}
     });
-    if let Some(item) = item {
+    if let Some(item) = item.json() {
         value["item"] = item;
     }
     if let Err(error) = validate_submitted(&value) {

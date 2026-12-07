@@ -11,9 +11,9 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-pub use crate::runtime::sink::Issue;
 pub use consent::{Ask, Consent, Hold, Set};
-pub use ingest::{Ingested, Line, Reject, looks_secret};
+pub(crate) use ingest::Item;
+pub use ingest::{Ingested, Issue, Line, Reject, looks_secret};
 pub use lens::Window;
 pub use moments::{Moment, group_moments, group_moments_with_images};
 pub use status::{Continuity, Gap, Health, Source, State, upgrade_line};
@@ -31,25 +31,20 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
 use crate::appshot::{APPSHOT_TEXT_PROJECTION, PreparedAppshot};
+use crate::clock::{MonotonicClock, WallClock};
+use crate::ids::{
+    BootId, DeviceId, Feeder, GapReason, Modality, RetentionClass, SourceId, SubmissionId,
+    WorkspaceId,
+};
 use crate::journal::{
     self, Acceptance, AppshotMeta, Filter, Forget, Journal, JournalSubmission, Outcome, Record,
-    Snapshot, StoredImage,
+    SYNTHETIC_BOOT, SYNTHETIC_DEVICE, Snapshot, StoredImage, TEXT_ENCODING, approved_text,
+    wall_utc,
 };
-use crate::policy::admission::{Decision, Request, Want};
-use crate::policy::authority::PolicyAuthority;
-use crate::policy::clock::{MonotonicClock, WallClock};
-use crate::policy::identity::SourceIdentity;
-use crate::policy::ids::{
-    BootId, DeviceId, Feeder, Modality, RetentionClass, SourceId, SubmissionId, WorkspaceId,
-};
-use crate::runtime::adapter::{Candidate, approved_text};
-use crate::runtime::sink::{Item, SYNTHETIC_BOOT, SYNTHETIC_DEVICE, Sink, TEXT_ENCODING, wall_utc};
-use crate::runtime::{CaptureOutcome, CaptureRuntime};
 use crate::storage::StorageProbe;
 use crate::storage::host::{fill_random, random_key, random_uuid};
 
 const WORKSPACE: &str = "agents";
-const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true},{"id":"agents-window-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"window"},"text":true},{"id":"agents-shell-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"shell"},"text":true},{"id":"agents-transcript-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"transcript"},"text":true},{"id":"agents-codex-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"codex"},"text":true},{"id":"agents-cursor-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"cursor"},"text":true}]}"#;
 const MAX_LINES: usize = 500;
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -304,11 +299,12 @@ pub struct MaterializedImage {
 }
 
 pub struct Engine {
-    // Test-only, not stable API: may change or go without notice.
-    /// Not API: public only so `tests/it/fatfish_cli.rs`, a separate crate that
-    /// `pub(crate)` or `#[cfg(test)]` can't reach, can plant a coverage gap.
-    #[doc(hidden)]
-    pub runtime: CaptureRuntime<Journal, PolicyAuthority<MonotonicClock>>,
+    journal: Journal,
+    monotonic: MonotonicClock,
+}
+
+fn allow(_: &SourceId) -> Result<(), GapReason> {
+    Ok(())
 }
 
 fn storage_write_error(journal: &mut Journal) -> Error {
@@ -393,17 +389,14 @@ impl Engine {
                 journal.register_source(&workspace, &src, &approved)?;
             }
         }
-        let mut authority = PolicyAuthority::new(MonotonicClock::default());
-        authority
-            .activate_policy(POLICY)
-            .map_err(|_| Error::of("internal"))?;
-        authority.verify_session();
-        authority.resume().map_err(|_| Error::of("internal"))?;
-        journal
-            .persist_resume()
-            .map_err(|_| Error::of("internal"))?;
-        let runtime = CaptureRuntime::with_sink(authority, journal);
-        Ok(Self { runtime })
+        Ok(Self {
+            journal,
+            monotonic: MonotonicClock::default(),
+        })
+    }
+
+    pub(crate) fn journal_mut(&mut self) -> &mut Journal {
+        &mut self.journal
     }
 
     /// One result per stdin line, in order. Over 500 lines or 8 MiB, nothing
@@ -440,7 +433,7 @@ impl Engine {
                 Err(error) => {
                     // Admit is a consent read. Once a batch is open, a later admit
                     // failure must not drop neighbours' statuses (BRA-251 P2).
-                    if !self.runtime.sink().batch_open() {
+                    if !self.journal.batch_open() {
                         failed.get_or_insert(error);
                         break;
                     }
@@ -456,7 +449,7 @@ impl Engine {
             // Opened by the first line to store, so a call of only refused lines
             // never touches the journal.
             if !batch {
-                self.runtime.sink_mut().begin_batch(input.len() as u64)?;
+                self.journal.begin_batch(input.len() as u64)?;
                 batch = true;
             }
             let stored = match line {
@@ -468,7 +461,7 @@ impl Engine {
                 Err(error) => {
                     // SQLite rolled the whole batch back by itself: write nothing
                     // more, nothing is acked, and the COMMIT below fails (BRA-221).
-                    if !self.runtime.sink().batch_open() {
+                    if !self.journal.batch_open() {
                         failed.get_or_insert(error);
                         break;
                     }
@@ -480,7 +473,7 @@ impl Engine {
             }
         }
         if batch {
-            self.runtime.sink_mut().commit_batch()?;
+            self.journal.commit_batch()?;
         }
         failed.map_or(Ok(statuses), Err)
     }
@@ -513,9 +506,9 @@ impl Engine {
     }
 
     fn store_admitted(&mut self, line: &Line) -> Result<Status, Error> {
-        let (workspace, source) = (agents(), source(line.feeder));
-        let journal = self.runtime.sink();
-        let now = OffsetDateTime::from_unix_timestamp_nanos(journal.wall_now_ns().into())
+        let (workspace, src) = (agents(), source(line.feeder));
+        let now_ns = self.journal.wall_now_ns();
+        let now = OffsetDateTime::from_unix_timestamp_nanos(now_ns.into())
             .map_err(|_| Error::of("internal"))?;
         let issue = match line.captured {
             Some(at) if at > now => Some(Issue::Future),
@@ -530,57 +523,67 @@ impl Engine {
                 field: Some(("captured", issue)),
             }));
         }
-        let id = line
-            .item
-            .reference()
-            .map(|r| journal.ref_submission_id(line.feeder, r));
-        if let Some(id) = &id {
-            // Re-sending a ref must never replace its pending first copy.
-            if self.runtime.in_flight(id) {
-                return Ok(Status::Dup(None));
-            }
-            if let Some(stored) = journal.observation_for(&workspace, &source, id)? {
-                return Ok(Status::Dup(Some(stored)));
-            }
-        }
-        let identity = SourceIdentity::Agent {
-            feeder: line.feeder,
-        };
-        let candidate = || {
-            Ok(
-                Candidate::agent_text(identity.clone(), &line.text, line.item.clone())
-                    .captured_at(line.captured.map(|at| at.unix_timestamp_nanos() as u64)),
-            )
-        };
-        let id = match self
-            .runtime
-            .capture_authorized_as(&source, &identity, id, candidate)
-        {
-            CaptureOutcome::Accepted(id) => match self.runtime.complete_accepted(&id) {
-                CaptureOutcome::Submitted(id) => id,
-                CaptureOutcome::WriteFailed(_) => {
-                    return Err(storage_write_error(self.runtime.sink_mut()));
+        let sub_id = match line.item.reference() {
+            Some(r) => {
+                let id = self.journal.ref_submission_id(line.feeder, r);
+                // Re-sending a ref must never replace its pending first copy.
+                if self.journal.is_pending(&id) {
+                    return Ok(Status::Dup(None));
                 }
-                _ => return Err(Error::of("internal")),
-            },
-            CaptureOutcome::Submitted(id) => id,
-            CaptureOutcome::WriteFailed(_) => {
-                return Err(storage_write_error(self.runtime.sink_mut()));
+                if let Some(stored) = self.journal.observation_for(&workspace, &src, &id)? {
+                    return Ok(Status::Dup(Some(stored)));
+                }
+                id
             }
-            _ => return Err(Error::of("internal")),
+            None => {
+                let raw = random_uuid().map_err(|_| Error::of("internal"))?;
+                SubmissionId::parse(&raw).map_err(|_| Error::of("internal"))?
+            }
         };
-        let stored = self
-            .runtime
-            .sink()
-            .observation_for(&workspace, &source, &id)?;
-        stored.map(Status::Ok).ok_or_else(|| Error::of("internal"))
+        let mono_start = self.monotonic.monotonic_ns();
+        let mono_end = mono_start.saturating_add(1);
+        let (wall_start_ns, wall_end_ns) = match line.captured {
+            Some(at) => {
+                let ns = at.unix_timestamp_nanos() as u64;
+                (ns, ns)
+            }
+            None => (now_ns, now_ns.saturating_add(1)),
+        };
+        let submission = self
+            .journal
+            .agent_text_submission(
+                &workspace,
+                &src,
+                line.feeder,
+                sub_id,
+                &line.text,
+                &line.item,
+                wall_start_ns,
+                wall_end_ns,
+                mono_start,
+                mono_end,
+            )
+            .map_err(|_| Error::of("internal"))?;
+        let outcome = match self.journal.accept(submission, &allow) {
+            Acceptance::Accepted(id) => self
+                .journal
+                .commit_accepted(&id, &allow)
+                .ok_or_else(|| Error::of("internal"))?,
+            Acceptance::Terminal(outcome) => outcome,
+        };
+        match outcome {
+            Outcome::Committed { observation_id, .. } => Ok(Status::Ok(observation_id)),
+            Outcome::Superseded { observation_id } => Ok(Status::Dup(Some(observation_id))),
+            Outcome::WriteFailed => Err(storage_write_error(&mut self.journal)),
+            _ => Err(Error::of("internal")),
+        }
     }
 
     fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<Status, Error> {
         if let Some(hold) = self.admit(feeder)? {
             return Ok(Status::Refused { feeder, hold });
         }
-        self.runtime.sink_mut().record_feeder_gap(feeder)?;
+        self.journal.record_feeder_gap(feeder)?;
         Ok(Status::Gap)
     }
 
@@ -590,9 +593,7 @@ impl Engine {
         let mut book = self.book()?;
         let (state, changed) = book.apply(feeder, ask).map_err(|_| source_off(feeder))?;
         if changed {
-            self.runtime
-                .sink_mut()
-                .store_source_consent(&book.encode())?;
+            self.journal.store_source_consent(&book.encode())?;
         }
         Ok(Set {
             state,
@@ -608,9 +609,7 @@ impl Engine {
         let mut book = self.book()?;
         let (state, changed) = book.apply_window_images(enable);
         if changed {
-            self.runtime
-                .sink_mut()
-                .store_source_consent(&book.encode())?;
+            self.journal.store_source_consent(&book.encode())?;
         }
         Ok(Set {
             state,
@@ -626,21 +625,19 @@ impl Engine {
 
     /// Overrides the rolling unpinned image ring cap (default 512 MiB). Intended for tests.
     pub fn set_image_ring_cap(&mut self, cap_bytes: u64) {
-        self.runtime.sink_mut().set_image_ring_cap(cap_bytes);
+        self.journal.set_image_ring_cap(cap_bytes);
     }
 
     /// Pins or unpins an observation's image so ring eviction preserves it (`p_i = 1`).
     pub fn set_image_pinned(&mut self, observation_id: &str, pinned: bool) -> Result<(), Error> {
-        self.runtime
-            .sink_mut()
+        self.journal
             .set_image_pinned(observation_id, pinned)
             .map_err(Error::from)
     }
 
     /// Runs Carbon's rolling image ring eviction utility $U(i)$ against `cap_bytes`.
     pub fn evict_image_ring(&mut self, cap_bytes: u64) -> Result<Vec<String>, Error> {
-        self.runtime
-            .sink_mut()
+        self.journal
             .evict_image_ring(cap_bytes)
             .map_err(Error::from)
     }
@@ -686,11 +683,11 @@ impl Engine {
         let (workspace, src) = (agents(), source(Feeder::Window));
         let sub_id = match appshot.reference.as_deref() {
             Some(r) => {
-                let id = self.runtime.sink().ref_submission_id(Feeder::Window, r);
-                if self.runtime.in_flight(&id) {
+                let id = self.journal.ref_submission_id(Feeder::Window, r);
+                if self.journal.is_pending(&id) {
                     return Ok(AppshotStore::Status(Status::Dup(None)));
                 }
-                if let Some(stored) = self.runtime.sink().observation_for(&workspace, &src, &id)? {
+                if let Some(stored) = self.journal.observation_for(&workspace, &src, &id)? {
                     return Ok(AppshotStore::Status(Status::Dup(Some(stored))));
                 }
                 id
@@ -701,38 +698,23 @@ impl Engine {
             }
         };
 
-        let identity = SourceIdentity::Agent {
-            feeder: Feeder::Window,
-        };
-        let ticket = match self.runtime.gate_mut().admit(&Request {
-            source: &src,
-            identity: &identity,
-            want: Want::Text,
-        }) {
-            Decision::Admit(ticket) => ticket,
-            Decision::Deny(_) => return Err(Error::of("internal")),
-        };
-        if self.runtime.gate_mut().claim(&ticket, &identity).is_err() {
-            self.runtime.gate_mut().cancel_lease(&ticket);
-            return Err(Error::of("internal"));
-        }
-        let mono_start = self.runtime.gate().now_ns();
+        let mono_start = self.monotonic.monotonic_ns();
         let mono_end = mono_start.saturating_add(1);
-        let wall_start_ns = self.runtime.sink().wall_now_ns();
+        let wall_start_ns = self.journal.wall_now_ns();
         let wall_end_ns = wall_start_ns.saturating_add(1);
         let wall_start = wall_utc(wall_start_ns);
         let wall_end = wall_utc(wall_end_ns);
         let capture_group = random_uuid().map_err(|_| Error::of("internal"))?;
 
         let text_bytes = approved_text(&appshot.text);
-        let text_payload = self.runtime.sink().prepare_payload(
+        let text_payload = self.journal.prepare_payload(
             &workspace,
             Modality::Text,
             TEXT_ENCODING,
             APPSHOT_TEXT_PROJECTION,
             text_bytes,
         );
-        let image_payload = self.runtime.sink().prepare_payload(
+        let image_payload = self.journal.prepare_payload(
             &workspace,
             Modality::Image,
             appshot.mime_type,
@@ -783,10 +765,10 @@ impl Engine {
             },
             "authorization": {
                 "policy_version": 1,
-                "policy_epoch": ticket.epochs().policy.get().to_string(),
-                "session_epoch": ticket.epochs().session.get().to_string(),
-                "source_epoch": ticket.epochs().source.get().to_string(),
-                "grant_ids": ticket.grants().iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+                "policy_epoch": "0",
+                "session_epoch": "0",
+                "source_epoch": "0",
+                "grant_ids": ["agents-window-text"],
             },
             "time": captured,
             "trigger": "source_changed",
@@ -843,10 +825,9 @@ impl Engine {
             metadata["item"] = item_json;
         }
         let submission = JournalSubmission {
-            id: sub_id.clone(),
+            id: sub_id,
             workspace: workspace.clone(),
-            source: src.clone(),
-            epochs: ticket.epochs(),
+            source: src,
             device: DeviceId::parse(SYNTHETIC_DEVICE).expect("fixed device"),
             boot: BootId::parse(SYNTHETIC_BOOT).expect("fixed boot"),
             wall_start_utc: wall_start,
@@ -861,28 +842,16 @@ impl Engine {
                 pinned: appshot.pinned,
             }),
         };
-        let epochs = ticket.epochs();
-        if self.runtime.gate().validate(&ticket, &identity).is_err() {
-            return Err(Error::of("internal"));
-        }
-        let live = |s: &SourceId, e: crate::policy::epoch::Epochs| {
-            if *s == src && e == epochs {
-                Ok(())
-            } else {
-                Err(crate::policy::ids::GapReason::SourceChanged)
-            }
-        };
-        let outcome = match self.runtime.sink_mut().accept(submission, &live) {
+        let outcome = match self.journal.accept(submission, &allow) {
             Acceptance::Accepted(id) => {
-                if !fallback_text && !self.runtime.sink().pending_has_image(&id) {
-                    self.runtime.sink_mut().cancel_accepted(&id);
+                if !fallback_text && !self.journal.pending_has_image(&id) {
+                    self.journal.cancel_accepted(&id);
                     return Ok(AppshotStore::Status(Status::Rejected(Reject::from(
                         "storage_quota_exceeded",
                     ))));
                 }
-                self.runtime
-                    .sink_mut()
-                    .commit_accepted(&id, &live)
+                self.journal
+                    .commit_accepted(&id, &allow)
                     .ok_or_else(|| Error::of("internal"))?
             }
             Acceptance::Terminal(outcome) => outcome,
@@ -890,8 +859,7 @@ impl Engine {
         match outcome {
             Outcome::Committed { observation_id, .. } => {
                 let retained_image = self
-                    .runtime
-                    .sink()
+                    .journal
                     .item(&workspace, &observation_id)?
                     .is_some_and(|r| r.image_availability == "retained");
                 Ok(if retained_image {
@@ -903,7 +871,7 @@ impl Engine {
             Outcome::Superseded { observation_id } => {
                 Ok(AppshotStore::Status(Status::Dup(Some(observation_id))))
             }
-            Outcome::WriteFailed => Err(storage_write_error(self.runtime.sink_mut())),
+            Outcome::WriteFailed => Err(storage_write_error(&mut self.journal)),
             _ => Ok(AppshotStore::Status(Status::Rejected(Reject::from(
                 "invalid_image",
             )))),
@@ -911,7 +879,7 @@ impl Engine {
     }
 
     fn book(&self) -> Result<consent::Book, Error> {
-        consent::Book::decode(self.runtime.sink().read_source_consent()?.as_deref())
+        consent::Book::decode(self.journal.read_source_consent()?.as_deref())
             .map_err(|_| Error::of("internal"))
     }
 
@@ -929,10 +897,9 @@ impl Engine {
     /// can't, nothing is forgotten.
     pub fn forget(&mut self, selector: &Selector) -> Result<Forgot, Error> {
         // Nothing is in flight between calls: each line commits before the next.
-        let journal = self.runtime.sink_mut();
-        let (items, gaps) = journal.forget_counted(&scope(selector), || Ok(()))?;
-        let copy_deleted = journal.pre_upgrade_copy_dropped();
-        cleanup_forgotten_onboard_views(journal, selector);
+        let (items, gaps) = self.journal.forget_counted(&scope(selector), || Ok(()))?;
+        let copy_deleted = self.journal.pre_upgrade_copy_dropped();
+        cleanup_forgotten_onboard_views(&self.journal, selector);
         Ok(Forgot {
             items,
             gaps,
@@ -1165,7 +1132,7 @@ pub trait Reads {
 
 impl Reads for Engine {
     fn journal(&self) -> &Journal {
-        self.runtime.sink()
+        &self.journal
     }
 }
 

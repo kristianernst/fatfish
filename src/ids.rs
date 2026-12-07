@@ -1,18 +1,13 @@
-//! Typed identifiers matching `contracts/observation.schema.json`. No `Default`.
+//! Typed identifiers matching the journal observation schema. No `Default`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Content-free rejection code. It never carries the rejected value, because
-/// §18 forbids source text, paths and locators in diagnostics.
+/// Content-free rejection code. Never carries the rejected value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidId(&'static str);
 
 impl InvalidId {
-    pub(super) const fn new(code: &'static str) -> Self {
-        Self(code)
-    }
-
     pub fn code(self) -> &'static str {
         self.0
     }
@@ -89,22 +84,11 @@ string_id!(WorkspaceId, "invalid_workspace_id", |value| is_label(
 
 string_id!(SourceId, "invalid_source_id", is_uuid);
 
-string_id!(GrantId, "invalid_grant_id", |value| is_label(value, 80));
-
 string_id!(SubmissionId, "invalid_submission_id", is_uuid);
 
 string_id!(DeviceId, "invalid_device_id", is_uuid);
 
 string_id!(BootId, "invalid_boot_id", is_uuid);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceKind {
-    Native,
-    Browser,
-    Editor,
-    Agent,
-}
 
 /// Allowlisted agent-workspace feeder: an id, never a repo, path or agent name.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -148,7 +132,7 @@ impl Feeder {
     }
 }
 
-/// Text and images are separately authorized (INV-07).
+/// Text and images are separately authorized.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Modality {
@@ -178,4 +162,22 @@ pub enum GapReason {
     StorageBlocked,
     SizeLimit,
     SamplingGap,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_parsers_enforce_label_and_uuid_shapes() {
+        assert_eq!(WorkspaceId::parse("agents").unwrap().as_str(), "agents");
+        assert!(WorkspaceId::parse("").is_err());
+        assert!(WorkspaceId::parse("UPPER").is_err());
+        assert!(WorkspaceId::parse(&"a".repeat(65)).is_err());
+        let uuid = "00000000-0000-4000-8000-00000000000a";
+        assert_eq!(SourceId::parse(uuid).unwrap().as_str(), uuid);
+        assert_eq!(SubmissionId::parse(uuid).unwrap().as_str(), uuid);
+        assert!(SourceId::parse("not-a-uuid").is_err());
+        assert!(SubmissionId::parse(&uuid.to_uppercase()).is_err());
+    }
 }

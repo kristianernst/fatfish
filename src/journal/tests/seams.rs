@@ -1,17 +1,12 @@
 use super::*;
-use crate::policy::authority::PolicyAuthority;
-use crate::policy::clock::ManualClock;
-use crate::runtime::adapter::Candidate;
-use crate::runtime::sink::Item;
+use crate::clock::ManualClock;
+use crate::engine::Item;
 use std::rc::Rc;
 
-const POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true},{"id":"agents-note-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"note"},"text":true}]}"#;
 /// 2026-10-01T00:00:00Z in Unix nanoseconds.
 const OCT_1: u64 = 1_790_812_800_000_000_000;
 const HOUR: u64 = 3_600_000_000_000;
 const DAY: u64 = 24 * HOUR;
-
-type Runtime = CaptureRuntime<Journal, PolicyAuthority<ManualClock>>;
 
 fn agents() -> WorkspaceId {
     WorkspaceId::parse("agents").unwrap()
@@ -30,7 +25,7 @@ fn source(feeder: Feeder) -> SourceId {
     SourceId::parse(id).unwrap()
 }
 
-fn runtime(f: &Fixture, wall: &Rc<ManualClock>) -> Runtime {
+fn clocked_journal(f: &Fixture, wall: &Rc<ManualClock>) -> Journal {
     let clock = Some(Box::new(wall.clone()) as Box<dyn WallClock>);
     let mut journal =
         Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), true, clock, None).unwrap();
@@ -42,31 +37,43 @@ fn runtime(f: &Fixture, wall: &Rc<ManualClock>) -> Runtime {
             .register_source(&agents(), &source(feeder), &approved)
             .unwrap();
     }
-    let mut authority = PolicyAuthority::new(ManualClock::new(1));
-    authority.activate_policy(POLICY).unwrap();
-    let mut runtime = CaptureRuntime::with_sink(authority, journal);
-    runtime.gate_mut().verify_session();
-    runtime.resume().unwrap();
-    runtime
+    journal
 }
 
-fn ingest(rt: &mut Runtime, feeder: Feeder, id: Option<SubmissionId>, item: Item) -> bool {
-    let identity = SourceIdentity::Agent { feeder };
-    let candidate = || Ok(Candidate::agent_text(identity.clone(), "seamcanary", item));
-    let outcome = match rt.capture_authorized_as(&source(feeder), &identity, id, candidate) {
-        CaptureOutcome::Accepted(id) => rt.complete_accepted(&id),
-        other => other,
+fn ingest(journal: &mut Journal, feeder: Feeder, id: Option<SubmissionId>, item: Item) -> bool {
+    let id = id.unwrap_or_else(|| SubmissionId::parse(&random_id().unwrap()).unwrap());
+    let now = journal.wall_now_ns();
+    let submission = journal
+        .agent_text_submission(
+            &agents(),
+            &source(feeder),
+            feeder,
+            id,
+            "seamcanary",
+            &item,
+            now,
+            now + 1,
+            1,
+            2,
+        )
+        .unwrap();
+    let outcome = match journal.accept(submission, &allow) {
+        Acceptance::Accepted(id) => journal.commit_accepted(&id, &allow).unwrap(),
+        Acceptance::Terminal(outcome) => outcome,
     };
-    matches!(outcome, CaptureOutcome::Submitted(_))
+    matches!(
+        outcome,
+        Outcome::Committed { .. } | Outcome::Superseded { .. }
+    )
 }
 
 #[test]
 fn injected_wall_clock_stamps_reads_and_expires() {
     let f = Fixture::new();
     let wall = Rc::new(ManualClock::new(OCT_1));
-    let mut rt = runtime(&f, &wall);
-    assert!(ingest(&mut rt, Feeder::Git, None, Item::default()));
-    let rows = rt.sink().timeline(&agents(), 10).unwrap();
+    let mut journal = clocked_journal(&f, &wall);
+    assert!(ingest(&mut journal, Feeder::Git, None, Item::default()));
+    let rows = journal.timeline(&agents(), 10).unwrap();
     assert_eq!(
         rows[0].envelope["time"]["wall_start"],
         "2026-10-01T00:00:00.000000000Z"
@@ -74,13 +81,13 @@ fn injected_wall_clock_stamps_reads_and_expires() {
     // Text is kept 30 days from capture by the injected clock, not the system's.
     wall.advance(29 * DAY);
     assert_eq!(
-        rt.sink().search(&agents(), "seamcanary", 10).unwrap().len(),
+        journal.search(&agents(), "seamcanary", 10).unwrap().len(),
         1
     );
     wall.advance(2 * DAY);
-    assert!(rt.sink().timeline(&agents(), 10).unwrap().is_empty());
-    assert!(ingest(&mut rt, Feeder::Note, None, Item::default()));
-    assert_eq!(count(rt.sink(), "observations"), 1);
+    assert!(journal.timeline(&agents(), 10).unwrap().is_empty());
+    assert!(ingest(&mut journal, Feeder::Note, None, Item::default()));
+    assert_eq!(count(&journal, "observations"), 1);
 }
 
 #[test]
@@ -101,11 +108,11 @@ fn ref_submission_id_known_answer() {
 #[test]
 fn a_ref_dedupes_and_its_item_is_display_only() {
     let f = Fixture::new();
-    let mut rt = runtime(&f, &Rc::new(ManualClock::new(OCT_1)));
-    let id = rt.sink().ref_submission_id(Feeder::Git, "refcanary7");
-    assert_eq!(id, rt.sink().ref_submission_id(Feeder::Git, "refcanary7"));
-    assert_ne!(id, rt.sink().ref_submission_id(Feeder::Note, "refcanary7"));
-    assert_ne!(id, rt.sink().ref_submission_id(Feeder::Git, "refcanary8"));
+    let mut journal = clocked_journal(&f, &Rc::new(ManualClock::new(OCT_1)));
+    let id = journal.ref_submission_id(Feeder::Git, "refcanary7");
+    assert_eq!(id, journal.ref_submission_id(Feeder::Git, "refcanary7"));
+    assert_ne!(id, journal.ref_submission_id(Feeder::Note, "refcanary7"));
+    assert_ne!(id, journal.ref_submission_id(Feeder::Git, "refcanary8"));
     assert_eq!(&id.as_str()[14..15], "8");
     // Keyed by its own subkey, never the payload-digest one.
     let mac = |key: &[u8], parts: &[&[u8]]| {
@@ -130,10 +137,15 @@ fn a_ref_dedupes_and_its_item_is_display_only() {
     assert_eq!(id.as_str().replace('-', ""), hex);
     let item = Item::new(Some("refcanary7"), Some("fatfish")).unwrap();
     for _ in 0..2 {
-        assert!(ingest(&mut rt, Feeder::Git, Some(id.clone()), item.clone()));
+        assert!(ingest(
+            &mut journal,
+            Feeder::Git,
+            Some(id.clone()),
+            item.clone()
+        ));
     }
-    assert!(ingest(&mut rt, Feeder::Note, None, Item::default()));
-    let rows = rt.sink().timeline(&agents(), 10).unwrap();
+    assert!(ingest(&mut journal, Feeder::Note, None, Item::default()));
+    let rows = journal.timeline(&agents(), 10).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(
         rows[1].envelope["item"],
@@ -141,7 +153,7 @@ fn a_ref_dedupes_and_its_item_is_display_only() {
     );
     assert!(rows[0].envelope.get("item").is_none());
     assert!(
-        rt.sink()
+        journal
             .search(&agents(), "refcanary7", 10)
             .unwrap()
             .is_empty()
@@ -151,8 +163,8 @@ fn a_ref_dedupes_and_its_item_is_display_only() {
         workspace: agents(),
         observation_id,
     };
-    assert_eq!(rt.sink_mut().forget(&item, || Ok(())), Ok(1));
-    let rows = rt.sink().timeline(&agents(), 10).unwrap();
+    assert_eq!(journal.forget(&item, || Ok(())), Ok(1));
+    let rows = journal.timeline(&agents(), 10).unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].envelope.get("item").is_none());
 }
@@ -184,8 +196,10 @@ fn item_caps_are_bytes_and_a_locator_is_a_basename() {
     for fine in ["...", ".fatfish", "a b", "fatfish\u{a0}"] {
         assert!(Item::new(Some(fine), Some(fine)).is_ok());
     }
-    let mut envelope: Value =
-        serde_json::from_str(include_str!("../../../examples/m12/observation-agent.json")).unwrap();
+    let mut envelope: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/journal/observation-agent.json"
+    ))
+    .unwrap();
     for (item, valid) in [
         (json!({"ref": "a", "locator": "fatfish"}), true),
         (json!({"ref": "a", "locator": "example/fatfish"}), false),
@@ -210,9 +224,9 @@ fn item_caps_are_bytes_and_a_locator_is_a_basename() {
 fn recent_and_search_filter_by_since_and_feeder() {
     let f = Fixture::new();
     let wall = Rc::new(ManualClock::new(OCT_1));
-    let mut rt = runtime(&f, &wall);
+    let mut journal = clocked_journal(&f, &wall);
     for feeder in [Feeder::Git, Feeder::Note, Feeder::Git] {
-        assert!(ingest(&mut rt, feeder, None, Item::default()));
+        assert!(ingest(&mut journal, feeder, None, Item::default()));
         wall.advance(HOUR);
     }
     let read = |since: Option<&str>, feeders: &[Feeder]| {
@@ -220,7 +234,6 @@ fn recent_and_search_filter_by_since_and_feeder() {
             since: since.map(str::to_owned),
             feeders: feeders.to_vec(),
         };
-        let journal = rt.sink();
         let recent = journal.recent(&agents(), &filter, 10).unwrap().len();
         let found = journal.search_filtered(&agents(), "seamcanary", &filter, 10);
         assert_eq!(found.unwrap().len(), recent);

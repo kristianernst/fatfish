@@ -15,9 +15,9 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
+use fatfish_spikes::clock::MonotonicClock;
 use fatfish_spikes::engine::{Engine, Paths, Reader, Reads, State};
-use fatfish_spikes::policy::clock::MonotonicClock;
-use fatfish_spikes::policy::ids::Feeder;
+use fatfish_spikes::ids::Feeder;
 
 use super::{Cli, Error, Fail};
 

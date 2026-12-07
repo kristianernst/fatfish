@@ -185,7 +185,7 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fatfish_spikes::policy::ids::Feeder;
+    use fatfish_spikes::ids::Feeder;
 
     fn hit(at: &str, feeder: Feeder, locator: Option<&str>, snippet: &str) -> Hit {
         Hit {

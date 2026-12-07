@@ -218,7 +218,7 @@ fn status_gap_with_and_without_a_feeder() {
         );
         let id = "00000000-0000-4000-8000-000000000042";
         let at = "2026-10-08T07:40:00Z";
-        let journal = engine.runtime.sink();
+        let journal = &engine.journal;
         journal.insert_gap(id, at, "adapter_unavailable", feeder);
         home.set("2026-10-08T08:05:00Z");
         let health = engine.status().unwrap();
@@ -277,7 +277,7 @@ fn status_gap_with_and_without_a_feeder() {
 fn status_gap_rules() {
     let (home, mut engine) = home_at("2026-10-08T06:00:00Z");
     ingest_at(&home, &mut engine, "2026-10-08T06:00:00Z", &note("Handoff"));
-    let journal = engine.runtime.sink();
+    let journal = &engine.journal;
     journal.insert_gap("g0", "2026-10-08T06:00:00Z", "timeout", Some("note"));
     journal.insert_gap("g1", "2026-10-08T06:30:00Z", "paused", None);
     home.set("2026-10-08T07:00:00Z");
@@ -285,7 +285,7 @@ fn status_gap_rules() {
         engine.status().unwrap().continuity,
         Continuity::Healthy { .. }
     ));
-    let journal = engine.runtime.sink();
+    let journal = &engine.journal;
     journal.insert_gap("g2", "2026-10-08T07:00:00Z", "timeout", Some("note"));
     ingest_at(
         &home,
@@ -293,7 +293,7 @@ fn status_gap_rules() {
         "2026-10-08T07:10:00Z",
         &git("A", "c000001", "fatfish"),
     );
-    let journal = engine.runtime.sink();
+    let journal = &engine.journal;
     journal.insert_gap("g3", "2026-10-08T07:05:00Z", "timeout", Some("note"));
     let health = engine.status().unwrap();
     let Continuity::Gap(gap) = &health.continuity else {
@@ -438,8 +438,8 @@ fn a_gap_insert_that_aborts_mid_batch_keeps_the_batch_alive() {
     };
     assert_eq!(snippets(&engine), ["after the gap", "before the gap"]);
     // No gap row. The statement journal undoes the insert either way.
-    assert!(engine.runtime.sink().gaps().unwrap().is_empty());
-    assert!(!engine.runtime.sink().batch_open());
+    assert!(engine.journal.gaps().unwrap().is_empty());
+    assert!(!engine.journal.batch_open());
     assert!(matches!(
         engine
             .ingest(br#"{"v":1,"feeder":"note","text":"still healthy"}"#)
@@ -452,7 +452,7 @@ fn a_gap_insert_that_aborts_mid_batch_keeps_the_batch_alive() {
         snippets(&engine),
         ["still healthy", "after the gap", "before the gap"]
     );
-    assert!(engine.runtime.sink().gaps().unwrap().is_empty());
+    assert!(engine.journal.gaps().unwrap().is_empty());
     assert!(matches!(
         engine.status().unwrap().continuity,
         Continuity::Healthy { .. }
@@ -512,7 +512,7 @@ fn store_with_rows_due() -> Home {
     );
     // After the last ingest, whose commit would expire it. Gaps go 7 days after they end:
     // on Oct 8 07:00, g-edge just went, g-kept stays.
-    let journal = engine.runtime.sink();
+    let journal = &engine.journal;
     journal.insert_gap("g-old", "2026-09-01T07:00:00Z", "timeout", Some("note"));
     journal.insert_gap("g-edge", "2026-10-01T07:00:00Z", "paused", None);
     journal.insert_gap("g-kept", "2026-10-01T07:00:01Z", "paused", None);
@@ -604,7 +604,7 @@ fn a_read_with_rows_due_only_expires_them() {
 fn a_read_with_only_gaps_due_expires_them() {
     let (home, mut engine) = home_at("2026-10-01T06:00:00Z");
     ingest_at(&home, &mut engine, "2026-10-01T06:00:00Z", &note("Handoff"));
-    let journal = engine.runtime.sink();
+    let journal = &engine.journal;
     journal.insert_gap("g", "2026-09-20T06:00:00Z", "paused", None);
     drop(engine);
     let copy = home.paths.journal.join("journal.pre-upgrade.db");
@@ -788,7 +788,7 @@ fn reads_never_show_due_rows_when_expiry_fails() {
 #[test]
 fn status_names_a_gap_from_an_unknown_feeder() {
     let (home, engine) = home_at("2026-10-08T06:00:00Z");
-    let journal = engine.runtime.sink();
+    let journal = &engine.journal;
     journal.insert_gap("g", "2026-10-08T05:00:00Z", "timeout", Some("note"));
     drop(engine);
     let cipher = VerifiedCipher::linked().unwrap();

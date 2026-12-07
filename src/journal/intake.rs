@@ -28,10 +28,10 @@ impl Journal {
         live: Live<'_>,
     ) -> Result<(), GapReason> {
         let invalid = GapReason::PolicyExcluded;
-        if self.paused {
-            return Err(GapReason::Paused);
+        if self.maintenance_failed {
+            return Err(GapReason::StorageBlocked);
         }
-        live(&submission.source, submission.epochs)?;
+        live(&submission.source)?;
         schema::validate_submitted(&submission.metadata).map_err(|_| invalid)?;
         let m = &submission.metadata;
         if m["adapter"]["submission_id"] != submission.id.as_str()
@@ -46,18 +46,6 @@ impl Journal {
                 submission.monotonic_start_ns,
             )
             || !decimal_matches(&m["time"]["monotonic_end_ns"], submission.monotonic_end_ns)
-            || !decimal_matches(
-                &m["authorization"]["policy_epoch"],
-                submission.epochs.policy.get(),
-            )
-            || !decimal_matches(
-                &m["authorization"]["source_epoch"],
-                submission.epochs.source.get(),
-            )
-            || !decimal_matches(
-                &m["authorization"]["session_epoch"],
-                submission.epochs.session.get(),
-            )
             || m["actor"] != "unknown"
         {
             return Err(invalid);
@@ -76,8 +64,8 @@ impl Journal {
         }
         let reps = m["representations"].as_array().ok_or(invalid)?;
         let intended_text = reps.iter().any(|rep| rep["kind"] == "text");
-        if (intended_text && submission.retention != crate::policy::ids::RetentionClass::Text)
-            || (!intended_text && submission.retention != crate::policy::ids::RetentionClass::Image)
+        if (intended_text && submission.retention != crate::ids::RetentionClass::Text)
+            || (!intended_text && submission.retention != crate::ids::RetentionClass::Image)
         {
             return Err(invalid);
         }

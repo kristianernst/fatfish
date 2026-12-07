@@ -3,7 +3,7 @@
 use super::*;
 
 fn raw(engine: &Engine) -> Option<String> {
-    engine.runtime.sink().read_source_consent().unwrap()
+    engine.journal.read_source_consent().unwrap()
 }
 
 fn states(engine: &Engine) -> Vec<(Feeder, &'static str)> {
@@ -111,7 +111,7 @@ fn ingest_and_forget_do_not_change_consent() {
         }]
     ));
     assert!(engine.recent(&Query::default()).unwrap().is_empty());
-    assert!(engine.runtime.sink().gaps().unwrap().is_empty());
+    assert!(engine.journal.gaps().unwrap().is_empty());
     assert_eq!(raw(&engine), None);
 
     engine.set_source(Feeder::Note, Ask::Enable).unwrap();
@@ -128,7 +128,7 @@ fn ingest_and_forget_do_not_change_consent() {
             hold: Hold::Paused
         }]
     ));
-    assert!(engine.runtime.sink().gaps().unwrap().is_empty());
+    assert!(engine.journal.gaps().unwrap().is_empty());
     assert_eq!(raw(&engine), paused);
     assert_eq!(engine.recent(&Query::default()).unwrap().len(), 1);
 
@@ -170,7 +170,7 @@ fn an_old_journal_with_items_and_no_consent_lists_sources_off() {
     let mut engine = home.created();
     engine.set_source(Feeder::Git, Ask::Enable).unwrap();
     assert!(matches!(engine.ingest(git).unwrap()[..], [Status::Ok(_)]));
-    engine.runtime.sink_mut().clear_source_consent().unwrap();
+    engine.journal.clear_source_consent().unwrap();
     let health = engine.status().unwrap();
     assert!(!health.capture_enabled);
     assert_eq!(raw(&engine), None);
@@ -194,7 +194,7 @@ fn an_old_journal_with_items_and_no_consent_lists_sources_off() {
     engine.set_source(Feeder::Note, Ask::Enable).unwrap();
     assert!(matches!(engine.ingest(git).unwrap()[..], [Status::Ok(_)]));
     assert!(matches!(engine.ingest(note).unwrap()[..], [Status::Ok(_)]));
-    engine.runtime.sink_mut().clear_source_consent().unwrap();
+    engine.journal.clear_source_consent().unwrap();
     let health = engine.status().unwrap();
     assert!(!health.capture_enabled);
     assert!(matches!(health.continuity, Continuity::Healthy { .. }));
@@ -223,7 +223,7 @@ fn an_old_journal_with_items_and_no_consent_lists_sources_off() {
 fn a_never_configured_source_with_a_gap_is_not_listed() {
     let home = Home::at(unix_ns("2026-10-08T08:00:00Z"));
     let engine = home.created();
-    engine.runtime.sink().insert_gap(
+    engine.journal.insert_gap(
         "00000000-0000-4000-8000-000000000099",
         "2026-10-08T08:00:00Z",
         "adapter_unavailable",
@@ -249,7 +249,7 @@ fn paused_and_off_are_not_coverage_gaps() {
     let health = engine.status().unwrap();
     assert!(health.capture_enabled);
     assert!(matches!(health.continuity, Continuity::FirstRun));
-    assert!(engine.runtime.sink().gaps().unwrap().is_empty());
+    assert!(engine.journal.gaps().unwrap().is_empty());
     assert_eq!(
         states(&engine),
         [(Feeder::Git, "paused"), (Feeder::Note, "off")]
@@ -262,8 +262,7 @@ fn a_bad_consent_row_fails_closed() {
     let home = Home::new();
     let mut engine = home.created();
     engine
-        .runtime
-        .sink_mut()
+        .journal
         .store_source_consent(r#"{"mail":"enabled"}"#)
         .unwrap();
     assert_eq!(engine.status().err().expect("refused").code, "internal");

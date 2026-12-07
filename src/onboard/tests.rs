@@ -35,10 +35,10 @@ use super::session::{
     status_session, stop_session,
 };
 use super::{base64_encode, encode_stripped_png, is_keystroke_event};
+use crate::clock::ManualClock;
 use crate::engine::{Ask, Brief, Engine, Line, Paths, Reader, Reads, Selector};
+use crate::ids::{Feeder, WorkspaceId};
 use crate::journal::Journal;
-use crate::policy::clock::ManualClock;
-use crate::policy::ids::{Feeder, WorkspaceId};
 use crate::storage::VerifiedCipher;
 use crate::storage::host::{random_key, random_uuid};
 
@@ -1101,7 +1101,7 @@ Confirm whether 24h hold should be exposed in preferences.
 
     // Enable `notes` consent so confirmed onboard notes are admitted (and verify default-deny below).
     engine
-        .set_source(crate::policy::ids::Feeder::Note, crate::engine::Ask::Enable)
+        .set_source(crate::ids::Feeder::Note, crate::engine::Ask::Enable)
         .unwrap();
 
     // Commit atomically + immediate crypto-shred (commit_to_journal closes `store` before shredding).

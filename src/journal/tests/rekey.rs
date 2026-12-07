@@ -1,5 +1,5 @@
 use super::*;
-use crate::policy::clock::ManualClock;
+use crate::clock::ManualClock;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
@@ -605,7 +605,7 @@ fn the_copy_window_restarts_when_the_upgrade_completes() {
         let mut j = open_on(&f, 10).unwrap();
         assert_eq!(fs::read(copy(&f)).unwrap(), original, "marker={marker}");
         let completed = j.clock.as_ref().unwrap().wall_ns();
-        let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
+        let at = |hours: u64| wall_utc(completed + hours * 3_600_000_000_000);
         j.expire(&at(7 * 24 - 1)).unwrap();
         assert!(copy(&f).exists(), "marker={marker}");
         j.expire(&at(7 * 24 + 1)).unwrap();
@@ -640,10 +640,8 @@ fn a_failed_restamp_after_the_upgrade_is_retried_on_the_next_open() {
     assert_eq!(fs::metadata(copy(&f)).unwrap().modified().unwrap(), written);
     // The marker keeps the copy past its window until the restamp lands.
     let opened_at = j.clock.as_ref().unwrap().wall_ns();
-    j.expire(&crate::runtime::sink::wall_utc(
-        opened_at + 30 * 86_400_000_000_000,
-    ))
-    .unwrap();
+    j.expire(&wall_utc(opened_at + 30 * 86_400_000_000_000))
+        .unwrap();
     assert_eq!(fs::read(copy(&f)).unwrap(), original);
     drop(j);
     // The next open finishes: restamped from its clock, marker unlinked and synced.
@@ -663,7 +661,7 @@ fn a_failed_restamp_after_the_upgrade_is_retried_on_the_next_open() {
         completed.abs_diff(stamped) < 1_000_000_000,
         "{completed} {stamped}"
     );
-    let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
+    let at = |hours: u64| wall_utc(completed + hours * 3_600_000_000_000);
     j.expire(&at(7 * 24 - 1)).unwrap();
     assert!(copy(&f).exists());
     j.expire(&at(7 * 24 + 1)).unwrap();
@@ -702,7 +700,7 @@ fn a_failed_marker_unlink_after_the_upgrade_is_retried_on_the_next_open() {
     assert_eq!(fs::read(copy(&f)).unwrap(), original);
     // The copy's 7 days restart from the open that finished the upgrade.
     let completed = j.clock.as_ref().unwrap().wall_ns();
-    let at = |hours: u64| crate::runtime::sink::wall_utc(completed + hours * 3_600_000_000_000);
+    let at = |hours: u64| wall_utc(completed + hours * 3_600_000_000_000);
     j.expire(&at(7 * 24 - 1)).unwrap();
     assert_eq!(fs::read(copy(&f)).unwrap(), original);
     j.expire(&at(7 * 24 + 1)).unwrap();
@@ -801,7 +799,6 @@ fn a_forget_that_matches_nothing_keeps_the_copy() {
     let f = Fixture::new();
     format3_journal(&f, false);
     let mut j = f.reopen();
-    j.persist_resume().unwrap();
     let original = fs::read(copy(&f)).unwrap();
     let nowhere = Forget::Workspace(WorkspaceId::parse("nowhere").unwrap());
     assert_eq!(j.forget(&nowhere, || Ok(())), Ok(0));
@@ -1742,7 +1739,6 @@ fn a_dry_run_matches_as_the_forget_does() {
     format3_rows(&f, &[]);
     drop(open_on(&f, 0).unwrap());
     let mut j = f.reopen();
-    j.persist_resume().unwrap();
     let s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
     assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));

@@ -7,7 +7,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime, UtcOffset};
 
 use super::Hit;
-use crate::policy::ids::Feeder;
+use crate::ids::Feeder;
 
 /// Base session gap between adjacent observations (12 minutes).
 const BASE_GAP_NS: i128 = 12 * 60 * 1_000_000_000;

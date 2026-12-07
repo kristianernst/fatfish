@@ -671,7 +671,7 @@ fn cone_centered_extreme_value_gate_rejects_anisotropic_noise_and_admits_matches
 /// without upgrading the database on disk.
 #[test]
 fn format_5_read_only_hybrid_search_works_without_upgrade() {
-    use crate::policy::clock::ManualClock;
+    use crate::clock::ManualClock;
     let f = Fixture::new();
     let mut j = f.create();
     let id = note(&mut j, "canary-v5-hybrid");
@@ -712,7 +712,7 @@ fn format_5_read_only_hybrid_search_works_without_upgrade() {
 /// respect that clock instead of expiring every row against real system time.
 #[test]
 fn backfill_at_respects_caller_clock_and_does_not_expire_past_items() {
-    use crate::policy::clock::{ManualClock, WallClock};
+    use crate::clock::{ManualClock, WallClock};
     use std::rc::Rc;
 
     let f = Fixture::new();

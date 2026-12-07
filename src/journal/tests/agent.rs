@@ -1,9 +1,8 @@
 use super::*;
-use crate::policy::authority::PolicyAuthority;
-use crate::policy::clock::ManualClock;
-use crate::policy::ids::Feeder;
+use crate::clock::ManualClock;
+use crate::engine::Item;
+use crate::ids::Feeder;
 
-const AGENT_POLICY: &str = r#"{"schema_version":1,"capture_enabled":true,"grants":[{"id":"agents-git-text","workspace_id":"agents","selector":{"kind":"agent_feeder","feeder":"git"},"text":true}]}"#;
 const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'";
 
 fn agents() -> WorkspaceId {
@@ -98,23 +97,24 @@ fn agent_text_commits_without_os_permission_and_reads_back_as_agent() {
     journal
         .register_source(&agents(), &agent_source(), &approved("git"))
         .unwrap();
-    let mut authority = PolicyAuthority::new(ManualClock::new(1));
-    authority.activate_policy(AGENT_POLICY).unwrap();
-    let mut runtime = CaptureRuntime::with_sink(authority, journal);
-    let git = SourceIdentity::Agent {
-        feeder: Feeder::Git,
-    };
-    runtime.adapter_mut().set_resolved(git.clone());
-    runtime.gate_mut().verify_session();
-    runtime.resume().unwrap();
-    let CaptureOutcome::Accepted(id) = runtime.capture(&agent_source(), &git, Want::Text) else {
-        panic!("agent text must be admitted without Accessibility");
-    };
-    assert!(matches!(
-        runtime.complete_accepted(&id),
-        CaptureOutcome::Submitted(_)
-    ));
-    let rows = runtime.sink().timeline(&agents(), 10).unwrap();
+    let id = SubmissionId::parse(&random_id().unwrap()).unwrap();
+    let now = journal.wall_now_ns();
+    let submission = journal
+        .agent_text_submission(
+            &agents(),
+            &agent_source(),
+            Feeder::Git,
+            id,
+            "synthetic",
+            &Item::default(),
+            now,
+            now + 1,
+            1,
+            2,
+        )
+        .unwrap();
+    commit(&mut journal, submission);
+    let rows = journal.timeline(&agents(), 10).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].envelope["source"], approved("git"));
     assert_eq!(

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use super::{Line, Reject};
-use crate::policy::ids::Feeder;
+use crate::ids::Feeder;
 
 /// Text kept, so the item stays under ingest's 32 KiB with room for the head lines.
 const MAX_TEXT: usize = 30 * 1024;

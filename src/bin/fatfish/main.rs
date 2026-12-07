@@ -21,13 +21,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish_spikes::appshot;
+use fatfish_spikes::clock::MonotonicClock;
 use fatfish_spikes::engine::{
     AppshotStore, Ask, Brief, Consent, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
     Reader, Reads, Reject, Selector, Status, Window,
 };
+use fatfish_spikes::ids::Feeder;
 use fatfish_spikes::journal::RUNTIME_TELEMETRY_OFF;
-use fatfish_spikes::policy::clock::MonotonicClock;
-use fatfish_spikes::policy::ids::Feeder;
 use serde::Serialize;
 use serde_json::json;
 use time::{OffsetDateTime, UtcOffset};
@@ -1783,7 +1783,7 @@ mod tests {
 
     #[test]
     fn journal_window_is_closed_unless_the_source_is_on() {
-        use fatfish_spikes::policy::clock::ManualClock;
+        use fatfish_spikes::clock::ManualClock;
         let dir = std::env::temp_dir().join(format!("fatfish-window-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::under(&dir).unwrap();
@@ -1847,7 +1847,7 @@ mod tests {
     /// lives in a temp dir; HOME is never read.
     #[test]
     fn context_with_gap_matches_golden() {
-        use fatfish_spikes::policy::clock::ManualClock;
+        use fatfish_spikes::clock::ManualClock;
         let at = |rfc: &str| {
             let t = OffsetDateTime::parse(rfc, &time::format_description::well_known::Rfc3339);
             u64::try_from(t.unwrap().unix_timestamp_nanos()).unwrap()

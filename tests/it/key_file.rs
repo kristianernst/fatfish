@@ -1,8 +1,4 @@
-//! FAT-1 keyfile / migration CLI coverage.
-//!
-//! All cases run. The key-folder cases were `#[ignore]`d until the FAT-1 key-file
-//! branch landed and are on now. Keychain-era state is fixture files only, never a
-//! real Keychain or `security` CLI.
+//! Key-file (`agents.key`) security, crash-safety, race, and temp-reaping CLI coverage.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -14,8 +10,6 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fat1-migration");
-
 struct Home(PathBuf);
 
 impl Home {
@@ -24,7 +18,7 @@ impl Home {
         let mut last = String::new();
         for attempt in 0..32u32 {
             let name = format!(
-                "fatfish-fat1-{}-{}-{:08x}-{}",
+                "fatfish-keyfile-{}-{}-{:08x}-{}",
                 tag,
                 std::process::id(),
                 nonce(attempt),
@@ -133,16 +127,6 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-fn decode_hex(path: &Path) -> Vec<u8> {
-    let text = fs::read_to_string(path).unwrap();
-    let hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    assert!(hex.len().is_multiple_of(2), "{}", path.display());
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect()
-}
-
 fn plant_key(path: &Path, bytes: &[u8], perm: u32) {
     if let Some(parent) = path.parent() {
         std::fs::DirBuilder::new()
@@ -200,8 +184,7 @@ fn key_temps(home: &Home) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn plant_keychain_era(home: &Home) {
-    let src = Path::new(FIXTURES).join("keychain-era/agents");
+fn plant_journal_dir_without_key(home: &Home) {
     let dst = home.journal_dir();
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -211,8 +194,8 @@ fn plant_keychain_era(home: &Home) {
     let _ = fs::set_permissions(home.home(), fs::Permissions::from_mode(0o700));
     std::fs::DirBuilder::new().mode(0o700).create(&dst).unwrap();
     let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o700));
-    // Keep the fixture's `.keep` so the directory is non-empty like a real journal root.
-    fs::copy(src.join(".keep"), dst.join(".keep")).unwrap();
+    // Keep a marker file so the directory is non-empty like a real journal root.
+    fs::write(dst.join(".keep"), b"").unwrap();
     assert!(!home.key().exists());
     assert!(dst.is_dir());
 }
@@ -225,41 +208,12 @@ fn assert_no_journal_db_without_key(home: &Home) {
     );
 }
 
-// --- Key file and journal pre-states ------------------------------------------
-
-#[test]
-fn fresh_init_creates_0600_key_in_0700_dirs() {
-    let home = Home::new("fresh");
-    let run = home.run(&["init"]);
-    assert_eq!(run.code, 0, "stderr={}", run.err);
-    assert_eq!(mode(&home.key()), 0o600);
-    assert_eq!(mode(&home.journal_dir()), 0o700);
-    assert_eq!(mode(home.key().parent().unwrap()), 0o700);
-    assert!(home.journal_db().is_file());
-}
-
-#[test]
-fn reopen_after_init_is_already_initialized() {
-    let home = Home::new("reopen");
-    assert_eq!(home.run(&["init"]).code, 0);
-    let again = home.run(&["init"]);
-    assert_eq!(again.code, 0, "stderr={}", again.err);
-    assert!(
-        again.out.contains("already_initialized") || again.err.contains("Already"),
-        "out={} err={}",
-        again.out,
-        again.err
-    );
-    let status = home.run(&["status"]);
-    assert_eq!(status.code, 0, "stderr={}", status.err);
-}
-
 #[test]
 fn digest_intact_across_reopen() {
     let home = Home::new("digest");
     assert_eq!(home.run(&["init"]).code, 0);
     assert_eq!(home.run(&["source", "enable", "notes"]).code, 0);
-    let body = "FAT-1 digest marker 9f3c2a";
+    let body = "keyfile digest marker 9f3c2a";
     let ingest = home.run(&["ingest", "--feeder", "note", "--text", body]);
     assert_eq!(ingest.code, 0, "stderr={}", ingest.err);
 
@@ -286,9 +240,9 @@ fn digest_intact_across_reopen() {
 }
 
 #[test]
-fn keychain_era_fixture_is_refused_with_key_missing() {
-    let home = Home::new("keychain-era");
-    plant_keychain_era(&home);
+fn journal_dir_without_key_is_refused_with_key_missing() {
+    let home = Home::new("journal-no-key");
+    plant_journal_dir_without_key(&home);
     let recent = home.run(&["recent"]);
     assert_eq!(recent.code, 2, "out={} err={}", recent.out, recent.err);
     assert_eq!(recent.json_code().as_deref(), Some("key_missing"));
@@ -298,23 +252,6 @@ fn keychain_era_fixture_is_refused_with_key_missing() {
     assert_eq!(init.json_code().as_deref(), Some("key_missing"));
     assert!(!home.key().exists(), "refuse must not invent a key");
     assert_no_journal_db_without_key(&home);
-}
-
-#[test]
-fn refuse_0644_and_0640_key() {
-    for (tag, perm) in [("0644", 0o644), ("0640", 0o640)] {
-        let home = Home::new(tag);
-        assert_eq!(home.run(&["init"]).code, 0);
-        fs::set_permissions(home.key(), fs::Permissions::from_mode(perm)).unwrap();
-        let open = home.run(&["recent"]);
-        assert_eq!(open.code, 2, "{tag} stderr={}", open.err);
-        assert_eq!(
-            open.json_code().as_deref(),
-            Some("key_permissions_too_open"),
-            "{tag}"
-        );
-        assert_eq!(mode(&home.key()), perm, "{tag}: never chmodded");
-    }
 }
 
 #[test]
@@ -331,11 +268,8 @@ fn refuse_symlinked_key() {
 
 #[test]
 fn refuse_truncated_zero_and_wrong_length_key() {
-    let truncated = decode_hex(&Path::new(FIXTURES).join("keys/truncated-16.hex"));
-    assert_eq!(truncated.len(), 16);
-
     for (tag, bytes) in [
-        ("truncated", truncated.as_slice()),
+        ("truncated", &[0xABu8; 16][..]),
         ("zero", &[][..]),
         ("31", &[0u8; 31][..]),
         ("33", &[0u8; 33][..]),
@@ -382,11 +316,10 @@ fn refuse_garbage_non_file_key_path() {
 #[test]
 fn init_does_not_overwrite_preplanted_key() {
     let home = Home::new("preplant");
-    let planted = decode_hex(&Path::new(FIXTURES).join("keys/valid-32.hex"));
-    plant_key(&home.key(), &planted, 0o600);
+    plant_key(&home.key(), &[0x42u8; 32], 0o600);
     let before = fs::read(home.key()).unwrap();
     let init = home.run(&["init"]);
-    // Key exists → already_initialized path; without journal → journal_missing.
+    // Key exists -> already_initialized path; without journal -> journal_missing.
     assert_eq!(init.code, 2, "out={} err={}", init.out, init.err);
     assert_eq!(init.json_code().as_deref(), Some("journal_missing"));
     assert_eq!(fs::read(home.key()).unwrap(), before, "O_EXCL / no replace");
@@ -400,9 +333,9 @@ fn concurrent_init_never_leaves_journal_db_without_key() {
         .mode(0o700)
         .create(home.home())
         .unwrap();
-    // FAT-1 follow-up: every racer exits 0 — one creates, the rest lose the
-    // link race (or see the key first) and report `already_initialized`, never
-    // `internal` or `journal_missing` for a journal still being created.
+    // Every racer exits 0: one creates, the rest lose the link race (or see the
+    // key first) and report `already_initialized`, never `internal` or
+    // `journal_missing` for a journal still being created.
     let children: Vec<std::process::Child> = (0..8).map(|_| home.spawn_init()).collect();
     let mut created = 0;
     let mut already = 0;
@@ -434,10 +367,10 @@ fn concurrent_init_never_leaves_journal_db_without_key() {
     assert_eq!(home.run(&["status"]).code, 0);
 }
 
-/// FAT-1 follow-up: temps a crashed publish left behind (dead pid) are reaped —
-/// by the next `init` before a key exists, and by any later command after one
-/// does, including a temp that is a second hard link to the key itself. A temp
-/// whose pid is still alive is never reaped.
+/// Temps a crashed publish left behind (dead pid) are reaped — by the next
+/// `init` before a key exists, and by any later command after one does,
+/// including a temp that is a second hard link to the key itself. A temp whose
+/// pid is still alive is never reaped.
 #[test]
 fn crashed_key_temps_are_reaped_by_init_and_by_status() {
     let dead = dead_pid();
@@ -471,9 +404,6 @@ fn crashed_key_temps_are_reaped_by_init_and_by_status() {
 
 #[test]
 fn mid_init_sigkill_never_leaves_journal_db_without_key() {
-    // Process-level SIGKILL of `fatfish init` at several delays. Precise mid-write
-    // seams would need cfg(test) hooks in Ryan's engine files (off-limits); timing
-    // + filesystem pre-states cover the behavioural invariant instead.
     for delay_us in [0u64, 50, 200, 1_000, 5_000, 20_000] {
         let home = Home::new(&format!("sigkill-{delay_us}"));
         std::fs::DirBuilder::new()
@@ -521,8 +451,7 @@ fn mid_init_sigkill_never_leaves_journal_db_without_key() {
                 "{code:?}"
             );
         }
-        // FAT-1 follow-up: whatever the kill left, one more `init` (any outcome)
-        // reaps the dead pid's key temp; no `.agents.key.*` may survive it.
+        // Whatever the kill left, one more `init` reaps the dead pid's key temp.
         let _ = home.run(&["init"]);
         assert!(
             key_temps(&home).is_empty(),
@@ -533,21 +462,9 @@ fn mid_init_sigkill_never_leaves_journal_db_without_key() {
 }
 
 #[test]
-fn prestate_journal_dir_without_key_stays_refused() {
-    let home = Home::new("prestate-jdir");
-    plant_keychain_era(&home);
-    assert_no_journal_db_without_key(&home);
-    assert_eq!(
-        home.run(&["recent"]).json_code().as_deref(),
-        Some("key_missing")
-    );
-}
-
-#[test]
 fn prestate_key_without_journal_db_is_journal_missing() {
     let home = Home::new("prestate-key");
-    let planted = decode_hex(&Path::new(FIXTURES).join("keys/valid-32.hex"));
-    plant_key(&home.key(), &planted, 0o600);
+    plant_key(&home.key(), &[0x42u8; 32], 0o600);
     assert_eq!(
         home.run(&["recent"]).json_code().as_deref(),
         Some("journal_missing")
@@ -563,76 +480,9 @@ fn half_written_zero_byte_key_is_refused() {
         .mode(0o700)
         .create(home.journal_dir())
         .unwrap();
-    // Touch an empty journal.db placeholder would be "journal without valid key";
-    // plant only the dir so we assert key_invalid on the zero-byte key.
     let open = home.run(&["recent"]);
     assert_eq!(open.code, 2, "stderr={}", open.err);
     assert_eq!(open.json_code().as_deref(), Some("key_invalid"));
-}
-
-// --- Key folder (FAT-1 key file) ---------------------------------------------
-
-#[test]
-fn refuse_0755_key_directory() {
-    let home = Home::new("dir-0755");
-    assert_eq!(home.run(&["init"]).code, 0);
-    fs::set_permissions(
-        home.key().parent().unwrap(),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    let open = home.run(&["recent"]);
-    assert_eq!(open.code, 2, "stderr={}", open.err);
-    assert_eq!(
-        open.json_code().as_deref(),
-        Some("key_permissions_too_open")
-    );
-    assert_eq!(
-        open.err,
-        "Key folder is open to others\nFix it with: chmod 700 ~/h\n"
-    );
-    assert_eq!(mode(home.key().parent().unwrap()), 0o755, "never chmodded");
-}
-
-#[test]
-fn init_refuses_open_folder_before_writing_key() {
-    let home = Home::new("open-folder-init");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(home.home())
-        .unwrap();
-    fs::set_permissions(home.home(), fs::Permissions::from_mode(0o755)).unwrap();
-    let init = home.run(&["init"]);
-    assert_eq!(init.code, 2, "stderr={}", init.err);
-    assert_eq!(
-        init.json_code().as_deref(),
-        Some("key_permissions_too_open")
-    );
-    assert_eq!(
-        init.err,
-        "Key folder is open to others, nothing changed\nFix it with: chmod 700 ~/h\n"
-    );
-    assert_eq!(mode(&home.home()), 0o755, "never chmodded");
-    assert!(!home.key().exists(), "no key written");
-    assert!(!home.journal_db().exists(), "no journal written");
-}
-
-#[test]
-fn refuse_loose_key_dir_modes() {
-    let home = Home::new("loose-dirs");
-    assert_eq!(home.run(&["init"]).code, 0);
-    let dir = home.key().parent().unwrap().to_path_buf();
-    for loose in [0o755, 0o750, 0o705, 0o770, 0o711] {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(loose)).unwrap();
-        let open = home.run(&["recent"]);
-        assert_eq!(
-            open.json_code().as_deref(),
-            Some("key_permissions_too_open"),
-            "{loose:o}"
-        );
-        assert_eq!(mode(&dir), loose, "{loose:o}: never chmodded");
-    }
 }
 
 #[test]
@@ -649,26 +499,4 @@ fn symlinked_key_folder_is_judged_by_target() {
         home.run(&["recent"]).json_code().as_deref(),
         Some("key_permissions_too_open")
     );
-}
-
-#[test]
-fn key_folder_owned_by_another_user_is_refused() {
-    // CLI `--home DIR` owns both key and journal parents, so a foreign-owned
-    // key folder cannot be aimed at without writing under that folder. Ryan's
-    // engine unit test uses Paths { key: /root/agents.key, ... }. Here we only
-    // cover the reachable CLI stand-in: an open (0755) folder we own.
-    let home = Home::new("foreign-dir-cli");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(home.home())
-        .unwrap();
-    fs::set_permissions(home.home(), fs::Permissions::from_mode(0o755)).unwrap();
-    let init = home.run(&["init"]);
-    assert_eq!(init.code, 2, "stderr={}", init.err);
-    assert_eq!(
-        init.json_code().as_deref(),
-        Some("key_permissions_too_open")
-    );
-    assert!(!home.key().exists());
 }

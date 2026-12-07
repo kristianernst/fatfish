@@ -40,7 +40,6 @@ impl Journal {
                     "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
                     &[],
                 )? != Cell::Integer(0),
-            paused: self.paused,
             upgrade_marker_stuck: upgrading(&self.directory),
         };
         let rows = self.db.query(payloads_sql, &params)?;

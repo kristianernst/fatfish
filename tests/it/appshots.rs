@@ -21,8 +21,8 @@ use fatfish_spikes::appshot::{
     AppshotInput, DedupConfig, ImageInput, REDACT_RGBA, Rect, RgbaFrame, TiledDhash, WebpError,
     encode_base64, evaluate_dedup, prepare_appshot, prepare_appshot_with_ocr, validate_webp,
 };
+use fatfish_spikes::clock::ManualClock;
 use fatfish_spikes::engine::{AppshotStore, Brief, Engine, Paths, Query, Reader, Reads};
-use fatfish_spikes::policy::clock::ManualClock;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -967,7 +967,7 @@ fn carbon_review_security_and_edge_regressions() {
         prepare_appshot,
     };
     use fatfish_spikes::engine::{AppshotStore, Ask, Engine, Paths, Reader, looks_secret};
-    use fatfish_spikes::policy::ids::Feeder;
+    use fatfish_spikes::ids::Feeder;
     use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
     use std::time::Duration;

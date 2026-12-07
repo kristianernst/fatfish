@@ -9,8 +9,8 @@ use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fatfish_spikes::clock::MonotonicClock;
 use fatfish_spikes::engine::{Engine, Paths};
-use fatfish_spikes::policy::clock::MonotonicClock;
 
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

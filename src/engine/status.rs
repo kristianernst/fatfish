@@ -6,10 +6,9 @@ use std::path::PathBuf;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::consent::{Book, Consent};
-use super::{Error, agents, second, source, wall_utc};
-use crate::journal::Journal;
-use crate::policy::ids::Feeder;
-use crate::runtime::sink::Sink;
+use super::{Error, agents, second, source};
+use crate::ids::Feeder;
+use crate::journal::{Journal, wall_utc};
 
 /// A source is live while its last event is this recent; idle after.
 const LIVE: Duration = Duration::hours(24);

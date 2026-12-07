@@ -1020,60 +1020,15 @@ fn forget_dry_run_deletes_nothing() {
 /// exists, and the real forget reports the gaps it deleted (George's #147 parity).
 #[test]
 fn forget_dry_run_counts_coverage_gaps() {
-    use fatfish_spikes::engine::{Ask, Engine, Forgot, Ingested, Paths, Selector, Status};
-    use fatfish_spikes::policy::clock::MonotonicClock;
-    use fatfish_spikes::policy::identity::SourceIdentity;
-    use fatfish_spikes::policy::ids::{Feeder, SourceId};
-    use fatfish_spikes::runtime::CaptureOutcome;
-    use fatfish_spikes::runtime::adapter::Candidate;
-    use fatfish_spikes::runtime::sink::Item;
-    use std::rc::Rc;
-    use std::time::Duration;
-
     let home = Home::new("gaps-dry");
     assert_eq!(home.run(&["init"], "", false).code, 0);
-    let paths = Paths::under(&home.0.join("h")).unwrap();
-    let clock = Rc::new(MonotonicClock::default());
-    let mut engine = Engine::open(&paths, clock.clone(), Duration::ZERO).unwrap();
-    engine.set_source(Feeder::Note, Ask::Enable).unwrap();
-    let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
-    let identity = SourceIdentity::Agent {
-        feeder: Feeder::Git,
-    };
-    let source = SourceId::parse("fa7f1500-0000-4000-8000-000000000001").unwrap();
-    let outcome = engine
-        .runtime
-        .capture_authorized_as(&source, &identity, Some(id), || {
-            let item = Item::new(Some("abc"), None).unwrap();
-            Ok(Candidate::agent_text(identity.clone(), "inflight", item))
-        });
-    assert!(matches!(outcome, CaptureOutcome::Accepted(_)));
-    // Cancelling the in-flight capture leaves a coverage gap; the next store writes it.
-    assert_eq!(
-        engine.forget(&Selector::Feeder(Feeder::Git)).unwrap(),
-        Forgot {
-            items: 0,
-            gaps: 0,
-            copy_deleted: false
-        }
+    assert_eq!(home.run(&["source", "enable", "git"], "", false).code, 0);
+    let gap = home.run(
+        &["ingest"],
+        "{\"v\":1,\"feeder\":\"git\",\"gap\":true}\n",
+        false,
     );
-    let line =
-        match fatfish_spikes::engine::Line::parse(br#"{"v":1,"feeder":"note","text":"kept"}"#)
-            .unwrap()
-        {
-            Ingested::Item(line) => line,
-            Ingested::Gap(_) => panic!("gap line"),
-        };
-    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
-    assert_eq!(
-        engine.forget(&Selector::Feeder(Feeder::Note)).unwrap(),
-        Forgot {
-            items: 1,
-            gaps: 0,
-            copy_deleted: false
-        }
-    );
-    drop(engine);
+    assert_eq!(gap.code, 0, "{gap:?}");
 
     let dry = home.run(&["forget", "--all", "--dry-run"], "", false);
     assert_eq!(dry.code, 0);
@@ -1115,8 +1070,8 @@ fn forget_dry_run_counts_coverage_gaps() {
 /// A store and its WAL, not its index, copied while a writer holds them, as a writer killed
 /// after its index was removed leaves them.
 fn wal_without_index(name: &str) -> Home {
+    use fatfish_spikes::clock::MonotonicClock;
     use fatfish_spikes::engine::{Engine, Paths};
-    use fatfish_spikes::policy::clock::MonotonicClock;
     use std::os::unix::fs::DirBuilderExt;
     let live = Home::new(&format!("{name}-live"));
     assert_eq!(live.run(&["init"], "", false).code, 0);
@@ -1126,7 +1081,7 @@ fn wal_without_index(name: &str) -> Home {
         Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
     engine
         .set_source(
-            fatfish_spikes::policy::ids::Feeder::Note,
+            fatfish_spikes::ids::Feeder::Note,
             fatfish_spikes::engine::Ask::Enable,
         )
         .unwrap();
@@ -2003,8 +1958,8 @@ fn files(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 /// last writer closed cleanly or left its WAL and index behind.
 #[test]
 fn reads_change_nothing_when_nothing_is_due() {
+    use fatfish_spikes::clock::MonotonicClock;
     use fatfish_spikes::engine::{Engine, Paths};
-    use fatfish_spikes::policy::clock::MonotonicClock;
     use std::os::unix::fs::DirBuilderExt;
     let closed = Home::new("reads-closed");
     assert_eq!(closed.run(&["init"], "", false).code, 0);
@@ -2016,7 +1971,7 @@ fn reads_change_nothing_when_nothing_is_due() {
         Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap_or_else(|e| panic!("{e:?}"));
     engine
         .set_source(
-            fatfish_spikes::policy::ids::Feeder::Git,
+            fatfish_spikes::ids::Feeder::Git,
             fatfish_spikes::engine::Ask::Enable,
         )
         .unwrap();
@@ -2185,8 +2140,8 @@ fn forget_dry_run_and_forget_agree_on_identical_journals() {
 /// that writer deletes it (a forget that matched), deleted nothing itself and says only that.
 #[test]
 fn a_copy_another_writer_deleted_is_not_claimed() {
+    use fatfish_spikes::clock::MonotonicClock;
     use fatfish_spikes::engine::{Engine, Paths, Selector};
-    use fatfish_spikes::policy::clock::MonotonicClock;
     use std::time::Duration;
     let home = Home::new("copy-race");
     assert_eq!(home.run(&["init"], "", false).code, 0);
@@ -3707,8 +3662,8 @@ fn recent_moments_human_and_json_contract() {
 /// both on a checkpointed journal and on one with a live WAL + `-shm`.
 #[test]
 fn sixteen_concurrent_readers_never_busy() {
+    use fatfish_spikes::clock::MonotonicClock;
     use fatfish_spikes::engine::{Engine, Paths};
-    use fatfish_spikes::policy::clock::MonotonicClock;
     use std::os::unix::fs::DirBuilderExt;
 
     let closed = Home::new("concurrent-closed");

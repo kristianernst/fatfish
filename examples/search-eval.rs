@@ -19,13 +19,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fatfish_spikes::clock::{ManualClock, WallClock};
 use fatfish_spikes::engine::{Ask, Engine, Paths, Query, Reads, Status};
+use fatfish_spikes::ids::Feeder;
 use fatfish_spikes::journal::{
     self, Encoder, MODEL_ID, QuantizedVec, attach_installed_model, extreme_value_z_top,
     relative_z_cut,
 };
-use fatfish_spikes::policy::clock::{ManualClock, WallClock};
-use fatfish_spikes::policy::ids::Feeder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

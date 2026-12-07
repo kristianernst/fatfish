@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::policy::ids::Feeder;
+use crate::ids::Feeder;
 
 /// RRF score prior applied to committed `onboard:<slug>` Task Briefs during `fatfish context`.
 pub const ONBOARD_BRIEF_RRF_PRIOR: f64 = 0.04;

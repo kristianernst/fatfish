@@ -1,6 +1,5 @@
 use super::*;
-use crate::policy::clock::ManualClock;
-use crate::runtime::sink::Item;
+use crate::clock::ManualClock;
 use crate::storage::host::{TempDir, random_uuid};
 use crate::storage::{Cell, VerifiedCipher};
 use std::cell::RefCell;
@@ -168,23 +167,32 @@ fn init_creates_once_then_only_opens() {
 fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
     let home = Home::new();
     let mut engine = home.init();
-    let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
-    let identity = SourceIdentity::Agent {
-        feeder: Feeder::Git,
-    };
-    let first = || {
-        let item = Item::new(Some("abc"), None).unwrap();
-        Ok(Candidate::agent_text(identity.clone(), "firstcopy", item))
-    };
-    let source = source(Feeder::Git);
-    let outcome = engine
-        .runtime
-        .capture_authorized_as(&source, &identity, Some(id.clone()), first);
-    assert!(matches!(outcome, CaptureOutcome::Accepted(ref a) if *a == id));
+    let id = engine.journal.ref_submission_id(Feeder::Git, "abc");
+    let item = Item::new(Some("abc"), None).unwrap();
+    let now = engine.journal.wall_now_ns();
+    let submission = engine
+        .journal
+        .agent_text_submission(
+            &agents(),
+            &source(Feeder::Git),
+            Feeder::Git,
+            id.clone(),
+            "firstcopy",
+            &item,
+            now,
+            now + 1,
+            1,
+            2,
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.journal.accept(submission, &allow),
+        Acceptance::Accepted(ref a) if *a == id
+    ));
     let line = item_line(br#"{"v":1,"feeder":"git","text":"second","ref":"abc"}"#);
     assert_eq!(engine.store(&line).unwrap(), Status::Dup(None));
-    let done = engine.runtime.complete_accepted(&id);
-    assert!(matches!(done, CaptureOutcome::Submitted(_)));
+    let done = engine.journal.commit_accepted(&id, &allow);
+    assert!(matches!(done, Some(Outcome::Committed { .. })));
     assert!(matches!(engine.store(&line).unwrap(), Status::Dup(Some(_))));
     let hits = engine.recent(&Query::default()).unwrap();
     assert_eq!(
@@ -204,7 +212,7 @@ fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
         engine.ingest(note("beforeline").as_bytes()).unwrap()[..],
         [Status::Ok(_)]
     ));
-    engine.runtime.sink_mut().inject_storage_fault("index");
+    engine.journal.inject_storage_fault("index");
     let _ = take_ingest_diag();
     let batch = [note("beforeline"), note("faultline"), note("afterline")].join("\n");
     let statuses = engine.ingest(batch.as_bytes()).unwrap();
@@ -235,7 +243,7 @@ fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
         .map(|h| h.snippet)
         .collect();
     assert_eq!(snippets, ["afterline", "beforeline", "beforeline"]);
-    assert_eq!(engine.runtime.sink().page_hits("faultline"), 0);
+    assert_eq!(engine.journal.page_hits("faultline"), 0);
     drop(engine);
     let engine = home.open().unwrap();
     let snippets: Vec<_> = engine
@@ -245,7 +253,7 @@ fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
         .map(|h| h.snippet)
         .collect();
     assert_eq!(snippets, ["afterline", "beforeline", "beforeline"]);
-    assert_eq!(engine.runtime.sink().page_hits("faultline"), 0);
+    assert_eq!(engine.journal.page_hits("faultline"), 0);
 }
 
 /// BRA-251 P2: an admit (consent-read) fault mid-batch is a per-line
@@ -257,7 +265,7 @@ fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
     let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
     // Line 1: outer admit + store's inner admit = 2 consent reads. Fail on the 3rd
     // (line 2's outer admit), after the batch is already open.
-    engine.runtime.sink().inject_consent_read_fault_on(3);
+    engine.journal.inject_consent_read_fault_on(3);
     let _ = take_ingest_diag();
     let batch = [note("keep_a"), note("drop_b"), note("keep_c")].join("\n");
     let statuses = engine.ingest(batch.as_bytes()).unwrap();
@@ -292,7 +300,7 @@ fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
         .map(|h| h.snippet)
         .collect();
     assert_eq!(snippets, ["keep_c", "keep_a"]);
-    assert_eq!(engine.runtime.sink().page_hits("drop_b"), 0);
+    assert_eq!(engine.journal.page_hits("drop_b"), 0);
     drop(engine);
     let engine = home.open().unwrap();
     let snippets: Vec<_> = engine
@@ -302,7 +310,7 @@ fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
         .map(|h| h.snippet)
         .collect();
     assert_eq!(snippets, ["keep_c", "keep_a"]);
-    assert_eq!(engine.runtime.sink().page_hits("drop_b"), 0);
+    assert_eq!(engine.journal.page_hits("drop_b"), 0);
 }
 
 /// BRA-221 + BRA-251: a line that fails to store mid-batch rolls back alone; the lines
@@ -318,7 +326,7 @@ fn a_line_that_fails_to_store_rolls_back_alone() {
     ));
     // Fires at the first new text payload's FTS write: line 1 reuses its stored payload, so
     // it stores, and line 2 fails with its payload and FTS rows already written.
-    engine.runtime.sink_mut().inject_storage_fault("index");
+    engine.journal.inject_storage_fault("index");
     let batch = [note("batchalpha"), note("batchbeta"), note("batchgamma")].join("\n");
     let statuses = engine.ingest(batch.as_bytes()).unwrap();
     assert!(
@@ -343,16 +351,16 @@ fn a_line_that_fails_to_store_rolls_back_alone() {
         snippets(&engine),
         ["batchgamma", "batchalpha", "batchalpha"]
     );
-    assert_eq!(engine.runtime.sink().page_hits("batchbeta"), 0);
+    assert_eq!(engine.journal.page_hits("batchbeta"), 0);
     drop(engine);
     let engine = home.open().unwrap();
     assert_eq!(
         snippets(&engine),
         ["batchgamma", "batchalpha", "batchalpha"]
     );
-    assert_eq!(engine.runtime.sink().page_hits("batchbeta"), 0);
+    assert_eq!(engine.journal.page_hits("batchbeta"), 0);
     assert!(
-        engine.runtime.sink().page_hits("batchgamma") > 0,
+        engine.journal.page_hits("batchgamma") > 0,
         "the scan sees text"
     );
 }
@@ -365,10 +373,7 @@ fn no_line_is_acked_before_its_batch_commits() {
     let batch = br#"{"v":1,"feeder":"git","text":"batchone","ref":"a1"}
 {"v":1,"feeder":"note","text":"batchtwo"}
 "#;
-    engine
-        .runtime
-        .sink_mut()
-        .inject_storage_fault("batch_commit");
+    engine.journal.inject_storage_fault("batch_commit");
     assert_eq!(code(engine.ingest(batch)), "internal");
     assert!(engine.recent(&Query::default()).unwrap().is_empty());
     assert!(matches!(
@@ -387,21 +392,14 @@ fn a_batch_sqlite_rolled_back_stops_and_stores_nothing() {
 {"v":1,"feeder":"git","text":"rolledtwo","ref":"r2"}
 {"v":1,"feeder":"git","text":"rolledthree","ref":"r3"}
 "#;
-    engine
-        .runtime
-        .sink_mut()
-        .inject_sqlite_rollback("before_commit", 2);
+    engine.journal.inject_sqlite_rollback("before_commit", 2);
     let error = engine.ingest(batch).unwrap_err();
     assert_eq!((error.code, error.exit_code()), ("internal", 2));
-    assert_eq!(
-        engine.runtime.sink().write_failed_count(),
-        1,
-        "line 3 never ran"
-    );
+    assert_eq!(engine.journal.write_failed_count(), 1, "line 3 never ran");
     let nothing = |engine: &Engine| {
         assert!(engine.recent(&Query::default()).unwrap().is_empty());
         for marker in ["rolledone", "rolledtwo", "rolledthree"] {
-            assert_eq!(engine.runtime.sink().page_hits(marker), 0, "{marker}");
+            assert_eq!(engine.journal.page_hits(marker), 0, "{marker}");
         }
     };
     nothing(&engine);
@@ -412,7 +410,7 @@ fn a_batch_sqlite_rolled_back_stops_and_stores_nothing() {
         engine.ingest(batch).unwrap()[..],
         [Status::Ok(_), Status::Ok(_), Status::Ok(_)]
     ));
-    let records = engine.runtime.sink().timeline(&agents(), 10).unwrap();
+    let records = engine.journal.timeline(&agents(), 10).unwrap();
     let sequences: Vec<_> = records
         .iter()
         .map(|r| r.envelope["device_sequence"].as_str().unwrap())
@@ -424,27 +422,12 @@ fn a_batch_sqlite_rolled_back_stops_and_stores_nothing() {
 fn forget_all_counts_the_coverage_gaps_it_deletes() {
     let home = Home::new();
     let mut engine = home.init();
-    let id = engine.runtime.sink().ref_submission_id(Feeder::Git, "abc");
-    let identity = SourceIdentity::Agent {
-        feeder: Feeder::Git,
-    };
-    let capture = || {
-        let item = Item::new(Some("abc"), None).unwrap();
-        Ok(Candidate::agent_text(identity.clone(), "inflight", item))
-    };
-    let outcome = engine.runtime.capture_authorized_as(
-        &source(Feeder::Git),
-        &identity,
-        Some(id.clone()),
-        capture,
+    assert_eq!(
+        engine
+            .ingest(br#"{"v":1,"feeder":"git","gap":true}"#)
+            .unwrap(),
+        [Status::Gap]
     );
-    assert!(matches!(outcome, CaptureOutcome::Accepted(_)));
-    // Forgetting the feeder cancels the capture in flight, which leaves a coverage gap; the
-    // next line stored writes it.
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Git)), gone(0, 0));
-    let line = item_line(br#"{"v":1,"feeder":"note","text":"kept"}"#);
-    assert!(matches!(engine.store(&line).unwrap(), Status::Ok(_)));
-    assert_eq!(engine.forget(&Selector::Feeder(Feeder::Note)), gone(1, 0));
     drop(engine);
     // Only the gap is left: the dry run counts it and, once a copy exists, names the copy.
     let dry = || {
@@ -947,7 +930,7 @@ fn ingest_rejects_lines_by_code_and_stores_no_secret() {
             .iter()
             .all(|r| matches!(r, Status::Ok(_)))
     );
-    let journal = engine.runtime.sink();
+    let journal = &engine.journal;
     assert_eq!(journal.page_hits("secretcanaryq"), 0);
     assert!(journal.page_hits("storedcanaryq") > 0);
     let lines = "[1]\n".repeat(500);
@@ -1139,17 +1122,11 @@ fn the_engine_imports_nothing_personal_or_native() {
     for path in &files {
         assert!(path.is_file(), "missing {}", path.display());
         let source = fs::read_to_string(path).unwrap();
-        for banned in [
-            "crate::owner",
-            "owner_ui",
-            "runtime::ax",
-            "live_ax",
-            "native_text",
-            "enrolled_app",
-            "\"personal\"",
-        ] {
-            assert!(!source.contains(banned), "{} uses {banned}", path.display());
-        }
+        assert!(
+            !source.contains("\"personal\""),
+            "{} uses \"personal\"",
+            path.display()
+        );
     }
 }
 

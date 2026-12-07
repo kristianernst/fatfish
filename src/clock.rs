@@ -1,24 +1,9 @@
-//! Ticket expiry is measured on a monotonic clock, in the same clock domain the
-//! capture it authorizes is timed in. Wall time follows corrections and cannot
-//! bound a lease (§12.2).
+//! Wall and monotonic clocks for stamping, reading, and expiring observations.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub trait Clock {
-    fn monotonic_ns(&self) -> u64;
-}
-
-/// So the clock can be held by whoever owns the clock domain while the authority
-/// only reads it.
-impl<C: Clock + ?Sized> Clock for &C {
-    fn monotonic_ns(&self) -> u64 {
-        (**self).monotonic_ns()
-    }
-}
-
-/// A clock the caller advances. The real monotonic clock belongs to the capture
-/// runtime.
+/// A clock the caller advances; as a wall clock its value is Unix nanoseconds.
 #[derive(Debug)]
 pub struct ManualClock(AtomicU64);
 
@@ -30,10 +15,8 @@ impl ManualClock {
     pub fn advance(&self, ns: u64) {
         self.0.fetch_add(ns, Ordering::SeqCst);
     }
-}
 
-impl Clock for ManualClock {
-    fn monotonic_ns(&self) -> u64 {
+    pub fn monotonic_ns(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -62,15 +45,15 @@ impl WallClock for ManualClock {
 #[derive(Debug)]
 pub struct MonotonicClock(Instant);
 
-impl Default for MonotonicClock {
-    fn default() -> Self {
-        Self(Instant::now())
+impl MonotonicClock {
+    pub fn monotonic_ns(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 }
 
-impl Clock for MonotonicClock {
-    fn monotonic_ns(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self(Instant::now())
     }
 }
 

@@ -19,10 +19,9 @@ use super::{
     COLD_MAX_LONG_EDGE, contains_secret_anywhere, decode_png_rgba, downscale_rgba_max_edge,
     encode_stripped_png, validate_slug,
 };
-use crate::engine::{Engine, Line, Status};
+use crate::engine::{Engine, Line, Reads, Status};
+use crate::ids::Feeder;
 use crate::journal::Journal;
-use crate::policy::ids::Feeder;
-use crate::runtime::sink::Sink;
 use crate::storage::host::random_uuid;
 use crate::storage::{Cell, Connection, Param};
 
@@ -747,7 +746,7 @@ pub fn commit_to_journal(
         }
     }
 
-    let journal_now_ns = engine.runtime.sink().wall_now_ns();
+    let journal_now_ns = engine.journal().wall_now_ns();
     let now_ms = opts.now_ms.unwrap_or((journal_now_ns / 1_000_000) as i64);
     let now_rfc3339 = match opts.now_ms {
         Some(ms) => crate::journal::format_utc_ms(ms),
@@ -758,13 +757,12 @@ pub fn commit_to_journal(
     // Ensure tables BEFORE opening the batch transaction (so SQLite schema cache is ready),
     // OR inside the transaction: `CREATE TABLE IF NOT EXISTS` is transactional in SQLite.
     engine
-        .runtime
-        .sink_mut()
+        .journal_mut()
         .begin_batch(est_bytes)
         .map_err(|e| format!("batch_begin_failed:{e}"))?;
 
     let commit_body = (|| -> Result<(String, usize, usize, usize), String> {
-        ensure_onboard_tables(engine.runtime.sink().db())?;
+        ensure_onboard_tables(engine.journal().db())?;
 
         // 1. Write Task Brief observation (`Feeder::Note`, `ref = "onboard:<slug>"`).
         let brief_ref = format!("onboard:{}", meta.slug);
@@ -786,7 +784,7 @@ pub fn commit_to_journal(
 
         // 2. Upsert `sessions` row (UNIQUE(workspace_id, slug) prevents silent duplicate overwrite).
         {
-            let db = engine.runtime.sink().db();
+            let db = engine.journal().db();
             db.execute(
                 "INSERT INTO sessions(session_id,workspace_id,slug,status,mode,brief_item_id,created_at,updated_at,committed_at) \
                  VALUES(?1,'agents',?2,'committed',?3,?4,?5,?6,?6)",
@@ -830,7 +828,7 @@ pub fn commit_to_journal(
                 Status::Rejected(r) => return Err(r.code.to_owned()),
                 _ => return Err("scene_store_failed".into()),
             };
-            engine.runtime.sink().db().execute(
+            engine.journal().db().execute(
                 "INSERT INTO session_links(session_id,item_id,anchor,relation,caption,created_at) \
                  VALUES(?1,?2,NULL,'evidence',?3,?4)",
                 &[
@@ -862,7 +860,7 @@ pub fn commit_to_journal(
                 Status::Rejected(r) => return Err(r.code.to_owned()),
                 _ => return Err("frame_store_failed".into()),
             };
-            let db = engine.runtime.sink().db();
+            let db = engine.journal().db();
             db.execute(
                 "INSERT INTO session_links(session_id,item_id,anchor,relation,caption,created_at) \
                  VALUES(?1,?2,NULL,?3,?4,?5)",
@@ -899,7 +897,7 @@ pub fn commit_to_journal(
         // 5. Write anchor links (`repo:`, `file:`, `app:`, `host:`).
         let mut anchors_linked = 0usize;
         for anchor in &anchors {
-            engine.runtime.sink().db().execute(
+            engine.journal().db().execute(
                 "INSERT INTO session_links(session_id,item_id,anchor,relation,caption,created_at) \
                  VALUES(?1,NULL,?2,'anchor',?2,?3)",
                 &[
@@ -922,15 +920,14 @@ pub fn commit_to_journal(
     let (brief_item_id, scenes_committed, frames_committed, anchors_linked) = match commit_body {
         Ok(res) => {
             engine
-                .runtime
-                .sink_mut()
+                .journal_mut()
                 .commit_batch()
                 .map_err(|e| format!("batch_commit_failed:{e}"))?;
             res
         }
         Err(e) => {
             // Roll back cleanly; journal.db remains untouched.
-            engine.runtime.sink_mut().abort_batch();
+            engine.journal_mut().abort_batch();
             return Err(e);
         }
     };
@@ -1022,7 +1019,7 @@ pub fn show_committed_session(
     let brief_item_id = cell_opt_str(&row[4])?;
     let committed_at = cell_opt_str(&row[5])?;
 
-    let ws = crate::policy::ids::WorkspaceId::parse("agents").expect("agents workspace");
+    let ws = crate::ids::WorkspaceId::parse("agents").expect("agents workspace");
     let brief_markdown = match &brief_item_id {
         Some(id) => journal
             .item(&ws, id)?

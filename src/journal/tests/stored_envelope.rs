@@ -8,9 +8,9 @@ const EXPIRY: &str = "2099-01-01T00:00:00.000000000Z";
 
 fn example(name: &str) -> Value {
     serde_json::from_str(match name {
-        "text" => include_str!("../../../examples/m12/observation-text.json"),
-        "paired" => include_str!("../../../examples/m12/observation-paired.json"),
-        _ => include_str!("../../../examples/m12/observation-image.json"),
+        "text" => include_str!("../../../tests/fixtures/journal/observation-text.json"),
+        "paired" => include_str!("../../../tests/fixtures/journal/observation-paired.json"),
+        _ => include_str!("../../../tests/fixtures/journal/observation-image.json"),
     })
     .unwrap()
 }

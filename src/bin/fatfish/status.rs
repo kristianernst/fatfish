@@ -2,7 +2,7 @@
 //! JSON line when piped or with `--json`.
 
 use fatfish_spikes::engine::{Continuity, Gap, Health, Source, State, upgrade_line};
-use fatfish_spikes::policy::ids::Feeder;
+use fatfish_spikes::ids::Feeder;
 use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};

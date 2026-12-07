@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+use fatfish_spikes::clock::MonotonicClock;
 use fatfish_spikes::engine::{Engine, Status, looks_secret};
-use fatfish_spikes::policy::clock::MonotonicClock;
-use fatfish_spikes::policy::ids::Feeder;
+use fatfish_spikes::ids::Feeder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::{

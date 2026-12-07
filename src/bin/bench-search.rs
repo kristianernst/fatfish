@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use fatfish_spikes::clock::{MonotonicClock, WallClock};
 use fatfish_spikes::engine::{Ask, Brief, Engine, Paths, Query, Reads, Status};
-use fatfish_spikes::policy::clock::{MonotonicClock, WallClock};
-use fatfish_spikes::policy::ids::Feeder;
+use fatfish_spikes::ids::Feeder;
 
 const NOTES: u32 = 20_000;
 const SEED: u64 = 276;

@@ -1,14 +1,10 @@
 use super::*;
-use crate::policy::epoch::{Epochs, PolicyEpoch, SessionEpoch, SourceEpoch};
-use crate::policy::identity::{EditorResource, Origin};
-use crate::policy::ids::{
-    BootId, DeviceId, Feeder, GrantId, RetentionClass, SourceId, SubmissionId, WorkspaceId,
-};
-use crate::runtime::adapter::approved_text;
-use crate::runtime::sink::{Item, SYNTHETIC_BOOT, SYNTHETIC_DEVICE};
 
 fn persisted() -> Value {
-    serde_json::from_str(include_str!("../../examples/m12/observation-text.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../../tests/fixtures/journal/observation-text.json"
+    ))
+    .unwrap()
 }
 
 fn submitted(mut value: Value) -> Value {
@@ -28,40 +24,10 @@ fn submitted(mut value: Value) -> Value {
 }
 
 fn paired() -> Value {
-    serde_json::from_str(include_str!("../../examples/m12/observation-paired.json")).unwrap()
-}
-
-fn runtime_submission() -> Submission {
-    Submission {
-        id: SubmissionId::parse("00000000-0000-4000-8000-00000000000b").unwrap(),
-        workspace: WorkspaceId::parse("personal").unwrap(),
-        source: SourceId::parse("00000000-0000-4000-8000-000000000005").unwrap(),
-        identity: SourceIdentity::Native {
-            bundle_id: "dev.fatfish.fixture".into(),
-            process_instance_id: "fixture-process-01".into(),
-            window_token: "fixture-window-01".into(),
-        },
-        epochs: Epochs {
-            policy: PolicyEpoch::ZERO,
-            source: SourceEpoch::ZERO,
-            session: SessionEpoch::ZERO,
-        },
-        grants: vec![GrantId::parse("example-native-text").unwrap()],
-        retention: RetentionClass::Text,
-        device: DeviceId::parse(SYNTHETIC_DEVICE).unwrap(),
-        boot: BootId::parse(SYNTHETIC_BOOT).unwrap(),
-        modality: Modality::Text,
-        encoding: TEXT_ENCODING,
-        projection_version: TEXT_PROJECTION,
-        keyed_digest: [0; 32],
-        wall_start_utc: "2026-09-15T10:00:00.100Z".into(),
-        wall_end_utc: "2026-09-15T10:00:00.180Z".into(),
-        monotonic_start_ns: 100_000_000,
-        monotonic_end_ns: 180_000_000,
-        bytes: approved_text("Dansk æøå\n日本語\n👩‍💻"),
-        limits_reached: &[],
-        item: Default::default(),
-    }
+    serde_json::from_str(include_str!(
+        "../../tests/fixtures/journal/observation-paired.json"
+    ))
+    .unwrap()
 }
 
 #[test]
@@ -69,8 +35,14 @@ fn frozen_examples_validate_and_derive_the_submit_shape() {
     for value in [
         persisted(),
         paired(),
-        serde_json::from_str(include_str!("../../examples/m12/observation-image.json")).unwrap(),
-        serde_json::from_str(include_str!("../../examples/m12/observation-agent.json")).unwrap(),
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/journal/observation-image.json"
+        ))
+        .unwrap(),
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/journal/observation-agent.json"
+        ))
+        .unwrap(),
     ] {
         assert_eq!(validate_envelope(&value), Ok(()));
         let submit = submitted(value);
@@ -428,68 +400,37 @@ fn text_rejects_duplicate_json_keys_instead_of_last_wins() {
 }
 
 #[test]
-fn runtime_projection_copies_native_provenance_and_rejects_missing_adapter_metadata() {
-    let mut submission = runtime_submission();
-    let value = from_runtime(&submission).unwrap();
+fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
+    let workspace = WorkspaceId::parse("agents").unwrap();
+    let source = SourceId::parse("00000000-0000-4000-8000-000000000005").unwrap();
+    let id = SubmissionId::parse("00000000-0000-4000-8000-00000000000b").unwrap();
+    let text = "Dansk æøå\n日本語\n👩‍💻";
+    let bytes = approved_text(text);
+    let value = agent_text_metadata(
+        &workspace,
+        &source,
+        Feeder::Note,
+        &id,
+        &bytes,
+        &Item::default(),
+        "2026-09-15T10:00:00.100Z",
+        "2026-09-15T10:00:00.180Z",
+        100_000_000,
+        180_000_000,
+    )
+    .unwrap();
     assert_eq!(validate_submitted(&value), Ok(()));
-    assert_eq!(value["source"]["source_token"], "fixture-window-01");
-    assert_eq!(value["adapter"]["submission_id"], submission.id.as_str());
-    assert_eq!(
-        value["authorization"]["grant_ids"],
-        json!(["example-native-text"])
-    );
+    assert_eq!(value["adapter"]["submission_id"], id.as_str());
     assert_eq!(
         value["representations"][0]["approved_text_utf8_bytes"],
-        "Dansk æøå\n日本語\n👩‍💻".len()
+        text.len()
     );
     assert!(value.get("observation_id").is_none());
     assert!(value["authorization"].get("class").is_none());
     assert!(value["representations"][0].get("payload_id").is_none());
-    submission.identity = SourceIdentity::Browser {
-        profile_id: "fixture-profile".into(),
-        tab_id: 7,
-        origin: Origin::parse("https://example.test").unwrap(),
-        document_id: "fixture-document".into(),
-        path: "/".into(),
-        private_mode: false,
-    };
-    assert_eq!(from_runtime(&submission), Err("runtime_provenance_missing"));
-    submission.identity = SourceIdentity::Editor {
-        workspace_root_id: "fixture-root".into(),
-        resource: EditorResource::CanonicalFile("/fixture/example.rs".into()),
-    };
-    assert_eq!(from_runtime(&submission), Err("runtime_provenance_missing"));
-    submission = runtime_submission();
-    submission.modality = Modality::Image;
-    assert_eq!(
-        from_runtime(&submission),
-        Err("runtime_projection_unsupported")
-    );
-    submission = runtime_submission();
-    submission.projection_version = AX_TEXT_PROJECTION;
-    submission.limits_reached = &["time"];
-    let ax = from_runtime(&submission).unwrap();
-    assert_eq!(validate_submitted(&ax), Ok(()));
-    assert_eq!(ax["adapter"]["name"], "live-ax");
-    assert_eq!(ax["trigger"], "source_changed");
-    assert_eq!(ax["representations"][0]["quality"]["status"], "truncated");
-    assert_eq!(
-        ax["representations"][0]["editable_state"],
-        "draft_unsubmitted"
-    );
-}
-
-#[test]
-fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
-    let mut submission = runtime_submission();
-    submission.identity = SourceIdentity::Agent {
-        feeder: Feeder::Note,
-    };
-    let value = from_runtime(&submission).unwrap();
-    assert_eq!(validate_submitted(&value), Ok(()));
     assert_eq!(
         value["source"],
-        json!({"source_id": submission.source.as_str(), "kind": "agent",
+        json!({"source_id": source.as_str(), "kind": "agent",
             "identity_method": "agent_feeder", "agent": {"feeder": "note"},
             "approved_label": null, "approved_locator": null})
     );
@@ -504,18 +445,10 @@ fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
         wrong["source"][field] = bad;
         assert!(validate_submitted(&wrong).is_err(), "{field}");
     }
-    let mut native = from_runtime(&runtime_submission()).unwrap();
-    native["source"]["agent"] = json!({"feeder": "git"});
-    assert!(validate_submitted(&native).is_err());
-    let source = native["source"].as_object_mut().unwrap();
-    source.remove("agent");
-    source.remove("application");
-    assert!(validate_submitted(&native).is_err());
-    submission.projection_version = AX_TEXT_PROJECTION;
-    let ax = from_runtime(&submission);
-    assert_eq!(ax, Err("runtime_projection_unsupported"));
-    let mut image: Value =
-        serde_json::from_str(include_str!("../../examples/m12/observation-image.json")).unwrap();
+    let mut image: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/journal/observation-image.json"
+    ))
+    .unwrap();
     assert_eq!(validate_envelope(&image), Ok(()));
     image["source"] = value["source"].clone();
     assert_eq!(validate_envelope(&image), Err("agent_text_only"));
@@ -546,13 +479,6 @@ fn app_owned_parsed_text_strings_are_zeroized() {
     let mut value = json!({"sensitive-key": [{"text": "synthetic private text"}]});
     zeroize_json(&mut value);
     assert_eq!(value, json!({}));
-}
-
-#[test]
-fn only_agent_sources_carry_an_item() {
-    let mut submission = runtime_submission();
-    submission.item = Item::new(Some("a1b2c3"), None).unwrap();
-    assert_eq!(from_runtime(&submission), Err("runtime_item_unsupported"));
 }
 
 #[test]

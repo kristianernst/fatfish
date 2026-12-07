@@ -7,9 +7,7 @@ mod gemma;
 mod hybrid;
 mod intake;
 mod model;
-mod probe;
 mod read;
-mod runtime;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -27,8 +25,8 @@ pub use model::{
     Acceptance, AppshotMeta, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload,
     Record, StoredImage,
 };
-pub use probe::exercise;
 pub use read::snippet;
+pub(crate) use schema::approved_text;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -37,7 +35,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
@@ -45,15 +43,18 @@ use sha2::Sha256;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::policy::clock::WallClock;
-use crate::policy::document::CompiledPolicy;
-use crate::policy::epoch::{Epochs, PolicyEpoch};
-use crate::policy::ids::{
-    DeviceId, Feeder, GapReason, Modality, SourceId, SubmissionId, WorkspaceId,
+use crate::clock::WallClock;
+use crate::ids::{
+    BootId, DeviceId, Feeder, GapReason, Modality, RetentionClass, SourceId, SubmissionId,
+    WorkspaceId,
 };
-use crate::runtime::sink::{SYNTHETIC_DEVICE, wall_utc};
 use crate::storage::host::random_uuid as random_id;
 use crate::storage::{Cell, Connection, Param, VerifiedCipher};
+
+pub(crate) const TEXT_ENCODING: &str = "approved-text-json";
+pub(crate) const TEXT_PROJECTION: &str = "synthetic-text/1";
+pub(crate) const SYNTHETIC_DEVICE: &str = "00000000-0000-4000-8000-000000000001";
+pub(crate) const SYNTHETIC_BOOT: &str = "00000000-0000-4000-8000-000000000003";
 
 const STORE_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
@@ -89,14 +90,14 @@ fn wal_ceiling() -> u64 {
     }
 }
 
-const SCHEMA: &str = include_str!("../../contracts/m12/001_journal.sql");
+const SCHEMA: &str = include_str!("schema.sql");
 const EXTENSION: &str = include_str!("maintenance.sql");
 const MIGRATE_3: &str = include_str!("migrate_3.sql");
 const MIGRATE_4: &str = include_str!("migrate_4.sql");
 const MIGRATE_5: &str = include_str!("migrate_5.sql");
 const MIGRATE_6: &str = include_str!("migrate_6.sql");
 const MIGRATE_6_SWAP: &str = include_str!("migrate_6_swap.sql");
-pub(crate) type Live<'a> = &'a dyn Fn(&SourceId, Epochs) -> Result<(), GapReason>;
+pub(crate) type Live<'a> = &'a dyn Fn(&SourceId) -> Result<(), GapReason>;
 
 pub struct Journal {
     db: Connection,
@@ -109,7 +110,6 @@ pub struct Journal {
     outcomes: VecDeque<(SubmissionId, Outcome)>,
     pending_gaps: Vec<(DeviceId, GapReason, String)>,
     next_gap_flush: Instant,
-    paused: bool,
     maintenance_failed: bool,
     write_failed: u64,
     clock: Option<Box<dyn WallClock>>,
@@ -258,7 +258,7 @@ impl Journal {
             db = upgrade_store(cipher, &path, key, db, &version, &now)?;
             owner
         };
-        runtime::stored_pause(&db)?;
+        verify_control_state(&db)?;
         let mut journal = Self::assemble(
             db,
             directory,
@@ -272,7 +272,6 @@ impl Journal {
         if journal.expire(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
             // deletion available even when storage cannot complete maintenance.
-            journal.paused = true;
             journal.write_failed += 1;
         }
         Ok(journal)
@@ -362,9 +361,6 @@ impl Journal {
             outcomes: VecDeque::new(),
             pending_gaps: Vec::new(),
             next_gap_flush: Instant::now(),
-            // A failed resume may leave durable zero even if pause repair cannot write.
-            // Every opened handle requires a fresh live resume; stored zero never grants it.
-            paused: true,
             maintenance_failed: false,
             write_failed: 0,
             clock,
@@ -403,6 +399,79 @@ impl Journal {
         &self.db
     }
 
+    pub fn wall_now_ns(&self) -> u64 {
+        self.clock
+            .as_ref()
+            .map_or_else(wall_now_ns, |c| c.wall_ns())
+    }
+
+    pub fn is_pending(&self, id: &SubmissionId) -> bool {
+        self.pending.contains_key(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_failed_count(&self) -> u64 {
+        self.write_failed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_bytes(&self) -> usize {
+        self.pending.values().map(JournalSubmission::byte_len).sum()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn agent_text_submission(
+        &self,
+        workspace: &WorkspaceId,
+        source: &SourceId,
+        feeder: Feeder,
+        id: SubmissionId,
+        text: &str,
+        item: &crate::engine::Item,
+        wall_start_ns: u64,
+        wall_end_ns: u64,
+        mono_start: u64,
+        mono_end: u64,
+    ) -> Result<JournalSubmission, &'static str> {
+        let wall_start = wall_utc(wall_start_ns);
+        let wall_end = wall_utc(wall_end_ns);
+        let bytes = approved_text(text);
+        let metadata = schema::agent_text_metadata(
+            workspace,
+            source,
+            feeder,
+            &id,
+            &bytes,
+            item,
+            &wall_start,
+            &wall_end,
+            mono_start,
+            mono_end,
+        )?;
+        let payload = self.prepare_payload(
+            workspace,
+            Modality::Text,
+            TEXT_ENCODING,
+            TEXT_PROJECTION,
+            bytes,
+        );
+        Ok(JournalSubmission {
+            id,
+            workspace: workspace.clone(),
+            source: source.clone(),
+            device: DeviceId::parse(SYNTHETIC_DEVICE).expect("fixed device"),
+            boot: BootId::parse(SYNTHETIC_BOOT).expect("fixed boot"),
+            wall_start_utc: wall_start,
+            wall_end_utc: wall_end,
+            monotonic_start_ns: mono_start,
+            monotonic_end_ns: mono_end,
+            retention: RetentionClass::Text,
+            metadata,
+            payloads: vec![payload],
+            appshot_meta: None,
+        })
+    }
+
     fn now(&self) -> String {
         self.clock
             .as_ref()
@@ -439,26 +508,6 @@ impl Journal {
             self.check_scope(workspace, source, approved_source)?
                 .then_some(())
                 .ok_or_else(|| "journal_scope_mismatch".into())
-        })
-    }
-
-    /// Trusted enrollment/control input. Only an activatable document is stored;
-    /// provenance in this column never grants a live lease by itself.
-    pub fn persist_policy(&mut self, json: &str) -> Result<(), String> {
-        self.check_fault("persist")?;
-        CompiledPolicy::compile(json).map_err(|_| "policy_not_activatable")?;
-        transaction(&self.db, || {
-            self.db.execute(
-                "UPDATE control_state SET approved_policy_json=?1 WHERE singleton=1",
-                &[Param::Text(json)],
-            )?;
-            match self.db.scalar(
-                "SELECT approved_policy_json FROM control_state WHERE singleton=1",
-                &[],
-            )? {
-                Cell::Text(stored) if stored == json => Ok(()),
-                _ => Err("journal_control_write_not_applied".into()),
-            }
         })
     }
 
@@ -603,16 +652,6 @@ impl Journal {
         })
     }
 
-    pub fn approved_policy(&self) -> Result<String, String> {
-        match self.db.scalar(
-            "SELECT approved_policy_json FROM control_state WHERE singleton=1",
-            &[],
-        )? {
-            Cell::Text(json) => Ok(json),
-            _ => Err("journal_control_state_invalid".into()),
-        }
-    }
-
     pub fn source_registered(
         &self,
         workspace: &WorkspaceId,
@@ -752,11 +791,11 @@ impl Journal {
             return self.outcomes.remove(index).map(|(_, outcome)| outcome);
         }
         let submission = self.pending.remove(id)?;
-        if self.paused {
-            self.record_gap(&submission, GapReason::Paused);
-            return Some(Outcome::RevokedInFlight(GapReason::Paused));
+        if self.maintenance_failed {
+            self.write_failed += 1;
+            return Some(Outcome::WriteFailed);
         }
-        if let Err(reason) = live(&submission.source, submission.epochs) {
+        if let Err(reason) = live(&submission.source) {
             self.record_gap(&submission, reason);
             return Some(Outcome::RevokedInFlight(reason));
         }
@@ -1550,6 +1589,24 @@ fn modality_name(modality: Modality) -> &'static str {
         Modality::Image => "image",
     }
 }
+fn verify_control_state(db: &Connection) -> Result<(), String> {
+    match db.scalar("SELECT paused FROM control_state WHERE singleton=1", &[])? {
+        Cell::Integer(0) | Cell::Integer(1) => Ok(()),
+        _ => Err("journal_control_state_invalid".into()),
+    }
+}
+
+pub(crate) fn wall_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("wall clock")
+        .as_nanos() as u64
+}
+
+pub(crate) fn wall_utc(ns: u64) -> String {
+    format_utc(OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns)).expect("wall ns"))
+}
+
 pub(crate) fn format_utc(value: OffsetDateTime) -> String {
     let value = value.to_offset(time::UtcOffset::UTC);
     format!(

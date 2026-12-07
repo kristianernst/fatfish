@@ -8,13 +8,9 @@ edition = "2024"
 rust-version = "1.91"
 publish = false
 build = "build.rs"
-default-run = "fatfish-spikes"
+default-run = "fatfish"
 
 [features]
-# Local owner-ui HTTP inspector (`owner-ui serve`). Off by default so
-# fatfish-spikes does not link TcpListener/bind. Enable:
-#   cargo run --features owner-ui -- owner-ui serve /path [port]
-owner-ui = []
 # EmbeddingGemma via ort. Loads the vendored ONNX Runtime library at
 # startup. No feature here downloads a binary or a model.
 default = ["embed-ort"]
