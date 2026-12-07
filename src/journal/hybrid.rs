@@ -53,7 +53,7 @@ pub const RUNTIME_PINS: &[(&str, &str)] = &[
     ),
     (
         "libonnxruntime.dylib",
-        "2a50a63e7f41f8d4d551d3ee47248df3864f6540109fce8ad520ca3b51af4b70",
+        "83973572676032b4ba9418afed0b51f45599d35bb4e4628ca8ae1954c8362e31",
     ),
 ];
 pub const DIM: usize = 256;
