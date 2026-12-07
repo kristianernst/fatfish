@@ -31,10 +31,11 @@
 #     server), every bind there must be called directly as bind( (no fn
 #     pointer, turbofish or space), and every bind( must be exactly
 #     bind(("127.0.0.1", PORT)) or bind("127.0.0.1:PORT"). Nothing else there.
-#   - src/journal/embed_ipc.rs may use local-only Unix domain sockets
-#     (std::os::unix::net / UnixListener / UnixStream) for the keyless
-#     embedding worker; all IP/DNS/libc socket APIs ($net) remain hard-banned
-#     there too, and Unix sockets under src/ are banned outside that file.
+#   - src/journal/embed_ipc.rs and src/onboard/ipc.rs may use local-only Unix
+#     domain sockets (std::os::unix::net / UnixListener / UnixStream) for the
+#     keyless embedding worker and the 0600 onboard turn bridge; all IP/DNS/libc
+#     socket APIs ($net) remain hard-banned there too, and Unix sockets under
+#     src/ are banned outside those two files.
 #
 # rg runs with --no-ignore --hidden --no-config: no .ignore / .rgignore /
 # .gitignore / rg config can hide a file.
@@ -90,6 +91,7 @@ fi
 
 allow=src/owner_ui/http.rs
 allow_unix=src/journal/embed_ipc.rs
+allow_unix_onboard=src/onboard/ipc.rs
 fails=0
 net='\b(std::net|tokio::net|TcpStream|TcpListener|UdpSocket|ToSocketAddrs|libc::(socket|connect|sendto|getaddrinfo)|AF_INET6?)\b'
 unix_net='\b(std::os::unix::net|UnixStream|UnixListener|UnixDatagram)\b'
@@ -115,7 +117,7 @@ walk() {
   ) &
 }
 walk socket --glob "!/$allow" -e "$net" .
-walk unix_socket --glob '/src/**' --glob "!/$allow_unix" -e "$unix_net" .
+walk unix_socket --glob '/src/**' --glob "!/$allow_unix" --glob "!/$allow_unix_onboard" -e "$unix_net" .
 walk tool -e "$tool" .
 # include!/include_str!/include_bytes! and #[path] pull in files the other
 # scans do not see as written (BRA-223, BRA-225). One multi-line walk lists
@@ -279,7 +281,7 @@ fi
 
 wait
 scan socket "socket API outside $allow"
-scan unix_socket "Unix socket API in src/ outside $allow_unix"
+scan unix_socket "Unix socket API in src/ outside $allow_unix and $allow_unix_onboard"
 scan tool "network tool in a string literal"
 commentonly bare "include_str/include_bytes not called as NAME!(..) (renamed, re-exported or passed on)"
 commentonly use "include macro renamed or re-exported in a use"
