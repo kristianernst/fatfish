@@ -294,12 +294,15 @@ private struct ReadingColumn: View {
     var body: some View {
         Group {
             if let moment = model.selected {
-                if isSnapshot { page(moment).fixedSize(horizontal: false, vertical: true) } else { ScrollView { page(moment) } }
+                if isSnapshot {
+                    page(moment).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ScrollView { page(moment) }.id(moment.id)
+                }
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
-        .onChange(of: model.selection) { _, _ in model.clearPictures() }
     }
 
     private func page(_ moment: Moment) -> some View {
@@ -378,6 +381,8 @@ private struct ItemEntry: View {
                     AppshotFrame(item: item, picture: model.pictures[item.id])
                         .frame(maxWidth: Metric.pictureWidth, alignment: .leading)
                         .padding(.vertical, 4)
+                        .onAppear { model.pictureAppeared(item.id) }
+                        .onDisappear { model.pictureDisappeared(item.id) }
                         .task(id: item.id) { await model.ensurePicture(for: item) }
                         .onTapGesture { model.inspect(item) }
                         .accessibilityAddTraits(.isButton)

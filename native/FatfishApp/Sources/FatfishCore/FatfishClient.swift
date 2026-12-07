@@ -65,7 +65,9 @@ public actor FatfishClient {
         let recent = RPCRequest.recent(RPCQuery(feeders: scope.feeders))
         let items = try await items(recent)
         guard !items.isEmpty else { return [] }
+        syncBackendCapabilities()
         if serverGroupsMoments {
+            let capabilityAtStart = lastCapabilityVersion
             let momentsQuery = RPCQuery(feeders: scope.feeders, limit: min(items.count, 50), snippetBytes: 120)
             do {
                 return try RPCCodec.result(
@@ -73,7 +75,9 @@ public actor FatfishClient {
                     stdout: try await backend.run(RPCRequest.recent(momentsQuery).arguments + ["--moments"], stdin: nil)
                 ).moments(of: items)
             } catch .usage, .unreadable {
-                serverGroupsMoments = false
+                if lastCapabilityVersion == capabilityAtStart {
+                    serverGroupsMoments = false
+                }
             }
         }
         return Moment.grouped(items)
@@ -157,11 +161,14 @@ public actor FatfishClient {
     private func send<R: Decodable>(_ request: RPCRequest, as type: R.Type) async throws(FatfishError) -> R {
         syncBackendCapabilities()
         if hasRPC {
+            let capabilityAtStart = lastCapabilityVersion
             nextID += 1
             if let reply = try await backend.rpc(request.line(id: nextID), id: nextID) {
                 return try RPCCodec.result(type, rpcReply: reply)
             }
-            hasRPC = false
+            if lastCapabilityVersion == capabilityAtStart {
+                hasRPC = false
+            }
         }
         return try RPCCodec.result(type, stdout: try await backend.run(request.arguments, stdin: request.stdin), itemLines: request.printsItems)
     }

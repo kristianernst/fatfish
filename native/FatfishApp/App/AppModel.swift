@@ -89,7 +89,13 @@ final class AppModel {
     @ObservationIgnored private let transport: FatfishTransport?
 
     private(set) var sections: [MomentDaySection] = []
-    var selection: Moment.ID?
+    var selection: Moment.ID? {
+        didSet {
+            if selection != oldValue {
+                clearPictures()
+            }
+        }
+    }
     /// The item the reading column has the keyboard on.
     var itemSelection: MomentItem.ID?
     var query = ""
@@ -120,10 +126,12 @@ final class AppModel {
     @ObservationIgnored private var syntheticCaptures = 0
     @ObservationIgnored private var refreshGeneration = 0
     @ObservationIgnored private var windowGeneration = 0
+    @ObservationIgnored private var pictureGeneration = 0
     @ObservationIgnored private var isWindowOpen = false
     @ObservationIgnored private var isCapturing = false
     @ObservationIgnored private var pictureOrder: [MomentItem.ID] = []
     @ObservationIgnored private var pictureLoading: Set<MomentItem.ID> = []
+    @ObservationIgnored private var mountedPictures: Set<MomentItem.ID> = []
     @ObservationIgnored private var iconAttempted: Set<String> = []
     @ObservationIgnored private var iconOrder: [String] = []
 
@@ -245,6 +253,8 @@ final class AppModel {
         pictures = [:]
         pictureOrder = []
         pictureLoading = []
+        mountedPictures = []
+        pictureGeneration += 1
         icons = [:]
         iconAttempted = []
         iconOrder = []
@@ -255,9 +265,19 @@ final class AppModel {
     }
 
     func clearPictures() {
+        pictureGeneration += 1
         pictures = [:]
         pictureOrder = []
         pictureLoading = []
+        mountedPictures = []
+    }
+
+    func pictureAppeared(_ id: MomentItem.ID) {
+        mountedPictures.insert(id)
+    }
+
+    func pictureDisappeared(_ id: MomentItem.ID) {
+        mountedPictures.remove(id)
     }
 
     func move(_ delta: Int) {
@@ -292,15 +312,20 @@ final class AppModel {
             touchPictureLRU(item.id)
             return
         }
-        guard !pictureLoading.contains(item.id), let momentID = selection else { return }
+        guard !pictureLoading.contains(item.id), selection != nil else { return }
         let generation = windowGeneration
+        let picGen = pictureGeneration
         pictureLoading.insert(item.id)
-        defer { pictureLoading.remove(item.id) }
+        defer {
+            if picGen == pictureGeneration {
+                pictureLoading.remove(item.id)
+            }
+        }
 
         guard let url = await client.image(of: item.id) else { return }
         // Always unlink & decode off MainActor so no materialized view file is left behind.
         let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 960)
-        guard generation == windowGeneration, selection == momentID else { return }
+        guard generation == windowGeneration, picGen == pictureGeneration else { return }
         if let decoded {
             storePicture(decoded, for: item.id)
         }
@@ -314,9 +339,17 @@ final class AppModel {
     private func storePicture(_ image: NSImage, for id: MomentItem.ID) {
         pictures[id] = image
         touchPictureLRU(id)
+        // Prefer evicting unmounted off-screen thumbnails first so still-mounted cards never blank.
         while pictureOrder.count > Self.maxCachedPictures {
-            let evicted = pictureOrder.removeFirst()
-            pictures.removeValue(forKey: evicted)
+            if let unmountedIdx = pictureOrder.firstIndex(where: { !mountedPictures.contains($0) && $0 != id }) {
+                let evicted = pictureOrder.remove(at: unmountedIdx)
+                pictures.removeValue(forKey: evicted)
+            } else if pictureOrder.count > Self.maxCachedPictures * 2 {
+                let evicted = pictureOrder.removeFirst()
+                pictures.removeValue(forKey: evicted)
+            } else {
+                break
+            }
         }
     }
 
@@ -366,7 +399,7 @@ final class AppModel {
         guard SecureImageLoader.isSafeAppName(app) else { return }
         let runningBundleURL = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.bundleURL
         guard let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundleURL) else { return }
-        guard generation == windowGeneration else { return }
+        guard generation == windowGeneration, iconAttempted.contains(app) else { return }
         icons[app] = image
     }
 

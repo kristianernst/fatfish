@@ -205,24 +205,36 @@ private final class CancelFlag: Sendable {
 private final class ActiveChildRegistry: Sendable {
     private struct State {
         var isShutDown = false
-        var processes: [ObjectIdentifier: Process] = [:]
+        var nextToken: UInt64 = 1
+        var processes: [UInt64: Process] = [:]
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     var isShutDown: Bool { state.withLock(\.isShutDown) }
 
+    func allocateToken() -> UInt64 {
+        state.withLock { s in
+            let token = s.nextToken
+            s.nextToken &+= 1
+            return token
+        }
+    }
+
     /// Returns `false` if shutdown has already begun (caller must terminate and fail fast).
-    func register(key: ObjectIdentifier, process: Process) -> Bool {
+    /// Skips inserting if the process already exited before registration.
+    func register(token: UInt64, process: Process) -> Bool {
         state.withLock { s in
             guard !s.isShutDown else { return false }
-            s.processes[key] = process
+            if process.isRunning {
+                s.processes[token] = process
+            }
             return true
         }
     }
 
-    func unregister(key: ObjectIdentifier) {
-        state.withLock { _ = $0.processes.removeValue(forKey: key) }
+    func unregister(token: UInt64) {
+        state.withLock { _ = $0.processes.removeValue(forKey: token) }
     }
 
     func terminateAll(gracePeriodMs: Int) {
@@ -300,6 +312,7 @@ private final class Child {
     private let input: FileHandle
     private let output: FileHandle
     private let registry: ActiveChildRegistry
+    private let registryToken: UInt64
     private var inputClosed = false
     private var outputClosed = false
     private var finished = false
@@ -316,6 +329,8 @@ private final class Child {
             safeArgs.append(normalized)
         }
         self.registry = registry
+        let token = registry.allocateToken()
+        self.registryToken = token
         let stdin = Pipe(), stdout = Pipe()
         process.executableURL = executable
         process.arguments = safeArgs
@@ -330,7 +345,6 @@ private final class Child {
         _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
         setNonBlocking(input.fileDescriptor)
         setNonBlocking(output.fileDescriptor)
-        let key = ObjectIdentifier(self)
         guard !registry.isShutDown else {
             try? input.close()
             try? output.close()
@@ -340,7 +354,7 @@ private final class Child {
             throw .busy
         }
         process.terminationHandler = { [registry] _ in
-            registry.unregister(key: key)
+            registry.unregister(token: token)
         }
         do {
             try process.run()
@@ -352,14 +366,8 @@ private final class Child {
             finished = true
             throw .notInstalled
         }
-        if !registry.register(key: key, process: process) {
-            try? input.close()
-            try? output.close()
-            inputClosed = true
-            outputClosed = true
-            finished = true
-            if process.isRunning { process.terminate() }
-            process.waitUntilExit()
+        if !registry.register(token: token, process: process) {
+            finish(graceful: false)
             throw .busy
         }
     }
@@ -574,7 +582,7 @@ private final class Child {
         if process.isRunning, pid > 0 {
             _ = Darwin.kill(pid, SIGKILL)
         }
-        registry.unregister(key: ObjectIdentifier(self))
+        registry.unregister(token: registryToken)
         process.waitUntilExit()
         return process.terminationReason == .exit ? process.terminationStatus : nil
     }
