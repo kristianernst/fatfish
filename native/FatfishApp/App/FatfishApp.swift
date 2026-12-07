@@ -16,6 +16,11 @@ struct FatfishApp: App {
     var body: some Scene {
         Settings { EmptyView() }
             .commands {
+                CommandGroup(after: .appInfo) {
+                    Button("Check for Updates…") {
+                        delegate.openUpdates()
+                    }
+                }
                 CommandGroup(replacing: .appSettings) {
                     Button("Settings…") {
                         delegate.showTimeline()
@@ -23,6 +28,11 @@ struct FatfishApp: App {
                             delegate.model.sheet = .settings
                         }
                     }.keyboardShortcut(",")
+                }
+                CommandGroup(replacing: .appTermination) {
+                    Button("Quit fatfish") {
+                        delegate.quitApp()
+                    }.keyboardShortcut("q")
                 }
                 CommandGroup(replacing: .newItem) {
                     Button("New note") {
@@ -56,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var edgeGlow: OnboardEdgeGlowPanel?
     private var orb: OnboardHUDPanel?
     private var screenObserver: (any NSObjectProtocol)?
+    private var wakeObserver: (any NSObjectProtocol)?
     private var orbShrinkTask: Task<Void, Never>?
     private var edgeGlowTeardownTask: Task<Void, Never>?
 
@@ -68,13 +79,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if LaunchOptions.current.background {
             NSApp.setActivationPolicy(.accessory)
         }
+        // Intercept kAEQuitApplication (including System Settings' "Quit & Reopen" after granting
+        // Screen Recording) so open modal sheets (Settings / New note) are dismissed cleanly instead
+        // of causing AppKit to veto quit with an error beep.
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleQuitAppleEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kCoreEventClass),
+            andEventID: AEEventID(kAEQuitApplication))
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [model] _ in
+            Task { @MainActor in await model.checkForUpdatesIfStale() }
+        }
+
         // The fish silhouette from the bundle, drawn in the menu bar's own colour.
         let fish = NSImage(named: "MenuBarIcon") ?? NSImage(systemSymbolName: "fish", accessibilityDescription: nil) ?? NSImage()
         statusBar = StatusBarController(
             fish: fish,
             open: { [weak self] in self?.showTimeline() },
             capture: { [model] in Task { await model.capture() } },
-            onboard: { [weak self] in self?.explainTask() }
+            onboard: { [weak self] in self?.explainTask() },
+            checkForUpdates: { [weak self] in self?.openUpdates() },
+            quit: { [weak self] in self?.quitApp() }
         )
         GlobalHotkey.register(.capture) { [model] in Task { await model.capture() } }
         GlobalHotkey.register(.onboard) { [weak self] in self?.explainTask() }
@@ -94,12 +122,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_: Notification) {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         hud?.hide()
         hud = nil
         hideOrb()
         timelineWindow?.close()
         timelineWindow = nil
         model.shutdown()
+    }
+
+    /// Dismisses non-blocking sheets (Settings / New note) before terminating so neither `⌘Q`,
+    /// the menu bar Quit item, nor System Settings' "Quit & Reopen" ever plays a modal error beep.
+    func quitApp() {
+        guard model.onboard.mayQuit() else {
+            model.isShowingOnboard = true
+            showTimeline()
+            return
+        }
+        model.sheet = nil
+        RelaunchHelper.dismissModalSheets(in: NSApp.windows)
+        NSApp.terminate(nil)
+    }
+
+    @objc private func handleQuitAppleEvent(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        guard model.onboard.mayQuit() else {
+            model.isShowingOnboard = true
+            showTimeline()
+            reply.setParam(NSAppleEventDescriptor(int32: Int32(userCanceledErr)), forKeyword: AEKeyword(keyErrorNumber))
+            return
+        }
+        model.sheet = nil
+        RelaunchHelper.dismissModalSheets(in: NSApp.windows)
+        NSApp.terminate(nil)
+    }
+
+    func openUpdates() {
+        showTimeline()
+        if !model.isNotInitialized {
+            model.sheet = .settings
+        }
+        if model.updateState.availableUpdate == nil {
+            Task { await model.checkForUpdates(manual: true) }
+        }
     }
 
     /// Stay running in the Dock and menu bar when the window closes so hotkeys keep working.
@@ -238,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         withObservationTracking {
             followOnboard()
             statusBar?.state = model.fishState
+            statusBar?.availableUpdate = model.updateState.availableUpdate
             if model.hud != nil {
                 if hud == nil {
                     let panel = FloatingHUDPanel()

@@ -66,6 +66,18 @@ cp -R "$tmp/clean" "$tmp/swift-net"
 printf 'import WebKit\nlet _ = URLSession.shared\n' >"$tmp/swift-net/native/FatfishApp/App/Bad.swift"
 expect_fail "swift-net-webkit" "$tmp/swift-net"
 
+# URLSession outside ReleaseUpdater.swift fails; isolated ReleaseUpdater.swift passes unless it touches journal/HTTP.
+cp -R "$tmp/clean" "$tmp/swift-urlsession"
+printf 'let _ = URLSession.shared\n' >"$tmp/swift-urlsession/native/FatfishApp/App/Sneaky.swift"
+expect_fail "swift-urlsession-outside-updater" "$tmp/swift-urlsession"
+
+cp -R "$tmp/clean" "$tmp/swift-updater"
+mkdir -p "$tmp/swift-updater/native/FatfishApp/Sources/FatfishAppKit"
+printf 'import Foundation\nlet _ = URLSession.shared\n' >"$tmp/swift-updater/native/FatfishApp/Sources/FatfishAppKit/ReleaseUpdater.swift"
+expect_ok "swift-urlsession-in-updater" "$tmp/swift-updater"
+printf 'let url = "http://example.com"\n' >>"$tmp/swift-updater/native/FatfishApp/Sources/FatfishAppKit/ReleaseUpdater.swift"
+expect_fail "swift-updater-plain-http" "$tmp/swift-updater"
+
 # Swallowed serde_json::to_value serialization error fails.
 cp -R "$tmp/clean" "$tmp/swallow-json"
 printf 'let _ = serde_json::to_value(x).unwrap_or(Value::Null);\n' >>"$tmp/swallow-json/src/lib.rs"

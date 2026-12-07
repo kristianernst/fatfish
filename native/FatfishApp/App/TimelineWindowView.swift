@@ -54,6 +54,14 @@ struct TimelineWindowView: View {
         if !model.showsFirstRunSetup, case .attention(let sentence) = model.fishState {
             ToolbarItem(placement: .navigation) { AttentionLabel(sentence: sentence) }
         }
+        if !model.showsFirstRunSetup, let update = model.updateState.availableUpdate {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Update \(update.version.description)", systemImage: "arrow.down.circle") {
+                    model.sheet = .settings
+                }
+                .help("fatfish \(update.version.description) is available — open Settings to install")
+            }
+        }
         ToolbarItem(placement: .primaryAction) {
             // With a task open, the same button, filled, goes back to the timeline and returns.
             if model.isShowingOnboard, model.onboard.isOpen {

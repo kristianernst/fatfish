@@ -79,7 +79,6 @@ public enum PermissionProbe {
         case .accessibility:
             pane = "Privacy_Accessibility"
         case .screenRecording:
-            _ = CGRequestScreenCaptureAccess()
             pane = "Privacy_ScreenCapture"
         case .microphone:
             pane = "Privacy_Microphone"
@@ -109,20 +108,31 @@ public enum PermissionProbe {
     /// Clears a stale ad-hoc Accessibility TCC entry for this app bundle only (e.g. after upgrading
     /// an ad-hoc release build), then opens Accessibility settings so the next drag registers cleanly.
     public static func resetAccessibilityEntry(bundleIdentifier: String? = Bundle.main.bundleIdentifier) async {
+        await resetTCC(service: "Accessibility", bundleIdentifier: bundleIdentifier)
+        openSettings(for: .accessibility)
+    }
+
+    /// Clears a stale Screen Recording TCC entry for this app bundle only (e.g. when the toggle in
+    /// System Settings appears enabled for an older code signature), then opens Screen Recording settings.
+    public static func resetScreenRecordingEntry(bundleIdentifier: String? = Bundle.main.bundleIdentifier) async {
+        await resetTCC(service: "ScreenCapture", bundleIdentifier: bundleIdentifier)
+        openSettings(for: .screenRecording)
+    }
+
+    private static func resetTCC(service: String, bundleIdentifier: String?) async {
         let bundleID = (bundleIdentifier?.isEmpty == false) ? bundleIdentifier! : "org.fatfish.app"
         await Task.detached(priority: .userInitiated) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            process.arguments = ["reset", "Accessibility", bundleID]
+            process.arguments = ["reset", service, bundleID]
             process.standardOutput = Pipe()
             process.standardError = Pipe()
             do {
                 try process.run()
                 process.waitUntilExit()
             } catch {
-                // Best effort: fall through and still open Accessibility settings.
+                // Best effort: fall through and still open System Settings.
             }
         }.value
-        openSettings(for: .accessibility)
     }
 }

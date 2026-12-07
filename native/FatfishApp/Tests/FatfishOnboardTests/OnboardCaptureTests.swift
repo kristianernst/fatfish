@@ -77,13 +77,30 @@ private enum Sources {
 }
 
 /// `sh scripts/no-network.sh` reads the Rust. This reads the Swift.
+/// Only the opt-in `ReleaseUpdater.swift` may use `URLSession` / `URLRequest` against pinned
+/// GitHub Releases; every other Swift file remains strictly offline.
 @Suite struct NoNetworkTests {
     @Test(arguments: [
-        "URLSession", "URLRequest", "NWConnection", "NWListener", "import Network", "CFSocket", "CFStream", "NSURLConnection", "WKWebView",
+        "NWConnection", "NWListener", "import Network", "CFSocket", "CFStream", "NSURLConnection", "WKWebView",
         "import WebKit", "downloadAndInstall", "assetInstallationRequest", "Data(contentsOf: URL(string",
     ])
     func noSourceReachesTheNetwork(token: String) {
         #expect(Sources.using(token) == [], "\(token) can reach the network")
+    }
+
+    @Test(arguments: ["URLSession", "URLRequest"])
+    func urlSessionIsRestrictedToAuditedReleaseUpdater(token: String) {
+        let allowed: Set<String> = ["Sources/FatfishAppKit/ReleaseUpdater.swift"]
+        let outside = Sources.using(token).filter { !allowed.contains($0) }
+        #expect(outside == [], "\(token) may only appear in Sources/FatfishAppKit/ReleaseUpdater.swift")
+    }
+
+    @Test func releaseUpdaterStaysIsolatedFromJournalAndPlainHTTP() {
+        let updater = Sources.file("Sources/FatfishAppKit/ReleaseUpdater.swift")
+        #expect(!updater.contains("FatfishClient"))
+        #expect(!updater.contains("FatfishTransport"))
+        #expect(!updater.contains("agents.key"))
+        #expect(!updater.contains("http://"))
     }
 
     /// Speech stays on the Mac: the old recogniser must be told so, and no model is ever fetched.

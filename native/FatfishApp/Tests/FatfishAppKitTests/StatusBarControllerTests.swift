@@ -1,0 +1,50 @@
+import AppKit
+import FatfishCore
+import Testing
+
+@testable import FatfishAppKit
+
+@Suite @MainActor struct StatusBarControllerTests {
+    @Test func updateMenuItemUpdatesDynamicallyAndInvokesCallbacks() throws {
+        _ = NSApplication.shared
+        var updateClicks = 0
+        var quitClicks = 0
+
+        let controller = StatusBarController(
+            fish: NSImage(),
+            statusItem: nil,
+            open: {},
+            capture: {},
+            onboard: {},
+            checkForUpdates: { updateClicks += 1 },
+            quit: { quitClicks += 1 })
+
+        #expect(controller.updateItem.title == "Check for updates…")
+        let updateIndex = controller.menu.index(of: controller.updateItem)
+        #expect(updateIndex >= 0)
+        controller.menu.performActionForItem(at: updateIndex)
+        #expect(updateClicks == 1)
+
+        let update = ReleaseUpdate(version: try #require(AppVersion(parsing: "0.2.1")))
+        controller.availableUpdate = update
+        #expect(controller.updateItem.title == "Update available (v0.2.1)…")
+        controller.menu.performActionForItem(at: updateIndex)
+        #expect(updateClicks == 2)
+
+        controller.availableUpdate = nil
+        #expect(controller.updateItem.title == "Check for updates…")
+
+        let quitIndex = controller.menu.indexOfItem(withTitle: "Quit fatfish")
+        #expect(quitIndex >= 0)
+        controller.menu.performActionForItem(at: quitIndex)
+        #expect(quitClicks == 1)
+    }
+
+    @Test func dismissModalSheetsReturnsZeroWhenNoSheetsAttached() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        #expect(RelaunchHelper.dismissModalSheets(in: [window]) == 0)
+    }
+}
