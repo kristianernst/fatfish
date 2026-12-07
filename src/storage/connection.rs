@@ -1,4 +1,6 @@
-use super::{BUILD, StorageProbe};
+#[cfg(test)]
+use super::BUILD;
+use super::{StorageProbe, build_pin};
 use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
@@ -554,12 +556,21 @@ pub(crate) struct VerifiedCipher {
 }
 
 impl VerifiedCipher {
-    /// Fail-closed self-check of the linked build against the source pin.
+    /// Fail-closed self-check of the linked build against the source pin, cached once per process.
     pub(crate) fn linked() -> Result<Self, String> {
-        let pin = serde_json::from_str(BUILD).map_err(|_| "invalid_build_manifest")?;
-        Self::linked_pinned(&pin)
+        static VERIFIED: OnceLock<Result<(), String>> = OnceLock::new();
+        VERIFIED
+            .get_or_init(|| {
+                let api = SqlCipher::linked();
+                Self::verdict(&StorageProbe::inspect_loaded(&api, build_pin()?)?)
+            })
+            .clone()?;
+        Ok(Self {
+            api: SqlCipher::linked(),
+        })
     }
 
+    #[cfg(test)]
     fn linked_pinned(pin: &Value) -> Result<Self, String> {
         let api = SqlCipher::linked();
         Self::verdict(&StorageProbe::inspect_loaded(&api, pin)?)?;
@@ -592,18 +603,27 @@ impl VerifiedCipher {
         }
     }
 
-    /// Reads a store without writing anything beside it (`forget --dry-run`). With no WAL
-    /// frames the file is complete and opens `immutable=1`; with frames, `readonly_shm=1` reads
+    /// Reads a store without writing anything beside it (`forget --dry-run` and readers). With no
+    /// WAL frames the file is complete and opens `immutable=1`; with frames, `readonly_shm=1` reads
     /// the WAL into heap memory. Either way SQLite creates and changes no `-wal` or `-shm`, and
-    /// the caller holds the writer lock, so neither file changes meanwhile.
+    /// the caller holds a shared or exclusive lock on `writer.lock`, so neither file changes meanwhile.
     pub(crate) fn open_snapshot(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
-        let mut wal = path.as_os_str().to_owned();
+        let canonical = canonical_store_path(path);
+        if !canonical.is_absolute() {
+            return Err("reserved_database_required".into());
+        }
+        let mut wal = canonical.as_os_str().to_owned();
         wal.push("-wal");
-        let query = match fs::metadata(wal) {
-            Ok(wal) if wal.len() > 0 => "readonly_shm=1",
-            _ => "immutable=1",
+        // Fail closed on symlinked/non-regular WAL or non-NotFound stat errors: falling back
+        // to `immutable=1` would ignore WAL frames and could serve stale pre-forget data.
+        let query = match fs::symlink_metadata(&wal) {
+            Ok(meta) if !meta.is_file() => return Err("journal_snapshot_unavailable".into()),
+            Ok(meta) if meta.len() > 0 => "readonly_shm=1",
+            Ok(_) => "immutable=1",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "immutable=1",
+            Err(_) => return Err("journal_snapshot_unavailable".into()),
         };
-        let open = |raw| self.keyed(path, key, true, raw, Some(query));
+        let open = |raw| self.keyed(&canonical, key, true, raw, Some(query));
         let opened = match open(true) {
             Err(reason) if reason == "sqlite_query_26" => open(false),
             opened => opened,

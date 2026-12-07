@@ -472,7 +472,7 @@ impl Journal {
             let Cell::Blob(data) = &row[1] else {
                 continue;
             };
-            let Ok(body) = schema::text_body(data) else {
+            let Ok(body) = schema::text_body_trusted(data) else {
                 continue;
             };
             if self.embed.borrow().inflight.contains(&id) {
@@ -598,7 +598,7 @@ impl Journal {
             };
             batch.push((
                 text(&row[0])?.to_owned(),
-                Zeroizing::new(schema::text_body(data)?.to_string()),
+                Zeroizing::new(schema::text_body_trusted(data)?.to_string()),
             ));
         }
         Ok(batch)
@@ -1020,13 +1020,8 @@ impl Journal {
         workspace: &WorkspaceId,
         ids: &[String],
     ) -> Result<Vec<Record>, String> {
-        let mut records = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(record) = self.item(workspace, id)? {
-                records.push(record);
-            }
-        }
-        Ok(records)
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        self.items(workspace, &refs)
     }
 }
 

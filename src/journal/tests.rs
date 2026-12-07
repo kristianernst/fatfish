@@ -1037,6 +1037,73 @@ fn equal_rank_breaks_by_observation_id() {
     assert_eq!(briefed, sorted);
 }
 
+#[test]
+fn batched_reads_stay_within_query_result_cap_for_large_images_and_texts() {
+    // 1. Five paired observations with ~3.69 MiB valid PNG payloads (~18.45 MiB > 16 MiB
+    //    MAX_RESULT_BYTES): READ_RECORDS_SQL omits image bytes (only modality is needed), so
+    //    recent() and items() succeed and preserve image_availability == "retained".
+    let fixture = Fixture::new();
+    let mut j = fixture.create();
+    let mut ids = Vec::new();
+    let (w, h) = (1000u32, 600u32);
+    let mut pixels = vec![0u8; (w * h * 6) as usize];
+    for i in 0..5u8 {
+        pixels[0] = i;
+        let mut big_png = Vec::with_capacity(pixels.len() + 4096);
+        {
+            let mut encoder = png::Encoder::new(&mut big_png, w, h);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            encoder.set_compression(png::Compression::NoCompression);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&pixels).unwrap();
+        }
+        assert!(big_png.len() > 3_500_000 && big_png.len() <= 4 * 1024 * 1024);
+        let mut row = submitted(&j, &format!("paired-img-{i}"), "personal", DATE, true);
+        row.metadata["representations"][1]["encoded_bytes"] = json!(big_png.len());
+        let proj = row.payloads[1].projection_version.clone();
+        row.payloads[1] =
+            j.prepare_payload(&workspace(), Modality::Image, "image/png", &proj, big_png);
+        if i == 0 {
+            register(&mut j, &row);
+        }
+        ids.push(commit(&mut j, row).0);
+    }
+    let recent = j.recent(&workspace(), &Filter::default(), 10).unwrap();
+    assert_eq!(recent.len(), 5);
+    assert!(recent.iter().all(|r| r.image_availability == "retained"));
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let fetched = j.items(&workspace(), &id_refs).unwrap();
+    assert_eq!(fetched.len(), 5);
+    assert!(fetched.iter().all(|r| r.image_availability == "retained"));
+    drop(j);
+    drop(fixture);
+
+    // 2. 66 observations with ~255 KiB text payloads (~16.8 MiB total > 16 MiB MAX_RESULT_BYTES):
+    //    READ_BATCH_CHUNK (25) keeps each batch well below MAX_RESULT_BYTES.
+    let fixture = Fixture::new();
+    let mut j = fixture.create();
+    let big_text = "t".repeat(255 * 1024);
+    let mut ids = Vec::new();
+    for i in 0..66 {
+        let row = submitted(&j, &big_text, "personal", DATE, false);
+        if i == 0 {
+            register(&mut j, &row);
+        }
+        ids.push(commit(&mut j, row).0);
+    }
+    let recent = j.recent(&workspace(), &Filter::default(), 70).unwrap();
+    assert_eq!(recent.len(), 66);
+    assert!(
+        recent
+            .iter()
+            .all(|r| r.text.as_deref().map(String::as_str) == Some(big_text.as_str()))
+    );
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let fetched = j.items(&workspace(), &id_refs).unwrap();
+    assert_eq!(fetched.len(), 66);
+}
+
 thread_local! {
     static INHERITED_WRITER_LOCK: std::cell::RefCell<Option<Option<File>>> =
         const { std::cell::RefCell::new(None) };

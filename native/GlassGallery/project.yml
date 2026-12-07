@@ -1,0 +1,51 @@
+# The Liquid Glass gallery: a macOS 26 SwiftUI prototype over synthetic data, apart from fatfish.app
+# (native/App.swift, scripts/build-app.sh). build.sh turns this into GlassGallery.xcodeproj (not
+# tracked) and builds it.
+name: GlassGallery
+options:
+  bundleIdPrefix: org.fatfish
+  createIntermediateGroups: true
+  deploymentTarget:
+    macOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    MARKETING_VERSION: "0.0.1"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  FatfishCore:
+    path: .
+targets:
+  GlassGallery:
+    type: application
+    platform: macOS
+    scheme: {}
+    deploymentTarget: "26.0"
+    sources:
+      - path: App
+        excludes: ["Info.plist"]
+    dependencies:
+      - package: FatfishCore
+      - package: FatfishCore
+        product: CaptureSpike
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: fatfish glass gallery
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        LSApplicationCategoryType: public.app-category.developer-tools
+    settings:
+      base:
+        # Its own identifier: a permission granted to this prototype is never fatfish.app's (org.fatfish.app).
+        PRODUCT_BUNDLE_IDENTIFIER: org.fatfish.glass-gallery
+        PRODUCT_NAME: GlassGallery
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: YES

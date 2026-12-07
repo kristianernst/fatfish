@@ -9,6 +9,21 @@ pub(super) fn stored_pause(db: &Connection) -> Result<bool, String> {
     }
 }
 
+fn stored_pause_state(db: &Connection) -> Result<(bool, i64), String> {
+    let rows = db.query(
+        "SELECT paused, policy_epoch FROM control_state WHERE singleton=1",
+        &[],
+    )?;
+    match rows.as_slice() {
+        [row] => match (&row[0], &row[1]) {
+            (Cell::Integer(0), Cell::Integer(epoch)) => Ok((false, *epoch)),
+            (Cell::Integer(1), Cell::Integer(epoch)) => Ok((true, *epoch)),
+            _ => Err("journal_control_state_invalid".into()),
+        },
+        _ => Err("journal_control_state_invalid".into()),
+    }
+}
+
 fn require_pause(db: &Connection, expected: bool) -> Result<(), String> {
     if stored_pause(db)? == expected {
         Ok(())
@@ -106,11 +121,15 @@ impl Sink for Journal {
         }
         self.check_fault("pause")
             .map_err(|_| GapReason::StorageBlocked)?;
+        let target = epoch.get() as i64;
+        if stored_pause_state(&self.db).map_err(|_| GapReason::StorageBlocked)? == (true, target) {
+            return Ok(());
+        }
         // Best-effort gap diagnostics cannot roll back the pause flag.
         transaction(&self.db, || {
             self.db.execute(
                 "UPDATE control_state SET paused=1,policy_epoch=?1 WHERE singleton=1",
-                &[Param::Integer(epoch.get() as i64)],
+                &[Param::Integer(target)],
             )?;
             require_pause(&self.db, true)
         })
@@ -123,11 +142,13 @@ impl Sink for Journal {
                 self.expire(&self.now())?;
             }
             self.check_fault("resume")?;
-            transaction(&self.db, || {
-                self.db
-                    .execute("UPDATE control_state SET paused=0 WHERE singleton=1", &[])?;
-                require_pause(&self.db, false)
-            })?;
+            if stored_pause(&self.db)? {
+                transaction(&self.db, || {
+                    self.db
+                        .execute("UPDATE control_state SET paused=0 WHERE singleton=1", &[])?;
+                    require_pause(&self.db, false)
+                })?;
+            }
             self.check_fault("resume_after_commit")
         })();
         if result.is_err() {

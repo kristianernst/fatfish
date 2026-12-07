@@ -9,6 +9,7 @@ mod feed;
 mod feed_git;
 mod help;
 mod rows;
+mod rpc;
 mod status;
 
 use std::io::{IsTerminal, Read, Write};
@@ -19,8 +20,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish_spikes::engine::{
-    Ask, Brief, Consent, Continuity, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
-    Reader, Reads, Reject, Selector, Status, Window,
+    Ask, Brief, Consent, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query, Reader,
+    Reads, Reject, Selector, Status, Window,
 };
 use fatfish_spikes::journal::RUNTIME_TELEMETRY_OFF;
 use fatfish_spikes::policy::clock::MonotonicClock;
@@ -331,6 +332,9 @@ impl Cli {
         if command == "embed" {
             return self.embed(wait);
         }
+        if command == "rpc" {
+            return self.rpc(wait);
+        }
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
         if command == "init" {
@@ -422,28 +426,42 @@ impl Cli {
                 )
             }
             "show" => {
-                let Some(id) = self.args.one("--id") else {
+                let ids = self.args.all("--id");
+                if ids.is_empty() {
                     return Err(Fail::Usage(
                         "show needs --id. See fatfish show --help".into(),
                     ));
-                };
-                let mut hit = reader()?.show(id)?;
-                if self.json {
-                    emit(Ordered(&[
-                        ("v", json!(1)),
-                        ("id", json!(hit.id)),
-                        ("feeder", json!(hit.feeder)),
-                        ("ref", json!(hit.reference)),
-                        ("locator", json!(hit.locator)),
-                        ("at", json!(hit.at)),
-                        ("text", json!(hit.snippet)),
-                    ]))?;
+                }
+                let hits = if ids.len() == 1 {
+                    vec![reader()?.show(ids[0])?]
                 } else {
-                    // recent's row without its snippet, a blank line, then the whole text.
-                    let text = std::mem::take(&mut hit.snippet);
-                    let now = OffsetDateTime::now_utc();
-                    let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
-                    say(&format!("{}\n\n{}", head.concat(), rows::text(&text)))?;
+                    let hits = reader()?.show_many(&ids)?;
+                    if hits.is_empty() {
+                        return Err(Error::of("not_found").into());
+                    }
+                    hits
+                };
+                let now = OffsetDateTime::now_utc();
+                for (index, mut hit) in hits.into_iter().enumerate() {
+                    if self.json {
+                        emit(Ordered(&[
+                            ("v", json!(1)),
+                            ("id", json!(hit.id)),
+                            ("feeder", json!(hit.feeder)),
+                            ("ref", json!(hit.reference)),
+                            ("locator", json!(hit.locator)),
+                            ("at", json!(hit.at)),
+                            ("text", json!(hit.snippet)),
+                        ]))?;
+                    } else {
+                        // recent's row without its snippet, a blank line, then the whole text.
+                        let text = std::mem::take(&mut hit.snippet);
+                        let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
+                        if index > 0 {
+                            say("")?;
+                        }
+                        say(&format!("{}\n\n{}", head.concat(), rows::text(&text)))?;
+                    }
                 }
                 Ok(0)
             }
@@ -1138,12 +1156,16 @@ fn context(
     brief: &Brief,
     offset: &dyn Fn(i64) -> UtcOffset,
 ) -> Result<(String, u8), Error> {
-    let health = reader.status()?;
+    let gap = reader.open_gap()?;
     let mut out = reader.context(terms, brief)?;
-    if let Continuity::Gap(_) = &health.continuity {
-        out = status::after_header(&out, &status::gap_context_line(&health, offset));
-    }
-    Ok((out, status::exit(&health)))
+    let exit = match &gap {
+        Some((gap, generated_at)) => {
+            out = status::after_header(&out, &status::gap_line(gap, generated_at, offset));
+            4
+        }
+        None => 0,
+    };
+    Ok((out, exit))
 }
 
 /// A desktop shortcut has no terminal, so stdout never reaches anyone.

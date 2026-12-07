@@ -1,5 +1,9 @@
 use super::super::hybrid::LOAD_SQL;
-use super::read::{ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, SEARCH_SQL};
+use super::read::{
+    ACTIVITY_LAST_SQL, ACTIVITY_LOCATORS_SQL, ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, ITEMS_SQL,
+    LATEST_SOURCE_EVENT_SQL, LATEST_WORKSPACE_EVENT_SQL, OLDEST_EVIDENCE_SQL, READ_RECORD_SQL,
+    READ_RECORDS_SQL, SEARCH_SQL,
+};
 use super::*;
 
 /// Loop rows of EXPLAIN QUERY PLAN as (alias, detail), outermost first. A subquery's loops
@@ -438,4 +442,102 @@ fn hybrid_vector_load_walks_without_rowid_pk_and_covering_refs_without_temp_sort
         lines.iter().all(|d| !d.contains("TEMP B-TREE")),
         "LOAD_SQL must not materialize a temp sort: {lines:?}"
     );
+}
+
+#[test]
+fn fast_activity_skip_scan_and_batched_reads_use_indexes() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+
+    let last = details(
+        &journal,
+        ACTIVITY_LAST_SQL,
+        &[Param::Text("git"), Param::Text("personal")],
+    );
+    assert!(
+        last.iter()
+            .any(|d| d.contains("USING INDEX observations_by_source_time")),
+        "{last:?}"
+    );
+    assert!(last.iter().all(|d| !d.contains("TEMP B-TREE")), "{last:?}");
+
+    let locators = details(
+        &journal,
+        ACTIVITY_LOCATORS_SQL,
+        &[Param::Text("git"), Param::Text("personal")],
+    );
+    let covering_seeks = locators
+        .iter()
+        .filter(|d| d.contains("USING COVERING INDEX observations_by_source_locator"))
+        .count();
+    assert_eq!(covering_seeks, 2, "{locators:?}");
+
+    let oldest = details(
+        &journal,
+        OLDEST_EVIDENCE_SQL,
+        &[Param::Text("personal"), Param::Text(DATE)],
+    );
+    assert!(
+        oldest
+            .iter()
+            .any(|d| d.contains("USING INDEX observations_by_scope_time")),
+        "{oldest:?}"
+    );
+    assert!(
+        oldest.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "{oldest:?}"
+    );
+
+    let latest_src = details(
+        &journal,
+        LATEST_SOURCE_EVENT_SQL,
+        &[
+            Param::Text("git"),
+            Param::Text("personal"),
+            Param::Text(DATE),
+        ],
+    );
+    assert!(
+        latest_src
+            .iter()
+            .any(|d| d.contains("USING INDEX observations_by_source_time")),
+        "{latest_src:?}"
+    );
+    let latest_ws = details(
+        &journal,
+        LATEST_WORKSPACE_EVENT_SQL,
+        &[Param::Text("personal"), Param::Text(DATE)],
+    );
+    assert!(
+        latest_ws
+            .iter()
+            .any(|d| d.contains("USING INDEX observations_by_scope_time")),
+        "{latest_ws:?}"
+    );
+
+    let batch_payloads = joins(
+        &journal,
+        READ_RECORDS_SQL,
+        &[
+            Param::Text("personal"),
+            Param::Text(DATE),
+            Param::Text("[\"id1\",\"id2\"]"),
+        ],
+    );
+    let aliases: Vec<_> = batch_payloads.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(aliases, ["j", "r", "p"], "{batch_payloads:?}");
+    inner_loops_are_keyed(&batch_payloads);
+
+    let batch_items = joins(
+        &journal,
+        ITEMS_SQL,
+        &[
+            Param::Text("personal"),
+            Param::Text(DATE),
+            Param::Text("[\"id1\",\"id2\"]"),
+        ],
+    );
+    let aliases: Vec<_> = batch_items.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(aliases, ["j", "o", "e"], "{batch_items:?}");
+    inner_loops_are_keyed(&batch_items);
 }
