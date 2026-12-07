@@ -10,6 +10,8 @@ pub const REDACT_PADDING_PX: i32 = 4;
 pub const REDACT_RGBA: [u8; 4] = [8, 8, 8, 255];
 /// Cap on stored opaque masks; overflow merges into a bounding union.
 pub const MAX_MASKS: usize = 128;
+/// Maximum longest edge for stored/transmitted appshot PNGs (matches FAT-29 `MAX_STORED_LONG_EDGE`).
+pub const MAX_STORED_LONG_EDGE: u32 = 1568;
 /// Maximum allowed image dimension on either axis.
 pub const MAX_IMAGE_DIM: u32 = 4096;
 /// Maximum allowed total pixels (`4096 * 4096`).
@@ -41,12 +43,17 @@ pub struct ModalityStatus {
 }
 
 /// Optional redacted PNG payload emitted when `--with-image` succeeds.
+/// Aligned directly with `FAT-29`'s `CaptureImageJson` wire contract so
+/// `fatfish-walker --with-image` pipes straight into `fatfish capture --image`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ImagePayload {
-    pub mime: String,
-    pub bytes_base64: String,
+    pub mime_type: String,
+    pub data_base64: String,
     pub width: u32,
     pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub opaque_masks_in_stored_pixels: Vec<MaskRect>,
     pub redacted_rects_count: usize,
     pub tiled_dhash_base64: String,
 }
@@ -91,8 +98,10 @@ const EXCLUDED_EXACT_BUNDLES: &[&str] = &[
     "org.torproject.torbrowser",
     "torbrowser",
     "tor-browser",
+    "tor browser",
     "org.gnome.seahorse",
     "org.gnome.seahorse.application",
+    "org.gnome.world.secrets",
     "seahorse",
     "gnome-keyring",
     "org.gnome.keyring",
@@ -104,12 +113,19 @@ const EXCLUDED_EXACT_BUNDLES: &[&str] = &[
     "1password",
     "bitwarden",
     "keepassxc",
+    "keepass",
+    "keepass2",
+    "keepassx",
     "proton-pass",
     "protonpass",
     "enpass",
     "dashlane",
     "lastpass",
     "nordpass",
+    "ledger-live-desktop",
+    "ledger-live",
+    "io.trezor.suite",
+    "trezor-suite",
     "sh.fatfish.inspector",
 ];
 
@@ -121,7 +137,7 @@ const EXCLUDED_BUNDLE_PREFIXES: &[&str] = &[
     "com.apple.localauthentication",
     "com.apple.authkit",
     "com.apple.authenticationservices",
-    "com.apple.security.",
+    "com.apple.security",
     "com.apple.coreauthui",
     "com.apple.systempreferences.security",
     "com.dashlane",
@@ -136,14 +152,22 @@ const EXCLUDED_BUNDLE_PREFIXES: &[&str] = &[
     "com.authy",
     "com.yubico",
     "org.gnome.seahorse",
+    "org.gnome.world.secrets",
     "org.torproject.torbrowser",
     "org.kde.kwallet",
+    "com.ledger",
+    "io.trezor",
+    "pinentry",
+    "polkit",
 ];
 
 const EXCLUDED_APP_NAMES: &[&str] = &[
     "1password",
     "bitwarden",
     "keepassxc",
+    "keepass",
+    "keepass2",
+    "keepassx",
     "proton pass",
     "protonpass",
     "enpass",
@@ -156,6 +180,9 @@ const EXCLUDED_APP_NAMES: &[&str] = &[
     "passwords and keys",
     "kwalletmanager",
     "keychain access",
+    "ledger live",
+    "trezor suite",
+    "pinentry",
 ];
 
 const BROWSER_BUNDLES: &[&str] = &[
@@ -250,7 +277,7 @@ pub fn is_excluded_bundle(bundle_id: &str) -> bool {
     }) {
         return true;
     }
-    lower.split(['.', '-', '_']).any(|seg| {
+    lower.split(['.', '-', '_', ' ']).any(|seg| {
         matches!(
             seg,
             "bank"
@@ -258,6 +285,9 @@ pub fn is_excluded_bundle(bundle_id: &str) -> bool {
                 | "1password"
                 | "bitwarden"
                 | "keepassxc"
+                | "keepass"
+                | "keepass2"
+                | "keepassx"
                 | "keychainaccess"
                 | "seahorse"
                 | "kwallet"
@@ -266,8 +296,299 @@ pub fn is_excluded_bundle(bundle_id: &str) -> bool {
                 | "lastpass"
                 | "enpass"
                 | "protonpass"
-        )
+                | "ledger"
+                | "trezor"
+                | "coinbase"
+                | "revolut"
+                | "wise"
+                | "stripe"
+                | "chase"
+                | "wellsfargo"
+                | "bankofamerica"
+                | "citibank"
+                | "schwab"
+                | "fidelity"
+                | "vanguard"
+                | "pinentry"
+                | "polkit"
+                | "askpass"
+        ) || seg.starts_with("pinentry")
+            || seg.contains("askpass")
+            || seg.starts_with("polkit")
     })
+}
+
+/// Fail-closed pre-capture secret detector aligned with `fatfish` (`src/engine/ingest.rs`)
+/// so `fatfish-walker --with-image` suppresses pixels whenever raw window text or title
+/// contains a credential/secret token.
+pub fn looks_secret(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if text.contains("-----BEGIN ") && text.contains(" PRIVATE KEY-----") {
+        return true;
+    }
+    for prefix in [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-ant-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+    ] {
+        if text.contains(prefix) {
+            return true;
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(rest) = text.get(i..) {
+            if (rest.starts_with("AKIA") || rest.starts_with("ASIA"))
+                && rest.len() >= 20
+                && rest.as_bytes()[4..20]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return true;
+            }
+            if rest.starts_with("AIza")
+                && rest.len() >= 39
+                && rest.as_bytes()[4..39]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            {
+                return true;
+            }
+            if let Some(after) = rest.strip_prefix("sk-") {
+                let run = after
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+                    .count();
+                if run >= 20 {
+                    return true;
+                }
+            }
+            if let Some(after) = rest
+                .strip_prefix("Bearer ")
+                .or_else(|| rest.strip_prefix("bearer "))
+            {
+                let run = after
+                    .bytes()
+                    .take_while(|b| !b.is_ascii_whitespace())
+                    .count();
+                if run >= 20 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    for line in text.lines() {
+        let trimmed = line
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':' || c == '|' || c == ' ');
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let key = lhs.trim().trim_start_matches("export ").trim();
+            let val = rhs.trim().trim_matches(|c| c == '"' || c == '\'');
+            if val.len() >= 8
+                && !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                && [
+                    "SECRET",
+                    "TOKEN",
+                    "PASSWORD",
+                    "PASSWD",
+                    "API_KEY",
+                    "PRIVATE_KEY",
+                ]
+                .iter()
+                .any(|kw| key.contains(kw))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Projects AT-SPI screen-space password rectangles into X11 window-buffer pixels using
+/// the AT-SPI `Frame` screen geometry (`frame_rect`) and X11 window geometry (`origin_x/y`,
+/// `win_w/h`). Handles HiDPI scale cleanly (`floor`/`ceil` in `f64`/`i64`) and fails closed
+/// if the window moved or aspect/scale does not match.
+pub fn project_screen_masks(
+    frame_rect: Option<MaskRect>,
+    win_origin_x: i32,
+    win_origin_y: i32,
+    win_w: u32,
+    win_h: u32,
+    screen_rects: &[MaskRect],
+) -> Result<Vec<MaskRect>, String> {
+    if screen_rects.is_empty() {
+        return Ok(Vec::new());
+    }
+    if win_w == 0 || win_h == 0 {
+        return Err("empty window dimensions for mask projection".into());
+    }
+    let frame = frame_rect
+        .ok_or_else(|| "missing AT-SPI frame extents for password masking".to_string())?;
+    if frame.width <= 0 || frame.height <= 0 {
+        return Err("non-positive AT-SPI frame extents".into());
+    }
+    let sx = f64::from(win_w) / f64::from(frame.width);
+    let sy = f64::from(win_h) / f64::from(frame.height);
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || !(0.5..=4.0).contains(&sx)
+        || !(0.5..=4.0).contains(&sy)
+        || (sx - sy).abs() > 0.20
+    {
+        return Err(format!("AT-SPI frame scale mismatch ({sx:.2}x, {sy:.2}x)"));
+    }
+    let dx_unscaled = (f64::from(frame.x) - f64::from(win_origin_x)).abs();
+    let dy_unscaled = (f64::from(frame.y) - f64::from(win_origin_y)).abs();
+    let dx_scaled = (f64::from(frame.x) * sx - f64::from(win_origin_x)).abs();
+    let dy_scaled = (f64::from(frame.y) * sy - f64::from(win_origin_y)).abs();
+    let origin_ok = (dx_unscaled <= 160.0 && dy_unscaled <= 160.0)
+        || (dx_scaled <= 160.0 && dy_scaled <= 160.0);
+    if !origin_ok {
+        return Err("AT-SPI frame origin drifted from X11 window geometry".into());
+    }
+
+    let mut out = Vec::with_capacity(screen_rects.len());
+    for r in screen_rects {
+        if r.width <= 0 || r.height <= 0 {
+            return Err("non-positive password rect".into());
+        }
+        let rel_x0 = (i64::from(r.x) - i64::from(frame.x)) as f64 * sx;
+        let rel_y0 = (i64::from(r.y) - i64::from(frame.y)) as f64 * sy;
+        let rel_x1 = (i64::from(r.x) + i64::from(r.width) - i64::from(frame.x)) as f64 * sx;
+        let rel_y1 = (i64::from(r.y) + i64::from(r.height) - i64::from(frame.y)) as f64 * sy;
+        let x0 = rel_x0
+            .floor()
+            .clamp(i64::from(i32::MIN) as f64, i64::from(i32::MAX) as f64) as i32;
+        let y0 = rel_y0
+            .floor()
+            .clamp(i64::from(i32::MIN) as f64, i64::from(i32::MAX) as f64) as i32;
+        let x1 = rel_x1
+            .ceil()
+            .clamp(i64::from(i32::MIN) as f64, i64::from(i32::MAX) as f64) as i32;
+        let y1 = rel_y1
+            .ceil()
+            .clamp(i64::from(i32::MIN) as f64, i64::from(i32::MAX) as f64) as i32;
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w <= 0 || h <= 0 {
+            return Err("projected password rect collapsed to empty".into());
+        }
+        out.push(MaskRect {
+            x: x0,
+            y: y0,
+            width: w,
+            height: h,
+        });
+    }
+    Ok(out)
+}
+
+/// Downscales an RGBA8 frame to `max(w, h) <= max_long_edge` (integer box averaging),
+/// scales every mask rect via conservative `floor`/`ceil` projection, re-paints solid
+/// `#080808` over the scaled masks, and verifies every mask pixel (matching `FAT-29`).
+pub fn downscale_and_repaint_masks(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    masks: &[MaskRect],
+    max_long_edge: u32,
+) -> Result<(Vec<u8>, u32, u32, Vec<MaskRect>), String> {
+    check_rgba_buffer(rgba, width, height)?;
+    if width <= max_long_edge && height <= max_long_edge {
+        return Ok((rgba.to_vec(), width, height, masks.to_vec()));
+    }
+    let (sw, sh) = if width >= height {
+        let sh = ((u64::from(height) * u64::from(max_long_edge) + u64::from(width) / 2)
+            / u64::from(width))
+        .max(1) as u32;
+        (max_long_edge.max(1), sh)
+    } else {
+        let sw = ((u64::from(width) * u64::from(max_long_edge) + u64::from(height) / 2)
+            / u64::from(height))
+        .max(1) as u32;
+        (sw, max_long_edge.max(1))
+    };
+    let w = width as usize;
+    let h = height as usize;
+    let dsw = sw as usize;
+    let dsh = sh as usize;
+    let mut out = vec![0u8; dsw * dsh * 4];
+    for dy in 0..dsh {
+        let y0 = dy * h / dsh;
+        let y1 = (((dy + 1) * h).div_ceil(dsh)).max(y0 + 1).min(h);
+        for dx in 0..dsw {
+            let x0 = dx * w / dsw;
+            let x1 = (((dx + 1) * w).div_ceil(dsw)).max(x0 + 1).min(w);
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let row = &rgba[(y * w + x0) * 4..(y * w + x1) * 4];
+                for px in row.chunks_exact(4) {
+                    sum[0] += u64::from(px[0]);
+                    sum[1] += u64::from(px[1]);
+                    sum[2] += u64::from(px[2]);
+                    sum[3] += u64::from(px[3]);
+                    count += 1;
+                }
+            }
+            let dst = (dy * dsw + dx) * 4;
+            if count > 0 {
+                for c in 0..4 {
+                    out[dst + c] = (sum[c] / count) as u8;
+                }
+            }
+        }
+    }
+    let sx = f64::from(sw) / f64::from(width);
+    let sy = f64::from(sh) / f64::from(height);
+    let mut scaled_masks = Vec::with_capacity(masks.len());
+    for m in masks {
+        let x0 = ((f64::from(m.x) * sx).floor() as i64).clamp(0, i64::from(sw));
+        let y0 = ((f64::from(m.y) * sy).floor() as i64).clamp(0, i64::from(sh));
+        let x1 =
+            (((f64::from(m.x) + f64::from(m.width)) * sx).ceil() as i64).clamp(0, i64::from(sw));
+        let y1 =
+            (((f64::from(m.y) + f64::from(m.height)) * sy).ceil() as i64).clamp(0, i64::from(sh));
+        let mw = (x1 - x0).max(1).min(i64::from(sw) - x0) as i32;
+        let mh = (y1 - y0).max(1).min(i64::from(sh) - y0) as i32;
+        scaled_masks.push(MaskRect {
+            x: x0 as i32,
+            y: y0 as i32,
+            width: mw,
+            height: mh,
+        });
+    }
+    let stride = dsw * 4;
+    for mask in &scaled_masks {
+        let x0 = mask.x as usize;
+        let y0 = mask.y as usize;
+        let x1 = (x0 + mask.width as usize).min(dsw);
+        let y1 = (y0 + mask.height as usize).min(dsh);
+        for y in y0..y1 {
+            let row = y * stride;
+            for x in x0..x1 {
+                let off = row + x * 4;
+                out[off..off + 4].copy_from_slice(&REDACT_RGBA);
+            }
+        }
+    }
+    verify_opaque_masks(&out, sw, sh, &scaled_masks)?;
+    Ok((out, sw, sh, scaled_masks))
 }
 
 /// Returns true if `bundle_id` or `app_name` identifies a web browser.
@@ -383,7 +704,7 @@ pub fn apply_masks(
         let x1 = (i64::from(rect.x) + i64::from(rect.width) + pad).clamp(0, w_i64);
         let y1 = (i64::from(rect.y) + i64::from(rect.height) + pad).clamp(0, h_i64);
         if x1 <= x0 || y1 <= y0 {
-            continue;
+            return Err("password mask rect fell outside image bounds".into());
         }
         let clamped = MaskRect {
             x: x0 as i32,
@@ -492,6 +813,21 @@ pub fn unpack_zpixmap_to_rgba(data: &[u8], fmt: &ZPixmapFormat) -> Result<Vec<u8
     if rm == 0 || gm == 0 || bm == 0 || (rm & gm) != 0 || (rm & bm) != 0 || (gm & bm) != 0 {
         return Err("invalid ZPixmap visual RGB masks".into());
     }
+    if fmt.bits_per_pixel == 24 && ((rm | gm | bm) >> 24) != 0 {
+        return Err("invalid 24bpp ZPixmap RGB mask outside pixel width".into());
+    }
+    let r_chan = ChannelMask::new(rm);
+    let g_chan = ChannelMask::new(gm);
+    let b_chan = ChannelMask::new(bm);
+    for ch in [&r_chan, &g_chan, &b_chan] {
+        let plus_one = ch
+            .max
+            .checked_add(1)
+            .ok_or("non-contiguous ZPixmap RGB mask")?;
+        if !plus_one.is_power_of_two() {
+            return Err("non-contiguous ZPixmap RGB mask".into());
+        }
+    }
 
     let w = fmt.width as usize;
     let h = fmt.height as usize;
@@ -512,9 +848,6 @@ pub fn unpack_zpixmap_to_rgba(data: &[u8], fmt: &ZPixmapFormat) -> Result<Vec<u8
         return Err("ZPixmap buffer shorter than expected".into());
     }
 
-    let r_chan = ChannelMask::new(rm);
-    let g_chan = ChannelMask::new(gm);
-    let b_chan = ChannelMask::new(bm);
     let bytes_per_pixel = bpp / 8;
 
     let mut rgba = vec![0u8; w * h * 4];
@@ -788,14 +1121,22 @@ mod tests {
                 width: 5,
                 height: 3,
             },
-            // Completely outside bounds is skipped cleanly.
-            MaskRect {
-                x: 100,
-                y: 100,
-                width: 10,
-                height: 10,
-            },
         ];
+        // Completely outside bounds fails closed instead of silently skipping.
+        assert!(
+            apply_masks(
+                &mut rgba,
+                w,
+                h,
+                &[MaskRect {
+                    x: 100,
+                    y: 100,
+                    width: 10,
+                    height: 10,
+                }],
+            )
+            .is_err()
+        );
         let masks = apply_masks(&mut rgba, w, h, &rects).unwrap();
         assert_eq!(
             masks,
@@ -1023,6 +1364,104 @@ mod tests {
         // Base64 round-trip produces exact 128 bytes.
         let b64 = encode_base64(&h3);
         assert_eq!(decode_base64(&b64), h3);
+
+        // P2-2: Non-divisible & tiny edge dimensions (1x1, 3x3, 17x19) never panic or fail.
+        for &(ew, eh) in &[(1u32, 1u32), (3, 3), (17, 19)] {
+            let mut small = vec![0u8; (ew * eh * 4) as usize];
+            for y in 0..eh {
+                for x in 0..ew {
+                    let off = ((y * ew + x) * 4) as usize;
+                    small[off] = ((x * 23 + y * 7) & 0xff) as u8;
+                    small[off + 1] = ((x * 11 + y * 19) & 0xff) as u8;
+                    small[off + 2] = 128;
+                    small[off + 3] = 255;
+                }
+            }
+            let dh = tiled_dhash_4x4(&small, ew, eh).unwrap();
+            assert_eq!(dh.len(), DHASH_BYTES);
+            assert_eq!(dh, tiled_dhash_4x4(&small, ew, eh).unwrap());
+        }
+    }
+
+    #[test]
+    fn carbon_audit_p0_and_p1_regressions() {
+        let mut rgba = vec![200u8; 64 * 64 * 4];
+        let oob = [MaskRect {
+            x: 500,
+            y: 500,
+            width: 40,
+            height: 20,
+        }];
+        assert!(apply_masks(&mut rgba, 64, 64, &oob).is_err());
+
+        let frame = MaskRect {
+            x: 100,
+            y: 50,
+            width: 400,
+            height: 300,
+        };
+        let pw = [MaskRect {
+            x: 120,
+            y: 80,
+            width: 100,
+            height: 24,
+        }];
+        let proj = project_screen_masks(Some(frame), 200, 100, 800, 600, &pw).unwrap();
+        assert_eq!(
+            proj,
+            vec![MaskRect {
+                x: 40,
+                y: 60,
+                width: 200,
+                height: 48
+            }]
+        );
+        assert!(project_screen_masks(Some(frame), 700, 700, 800, 600, &pw).is_err());
+
+        assert!(looks_secret("AKIAIOSFODNN7EXAMPLE"));
+        assert!(looks_secret("sk-proj1234567890abcdefghij"));
+        assert!(looks_secret("12 | API_KEY=supersecretvalue123"));
+        assert!(!looks_secret("Release notes for checkout"));
+
+        let (big_w, big_h) = (2000u32, 1000u32);
+        let mut big = vec![180u8; (big_w * big_h * 4) as usize];
+        let m = apply_masks(
+            &mut big,
+            big_w,
+            big_h,
+            &[MaskRect {
+                x: 200,
+                y: 100,
+                width: 300,
+                height: 60,
+            }],
+        )
+        .unwrap();
+        let (scaled, sw, sh, sm) =
+            downscale_and_repaint_masks(&big, big_w, big_h, &m, MAX_STORED_LONG_EDGE).unwrap();
+        assert_eq!(sw, MAX_STORED_LONG_EDGE);
+        assert!(sh < 1000);
+        assert_eq!(sm.len(), 1);
+        verify_opaque_masks(&scaled, sw, sh, &sm).unwrap();
+
+        assert!(check_window_exclusion("tor browser", "Navigator", "Home").is_some());
+        assert!(
+            check_window_exclusion("ledger-live-desktop", "Ledger Live", "Portfolio").is_some()
+        );
+        assert!(check_window_exclusion("pinentry-gtk-2", "pinentry", "Passphrase").is_some());
+        assert!(check_window_exclusion("ssh-askpass", "askpass", "Enter").is_some());
+        let bad_mask = ZPixmapFormat {
+            width: 1,
+            height: 1,
+            depth: 24,
+            bits_per_pixel: 24,
+            scanline_pad: 8,
+            byte_order: ByteOrder::LsbFirst,
+            red_mask: 0xff00_0000,
+            green_mask: 0x0000_ff00,
+            blue_mask: 0x0000_00ff,
+        };
+        assert!(unpack_zpixmap_to_rgba(&[0, 0, 0], &bad_mask).is_err());
     }
 
     #[test]
@@ -1215,10 +1654,18 @@ mod tests {
                 image: "ok".into(),
             }),
             image: Some(ImagePayload {
-                mime: "image/png".into(),
-                bytes_base64: encode_base64(b"png"),
+                mime_type: "image/png".into(),
+                data_base64: encode_base64(b"png"),
                 width: 640,
                 height: 480,
+                original_width: 640,
+                original_height: 480,
+                opaque_masks_in_stored_pixels: vec![MaskRect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 30,
+                }],
                 redacted_rects_count: 1,
                 tiled_dhash_base64: encode_base64(&[0u8; DHASH_BYTES]),
             }),
@@ -1227,10 +1674,11 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&with_image_wire).unwrap()).unwrap();
         assert_eq!(val["modality_status"]["ax"], "ok");
         assert_eq!(val["modality_status"]["image"], "ok");
-        assert_eq!(val["image"]["mime"], "image/png");
+        assert_eq!(val["image"]["mime_type"], "image/png");
         assert_eq!(val["image"]["width"], 640);
         assert_eq!(val["image"]["height"], 480);
         assert_eq!(val["image"]["redacted_rects_count"], 1);
+        assert_eq!(val["image"]["opaque_masks_in_stored_pixels"][0]["x"], 10);
         assert_eq!(
             decode_base64(val["image"]["tiled_dhash_base64"].as_str().unwrap()).len(),
             128

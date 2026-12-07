@@ -15,7 +15,7 @@ pub use crate::runtime::sink::Issue;
 pub use consent::{Ask, Consent, Hold, Set};
 pub use ingest::{Ingested, Line, Reject, looks_secret};
 pub use lens::Window;
-pub use moments::{Moment, group_moments};
+pub use moments::{Moment, group_moments, group_moments_with_images};
 pub use status::{Continuity, Gap, Health, Source, State, upgrade_line};
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -634,6 +634,27 @@ pub trait Reads {
             self.journal().recent(&agents(), &filter, query.limit)?,
             query,
         )
+    }
+
+    /// Clusters recent items into calm Moments, over-fetching before clustering so a
+    /// moment is never torn across `--limit`, and populating real `has_image` status.
+    fn recent_moments(
+        &self,
+        query: &Query,
+        now: OffsetDateTime,
+        offset: &dyn Fn(i64) -> time::UtcOffset,
+    ) -> Result<Vec<Moment>, Error> {
+        let filter = filter(self.journal(), query)?;
+        let fetch_limit = query.limit.saturating_mul(8).clamp(80, 500);
+        let records = self.journal().recent(&agents(), &filter, fetch_limit)?;
+        let mut pairs = Vec::with_capacity(records.len());
+        for record in &records {
+            let has_image = record.image_availability == "retained";
+            pairs.push((hit(record, query.snippet_bytes)?, has_image));
+        }
+        let mut grouped = moments::group_moments_with_images(&pairs, now, offset);
+        grouped.truncate(query.limit);
+        Ok(grouped)
     }
 
     /// One item by its id, its whole text as the snippet; `not_found` when no

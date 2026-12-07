@@ -134,17 +134,45 @@ fn linux() -> Result<i32, String> {
             "ok"
         }
         .to_string();
-        let window_title = walked
+        let node_title = walked
             .nodes
             .first()
             .map(|node| node.title.as_str())
-            .filter(|title| !title.is_empty())
-            .unwrap_or(&focused.title);
-        if rules::is_excluded_window(&bundle, &app, window_title) {
+            .unwrap_or("");
+        let excluded = rules::is_excluded_window(&bundle, &app, node_title)
+            || rules::is_excluded_window(&bundle, &app, &focused.title)
+            || rules::is_excluded_window(&focused.class, &focused.instance, &focused.title);
+        let raw_secret = fatfish_walker::image::looks_secret(&focused.title)
+            || fatfish_walker::image::looks_secret(&app)
+            || walked.nodes.iter().any(|n| {
+                fatfish_walker::image::looks_secret(&n.title)
+                    || fatfish_walker::image::looks_secret(&n.description)
+                    || fatfish_walker::image::looks_secret(&n.value)
+                    || fatfish_walker::image::looks_secret(&n.url)
+            });
+        if excluded {
             (
                 Some(ModalityStatus {
                     ax,
                     image: "excluded".into(),
+                }),
+                None,
+            )
+        } else if raw_secret {
+            (
+                Some(ModalityStatus {
+                    ax,
+                    image: "secret_detected".into(),
+                }),
+                None,
+            )
+        } else if walked.title_only {
+            // Fail closed: windows with no AT-SPI tree or containing a terminal role
+            // cannot be audited for password fields or scrollback secrets.
+            (
+                Some(ModalityStatus {
+                    ax,
+                    image: "unavailable".into(),
                 }),
                 None,
             )
@@ -166,7 +194,7 @@ fn linux() -> Result<i32, String> {
                 None,
             )
         } else {
-            capture_x11_image(focused.xid, &walked.password_rects, ax)
+            capture_x11_image(focused.xid, walked.frame_rect, &walked.password_rects, ax)
         }
     } else {
         (None, None)
@@ -188,6 +216,7 @@ fn linux() -> Result<i32, String> {
 #[cfg(target_os = "linux")]
 fn capture_x11_image(
     xid: u32,
+    frame_rect: Option<MaskRect>,
     password_rects: &[MaskRect],
     ax: String,
 ) -> (Option<ModalityStatus>, Option<ImagePayload>) {
@@ -200,15 +229,22 @@ fn capture_x11_image(
             None,
         );
     };
-    let rel_rects: Vec<MaskRect> = password_rects
-        .iter()
-        .map(|r| MaskRect {
-            x: r.x.saturating_sub(shot.origin_x),
-            y: r.y.saturating_sub(shot.origin_y),
-            width: r.width,
-            height: r.height,
-        })
-        .collect();
+    let Ok(rel_rects) = fatfish_walker::image::project_screen_masks(
+        frame_rect,
+        shot.origin_x,
+        shot.origin_y,
+        shot.width,
+        shot.height,
+        password_rects,
+    ) else {
+        return (
+            Some(ModalityStatus {
+                ax,
+                image: "redacted_failed".into(),
+            }),
+            None,
+        );
+    };
     let Ok(applied) =
         fatfish_walker::image::apply_masks(&mut shot.rgba, shot.width, shot.height, &rel_rects)
     else {
@@ -220,8 +256,26 @@ fn capture_x11_image(
             None,
         );
     };
-    let Ok(dhash) = fatfish_walker::image::tiled_dhash_4x4(&shot.rgba, shot.width, shot.height)
+    let orig_w = shot.width;
+    let orig_h = shot.height;
+    let Ok((stored_rgba, stored_w, stored_h, stored_masks)) =
+        fatfish_walker::image::downscale_and_repaint_masks(
+            &shot.rgba,
+            orig_w,
+            orig_h,
+            &applied,
+            fatfish_walker::image::MAX_STORED_LONG_EDGE,
+        )
     else {
+        return (
+            Some(ModalityStatus {
+                ax,
+                image: "redacted_failed".into(),
+            }),
+            None,
+        );
+    };
+    let Ok(dhash) = fatfish_walker::image::tiled_dhash_4x4(&stored_rgba, stored_w, stored_h) else {
         return (
             Some(ModalityStatus {
                 ax,
@@ -230,8 +284,7 @@ fn capture_x11_image(
             None,
         );
     };
-    let Ok(png) = fatfish_walker::image::encode_rgba_png(&shot.rgba, shot.width, shot.height)
-    else {
+    let Ok(png) = fatfish_walker::image::encode_rgba_png(&stored_rgba, stored_w, stored_h) else {
         return (
             Some(ModalityStatus {
                 ax,
@@ -240,17 +293,21 @@ fn capture_x11_image(
             None,
         );
     };
+    let redacted_rects_count = stored_masks.len();
     (
         Some(ModalityStatus {
             ax,
             image: "ok".into(),
         }),
         Some(ImagePayload {
-            mime: "image/png".into(),
-            bytes_base64: fatfish_walker::image::encode_base64(&png),
-            width: shot.width,
-            height: shot.height,
-            redacted_rects_count: applied.len(),
+            mime_type: "image/png".into(),
+            data_base64: fatfish_walker::image::encode_base64(&png),
+            width: stored_w,
+            height: stored_h,
+            original_width: orig_w,
+            original_height: orig_h,
+            opaque_masks_in_stored_pixels: stored_masks,
+            redacted_rects_count,
             tiled_dhash_base64: fatfish_walker::image::encode_base64(&dhash),
         }),
     )

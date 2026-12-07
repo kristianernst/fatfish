@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use fatfish_spikes::engine::{
     Ask, Brief, Consent, Continuity, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query,
-    Reader, Reads, Reject, Selector, Status, Window, group_moments,
+    Reader, Reads, Reject, Selector, Status, Window,
 };
 use fatfish_spikes::journal::RUNTIME_TELEMETRY_OFF;
 use fatfish_spikes::policy::clock::MonotonicClock;
@@ -411,15 +411,18 @@ impl Cli {
                 Ok(status::exit(&health))
             }
             "recent" => {
-                let hits = reader()?.recent(&query).map_err(|e| self.since_usage(e))?;
                 let filtered = self.args.has("--since") || self.args.has("--feeder");
                 let empty = match filtered {
                     true => "Nothing matched these filters. Loosen --since or --feeder",
                     false => "Nothing stored yet. See fatfish ingest --help",
                 };
                 if self.args.has("--moments") {
-                    self.moments(&hits, empty)
+                    let moments = reader()?
+                        .recent_moments(&query, OffsetDateTime::now_utc(), &local_offset)
+                        .map_err(|e| self.since_usage(e))?;
+                    self.moments(&moments, empty)
                 } else {
+                    let hits = reader()?.recent(&query).map_err(|e| self.since_usage(e))?;
                     self.hits(&hits, empty)
                 }
             }
@@ -895,8 +898,7 @@ impl Cli {
         Ok(0)
     }
 
-    fn moments(&self, hits: &[Hit], empty: &str) -> Result<u8, Fail> {
-        let moments = group_moments(hits, OffsetDateTime::now_utc(), &local_offset);
+    fn moments(&self, moments: &[fatfish_spikes::engine::Moment], empty: &str) -> Result<u8, Fail> {
         if self.json {
             emit(Ordered(&[
                 ("schema_version", json!(1)),
@@ -907,7 +909,7 @@ impl Cli {
                 say(empty)?;
             }
         } else {
-            for line in rows::moments(&moments) {
+            for line in rows::moments(moments) {
                 say(&line)?;
             }
         }

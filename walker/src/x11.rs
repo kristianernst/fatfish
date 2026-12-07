@@ -65,7 +65,7 @@ pub fn capture_window_image(xid: Window) -> Result<CapturedWindowImage, String> 
     let (conn, screen_idx) = display_screen()?;
     let screen = &conn.setup().roots[screen_idx];
     let root = screen.root;
-    if xid == root {
+    if conn.setup().roots.iter().any(|s| s.root == xid) {
         return Err("Refusing root window capture.".into());
     }
     let geom = conn

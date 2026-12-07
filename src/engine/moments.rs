@@ -34,6 +34,7 @@ pub struct Moment {
 
 struct ParsedHit<'a> {
     hit: &'a Hit,
+    has_image: bool,
     unix_ns: Option<i128>,
     local: Option<OffsetDateTime>,
     app: Option<String>,
@@ -49,6 +50,25 @@ pub fn group_moments(
     now: OffsetDateTime,
     offset: &dyn Fn(i64) -> UtcOffset,
 ) -> Vec<Moment> {
+    let pairs: Vec<(&Hit, bool)> = hits.iter().map(|h| (h, false)).collect();
+    group_moments_refs(&pairs, now, offset)
+}
+
+/// Clusters observations carrying real image availability (`record.image_availability == "retained"`).
+pub fn group_moments_with_images(
+    hits: &[(Hit, bool)],
+    now: OffsetDateTime,
+    offset: &dyn Fn(i64) -> UtcOffset,
+) -> Vec<Moment> {
+    let pairs: Vec<(&Hit, bool)> = hits.iter().map(|(h, img)| (h, *img)).collect();
+    group_moments_refs(&pairs, now, offset)
+}
+
+fn group_moments_refs(
+    hits: &[(&Hit, bool)],
+    now: OffsetDateTime,
+    offset: &dyn Fn(i64) -> UtcOffset,
+) -> Vec<Moment> {
     if hits.is_empty() {
         return Vec::new();
     }
@@ -58,10 +78,11 @@ pub fn group_moments(
 
     let mut parsed: Vec<ParsedHit<'_>> = hits
         .iter()
-        .map(|hit| {
+        .map(|&(hit, has_image)| {
             let at = OffsetDateTime::parse(&hit.at, &Rfc3339).ok();
             ParsedHit {
                 hit,
+                has_image,
                 unix_ns: at.map(|t| t.unix_timestamp_nanos()),
                 local: at.map(local_of),
                 app: hit.locator.as_deref().and_then(clean_app_label),
@@ -168,6 +189,8 @@ fn build_moment(cluster: &[ParsedHit<'_>], today: Date, yesterday: Option<Date>)
     let id = stable_moment_id(&item_ids);
     let title = derive_title(cluster, &apps);
 
+    let has_image = cluster.iter().any(|entry| entry.has_image);
+
     Moment {
         id,
         day,
@@ -177,7 +200,7 @@ fn build_moment(cluster: &[ParsedHit<'_>], today: Date, yesterday: Option<Date>)
         title,
         apps,
         item_ids,
-        has_image: false,
+        has_image,
     }
 }
 
@@ -229,7 +252,9 @@ pub fn clean_app_label(raw: &str) -> Option<String> {
         return Some(name);
     }
     for suffix in [".desktop", ".app", ".exe"] {
-        if s.len() > suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+        if s.len() > suffix.len()
+            && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+        {
             s.truncate(s.len() - suffix.len());
             s = s.trim().to_owned();
         }
@@ -238,6 +263,13 @@ pub fn clean_app_label(raw: &str) -> Option<String> {
         return None;
     }
     let lower = s.to_ascii_lowercase();
+    // Never surface raw feeder names or placeholder dashes as human app labels.
+    if matches!(
+        lower.as_str(),
+        "-" | "window" | "windows" | "git" | "note" | "notes" | "shell" | "transcript" | "unknown"
+    ) {
+        return None;
+    }
     if let Some(known) = known_app_name(&lower) {
         return Some(known.to_owned());
     }
@@ -594,7 +626,12 @@ fn trim_trailing_clutter(s: &str) -> String {
 
 fn sentence_case(s: &str) -> String {
     let alpha_count = s.chars().filter(|c| c.is_alphabetic()).count();
-    let all_upper = alpha_count >= 2 && s.chars().all(|c| !c.is_lowercase());
+    let words_with_alpha = s
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_alphabetic()))
+        .count();
+    let all_upper =
+        alpha_count >= 8 && words_with_alpha >= 2 && s.chars().all(|c| !c.is_lowercase());
     if all_upper {
         let mut chars = s.chars();
         let Some(first) = chars.next() else {
@@ -628,7 +665,7 @@ fn cap_clean(s: &str, max_chars: usize) -> String {
     }
     let cut: String = s.chars().take(max_chars).collect();
     let trimmed = match cut.rfind(char::is_whitespace) {
-        Some(idx) if idx > max_chars / 2 => &cut[..idx],
+        Some(idx) if cut[..idx].chars().count() > max_chars / 2 => &cut[..idx],
         _ => cut.as_str(),
     };
     trim_trailing_clutter(trimmed)
@@ -1003,5 +1040,38 @@ mod tests {
         assert!(capped.chars().count() <= MAX_TITLE_CHARS);
         assert!(!capped.ends_with("..."));
         assert!(!capped.ends_with('…'));
+
+        // P0-5: Non-ASCII multi-byte locators never panic on suffix check.
+        assert_eq!(clean_app_label("日本語"), Some("日本語".to_owned()));
+        assert_eq!(clean_app_label("aé🎂"), Some("aé🎂".to_owned()));
+        assert_eq!(clean_app_label("日本語.app"), Some("日本語".to_owned()));
+
+        // P1-3: Placeholder/feeder locators never leak as human app labels.
+        for raw in ["window", "git", "note", "notes", "transcript", "-"] {
+            assert_eq!(clean_app_label(raw), None, "feeder word leaked: {raw}");
+        }
+
+        // P1-3: Real has_image propagates from records.
+        let with_img = [(
+            hit(
+                "img1",
+                "2026-10-08T13:00:00Z",
+                Feeder::Window,
+                Some("Firefox"),
+                "Checkout screen",
+            ),
+            true,
+        )];
+        let grouped_img = group_moments_with_images(&with_img, now, &utc);
+        assert!(grouped_img[0].has_image);
+
+        // P2-1: Short acronyms are preserved cleanly.
+        assert_eq!(sentence_case("PR #312"), "PR #312");
+        assert_eq!(sentence_case("FAT-30"), "FAT-30");
+        assert_eq!(sentence_case("SSH"), "SSH");
+        assert_eq!(
+            sentence_case("FIX BROKEN AUTH TOKEN"),
+            "Fix broken auth token"
+        );
     }
 }

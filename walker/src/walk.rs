@@ -27,6 +27,7 @@ const NULL_PATH: &str = "/org/a11y/atspi/null";
 pub struct Tree {
     pub app: String,
     pub nodes: Vec<Node>,
+    pub frame_rect: Option<MaskRect>,
     pub password_rects: Vec<MaskRect>,
     pub password_mask_failed: bool,
     pub title_only: bool,
@@ -286,6 +287,11 @@ async fn read_app(
         depth: 0,
         in_nav: false,
     };
+    let frame_rect = if with_image {
+        component_extents(conn, dest, &frame.path).await
+    } else {
+        None
+    };
     let Some(mut walked) = walk(conn, root, with_image).await else {
         return title_only(focus);
     };
@@ -302,6 +308,7 @@ async fn read_app(
     Tree {
         app,
         nodes: walked.nodes,
+        frame_rect,
         password_rects: walked.password_rects,
         password_mask_failed: walked.password_mask_failed,
         title_only: false,
@@ -353,9 +360,29 @@ async fn walk(conn: &Connection, root: Job, with_image: bool) -> Option<Walked> 
         };
         for (slot, result) in batch.into_iter().zip(results) {
             let (node, children) = match result {
-                None => continue,
+                None => {
+                    if with_image {
+                        password_mask_failed = true;
+                    }
+                    continue;
+                }
+                Some(Read::Failed) => {
+                    password_mask_failed = true;
+                    continue;
+                }
                 Some(Read::Terminal) => return None,
-                Some(Read::Node(node, children)) => (node, children),
+                Some(Read::Node(node, children, extra_mask, children_failed)) => {
+                    if with_image && children_failed {
+                        password_mask_failed = true;
+                    }
+                    if let Some(mask) = extra_mask {
+                        match mask {
+                            Some(rect) => password_rects.push(rect),
+                            None => password_mask_failed = true,
+                        }
+                    }
+                    (node, children)
+                }
                 Some(Read::Secret(node, rect)) => {
                     match rect {
                         Some(rect) => password_rects.push(rect),
@@ -409,12 +436,15 @@ async fn walk(conn: &Connection, root: Job, with_image: bool) -> Option<Walked> 
 
 enum Read {
     Terminal,
-    Node(Node, Vec<Job>),
+    Failed,
+    Node(Node, Vec<Job>, Option<Option<MaskRect>>, bool),
     Secret(Node, Option<MaskRect>),
 }
 
 async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Read> {
-    let node = proxy(conn, &job.dest, &job.path).await.ok()?;
+    let Ok(node) = proxy(conn, &job.dest, &job.path).await else {
+        return if with_image { Some(Read::Failed) } else { None };
+    };
     // Calls in one zip go out together, so a node costs three round trips.
     // Name and text wait until the node is known not to be a secret.
     let ((role, state), (attrs, list)) = zip(
@@ -422,6 +452,9 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
         zip(node.get_attributes(), node.get_children()),
     )
     .await;
+    if with_image && (role.is_err() || attrs.is_err()) {
+        return Some(Read::Failed);
+    }
     let role = role.unwrap_or(Role::Invalid);
     let state = state.unwrap_or_else(|_| StateSet::empty());
     let attrs = attrs.unwrap_or_default();
@@ -436,7 +469,7 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
             let rect = component_extents(conn, &job.dest, &job.path).await;
             return Some(Read::Secret(node, rect));
         }
-        return Some(Read::Node(node, Vec::new()));
+        return Some(Read::Node(node, Vec::new(), None, false));
     }
     let ((title, description), ifaces) =
         zip(zip(node.name(), node.description()), node.get_interfaces()).await;
@@ -444,11 +477,18 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
     let mut description = description.unwrap_or_default();
     let ifaces = ifaces.ok();
     let has = |iface| ifaces.as_ref().is_some_and(|set| set.contains(iface));
+    let mut hidden_text_entry = false;
     let text = async {
         if mapped.read_text && has(Interface::Text) {
-            text_of(conn, &job.dest, &job.path).await
+            text_of(
+                conn,
+                &job.dest,
+                &job.path,
+                with_image && matches!(role, Role::Text | Role::Entry),
+            )
+            .await
         } else {
-            String::new()
+            (String::new(), false)
         }
     };
     let link = async {
@@ -460,7 +500,15 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
             String::new()
         }
     };
-    let (mut value, mut url) = zip(text, link).await;
+    let ((mut value, hidden), mut url) = zip(text, link).await;
+    if hidden {
+        hidden_text_entry = true;
+    }
+    let extra_mask = if with_image && hidden_text_entry {
+        Some(component_extents(conn, &job.dest, &job.path).await)
+    } else {
+        None
+    };
     if value.is_empty() && mapped.value_from_name {
         value.clone_from(&title);
     }
@@ -489,7 +537,7 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
         focused: state.contains(State::Focused),
     };
     let Ok(list) = list else {
-        return Some(Read::Node(node, Vec::new()));
+        return Some(Read::Node(node, Vec::new(), extra_mask, true));
     };
     let in_nav = job.in_nav || mapped.subrole == "AXLandmarkNavigation";
     let mut children = Vec::new();
@@ -505,7 +553,7 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
             in_nav,
         });
     }
-    Some(Read::Node(node, children))
+    Some(Read::Node(node, children, extra_mask, false))
 }
 
 fn blank(depth: usize, role: &'static str, subrole: &'static str) -> Node {
@@ -522,16 +570,23 @@ fn blank(depth: usize, role: &'static str, subrole: &'static str) -> Node {
     }
 }
 
-async fn text_of(conn: &Connection, dest: &str, path: &str) -> String {
+async fn text_of(conn: &Connection, dest: &str, path: &str, detect_hidden: bool) -> (String, bool) {
     let Ok(text) = text_proxy(conn, dest, path).await else {
-        return String::new();
+        return (String::new(), false);
     };
     // End offset -1 is the end of the string. A positive end offset reads a
     // hidden entry; -1 does not, so password text stays on the other side.
-    text.get_text(0, -1)
+    let value = text
+        .get_text(0, -1)
         .await
         .map(|value| last_chars(&value, MAX_CHARS as usize).to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let hidden = if detect_hidden && value.is_empty() {
+        text.character_count().await.unwrap_or(0) > 0
+    } else {
+        false
+    };
+    (value, hidden)
 }
 
 async fn text_proxy<'a>(
@@ -610,6 +665,7 @@ fn title_only(focus: &Focus) -> Tree {
             selected: false,
             focused: true,
         }],
+        frame_rect: None,
         password_rects: Vec::new(),
         password_mask_failed: false,
         title_only: true,

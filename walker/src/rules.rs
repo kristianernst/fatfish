@@ -139,7 +139,10 @@ fn secret_attr(attrs: &HashMap<String, String>) -> bool {
         key == "password"
             || key == "protected"
             || key.contains("password")
-            || value.split_whitespace().any(|word| word == "password")
+            || value.contains("password")
+            || value.contains("one-time-code")
+            || ((key == "input-purpose" || key == "autocomplete")
+                && value.split([' ', '-', '_']).any(|w| w == "pin"))
     })
 }
 

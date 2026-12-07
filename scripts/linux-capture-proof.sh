@@ -275,13 +275,14 @@ assert ms.get("image") == "ok", f"unexpected modality_status.image: {ms!r}"
 
 img = payload.get("image")
 assert isinstance(img, dict), "missing image payload"
-assert img.get("mime") == "image/png", f"unexpected mime: {img.get('mime')!r}"
-assert img.get("redacted_rects_count", 0) >= 1, f"expected >=1 redacted rect: {img!r}"
+assert img.get("mime_type") == "image/png", f"unexpected mime_type: {img.get('mime_type')!r}"
+assert img.get("redacted_rects_count", 0) >= 2, f"expected >=2 redacted rects (hidden entry + password entry): {img!r}"
+assert len(img.get("opaque_masks_in_stored_pixels") or []) >= 2
 
 dhash = base64.b64decode(img["tiled_dhash_base64"], validate=True)
 assert len(dhash) == 128, f"expected 128-byte dHash, got {len(dhash)}"
 
-png_bytes = base64.b64decode(img["bytes_base64"], validate=True)
+png_bytes = base64.b64decode(img["data_base64"], validate=True)
 assert b"pw-canary-bra280-secret" not in png_bytes, "password canary in PNG bytes"
 assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n", "invalid PNG signature"
 
@@ -358,6 +359,14 @@ stop_gtk
 # A fake key shape is rejected whole. The password canary is still absent.
 fixture secret
 "$wl" >"$tmp/secret.walker.json"
+"$wl" --with-image >"$tmp/secret.image.walker.json" 2>"$tmp/secret.image.walker.err" || fail "secret --with-image walker"
+python3 - "$tmp/secret.image.walker.json" <<'PY' || fail "secret --with-image validation"
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    p = json.load(fh)
+assert p.get("image") is None, f"secret window must suppress PNG pixels: {p.get('modality_status')!r}"
+assert (p.get("modality_status") or {}).get("image") == "secret_detected", f"unexpected status: {p.get('modality_status')!r}"
+PY
 grep -q 'pw-canary-bra280-secret' "$tmp/secret.walker.json" && fail "password was read beside a key"
 grep -q 'AKIAIOSFODNN7EXAMPLE' "$tmp/secret.walker.json" || fail "key never reached the walker"
 "$ff" capture-window --home "$tmp/ff" >"$tmp/secret.stored.json" 2>"$tmp/secret.err" || true
