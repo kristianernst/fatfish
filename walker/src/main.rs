@@ -6,21 +6,13 @@ mod rules;
 #[cfg(target_os = "linux")]
 mod walk;
 #[cfg(target_os = "linux")]
-mod wayland;
-#[cfg(target_os = "linux")]
 mod x11;
 
 #[cfg(target_os = "linux")]
 use std::io::{self, Write};
-#[cfg(target_os = "linux")]
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::thread;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use fatfish_walker::image::{ImagePayload, MaskRect, ModalityStatus};
+use fatfish_walker::image::{ImagePayload, MaskRect, ModalityStatus, check_window_exclusion};
 #[cfg(target_os = "linux")]
 use serde::Serialize;
 
@@ -144,10 +136,10 @@ fn linux() -> Result<i32, String> {
             .first()
             .map(|node| node.title.as_str())
             .unwrap_or("");
-        let excluded = rules::is_excluded_window(&bundle, &app, node_title)
-            || rules::is_excluded_window(&bundle, &app, &focused.title)
-            || rules::is_excluded_window(&focused.class, &focused.instance, &focused.title)
-            || rules::is_excluded_window(&focused.instance, &focused.class, &focused.title);
+        let excluded = check_window_exclusion(&bundle, &app, node_title).is_some()
+            || check_window_exclusion(&bundle, &app, &focused.title).is_some()
+            || check_window_exclusion(&focused.class, &focused.instance, &focused.title).is_some()
+            || check_window_exclusion(&focused.instance, &focused.class, &focused.title).is_some();
         let raw_secret = fatfish_walker::image::looks_secret(&focused.title)
             || fatfish_walker::image::looks_secret(&app)
             || walked.nodes.iter().any(|n| {
@@ -191,11 +183,10 @@ fn linux() -> Result<i32, String> {
                 None,
             )
         } else if is_wayland {
-            let status = zbus::block_on(wayland::probe_image_capture(&addr));
             (
                 Some(ModalityStatus {
                     ax,
-                    image: status.modality_image().into(),
+                    image: "unavailable".into(),
                 }),
                 None,
             )
@@ -347,6 +338,10 @@ fn capture_x11_image(
 /// build ignores it.
 #[cfg(all(target_os = "linux", debug_assertions))]
 fn stall() {
+    use std::path::Path;
+    use std::thread;
+    use std::time::Duration;
+
     let Ok(path) = std::env::var("FATFISH_WALKER_STALL") else {
         return;
     };

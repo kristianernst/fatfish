@@ -40,10 +40,19 @@ pub fn window_geometry(xid: Window) -> Result<WindowGeometry, String> {
         return Err("No focused window for geometry check.".into());
     }
     let (conn, screen_idx) = display_screen()?;
-    let root = conn.setup().roots[screen_idx].root;
-    if conn.setup().roots.iter().any(|s| s.root == xid) {
-        return Err("Refusing root window geometry check.".into());
+    checked_window_geometry(&conn, screen_idx, xid)
+}
+
+fn checked_window_geometry(
+    conn: &RustConnection,
+    screen_idx: usize,
+    xid: Window,
+) -> Result<WindowGeometry, String> {
+    let roots = &conn.setup().roots;
+    if roots.iter().any(|s| s.root == xid) {
+        return Err("Refusing root window access.".into());
     }
+    let root = roots[screen_idx].root;
     let geom = conn
         .get_geometry(xid)
         .map_err(|e| e.to_string())?
@@ -99,18 +108,9 @@ pub fn capture_window_image(xid: Window) -> Result<CapturedWindowImage, String> 
         return Err("No focused window for image capture.".into());
     }
     let (conn, screen_idx) = display_screen()?;
-    let screen = &conn.setup().roots[screen_idx];
-    let root = screen.root;
-    if conn.setup().roots.iter().any(|s| s.root == xid) {
-        return Err("Refusing root window capture.".into());
-    }
-    let geom = conn
-        .get_geometry(xid)
-        .map_err(|e| e.to_string())?
-        .reply()
-        .map_err(|e| e.to_string())?;
-    let width = u32::from(geom.width);
-    let height = u32::from(geom.height);
+    let geom = checked_window_geometry(&conn, screen_idx, xid)?;
+    let width = geom.width;
+    let height = geom.height;
     if width == 0
         || height == 0
         || width > fatfish_walker::image::MAX_IMAGE_DIM
@@ -119,19 +119,14 @@ pub fn capture_window_image(xid: Window) -> Result<CapturedWindowImage, String> 
     {
         return Err("Window dimensions outside capture limits.".into());
     }
-    let origin = conn
-        .translate_coordinates(xid, root, 0, 0)
-        .map_err(|e| e.to_string())?
-        .reply()
-        .map_err(|e| e.to_string())?;
     let reply = conn
         .get_image(
             ImageFormat::Z_PIXMAP,
             xid,
             0,
             0,
-            geom.width,
-            geom.height,
+            width as u16,
+            height as u16,
             !0,
         )
         .map_err(|e| e.to_string())?
@@ -152,6 +147,7 @@ pub fn capture_window_image(xid: Window) -> Result<CapturedWindowImage, String> 
         .iter()
         .find(|f| f.depth == reply.depth)
         .ok_or_else(|| format!("No X11 pixmap format for depth {}.", reply.depth))?;
+    let screen = &conn.setup().roots[screen_idx];
     let visual = find_visual(screen, visual_id)
         .ok_or_else(|| format!("No X11 visual metadata for visual {visual_id}."))?;
     let byte_order = if u8::from(conn.setup().image_byte_order) == u8::from(ImageOrder::MSB_FIRST) {
@@ -175,8 +171,8 @@ pub fn capture_window_image(xid: Window) -> Result<CapturedWindowImage, String> 
         rgba,
         width,
         height,
-        origin_x: i32::from(origin.dst_x),
-        origin_y: i32::from(origin.dst_y),
+        origin_x: geom.origin_x,
+        origin_y: geom.origin_y,
     })
 }
 
