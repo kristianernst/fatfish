@@ -3526,3 +3526,433 @@ fn feed_cursor_off_does_not_read_projects() {
         "must not open projects when off: {off:?}"
     );
 }
+
+/// FAT-30: `fatfish recent --moments` clusters synthetic observations into calm day-grouped
+/// moments (TTY human text and `{ "schema_version": 1, "moments": [...] }` JSON), leaving
+/// existing `fatfish recent` and `fatfish recent --json` unchanged.
+#[test]
+fn recent_moments_human_and_json_contract() {
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+
+    let home = Home::new("recent-moments");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+
+    // Empty journal: JSON envelope stays valid, TTY prints the standard empty hint.
+    let empty_json = home.raw(&["recent", "--moments", "--json"], "", true);
+    assert_eq!(empty_json.code, 0, "{empty_json:?}");
+    let parsed_empty: Value = serde_json::from_str(empty_json.out.trim()).unwrap();
+    assert_eq!(parsed_empty["schema_version"], 1);
+    assert_eq!(parsed_empty["moments"].as_array().unwrap().len(), 0);
+    let empty_tty = home.raw(&["recent", "--moments"], "", true);
+    assert_eq!(empty_tty.code, 0, "{empty_tty:?}");
+    assert!(
+        empty_tty.out.contains("Nothing stored yet"),
+        "{empty_tty:?}"
+    );
+
+    // `search` does not accept `--moments`.
+    let bad = home.raw(&["search", "auth", "--moments"], "", false);
+    assert_eq!(bad.code, 64, "{bad:?}");
+
+    // Ingest synthetic commits on deterministic UTC midday slots (immune to local midnight
+    // rollovers at any time of day), plus a live window capture right now.
+    let now = OffsetDateTime::now_utc();
+    let d_two = (now - time::Duration::days(2)).date();
+    let d_four = (now - time::Duration::days(4)).date();
+    let utc_at = |date: time::Date, h: u8, m: u8| {
+        date.with_hms(h, m, 0)
+            .unwrap()
+            .assume_utc()
+            .format(&Rfc3339)
+            .unwrap()
+    };
+    let t_old = utc_at(d_four, 12, 0);
+    let t_s1_a = utc_at(d_two, 12, 0);
+    let t_s1_b = utc_at(d_two, 12, 16); // +16 min, same locator -> joins!
+    let t_s2_a = utc_at(d_two, 13, 10); // +54 min -> separate moment!
+
+    let run_utc = |args: &[&str], tty: bool| {
+        let mut cmd = home.command();
+        cmd.env("TZ", "UTC")
+            .arg("--home")
+            .arg(home.0.join("h"))
+            .args(args);
+        run(cmd, "", tty)
+    };
+
+    let lines = format!(
+        "{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "m-old-1", "locator": "infra",
+            "captured": t_old,
+            "text": "0a71bea9 refine release packaging script"
+        }),
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "m-s1-a", "locator": "fatfish",
+            "captured": t_s1_a,
+            "text": "implement adaptive moments clustering"
+        }),
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "m-s1-b", "locator": "fatfish",
+            "captured": t_s1_b,
+            "text": "add sentence-case title cleanup..."
+        }),
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "m-s2-a", "locator": "site",
+            "captured": t_s2_a,
+            "text": "Update roadmap docs"
+        }),
+    );
+    let ingested = home.run(&["ingest"], &lines, false);
+    assert_eq!(ingested.code, 0, "{ingested:?}");
+
+    let window_json = serde_json::json!({
+        "v": 1,
+        "app": "Firefox",
+        "bundle": "org.mozilla.firefox",
+        "nodes": [
+            {"depth": 0, "role": "AXWindow", "title": "Release checklist — Mozilla Firefox"},
+            {"depth": 1, "role": "AXStaticText", "value": "Release checklist details."}
+        ]
+    })
+    .to_string();
+    let cap = home.run(&["capture"], &window_json, false);
+    assert_eq!(cap.code, 0, "{cap:?}");
+
+    // Existing `fatfish recent --json` remains backwards-compatible (one v:1 line per item).
+    let plain = run_utc(&["recent", "--json"], true);
+    assert_eq!(plain.code, 0, "{plain:?}");
+    let plain_rows = plain.json();
+    assert_eq!(plain_rows.len(), 5);
+    assert!(
+        plain_rows
+            .iter()
+            .all(|row| row["v"] == 1 && row["snippet"].is_string())
+    );
+
+    // `fatfish recent --moments --json` emits the versioned envelope.
+    let mj1 = run_utc(&["recent", "--moments", "--json"], true);
+    assert_eq!(mj1.code, 0, "{mj1:?}");
+    let env1: Value = serde_json::from_str(mj1.out.trim()).unwrap();
+    assert_eq!(env1["schema_version"], 1);
+    let moments = env1["moments"].as_array().unwrap();
+    // 4 moments: [now window], [d-2 13:10 site], [d-2 12:00..12:16 fatfish (2 items)], [d-4 infra].
+    assert_eq!(moments.len(), 4, "{moments:#?}");
+    for m in moments {
+        assert_eq!(m["id"].as_str().unwrap().len(), 16);
+        assert!(!m["day"].as_str().unwrap().is_empty());
+        assert!(!m["display_time"].as_str().unwrap().is_empty());
+        assert!(!m["started_at"].as_str().unwrap().is_empty());
+        assert!(!m["ended_at"].as_str().unwrap().is_empty());
+        assert!(!m["title"].as_str().unwrap().is_empty());
+        assert_eq!(m["has_image"], false);
+    }
+    // Verify the 16-minute same-locator session merged into one moment with 2 item_ids.
+    let fatfish_moment = moments
+        .iter()
+        .find(|m| m["apps"].as_array().unwrap().iter().any(|a| a == "fatfish"))
+        .expect("fatfish moment");
+    assert_eq!(fatfish_moment["item_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(fatfish_moment["started_at"], t_s1_a);
+    assert_eq!(fatfish_moment["ended_at"], t_s1_b);
+    assert!(!fatfish_moment["title"].as_str().unwrap().ends_with("..."));
+
+    // Verify old commit hash prefix was stripped and title sentence-cased.
+    let infra_moment = moments
+        .iter()
+        .find(|m| m["apps"].as_array().unwrap().iter().any(|a| a == "infra"))
+        .expect("infra moment");
+    assert_eq!(infra_moment["title"], "Refine release packaging script");
+
+    // Repeated piped call produces identical stable IDs and JSON output.
+    let mj2 = run_utc(&["recent", "--moments"], false);
+    assert_eq!(mj2.code, 0, "{mj2:?}");
+    assert_eq!(mj1.out, mj2.out);
+
+    // Higher valid limits (13..=50) over-fetch via recent_for_moments without hitting read_limit(100).
+    for lim in ["25", "50"] {
+        let high = run_utc(&["recent", "--moments", "--json", "--limit", lim], true);
+        assert_eq!(high.code, 0, "limit={lim}: {high:?}");
+        let parsed: Value = serde_json::from_str(high.out.trim()).unwrap();
+        assert_eq!(parsed["moments"].as_array().unwrap().len(), 4);
+    }
+
+    // Human TTY output: calm day headers, real timestamps, no feeder jargon or counts.
+    let tty = run_utc(&["recent", "--moments"], true);
+    assert_eq!(tty.code, 0, "{tty:?}");
+    assert!(tty.out.contains("Today"), "{tty:?}");
+    assert!(
+        tty.out.contains("Refine release packaging script"),
+        "{tty:?}"
+    );
+    assert!(tty.out.contains("Firefox"), "{tty:?}");
+    let lower = tty.out.to_ascii_lowercase();
+    for word in ["window", "git", "note", "transcript", "items"] {
+        assert!(
+            !lower.split_whitespace().any(|w| w == word),
+            "raw feeder/count word {word:?} leaked into TTY output:\n{}",
+            tty.out
+        );
+    }
+}
+
+/// FAT-25 #1: 16 parallel reader processes with `--wait 0` complete with 0 busy errors,
+/// both on a checkpointed journal and on one with a live WAL + `-shm`.
+#[test]
+fn sixteen_concurrent_readers_never_busy() {
+    use fatfish_spikes::engine::{Engine, Paths};
+    use fatfish_spikes::policy::clock::MonotonicClock;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let closed = Home::new("concurrent-closed");
+    assert_eq!(closed.run(&["init"], "", false).code, 0);
+    for i in 0..10 {
+        let note = format!("Concurrent reader canary item {i} sqlite index");
+        assert_eq!(
+            closed
+                .run(&["ingest", "--feeder", "note", "--text", &note], "", false)
+                .code,
+            0
+        );
+    }
+
+    // Build a second home carrying an uncheckpointed WAL + -shm.
+    let paths = Paths::under(&closed.0.join("h")).unwrap();
+    let clock = std::rc::Rc::new(MonotonicClock::default());
+    let mut engine = Engine::open(&paths, clock, std::time::Duration::ZERO).unwrap();
+    engine
+        .ingest(br#"{"v":1,"feeder":"note","text":"Live WAL sqlite index item"}"#)
+        .unwrap();
+    let live_wal = Home::new("concurrent-wal");
+    let agents = live_wal.0.join("h/agents");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&agents)
+        .unwrap();
+    fs::copy(&paths.key, live_wal.0.join("h/agents.key")).unwrap();
+    for name in [
+        "journal.db",
+        "journal.db-wal",
+        "journal.db-shm",
+        "writer.lock",
+    ] {
+        fs::copy(paths.journal.join(name), agents.join(name)).unwrap();
+    }
+    drop(engine);
+
+    let bin = env!("CARGO_BIN_EXE_fatfish");
+    for home in [&closed, &live_wal] {
+        let dir = home.0.clone();
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let args: &[&str] = match i % 4 {
+                        0 => &["context", "sqlite", "index", "--wait", "0"],
+                        1 => &["search", "sqlite", "--wait", "0"],
+                        2 => &["recent", "--wait", "0"],
+                        _ => &["status", "--wait", "0"],
+                    };
+                    let mut cmd = Command::new(bin);
+                    cmd.arg("--home")
+                        .arg(dir.join("h"))
+                        .args(args)
+                        .env("HOME", &dir)
+                        .env_remove("FATFISH_HOME")
+                        .env_remove("XDG_CONFIG_HOME")
+                        .env_remove("XDG_DATA_HOME");
+                    run(cmd, "", false)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let busy = results.iter().filter(|r| r.code == 3).count();
+        assert_eq!(busy, 0, "busy errors: {results:?}");
+        assert!(
+            results.iter().all(|r| r.code == 0),
+            "non-zero reader exit: {results:?}"
+        );
+    }
+}
+
+/// FAT-25 #5: `fatfish show` supports repeated `--id ID` flags, returning one JSON line per
+/// found item in caller order while preserving single-id output.
+#[test]
+fn show_supports_repeated_ids() {
+    let home = Home::new("show-batch");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let mut ids = Vec::new();
+    for text in ["First full note", "Second full note"] {
+        let r = home.run(&["ingest", "--feeder", "note", "--text", text], "", false);
+        assert_eq!(r.code, 0, "{r:?}");
+        ids.push(r.json()[0]["id"].as_str().unwrap().to_owned());
+    }
+    let multi = home.run(
+        &[
+            "show",
+            "--id",
+            &ids[1],
+            "--id",
+            "missing-id",
+            "--id",
+            &ids[0],
+            "--id",
+            &ids[1],
+        ],
+        "",
+        false,
+    );
+    assert_eq!((multi.code, multi.lines().len()), (0, 2), "{multi:?}");
+    let items = multi.json();
+    assert_eq!(items[0]["id"], ids[1]);
+    assert_eq!(items[0]["text"], "Second full note");
+    assert_eq!(items[1]["id"], ids[0]);
+    assert_eq!(items[1]["text"], "First full note");
+
+    let missing = home.run(&["show", "--id", "nope-1", "--id", "nope-2"], "", false);
+    assert_eq!(
+        (missing.code, missing.json()[0]["code"].as_str()),
+        (1, Some("not_found"))
+    );
+}
+
+/// FAT-25 #5: `fatfish rpc` serves JSONL requests over stdio pipes and drops locks between
+/// requests so external CLI commands never hit `journal_writer_already_open`.
+#[test]
+fn rpc_serves_jsonl_over_stdio_and_never_holds_lock() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let home = Home::new("rpc");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    assert_eq!(home.run(&["source", "enable", "notes"], "", false).code, 0);
+    assert_eq!(home.run(&["source", "enable", "window"], "", false).code, 0);
+
+    let mut cmd = home.command();
+    cmd.arg("--home")
+        .arg(home.0.join("h"))
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut call = |req: &str| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad json {line:?}: {e}"))
+    };
+
+    let st = call(r#"{"id":1,"cmd":"status"}"#);
+    assert_eq!(
+        (st["id"].as_i64(), st["ok"].as_bool()),
+        (Some(1), Some(true))
+    );
+    assert_eq!(st["result"]["v"], 1);
+
+    let noted = call(
+        r#"{"id":2,"cmd":"note","text":"RPC bridge sqlite note","ref":"rpc-1","locator":"fatfish"}"#,
+    );
+    assert_eq!(noted["ok"], true, "{noted}");
+    assert_eq!(noted["result"]["status"], "ok");
+    let id1 = noted["result"]["id"].as_str().unwrap().to_owned();
+
+    // While rpc stays running and idle, an external CLI writer with --wait 0 must not see busy.
+    let ext = home.run(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--text",
+            "External CLI note",
+            "--wait",
+            "0",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(ext.code, 0, "external writer blocked by rpc: {ext:?}");
+    let id2 = ext.json()[0]["id"].as_str().unwrap().to_owned();
+
+    let rec = call(r#"{"id":3,"cmd":"recent","limit":10}"#);
+    assert_eq!(rec["ok"], true, "{rec}");
+    assert_eq!(rec["result"].as_array().unwrap().len(), 2);
+
+    let srch = call(r#"{"id":4,"cmd":"search","terms":"sqlite"}"#);
+    assert_eq!(srch["ok"], true, "{srch}");
+    assert_eq!(srch["result"].as_array().unwrap().len(), 1);
+
+    let single = call(&format!(r#"{{"id":5,"cmd":"show","item_id":"{id1}"}}"#));
+    assert_eq!(
+        (single["id"].as_i64(), single["ok"].as_bool()),
+        (Some(5), Some(true)),
+        "{single}"
+    );
+    assert_eq!(single["result"]["text"], "RPC bridge sqlite note");
+    // `show` must require `item_id` or `ids`, never fall back to JSON-RPC correlation `id`,
+    // and reject non-array `ids` even when `item_id` is also present.
+    let bad_show = call(&format!(r#"{{"id":"{id1}","cmd":"show"}}"#));
+    assert_eq!(
+        (bad_show["ok"].as_bool(), bad_show["code"].as_str()),
+        (Some(false), Some("usage")),
+        "{bad_show}"
+    );
+    let bad_ids = call(&format!(
+        r#"{{"id":55,"cmd":"show","ids":123,"item_id":"{id1}"}}"#
+    ));
+    assert_eq!(
+        (bad_ids["ok"].as_bool(), bad_ids["code"].as_str()),
+        (Some(false), Some("usage")),
+        "{bad_ids}"
+    );
+    let batch = call(&format!(
+        r#"{{"id":6,"cmd":"show","ids":["{id1}","{id2}"]}}"#
+    ));
+    assert_eq!(batch["ok"], true, "{batch}");
+    assert_eq!(batch["result"].as_array().unwrap().len(), 2);
+
+    let cap = call(
+        r#"{"id":7,"cmd":"capture","window":{"v":1,"app":"Notes","nodes":[{"title":"Hello RPC"}]}}"#,
+    );
+    assert_eq!(cap["ok"], true, "{cap}");
+    assert_eq!(cap["result"]["status"], "ok");
+
+    let bad = call("not-json");
+    assert_eq!(
+        (bad["ok"].as_bool(), bad["code"].as_str()),
+        (Some(false), Some("invalid_json"))
+    );
+
+    let unk = call(r#"{"id":8,"cmd":"nope"}"#);
+    assert_eq!(
+        (
+            unk["id"].as_i64(),
+            unk["ok"].as_bool(),
+            unk["code"].as_str()
+        ),
+        (Some(8), Some(false), Some("usage"))
+    );
+
+    // Oversized line (> 8 MiB) must fail closed with batch_too_large and leave the stream aligned.
+    let big = call(&"a".repeat(8 * 1024 * 1024 + 64));
+    assert_eq!(
+        (big["ok"].as_bool(), big["code"].as_str()),
+        (Some(false), Some("batch_too_large")),
+        "{big}"
+    );
+    let after = call(r#"{"id":9,"cmd":"status"}"#);
+    assert_eq!(
+        (after["id"].as_i64(), after["ok"].as_bool()),
+        (Some(9), Some(true)),
+        "{after}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
