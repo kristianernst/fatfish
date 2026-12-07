@@ -6,6 +6,8 @@
 //! - Bounded explicit capture sessions (`session`)
 //! - Zero-network `0600` UDS turn bridge (`ipc`)
 
+pub mod brief;
+pub mod celf;
 pub mod compact;
 pub mod detector;
 pub mod hot;
@@ -15,9 +17,10 @@ pub mod segment;
 pub mod session;
 #[cfg(test)]
 mod tests;
+pub mod views;
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -249,103 +252,16 @@ pub fn encode_stripped_png(
     width: u32,
     height: u32,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return Err("invalid_image_dimensions".into());
-    }
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or("invalid_image_dimensions")?;
-    if rgba.len() != expected {
-        return Err("invalid_rgba_buffer_len".into());
-    }
-    let mut out = Zeroizing::new(Vec::new());
-    {
-        let mut encoder = png::Encoder::new(&mut *out, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(|_| "png_encode_failed")?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|_| "png_encode_failed")?;
-    }
-    if out.len() > MAX_PNG_BYTES {
-        return Err("png_exceeds_limit".into());
-    }
-    Ok(out)
+    crate::appshot::webp::encode_stripped_png_rgba(rgba, width, height, MAX_IMAGE_PIXELS, true)
+        .map(Zeroizing::new)
+        .map_err(str::to_owned)
 }
 
 /// Decodes and validates a PNG into 8-bit RGBA pixels.
 pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Zeroizing<Vec<u8>>), String> {
-    if bytes.is_empty() || bytes.len() > MAX_PNG_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("invalid_png".into());
-    }
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_limits(png::Limits {
-        bytes: 32 * 1024 * 1024,
-    });
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|_| "invalid_png")?;
-    let info = reader.info();
-    let width = info.width;
-    let height = info.height;
-    if width == 0
-        || height == 0
-        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
-        || info.animation_control.is_some()
-    {
-        return Err("invalid_png_dimensions".into());
-    }
-    let buf_size = reader.output_buffer_size().ok_or("invalid_png")?;
-    if buf_size > 32 * 1024 * 1024 {
-        return Err("invalid_png_dimensions".into());
-    }
-    let mut raw = Zeroizing::new(vec![0u8; buf_size]);
-    let frame = reader.next_frame(&mut raw).map_err(|_| "invalid_png")?;
-    if frame.bit_depth != png::BitDepth::Eight {
-        return Err("unsupported_png_bit_depth".into());
-    }
-    let pixels = &raw[..frame.buffer_size()];
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or("invalid_png_dimensions")?;
-    let expected_rgba = pixel_count.checked_mul(4).ok_or("invalid_png_dimensions")?;
-    let mut rgba = Zeroizing::new(Vec::with_capacity(expected_rgba));
-    match frame.color_type {
-        png::ColorType::Rgba => {
-            if pixels.len() != expected_rgba {
-                return Err("invalid_png_dimensions".into());
-            }
-            rgba.extend_from_slice(pixels);
-        }
-        png::ColorType::Rgb => {
-            if pixels.len() != pixel_count.checked_mul(3).ok_or("invalid_png_dimensions")? {
-                return Err("invalid_png_dimensions".into());
-            }
-            for px in pixels.chunks_exact(3) {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-        }
-        png::ColorType::Grayscale => {
-            if pixels.len() != pixel_count {
-                return Err("invalid_png_dimensions".into());
-            }
-            for &g in pixels {
-                rgba.extend_from_slice(&[g, g, g, 255]);
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
-            if pixels.len() != pixel_count.checked_mul(2).ok_or("invalid_png_dimensions")? {
-                return Err("invalid_png_dimensions".into());
-            }
-            for px in pixels.chunks_exact(2) {
-                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
-            }
-        }
-        png::ColorType::Indexed => return Err("unsupported_png_color".into()),
-    }
-    if rgba.len() != expected_rgba {
+    let (rgba, width, height) =
+        crate::appshot::decode_png_rgba(bytes).map_err(|_| "invalid_png".to_owned())?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return Err("invalid_png_dimensions".into());
     }
     Ok((width, height, rgba))
@@ -447,71 +363,10 @@ pub fn crop_rgba_centered(
 
 /// Minimal RFC 4648 base64 decoder (zero external crates).
 pub fn base64_decode(input: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut out = Zeroizing::new(Vec::with_capacity(input.len() * 3 / 4));
-    let mut buf = [0u8; 4];
-    let mut len = 0usize;
-    let mut pad = 0usize;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if pad > 0 && b != b'=' {
-            return Err("invalid_base64".into());
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                pad += 1;
-                0
-            }
-            _ => return Err("invalid_base64".into()),
-        };
-        buf[len] = val;
-        len += 1;
-        if len == 4 {
-            if pad > 2 {
-                return Err("invalid_base64".into());
-            }
-            out.push((buf[0] << 2) | (buf[1] >> 4));
-            if pad < 2 {
-                out.push((buf[1] << 4) | (buf[2] >> 2));
-            }
-            if pad < 1 {
-                out.push((buf[2] << 6) | buf[3]);
-            }
-            len = 0;
-        }
-    }
-    if len != 0 {
-        return Err("invalid_base64".into());
-    }
-    Ok(out)
+    crate::appshot::decode_base64(input)
+        .map(Zeroizing::new)
+        .ok_or_else(|| "invalid_base64".into())
 }
 
 /// Minimal RFC 4648 base64 encoder (zero external crates).
-pub fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
+pub use crate::appshot::encode_base64 as base64_encode;

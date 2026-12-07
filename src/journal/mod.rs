@@ -2,9 +2,11 @@
 
 mod compact;
 mod embed_ipc;
+mod evict;
 #[cfg(feature = "embed-ort")]
 mod gemma;
 mod hybrid;
+mod install;
 mod intake;
 mod model;
 mod read;
@@ -287,7 +289,7 @@ impl Journal {
             _lock,
         } = Snapshot::open_with(&cipher, directory, key, clock)?;
         let now = canonical(&wall_utc(clock.wall_ns()))?;
-        let due = read::expired(&db, &now)?;
+        let due = evict::expired(&db, &now)?;
         if due != (false, false) {
             // Drop the snapshot before touching locks: LOCK_SH <-> LOCK_EX conversions are not
             // atomic on Linux/BSD and may transiently release the lock.
@@ -298,7 +300,7 @@ impl Journal {
                 drop(open_verified_snapshot(&cipher, &path, key)?);
                 let _ = cipher
                     .open(&path, key, false)
-                    .and_then(|writer| read::expire_due(&writer, views_dir.as_deref(), &now));
+                    .and_then(|writer| evict::expire_due(&writer, views_dir.as_deref(), &now));
             }
             // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
             // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
