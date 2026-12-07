@@ -432,6 +432,7 @@ Options
                      for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
+  --moments          Group items into calm moments
   --json             Print JSON on a terminal too
 
 Example

@@ -3527,6 +3527,176 @@ fn feed_cursor_off_does_not_read_projects() {
     );
 }
 
+/// FAT-30: `fatfish recent --moments` clusters synthetic observations into calm day-grouped
+/// moments (TTY human text and `{ "schema_version": 1, "moments": [...] }` JSON), leaving
+/// existing `fatfish recent` and `fatfish recent --json` unchanged.
+#[test]
+fn recent_moments_human_and_json_contract() {
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+
+    let home = Home::new("recent-moments");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+
+    // Empty journal: JSON envelope stays valid, TTY prints the standard empty hint.
+    let empty_json = home.raw(&["recent", "--moments", "--json"], "", true);
+    assert_eq!(empty_json.code, 0, "{empty_json:?}");
+    let parsed_empty: Value = serde_json::from_str(empty_json.out.trim()).unwrap();
+    assert_eq!(parsed_empty["schema_version"], 1);
+    assert_eq!(parsed_empty["moments"].as_array().unwrap().len(), 0);
+    let empty_tty = home.raw(&["recent", "--moments"], "", true);
+    assert_eq!(empty_tty.code, 0, "{empty_tty:?}");
+    assert!(
+        empty_tty.out.contains("Nothing stored yet"),
+        "{empty_tty:?}"
+    );
+
+    // `search` does not accept `--moments`.
+    let bad = home.raw(&["search", "auth", "--moments"], "", false);
+    assert_eq!(bad.code, 64, "{bad:?}");
+
+    // Ingest synthetic commits on deterministic UTC midday slots (immune to local midnight
+    // rollovers at any time of day), plus a live window capture right now.
+    let now = OffsetDateTime::now_utc();
+    let d_two = (now - time::Duration::days(2)).date();
+    let d_four = (now - time::Duration::days(4)).date();
+    let utc_at = |date: time::Date, h: u8, m: u8| {
+        date.with_hms(h, m, 0)
+            .unwrap()
+            .assume_utc()
+            .format(&Rfc3339)
+            .unwrap()
+    };
+    let t_old = utc_at(d_four, 12, 0);
+    let t_s1_a = utc_at(d_two, 12, 0);
+    let t_s1_b = utc_at(d_two, 12, 16); // +16 min, same locator -> joins!
+    let t_s2_a = utc_at(d_two, 13, 10); // +54 min -> separate moment!
+
+    let run_utc = |args: &[&str], tty: bool| {
+        let mut cmd = home.command();
+        cmd.env("TZ", "UTC")
+            .arg("--home")
+            .arg(home.0.join("h"))
+            .args(args);
+        run(cmd, "", tty)
+    };
+
+    let lines = format!(
+        "{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "m-old-1", "locator": "infra",
+            "captured": t_old,
+            "text": "0a71bea9 refine release packaging script"
+        }),
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "m-s1-a", "locator": "fatfish",
+            "captured": t_s1_a,
+            "text": "implement adaptive moments clustering"
+        }),
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "m-s1-b", "locator": "fatfish",
+            "captured": t_s1_b,
+            "text": "add sentence-case title cleanup..."
+        }),
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "m-s2-a", "locator": "site",
+            "captured": t_s2_a,
+            "text": "Update roadmap docs"
+        }),
+    );
+    let ingested = home.run(&["ingest"], &lines, false);
+    assert_eq!(ingested.code, 0, "{ingested:?}");
+
+    let window_json = serde_json::json!({
+        "v": 1,
+        "app": "Firefox",
+        "bundle": "org.mozilla.firefox",
+        "nodes": [
+            {"depth": 0, "role": "AXWindow", "title": "Release checklist — Mozilla Firefox"},
+            {"depth": 1, "role": "AXStaticText", "value": "Release checklist details."}
+        ]
+    })
+    .to_string();
+    let cap = home.run(&["capture"], &window_json, false);
+    assert_eq!(cap.code, 0, "{cap:?}");
+
+    // Existing `fatfish recent --json` remains backwards-compatible (one v:1 line per item).
+    let plain = run_utc(&["recent", "--json"], true);
+    assert_eq!(plain.code, 0, "{plain:?}");
+    let plain_rows = plain.json();
+    assert_eq!(plain_rows.len(), 5);
+    assert!(
+        plain_rows
+            .iter()
+            .all(|row| row["v"] == 1 && row["snippet"].is_string())
+    );
+
+    // `fatfish recent --moments --json` emits the versioned envelope.
+    let mj1 = run_utc(&["recent", "--moments", "--json"], true);
+    assert_eq!(mj1.code, 0, "{mj1:?}");
+    let env1: Value = serde_json::from_str(mj1.out.trim()).unwrap();
+    assert_eq!(env1["schema_version"], 1);
+    let moments = env1["moments"].as_array().unwrap();
+    // 4 moments: [now window], [d-2 13:10 site], [d-2 12:00..12:16 fatfish (2 items)], [d-4 infra].
+    assert_eq!(moments.len(), 4, "{moments:#?}");
+    for m in moments {
+        assert_eq!(m["id"].as_str().unwrap().len(), 16);
+        assert!(!m["day"].as_str().unwrap().is_empty());
+        assert!(!m["display_time"].as_str().unwrap().is_empty());
+        assert!(!m["started_at"].as_str().unwrap().is_empty());
+        assert!(!m["ended_at"].as_str().unwrap().is_empty());
+        assert!(!m["title"].as_str().unwrap().is_empty());
+        assert_eq!(m["has_image"], false);
+    }
+    // Verify the 16-minute same-locator session merged into one moment with 2 item_ids.
+    let fatfish_moment = moments
+        .iter()
+        .find(|m| m["apps"].as_array().unwrap().iter().any(|a| a == "fatfish"))
+        .expect("fatfish moment");
+    assert_eq!(fatfish_moment["item_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(fatfish_moment["started_at"], t_s1_a);
+    assert_eq!(fatfish_moment["ended_at"], t_s1_b);
+    assert!(!fatfish_moment["title"].as_str().unwrap().ends_with("..."));
+
+    // Verify old commit hash prefix was stripped and title sentence-cased.
+    let infra_moment = moments
+        .iter()
+        .find(|m| m["apps"].as_array().unwrap().iter().any(|a| a == "infra"))
+        .expect("infra moment");
+    assert_eq!(infra_moment["title"], "Refine release packaging script");
+
+    // Repeated piped call produces identical stable IDs and JSON output.
+    let mj2 = run_utc(&["recent", "--moments"], false);
+    assert_eq!(mj2.code, 0, "{mj2:?}");
+    assert_eq!(mj1.out, mj2.out);
+
+    // Higher valid limits (13..=50) over-fetch via recent_for_moments without hitting read_limit(100).
+    for lim in ["25", "50"] {
+        let high = run_utc(&["recent", "--moments", "--json", "--limit", lim], true);
+        assert_eq!(high.code, 0, "limit={lim}: {high:?}");
+        let parsed: Value = serde_json::from_str(high.out.trim()).unwrap();
+        assert_eq!(parsed["moments"].as_array().unwrap().len(), 4);
+    }
+
+    // Human TTY output: calm day headers, real timestamps, no feeder jargon or counts.
+    let tty = run_utc(&["recent", "--moments"], true);
+    assert_eq!(tty.code, 0, "{tty:?}");
+    assert!(tty.out.contains("Today"), "{tty:?}");
+    assert!(
+        tty.out.contains("Refine release packaging script"),
+        "{tty:?}"
+    );
+    assert!(tty.out.contains("Firefox"), "{tty:?}");
+    let lower = tty.out.to_ascii_lowercase();
+    for word in ["window", "git", "note", "transcript", "items"] {
+        assert!(
+            !lower.split_whitespace().any(|w| w == word),
+            "raw feeder/count word {word:?} leaked into TTY output:\n{}",
+            tty.out
+        );
+    }
+}
+
 /// FAT-25 #1: 16 parallel reader processes with `--wait 0` complete with 0 busy errors,
 /// both on a checkpointed journal and on one with a live WAL + `-shm`.
 #[test]

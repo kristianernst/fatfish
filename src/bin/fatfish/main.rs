@@ -62,7 +62,14 @@ fn options(command: &str) -> &'static [&'static str] {
         "feed-git" => &["--chain", "--global"],
         "capture" => &["--dry-run", "--image"],
         "capture-window" => &["--dry-run", "--grab"],
-        "search" | "recent" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
+        "search" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
+        "recent" => &[
+            "--limit",
+            "--since",
+            "--feeder",
+            "--snippet-bytes",
+            "--moments",
+        ],
         "show" => &["--id", "--image", "--out"],
         "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
@@ -431,15 +438,20 @@ impl Cli {
                 Ok(status::exit(&health))
             }
             "recent" => {
-                let hits = reader()?.recent(&query).map_err(|e| self.since_usage(e))?;
                 let filtered = self.args.has("--since") || self.args.has("--feeder");
-                self.hits(
-                    &hits,
-                    match filtered {
-                        true => "Nothing matched these filters. Loosen --since or --feeder",
-                        false => "Nothing stored yet. See fatfish ingest --help",
-                    },
-                )
+                let empty = match filtered {
+                    true => "Nothing matched these filters. Loosen --since or --feeder",
+                    false => "Nothing stored yet. See fatfish ingest --help",
+                };
+                if self.args.has("--moments") {
+                    let moments = reader()?
+                        .recent_moments(&query, OffsetDateTime::now_utc(), &local_offset)
+                        .map_err(|e| self.since_usage(e))?;
+                    self.moments(&moments, empty)
+                } else {
+                    let hits = reader()?.recent(&query).map_err(|e| self.since_usage(e))?;
+                    self.hits(&hits, empty)
+                }
             }
             "show" => {
                 let ids = self.args.all("--id");
@@ -1113,6 +1125,24 @@ impl Cli {
         } else {
             for row in rows::rows(hits, OffsetDateTime::now_utc(), &local_offset) {
                 say(&row)?;
+            }
+        }
+        Ok(0)
+    }
+
+    fn moments(&self, moments: &[fatfish_spikes::engine::Moment], empty: &str) -> Result<u8, Fail> {
+        if self.json {
+            emit(Ordered(&[
+                ("schema_version", json!(1)),
+                ("moments", json!(moments)),
+            ]))?;
+        } else if moments.is_empty() {
+            if !empty.is_empty() {
+                say(empty)?;
+            }
+        } else {
+            for line in rows::moments(moments) {
+                say(&line)?;
             }
         }
         Ok(0)
