@@ -313,6 +313,9 @@ if [ "$st" -ne 0 ] || ! grep -q "Installed $tmp/rdest/fatfish: fatfish 9.9.5 (re
   sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
   bad "release, Linux: want fatfish and fatfish-walker installed, no app (exit $st)"
 fi
+grep -qx "Next: run fatfish init to set up your encrypted journal on this machine." "$tmp/out" &&
+  ! grep -q '^Then open fatfish' "$tmp/out" ||
+  bad "release, Linux first install: want fatfish init next, no app step"
 rm -rf "$tmp/rdest"
 release Darwin arm64
 if [ "$st" -ne 0 ] || ! grep -q "fatfish 9.9.5 (release)" "$tmp/out" ||
@@ -320,6 +323,16 @@ if [ "$st" -ne 0 ] || ! grep -q "fatfish 9.9.5 (release)" "$tmp/out" ||
   sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
   bad "release, macOS: want fatfish and fatfish.app installed, no walker (exit $st)"
 fi
+grep -qx "Next: run fatfish init to set up your encrypted journal on this machine." "$tmp/out" &&
+  grep -qx "Then open fatfish from ~/Applications. It lives in the menu bar." "$tmp/out" ||
+  bad "release, macOS first install: want fatfish init, then the app"
+# An upgrade (a key file exists, here under XDG_CONFIG_HOME) says nothing more.
+mkdir -p "$tmp/xdg/fatfish"
+: >"$tmp/xdg/fatfish/agents.key"
+rm -rf "$tmp/rdest"
+release Darwin arm64 XDG_CONFIG_HOME="$tmp/xdg"
+[ "$st" -eq 0 ] && ! grep -q '^Next:' "$tmp/out" && ! grep -q '^Then open' "$tmp/out" ||
+  bad "release, macOS upgrade: want no next steps (exit $st)"
 rm -rf "$tmp/rdest"
 echo "0000000000000000000000000000000000000000000000000000000000000000  fatfish-linux-x86_64.tar.gz" \
   >"$rel/fatfish-linux-x86_64.tar.gz.sha256"
