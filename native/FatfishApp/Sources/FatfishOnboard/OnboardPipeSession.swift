@@ -12,6 +12,8 @@ public actor OnboardPipeSession: OnboardRecorder {
     private let queue = DispatchSerialQueue(label: "org.fatfish.onboard.pipe")
     private let sendTimeout: Duration
     private var child: Child?
+    /// Set once a partial/timed-out/cancelled write leaves stdin framed mid-line or stalled.
+    private var pipeCorrupted = false
 
     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
@@ -22,24 +24,49 @@ public actor OnboardPipeSession: OnboardRecorder {
         child = try transport.spawn(["onboard", "record", "--slug", slug, "--json"])
     }
 
-    public func send(_ message: OnboardWireMessage) -> Bool {
-        guard let child, let line = message.line() else { return false }
-        return child.write(line, deadline: .now + sendTimeout, cancel: CancelFlag())
+    public func send(_ message: OnboardWireMessage) async -> OnboardSendResult {
+        guard let child, !pipeCorrupted else { return .broken }
+        guard let line = message.line() else { return .dropped }
+        let cancel = CancelFlag()
+        let timeout = sendTimeout
+        let wrote = await withTaskCancellationHandler {
+            child.write(line, deadline: .now + timeout, cancel: cancel)
+        } onCancel: {
+            cancel.cancel()
+        }
+        guard wrote else {
+            pipeCorrupted = true
+            child.closeInput()
+            return .broken
+        }
+        return .sent
     }
 
-    public func finish() throws(FatfishError) -> OnboardRecordStats {
+    public func finish() async throws(FatfishError) -> OnboardRecordStats {
         guard let child else { throw .unreadable }
         self.child = nil
+        let corrupted = pipeCorrupted
+        pipeCorrupted = false
+        if corrupted {
+            child.closeInput()
+            child.finish(graceful: false)
+            throw .unreadable
+        }
         let deadline = ContinuousClock.now + .seconds(10)
         let cancel = CancelFlag()
-        if let stop = OnboardWireMessage.stop(tsMs: nil).line() {
-            _ = child.write(stop, deadline: deadline, cancel: cancel)
+        let printed: Data? = await withTaskCancellationHandler {
+            if let stop = OnboardWireMessage.stop(tsMs: nil).line() {
+                _ = child.write(stop, deadline: deadline, cancel: cancel)
+            }
+            // The recorder prints what it counted once its stdin ends.
+            child.closeInput()
+            let output = child.readLine(limit: 64 * 1024, deadline: deadline, cancel: cancel)
+            child.finish(graceful: output != nil && !cancel.isCancelled)
+            return output
+        } onCancel: {
+            cancel.cancel()
         }
-        // The recorder prints what it counted once its stdin ends.
-        child.closeInput()
-        let printed = child.readLine(limit: 64 * 1024, deadline: deadline, cancel: cancel)
-        child.finish(graceful: printed != nil)
-        guard let printed else { throw .unreadable }
+        guard let printed, !cancel.isCancelled else { throw .unreadable }
         return try OnboardRecordStats.read(printed)
     }
 }

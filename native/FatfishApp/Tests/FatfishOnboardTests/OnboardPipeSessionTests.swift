@@ -44,16 +44,16 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
     return false
 }
 
-@Suite struct OnboardPipeSessionTests {
+@Suite(.serialized) struct OnboardPipeSessionTests {
     @Test func everyMessageIsOneLineOnTheRecordersStdin() async throws {
         let fake = try FakeFatfish(recorder)
         defer { fake.cleanup() }
         let session = try OnboardPipeSession(transport: FatfishTransport(executable: fake.executable), slug: "payment-step-5d02c1")
         var frame = OnboardWireMessage.Frame(tsMs: 1_000, png: Data([0x89, 0x50, 0x4E, 0x47]))
         frame.app = "Design"
-        #expect(await session.send(.frame(frame)))
-        #expect(await session.send(.event(.init(tsMs: 1_100, kind: "click"))))
-        #expect(await session.send(.taint(tsMs: 1_200, windowMs: 2_500, reason: .secureField)))
+        #expect(await session.send(.frame(frame)) == .sent)
+        #expect(await session.send(.event(.init(tsMs: 1_100, kind: "click"))) == .sent)
+        #expect(await session.send(.taint(tsMs: 1_200, windowMs: 2_500, reason: .secureField)) == .sent)
         let stats = try await session.finish()
 
         #expect(fake.read(".args") == "onboard record --slug payment-step-5d02c1 --json")
@@ -65,7 +65,7 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
         ])
         #expect(stats.linesRead == 4 && stats.stopped && stats.taintEvents == 1)
         // The pipe is closed: nothing more is taken, and there is nothing more to finish.
-        #expect(!(await session.send(.resume)))
+        #expect(await session.send(.resume) == .broken)
         await #expect(throws: FatfishError.unreadable) { try await session.finish() }
     }
 
@@ -87,16 +87,18 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
         #expect(fake.read(".env").contains("PATH=/usr/bin:/bin"))
     }
 
-    /// No keystroke reaches the pipe, whatever it is dressed as.
-    @Test func aKeystrokeIsNeverWritten() async throws {
+    /// No keystroke reaches the pipe, and dropping one never kills a healthy session.
+    @Test func aKeystrokeIsDroppedWithoutBreakingTheSession() async throws {
         let fake = try FakeFatfish(recorder)
         defer { fake.cleanup() }
         let session = try OnboardPipeSession(transport: FatfishTransport(executable: fake.executable), slug: "s")
         for kind in ["keydown", "keyup", "text_input", "key_event"] {
-            #expect(!(await session.send(.event(.init(tsMs: 1, kind: kind)))))
+            #expect(await session.send(.event(.init(tsMs: 1, kind: kind))) == .dropped)
         }
+        // Session is still healthy after dropped messages.
+        #expect(await session.send(.event(.init(tsMs: 2, kind: "click"))) == .sent)
         _ = try await session.finish()
-        #expect(fake.lines == [#"{"type":"stop"}"#])
+        #expect(fake.lines == [#"{"kind":"click","ts_ms":2,"type":"event"}"#, #"{"type":"stop"}"#])
     }
 
     /// What FAT-31 answers when no person started a capture session in a terminal.
@@ -113,28 +115,49 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
         let session = try OnboardPipeSession(transport: FatfishTransport(executable: fake.executable), slug: "s")
         let pid = try #require(await pid(of: fake))
         #expect(await waitForExit(pid: pid))
-        #expect(!(await session.send(.frame(.init(tsMs: 1, png: Data(count: 256 * 1024))))))
+        #expect(await session.send(.frame(.init(tsMs: 1, png: Data(count: 256 * 1024)))) == .broken)
         await #expect(throws: FatfishError.unreadable) { try await session.finish() }
     }
 
-    /// A recorder that stops reading costs one send its deadline, not the app.
-    @Test func aStalledRecorderDoesNotHoldTheSender() async throws {
-        let fake = try FakeFatfish("sleep 30")
+    /// A recorder that stops reading fails fast on send AND fails fast on finish without stalling 10s.
+    @Test func aStalledRecorderDoesNotHoldTheSenderOrFinish() async throws {
+        let fake = try FakeFatfish("exec sleep 30")
         defer { fake.cleanup() }
         let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
         let session = try OnboardPipeSession(transport: transport, slug: "s", sendTimeout: .milliseconds(250))
         let began = ContinuousClock.now
         // More than a pipe holds: the write cannot finish until the recorder reads.
-        #expect(!(await session.send(.frame(.init(tsMs: 1, png: Data(count: 512 * 1024))))))
-        #expect(ContinuousClock.now - began < .seconds(3))
-        transport.shutdown()
+        #expect(await session.send(.frame(.init(tsMs: 1, png: Data(count: 512 * 1024)))) == .broken)
+        #expect(ContinuousClock.now - began < .seconds(2))
+        // Subsequent send returns broken immediately, and finish() does NOT stall 10s writing `stop`.
+        #expect(await session.send(.pause) == .broken)
+        let finishBegan = ContinuousClock.now
+        await #expect(throws: FatfishError.unreadable) { try await session.finish() }
+        #expect(ContinuousClock.now - finishBegan < .seconds(2))
+    }
+
+    /// Cancelling the caller Task interrupts a blocked write promptly via CancelFlag.
+    @Test func cancellingTheTaskInterruptsAStalledSend() async throws {
+        let fake = try FakeFatfish("exec sleep 30")
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let session = try OnboardPipeSession(transport: transport, slug: "s", sendTimeout: .seconds(10))
+        let began = ContinuousClock.now
+        let task = Task { await session.send(.frame(.init(tsMs: 1, png: Data(count: 512 * 1024)))) }
+        try? await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        #expect(await task.value == .broken)
+        #expect(ContinuousClock.now - began < .seconds(2))
     }
 
     /// Quitting the app ends the recorder: it is in the transport's registry.
     @Test func shutdownEndsTheRecorder() async throws {
-        let fake = try FakeFatfish("sleep 30")
+        let fake = try FakeFatfish("exec sleep 30")
         defer { fake.cleanup() }
         let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
         let session = try OnboardPipeSession(transport: transport, slug: "s")
         let pid = try #require(await pid(of: fake))
         #expect(Darwin.kill(pid, 0) == 0)

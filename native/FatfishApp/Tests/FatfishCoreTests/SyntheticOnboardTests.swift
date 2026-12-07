@@ -43,7 +43,7 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(OnboardClient.isValidSlug(slug))
 
         let recorder = backend.recorder()
-        for message in SyntheticOnboardData.walkthrough { #expect(await recorder.send(message)) }
+        for message in SyntheticOnboardData.walkthrough { #expect(await recorder.send(message) == .sent) }
         var poll = try await client.poll(slug: slug)
         #expect(poll.status == "active")
         #expect(poll.frames.map(\.tsMs) == SyntheticOnboardData.frames.map(\.tsMs))
@@ -51,20 +51,19 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(poll.transcriptWords.map(\.word).joined(separator: " ") == "Apple Pay goes above the card form")
 
         #expect(try await client.say("Keep the shipping step as it is.", slug: slug).role == "human")
-        #expect(try await client.turn("And the summary.", slug: slug).response.ok)
         let cursor = poll.cursor
         poll = try await client.poll(slug: slug, after: cursor)
-        #expect(poll.frames.isEmpty && poll.turns.map(\.text) == ["Keep the shipping step as it is.", "And the summary."])
-        #expect(poll.cursor == cursor + 2)
+        #expect(poll.frames.isEmpty && poll.turns.map(\.text) == ["Keep the shipping step as it is."])
+        #expect(poll.cursor == cursor + 1)
 
-        #expect(await recorder.send(.pin(tsMs: SyntheticOnboardData.frames[0].tsMs + 3, frameSeq: nil)))
+        #expect(await recorder.send(.pin(tsMs: SyntheticOnboardData.frames[0].tsMs + 3, frameSeq: nil)) == .sent)
         #expect(try await client.poll(slug: slug).frames.map(\.userPinned) == [true, false, false, false])
 
         let stats = try await recorder.finish()
         #expect(stats.stopped && stats.framesAccepted == 4 && stats.eventsAccepted == 4 && stats.wordsAccepted == 7)
         #expect(stats.keystrokeRejects == 0 && stats.malformedLines == 0)
         // The pipe is closed: nothing more is taken.
-        #expect(!(await recorder.send(.resume)))
+        #expect(await recorder.send(.resume) == .broken)
 
         #expect(try await client.brief(SyntheticOnboardData.brief.markdown, slug: slug).bytes > 0)
         let receipt = try await client.confirm(slug: slug).receipt
@@ -85,33 +84,33 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         let recorder = backend.recorder()
         let png = SyntheticOnboardData.pixel
 
-        // A key press dressed as an event never gets as far as the pipe.
-        #expect(!(await recorder.send(.event(.init(tsMs: 900, kind: "keydown")))))
+        // A key press dressed as an event never gets as far as the pipe (dropped, not broken).
+        #expect(await recorder.send(.event(.init(tsMs: 900, kind: "keydown"))) == .dropped)
         // A hand-written one that does is refused and counted, as record.rs does.
         #expect(await backend.record(Data(#"{"type":"event","ts_ms":900,"kind":"keydown","detail":{"char":"p"}}"#.utf8)))
         #expect(await backend.record(Data("not json\n".utf8)))
         #expect(await backend.record(Data(#"{"type":"frame","ts_ms":950,"png_b64":"bm90IGEgcG5n"}"#.utf8)))
 
-        #expect(await recorder.send(.frame(.init(tsMs: 1_000, png: png))))
-        #expect(await recorder.send(.event(.init(tsMs: 1_100, kind: "click"))))
+        #expect(await recorder.send(.frame(.init(tsMs: 1_000, png: png))) == .sent)
+        #expect(await recorder.send(.event(.init(tsMs: 1_100, kind: "click"))) == .sent)
         var secret = OnboardWireMessage.Frame(tsMs: 1_200, png: png)
         secret.windowTitle = "export API_TOKEN=made-up"
-        #expect(await recorder.send(.frame(secret)))
-        #expect(await recorder.send(.transcriptWord(startMs: 1_300, endMs: 1_400, word: "API_TOKEN=made-up", confidence: 0.9, pass: 2)))
+        #expect(await recorder.send(.frame(secret)) == .sent)
+        #expect(await recorder.send(.transcriptWord(startMs: 1_300, endMs: 1_400, word: "API_TOKEN=made-up", confidence: 0.9, pass: 2)) == .sent)
 
-        #expect(await recorder.send(.pause))
+        #expect(await recorder.send(.pause) == .sent)
         #expect(try await client.poll(slug: slug).status == "paused")
-        #expect(await recorder.send(.frame(.init(tsMs: 2_000, png: png))))
-        #expect(await recorder.send(.event(.init(tsMs: 2_100, kind: "click"))))
-        #expect(await recorder.send(.transcriptWord(startMs: 2_200, endMs: 2_300, word: "quiet", confidence: 0.9, pass: 1)))
-        #expect(await recorder.send(.audioChunk(startMs: 2_200, endMs: 2_300, sampleRate: 16_000, pcm: Data(count: 8))))
-        #expect(await recorder.send(.resume))
+        #expect(await recorder.send(.frame(.init(tsMs: 2_000, png: png))) == .sent)
+        #expect(await recorder.send(.event(.init(tsMs: 2_100, kind: "click"))) == .sent)
+        #expect(await recorder.send(.transcriptWord(startMs: 2_200, endMs: 2_300, word: "quiet", confidence: 0.9, pass: 1)) == .sent)
+        #expect(await recorder.send(.audioChunk(startMs: 2_200, endMs: 2_300, sampleRate: 16_000, pcm: Data(count: 8))) == .sent)
+        #expect(await recorder.send(.resume) == .sent)
 
-        #expect(await recorder.send(.frame(.init(tsMs: 5_000, png: png))))
-        #expect(await recorder.send(.event(.init(tsMs: 5_050, kind: "focus"))))
+        #expect(await recorder.send(.frame(.init(tsMs: 5_000, png: png))) == .sent)
+        #expect(await recorder.send(.event(.init(tsMs: 5_050, kind: "focus"))) == .sent)
         // A password field took the focus: everything from the 2.5 s before it goes.
-        #expect(await recorder.send(.taint(tsMs: 5_100, windowMs: OnboardWireMessage.taintWindowMs, reason: .secureField)))
-        #expect(await recorder.send(.frame(.init(tsMs: 9_000, png: png))))
+        #expect(await recorder.send(.taint(tsMs: 5_100, windowMs: OnboardWireMessage.taintWindowMs, reason: .secureField)) == .sent)
+        #expect(await recorder.send(.frame(.init(tsMs: 9_000, png: png))) == .sent)
 
         let poll = try await client.poll(slug: slug)
         #expect(poll.frames.map(\.tsMs) == [1_000, 9_000])
@@ -134,7 +133,7 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         let recorder = backend.recorder()
         for message in SyntheticOnboardData.walkthrough { _ = await recorder.send(message) }
         let gone = SyntheticOnboardData.frames[1].tsMs
-        #expect(await recorder.send(.taint(tsMs: gone, windowMs: 0, reason: .removed)))
+        #expect(await recorder.send(.taint(tsMs: gone, windowMs: 0, reason: .removed)) == .sent)
         let frames = try await OnboardClient(backend: backend).poll(slug: slug).frames
         #expect(frames.map(\.tsMs) == SyntheticOnboardData.frames.map(\.tsMs).filter { $0 != gone })
     }
@@ -152,7 +151,7 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
 
         #expect(await refusal { () async throws(FatfishError) in try await client.show(slug: slug) } == .notFound)
         #expect(await refusal { () async throws(FatfishError) in try await client.confirm(slug: slug) } == .notFound)
-        #expect(!(await recorder.send(.frame(.init(tsMs: 1, png: SyntheticOnboardData.pixel)))))
+        #expect(await recorder.send(.frame(.init(tsMs: 1, png: SyntheticOnboardData.pixel))) == .broken)
         #expect(await backend.run(recent, stdin: nil) == before)
     }
 
@@ -164,23 +163,24 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(try await client.sessionStatus().active == false)
         let slug = try await client.start().slug
         let recorder = backend.recorder()
-        #expect(!(await recorder.send(.frame(.init(tsMs: 1, png: SyntheticOnboardData.pixel)))))
+        #expect(await recorder.send(.frame(.init(tsMs: 1, png: SyntheticOnboardData.pixel))) == .broken)
         #expect(await refusal { () async throws(FatfishError) in try await recorder.finish() } == .refused(code: "session_not_active"))
-        _ = try await client.brief("## Goal\nShip it.", slug: slug)
+        _ = try await client.brief(SyntheticOnboardData.brief.markdown, slug: slug)
         #expect(await refusal { () async throws(FatfishError) in try await client.confirm(slug: slug) } == .refused(code: "tty_required"))
         #expect(await refusal { () async throws(FatfishError) in try await client.discard(slug: slug) } == .refused(code: "tty_required"))
         #expect(await refusal { () async throws(FatfishError) in try await client.show(slug: slug) } == .notFound)
     }
 
-    @Test func aSecretIsNeverSaidOrBriefed() async throws {
+    @Test func aSecretOrIncompleteBriefIsRefused() async throws {
         let client = OnboardClient(backend: SyntheticOnboardBackend())
         let slug = try await client.start().slug
         #expect(await refusal { () async throws(FatfishError) in try await client.say("API_TOKEN=made-up", slug: slug) } == .refused(code: "secret_detected"))
         #expect(await refusal { () async throws(FatfishError) in try await client.brief("## Goal\nAPI_TOKEN=made-up", slug: slug) } == .refused(code: "secret_detected"))
+        #expect(await refusal { () async throws(FatfishError) in try await client.brief("## Goal\nMissing five sections.", slug: slug) } == .refused(code: "invalid_brief"))
         #expect(await refusal { () async throws(FatfishError) in try await client.confirm(slug: slug) } == .refused(code: "rejected"))
     }
 
-    /// Every command is one `fatfish … --json` run. The brief travels on stdin, not as an argument.
+    /// Every command is one `fatfish … --json` run. Both `say` and `brief` travel on stdin, never argv.
     @Test func theClientRunsTheCommandsOnboardRsTakes() async throws {
         let runs = Runs(SyntheticOnboardBackend())
         let client = OnboardClient(backend: runs)
@@ -188,9 +188,9 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         _ = try await client.sessionStatus()
         _ = try await client.poll(slug: slug, after: 7)
         _ = try await client.say("--not an option", slug: slug)
-        _ = try await client.turn("hello", slug: slug)
         _ = try await client.stop(slug: slug)
-        _ = try await client.brief("## Goal\nShip it.", slug: slug)
+        let validBrief = SyntheticOnboardData.brief.markdown
+        _ = try await client.brief(validBrief, slug: slug)
         _ = try await client.confirm(slug: slug)
         _ = try await client.show(slug: slug)
         _ = await refusal { () async throws(FatfishError) in try await client.discard(slug: slug) }
@@ -198,15 +198,14 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
             ["onboard", "start", "--mode", "interview", "--json"],
             ["session", "status", "--json"],
             ["onboard", "poll", "--slug", slug, "--after-seq", "7", "--json"],
-            ["onboard", "say", "--slug", slug, "--role", "human", "--text", "--not an option", "--json"],
-            ["onboard", "turn", "--slug", slug, "--role", "human", "--send", "hello", "--json"],
+            ["onboard", "say", "--slug", slug, "--role", "human", "--stdin", "--json"],
             ["onboard", "stop", "--slug", slug, "--json"],
             ["onboard", "brief", "--slug", slug, "--stdin", "--json"],
             ["onboard", "confirm", "--slug", slug, "--json"],
             ["onboard", "show", "--slug", slug, "--json"],
             ["onboard", "discard", "--slug", slug, "--json"],
         ])
-        #expect(await runs.stdin.compactMap { $0 } == [Data("## Goal\nShip it.".utf8)])
+        #expect(await runs.stdin.compactMap { $0 } == [Data("--not an option".utf8), Data(validBrief.utf8)])
     }
 
     @Test(arguments: ["", "-rf", "_x", "Main", "a b", "a/b", "a\0b", "../x", String(repeating: "a", count: 65)])

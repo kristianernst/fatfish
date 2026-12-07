@@ -15,21 +15,35 @@ struct DreamyOrb: View {
     var diameter = Metric.orb
     @State private var start = Date.now
     @State private var change = (from: SIMD4<Float>.zero, at: Date.distantPast)
+    @State private var pausedSettled = false
 
     var body: some View {
         Group {
             if isSnapshot {
                 orb(time: Self.still, weights: phase.weights)
             } else {
-                TimelineView(.animation(paused: reduceMotion)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || pausedSettled)) { context in
                     orb(
                         time: Self.still + context.date.timeIntervalSince(start),
-                        weights: reduceMotion ? phase.weights : blend(toward: phase, at: context.date))
+                        weights: (reduceMotion || pausedSettled) ? phase.weights : blend(toward: phase, at: context.date))
                 }
             }
         }
-        .onChange(of: phase) { old, _ in
+        .onChange(of: phase) { old, next in
             change = (blend(toward: old, at: .now), .now)
+            if next != .paused { pausedSettled = false }
+        }
+        .task(id: phase) {
+            guard phase == .paused else {
+                pausedSettled = false
+                return
+            }
+            if !reduceMotion {
+                try? await Task.sleep(for: .milliseconds(550))
+            }
+            if !Task.isCancelled, phase == .paused {
+                pausedSettled = true
+            }
         }
         .accessibilityElement()
         .accessibilityLabel("fatfish, \(phase.label)")
@@ -52,11 +66,13 @@ struct DreamyOrb: View {
             }
             // Under the sphere the glass shows only where the shader leaves the edge clear.
             .glassEffect(.clear.interactive(), in: .circle)
-            // Listening: the sky glows past the sphere, breathing.
+            // Listening: the sky glows past the sphere, breathing. Skipped completely when idle/capturing.
             .background {
-                Circle().fill(palette.glow.color)
-                    .blur(radius: diameter * 0.22)
-                    .opacity(Double(w.y) * (0.3 + 0.25 * (0.5 + 0.5 * sin(time * 1.4))))
+                if w.y > 0.001 {
+                    Circle().fill(palette.glow.color)
+                        .blur(radius: diameter * 0.22)
+                        .opacity(Double(w.y) * (0.3 + 0.25 * (0.5 + 0.5 * sin(time * 1.4))))
+                }
             }
     }
 }

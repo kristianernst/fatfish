@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreMedia
 import FatfishCore
 import Foundation
 import ImageIO
@@ -113,13 +114,38 @@ private enum Sources {
         #expect(Self.source.contains("configuration.capturesAudio = false"))
     }
 
-    @Test func nothingIsSharedUntilThePersonShares() {
+    @Test func nothingIsSharedUntilThePersonSharesAndGateDefaultsClosed() {
         let capture = OnboardScreenCapture(onFrame: { _ in }, onEnd: {})
         #expect(capture.framePoint(forScreenPoint: CGPoint(x: 10, y: 10)) == nil)
-        #expect(capture.isOpen)
-        capture.isOpen = false
+        // Fail-closed by default until AX gate evaluation opens it.
         #expect(!capture.isOpen)
+        #expect(capture.isAcceptingFrames)
+        capture.isOpen = true
+        #expect(capture.isOpen)
+        capture.isAcceptingFrames = false
+        #expect(!capture.isAcceptingFrames)
         capture.stop()
+        #expect(!capture.isOpen)
+    }
+
+    @Test func browserWindowTitleChecksFailClosedOnMissingBlankPrivateAndAuthTitles() {
+        let safari = "com.apple.Safari"
+        #expect(OnboardInteractionMonitor.isBlockedBrowserTitle(nil, bundleID: safari))
+        #expect(OnboardInteractionMonitor.isBlockedBrowserTitle("", bundleID: safari))
+        #expect(OnboardInteractionMonitor.isBlockedBrowserTitle("   \n", bundleID: safari))
+        #expect(OnboardInteractionMonitor.isBlockedBrowserTitle("Private Browsing — example.org", bundleID: safari))
+        #expect(OnboardInteractionMonitor.isBlockedBrowserTitle("Sign in with passkey", bundleID: safari))
+        #expect(OnboardInteractionMonitor.isBlockedBrowserTitle("Unlock your vault", bundleID: safari))
+        #expect(!OnboardInteractionMonitor.isBlockedBrowserTitle("RFC 0042: Brief objects", bundleID: safari))
+    }
+
+    @Test func speechTimeConversionRejectsIndefiniteAndNonFiniteCMTime() {
+        #expect(OnboardSpeechCapture.milliseconds(for: .indefinite) == nil)
+        #expect(OnboardSpeechCapture.milliseconds(for: .invalid) == nil)
+        #expect(OnboardSpeechCapture.milliseconds(for: .positiveInfinity) == nil)
+        #expect(OnboardSpeechCapture.milliseconds(for: .negativeInfinity) == nil)
+        #expect(OnboardSpeechCapture.milliseconds(for: CMTime(seconds: -1.0, preferredTimescale: 600)) == nil)
+        #expect(OnboardSpeechCapture.milliseconds(for: CMTime(seconds: 2.345, preferredTimescale: 1000)) == 2_345)
     }
 }
 
@@ -182,10 +208,27 @@ private enum Sources {
         let png = Data(signature + chunk("IHDR", [1]) + chunk("tEXt", Array("Author".utf8)) + chunk("eXIf", [9, 9]) + chunk("IDAT", [2, 3]) + chunk("tIME", [7]) + chunk("IEND") + [0xFF])
         let stripped = try #require(OnboardFrameEncoder.strip(png))
         #expect(stripped == Data(signature + chunk("IHDR", [1]) + chunk("IDAT", [2, 3]) + chunk("IEND")))
-        // Not a PNG, cut short, or without an end: nothing is sent.
+        // Not a PNG, cut short, without an end, or exceeding 4 MiB: nothing is sent.
+        #expect(OnboardFrameEncoder.maxPngBytes == 4 * 1024 * 1024)
         #expect(OnboardFrameEncoder.strip(Data("not a png".utf8)) == nil)
         #expect(OnboardFrameEncoder.strip(png.prefix(30)) == nil)
         #expect(OnboardFrameEncoder.strip(Data(signature + chunk("IHDR", [1]))) == nil)
+        // Oversized chunk length (> maxPngBytes) is rejected immediately without allocating.
+        let hugeLen: [UInt8] = [0x01, 0x00, 0x00, 0x00] // 16 MiB
+        #expect(OnboardFrameEncoder.strip(Data(signature + hugeLen + Array("IDAT".utf8) + [0, 0, 0, 0])) == nil)
+        // A syntactically valid PNG exceeding 4 MiB total is rejected.
+        let halfCap = (OnboardFrameEncoder.maxPngBytes / 2) + 1024
+        let halfLen: [UInt8] = [
+            UInt8((halfCap >> 24) & 0xFF), UInt8((halfCap >> 16) & 0xFF),
+            UInt8((halfCap >> 8) & 0xFF), UInt8(halfCap & 0xFF),
+        ]
+        var bigChunk = Data(halfLen + Array("IDAT".utf8))
+        bigChunk.append(Data(count: halfCap + 4))
+        var oversized = Data(signature + chunk("IHDR", [1]))
+        oversized.append(bigChunk)
+        oversized.append(bigChunk)
+        oversized.append(contentsOf: chunk("IEND"))
+        #expect(OnboardFrameEncoder.strip(oversized) == nil)
     }
 }
 
@@ -239,9 +282,9 @@ private enum Sources {
 
     /// Shown, hidden and let go, many times over: each panel is freed once, by ARC alone.
     @Test func closingAPanelReleasesItOnce() {
-        weak var edge: OnboardEdgeGlowPanel?
-        weak var orb: OnboardHUDPanel?
         for _ in 0..<20 {
+            weak var edge: OnboardEdgeGlowPanel?
+            weak var orb: OnboardHUDPanel?
             autoreleasepool {
                 let glow = OnboardEdgeGlowPanel()
                 glow.show(Text("glow"), covering: NSRect(x: 0, y: 0, width: 320, height: 200))
@@ -254,7 +297,7 @@ private enum Sources {
                 hud.hide()
                 orb = hud
             }
+            #expect(edge == nil && orb == nil)
         }
-        #expect(edge == nil && orb == nil)
     }
 }

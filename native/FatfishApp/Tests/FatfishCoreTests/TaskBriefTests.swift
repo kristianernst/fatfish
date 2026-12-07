@@ -19,14 +19,23 @@ import Testing
     }
 
     @Test func aGuessNeverLeavesTheDraft() {
-        #expect(brief.markdown == "## Goal\nChecked.\n\n## Do not touch\nAlso checked.")
+        let md = brief.markdown
+        #expect(TaskBrief.validateV1(md) == nil)
+        #expect(md.contains("## Goal\nChecked."))
+        #expect(!md.contains("Guessed."))
+        #expect(md.contains("## Do not touch\nAlso checked."))
+        #expect(md.contains("## Decisions\n"))
+        #expect(md.contains("## Anchors\n- Design · Payment step"))
         #expect(brief.canCommit && brief.hasGuesses)
     }
 
     @Test mutating func confirmingASentencePutsItInTheBriefInPlace() {
         let confirmed = brief.confirm("2")
         #expect(confirmed)
-        #expect(brief.markdown == "## Goal\nChecked. Guessed.\n\n## Do not touch\nAlso checked.")
+        let md = brief.markdown
+        #expect(TaskBrief.validateV1(md) == nil)
+        #expect(md.contains("## Goal\nChecked. Guessed."))
+        #expect(md.contains("## Do not touch\nAlso checked."))
         #expect(brief.canCommit && !brief.hasGuesses)
     }
 
@@ -34,8 +43,27 @@ import Testing
         let redacted = [brief.redact("1"), brief.redact("2")]
         #expect(redacted == [true, true])
         #expect(brief.sentences.map(\.state) == [.redacted, .redacted, .confirmed])
-        #expect(brief.markdown == "## Do not touch\nAlso checked.")
+        let md = brief.markdown
+        #expect(TaskBrief.validateV1(md) == nil)
+        #expect(!md.contains("Checked.") && !md.contains("Guessed."))
+        #expect(md.contains("## Do not touch\nAlso checked."))
         #expect(brief.canCommit && !brief.hasGuesses)
+    }
+
+    @Test func markdownSatisfiesFat31TaskBriefV1Contract() {
+        let md = brief.markdown(anchors: ["repo:fatfish", "branch:main", "src/PaymentForm.tsx\n", "repo:fatfish"])
+        #expect(TaskBrief.validateV1(md) == nil)
+        #expect(md.contains("## Goal\n"))
+        #expect(md.contains("## Why\n"))
+        #expect(md.contains("## Decisions\n"))
+        #expect(md.contains("## Do not touch\n"))
+        #expect(md.contains("## Open questions\n"))
+        #expect(md.contains("## Anchors\n- repo:fatfish\n- branch:main\n- src/PaymentForm.tsx\n- Design · Payment step"))
+
+        // Validator rejects empty, oversized, and incomplete drafts identically to compact.rs.
+        #expect(TaskBrief.validateV1("") == "brief_empty")
+        #expect(TaskBrief.validateV1("## Goal\nOnly goal.") == "brief_missing_section:why")
+        #expect(TaskBrief.validateV1(String(repeating: "a", count: TaskBrief.maxBriefBytes + 1)) == "brief_too_large")
     }
 
     @Test mutating func editingMakesTheSentenceThePersonsOwn() {

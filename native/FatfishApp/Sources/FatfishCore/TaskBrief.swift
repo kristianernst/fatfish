@@ -81,14 +81,102 @@ public struct TaskBrief: Hashable, Sendable {
     /// A guess is still waiting. Committing leaves it out.
     public var hasGuesses: Bool { sentences.contains { $0.state == .inferred } }
 
-    /// The confirmed sentences as Markdown, a heading per section that has any. A guess or a
-    /// redacted sentence is never in it.
-    public var markdown: String {
-        Section.allCases.compactMap { section in
-            let confirmed = sentences(in: section).filter { $0.state == .confirmed }.map(\.text)
-            return confirmed.isEmpty ? nil : "## \(section.rawValue)\n\(confirmed.joined(separator: " "))"
+    /// compact.rs MAX_BRIEF_BYTES: the ceiling enforced by `fatfish onboard brief`.
+    public static let maxBriefBytes = 32 * 1024
+
+    /// The confirmed sentences as Task Brief v1 Markdown (`Goal`, `Why`, `Decisions`,
+    /// `Do not touch`, `Open questions`, `Anchors`), matching FAT-31 `validate_task_brief_v1`.
+    /// Empty when nothing is confirmed. A guess or a redacted sentence is never in it.
+    public var markdown: String { markdown(anchors: []) }
+
+    /// Builds Task Brief v1 Markdown with optional session anchors (repo, branch, dirty files)
+    /// alongside captured evidence provenance. Returns empty when `!canCommit`.
+    public func markdown(anchors: [String]) -> String {
+        guard canCommit else { return "" }
+        func confirmed(_ section: Section, fallback: String) -> String {
+            let kept = sentences(in: section).filter { $0.state == .confirmed }.map(\.text)
+            return kept.isEmpty ? fallback : kept.joined(separator: " ")
         }
-        .joined(separator: "\n\n")
+        var seen: Set<String> = []
+        var anchorLines: [String] = []
+        for raw in anchors + evidence.map(\.provenance) {
+            let clean = String(decoding: raw.utf8, as: UTF8.self)
+                .replacingOccurrences(of: "\0", with: "")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
+            anchorLines.append("- \(clean)")
+        }
+        let anchorBody = anchorLines.isEmpty ? "- None." : anchorLines.joined(separator: "\n")
+        return [
+            "## Goal\n\(confirmed(.goal, fallback: "- None specified."))",
+            "## Why\n\(confirmed(.why, fallback: "- None specified."))",
+            "## Decisions\n\(confirmed(.doneWhen, fallback: "- None specified."))",
+            "## Do not touch\n\(confirmed(.doNotTouch, fallback: "- None specified."))",
+            "## Open questions\n\(confirmed(.openQuestions, fallback: "- None."))",
+            "## Anchors\n\(anchorBody)",
+        ].joined(separator: "\n\n")
+    }
+
+    /// Mirrors FAT-31 `compact.rs::validate_task_brief_v1`. Returns `nil` when valid, or the
+    /// rejection reason string when invalid.
+    public static func validateV1(_ markdown: String) -> String? {
+        let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "brief_empty" }
+        if trimmed.utf8.count > maxBriefBytes { return "brief_too_large" }
+        var sections: [String: [String]] = [:]
+        var current: String?
+        for line in trimmed.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let s = line.trimmingCharacters(in: .whitespaces)
+            if let heading = parseSectionHeading(s) {
+                current = heading
+                sections[heading, default: []] += []
+            } else if let cur = current, !s.isEmpty {
+                sections[cur, default: []].append(s)
+            }
+        }
+        func hasNonEmpty(_ key: String) -> Bool {
+            sections[key]?.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty } == true
+        }
+        let required: [(String, Bool)] = [
+            ("goal", hasNonEmpty("goal")),
+            ("why", hasNonEmpty("why")),
+            ("decisions", hasNonEmpty("decisions")),
+            ("constraints", hasNonEmpty("constraints") || hasNonEmpty("do not touch")),
+            ("open questions", hasNonEmpty("open questions")),
+            ("anchors", hasNonEmpty("anchors")),
+        ]
+        for (name, ok) in required where !ok {
+            return "brief_missing_section:\(name)"
+        }
+        return nil
+    }
+
+    private static func parseSectionHeading(_ line: String) -> String? {
+        let stripped: String
+        if line.hasPrefix("#") {
+            stripped = String(line.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+        } else if line.hasPrefix("**"), line.hasSuffix("**"), line.count >= 4 {
+            stripped = String(line.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+        } else {
+            return nil
+        }
+        let normalized = stripped.replacingOccurrences(of: #":+$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        switch normalized {
+        case "goal", "why", "decisions", "constraints", "do not touch", "open questions", "anchors":
+            return normalized
+        default:
+            if normalized.hasPrefix("constraints") || normalized.hasPrefix("do not touch") {
+                return "constraints"
+            }
+            if normalized.hasPrefix("open question") {
+                return "open questions"
+            }
+            return nil
+        }
     }
 
     // MARK: Sentences

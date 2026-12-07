@@ -1,10 +1,11 @@
 import AppKit
 import ApplicationServices
 import FatfishCore
+import Synchronization
 
 /// What the pointer and the focus do during an `/onboard` capture: clicks, where the pointer rests,
 /// and which window is in front. It decides the ShareGate each time the front app, its window or
-/// its focus changes.
+/// its focus changes — including while `fatfish.app` itself is frontmost next to shared windows.
 ///
 /// It never sees a key. `eventMask` is the only mask an event monitor is installed with, and it
 /// holds mouse events alone; Accessibility is asked which element has the focus and what a window
@@ -22,21 +23,40 @@ public final class OnboardInteractionMonitor {
         case dwell(at: CGPoint)
         /// A shareable window came to the front.
         case focus
-        /// What is in front may, or may no longer, be captured.
+        /// Gate evaluation is in flight (e.g. during an app switch): hold capture closed until resolved.
+        case gatePending
+        /// What is in front (or shared) may, or may no longer, be captured.
         case gate(ShareGate)
+    }
+
+    private struct TargetSnapshot: Sendable {
+        let pid: pid_t
+        let identity: AppIdentity
     }
 
     /// Browsers shared whole. A private window of one is in the frame even behind another window,
     /// so while one is open nothing is captured.
     public var sharedBrowsers: Set<String> = []
+    /// All shared bundle IDs, checked even while `fatfish.app` itself is frontmost.
+    public var sharedBundleIDs: Set<String> = []
+    /// Specific shared target PID for one-click window share.
+    public var sharedTargetPID: pid_t?
     public private(set) var gate = ShareGate.open
+    /// False until the first AX check has resolved.
+    public private(set) var hasEvaluatedGate = false
+    /// True while an app-switch AX check is in flight.
+    public private(set) var isGatePending = false
+    /// Fail-closed capture permission: true only once evaluated, not pending, and gate is open.
+    public var isCaptureAllowed: Bool { hasEvaluatedGate && !isGatePending && gate.isOpen }
     /// The app in front, and its window's title when Accessibility could read it.
     public private(set) var front: (app: AppIdentity, windowTitle: String?) = (AppIdentity(name: ""), nil)
 
     private let emit: @MainActor (Signal) -> Void
+    private let axQueue = DispatchQueue(label: "org.fatfish.onboard.ax", qos: .userInitiated)
+    private nonisolated let latestGeneration = Mutex(0)
     private var mouseMonitor: Any?
     private var activation: (any NSObjectProtocol)?
-    private var observer: AXObserver?
+    private var observers: [AXObserver] = []
     private var lastMove = ContinuousClock.now
     private var dwellTask: Task<Void, Never>?
     private var generation = 0
@@ -45,15 +65,17 @@ public final class OnboardInteractionMonitor {
         self.emit = emit
     }
 
-    // The Accessibility observer holds this object unretained.
+    // The Accessibility observers hold this object unretained.
     isolated deinit { stop() }
 
     public func start() {
         guard mouseMonitor == nil else { return }
+        hasEvaluatedGate = false
+        isGatePending = true
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.eventMask) { [weak self] event in
-            // AppKit delivers a monitored event on the main thread.
-            let (type, at) = (event.type, CGEvent(source: nil)?.location ?? .zero)
-            MainActor.assumeIsolated { self?.pointer(type, at: at) }
+            // AppKit delivers a monitored event on the main thread. Avoid CGEvent Mach IPC on mouseMoved.
+            let type = event.type
+            MainActor.assumeIsolated { self?.pointer(type) }
         }
         activation = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -68,17 +90,33 @@ public final class OnboardInteractionMonitor {
         if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
         mouseMonitor = nil
         activation = nil
-        dwellTask?.cancel()
-        dwellTask = nil
+        cancelDwell()
         unobserve()
-        generation += 1
+        hasEvaluatedGate = false
+        isGatePending = false
+        bumpGeneration()
     }
 
-    private func pointer(_ type: NSEvent.EventType, at point: CGPoint) {
-        guard gate.isOpen else { return }
+    @discardableResult
+    private func bumpGeneration() -> Int {
+        generation += 1
+        let next = generation
+        latestGeneration.withLock { $0 = next }
+        return next
+    }
+
+    private func cancelDwell() {
+        dwellTask?.cancel()
+        dwellTask = nil
+    }
+
+    private func pointer(_ type: NSEvent.EventType) {
+        guard isCaptureAllowed else { return }
         switch type {
-        case .leftMouseDown: emit(.click(at: point, right: false))
-        case .rightMouseDown: emit(.click(at: point, right: true))
+        case .leftMouseDown:
+            emit(.click(at: CGEvent(source: nil)?.location ?? .zero, right: false))
+        case .rightMouseDown:
+            emit(.click(at: CGEvent(source: nil)?.location ?? .zero, right: true))
         case .mouseMoved:
             lastMove = .now
             guard dwellTask == nil else { return }
@@ -91,58 +129,160 @@ public final class OnboardInteractionMonitor {
                 }
                 guard let self, !Task.isCancelled else { return }
                 self.dwellTask = nil
-                if self.gate.isOpen { self.emit(.dwell(at: CGEvent(source: nil)?.location ?? point)) }
+                if self.isCaptureAllowed { self.emit(.dwell(at: CGEvent(source: nil)?.location ?? .zero)) }
             }
         default: break
         }
     }
 
-    /// Another app came to the front: watch its focus, and decide the gate.
+    /// Another app (or `fatfish.app` itself) came to the front: watch focus and decide the gate.
     private func frontChanged() {
         unobserve()
-        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
+        cancelDwell()
+        isGatePending = true
+        emit(.gatePending)
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            let gen = bumpGeneration()
+            readSharedTargets(generation: gen)
+            return
+        }
+        if app.processIdentifier == getpid() {
+            // While fatfish.app is frontmost (e.g. typing into OnboardView beside a shared window),
+            // keep observing and evaluating the shared target PID(s) and shared browsers.
+            front = (AppIdentity(name: ""), nil)
+            observeSharedTargets()
+            let gen = bumpGeneration()
+            readSharedTargets(generation: gen)
+            return
+        }
         let identity = AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)
         // An excluded app is shut out at once, and Accessibility never touches it.
         guard !WindowExclusion.isExcludedApp(bundleID: identity.bundleID, appName: identity.name) else {
-            generation += 1
-            decide(identity, windowTitle: nil, secureFieldFocused: false, privateBrowser: nil)
+            _ = bumpGeneration()
+            decide(identity, windowTitle: nil, secureFieldFocused: false, privateBrowser: nil, recordFront: true)
             return
         }
-        if AXIsProcessTrusted() { observe(app.processIdentifier) }
+        if AXIsProcessTrusted() {
+            var pids: Set<pid_t> = [app.processIdentifier]
+            for browser in sharedBrowserSnapshots() { pids.insert(browser.pid) }
+            for pid in pids { observe(pid) }
+        }
         read(identity, pid: app.processIdentifier)
     }
 
-    /// Reads the focus and the window's title off the main thread: Accessibility blocks on the other app.
-    private func read(_ identity: AppIdentity, pid: pid_t) {
-        generation += 1
-        let generation = generation
+    private func sharedBrowserSnapshots() -> [(pid: pid_t, bundleID: String, name: String)] {
+        var result: [(pid: pid_t, bundleID: String, name: String)] = []
+        var seen: Set<pid_t> = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard let bundleID = app.bundleIdentifier, sharedBrowsers.contains(bundleID) else { continue }
+            if seen.insert(app.processIdentifier).inserted {
+                result.append((pid: app.processIdentifier, bundleID: bundleID, name: app.localizedName ?? ""))
+            }
+        }
+        if let pid = sharedTargetPID, let app = NSRunningApplication(processIdentifier: pid),
+            let bundleID = app.bundleIdentifier, WindowExclusion.isBrowserBundle(bundleID),
+            seen.insert(pid).inserted
+        {
+            result.append((pid: pid, bundleID: bundleID, name: app.localizedName ?? ""))
+        }
+        return result
+    }
+
+    private func sharedTargetSnapshots() -> [TargetSnapshot] {
+        var targets: [TargetSnapshot] = []
+        var seen: Set<pid_t> = []
+        if let pid = sharedTargetPID, let app = NSRunningApplication(processIdentifier: pid) {
+            seen.insert(pid)
+            targets.append(TargetSnapshot(pid: pid, identity: AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)))
+        }
+        for app in NSWorkspace.shared.runningApplications {
+            guard let bundleID = app.bundleIdentifier, sharedBundleIDs.contains(bundleID) else { continue }
+            guard app.processIdentifier != getpid(), seen.insert(app.processIdentifier).inserted else { continue }
+            targets.append(TargetSnapshot(pid: app.processIdentifier, identity: AppIdentity(name: app.localizedName ?? "", bundleID: bundleID)))
+        }
+        return targets
+    }
+
+    private func observeSharedTargets() {
+        guard AXIsProcessTrusted() else { return }
+        var pids: Set<pid_t> = []
+        for target in sharedTargetSnapshots() { pids.insert(target.pid) }
+        for browser in sharedBrowserSnapshots() { pids.insert(browser.pid) }
+        for pid in pids { observe(pid) }
+    }
+
+    /// Evaluates shared target windows & shared browsers when `fatfish.app` itself is frontmost.
+    private func readSharedTargets(generation: Int) {
         guard AXIsProcessTrusted() else {
-            // Accessibility was taken away: a password field can no longer be seen coming, so the gate shuts.
-            decide(identity, windowTitle: nil, secureFieldFocused: true, privateBrowser: nil)
+            applyGate(.blocked(.secureField, app: ""), moved: false)
             return
         }
-        let browsers = NSWorkspace.shared.runningApplications.compactMap { app in
-            app.bundleIdentifier.flatMap { sharedBrowsers.contains($0) ? (pid: app.processIdentifier, bundleID: $0, name: app.localizedName ?? "") : nil }
-        }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let focus = Self.focus(of: pid)
-            let privateBrowser = browsers.first { Self.hasPrivateWindow(pid: $0.pid, bundleID: $0.bundleID) }?.name
+        let targets = sharedTargetSnapshots()
+        let browsers = sharedBrowserSnapshots()
+        axQueue.async { [weak self] in
+            guard let self, self.latestGeneration.withLock({ $0 }) == generation else { return }
+            var resolved = ShareGate.open
+            if let privateBrowser = browsers.first(where: { Self.hasPrivateWindow(pid: $0.pid, bundleID: $0.bundleID) }) {
+                resolved = .blocked(.privateWindow, app: privateBrowser.name)
+            } else {
+                for target in targets {
+                    guard self.latestGeneration.withLock({ $0 }) == generation else { return }
+                    let focus = Self.focus(of: target.pid)
+                    let targetGate = ShareGate(app: target.identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure)
+                    if !targetGate.isOpen {
+                        resolved = targetGate
+                        break
+                    }
+                }
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    // A newer change is already being read.
-                    guard let self, self.generation == generation else { return }
-                    self.decide(identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure, privateBrowser: privateBrowser)
+                    guard self.generation == generation else { return }
+                    self.applyGate(resolved, moved: false)
                 }
             }
         }
     }
 
-    private func decide(_ identity: AppIdentity, windowTitle: String?, secureFieldFocused: Bool, privateBrowser: String?) {
+    /// Reads the focus and the window's title on a dedicated serial AX queue, skipping stale bursts.
+    private func read(_ identity: AppIdentity, pid: pid_t) {
+        let generation = bumpGeneration()
+        guard AXIsProcessTrusted() else {
+            // Accessibility was taken away: a password field can no longer be seen coming, so the gate shuts.
+            decide(identity, windowTitle: nil, secureFieldFocused: true, privateBrowser: nil, recordFront: true)
+            return
+        }
+        let browsers = sharedBrowserSnapshots()
+        axQueue.async { [weak self] in
+            guard let self, self.latestGeneration.withLock({ $0 }) == generation else { return }
+            let focus = Self.focus(of: pid)
+            guard self.latestGeneration.withLock({ $0 }) == generation else { return }
+            let privateBrowser = browsers.first { Self.hasPrivateWindow(pid: $0.pid, bundleID: $0.bundleID) }?.name
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    // A newer change is already being read.
+                    guard self.generation == generation else { return }
+                    self.decide(identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure, privateBrowser: privateBrowser, recordFront: true)
+                }
+            }
+        }
+    }
+
+    private func decide(_ identity: AppIdentity, windowTitle: String?, secureFieldFocused: Bool, privateBrowser: String?, recordFront: Bool) {
         let frontGate = ShareGate(app: identity, windowTitle: windowTitle, secureFieldFocused: secureFieldFocused)
         let next = frontGate.isOpen ? privateBrowser.map { ShareGate.blocked(.privateWindow, app: $0) } ?? .open : frontGate
-        let moved = front.app != identity || front.windowTitle != windowTitle
-        front = (identity, windowTitle)
-        if next != gate {
+        let moved = recordFront && (front.app != identity || front.windowTitle != windowTitle)
+        if recordFront { front = (identity, windowTitle) }
+        applyGate(next, moved: moved)
+    }
+
+    private func applyGate(_ next: ShareGate, moved: Bool) {
+        let wasFirst = !hasEvaluatedGate
+        let wasPending = isGatePending
+        hasEvaluatedGate = true
+        isGatePending = false
+        if !next.isOpen { cancelDwell() }
+        if wasFirst || wasPending || next != gate {
             gate = next
             emit(.gate(next))
         }
@@ -151,8 +291,29 @@ public final class OnboardInteractionMonitor {
 
     // MARK: Accessibility
 
+    /// Synchronous off-main AX focus and browser-window check used before starting capture.
+    package nonisolated static func evaluateFocus(app: AppIdentity, pid: pid_t) -> ShareGate {
+        guard AXIsProcessTrusted() else { return .blocked(.secureField, app: app.name) }
+        if WindowExclusion.isExcludedApp(bundleID: app.bundleID, appName: app.name) {
+            return .blocked(.excludedApp, app: app.name)
+        }
+        let focus = Self.focus(of: pid)
+        let gate = ShareGate(app: app, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure)
+        guard gate.isOpen else { return gate }
+        if let bundleID = app.bundleID, WindowExclusion.isBrowserBundle(bundleID), hasPrivateWindow(pid: pid, bundleID: bundleID) {
+            return .blocked(.privateWindow, app: app.name)
+        }
+        return .open
+    }
+
+    /// Whether a non-minimized browser window title fails closed (nil/empty/private/auth prompt).
+    nonisolated static func isBlockedBrowserTitle(_ title: String?, bundleID: String) -> Bool {
+        guard let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return true }
+        return WindowExclusion.checkWindowTitle(trimmed, bundleID: bundleID) != nil
+    }
+
     /// Whether a password field has the focus, and the focused window's title. Roles and a title
-    /// only: no value is asked for.
+    /// only: no value is asked for. Nil when the title cannot be read (never coalesced to "").
     private nonisolated static func focus(of pid: pid_t) -> (secure: Bool, windowTitle: String?) {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.5)
@@ -169,11 +330,12 @@ public final class OnboardInteractionMonitor {
             attribute($0, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole || attribute($0, kAXRoleAttribute) as? String == "AXSecureTextField"
         } ?? false
         let window = element(attribute(application, kAXFocusedWindowAttribute)) ?? element(attribute(application, kAXMainWindowAttribute))
-        return (secure, window.map { attribute($0, kAXTitleAttribute) as? String ?? "" })
+        let title = window.flatMap { attribute($0, kAXTitleAttribute) as? String }
+        return (secure, title)
     }
 
-    /// Whether a window of this browser that is not minimised is a private one. True when its
-    /// windows cannot be read: what cannot be checked is not captured.
+    /// Whether any non-minimized window of this browser is private, an auth prompt, or unreadable/empty.
+    /// True when its windows cannot be read: what cannot be checked is not captured.
     private nonisolated static func hasPrivateWindow(pid: pid_t, bundleID: String) -> Bool {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.5)
@@ -181,10 +343,11 @@ public final class OnboardInteractionMonitor {
         guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value) == .success, let windows = value as? [AXUIElement] else { return true }
         return windows.contains { window in
             var minimized: AnyObject?
-            var title: AnyObject?
             AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
-            AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title)
-            return minimized as? Bool != true && WindowExclusion.checkWindowTitle(title as? String ?? "", bundleID: bundleID) == .privateWindow
+            guard minimized as? Bool != true else { return false }
+            var title: AnyObject?
+            guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success else { return true }
+            return isBlockedBrowserTitle(title as? String, bundleID: bundleID)
         }
     }
 
@@ -202,17 +365,33 @@ public final class OnboardInteractionMonitor {
             AXObserverAddNotification(created, application, notification as CFString, context)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
-        observer = created
+        observers.append(created)
     }
 
     private func unobserve() {
-        guard let observer else { return }
-        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-        self.observer = nil
+        for observer in observers {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        observers.removeAll()
     }
 
     private func focusChanged() {
-        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
-        read(AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier), pid: app.processIdentifier)
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            let gen = bumpGeneration()
+            readSharedTargets(generation: gen)
+            return
+        }
+        if app.processIdentifier == getpid() {
+            let gen = bumpGeneration()
+            readSharedTargets(generation: gen)
+            return
+        }
+        let identity = AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)
+        guard !WindowExclusion.isExcludedApp(bundleID: identity.bundleID, appName: identity.name) else {
+            _ = bumpGeneration()
+            decide(identity, windowTitle: nil, secureFieldFocused: false, privateBrowser: nil, recordFront: true)
+            return
+        }
+        read(identity, pid: app.processIdentifier)
     }
 }

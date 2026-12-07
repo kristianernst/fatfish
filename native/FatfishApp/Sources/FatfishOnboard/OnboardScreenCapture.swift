@@ -31,8 +31,12 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     private struct State: Sendable {
         // SCStream is not marked Sendable. The lock hands it to one caller at a time.
         nonisolated(unsafe) var stream: SCStream?
+        var streamGeneration: UInt64 = 0
         var picking: CheckedContinuation<Result<Void, Refusal>, Never>?
-        var isOpen = true
+        /// Fail-closed by default: stays false until `OnboardInteractionMonitor` completes its first check.
+        var isOpen = false
+        /// Backpressure gate checked before decoding/encoding pixels.
+        var acceptingFrames = true
         /// What is captured, in screen points, and how many frame pixels a point is.
         var contentRect = CGRect.zero
         var scale = 1.0
@@ -51,14 +55,23 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         self.onEnd = onEnd
     }
 
-    /// False while what is in front must not be captured.
+    /// False while what is in front must not be captured (and before the first AX gate check).
     public var isOpen: Bool {
         get { state.withLock { $0.isOpen } }
         set { state.withLock { $0.isOpen = newValue } }
     }
 
+    /// False while the recorder is still taking the previous frame, avoiding wasted PNG work.
+    public var isAcceptingFrames: Bool {
+        get { state.withLock { $0.acceptingFrames } }
+        set { state.withLock { $0.acceptingFrames = newValue } }
+    }
+
     /// The apps whose windows are in the frame.
     public var sharedBundleIDs: Set<String> { state.withLock { $0.bundleIDs } }
+
+    /// The shared window's screen rect in top-left global points, when known.
+    public var sharedContentRect: CGRect { state.withLock { $0.contentRect } }
 
     /// Where a point on the screen falls in the frames being sent, or nil outside what is shared.
     public func framePoint(forScreenPoint point: CGPoint) -> (x: Int, y: Int)? {
@@ -68,8 +81,17 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     /// One click: the front window of the app `pid`, and only that window. Screen Recording is
-    /// read without prompting.
+    /// read without prompting. Checks Accessibility focus and browser window titles first so
+    /// excluded/private/password-focused windows are refused even if Screen Recording is off.
     public func shareFrontWindow(of app: AppIdentity, pid: pid_t) async -> Result<Void, Refusal> {
+        let precheck = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: OnboardInteractionMonitor.evaluateFocus(app: app, pid: pid))
+            }
+        }
+        guard precheck.isOpen else {
+            return .failure(.notShareable(app: app.name))
+        }
         guard CGPreflightScreenCaptureAccess() else { return .failure(.screenRecordingMissing) }
         return await withCheckedContinuation { continuation in
             SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { [self] content, _ in
@@ -112,12 +134,17 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     public func stop() {
-        let stream = state.withLock { state in
-            defer { state.stream = nil }
-            return state.stream
+        let (stream, picking) = state.withLock { state -> (SCStream?, CheckedContinuation<Result<Void, Refusal>, Never>?) in
+            let s = state.stream
+            let p = state.picking
+            state.stream = nil
+            state.picking = nil
+            state.isOpen = false
+            return (s, p)
         }
         stream?.stopCapture(completionHandler: nil)
         close(.shared)
+        picking?.resume(returning: .failure(.cancelled))
     }
 
     private func begin(_ filter: SCContentFilter, apps: [String], done: @escaping @Sendable (Result<Void, Refusal>) -> Void) {
@@ -139,54 +166,98 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         } catch {
+            close(.shared)
             done(.failure(.failed))
             return
         }
-        stream.startCapture { done($0 == nil ? .success(()) : .failure(.failed)) }
-        let replaced = state.withLock { state in
-            defer {
-                state.stream = stream
-                state.contentRect = rect
-                state.scale = rect.width > 0 ? Double(size.width) / rect.width : 1
-                state.bundleIDs = Set(apps)
-            }
-            return state.stream
+        let (replaced, gen) = state.withLock { state -> (SCStream?, UInt64) in
+            let old = state.stream
+            state.streamGeneration &+= 1
+            state.stream = stream
+            state.contentRect = rect
+            state.scale = rect.width > 0 ? Double(size.width) / rect.width : 1
+            state.bundleIDs = Set(apps)
+            return (old, state.streamGeneration)
         }
         replaced?.stopCapture(completionHandler: nil)
+        stream.startCapture { [self] error in
+            if error != nil {
+                let failedStream: SCStream? = state.withLock { state in
+                    guard state.streamGeneration == gen else { return nil }
+                    let s = state.stream
+                    state.stream = nil
+                    state.bundleIDs = []
+                    return s
+                }
+                if let failedStream {
+                    try? failedStream.removeStreamOutput(self, type: .screen)
+                }
+                close(.shared)
+                done(.failure(.failed))
+            } else {
+                done(.success(()))
+            }
+        }
     }
 
     // MARK: SCStreamOutput
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, isOpen,
-            let attachments = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
-            (attachments[.status] as? Int).flatMap(SCFrameStatus.init) == .complete,
-            let pixels = CMSampleBufferGetImageBuffer(sampleBuffer)
-        else { return }
-        var image: CGImage?
-        VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
-        guard let image, let encoded = OnboardFrameEncoder.png(image) else { return }
-        let dirty = (attachments[.dirtyRects] as? [NSDictionary])?
-            .compactMap { CGRect(dictionaryRepresentation: $0) }
-            .reduce(CGRect.null) { $0.union($1) }
-        let rect = dirty.flatMap {
-            $0.isNull || $0.isEmpty ? nil : OnboardWireMessage.Rect(x: Int($0.minX), y: Int($0.minY), width: Int($0.width), height: Int($0.height))
+        autoreleasepool {
+            let canTake = state.withLock { $0.isOpen && $0.acceptingFrames }
+            guard type == .screen, canTake,
+                let attachments = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+                (attachments[.status] as? Int).flatMap(SCFrameStatus.init) == .complete,
+                let pixels = CMSampleBufferGetImageBuffer(sampleBuffer)
+            else { return }
+            var image: CGImage?
+            VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
+            guard let image, let encoded = OnboardFrameEncoder.png(image) else { return }
+            if let screenRectDict = attachments[.screenRect] as? NSDictionary,
+                let updatedRect = CGRect(dictionaryRepresentation: screenRectDict),
+                updatedRect.width > 0, updatedRect.height > 0
+            {
+                state.withLock { state in
+                    state.contentRect = updatedRect
+                    state.scale = Double(encoded.width) / updatedRect.width
+                }
+            }
+            let dirty = (attachments[.dirtyRects] as? [NSDictionary])?
+                .compactMap { CGRect(dictionaryRepresentation: $0) }
+                .reduce(CGRect.null) { $0.union($1) }
+            let rect = dirty.flatMap {
+                $0.isNull || $0.isEmpty ? nil : OnboardWireMessage.Rect(x: Int($0.minX), y: Int($0.minY), width: Int($0.width), height: Int($0.height))
+            }
+            // The gate may have shut while this frame was being encoded.
+            guard state.withLock({ $0.isOpen && $0.acceptingFrames }) else { return }
+            onFrame(Frame(png: encoded.data, dirtyRect: rect))
         }
-        // The gate may have shut while this frame was being encoded.
-        guard isOpen else { return }
-        onFrame(Frame(png: encoded.data, dirtyRect: rect))
     }
 
     // MARK: SCStreamDelegate
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        state.withLock { $0.stream = nil }
+        state.withLock {
+            if $0.stream === stream { $0.stream = nil }
+            $0.isOpen = false
+        }
+        close(.shared)
         onEnd()
     }
 
     // MARK: SCContentSharingPickerObserver
 
     public func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
+        // Ignore or tear down unsolicited post-pick updates once picking is over.
+        guard state.withLock({ $0.picking != nil }) else {
+            stop()
+            return
+        }
+        guard !filter.includedApplications.isEmpty else {
+            close(picker)
+            picked(.failure(.cancelled))
+            return
+        }
         // The picker leaves out what it was told to. A choice that still holds an excluded app is refused whole.
         let excluded = filter.includedApplications.first { WindowExclusion.isExcludedApp(bundleID: $0.bundleIdentifier, appName: $0.applicationName) }
         if let excluded {

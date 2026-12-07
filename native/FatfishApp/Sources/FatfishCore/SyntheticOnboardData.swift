@@ -166,13 +166,13 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         case ("onboard", let command?):
             guard var open = session, open.slug == value("--slug") else { return Self.refusal("not_found") }
             defer { if session != nil { session = open } }
-            return onboard(command, &open, value: value, stdin: stdin)
+            return onboard(command, &open, arguments: arguments, value: value, stdin: stdin)
         default:
             return await journal.run(arguments, stdin: stdin)
         }
     }
 
-    private func onboard(_ command: String, _ open: inout Session, value: (String) -> String?, stdin: Data?) -> Data {
+    private func onboard(_ command: String, _ open: inout Session, arguments: [String], value: (String) -> String?, stdin: Data?) -> Data {
         switch command {
         case "poll":
             let after = value("--after-seq").flatMap { Int64($0) } ?? 0
@@ -206,7 +206,12 @@ public actor SyntheticOnboardBackend: FatfishBackend {
                 },
             ])
         case "say", "turn":
-            guard let text = value(command == "say" ? "--text" : "--send"), !text.isEmpty else { return Self.refusal("usage") }
+            let rawText: String? = if command == "say", arguments.contains("--stdin") {
+                stdin.map { String(decoding: $0, as: UTF8.self) }
+            } else {
+                value(command == "say" ? "--text" : "--send")
+            }
+            guard let text = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return Self.refusal("usage") }
             if Self.looksSecret(text) { return Self.refusal("secret_detected") }
             let role = value("--role") ?? "agent"
             let seq = open.next()
@@ -220,8 +225,8 @@ public actor SyntheticOnboardBackend: FatfishBackend {
             return Self.line(["slug": open.slug, "status": "stopped", "scenes": Set(open.frames.map(\.value.app)).count, "deictic_peaks": 0])
         case "brief":
             let text = String(decoding: stdin ?? Data(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty { return Self.refusal("invalid_brief") }
             if Self.looksSecret(text) { return Self.refusal("secret_detected") }
+            if TaskBrief.validateV1(text) != nil { return Self.refusal("invalid_brief") }
             open.draft = text
             return Self.line(["slug": open.slug, "anchors": [String](), "bytes": text.utf8.count])
         case "confirm":
@@ -251,9 +256,9 @@ public actor SyntheticOnboardBackend: FatfishBackend {
     private struct Recorder: OnboardRecorder {
         let backend: SyntheticOnboardBackend
 
-        func send(_ message: OnboardWireMessage) async -> Bool {
-            guard let line = message.line() else { return false }
-            return await backend.record(line)
+        func send(_ message: OnboardWireMessage) async -> OnboardSendResult {
+            guard let line = message.line() else { return .dropped }
+            return await backend.record(line) ? .sent : .broken
         }
 
         func finish() async throws(FatfishError) -> OnboardRecordStats {

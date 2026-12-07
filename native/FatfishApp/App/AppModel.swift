@@ -134,6 +134,7 @@ final class AppModel {
     @ObservationIgnored private var pictureGeneration = 0
     @ObservationIgnored private var isWindowOpen = false
     @ObservationIgnored private var isCapturing = false
+    @ObservationIgnored private var isOpeningOnboard = false
     @ObservationIgnored private var pictureOrder: [MomentItem.ID] = []
     @ObservationIgnored private var pictureLoading: Set<MomentItem.ID> = []
     @ObservationIgnored private var mountedPictures: Set<MomentItem.ID> = []
@@ -417,8 +418,11 @@ final class AppModel {
     /// ⌃⌥⌘O: opens `/onboard` on what the person was just doing, or shows the one already open.
     func explainTask() async {
         isShowingOnboard = true
-        guard !onboard.isOpen else { return }
+        guard !onboard.isOpen, !isOpeningOnboard else { return }
+        isOpeningOnboard = true
+        defer { isOpeningOnboard = false }
         let recent = moments.isEmpty ? (try? await client.moments()) ?? [] : moments
+        guard !onboard.isOpen else { return }
         onboard.open(recentWork: Array(recent.prefix(3)))
     }
 

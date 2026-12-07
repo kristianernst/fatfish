@@ -101,7 +101,9 @@ public enum OnboardWireMessage: Hashable, Sendable {
     /// The message as one line: a JSON object and a newline. Nil for a keystroke event, and for a
     /// line the recorder would drop as too long.
     public func line() -> Data? {
-        if case .event(let event) = self, Self.isKeystrokeKind(event.kind) { return nil }
+        if case .event(let event) = self {
+            guard let kind = Self.clean(event.kind), !Self.isKeystrokeKind(kind) else { return nil }
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard var line = try? encoder.encode(wire), line.count < Self.maxLineBytes else { return nil }
@@ -163,7 +165,7 @@ public enum OnboardWireMessage: Hashable, Sendable {
         case .frame(let frame):
             var wire = Wire(type: "frame")
             wire.tsMs = frame.tsMs
-            wire.trigger = frame.trigger
+            wire.trigger = Self.clean(frame.trigger) ?? "visual"
             wire.app = Self.clean(frame.app)
             wire.bundle = Self.clean(frame.bundle)
             wire.windowTitle = Self.clean(frame.windowTitle)
@@ -180,14 +182,22 @@ public enum OnboardWireMessage: Hashable, Sendable {
         case .event(let event):
             var wire = Wire(type: "event")
             wire.tsMs = event.tsMs
-            wire.kind = event.kind
+            wire.kind = Self.clean(event.kind)
             wire.app = Self.clean(event.app)
             wire.bundle = Self.clean(event.bundle)
             wire.windowTitle = Self.clean(event.windowTitle)
             wire.url = Self.clean(event.url)
             wire.x = event.x
             wire.y = event.y
-            wire.detail = event.detail.isEmpty ? nil : event.detail
+            if !event.detail.isEmpty {
+                var cleaned: [String: String] = [:]
+                for (key, value) in event.detail {
+                    if let cleanKey = Self.clean(key), let cleanValue = Self.clean(value) {
+                        cleaned[cleanKey] = cleanValue
+                    }
+                }
+                wire.detail = cleaned.isEmpty ? nil : cleaned
+            }
             return wire
         case .transcriptWord(let startMs, let endMs, let word, let confidence, let pass):
             var wire = Wire(type: "transcript_word")

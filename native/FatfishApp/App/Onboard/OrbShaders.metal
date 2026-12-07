@@ -51,8 +51,12 @@ struct Look {
 // A sunlit sphere of sky with white cloud drifting through it. No weight scales time, so a state
 // change never makes the clouds jump.
 half4 sky(float2 position, float2 size, float time, float4 w, float3 D, float3 C, float3 G, float3 M, Look look) {
-    float radius = size.x * 0.5 - look.rim;
-    float2 uv = (position - size * 0.5) / radius;  // -1...1 across the sphere, y down
+    float2 delta = position - size * 0.5;
+    float halfExtent = size.x * 0.5;
+    float distFromCenter = length(delta);
+    if (distFromCenter > halfExtent) return half4(0.0);
+    float radius = halfExtent - look.rim;
+    float2 uv = delta / radius;  // -1...1 across the sphere, y down
     float r = length(uv);
     float z = sqrt(saturate(1.0 - r * r));  // the sphere's height under this point
     float t = time * look.pace;
@@ -91,7 +95,7 @@ half4 sky(float2 position, float2 size, float time, float4 w, float3 D, float3 C
 
     float a = smoothstep(1.0, 1.0 - 1.0 / radius, r);
     // Where a look leaves a rim, a little light on the glass's edge, brightest toward the light.
-    float frame = smoothstep(size.x * 0.5, size.x * 0.5 - 1.0, length(position - size * 0.5));
+    float frame = smoothstep(halfExtent, halfExtent - 1.0, distFromCenter);
     float rim = (frame - a) * (0.08 + 0.42 * lit * lit);
     return half4(half3(saturate(col) * a + M * rim), half(a + rim));
 }
@@ -130,6 +134,7 @@ half4 sky(float2 position, float2 size, float time, float4 w, float3 D, float3 C
     float r = mix(mix(radii.x, radii.y, right.x), mix(radii.z, radii.w, right.x), right.y);
     float2 q = r - min(position, size - position);
     float inset = r - length(max(q, 0.0)) - min(max(q.x, q.y), 0.0);
+    if (count < 2 || inset <= -0.5) return half4(0.0);
     float i = max(inset, 0.0) * resolution;
     if (i >= float(count - 1)) return half4(0.0);
     int k = int(i);

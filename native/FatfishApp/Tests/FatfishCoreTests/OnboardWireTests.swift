@@ -112,6 +112,15 @@ private let png = SyntheticOnboardData.pixel
         #expect(object["window_title"] as? String == "ab")
         #expect(object["app"] == nil)
         #expect(OnboardWireMessage.clean(String(decoding: [0x61, 0xFF, 0x62] as [UInt8], as: UTF8.self)) == "a\u{FFFD}b")
+
+        // Event kind and detail also clean NULs, and a disguised keystroke with NUL is still refused.
+        var event = OnboardWireMessage.Event(tsMs: 2, kind: "cl\0ick")
+        event.detail = ["bu\0tton": "ri\0ght", "\0": "ignored"]
+        let eventLine = try #require(OnboardWireMessage.event(event).line())
+        let eventObject = try #require(JSONSerialization.jsonObject(with: eventLine) as? [String: Any])
+        #expect(eventObject["kind"] as? String == "click")
+        #expect(eventObject["detail"] as? [String: String] == ["button": "right"])
+        #expect(OnboardWireMessage.event(.init(tsMs: 3, kind: "key\0down")).line() == nil)
     }
 
     @Test func aLineTheRecorderWouldDropIsNotWritten() {

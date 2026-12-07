@@ -51,6 +51,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hud: FloatingHUDPanel?
     private var edgeGlow: OnboardEdgeGlowPanel?
     private var orb: OnboardHUDPanel?
+    private var screenObserver: (any NSObjectProtocol)?
+    private var orbShrinkTask: Task<Void, Never>?
+    private var edgeGlowTeardownTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_: Notification) {
         if let directory = LaunchOptions.current.snapshotDirectory {
@@ -120,13 +123,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showTimeline()
     }
 
+    /// Resolves the display holding the shared window (in CG top-left points), falling back to main/first.
+    private func targetScreen() -> NSScreen? {
+        if let rect = model.onboard.sharedContentRect, !rect.isEmpty,
+            let primaryHeight = NSScreen.screens.first?.frame.height
+        {
+            let center = NSPoint(x: rect.midX, y: primaryHeight - rect.midY)
+            if let match = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+                return match
+            }
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    /// Keeps HUD and edge-glow panels aligned after display changes, Dock/menu bar shifts, or resolution changes.
+    private func repositionOnboardPanels() {
+        guard model.onboard.flow.showsHUD, let screen = targetScreen() else { return }
+        edgeGlow?.setFrame(screen.frame, display: true)
+        orb?.place(size: OrbHUD.size(of: model.onboard.surface), in: screen.visibleFrame, inset: Metric.orbInset)
+        // Explicit z-order: orb must always stay above the full-screen edge glow panel.
+        orb?.orderFrontRegardless()
+    }
+
     /// The orb and the edge glow are on the desktop from the first share until capture stops.
     private func followOnboard() {
-        guard model.onboard.flow.showsHUD, let screen = NSScreen.main ?? NSScreen.screens.first else { return hideOrb() }
-        if edgeGlow == nil {
-            let panel = OnboardEdgeGlowPanel()
-            panel.show(EdgeGlowHost().environment(model), covering: screen.frame)
-            edgeGlow = panel
+        guard model.onboard.flow.showsHUD, let screen = targetScreen() else { return hideOrb() }
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.repositionOnboardPanels() }
+            }
+        }
+        if model.onboard.flow.isCaptureActive {
+            edgeGlowTeardownTask?.cancel()
+            edgeGlowTeardownTask = nil
+            if edgeGlow == nil {
+                let panel = OnboardEdgeGlowPanel()
+                panel.show(EdgeGlowHost().environment(model), covering: screen.frame)
+                edgeGlow = panel
+                orb?.orderFrontRegardless()
+            } else if edgeGlow?.frame != screen.frame {
+                edgeGlow?.setFrame(screen.frame, display: true)
+                orb?.orderFrontRegardless()
+            }
+        } else if edgeGlow != nil, edgeGlowTeardownTask == nil {
+            // Reclaim the full-screen Retina backing IOSurface once the 0.8s fade-out completes during pause.
+            edgeGlowTeardownTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(850))
+                guard let self, !Task.isCancelled, !self.model.onboard.flow.isCaptureActive else { return }
+                self.edgeGlow?.hide()
+                self.edgeGlow = nil
+                self.edgeGlowTeardownTask = nil
+            }
         }
         let size = OrbHUD.size(of: model.onboard.surface)
         guard let orb else {
@@ -136,19 +185,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard orb.frame.size != size else { return }
+        orbShrinkTask?.cancel()
+        orbShrinkTask = nil
         if size.width >= orb.frame.width, size.height >= orb.frame.height {
             orb.place(size: size, in: screen.visibleFrame, inset: Metric.orbInset)
+            orb.orderFrontRegardless()
         } else {
             // Shrinking waits for what is folding away to finish.
             let surface = model.onboard.surface
-            Task {
+            orbShrinkTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(450))
-                if model.onboard.surface == surface { self.orb?.place(size: size, in: screen.visibleFrame, inset: Metric.orbInset) }
+                guard let self, !Task.isCancelled,
+                    self.model.onboard.flow.showsHUD,
+                    self.model.onboard.surface == surface,
+                    let currentScreen = self.targetScreen()
+                else { return }
+                self.orb?.place(size: size, in: currentScreen.visibleFrame, inset: Metric.orbInset)
+                self.orb?.orderFrontRegardless()
+                self.orbShrinkTask = nil
             }
         }
     }
 
     private func hideOrb() {
+        orbShrinkTask?.cancel()
+        orbShrinkTask = nil
+        edgeGlowTeardownTask?.cancel()
+        edgeGlowTeardownTask = nil
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         edgeGlow?.hide()
         edgeGlow = nil
         orb?.hide()

@@ -1,9 +1,18 @@
 import Foundation
 
+/// Outcome of sending one line to `fatfish onboard record`.
+public enum OnboardSendResult: Hashable, Sendable {
+    /// Line written completely to the recorder's pipe.
+    case sent
+    /// Message itself was refused or unencodable (e.g. keystroke or oversized frame). Pipe is still healthy.
+    case dropped
+    /// Pipe is closed, timed out, cancelled, or broken; no further writes should be attempted.
+    case broken
+}
+
 /// The long-lived `fatfish onboard record` pipe: what capture writes to.
 public protocol OnboardRecorder: Sendable {
-    /// False when the recorder is gone, or did not take the line in time.
-    func send(_ message: OnboardWireMessage) async -> Bool
+    func send(_ message: OnboardWireMessage) async -> OnboardSendResult
     /// Sends `stop`, closes the pipe and says what the recorder counted. A refusal is thrown:
     /// `session_not_active` when no person started a capture session.
     func finish() async throws(FatfishError) -> OnboardRecordStats
@@ -39,16 +48,11 @@ public actor OnboardClient {
         try await run(["onboard", "poll", "--slug", slug, "--after-seq", "\(cursor)"], slug: slug)
     }
 
-    /// What the person typed, as their turn. onboard.rs takes the text as an argument only.
+    /// What the person typed, as their turn. Travels on stdin so freeform text and accidental
+    /// secrets never appear in child argv (`ps` / `KERN_PROCARGS2`).
     public func say(_ text: String, slug: String) async throws(FatfishError) -> OnboardSay {
         guard let text = OnboardWireMessage.clean(text) else { throw .usage }
-        return try await run(["onboard", "say", "--slug", slug, "--role", "human", "--text", text], slug: slug)
-    }
-
-    /// The same turn, handed straight to an agent waiting on `onboard turn --listen`.
-    public func turn(_ text: String, slug: String) async throws(FatfishError) -> OnboardTurn {
-        guard let text = OnboardWireMessage.clean(text) else { throw .usage }
-        return try await run(["onboard", "turn", "--slug", slug, "--role", "human", "--send", text], slug: slug)
+        return try await run(["onboard", "say", "--slug", slug, "--role", "human", "--stdin"], slug: slug, stdin: Data(text.utf8))
     }
 
     public func stop(slug: String) async throws(FatfishError) -> OnboardStop {

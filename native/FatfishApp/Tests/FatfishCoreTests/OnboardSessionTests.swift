@@ -152,9 +152,14 @@ import Testing
         #expect(ShareGate(app: Self.design, windowTitle: "Design wants to make changes", secureFieldFocused: false) == .blocked(.excludedApp, app: "Design"))
     }
 
-    /// A browser window whose title cannot be read cannot be shown not to be private.
+    /// A browser window whose title cannot be read or is empty/whitespace cannot be shown not to be private.
     @Test func aBrowserWithNoReadableTitleIsHeldBack() {
         #expect(ShareGate(app: Self.safari, windowTitle: nil, secureFieldFocused: false) == .blocked(.privateWindow, app: "Safari"))
+        #expect(ShareGate(app: Self.safari, windowTitle: "", secureFieldFocused: false) == .blocked(.privateWindow, app: "Safari"))
+        #expect(ShareGate(app: Self.safari, windowTitle: "   \n\t ", secureFieldFocused: false) == .blocked(.privateWindow, app: "Safari"))
+        #expect(ShareGate(app: AppIdentity(name: "Chrome", bundleID: "com.google.Chrome"), windowTitle: "", secureFieldFocused: false) == .blocked(.privateWindow, app: "Chrome"))
         #expect(ShareGate(app: AppIdentity(name: "Chrome", bundleID: "com.google.Chrome"), windowTitle: nil, secureFieldFocused: false).notice == .notShareable(app: "Chrome"))
+        // Non-browser with blank title stays open.
+        #expect(ShareGate(app: Self.design, windowTitle: "", secureFieldFocused: false) == .open)
     }
 }

@@ -157,15 +157,16 @@ public enum ShareGate: Hashable, Sendable {
     case open
     case blocked(TaintReason, app: String)
 
-    /// `windowTitle` is nil when it could not be read. A browser whose title is unknown is held
-    /// back: its window cannot be shown not to be private.
+    /// `windowTitle` is nil or blank when it could not be read. A browser whose title is unknown
+    /// is held back: its window cannot be shown not to be private or an auth prompt.
     public init(app: AppIdentity, windowTitle: String?, secureFieldFocused: Bool) {
+        let trimmedTitle = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         if secureFieldFocused {
             self = .blocked(.secureField, app: app.name)
         } else if WindowExclusion.isExcludedApp(bundleID: app.bundleID, appName: app.name) {
             self = .blocked(.excludedApp, app: app.name)
-        } else if let windowTitle {
-            switch WindowExclusion.checkWindowTitle(windowTitle, bundleID: app.bundleID) {
+        } else if let title = trimmedTitle, !title.isEmpty {
+            switch WindowExclusion.checkWindowTitle(title, bundleID: app.bundleID) {
             case .privateWindow: self = .blocked(.privateWindow, app: app.name)
             case .excludedApp: self = .blocked(.excludedApp, app: app.name)
             case nil: self = .open
