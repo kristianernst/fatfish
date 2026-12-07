@@ -83,9 +83,15 @@ public final class AppBundleDragView: NSView, NSDraggingSource {
         let dragSize = NSSize(width: 44, height: 44)
         let preview = Self.rasterize(dragIcon, size: dragSize)
         let origin = NSPoint(x: current.x - dragSize.width / 2, y: current.y - dragSize.height / 2)
-        let item = NSDraggingItem(pasteboardWriter: appURL as NSURL)
+        let item = NSDraggingItem(pasteboardWriter: Self.makePasteboardWriter(for: appURL))
         item.setDraggingFrame(NSRect(origin: origin, size: dragSize), contents: preview)
         beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    /// Standardized file `NSURL` writer so AppKit publishes `public.file-url` and bridges legacy
+    /// filename pasteboard types for macOS System Settings privacy lists.
+    public static func makePasteboardWriter(for appURL: URL) -> NSURL {
+        appURL.standardizedFileURL as NSURL
     }
 
     public override func mouseUp(with event: NSEvent) {
@@ -99,7 +105,7 @@ public final class AppBundleDragView: NSView, NSDraggingSource {
     }
 
     public func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        .copy
+        [.copy, .generic]
     }
 
     public func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {

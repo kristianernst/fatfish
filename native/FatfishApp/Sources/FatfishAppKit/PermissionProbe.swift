@@ -20,10 +20,16 @@ public enum PermissionProbe {
     }
 
     public static func read() -> PermissionStatus {
-        PermissionStatus(
+        let micAccess: MicrophoneAccess = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: .allowed
+        case .notDetermined: .notDetermined
+        case .denied, .restricted: .denied
+        @unknown default: .denied
+        }
+        return PermissionStatus(
             accessibility: AXIsProcessTrusted(),
             screenRecording: CGPreflightScreenCaptureAccess(),
-            microphone: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+            microphoneAccess: micAccess)
     }
 
     /// The `.app` bundle a person can drag into System Settings -> Privacy & Security.
@@ -65,22 +71,58 @@ public enum PermissionProbe {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    /// For a click on "Open Settings". The request lists fatfish under that permission, and the
-    /// first time macOS shows its own prompt. Then System Settings opens on the pane.
+    /// For a click on "Open Settings". Opens the matching System Settings privacy pane directly
+    /// without pre-inserting an off Accessibility row that would block dragging `fatfish.app` in.
     public static func openSettings(for permission: Permission) {
         let pane: String
         switch permission {
         case .accessibility:
-            // kAXTrustedCheckOptionPrompt, by its value: the constant is a mutable global to Swift 6.
-            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
             pane = "Privacy_Accessibility"
         case .screenRecording:
             _ = CGRequestScreenCaptureAccess()
             pane = "Privacy_ScreenCapture"
         case .microphone:
-            // Asked for where the microphone is turned on. Here the pane is only opened.
             pane = "Privacy_Microphone"
         }
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
+    }
+
+    /// Triggered only by an explicit click on the Microphone row. When never asked yet, shows
+    /// macOS's native 1-click Allow dialog (Microphone has no drag-and-drop list in System Settings);
+    /// if previously denied, opens System Settings -> Microphone where fatfish is now listed.
+    @discardableResult
+    public static func requestMicrophoneAccess() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await AVCaptureDevice.requestAccess(for: .audio)
+        case .denied, .restricted:
+            openSettings(for: .microphone)
+            return false
+        @unknown default:
+            openSettings(for: .microphone)
+            return false
+        }
+    }
+
+    /// Clears a stale ad-hoc Accessibility TCC entry for this app bundle only (e.g. after upgrading
+    /// an ad-hoc release build), then opens Accessibility settings so the next drag registers cleanly.
+    public static func resetAccessibilityEntry(bundleIdentifier: String? = Bundle.main.bundleIdentifier) async {
+        let bundleID = (bundleIdentifier?.isEmpty == false) ? bundleIdentifier! : "org.fatfish.app"
+        await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", "Accessibility", bundleID]
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                // Best effort: fall through and still open Accessibility settings.
+            }
+        }.value
+        openSettings(for: .accessibility)
     }
 }

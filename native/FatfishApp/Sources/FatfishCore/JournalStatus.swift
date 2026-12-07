@@ -70,18 +70,34 @@ public struct ForgetPreview: Hashable, Sendable {
     }
 }
 
+/// Microphone permission state, read passively via `AVCaptureDevice.authorizationStatus`.
+public enum MicrophoneAccess: String, Hashable, Sendable {
+    /// Never asked yet: an explicit click can show macOS's native 1-click Allow dialog.
+    case notDetermined
+    case allowed
+    /// Previously denied or restricted: macOS lists fatfish in System Settings -> Microphone.
+    case denied
+}
+
 /// What macOS lets this app do, read without asking.
 public struct PermissionStatus: Hashable, Sendable {
     public let accessibility: Bool
     public let screenRecording: Bool
-    public let microphone: Bool
+    public let microphoneAccess: MicrophoneAccess
 
+    public var microphone: Bool { microphoneAccess == .allowed }
     public var allCaptureAllowed: Bool { accessibility && screenRecording }
     public var allAllowed: Bool { accessibility && screenRecording && microphone }
+
+    public init(accessibility: Bool, screenRecording: Bool, microphoneAccess: MicrophoneAccess) {
+        self.accessibility = accessibility
+        self.screenRecording = screenRecording
+        self.microphoneAccess = microphoneAccess
+    }
 
     public init(accessibility: Bool, screenRecording: Bool, microphone: Bool = false) {
         self.accessibility = accessibility
         self.screenRecording = screenRecording
-        self.microphone = microphone
+        self.microphoneAccess = microphone ? .allowed : .notDetermined
     }
 }
