@@ -63,6 +63,7 @@ mod hybrid;
 mod maintenance;
 mod plans;
 mod quota;
+mod ranked;
 pub(super) mod rekey;
 mod resume;
 mod retry;

@@ -115,6 +115,7 @@ fn assert_search_plan(journal: &Journal, since: &str, feeders: &str) {
         Param::Text(since),
         Param::Text(feeders),
         Param::Integer(20),
+        Param::Text("-1.5"),
     ];
     assert_fts_first(journal, SEARCH_SQL, &params);
 }
@@ -127,6 +128,7 @@ fn assert_context_plan(journal: &Journal, since: &str, feeders: &str) {
         Param::Text(DATE),
         Param::Text(since),
         Param::Text(feeders),
+        Param::Text("-1.5"),
     ];
     assert_fts_first(journal, CONTEXT_SQL, &params);
 }
@@ -156,18 +158,28 @@ fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
             "{alias} not on {key}: {plan:?}"
         );
     }
+    // Beside the join: the feeder filter's json_each, and the cut's subquery, which reads
+    // the FTS index alone.
     let all = loops(journal, sql, params);
     let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
-    assert!(extra.len() <= 1, "{all:?}");
-    for (alias, _) in &extra {
-        assert_eq!(alias, "json_each", "{all:?}");
+    assert!(extra.len() <= 2, "{all:?}");
+    for (alias, detail) in &extra {
+        assert!(
+            alias == "json_each" || (alias == "text_search" && detail.contains("VIRTUAL TABLE")),
+            "{all:?}"
+        );
     }
     let scans: Vec<_> = all
         .iter()
         .filter(|(alias, detail)| detail.starts_with("SCAN") && alias != "f")
         .map(|(alias, _)| alias.as_str())
         .collect();
-    assert!(scans.iter().all(|alias| *alias == "json_each"), "{all:?}");
+    assert!(
+        scans
+            .iter()
+            .all(|alias| *alias == "json_each" || *alias == "text_search"),
+        "{all:?}"
+    );
 }
 
 #[test]
@@ -261,11 +273,13 @@ fn search_join_order_holds_whatever_the_statistics() {
             Param::Text(DATE),
             Param::Text("[\"git\"]"),
             Param::Integer(20),
+            Param::Text("-1.5"),
         ];
         let plan = joins(&journal, SEARCH_SQL, &params);
         let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
         assert_eq!(aliases, ["f", "r", "o"], "{stats:?}: {plan:?}");
-        let plan = joins(&journal, CONTEXT_SQL, &params[..5]);
+        let context = [&params[..5], &[Param::Text("-1.5")]].concat();
+        let plan = joins(&journal, CONTEXT_SQL, &context);
         let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
         assert_eq!(aliases, ["f", "r", "o"], "{stats:?}: {plan:?}");
     }

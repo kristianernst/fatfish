@@ -705,7 +705,8 @@ impl Journal {
         feeders: &str,
         pool: usize,
     ) -> Result<Vec<(String, String, i64)>, String> {
-        let rows = Zeroizing::new(self.db.query(
+        let limit = pool.min(i64::MAX as usize) as i64;
+        let rows = self.ranked(
             self.search_sql()?,
             &[
                 Param::Text(fts),
@@ -713,9 +714,10 @@ impl Journal {
                 Param::Text(now),
                 Param::Text(since),
                 Param::Text(feeders),
-                Param::Integer(pool.min(i64::MAX as usize) as i64),
+                Param::Integer(limit),
             ],
-        )?);
+            limit,
+        )?;
         let mut ranks = Vec::with_capacity(rows.len());
         for row in rows.iter() {
             let columns = Columns::from_row(&row[1..16])?;

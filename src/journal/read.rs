@@ -196,7 +196,7 @@ impl Journal {
             return self.records_for(workspace, &ids);
         }
         let (since, feeders) = filter_params(filter)?;
-        let rows = Zeroizing::new(self.db.query(
+        let rows = self.ranked(
             self.search_sql()?,
             &[
                 Param::Text(&fts),
@@ -206,8 +206,39 @@ impl Journal {
                 Param::Text(&feeders),
                 Param::Integer(limit),
             ],
-        )?);
+            limit,
+        )?;
         self.read_records(workspace, &rows, &now)
+    }
+
+    /// A `ranked_match!` query for `limit` rows: its params, then the cut. Joins only the
+    /// matches scoring at or better than the `CUT_PER_ROW * limit`-th best (ties included).
+    /// If filters leave fewer than `limit` of those, it runs uncut. Any cut gives the same
+    /// rows: everything it leaves out ranks below everything it keeps.
+    pub(super) fn ranked(
+        &self,
+        sql: &str,
+        params: &[Param<'_>],
+        limit: i64,
+    ) -> Result<Zeroizing<Vec<Vec<Cell>>>, String> {
+        let run = |cut: &str| {
+            let mut all = params.to_vec();
+            all.push(Param::Text(cut));
+            self.db.query(sql, &all).map(Zeroizing::new)
+        };
+        let nth = limit.saturating_mul(CUT_PER_ROW) - 1;
+        // 17 significant digits round-trip a double exactly.
+        let score = self.db.query(
+            "SELECT printf('%!.17g',bm25(text_search)) FROM text_search WHERE text_search MATCH ?1 AND workspace_id=?2 ORDER BY bm25(text_search) LIMIT 1 OFFSET ?3",
+            &[params[0], params[1], Param::Integer(nth)],
+        )?;
+        if let Some(Cell::Text(score)) = score.first().and_then(|row| row.first()) {
+            let rows = run(score)?;
+            if rows.len() as i64 >= limit {
+                return Ok(rows);
+            }
+        }
+        run(UNCUT)
     }
 
     /// One item by its observation id (the primary key), unless it is due to expire.
@@ -454,7 +485,7 @@ impl Journal {
                 let Some(expr) = keyword_query(terms, " OR ")? else {
                     return Ok((Vec::new(), false));
                 };
-                self.db.query(
+                std::mem::take(&mut *self.ranked(
                     self.context_sql()?,
                     &[
                         Param::Text(&expr),
@@ -463,7 +494,8 @@ impl Journal {
                         Param::Text(&since),
                         Param::Text(&feeders),
                     ],
-                )?
+                    CONTEXT_ROWS + 1,
+                )?)
             }
             None => self.db.query(
                 self.recent_sql((!since.is_empty()).then_some(since.as_str()))?,
@@ -1260,39 +1292,50 @@ const ITEM_LEGACY_SQL: &str = concat!(
 // journal::tests::plans.
 // Rank: best bm25 (SQLite's score is lower for a closer match), then newest captured,
 // then device_sequence, then id (BRA-241).
+// `$cut` is a bm25 score: only matches at or better than it are joined, so a common term
+// joins a few dozen rows, not every match (`Journal::ranked`). A plain bound value, not a
+// subquery, so SQLite tests it in the FTS loop rather than after the joins.
 // ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders. Search passes the limit as ?6.
 macro_rules! ranked_match {
-    ($limit:literal) => {
+    ($limit:literal, $cut:literal) => {
         concat!(
             "SELECT ",
             stored!(),
             " FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND o.expires_at_utc>?3 AND ",
             filter!(),
-            " ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
+            " AND bm25(text_search)<=CAST(",
+            $cut,
+            " AS REAL) ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
             $limit
         )
     };
 }
 macro_rules! ranked_match_legacy {
-    ($limit:literal) => {
+    ($limit:literal, $cut:literal) => {
         concat!(
             "SELECT ",
             stored!(),
             " FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id CROSS JOIN observation_expiry e ON e.observation_id=o.observation_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND e.expires_at_utc>?3 AND ",
             filter_legacy!(),
-            " ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
+            " AND bm25(text_search)<=CAST(",
+            $cut,
+            " AS REAL) ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
             $limit
         )
     };
 }
 // Search ANDs its terms.
-pub(super) const SEARCH_SQL: &str = ranked_match!("?6");
-pub(super) const SEARCH_LEGACY_SQL: &str = ranked_match_legacy!("?6");
+pub(super) const SEARCH_SQL: &str = ranked_match!("?6", "?7");
+pub(super) const SEARCH_LEGACY_SQL: &str = ranked_match_legacy!("?6", "?7");
 // Context ORs its terms (BRA-193: the planner's own order was quadratic).
-pub(super) const CONTEXT_SQL: &str = ranked_match!("101");
-const CONTEXT_LEGACY_SQL: &str = ranked_match_legacy!("101");
+pub(super) const CONTEXT_SQL: &str = ranked_match!("101", "?6");
+const CONTEXT_LEGACY_SQL: &str = ranked_match_legacy!("101", "?6");
 /// What `context` uses of the 101 rows it reads; the 101st only says there are more.
 const CONTEXT_ROWS: i64 = 100;
+/// `ranked` joins this many matches per row asked for before it falls back to all.
+pub(super) const CUT_PER_ROW: i64 = 4;
+/// A cut no bm25 score exceeds.
+pub(super) const UNCUT: &str = "1e308";
 // Format 6: observations_by_source_locator covers locator, wall_start_utc and expires_at_utc,
 // so activity needs no table lookup and no observation_expiry join. Plan pinned by journal::tests::plans.
 // ?1 source, ?2 workspace, ?3 now.
@@ -1412,7 +1455,7 @@ fn read_limit(limit: usize) -> Result<i64, String> {
 
 /// `join` is `" AND "` for search and `" OR "` for context.
 /// `None` when every token is punctuation: there is nothing to match.
-fn keyword_query(query: &str, join: &str) -> Result<Option<Zeroizing<String>>, String> {
+pub(super) fn keyword_query(query: &str, join: &str) -> Result<Option<Zeroizing<String>>, String> {
     let terms: Vec<_> = query.split_whitespace().collect();
     if query.len() > 512
         || terms.is_empty()
