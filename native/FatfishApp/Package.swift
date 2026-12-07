@@ -1,10 +1,10 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
-// fatfish.app's libraries (FAT-32). The app target itself is App/, built by project.yml.
+// fatfish.app's libraries. The app target itself is App/, built by project.yml.
 // FatfishCore: value types, the `fatfish` wire codecs and synthetic data. Foundation only.
 // FatfishAppKit: the child process, the hotkey, permissions, the front window and the menu bar.
-// FatfishOnboard: `/onboard` capture (FAT-33): the record pipe, the screen, the pointer and the voice.
+// FatfishOnboard: `/onboard` capture: the record pipe, the screen, the pointer and the voice.
 // Language mode 6 is strict concurrency `complete`; every warning is an error.
 let strict: [SwiftSetting] = [.treatAllWarnings(as: .error)]
 

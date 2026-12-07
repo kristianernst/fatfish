@@ -26,22 +26,6 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(Data((request["window"] as? String ?? "").utf8) == window)
     }
 
-    @Test func oneShotArgumentsAreTheCLIs() {
-        #expect(RPCRequest.status.arguments == ["status", "--json"])
-        #expect(
-            RPCRequest.recent(RPCQuery(feeders: [.git, .shell])).arguments
-                == ["recent", "--json", "--limit", "50", "--snippet-bytes", "2000", "--feeder", "git", "--feeder", "shell"])
-        #expect(RPCRequest.search(terms: "auth token", RPCQuery()).arguments.suffix(2) == ["auth", "token"])
-        #expect(RPCRequest.show(id: "x").arguments == ["show", "--json", "--id", "x"])
-        // One-shot notes travel over stdin JSON, never in argv.
-        let noteReq = RPCRequest.note(text: "--help")
-        #expect(noteReq.arguments == ["ingest", "--json"])
-        #expect(noteReq.stdin.map { String(decoding: $0, as: UTF8.self) } == #"{"feeder":"note","text":"--help","v":1}"# + "\n")
-        #expect(RPCRequest.capture(window: Data("{}".utf8)).arguments == ["capture", "--json"])
-        #expect(RPCRequest.capture(window: Data("{}".utf8)).stdin == Data("{}".utf8))
-        #expect(RPCRequest.status.stdin == nil)
-    }
-
     @Test func searchWordsCannotBeOptions() {
         #expect(RPCRequest.words("--home /tmp/elsewhere  -h auth") == ["home", "/tmp/elsewhere", "h", "auth"])
         #expect(RPCRequest.words("a b c d e f g h i j").count == 8)
@@ -100,7 +84,6 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(RPCCodec.replyID(Data(#"{"ok":true,"result":{"id":99,"nested":[{"id":100}]},"id":12}"#.utf8)) == 12)
         #expect(RPCCodec.replyID(Data(#"{"id":null,"ok":false,"code":"invalid_json","retryable":false}"#.utf8)) == nil)
         #expect(RPCCodec.replyID(Data(#"{"id":"12","ok":true}"#.utf8)) == nil)
-        // What a fatfish without `rpc` prints before it exits 64.
         #expect(RPCCodec.replyID(Data(#"{"v":1,"ok":false,"code":"usage","retryable":false}"#.utf8)) == nil)
         #expect(RPCCodec.replyID(Data("Usage: fatfish".utf8)) == nil)
     }
@@ -120,17 +103,9 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         }
     }
 
-    @Test func oneShotItemsAreOneLineEach() throws {
-        let hits = try RPCCodec.result([Hit].self, stdout: Data("\(Self.hit)\n\(Self.hit)\n".utf8), itemLines: true)
-        #expect(hits.count == 2)
-        // A search that found nothing exits 1 and prints nothing.
-        #expect(try RPCCodec.result([Hit].self, stdout: Data(), itemLines: true).isEmpty)
-    }
-
     @Test func aOneShotRefusalIsTheSameTypedError() {
         let refusal = Data(#"{"v":1,"ok":false,"code":"not_initialized","retryable":false}"#.utf8 + [0x0A])
         #expect(throws: FatfishError.notInitialized) { try RPCCodec.result(StatusReply.self, stdout: refusal) }
-        #expect(throws: FatfishError.notInitialized) { try RPCCodec.result([Hit].self, stdout: refusal, itemLines: true) }
         let broken = Data(#"{"v":1,"ok":false,"code":"key_permissions_too_open","retryable":false}"#.utf8 + [0x0A])
         #expect(throws: FatfishError.journalUnavailable) { try RPCCodec.result(StatusReply.self, stdout: broken) }
         #expect(throws: FatfishError.unreadable) { try RPCCodec.result(StatusReply.self, stdout: Data()) }
@@ -168,7 +143,7 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
     }
 }
 
-/// The status lines are the BRA-188 goldens in tests/fixtures/bra188.
+/// Status lines matching `fatfish status --json`.
 @Suite struct StatusTests {
     static let healthy =
         #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"healthy","continuous_since":"2026-10-01T09:12:00+02:00","paused":null,"gap":null,"sources":[{"id":"git","label":"Git","state":"live","detail":"3 repos","last_event_at":"2026-10-08T14:56:00+02:00","failed_at":null},{"id":"note","label":"Notes","state":"live","detail":"This machine","last_event_at":"2026-10-08T14:00:00+02:00","failed_at":null}]}"#
@@ -225,7 +200,7 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
     }
 }
 
-/// The `recent --moments --json` line is FAT-30's (src/engine/moments.rs).
+/// The `recent --moments --json` line (src/engine/moments.rs).
 @Suite struct MomentsReplyTests {
     static let line =
         #"{"schema_version":1,"moments":[{"id":"0b1c2d3e4f506172","day":"Today","display_time":"14:28","started_at":"2026-12-07T14:21:00Z","ended_at":"2026-12-07T14:28:00Z","title":"Checkout payment step","apps":["Design","checkout-web"],"item_ids":["a","b"],"has_image":false}]}"#
@@ -264,7 +239,7 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
     }
 
     @Test func aReplyInAnyOtherShapeIsUnreadable() {
-        // Moments that carry their items, not FAT-30's ids, and a moment missing a field.
+        // Moments that carry their items instead of ids, and a moment missing a field.
         let carried = #"{"schema_version":1,"moments":[{"id":"m1","title":"Checkout","items":[]}]}"#
         let partial = Self.line.replacingOccurrences(of: #","has_image":false"#, with: "")
         for line in [carried, partial] {
@@ -291,8 +266,12 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
 
     @Test func clientRejectsUnsafeIDsAndSkipsMomentsWhenRecentIsEmpty() async throws {
         actor CountingEmptyBackend: FatfishBackend {
+            private(set) var rpcCalls = 0
             private(set) var runs: [[String]] = []
-            func rpc(_ line: Data, id: Int) -> Data? { nil }
+            func rpc(_ line: Data, id: Int) -> Data {
+                rpcCalls += 1
+                return Data(#"{"id":\#(id),"ok":true,"result":[]}"#.utf8)
+            }
             func run(_ arguments: [String], stdin: Data?) -> Data {
                 runs.append(arguments)
                 return Data()
@@ -301,9 +280,8 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         let backend = CountingEmptyBackend()
         let client = FatfishClient(backend: backend)
         #expect(try await client.moments().isEmpty)
-        let runs = await backend.runs
-        #expect(runs.count == 1)
-        #expect(!runs[0].contains("--moments"))
+        #expect(await backend.rpcCalls == 1)
+        #expect(await backend.runs.isEmpty)
 
         await #expect(throws: FatfishError.usage) { _ = try await client.text(of: "") }
         await #expect(throws: FatfishError.usage) { _ = try await client.text(of: "--all") }

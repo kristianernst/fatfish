@@ -11,7 +11,6 @@ struct DreamyOrb: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isSnapshot) private var isSnapshot
     let phase: OrbPhase
-    var direction = OrbDirection.recommended
     var diameter = Metric.orb
     @State private var start = Date.now
     @State private var change = (from: SIMD4<Float>.zero, at: Date.distantPast)
@@ -57,7 +56,7 @@ struct DreamyOrb: View {
     private func orb(time: Double, weights w: SIMD4<Float>) -> some View {
         let palette = OrbPalette.dreamyBlue
         return Rectangle().fill(.white).colorEffect(
-            ShaderLibrary.default[dynamicMember: direction.shader](
+            ShaderLibrary.skyCloud(
                 .float2(diameter, diameter), .float(time), .float4(w.x, w.y, w.z, w.w),
                 .color(palette.deep.color), .color(palette.core.color), .color(palette.glow.color), .color(palette.mist.color)))
             .frame(width: diameter, height: diameter)

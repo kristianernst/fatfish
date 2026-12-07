@@ -81,13 +81,11 @@ final class AppModel {
         case done(Int)
     }
 
-    private static let maxCachedPictures = 8
-    private static let maxCachedIcons = 64
-
     let clock: AppClock
     let isSynthetic: Bool
     /// `/onboard`: the task being explained, if one is.
     let onboard: OnboardModel
+    let media = MediaCache()
     /// The window shows `/onboard` where the timeline was. Capture carries on either way.
     var isShowingOnboard = false
     @ObservationIgnored private let client: FatfishClient
@@ -97,7 +95,7 @@ final class AppModel {
     var selection: Moment.ID? {
         didSet {
             if selection != oldValue {
-                clearPictures()
+                media.clearPictures()
             }
         }
     }
@@ -108,10 +106,6 @@ final class AppModel {
     var sheet: Sheet?
     private(set) var status: Result<JournalStatus, FatfishError>?
     private(set) var permissions = PermissionStatus(accessibility: false, screenRecording: false)
-    /// Downsampled thumbnails of the selected moment's windows (bounded LRU).
-    private(set) var pictures: [MomentItem.ID: NSImage] = [:]
-    /// Rasterized 36x36 app icons loaded asynchronously off MainActor (bounded cache).
-    private(set) var icons: [String: NSImage] = [:]
     private(set) var inspected: MomentItem?
     private(set) var inspectedText: String?
     private(set) var inspectedPicture: NSImage?
@@ -140,16 +134,9 @@ final class AppModel {
     @ObservationIgnored private var forgetArmTask: Task<Void, Never>?
     @ObservationIgnored private var syntheticCaptures = 0
     @ObservationIgnored private var refreshGeneration = 0
-    @ObservationIgnored private var windowGeneration = 0
-    @ObservationIgnored private var pictureGeneration = 0
     @ObservationIgnored private var isWindowOpen = false
     @ObservationIgnored private var isCapturing = false
     @ObservationIgnored private var isOpeningOnboard = false
-    @ObservationIgnored private var pictureOrder: [MomentItem.ID] = []
-    @ObservationIgnored private var pictureLoading: Set<MomentItem.ID> = []
-    @ObservationIgnored private var mountedPictures: Set<MomentItem.ID> = []
-    @ObservationIgnored private var iconAttempted: Set<String> = []
-    @ObservationIgnored private var iconOrder: [String] = []
 
     init(options: LaunchOptions) {
         isSynthetic = options.synthetic
@@ -170,6 +157,8 @@ final class AppModel {
 
     var fishState: FishState { FishState(status: status, permissions: permissions) }
     var moments: [Moment] { sections.flatMap(\.moments) }
+    var pictures: [MomentItem.ID: NSImage] { media.pictures }
+    var icons: [String: NSImage] { media.icons }
 
     var isNotInitialized: Bool {
         if case .failure(.notInitialized) = status { return true }
@@ -287,40 +276,19 @@ final class AppModel {
     /// The window closed: release everything read from the journal and cached bitmaps.
     func windowClosed() {
         isWindowOpen = false
-        windowGeneration += 1
         refreshGeneration += 1
         selection = nil
         itemSelection = nil
         sections = []
-        pictures = [:]
-        pictureOrder = []
-        pictureLoading = []
-        mountedPictures = []
-        pictureGeneration += 1
-        icons = [:]
-        iconAttempted = []
-        iconOrder = []
+        media.clearAll()
         sheet = nil
         notice = nil
         cancelForget()
         inspect(nil)
     }
 
-    func clearPictures() {
-        pictureGeneration += 1
-        pictures = [:]
-        pictureOrder = []
-        pictureLoading = []
-        mountedPictures = []
-    }
-
-    func pictureAppeared(_ id: MomentItem.ID) {
-        mountedPictures.insert(id)
-    }
-
-    func pictureDisappeared(_ id: MomentItem.ID) {
-        mountedPictures.remove(id)
-    }
+    func pictureAppeared(_ id: MomentItem.ID) { media.pictureAppeared(id) }
+    func pictureDisappeared(_ id: MomentItem.ID) { media.pictureDisappeared(id) }
 
     func move(_ delta: Int) {
         let moments = moments
@@ -346,53 +314,9 @@ final class AppModel {
         scope = .all
     }
 
-    /// Lazily loads a single visible card's downsampled thumbnail off MainActor, unlinking the
-    /// materialized view file immediately after `fstat` and maintaining a bounded LRU cache.
     func ensurePicture(for item: MomentItem) async {
-        guard !isSynthetic, item.hasImage else { return }
-        if pictures[item.id] != nil {
-            touchPictureLRU(item.id)
-            return
-        }
-        guard !pictureLoading.contains(item.id), selection != nil else { return }
-        let generation = windowGeneration
-        let picGen = pictureGeneration
-        pictureLoading.insert(item.id)
-        defer {
-            if picGen == pictureGeneration {
-                pictureLoading.remove(item.id)
-            }
-        }
-
-        guard let url = await client.image(of: item.id) else { return }
-        // Always unlink & decode off MainActor so no materialized view file is left behind.
-        let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 960)
-        guard generation == windowGeneration, picGen == pictureGeneration else { return }
-        if let decoded {
-            storePicture(decoded, for: item.id)
-        }
-    }
-
-    private func touchPictureLRU(_ id: MomentItem.ID) {
-        pictureOrder.removeAll { $0 == id }
-        pictureOrder.append(id)
-    }
-
-    private func storePicture(_ image: NSImage, for id: MomentItem.ID) {
-        pictures[id] = image
-        touchPictureLRU(id)
-        // Prefer evicting unmounted off-screen thumbnails first so still-mounted cards never blank.
-        while pictureOrder.count > Self.maxCachedPictures {
-            if let unmountedIdx = pictureOrder.firstIndex(where: { !mountedPictures.contains($0) && $0 != id }) {
-                let evicted = pictureOrder.remove(at: unmountedIdx)
-                pictures.removeValue(forKey: evicted)
-            } else if pictureOrder.count > Self.maxCachedPictures * 2 {
-                let evicted = pictureOrder.removeFirst()
-                pictures.removeValue(forKey: evicted)
-            } else {
-                break
-            }
-        }
+        guard !isSynthetic, item.hasImage, selection != nil else { return }
+        await media.ensurePicture(for: item) { await client.image(of: item.id) }
     }
 
     /// Opens one item large, with its whole text and on-demand high-res picture. Nil closes it.
@@ -423,26 +347,9 @@ final class AppModel {
         inspect(items.first { $0.id == itemSelection } ?? items.first(where: \.hasImage) ?? items.first)
     }
 
-    /// Asynchronously resolves and caches a 36x36 rasterized icon for `app` off MainActor.
-    /// Guarded by `windowGeneration` (not `Task.isCancelled`) so a scrolled-away row still delivers
-    /// its decoded icon to remaining rows without poisoning `iconAttempted`. Tracks misses in LRU
-    /// order so `iconAttempted` stays strictly bounded to `maxCachedIcons`.
     func ensureIcon(for app: String) async {
-        guard !isSynthetic, !iconAttempted.contains(app) else { return }
-        let generation = windowGeneration
-        iconAttempted.insert(app)
-        iconOrder.removeAll { $0 == app }
-        iconOrder.append(app)
-        while iconOrder.count > Self.maxCachedIcons {
-            let evicted = iconOrder.removeFirst()
-            icons.removeValue(forKey: evicted)
-            iconAttempted.remove(evicted)
-        }
-        guard SecureImageLoader.isSafeAppName(app) else { return }
-        let runningBundleURL = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.bundleURL
-        guard let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundleURL) else { return }
-        guard generation == windowGeneration, iconAttempted.contains(app) else { return }
-        icons[app] = image
+        guard !isSynthetic else { return }
+        await media.ensureIcon(for: app)
     }
 
     // MARK: Explain a task
@@ -496,13 +403,9 @@ final class AppModel {
             } catch {
                 show(AppshotPreview(
                     id: preview.id, app: preview.app, windowTitle: preview.windowTitle, capturedAt: preview.capturedAt,
-                    outcome: .failed(error.sentence), allowMask: false))
+                    outcome: .failed(error.sentence)))
             }
             await refresh()
-        case .mask:
-            // Strict gate: never claim stored real-mode pixels are masked until backend mask support exists.
-            guard isSynthetic else { return }
-            hud?.mask()
         case .openSettings:
             show(nil)
             openSettings(for: .accessibility)

@@ -11,7 +11,7 @@ private actor Runs: FatfishBackend {
 
     init(_ backend: SyntheticOnboardBackend) { self.backend = backend }
 
-    func rpc(_ line: Data, id: Int) async -> Data? { await backend.rpc(line, id: id) }
+    func rpc(_ line: Data, id: Int) async -> Data { await backend.rpc(line, id: id) }
 
     func run(_ arguments: [String], stdin: Data?) async -> Data {
         self.arguments.append(arguments)
@@ -68,12 +68,11 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(try await client.brief(SyntheticOnboardData.brief.markdown, slug: slug).bytes > 0)
         let receipt = try await client.confirm(slug: slug).receipt
         #expect(receipt.slug == slug && receipt.framesCommitted == 4 && receipt.hotShredded)
-        let shown = try await client.show(slug: slug).session
-        #expect(shown.status == "committed")
-        #expect(shown.briefMarkdown == SyntheticOnboardData.brief.markdown)
-        #expect(shown.briefMarkdown?.contains("## Goal\nMove Apple Pay above the card form on the payment step.") == true)
+        let committedBrief = await backend.committedBrief(for: slug)
+        #expect(committedBrief == SyntheticOnboardData.brief.markdown)
+        #expect(committedBrief?.contains("## Goal\nMove Apple Pay above the card form on the payment step.") == true)
         // A guess never reaches the committed brief.
-        #expect(shown.briefMarkdown?.contains("CVC hint") == false)
+        #expect(committedBrief?.contains("CVC hint") == false)
         #expect(await refusal { () async throws(FatfishError) in try await client.poll(slug: slug) } == .notFound)
     }
 
@@ -103,7 +102,6 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(await recorder.send(.frame(.init(tsMs: 2_000, png: png))) == .sent)
         #expect(await recorder.send(.event(.init(tsMs: 2_100, kind: "click"))) == .sent)
         #expect(await recorder.send(.transcriptWord(startMs: 2_200, endMs: 2_300, word: "quiet", confidence: 0.9, pass: 1)) == .sent)
-        #expect(await recorder.send(.audioChunk(startMs: 2_200, endMs: 2_300, sampleRate: 16_000, pcm: Data(count: 8))) == .sent)
         #expect(await recorder.send(.resume) == .sent)
 
         #expect(await recorder.send(.frame(.init(tsMs: 5_000, png: png))) == .sent)
@@ -121,7 +119,7 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(stats.keystrokeRejects == 1)
         #expect(stats.malformedLines == 2)
         #expect(stats.secretDrops == 2)
-        #expect(stats.pausedDrops == 4)
+        #expect(stats.pausedDrops == 3)
         #expect(stats.taintEvents == 1)
         #expect(stats.framesAccepted == 2 && stats.eventsAccepted == 1 && stats.audioChunksAccepted == 0)
     }
@@ -141,22 +139,21 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
     @Test func discardLeavesNothingBehindAndTheJournalUntouched() async throws {
         let backend = SyntheticOnboardBackend()
         let client = OnboardClient(backend: backend)
-        let recent = ["recent", "--json", "--limit", "50"]
-        let before = await backend.run(recent, stdin: nil)
+        let journal = FatfishClient(backend: backend)
+        let before = try await journal.moments()
         let slug = try await client.start().slug
         let recorder = backend.recorder()
         for message in SyntheticOnboardData.walkthrough { _ = await recorder.send(message) }
         _ = try await client.brief(SyntheticOnboardData.brief.markdown, slug: slug)
         #expect(try await client.discard(slug: slug).shred.filesRemoved > 0)
 
-        #expect(await refusal { () async throws(FatfishError) in try await client.show(slug: slug) } == .notFound)
+        #expect(await backend.committedBrief(for: slug) == nil)
         #expect(await refusal { () async throws(FatfishError) in try await client.confirm(slug: slug) } == .notFound)
         #expect(await recorder.send(.frame(.init(tsMs: 1, png: SyntheticOnboardData.pixel))) == .broken)
-        #expect(await backend.run(recent, stdin: nil) == before)
+        #expect(try await journal.moments() == before)
     }
 
-    /// What an app meets today: FAT-31 wants a person at a terminal to start a capture session, to
-    /// confirm and to discard.
+    /// What an app meets when no person started a capture session in a terminal to confirm or discard.
     @Test func withoutATerminalNothingIsStoredAndNothingIsCommitted() async throws {
         let backend = SyntheticOnboardBackend(atTerminal: false)
         let client = OnboardClient(backend: backend)
@@ -168,7 +165,7 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         _ = try await client.brief(SyntheticOnboardData.brief.markdown, slug: slug)
         #expect(await refusal { () async throws(FatfishError) in try await client.confirm(slug: slug) } == .refused(code: "tty_required"))
         #expect(await refusal { () async throws(FatfishError) in try await client.discard(slug: slug) } == .refused(code: "tty_required"))
-        #expect(await refusal { () async throws(FatfishError) in try await client.show(slug: slug) } == .notFound)
+        #expect(await backend.committedBrief(for: slug) == nil)
     }
 
     @Test func aSecretOrIncompleteBriefIsRefused() async throws {
@@ -188,21 +185,17 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         _ = try await client.sessionStatus()
         _ = try await client.poll(slug: slug, after: 7)
         _ = try await client.say("--not an option", slug: slug)
-        _ = try await client.stop(slug: slug)
         let validBrief = SyntheticOnboardData.brief.markdown
         _ = try await client.brief(validBrief, slug: slug)
         _ = try await client.confirm(slug: slug)
-        _ = try await client.show(slug: slug)
         _ = await refusal { () async throws(FatfishError) in try await client.discard(slug: slug) }
         #expect(await runs.arguments == [
             ["onboard", "start", "--mode", "interview", "--json"],
             ["session", "status", "--json"],
             ["onboard", "poll", "--slug", slug, "--after-seq", "7", "--json"],
             ["onboard", "say", "--slug", slug, "--role", "human", "--stdin", "--json"],
-            ["onboard", "stop", "--slug", slug, "--json"],
             ["onboard", "brief", "--slug", slug, "--stdin", "--json"],
             ["onboard", "confirm", "--slug", slug, "--json"],
-            ["onboard", "show", "--slug", slug, "--json"],
             ["onboard", "discard", "--slug", slug, "--json"],
         ])
         #expect(await runs.stdin.compactMap { $0 } == [Data("--not an option".utf8), Data(validBrief.utf8)])

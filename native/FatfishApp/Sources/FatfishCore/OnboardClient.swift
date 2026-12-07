@@ -55,10 +55,6 @@ public actor OnboardClient {
         return try await run(["onboard", "say", "--slug", slug, "--role", "human", "--stdin"], slug: slug, stdin: Data(text.utf8))
     }
 
-    public func stop(slug: String) async throws(FatfishError) -> OnboardStop {
-        try await run(["onboard", "stop", "--slug", slug], slug: slug)
-    }
-
     /// Saves the draft brief. It travels on stdin, never as an argument.
     public func brief(_ markdown: String, slug: String) async throws(FatfishError) -> OnboardBriefSaved {
         try await run(["onboard", "brief", "--slug", slug, "--stdin"], slug: slug, stdin: Data(String(decoding: markdown.utf8, as: UTF8.self).utf8))
@@ -70,10 +66,6 @@ public actor OnboardClient {
 
     public func discard(slug: String) async throws(FatfishError) -> OnboardDiscard {
         try await run(["onboard", "discard", "--slug", slug], slug: slug)
-    }
-
-    public func show(slug: String) async throws(FatfishError) -> OnboardShow {
-        try await run(["onboard", "show", "--slug", slug], slug: slug)
     }
 
     /// mod.rs validate_slug: lowercase letters, digits, `-` and `_`, 64 at most, not starting with a mark.

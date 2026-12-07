@@ -30,10 +30,10 @@ public enum CaptureOutcome: Hashable, Sendable {
         }
     }
 
-    /// Only what is stored can be taken back, and only pixels can be masked.
+    /// Only what is stored can be taken back.
     public var actions: [AppshotAction] {
         switch self {
-        case .saved(.some, _, let hasImage): hasImage ? [.undo, .mask] : [.undo]
+        case .saved(.some, _, _): [.undo]
         case .permissionNeeded: [.openSettings]
         default: []
         }
@@ -42,7 +42,6 @@ public enum CaptureOutcome: Hashable, Sendable {
 
 public enum AppshotAction: String, Hashable, Sendable {
     case undo = "Undo"
-    case mask = "Mask"
     case openSettings = "Open Settings"
 }
 

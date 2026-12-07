@@ -44,7 +44,7 @@ public enum SyntheticFatfishData {
 
     public static let pictures: [MomentItem.ID: Picture] = ["i3": .paymentForm, "i4": .document, "i5": .code, "i11": .shippingForm]
 
-    /// The timeline as a fatfish without `recent --moments` shows it.
+    /// The synthetic timeline grouped into moments.
     public static let moments: [Moment] = Moment.grouped(hits.map { try! MomentItem(hit: $0) })
 
     /// One capsule for each thing a capture can say.
@@ -84,27 +84,23 @@ public enum SyntheticFatfishData {
     }
 
     private static func preview(_ id: String, _ app: String, _ title: String, _ outcome: CaptureOutcome) -> AppshotPreview {
-        AppshotPreview(id: id, app: AppIdentity(name: app), windowTitle: title, capturedAt: now, outcome: outcome, allowMask: true)
+        AppshotPreview(id: id, app: AppIdentity(name: app), windowTitle: title, capturedAt: now, outcome: outcome)
     }
 }
 
-/// A made-up `fatfish`: it answers `rpc` lines and one-shot runs from SyntheticFatfishData, in the
-/// shapes the real one prints, and keeps what it is told in memory. `hasRPC` and `groupsMoments`
-/// stand for an older fatfish that lacks them.
+/// A made-up `fatfish`: it answers `rpc` lines and non-RPC commands from SyntheticFatfishData, in
+/// the shapes the real one prints, and keeps what it is told in memory.
 public actor SyntheticBackend: FatfishBackend {
-    private let hasRPC: Bool
-    private let groupsMoments: Bool
     private var hits = SyntheticFatfishData.hits
     private var sources = SyntheticFatfishData.status.sources
     private var stored = 0
 
-    public init(hasRPC: Bool = true, groupsMoments: Bool = true) {
-        self.hasRPC = hasRPC
-        self.groupsMoments = groupsMoments
-    }
+    public init() {}
 
-    public func rpc(_ line: Data, id: Int) -> Data? {
-        guard hasRPC, let request = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
+    public func rpc(_ line: Data, id: Int) -> Data {
+        guard let request = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+            return Self.line(["id": id, "ok": false, "code": "invalid_json", "retryable": false])
+        }
         let feeders = request["feeders"] as? [String] ?? []
         let result: Result<Any, Refusal> = switch request["cmd"] as? String {
         case "status": .success(status())
@@ -126,33 +122,11 @@ public actor SyntheticBackend: FatfishBackend {
         switch arguments.first {
         case "init":
             return Self.line(["v": 1, "ok": true, "key_path": "~/.config/fatfish/agents.key", "journal_path": "~/.local/share/fatfish/agents/", "capture_enabled": false])
-        case "status":
-            return Self.line(status())
         case "recent" where options.has("--moments"):
-            return groupsMoments ? Self.line(moments(feeders: options.all("--feeder"))) : Self.refusal("usage")
-        case "recent":
-            return Data(list(feeders: options.all("--feeder")).flatMap { Self.line($0.object) })
-        case "search":
-            return Data(list(feeders: options.all("--feeder"), terms: options.words).flatMap { Self.line($0.object) })
+            return Self.line(moments(feeders: options.all("--feeder")))
         case "show" where options.has("--image"):
             // The made-up journal keeps no pictures. The app draws a stand-in for one.
             return Self.refusal("image_not_found")
-        case "show":
-            return Self.reply(show(options.one("--id")))
-        case "ingest":
-            let text: String
-            if let argText = options.one("--text") {
-                text = argText
-            } else if let stdin, let json = (try? JSONSerialization.jsonObject(with: stdin)) as? [String: Any],
-                let body = json["text"] as? String
-            {
-                text = body
-            } else {
-                text = ""
-            }
-            return Self.reply(store("note", locator: nil, text: text).map(Self.oneShot))
-        case "capture":
-            return Self.reply(capture(stdin ?? Data()).map(Self.oneShot))
         case "source":
             return Self.reply(source(options))
         case "forget":
@@ -188,7 +162,7 @@ public actor SyntheticBackend: FatfishBackend {
         }
     }
 
-    /// `recent --moments` as FAT-30 prints it: each moment names its items, oldest first.
+    /// `recent --moments` output: each moment names its items, oldest first.
     private func moments(feeders: [String]) -> [String: Any] {
         let calendar = SyntheticFatfishData.calendar
         let moments = Moment.grouped(list(feeders: feeders).compactMap { try? MomentItem(hit: $0) }).map { moment -> [String: Any] in
@@ -286,11 +260,6 @@ public actor SyntheticBackend: FatfishBackend {
         return .success(["v": 1, "ok": true, "forgotten": going.count, "forgotten_gaps": 0])
     }
 
-    /// The one-shot store line: the rpc result with `v` and `line` ahead of it.
-    private static func oneShot(_ result: [String: Any]) -> [String: Any] {
-        result.merging(["v": 1, "line": 1]) { $1 }
-    }
-
     private static func reply(_ result: Result<[String: Any], Refusal>) -> Data {
         switch result {
         case .success(let object): line(object)
@@ -324,7 +293,7 @@ extension Hit {
 
 /// The arguments after the command, read as the CLI reads them.
 private struct Options {
-    private static let valued: Set<String> = ["--limit", "--snippet-bytes", "--feeder", "--id", "--text"]
+    private static let valued: Set<String> = ["--limit", "--snippet-bytes", "--feeder", "--id"]
     private var values: [(String, String)] = []
     private var flags: Set<String> = []
     private(set) var words: [String] = []

@@ -101,7 +101,7 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
         #expect(fake.lines == [#"{"kind":"click","ts_ms":2,"type":"event"}"#, #"{"type":"stop"}"#])
     }
 
-    /// What FAT-31 answers when no person started a capture session in a terminal.
+    /// What `onboard record` answers when no person started a capture session in a terminal.
     @Test func aRecorderThatRefusesSaysWhy() async throws {
         let fake = try FakeFatfish(#"echo '{"v":1,"ok":false,"code":"session_not_active","error":"No active bounded capture session."}'; exit 1"#)
         defer { fake.cleanup() }

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import FatfishAppKit
 import FatfishCore
 import Synchronization
 
@@ -141,18 +142,18 @@ public final class OnboardInteractionMonitor {
         cancelDwell()
         isGatePending = true
         emit(.gatePending)
-        guard let app = NSWorkspace.shared.frontmostApplication else {
-            let gen = bumpGeneration()
-            readSharedTargets(generation: gen)
-            return
-        }
-        if app.processIdentifier == getpid() {
-            // While fatfish.app is frontmost (e.g. typing into OnboardView beside a shared window),
-            // keep observing and evaluating the shared target PID(s) and shared browsers.
-            front = (AppIdentity(name: ""), nil)
-            observeSharedTargets()
-            let gen = bumpGeneration()
-            readSharedTargets(generation: gen)
+        evaluateFront(reobserve: true)
+    }
+
+    private func evaluateFront(reobserve: Bool) {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else {
+            if reobserve, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+                // While fatfish.app is frontmost (e.g. typing into OnboardView beside a shared window),
+                // keep observing and evaluating the shared target PID(s) and shared browsers.
+                front = (AppIdentity(name: ""), nil)
+                observeSharedTargets()
+            }
+            readSharedTargets(generation: bumpGeneration())
             return
         }
         let identity = AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)
@@ -162,11 +163,8 @@ public final class OnboardInteractionMonitor {
             decide(identity, windowTitle: nil, secureFieldFocused: false, sharedBlock: nil, recordFront: true)
             return
         }
-        if AXIsProcessTrusted() {
-            var pids: Set<pid_t> = [app.processIdentifier]
-            for target in sharedTargetSnapshots() { pids.insert(target.pid) }
-            for browser in sharedBrowserSnapshots() { pids.insert(browser.pid) }
-            for pid in pids { observe(pid) }
+        if reobserve {
+            observeSharedTargets(including: app.processIdentifier)
         }
         read(identity, pid: app.processIdentifier)
     }
@@ -204,9 +202,10 @@ public final class OnboardInteractionMonitor {
         return targets
     }
 
-    private func observeSharedTargets() {
+    private func observeSharedTargets(including extraPID: pid_t? = nil) {
         guard AXIsProcessTrusted() else { return }
         var pids: Set<pid_t> = []
+        if let extraPID { pids.insert(extraPID) }
         for target in sharedTargetSnapshots() { pids.insert(target.pid) }
         for browser in sharedBrowserSnapshots() { pids.insert(browser.pid) }
         for pid in pids { observe(pid) }
@@ -299,7 +298,8 @@ public final class OnboardInteractionMonitor {
     ) -> ShareGate? {
         for browser in browsers {
             guard stillCurrent() else { return nil }
-            if hasPrivateWindow(pid: browser.pid, bundleID: browser.bundleID) {
+            let browserApp = AppIdentity(name: browser.name, bundleID: browser.bundleID)
+            if !checkNonMinimizedWindows(pid: browser.pid, app: browserApp).isOpen {
                 return .blocked(.privateWindow, app: browser.name)
             }
         }
@@ -345,23 +345,13 @@ public final class OnboardInteractionMonitor {
     private nonisolated static func checkNonMinimizedWindows(pid: pid_t, app: AppIdentity) -> ShareGate {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.5)
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value) == .success,
-            let windows = value as? [AXUIElement]
-        else {
+        guard let windows = AXHelper.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else {
             return WindowExclusion.isBrowserBundle(app.bundleID) ? .blocked(.privateWindow, app: app.name) : .open
         }
         var titles: [String?] = []
         for window in windows {
-            var minimized: AnyObject?
-            AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
-            guard minimized as? Bool != true else { continue }
-            var title: AnyObject?
-            if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success {
-                titles.append(title as? String)
-            } else {
-                titles.append(nil)
-            }
+            guard AXHelper.attribute(window, kAXMinimizedAttribute) as? Bool != true else { continue }
+            titles.append(AXHelper.attribute(window, kAXTitleAttribute) as? String)
         }
         return checkSecondaryWindowTitles(titles, app: app)
     }
@@ -389,38 +379,12 @@ public final class OnboardInteractionMonitor {
     private nonisolated static func focus(of pid: pid_t) -> (secure: Bool, windowTitle: String?) {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.5)
-        func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
-            var value: AnyObject?
-            return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
-        }
-        func element(_ object: AnyObject?) -> AXUIElement? {
-            guard let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
-            return unsafeDowncast(object, to: AXUIElement.self)
-        }
-        let focused = element(attribute(application, kAXFocusedUIElementAttribute))
-        let secure = focused.map {
-            attribute($0, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole || attribute($0, kAXRoleAttribute) as? String == "AXSecureTextField"
-        } ?? false
-        let window = element(attribute(application, kAXFocusedWindowAttribute)) ?? element(attribute(application, kAXMainWindowAttribute))
-        let title = window.flatMap { attribute($0, kAXTitleAttribute) as? String }
+        let focused = AXHelper.element(AXHelper.attribute(application, kAXFocusedUIElementAttribute))
+        let secure = focused.map(AXHelper.isSecure) ?? false
+        let window = AXHelper.element(AXHelper.attribute(application, kAXFocusedWindowAttribute))
+            ?? AXHelper.element(AXHelper.attribute(application, kAXMainWindowAttribute))
+        let title = window.flatMap { AXHelper.attribute($0, kAXTitleAttribute) as? String }
         return (secure, title)
-    }
-
-    /// Whether any non-minimized window of this browser is private, an auth prompt, or unreadable/empty.
-    /// True when its windows cannot be read: what cannot be checked is not captured.
-    private nonisolated static func hasPrivateWindow(pid: pid_t, bundleID: String) -> Bool {
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, 0.5)
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value) == .success, let windows = value as? [AXUIElement] else { return true }
-        return windows.contains { window in
-            var minimized: AnyObject?
-            AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
-            guard minimized as? Bool != true else { return false }
-            var title: AnyObject?
-            guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success else { return true }
-            return isBlockedBrowserTitle(title as? String, bundleID: bundleID)
-        }
     }
 
     private func observe(_ pid: pid_t) {
@@ -428,7 +392,7 @@ public final class OnboardInteractionMonitor {
         let callback: AXObserverCallback = { _, _, _, context in
             guard let context else { return }
             // The observer's source is on the main run loop.
-            MainActor.assumeIsolated { Unmanaged<OnboardInteractionMonitor>.fromOpaque(context).takeUnretainedValue().focusChanged() }
+            MainActor.assumeIsolated { Unmanaged<OnboardInteractionMonitor>.fromOpaque(context).takeUnretainedValue().evaluateFront(reobserve: false) }
         }
         guard AXObserverCreate(pid, callback, &created) == .success, let created else { return }
         let application = AXUIElementCreateApplication(pid)
@@ -445,25 +409,5 @@ public final class OnboardInteractionMonitor {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
         }
         observers.removeAll()
-    }
-
-    private func focusChanged() {
-        guard let app = NSWorkspace.shared.frontmostApplication else {
-            let gen = bumpGeneration()
-            readSharedTargets(generation: gen)
-            return
-        }
-        if app.processIdentifier == getpid() {
-            let gen = bumpGeneration()
-            readSharedTargets(generation: gen)
-            return
-        }
-        let identity = AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)
-        guard !WindowExclusion.isExcludedApp(bundleID: identity.bundleID, appName: identity.name) else {
-            _ = bumpGeneration()
-            decide(identity, windowTitle: nil, secureFieldFocused: false, sharedBlock: nil, recordFront: true)
-            return
-        }
-        read(identity, pid: app.processIdentifier)
     }
 }

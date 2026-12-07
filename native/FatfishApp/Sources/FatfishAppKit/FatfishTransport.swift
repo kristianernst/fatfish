@@ -4,8 +4,8 @@ import Foundation
 import os
 
 /// The `fatfish` installed on this Mac, reached only by running it: one `fatfish rpc` child kept
-/// open over anonymous pipes, and one run per request for what `rpc` doesn't carry or for a fatfish
-/// that has no `rpc`. It never opens the key or the journal itself, and never a socket.
+/// open over anonymous pipes, and one run per request for what `rpc` doesn't carry. It never opens
+/// the key or the journal itself, and never a socket.
 ///
 /// Its work performs bounded non-blocking `poll()` I/O on a queue of its own, never blocking the
 /// cooperative pool and never wedging indefinitely on a stalled child.
@@ -16,17 +16,11 @@ public actor FatfishTransport: FatfishBackend {
     private let queue = DispatchSerialQueue(label: "org.fatfish.transport")
     private let registry = ActiveChildRegistry()
     private var child: Child?
-    private var hasRPC = true
-    private var answered = false
     private var lastExecutableStamp: ExecutableStamp?
     private var consecutiveRPCFailures = 0
     private var rpcBackoffUntil: ContinuousClock.Instant?
 
     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
-
-    public nonisolated var capabilityVersion: UInt64 {
-        ExecutableStamp.of(executable)?.versionHash ?? 0
-    }
 
     /// `maxReplyBytes` is more than any reply the app asks for. A longer one is dropped, not buffered.
     public init(
@@ -51,15 +45,14 @@ public actor FatfishTransport: FatfishBackend {
         try Child(executable, arguments, registry: registry)
     }
 
-    public func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data? {
-        refreshCapabilityIfBinaryChanged()
-        guard hasRPC else { return nil }
+    public func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data {
+        refreshIfBinaryChanged()
         if let until = rpcBackoffUntil, ContinuousClock.now < until {
             throw .unreadable
         }
         let cancel = CancelFlag()
         let deadline = ContinuousClock.now + requestTimeout
-        let result: Result<Data?, FatfishError> = await withTaskCancellationHandler {
+        let result: Result<Data, FatfishError> = await withTaskCancellationHandler {
             Result { () throws(FatfishError) in
                 try self.rpcLocked(line, id: id, deadline: deadline, cancel: cancel)
             }
@@ -70,7 +63,7 @@ public actor FatfishTransport: FatfishBackend {
     }
 
     public func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data {
-        refreshCapabilityIfBinaryChanged()
+        refreshIfBinaryChanged()
         let cancel = CancelFlag()
         let deadline = ContinuousClock.now + requestTimeout
         let result: Result<Data, FatfishError> = await withTaskCancellationHandler {
@@ -83,7 +76,7 @@ public actor FatfishTransport: FatfishBackend {
         return try result.get()
     }
 
-    private func rpcLocked(_ line: Data, id: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag) throws(FatfishError) -> Data? {
+    private func rpcLocked(_ line: Data, id: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag) throws(FatfishError) -> Data {
         var retried = false
         while true {
             if cancel.isCancelled { throw .busy }
@@ -95,7 +88,6 @@ public actor FatfishTransport: FatfishBackend {
             guard let active = child else { throw .unreadable }
             let sent = active.write(line, deadline: deadline, cancel: cancel)
             if sent, let reply = active.readLine(limit: maxReplyBytes, deadline: deadline, cancel: cancel), RPCCodec.replyID(reply) == id {
-                answered = true
                 consecutiveRPCFailures = 0
                 rpcBackoffUntil = nil
                 return reply
@@ -103,13 +95,7 @@ public actor FatfishTransport: FatfishBackend {
             // The child is gone, timed out, cancelled, or printed what answers nothing asked.
             let wasCancelled = cancel.isCancelled
             let timedOut = ContinuousClock.now >= deadline
-            let exitCode = stop(graceful: !wasCancelled && !timedOut)
-            if exitCode == 64, !answered {
-                hasRPC = false
-                consecutiveRPCFailures = 0
-                rpcBackoffUntil = nil
-                return nil
-            }
+            stop(graceful: !wasCancelled && !timedOut)
             if wasCancelled { throw .busy }
             if timedOut {
                 recordRPCFailure()
@@ -152,11 +138,9 @@ public actor FatfishTransport: FatfishBackend {
         }
     }
 
-    private func refreshCapabilityIfBinaryChanged() {
+    private func refreshIfBinaryChanged() {
         let stamp = ExecutableStamp.of(executable)
         if let last = lastExecutableStamp, stamp != last {
-            hasRPC = true
-            answered = false
             consecutiveRPCFailures = 0
             rpcBackoffUntil = nil
             stop(graceful: true)
@@ -164,12 +148,11 @@ public actor FatfishTransport: FatfishBackend {
         lastExecutableStamp = stamp
     }
 
-    /// Ends the rpc child and says how it exited. Closing its stdin is how `fatfish rpc` is asked to leave.
-    @discardableResult
-    private func stop(graceful: Bool) -> Int32? {
-        guard let child else { return nil }
+    /// Ends the rpc child. Closing its stdin is how `fatfish rpc` is asked to leave.
+    private func stop(graceful: Bool) {
+        guard let child else { return }
         self.child = nil
-        return child.finish(graceful: graceful)
+        child.finish(graceful: graceful)
     }
 }
 
@@ -178,15 +161,6 @@ private struct ExecutableStamp: Equatable {
     let mtimeSec: Int64
     let mtimeNsec: Int64
     let size: UInt64
-
-    var versionHash: UInt64 {
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
-        for part in [inode, UInt64(bitPattern: mtimeSec), UInt64(bitPattern: mtimeNsec), size] {
-            h ^= part
-            h &*= 0x0000_0100_0000_01b3
-        }
-        return h
-    }
 
     static func of(_ url: URL) -> ExecutableStamp? {
         let resolved = url.resolvingSymlinksInPath()

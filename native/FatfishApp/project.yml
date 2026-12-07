@@ -1,4 +1,4 @@
-# fatfish.app: the native SwiftUI app over the installed fatfish CLI (FAT-32). No WebKit.
+# fatfish.app: the native SwiftUI app over the installed fatfish CLI. No WebKit.
 # scripts/build-app.sh turns this into FatfishApp.xcodeproj (not tracked) and builds it.
 name: FatfishApp
 options:

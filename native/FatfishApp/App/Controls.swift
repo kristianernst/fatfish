@@ -1,19 +1,40 @@
 import FatfishCore
 import SwiftUI
 
-/// An item's icon: the app's own for a window, a glyph for a note or code. An app that isn't
-/// installed on this Mac gets its initial on a grey squircle.
+/// A squircle icon: an app's own icon (or its initial until loaded) or an SF Symbol glyph.
 struct ItemIcon: View {
+    enum Mark {
+        case app(String)
+        case symbol(String, scale: Image.Scale = .small)
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
-    let item: MomentItem
+    let mark: Mark
     var size = Metric.icon
+    var label: String?
+
+    init(item: MomentItem, size: CGFloat = Metric.icon) {
+        self.size = size
+        self.label = item.app.name
+        self.mark = switch item.kind {
+        case .appshot: .app(item.app.name)
+        case .note: .symbol("note.text", scale: .medium)
+        case .code: .symbol("chevron.left.forwardslash.chevron.right", scale: .small)
+        }
+    }
+
+    init(mark: Mark, size: CGFloat = Metric.icon) {
+        self.mark = mark
+        self.size = size
+        self.label = nil
+    }
 
     var body: some View {
         let palette = AppPalette.of(scheme)
         let tile = RoundedRectangle(cornerRadius: Metric.iconRadius(size), style: .continuous)
         Group {
-            if item.kind == .appshot, let icon = model.icons[item.app.name] {
+            if let icon = appName.flatMap({ model.icons[$0] }) {
                 Image(nsImage: icon).resizable().interpolation(.high)
             } else {
                 glyph
@@ -25,17 +46,21 @@ struct ItemIcon: View {
             }
         }
         .frame(width: size, height: size)
-        .task(id: item.kind == .appshot ? item.app.name : "") {
-            if item.kind == .appshot { await model.ensureIcon(for: item.app.name) }
+        .task(id: appName) {
+            if let appName { await model.ensureIcon(for: appName) }
         }
-        .accessibilityLabel(item.app.name)
+        .accessibilityHidden(label == nil)
+        .accessibilityLabel(label ?? "")
+    }
+
+    private var appName: String? {
+        if case .app(let name) = mark { name } else { nil }
     }
 
     @ViewBuilder private var glyph: some View {
-        switch item.kind {
-        case .appshot: Text(item.app.name.prefix(1))
-        case .note: Image(systemName: "note.text")
-        case .code: Image(systemName: "chevron.left.forwardslash.chevron.right").imageScale(.small)
+        switch mark {
+        case .app(let name): Text(name.prefix(1))
+        case .symbol(let symbol, let scale): Image(systemName: symbol).imageScale(scale)
         }
     }
 }

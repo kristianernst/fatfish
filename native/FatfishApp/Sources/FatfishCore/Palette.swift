@@ -10,9 +10,9 @@ public struct RGB: Hashable, Sendable {
 }
 
 /// The fatfish colour tokens: cool greys, steel on a primary control, lime for live and done only,
-/// crimson for the one step that deletes for good. Dark keeps ui/space/tokens.css's lime (#B8CC7A)
-/// and steel, on a charcoal canvas instead of its near-black. Light has no tokens there yet: it is
-/// the same steps on cool paper, with a deeper lime that keeps 3:1 against white.
+/// crimson for the one step that deletes for good. Dark pairs lime (#B8CC7A) and steel on a
+/// charcoal canvas; light uses matching steps on cool paper with a deeper lime that keeps 3:1
+/// contrast against white.
 public struct AppPalette: Hashable, Sendable {
     /// The window and the reading column.
     public let canvas: RGB

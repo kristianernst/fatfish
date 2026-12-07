@@ -2,17 +2,10 @@ import Foundation
 
 /// A `fatfish` to talk to. FatfishTransport is the one installed on this Mac; SyntheticBackend is made up.
 public protocol FatfishBackend: Sendable {
-    /// Changes when the underlying `fatfish` binary is upgraded so cached capability latches reset.
-    nonisolated var capabilityVersion: UInt64 { get }
-    /// One `fatfish rpc` request line, and the reply line that answers `id`. Nil when this
-    /// fatfish has no `rpc`.
-    func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data?
+    /// One `fatfish rpc` request line, and the reply line that answers `id`.
+    func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data
     /// One `fatfish <arguments>` run to its end: what it printed. A refusal is a line of that.
     func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data
-}
-
-public extension FatfishBackend {
-    nonisolated var capabilityVersion: UInt64 { 0 }
 }
 
 public struct InitResult: Hashable, Sendable {
@@ -44,27 +37,13 @@ public enum ForgetSelector: Hashable, Sendable {
 }
 
 /// The journal, as the app asks for it. Every answer comes from `fatfish` through a backend: over
-/// `fatfish rpc` when there is one, else one run per request.
+/// `fatfish rpc`, or one run per request for commands `rpc` doesn't carry.
 public actor FatfishClient {
     private let backend: any FatfishBackend
     private var nextID = 0
-    private var hasRPC = true
-    /// Cleared the first time this fatfish turns `recent --moments` down.
-    private var serverGroupsMoments = true
-    private var lastCapabilityVersion: UInt64
 
     public init(backend: any FatfishBackend) {
         self.backend = backend
-        self.lastCapabilityVersion = backend.capabilityVersion
-    }
-
-    private func syncBackendCapabilities() {
-        let current = backend.capabilityVersion
-        if current != lastCapabilityVersion {
-            lastCapabilityVersion = current
-            hasRPC = true
-            serverGroupsMoments = true
-        }
     }
 
     public func status() async throws(FatfishError) -> JournalStatus {
@@ -80,26 +59,12 @@ public actor FatfishClient {
 
     /// The newest moments, newest first.
     public func moments(in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
-        syncBackendCapabilities()
-        let recent = RPCRequest.recent(RPCQuery(feeders: scope.feeders))
-        let items = try await items(recent)
+        let items = try await items(.recent(RPCQuery(feeders: scope.feeders)))
         guard !items.isEmpty else { return [] }
-        syncBackendCapabilities()
-        if serverGroupsMoments {
-            let capabilityAtStart = lastCapabilityVersion
-            let momentsQuery = RPCQuery(feeders: scope.feeders, limit: min(items.count, 50), snippetBytes: 120)
-            do {
-                return try RPCCodec.result(
-                    MomentsReply.self,
-                    stdout: try await backend.run(RPCRequest.recent(momentsQuery).arguments + ["--moments"], stdin: nil)
-                ).moments(of: items)
-            } catch .usage, .unreadable {
-                if lastCapabilityVersion == capabilityAtStart {
-                    serverGroupsMoments = false
-                }
-            }
-        }
-        return Moment.grouped(items)
+        let args = ["recent", "--limit", "\(min(items.count, 50))", "--snippet-bytes", "120"]
+            + scope.feeders.flatMap { ["--feeder", $0.rawValue] }
+            + ["--moments"]
+        return try await run(args, as: MomentsReply.self).moments(of: items)
     }
 
     /// The moments that hold what matches every word of `terms`.
@@ -178,18 +143,8 @@ public actor FatfishClient {
     }
 
     private func send<R: Decodable>(_ request: RPCRequest, as type: R.Type) async throws(FatfishError) -> R {
-        syncBackendCapabilities()
-        if hasRPC {
-            let capabilityAtStart = lastCapabilityVersion
-            nextID += 1
-            if let reply = try await backend.rpc(request.line(id: nextID), id: nextID) {
-                return try RPCCodec.result(type, rpcReply: reply)
-            }
-            if lastCapabilityVersion == capabilityAtStart {
-                hasRPC = false
-            }
-        }
-        return try RPCCodec.result(type, stdout: try await backend.run(request.arguments, stdin: request.stdin), itemLines: request.printsItems)
+        nextID += 1
+        return try RPCCodec.result(type, rpcReply: try await backend.rpc(request.line(id: nextID), id: nextID))
     }
 
     /// The commands `rpc` doesn't carry.

@@ -8,7 +8,6 @@ public struct EvidenceFrame: Identifiable, Hashable, Sendable {
     public let app: String
     public let windowTitle: String
     public fileprivate(set) var isPinned = false
-    public fileprivate(set) var isMasked = false
 
     public var id: Int64 { tsMs }
 
@@ -85,7 +84,7 @@ public struct TaskBrief: Hashable, Sendable {
     public static let maxBriefBytes = 32 * 1024
 
     /// The confirmed sentences as Task Brief v1 Markdown (`Goal`, `Why`, `Decisions`,
-    /// `Do not touch`, `Open questions`, `Anchors`), matching FAT-31 `validate_task_brief_v1`.
+    /// `Do not touch`, `Open questions`, `Anchors`), matching `validate_task_brief_v1`.
     /// Empty when nothing is confirmed. A guess or a redacted sentence is never in it.
     public var markdown: String { markdown(anchors: []) }
 
@@ -119,7 +118,7 @@ public struct TaskBrief: Hashable, Sendable {
         ].joined(separator: "\n\n")
     }
 
-    /// Mirrors FAT-31 `compact.rs::validate_task_brief_v1`. Returns `nil` when valid, or the
+    /// Mirrors `compact.rs::validate_task_brief_v1`. Returns `nil` when valid, or the
     /// rejection reason string when invalid.
     public static func validateV1(_ markdown: String) -> String? {
         let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -243,10 +242,6 @@ public struct TaskBrief: Hashable, Sendable {
 
     @discardableResult
     public mutating func pin(_ id: EvidenceFrame.ID) -> Bool { setFrame(id) { $0.isPinned = true } }
-
-    /// Masks the frame's pixels in the draft. The caller decides whether there is a real mask behind it.
-    @discardableResult
-    public mutating func mask(_ id: EvidenceFrame.ID) -> Bool { setFrame(id) { $0.isMasked = true } }
 
     /// Takes the frame out. A sentence drawn from it keeps its words and loses its source.
     @discardableResult

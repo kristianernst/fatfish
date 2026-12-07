@@ -1,7 +1,7 @@
 import Foundation
 
-// The `/onboard` wire (FAT-31). `fatfish onboard record --slug <slug>` reads one JSON object per
-// line on its stdin (src/onboard/record.rs, WireMessage). Every other `fatfish onboard …` and
+// The `/onboard` wire. `fatfish onboard record --slug <slug>` reads one JSON object per line on
+// its stdin (src/onboard/record.rs, WireMessage). Every other `fatfish onboard …` and
 // `fatfish session …` command is one run that prints one JSON line (src/bin/fatfish/onboard.rs).
 // Field names are spelled out here and nowhere else.
 
@@ -83,8 +83,6 @@ public enum OnboardWireMessage: Hashable, Sendable {
     case event(Event)
     /// `pass` 1 is the fast guess, 2 the settled word.
     case transcriptWord(startMs: Int64, endMs: Int64, word: String, confidence: Double, pass: Int)
-    /// 16-bit little-endian PCM.
-    case audioChunk(startMs: Int64, endMs: Int64, sampleRate: Int, pcm: Data)
     /// Throws away what was captured from `tsMs - windowMs` to `tsMs`.
     case taint(tsMs: Int64, windowMs: Int64, reason: TaintReason)
     case pin(tsMs: Int64?, frameSeq: Int64?)
@@ -145,9 +143,6 @@ public enum OnboardWireMessage: Hashable, Sendable {
         case "transcript_word":
             guard let startMs = wire.startMs, let endMs = wire.endMs, let word = wire.word else { return nil }
             self = .transcriptWord(startMs: startMs, endMs: endMs, word: word, confidence: wire.confidence ?? 0.95, pass: wire.pass ?? 1)
-        case "audio_chunk":
-            guard let startMs = wire.startMs, let endMs = wire.endMs, let pcm = wire.pcmB64.flatMap({ Data(base64Encoded: $0) }) else { return nil }
-            self = .audioChunk(startMs: startMs, endMs: endMs, sampleRate: wire.sampleRate ?? 16_000, pcm: pcm)
         case "taint":
             guard let tsMs = wire.tsMs else { return nil }
             // The recorder keeps no reason, so one this app doesn't know is still a taint.
@@ -207,13 +202,6 @@ public enum OnboardWireMessage: Hashable, Sendable {
             wire.confidence = confidence
             wire.pass = pass
             return wire
-        case .audioChunk(let startMs, let endMs, let sampleRate, let pcm):
-            var wire = Wire(type: "audio_chunk")
-            wire.startMs = startMs
-            wire.endMs = endMs
-            wire.sampleRate = sampleRate
-            wire.pcmB64 = pcm.base64EncodedString()
-            return wire
         case .taint(let tsMs, let windowMs, let reason):
             var wire = Wire(type: "taint")
             wire.tsMs = tsMs
@@ -267,8 +255,6 @@ public enum OnboardWireMessage: Hashable, Sendable {
         var word: String?
         var confidence: Double?
         var pass: Int?
-        var sampleRate: Int?
-        var pcmB64: String?
         var windowMs: Int64?
         var reason: String?
         var frameSeq: Int64?
@@ -287,8 +273,6 @@ public enum OnboardWireMessage: Hashable, Sendable {
             case userPinned = "user_pinned"
             case startMs = "start_ms"
             case endMs = "end_ms"
-            case sampleRate = "sample_rate"
-            case pcmB64 = "pcm_b64"
             case windowMs = "window_ms"
             case frameSeq = "frame_seq"
         }
@@ -388,25 +372,6 @@ public struct OnboardSay: Decodable, Hashable, Sendable {
     public let role: String
 }
 
-/// `onboard turn --send`: what an agent listening on the turn bridge answered.
-public struct OnboardTurn: Decodable, Hashable, Sendable {
-    public struct Response: Decodable, Hashable, Sendable {
-        public let ok: Bool
-        public let seq: Int64?
-        public let code: String?
-    }
-
-    public let response: Response
-}
-
-/// `onboard stop`.
-public struct OnboardStop: Decodable, Hashable, Sendable {
-    public let slug: String
-    public let status: String
-    public let scenes: Int
-    public let deicticPeaks: Int
-}
-
 /// `onboard brief`.
 public struct OnboardBriefSaved: Decodable, Hashable, Sendable {
     public let slug: String
@@ -438,19 +403,6 @@ public struct OnboardDiscard: Decodable, Hashable, Sendable {
 
     public let slug: String
     public let shred: Shred
-}
-
-/// `onboard show`: a committed brief.
-public struct OnboardShow: Decodable, Hashable, Sendable {
-    public struct Session: Decodable, Hashable, Sendable {
-        public let slug: String
-        public let status: String
-        public let mode: String
-        public let briefMarkdown: String?
-        public let anchors: [String]
-    }
-
-    public let session: Session
 }
 
 /// What `onboard record` prints when its stdin closes: what it kept and what it refused.

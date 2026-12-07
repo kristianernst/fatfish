@@ -42,15 +42,7 @@ struct FirstRunSetupView: View {
             .padding(32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: step) {
-            // While on the Permissions step, poll read-only every second so dropping fatfish.app
-            // into System Settings flips each row to Allowed in real time.
-            guard step == .permissions, !isSnapshot, !model.isSynthetic else { return }
-            while !Task.isCancelled {
-                model.refreshPermissionsOnly()
-                try? await Task.sleep(for: .seconds(model.permissions.allAllowed ? 5 : 1))
-            }
-        }
+        .pollPermissions(active: step == .permissions)
     }
 
     private func header(step: SetupStep) -> some View {
@@ -112,7 +104,7 @@ struct FirstRunSetupView: View {
     private var journalStep: some View {
         let palette = AppPalette.of(scheme)
         return VStack(alignment: .leading, spacing: 10) {
-            groupedCard {
+            GroupedCard {
                 SettingRow(
                     name: "Encrypted key",
                     detail: "~/.config/fatfish/agents.key — owner-only (0600), excluded from Time Machine"
@@ -138,41 +130,14 @@ struct FirstRunSetupView: View {
     }
 
     private var permissionsStep: some View {
-        groupedCard {
-            PermissionRow(
-                name: "Accessibility",
-                detail: "Reads the front window's text when you capture it",
-                allowed: model.permissions.accessibility,
-                permission: .accessibility)
-            RowDivider()
-            PermissionRow(
-                name: "Screen Recording",
-                detail: "Window pictures and /onboard screen sharing",
-                allowed: model.permissions.screenRecording,
-                permission: .screenRecording)
-            RowDivider()
-            PermissionRow(
-                name: "Microphone",
-                detail: "Turns what you say in /onboard into words, on this Mac",
-                allowed: model.permissions.microphone,
-                permission: .microphone)
-            if !model.permissions.allCaptureAllowed {
-                RowDivider()
-                PermissionDropHintRow()
-            }
+        GroupedCard {
+            PermissionsGroup()
         }
     }
 
     private var sourcesStep: some View {
-        let content = groupedCard {
-            ForEach(Feeder.allCases, id: \.self) { feeder in
-                if feeder != Feeder.allCases.first { RowDivider() }
-                SourceRow(source: model.source(feeder))
-                if feeder == .window {
-                    RowDivider(indent: subIndent)
-                    WindowPicturesRow(source: model.source(.window))
-                }
-            }
+        let content = GroupedCard {
+            SourcesGroup()
         }
         return Group {
             if isSnapshot {
@@ -211,15 +176,6 @@ struct FirstRunSetupView: View {
                     .buttonStyle(PillButtonStyle(kind: .primary))
             }
         }
-    }
-
-    private func groupedCard(@ViewBuilder rows: () -> some View) -> some View {
-        let palette = AppPalette.of(scheme)
-        let group = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
-        return VStack(alignment: .leading, spacing: 0) { rows() }
-            .padding(.horizontal, 14)
-            .background(palette.surface.color, in: group)
-            .overlay { group.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
     }
 
     private func title(for step: SetupStep) -> String {
