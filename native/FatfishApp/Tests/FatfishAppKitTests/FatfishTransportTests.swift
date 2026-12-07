@@ -370,14 +370,17 @@ struct RealFatfishTests {
 
         let listed = try await client.moments()
         let allItems = listed.flatMap(\.items)
-        #expect(allItems.map(\.id) == [shot, note])
+        #expect(allItems.count == 2)
+        #expect(Set(allItems.map(\.id)) == Set([shot, note]))
         let firstMoment = try #require(listed.first)
         // Client grouping titles from newest window ("Release notes"); FAT-30 server grouping scores the note higher.
         #expect(["Release notes", "Swapped the sleep for a clock"].contains(firstMoment.title))
-        #expect(allItems[0].app.name == "TextEdit")
-        #expect(allItems[0].kind == .appshot)
-        #expect(allItems[1].title == "Swapped the sleep for a clock")
-        #expect(allItems[1].body == "Next: watch CI")
+        let shotItem = try #require(allItems.first { $0.id == shot })
+        let noteItem = try #require(allItems.first { $0.id == note })
+        #expect(shotItem.app.name == "TextEdit")
+        #expect(shotItem.kind == .appshot)
+        #expect(noteItem.title == "Swapped the sleep for a clock")
+        #expect(noteItem.body == "Next: watch CI")
 
         try await client.setSource(.note, .pause)
         #expect(await client.note("While paused") == .capturePaused)
