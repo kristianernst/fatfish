@@ -49,6 +49,6 @@ Use full-disk encryption: FileVault on macOS, LUKS on Linux.
 ## Platforms
 
 - Linux and macOS: the `fatfish` CLI. A prebuilt release installs with one line on Linux x86_64 (glibc 2.30 or newer) and Apple silicon Macs; see the README. Elsewhere you build it from a clone with `sh scripts/install.sh`, which needs Rust 1.91.1 or newer (see the README for what else the build needs). Other operating systems aren't supported; the install script stops on them.
-- macOS 26 or newer: the fatfish menu bar app, a native SwiftUI app. The prebuilt release installs it to `~/Applications`; from a clone, build it with Xcode and XcodeGen by `sh scripts/build-app.sh`. It needs Accessibility permission to capture windows. No Apple developer account is needed.
+- macOS 26 or newer: the native SwiftUI fatfish app (Dock and menu bar). The prebuilt release installs it to `~/Applications`; from a clone, build it with Xcode and XcodeGen by `sh scripts/build-app.sh`. It needs Accessibility permission to capture windows. No Apple developer account is needed.
 
 The original M1 specification and milestone docs are kept, unchanged, in `docs/archive/`, `contracts/`, `acceptance/` and `spikes/`. They describe the plan at the time, not what main does now.

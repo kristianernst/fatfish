@@ -3,6 +3,7 @@
 # after a build; a prebuilt release ships it as install.sh beside the binaries.
 # Usage: sh install-bin.sh [DIR]   (default: this script's directory)
 #   FATFISH_BIN_DIR  where the binaries go (default: ~/.local/bin)
+#   FATFISH_APP_DIR  where macOS fatfish.app goes (default: ~/Applications)
 # Installs fatfish, on Linux fatfish-walker beside it for
 # fatfish capture-window, and on macOS fatfish.app into ~/Applications when
 # DIR has it, and nothing else: no sudo, no shell-rc edits, and it never
@@ -82,12 +83,17 @@ fi
 # A macOS release carries the window app. Copy it beside the old one, then
 # swap, so a failed copy leaves the old app in place.
 if [ -d "$dir/fatfish.app" ]; then
-  apps="$HOME/Applications"
+  apps="${FATFISH_APP_DIR:-$HOME/Applications}"
   mkdir -p "$apps"
   rm -rf "$apps/.fatfish.app.new"
   cp -R "$dir/fatfish.app" "$apps/.fatfish.app.new" || die "copy failed; $apps/fatfish.app left unchanged"
   rm -rf "$apps/fatfish.app"
   mv "$apps/.fatfish.app.new" "$apps/fatfish.app"
+  # Register real app bundles with LaunchServices so Spotlight, Launchpad, and the Dock icon refresh right away.
+  if [ -x "$apps/fatfish.app/Contents/MacOS/fatfish" ]; then
+    lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    [ -x "$lsreg" ] && "$lsreg" -f "$apps/fatfish.app" >/dev/null 2>&1 || true
+  fi
   echo "Installed $apps/fatfish.app"
 fi
 
@@ -99,8 +105,13 @@ if [ -z "${FATFISH_HOME:-}" ]; then
     *) config="$HOME/.config" ;;
   esac
   if [ ! -e "$config/fatfish/agents.key" ]; then
-    echo "Next: run fatfish init to set up your encrypted journal on this machine."
-    [ -d "$dir/fatfish.app" ] && echo "Then open fatfish from ~/Applications. It lives in the menu bar."
+    if [ -d "$dir/fatfish.app" ]; then
+      [ -n "${FATFISH_APP_DIR:-}" ] && app_show="$apps/fatfish.app" || app_show="~/Applications/fatfish.app"
+      echo "Next: open $app_show to set up your encrypted journal (or run fatfish init)."
+      echo "It shows in the Dock (right-click -> Options -> Keep in Dock to pin it) and stays in the menu bar."
+    else
+      echo "Next: run fatfish init to set up your encrypted journal on this machine."
+    fi
   fi
 fi
 
