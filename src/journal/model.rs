@@ -14,6 +14,7 @@ pub struct Payload {
     pub projection_version: String,
     pub keyed_digest: [u8; 32],
     pub bytes: Zeroizing<Vec<u8>>,
+    pub dhash: Option<Vec<u8>>,
 }
 
 pub struct JournalSubmission {

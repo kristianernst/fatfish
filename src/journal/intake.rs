@@ -16,6 +16,7 @@ impl Journal {
             projection_version: projection_version.into(),
             keyed_digest: [0; 32],
             bytes: Zeroizing::new(bytes),
+            dhash: None,
         };
         payload.keyed_digest = self.digest(workspace, &payload);
         payload
@@ -99,11 +100,18 @@ impl Journal {
                 && match payload.modality {
                     Modality::Text => {
                         payload.encoding == "approved-text-json"
+                            && payload.dhash.is_none()
                             && schema::text_utf8_bytes(&payload.bytes)
                                 .is_ok_and(|n| rep["approved_text_utf8_bytes"] == n)
                     }
                     Modality::Image => {
-                        payload.encoding == "image/png" && valid_png(&payload.bytes, rep)
+                        payload
+                            .dhash
+                            .as_ref()
+                            .is_none_or(|d| d.len() == 8 || d.len() == 128)
+                            && ((payload.encoding == "image/png" && valid_png(&payload.bytes, rep))
+                                || (payload.encoding == "image/webp"
+                                    && valid_webp(&payload.bytes, rep)))
                     }
                 };
             if valid {
@@ -203,4 +211,174 @@ fn stripped_png(bytes: &[u8]) -> bool {
         offset = end;
     }
     false
+}
+
+/// Validates a stripped, non-animated WebP image (`VP8 `, `VP8L`, or `VP8X`) against
+/// the envelope's declared dimensions and byte length. Rejects EXIF/XMP/ICCP/ANIM chunks,
+/// spoofed `VP8X` dimensions, duplicate frames, and non-zero RIFF odd-chunk pad bytes.
+fn valid_webp(bytes: &[u8], rep: &Value) -> bool {
+    if bytes.len() < 20 || bytes.len() > 4 * 1024 * 1024 || rep["encoded_bytes"] != bytes.len() {
+        return false;
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if riff_size.checked_add(8) != Some(bytes.len()) {
+        return false;
+    }
+    let mut offset = 12usize;
+    let mut canvas_dims: Option<(u64, u64)> = None;
+    let mut frame_dims: Option<(u64, u64)> = None;
+    let mut vp8x_alpha = false;
+    let mut saw_alph = false;
+    while let Some(hdr) = bytes.get(offset..offset + 8) {
+        let fourcc = &hdr[0..4];
+        let chunk_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let padded = chunk_len.checked_add(chunk_len & 1);
+        let Some(data_end) = offset.checked_add(8).and_then(|s| s.checked_add(chunk_len)) else {
+            return false;
+        };
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|s| padded.and_then(|p| s.checked_add(p)))
+        else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        if (chunk_len & 1) == 1 && bytes[data_end] != 0 {
+            return false;
+        }
+        let data = &bytes[offset + 8..data_end];
+        match fourcc {
+            b"VP8 " => {
+                if frame_dims.is_some()
+                    || data.len() < 10
+                    || (data[0] & 0x01) != 0
+                    || data[3..6] != [0x9d, 0x01, 0x2a]
+                {
+                    return false;
+                }
+                let w = u64::from(u16::from_le_bytes([data[6], data[7]]) & 0x3fff);
+                let h = u64::from(u16::from_le_bytes([data[8], data[9]]) & 0x3fff);
+                if w == 0 || h == 0 {
+                    return false;
+                }
+                frame_dims = Some((w, h));
+            }
+            b"VP8L" => {
+                if frame_dims.is_some() || saw_alph || data.len() < 5 || data[0] != 0x2f {
+                    return false;
+                }
+                let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                if ((bits >> 29) & 0x07) != 0 {
+                    return false;
+                }
+                let w = u64::from((bits & 0x3fff) + 1);
+                let h = u64::from(((bits >> 14) & 0x3fff) + 1);
+                frame_dims = Some((w, h));
+            }
+            b"VP8X" => {
+                if offset != 12 || data.len() != 10 {
+                    return false;
+                }
+                let flags = data[0];
+                // Only optional ALPH bit (0x10) allowed; reject ICCP, EXIF, XMP, ANIM, reserved.
+                if (flags & !0x10) != 0 || data[1..4] != [0, 0, 0] {
+                    return false;
+                }
+                vp8x_alpha = (flags & 0x10) != 0;
+                let w = u64::from(u32::from_le_bytes([data[4], data[5], data[6], 0]) + 1);
+                let h = u64::from(u32::from_le_bytes([data[7], data[8], data[9], 0]) + 1);
+                canvas_dims = Some((w, h));
+            }
+            b"ALPH" => {
+                if !vp8x_alpha || saw_alph || frame_dims.is_some() || data.is_empty() {
+                    return false;
+                }
+                saw_alph = true;
+            }
+            _ => return false,
+        }
+        offset = next;
+    }
+    if offset != bytes.len() {
+        return false;
+    }
+    let Some((width, height)) = frame_dims else {
+        return false;
+    };
+    if let Some(canvas) = canvas_dims
+        && canvas != (width, height)
+    {
+        return false;
+    }
+    width > 0
+        && height > 0
+        && width.checked_mul(height).is_some_and(|n| n <= 8_000_000)
+        && rep["stored_width"] == width
+        && rep["stored_height"] == height
+}
+
+#[cfg(test)]
+mod webp_tests {
+    use super::valid_webp;
+    use serde_json::json;
+
+    #[test]
+    fn valid_webp_rejects_vp8x_decompression_bomb_empty_iccp_and_nonzero_pad() {
+        // P0-1 counterexample 1: VP8X 1x1 + VP8L 16384x16384 + illegal 0xFF pad byte.
+        let mut bomb = b"RIFF\x22\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        bomb.extend_from_slice(&[0u8; 10]);
+        bomb.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\xff\xff\xff\x0f\xff");
+        assert!(!valid_webp(
+            &bomb,
+            &json!({"encoded_bytes": bomb.len(), "stored_width": 1, "stored_height": 1})
+        ));
+
+        // P0-1 counterexample 2: VP8X with zero image chunks.
+        let mut empty = b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        empty.extend_from_slice(&[0u8; 10]);
+        assert!(!valid_webp(
+            &empty,
+            &json!({"encoded_bytes": empty.len(), "stored_width": 1, "stored_height": 1})
+        ));
+
+        // Clean minimal 2x2 VP8L with legal 0x00 odd pad byte passes.
+        let bits: u32 = 1 | (1 << 14);
+        let mut payload = vec![0x2f];
+        payload.extend_from_slice(&bits.to_le_bytes());
+        let mut good = Vec::new();
+        let riff_len = (4 + 8 + payload.len() + 1) as u32;
+        good.extend_from_slice(b"RIFF");
+        good.extend_from_slice(&riff_len.to_le_bytes());
+        good.extend_from_slice(b"WEBP");
+        good.extend_from_slice(b"VP8L");
+        good.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        good.extend_from_slice(&payload);
+        good.push(0x00);
+        assert!(valid_webp(
+            &good,
+            &json!({"encoded_bytes": good.len(), "stored_width": 2, "stored_height": 2})
+        ));
+
+        // Flipping odd pad byte to 0x01 fails.
+        let mut bad_pad = good;
+        *bad_pad.last_mut().unwrap() = 0x01;
+        assert!(!valid_webp(
+            &bad_pad,
+            &json!({"encoded_bytes": bad_pad.len(), "stored_width": 2, "stored_height": 2})
+        ));
+
+        // VP8X ANIMATION_FLAG (0x02) must be rejected.
+        let mut anim_flag = b"RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        anim_flag.extend_from_slice(&[0x02, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        anim_flag.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\x01\x40\x00\x00\x00");
+        assert!(!valid_webp(
+            &anim_flag,
+            &json!({"encoded_bytes": anim_flag.len(), "stored_width": 2, "stored_height": 2})
+        ));
+    }
 }
