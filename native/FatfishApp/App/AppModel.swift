@@ -419,7 +419,7 @@ final class AppModel {
         isShowingOnboard = true
         guard !onboard.isOpen else { return }
         let recent = moments.isEmpty ? (try? await client.moments()) ?? [] : moments
-        onboard.open(recentWork: recent.prefix(3).map(\.title))
+        onboard.open(recentWork: Array(recent.prefix(3)))
     }
 
     /// ⌘↩: commits the brief, and goes back to the timeline with it in the journal.

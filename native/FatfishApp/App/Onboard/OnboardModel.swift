@@ -22,8 +22,8 @@ final class OnboardModel {
     private(set) var brief = TaskBrief(title: "")
     private(set) var prompts: [OnboardPrompt] = []
     private(set) var notice: OnboardNotice?
-    /// What the person was just doing: the newest moments, by title.
-    private(set) var recentWork: [String] = []
+    /// What the person was just doing: the newest moments.
+    private(set) var recentWork: [Moment] = []
     /// The window in front when `/onboard` opened, if it may be shared.
     private(set) var shareTarget: AppIdentity?
     /// What is shared, once something is.
@@ -83,7 +83,7 @@ final class OnboardModel {
     // MARK: Opening and closing
 
     /// ⌃⌥⌘O. The window in front of everything but fatfish's own is the one offered for sharing.
-    func open(recentWork: [String]) {
+    func open(recentWork: [Moment]) {
         guard !isOpen else { return }
         isOpen = true
         self.recentWork = recentWork
@@ -203,7 +203,7 @@ final class OnboardModel {
         switch await capture.chooseApps(excluding: excluded) {
         case .success:
             screen = capture
-            began(sharing: "the apps you chose", apps: capture.sharedBundleIDs, whole: true)
+            began(sharing: "The apps you chose", apps: capture.sharedBundleIDs, whole: true)
         case .failure(.cancelled): break
         case .failure(.notShareable(let app)): notice = .notShareable(app: app)
         case .failure: notice = .failed("Those apps couldn't be shared")

@@ -30,6 +30,8 @@ extension Font {
     /// Controls, sheets and the HUD.
     static let control = Font.system(size: 13)
     static let controlStrong = Font.system(size: 13, weight: .medium)
+    /// A compact pill set beside 12.5 pt prose or inside a card.
+    static let compactControl = Font.system(size: 12, weight: .medium)
     static let hudAction = Font.system(size: 12, weight: .medium)
     static let sheetTitle = Font.system(size: 15, weight: .semibold)
     /// Provenance, captions and anything else that should stay quiet.
@@ -71,6 +73,7 @@ enum Metric {
     static let cardRadius: CGFloat = 12
     static let groupRadius: CGFloat = 10
     static let controlHeight: CGFloat = 28
+    static let compactControlHeight: CGFloat = 24
     static let dot: CGFloat = 7
 
     static let hudHeight: CGFloat = 36

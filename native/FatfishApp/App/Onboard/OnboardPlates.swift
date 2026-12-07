@@ -80,16 +80,14 @@ private struct MenuBarStandIn: View {
 }
 
 /// Each thing `/onboard` says when it cannot do something, or leaves something out, as the window
-/// shows it. Paused has a plate of its own.
+/// shows it, two to a row with each row's cards one height. Paused has a plate of its own.
 struct OnboardEdgeStatesPlate: View {
     @Environment(\.colorScheme) private var scheme
 
-    private static let states: [(caption: String, notice: OnboardNotice)] = [
-        ("The microphone is denied", .textOnly),
-        ("Screen Recording is missing", .screenRecordingMissing),
-        ("A secret came into view", .secretDetected),
-        ("An excluded app came to the front", .notShareable(app: "Passwords")),
-        ("Quitting with a draft", .draftLostOnQuit),
+    private static let rows: [[(caption: String, notice: OnboardNotice)]] = [
+        [("The microphone is denied", .textOnly), ("Screen Recording is missing", .screenRecordingMissing)],
+        [("Accessibility is off", .accessibilityMissing), ("Quitting with a draft", .draftLostOnQuit)],
+        [("A secret came into view", .secretDetected), ("An excluded app came to the front", .notShareable(app: "Passwords"))],
     ]
 
     var body: some View {
@@ -99,15 +97,19 @@ struct OnboardEdgeStatesPlate: View {
                 Text("Explain a task").font(.sheetTitle).foregroundStyle(palette.ink.color)
                 Text("/onboard").font(.quiet).foregroundStyle(palette.ink3.color)
             }
-            LazyVGrid(columns: [GridItem(.fixed(360), spacing: 20, alignment: .top), GridItem(.fixed(360), alignment: .top)], alignment: .leading, spacing: 22) {
-                ForEach(Self.states, id: \.caption) { state in
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text(state.caption).font(.dayHeader).foregroundStyle(palette.ink3.color)
-                        OnboardNoticeCard(notice: state.notice, dismiss: {})
+            ForEach(Self.rows.indices, id: \.self) { row in
+                HStack(alignment: .top, spacing: 20) {
+                    ForEach(Self.rows[row], id: \.caption) { state in
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text(state.caption).font(.dayHeader).foregroundStyle(palette.ink3.color)
+                            OnboardNoticeCard(notice: state.notice, dismiss: {})
+                        }
+                        .frame(width: 360)
                     }
                 }
+                // Each row as tall as its tallest card, and no taller.
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(width: 740)
         }
         .padding(40)
         .background(palette.surface.color)

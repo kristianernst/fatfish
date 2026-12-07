@@ -36,16 +36,30 @@ private struct ConversationColumn: View {
                 Text("Explain a task").font(.sheetTitle).foregroundStyle(palette.ink.color).accessibilityAddTraits(.isHeader)
                 Text("/onboard").font(.quiet).foregroundStyle(palette.ink3.color)
             }
-            .padding(.bottom, 18)
+            .padding(.bottom, 20)
             if !onboard.recentWork.isEmpty {
-                Text("From your recent work").font(.dayHeader).foregroundStyle(palette.ink3.color).padding(.bottom, 6)
-                ForEach(onboard.recentWork, id: \.self) { title in
-                    Text(title).font(.control).foregroundStyle(palette.ink2.color).lineLimit(1).padding(.vertical, 2)
+                SidebarGroup(title: "From your recent work") {
+                    ForEach(Array(onboard.recentWork.enumerated()), id: \.element.id) { index, moment in
+                        if index > 0 { palette.line.color.frame(height: Metric.hairline) }
+                        HStack(spacing: 10) {
+                            IconStack(items: moment.leadItems, ring: palette.canvas.color)
+                                .frame(width: IconStack.width(Metric.icon), alignment: .leading)
+                            Text(moment.title).font(.control).foregroundStyle(palette.ink.color).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(height: 34)
+                        .accessibilityElement(children: .combine)
+                    }
                 }
+                .padding(.bottom, 18)
             }
-            if !onboard.isEnded { ShareRow().padding(.top, 18) }
+            if !onboard.isEnded {
+                SidebarGroup(title: "Sharing", note: shareNote(onboard.flow.capture)) { ShareRow() }
+            }
             if let notice = onboard.notice {
-                OnboardNoticeCard(notice: notice, perform: onboard.perform, dismiss: onboard.dismissNotice).padding(.top, 14)
+                OnboardNoticeCard(notice: notice, perform: onboard.perform, dismiss: onboard.dismissNotice)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 14)
             }
             Spacer(minLength: 16)
             if onboard.isEnded {
@@ -64,6 +78,35 @@ private struct ConversationColumn: View {
         .padding(.bottom, Metric.gutter + Metric.rowInset)
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
+
+    private func shareNote(_ capture: OnboardFlow.Capture) -> String? {
+        switch capture {
+        case .waiting: "Nothing is captured until you share."
+        case .running, .paused: "Only what you shared, and never a keystroke."
+        case .stopped: nil
+        }
+    }
+}
+
+/// A titled group of rows on the canvas, with a hairline edge: Settings' groups, set into the sidebar.
+private struct SidebarGroup<Rows: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let title: String
+    var note: String?
+    @ViewBuilder let rows: Rows
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        let card = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).font(.dayHeader).foregroundStyle(palette.ink3.color).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 0) { rows }
+                .padding(.horizontal, 10)
+                .background(palette.canvas.color, in: card)
+                .overlay { card.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
+            if let note { Text(note).font(.quiet).foregroundStyle(palette.ink3.color).padding(.top, 1) }
+        }
+    }
 }
 
 /// Before anything is shared: the one window in front, on Return, or the system's picker. After:
@@ -77,29 +120,99 @@ private struct ShareRow: View {
         let onboard = model.onboard
         switch onboard.flow.capture {
         case .waiting:
-            HStack(spacing: 8) {
-                if let target = onboard.shareTarget {
-                    Button("Share \(target.name)? ↩") { Task { await onboard.shareFrontWindow() } }
-                        .buttonStyle(PillButtonStyle(kind: .primary))
+            if let target = onboard.shareTarget {
+                line(.app(target.name), target.name) {
+                    Text("The window in front")
+                } trailing: {
+                    Button("Share ↩") { Task { await onboard.shareFrontWindow() } }
+                        .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
                         .keyboardShortcut(.defaultAction)
+                        .accessibilityLabel("Share \(target.name)")
                 }
-                Button("Choose apps…") { Task { await onboard.chooseApps() } }.buttonStyle(PillButtonStyle())
+                palette.line.color.frame(height: Metric.hairline)
+            }
+            line(.symbol("square.on.square"), "Other apps") {
+                Text("In the system picker")
+            } trailing: {
+                Button("Choose apps…") { Task { await onboard.chooseApps() } }.buttonStyle(PillButtonStyle(compact: true))
             }
         case .running, .paused:
             let paused = onboard.flow.capture == .paused
-            HStack(spacing: 8) {
-                // Lime: capture is live.
-                if paused { Image(systemName: "pause.fill").font(.quiet).foregroundStyle(palette.ink3.color) } else { StatusDot(color: palette.live) }
-                Text(paused ? "Paused" : onboard.sharing.map { "Capturing \($0)" } ?? "Listening")
-                    .font(.controlStrong)
-                    .foregroundStyle(palette.ink.color)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                Button(paused ? "Resume" : "Pause") { onboard.togglePause() }.buttonStyle(PillButtonStyle())
+            let mark: ShareTile.Mark = if let sharing = onboard.sharing {
+                sharing == onboard.shareTarget?.name ? .app(sharing) : .symbol("square.on.square")
+            } else {
+                .symbol("mic")
             }
-            .accessibilityElement(children: .contain)
+            line(mark, onboard.sharing ?? "Microphone") {
+                HStack(spacing: 5) {
+                    // Lime: capture is live.
+                    if paused { Image(systemName: "pause.fill").imageScale(.small) } else { StatusDot(color: palette.live) }
+                    Text(paused ? "Paused" : onboard.sharing == nil ? "Listening" : "Capturing")
+                }
+            } trailing: {
+                Button(paused ? "Resume" : "Pause") { onboard.togglePause() }.buttonStyle(PillButtonStyle(compact: true))
+            }
         case .stopped:
-            Text("Capture has stopped").font(.control).foregroundStyle(palette.ink2.color)
+            line(.symbol("stop"), "Capture has stopped") { EmptyView() } trailing: { EmptyView() }
+        }
+    }
+
+    private func line(
+        _ mark: ShareTile.Mark, _ title: String, @ViewBuilder detail: () -> some View, @ViewBuilder trailing: () -> some View
+    ) -> some View {
+        let palette = AppPalette.of(scheme)
+        return HStack(spacing: 10) {
+            ShareTile(mark: mark)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.controlStrong).foregroundStyle(palette.ink.color).lineLimit(1)
+                detail().font(.quiet).foregroundStyle(palette.ink3.color).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.vertical, 9)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// A 16 pt squircle: the shared app's own icon, its initial until that loads, or a glyph.
+private struct ShareTile: View {
+    enum Mark {
+        case app(String), symbol(String)
+    }
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    let mark: Mark
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        let tile = RoundedRectangle(cornerRadius: Metric.iconRadius(Metric.icon), style: .continuous)
+        Group {
+            if let icon = appName.flatMap({ model.icons[$0] }) {
+                Image(nsImage: icon).resizable().interpolation(.high)
+            } else {
+                glyph
+                    .font(.tile(Metric.icon))
+                    .foregroundStyle(palette.icon.color)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.panel.color, in: tile)
+                    .overlay { tile.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+            }
+        }
+        .frame(width: Metric.icon, height: Metric.icon)
+        .task(id: appName) { if let appName { await model.ensureIcon(for: appName) } }
+        .accessibilityHidden(true)
+    }
+
+    private var appName: String? {
+        if case .app(let name) = mark { name } else { nil }
+    }
+
+    @ViewBuilder private var glyph: some View {
+        switch mark {
+        case .app(let name): Text(name.prefix(1))
+        case .symbol(let symbol): Image(systemName: symbol).imageScale(.small)
         }
     }
 }
@@ -216,11 +329,11 @@ struct OnboardNoticeCard: View {
     var body: some View {
         let palette = AppPalette.of(scheme)
         let card = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: symbol)
                 .font(.control)
                 .foregroundStyle(palette.ink2.color)
-                .frame(width: 16, height: 18)
+                .frame(width: 16)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(notice.title).font(.controlStrong).foregroundStyle(palette.ink.color).fixedSize(horizontal: false, vertical: true)
@@ -232,19 +345,21 @@ struct OnboardNoticeCard: View {
                         .modifier(SelectableText())
                 }
                 if let action = notice.action {
-                    Button(action.label) { perform(action) }.buttonStyle(PillButtonStyle()).padding(.top, 7)
+                    Button(action.label) { perform(action) }.buttonStyle(PillButtonStyle(compact: true)).padding(.top, 7)
                 }
             }
             Spacer(minLength: 0)
             if let dismiss, notice != .paused {
                 Button(action: dismiss) {
-                    Image(systemName: "xmark").font(.quiet).foregroundStyle(palette.ink3.color).frame(width: 18, height: 18).contentShape(.rect)
+                    Image(systemName: "xmark").font(.quiet).foregroundStyle(palette.ink3.color).frame(width: 18).contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss")
             }
         }
         .padding(12)
+        // Fills its row in a grid; the sidebar holds it to its own height.
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(palette.panel.color, in: card)
         .overlay { card.strokeBorder(palette.border.color.opacity(0.7), lineWidth: Metric.hairline) }
         .accessibilityElement(children: .contain)
@@ -344,7 +459,7 @@ private struct BriefSection: View {
                         return .handled
                     })
                 if let selected = sentences.first(where: { $0.id == selection }) {
-                    SentenceActions(sentence: selected) { selection = nil }.padding(.top, 5)
+                    SentenceActions(sentence: selected) { selection = nil }.padding(.top, 6)
                 }
             }
         }
@@ -359,7 +474,7 @@ private struct BriefSection: View {
                 run.foregroundColor = palette.ink.color
             case .inferred:
                 run.foregroundColor = palette.ink2.color
-                run.underlineStyle = Text.LineStyle(pattern: .dot, color: palette.ink3.color)
+                run.underlineStyle = Text.LineStyle(pattern: .dot, color: palette.ink3.color.opacity(0.75))
             case .redacted:
                 run.foregroundColor = palette.ink3.color.opacity(0.8)
                 run.strikethroughStyle = Text.LineStyle(pattern: .solid, color: palette.ink3.color)
@@ -386,7 +501,9 @@ private struct SentenceActions: View {
         let palette = AppPalette.of(scheme)
         let onboard = model.onboard
         let box = RoundedRectangle(cornerRadius: Metric.rowRadius, style: .continuous)
-        VStack(alignment: .leading, spacing: 8) {
+        // Concentric with the 24 pt pills it holds, 5 pt in.
+        let tray = RoundedRectangle(cornerRadius: Metric.compactControlHeight / 2 + 5, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
             if let text = draft, !isSnapshot {
                 TextField("Rewrite it", text: Binding(get: { text }, set: { draft = $0 }), axis: .vertical)
                     .textFieldStyle(.plain)
@@ -399,25 +516,26 @@ private struct SentenceActions: View {
                     .background(palette.canvas.color, in: box)
                     .overlay { box.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
             }
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 if draft != nil {
-                    Button("Save", action: save).buttonStyle(PillButtonStyle(kind: .primary))
-                    Button("Cancel") { draft = nil }.buttonStyle(PillButtonStyle())
+                    Button("Save", action: save).buttonStyle(PillButtonStyle(kind: .primary, compact: true))
+                    Button("Cancel") { draft = nil }.buttonStyle(PillButtonStyle(compact: true))
                 } else {
                     if sentence.state == .inferred {
-                        Button("Confirm") { act { onboard.confirm(sentence.id) } }.buttonStyle(PillButtonStyle(kind: .primary))
+                        Button("Confirm") { act { onboard.confirm(sentence.id) } }.buttonStyle(PillButtonStyle(kind: .primary, compact: true))
                     }
-                    Button("Edit") { draft = sentence.text }.buttonStyle(PillButtonStyle())
+                    Button("Edit") { draft = sentence.text }.buttonStyle(PillButtonStyle(compact: true))
                     if sentence.state != .redacted {
-                        Button("Redact") { act { onboard.redact(sentence.id) } }.buttonStyle(PillButtonStyle())
+                        Button("Redact") { act { onboard.redact(sentence.id) } }.buttonStyle(PillButtonStyle(compact: true))
                     }
                 }
                 Spacer(minLength: 8)
-                Text(provenance(onboard.brief)).font(.quiet).foregroundStyle(palette.ink3.color).lineLimit(1)
+                Text(provenance(onboard.brief)).font(.quiet).foregroundStyle(palette.ink3.color).lineLimit(1).padding(.trailing, 7)
             }
         }
-        .padding(10)
-        .background(palette.surface.color, in: .rect(cornerRadius: Metric.groupRadius, style: .continuous))
+        .padding(5)
+        .background(palette.surface.color, in: tray)
+        .overlay { tray.strokeBorder(palette.border.color.opacity(0.6), lineWidth: Metric.hairline) }
     }
 
     private func provenance(_ brief: TaskBrief) -> String {
@@ -469,31 +587,19 @@ private struct EvidenceThumbnail: View {
         VStack(alignment: .leading, spacing: 5) {
             picture(palette)
                 .frame(width: Metric.evidence.width, height: Metric.evidence.height)
-                .blur(radius: frame.isMasked ? 7 : 0)
-                .overlay {
-                    if frame.isMasked {
-                        Text("Masked").font(.quiet.weight(.medium)).foregroundStyle(palette.ink.color)
-                            .padding(.horizontal, 7).frame(height: 18).background(palette.elevated.color.opacity(0.85), in: .capsule)
-                    }
-                }
                 .clipShape(card)
-                .overlay { card.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
-                .overlay(alignment: .topLeading) {
-                    if frame.isPinned {
-                        Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(palette.onControl.color)
-                            .frame(width: 18, height: 18).background(palette.control.color, in: .circle).padding(5)
-                            .accessibilityLabel("Pinned")
-                    }
-                }
+                .overlay { card.strokeBorder(hovered ? palette.ink3.color.opacity(0.5) : palette.border.color, lineWidth: Metric.hairline) }
+                // The pin stays in the corner; the tools come in beside it on hover.
                 .overlay(alignment: .topTrailing) {
-                    if hovered {
-                        HStack(spacing: 3) {
+                    HStack(spacing: 3) {
+                        if hovered {
                             if !frame.isPinned { tool("pin", "Keep this frame") { onboard.pin(frame.id) } }
                             if onboard.canMask, !frame.isMasked { tool("eye.slash", "Mask this frame") { onboard.mask(frame.id) } }
                             tool("xmark", "Remove this frame") { onboard.remove(frame.id) }
                         }
-                        .padding(5)
+                        if frame.isPinned { badge("pin.fill").accessibilityLabel("Pinned") }
                     }
+                    .padding(5)
                 }
             Text(frame.app).font(.quiet).foregroundStyle(palette.ink3.color).lineLimit(1)
         }
@@ -504,7 +610,9 @@ private struct EvidenceThumbnail: View {
     }
 
     @ViewBuilder private func picture(_ palette: AppPalette) -> some View {
-        if let image = model.onboard.thumbnails[frame.id] {
+        if frame.isMasked {
+            MaskedPicture()
+        } else if let image = model.onboard.thumbnails[frame.id] {
             Image(nsImage: image).resizable().scaledToFill()
         } else if model.isSynthetic, let drawn = SyntheticOnboardData.pictures[frame.id] {
             MiniWindow(picture: drawn, title: frame.windowTitle)
@@ -514,17 +622,51 @@ private struct EvidenceThumbnail: View {
     }
 
     private func tool(_ symbol: String, _ name: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { badge(symbol) }
+            .buttonStyle(.plain)
+            .help(name)
+            .accessibilityLabel(name)
+    }
+
+    private func badge(_ symbol: String) -> some View {
         let palette = AppPalette.of(scheme)
-        return Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(palette.ink.color)
-                .frame(width: 20, height: 20)
-                .background(palette.elevated.color.opacity(0.92), in: .circle)
-                .overlay { Circle().strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+        return Image(systemName: symbol)
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(palette.ink.color)
+            .frame(width: 20, height: 20)
+            .background(palette.elevated.color.opacity(0.92), in: .circle)
+            .overlay { Circle().strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+    }
+}
+
+/// A masked keyframe draws none of its pixels: a quiet card with bars where the words were.
+private struct MaskedPicture: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        let bar = palette.ink3.color.opacity(scheme == .dark ? 0.16 : 0.14)
+        ZStack {
+            palette.panel.color
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach([56, 92, 72] as [CGFloat], id: \.self) { width in
+                    Capsule().fill(bar).frame(width: width, height: 5)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            HStack(spacing: 4) {
+                Image(systemName: "eye.slash").imageScale(.small)
+                Text("Masked")
+            }
+            .font(.quiet.weight(.medium))
+            .foregroundStyle(palette.ink2.color)
+            .padding(.horizontal, 8)
+            .frame(height: 20)
+            .background(palette.elevated.color, in: .capsule)
+            .overlay { Capsule().strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+            .padding(8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         }
-        .buttonStyle(.plain)
-        .help(name)
-        .accessibilityLabel(name)
     }
 }

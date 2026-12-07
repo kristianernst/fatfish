@@ -51,9 +51,9 @@ struct TimelineWindowView: View {
             ToolbarItem(placement: .navigation) { AttentionLabel(sentence: sentence) }
         }
         ToolbarItem(placement: .primaryAction) {
-            // With a task open, the same button goes back to the timeline and returns.
+            // With a task open, the same button, filled, goes back to the timeline and returns.
             if model.isShowingOnboard, model.onboard.isOpen {
-                Button("Timeline", systemImage: "list.bullet") { model.isShowingOnboard = false }.help("Back to the timeline")
+                Button("Timeline", systemImage: "text.bubble.fill") { model.isShowingOnboard = false }.help("Back to the timeline")
             } else {
                 Button("Explain a task", systemImage: "text.bubble") { Task { await model.explainTask() } }.help("Explain a task (⌃⌥⌘O)")
             }

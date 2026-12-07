@@ -109,7 +109,7 @@ struct ToolbarStandIn: View {
             .padding(.horizontal, 10)
             .frame(width: 220, height: Metric.controlHeight)
             .glassSurface()
-            ForEach([model.isShowingOnboard ? "list.bullet" : "text.bubble", "square.and.pencil", "gearshape"], id: \.self) { symbol in
+            ForEach([model.isShowingOnboard ? "text.bubble.fill" : "text.bubble", "square.and.pencil", "gearshape"], id: \.self) { symbol in
                 Image(systemName: symbol)
                     .font(.control)
                     .foregroundStyle(palette.ink.color)

@@ -81,6 +81,8 @@ struct PillButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var isEnabled
     var kind = Kind.quiet
+    /// 24 pt instead of 28, in 12 pt type: for a pill beside prose or inside a card.
+    var compact = false
 
     func makeBody(configuration: Configuration) -> some View {
         let palette = AppPalette.of(scheme)
@@ -90,10 +92,10 @@ struct PillButtonStyle: ButtonStyle {
         case .danger: (.white, palette.danger.color)
         }
         configuration.label
-            .font(.controlStrong)
+            .font(compact ? .compactControl : .controlStrong)
             .foregroundStyle(ink)
-            .padding(.horizontal, 14)
-            .frame(height: Metric.controlHeight)
+            .padding(.horizontal, compact ? 10 : 14)
+            .frame(height: compact ? Metric.compactControlHeight : Metric.controlHeight)
             .background(fill, in: .rect(cornerRadius: Metric.pillRadius))
             .overlay {
                 if kind == .quiet {
