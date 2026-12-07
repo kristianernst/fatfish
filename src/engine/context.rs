@@ -1,4 +1,4 @@
-//! `fatfish context` packing, BRA-185 v1.2 + H5 submodular knapsack:
+//! `fatfish context` packing + submodular knapsack:
 //! one header line, then `- [<feeder> <ref>] <snippet>` bullets packed to
 //! `budget` x 4 bytes, then the trailer.
 //!
@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::policy::ids::Feeder;
+use crate::ids::Feeder;
 
 /// RRF score prior applied to committed `onboard:<slug>` Task Briefs during `fatfish context`.
 pub const ONBOARD_BRIEF_RRF_PRIOR: f64 = 0.04;
@@ -196,7 +196,7 @@ fn needs_submodular(unique: &[(&Item<'_>, String)]) -> bool {
     false
 }
 
-/// Strict rank-order prefix packing (BRA-185 v1.2) when all candidates are already distinct.
+/// Strict rank-order prefix packing when all candidates are already distinct.
 fn pack_ranked_prefix(
     what: &str,
     unique: &[(&Item<'_>, String)],

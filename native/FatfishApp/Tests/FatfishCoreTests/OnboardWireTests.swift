@@ -9,7 +9,7 @@ private func text(_ message: OnboardWireMessage) -> String? {
 
 private let png = SyntheticOnboardData.pixel
 
-/// Each line is what FAT-31's src/onboard/record.rs WireMessage reads: its tag, its field names.
+/// Each line matches `src/onboard/record.rs` `WireMessage`: its tag and its field names.
 @Suite struct OnboardWireMessageTests {
     @Test func aFrameCarriesItsPixelsAsBase64AndLeavesDefaultsOff() {
         #expect(text(.frame(.init(tsMs: 1000, png: png))) == #"{"png_b64":"\#(png.base64EncodedString())","trigger":"visual","ts_ms":1000,"type":"frame"}"# + "\n")
@@ -48,8 +48,6 @@ private let png = SyntheticOnboardData.pixel
         #expect(text(.event(click)) == #"{"app":"Terminal","kind":"click","ts_ms":2200,"type":"event","x":10,"y":10}"# + "\n")
         #expect(text(.transcriptWord(startMs: 5100, endMs: 5300, word: "hello", confidence: 0.5, pass: 2))
             == #"{"confidence":0.5,"end_ms":5300,"pass":2,"start_ms":5100,"type":"transcript_word","word":"hello"}"# + "\n")
-        #expect(text(.audioChunk(startMs: 0, endMs: 100, sampleRate: 16_000, pcm: Data([1, 2, 3])))
-            == #"{"end_ms":100,"pcm_b64":"AQID","sample_rate":16000,"start_ms":0,"type":"audio_chunk"}"# + "\n")
         #expect(text(.taint(tsMs: 2500, windowMs: OnboardWireMessage.taintWindowMs, reason: .secureField))
             == #"{"reason":"secure_field","ts_ms":2500,"type":"taint","window_ms":2500}"# + "\n")
         #expect(text(.pin(tsMs: 4000, frameSeq: nil)) == #"{"ts_ms":4000,"type":"pin"}"# + "\n")
@@ -65,7 +63,7 @@ private let png = SyntheticOnboardData.pixel
             == ["secure_field", "excluded_app", "private_window", "user_removed"])
     }
 
-    /// The lines FAT-31's own recorder test feeds it (src/onboard/tests.rs) read the same here.
+    /// The lines the recorder's own test feeds it (src/onboard/tests.rs) read the same here.
     @Test func theRecordersOwnTestLinesAreRead() throws {
         let b64 = png.base64EncodedString()
         func read(_ json: String) -> OnboardWireMessage? { OnboardWireMessage(line: Data(json.utf8)) }
@@ -137,7 +135,7 @@ private let png = SyntheticOnboardData.pixel
 
     @Test func start() throws {
         let reply = try decode(OnboardStart.self, #"""
-            {"v":1,"ok":true,"session_uuid":"5d02c11e-0000-4000-8000-000000000033","slug":"main-5d02c1","mode":"walkthrough","status":"waiting_for_person","initial_guess":{"repo":"fatfish","branch":"main","dirty_files":["M src/lib.rs"],"recent_commits":["8e701a4 FAT-1"],"recent_context_2h":["- [note n1] hello"],"guess":"Repo: fatfish, branch: main, dirty files: 1, recent commits: 1"}}
+            {"v":1,"ok":true,"session_uuid":"5d02c11e-0000-4000-8000-000000000033","slug":"main-5d02c1","mode":"walkthrough","status":"waiting_for_person","initial_guess":{"repo":"fatfish","branch":"main","dirty_files":["M src/lib.rs"],"recent_commits":["8e701a4 Initial commit"],"recent_context_2h":["- [note n1] hello"],"guess":"Repo: fatfish, branch: main, dirty files: 1, recent commits: 1"}}
             """#)
         #expect(reply.slug == "main-5d02c1")
         #expect(reply.status == "waiting_for_person")
@@ -159,8 +157,6 @@ private let png = SyntheticOnboardData.pixel
 
     @Test func theOneLineReplies() throws {
         #expect(try decode(OnboardSay.self, #"{"v":1,"ok":true,"seq":4,"role":"human"}"#).seq == 4)
-        #expect(try decode(OnboardTurn.self, #"{"v":1,"ok":true,"response":{"ok":true,"seq":6,"code":null}}"#).response.seq == 6)
-        #expect(try decode(OnboardStop.self, #"{"v":1,"ok":true,"slug":"s","status":"stopped","scenes":3,"deictic_peaks":2}"#).deicticPeaks == 2)
         #expect(try decode(OnboardBriefSaved.self, #"{"v":1,"ok":true,"slug":"s","anchors":["repo:fatfish"],"bytes":120}"#).anchors == ["repo:fatfish"])
         let status = try decode(OnboardSessionStatus.self, #"""
             {"v":1,"ok":true,"active":true,"paused":false,"expired":false,"session_id":"abc","duration_secs":1800,"remaining_secs":1740,"allow_apps":["Design"],"auto_paused_reason":null}
@@ -171,10 +167,6 @@ private let png = SyntheticOnboardData.pixel
             """#).receipt
         #expect(receipt.framesCommitted == 12 && receipt.hotShredded)
         #expect(try decode(OnboardDiscard.self, #"{"v":1,"ok":true,"slug":"s","shred":{"session_uuid":"u","elapsed_ms":3.5,"files_removed":2}}"#).shred.filesRemoved == 2)
-        let shown = try decode(OnboardShow.self, #"""
-            {"v":1,"ok":true,"session":{"session_id":"u","slug":"s","status":"committed","mode":"walkthrough","brief_item_id":"i","committed_at":"2026-12-07T14:31:00Z","brief_markdown":"## Goal\nShip it.","anchors":["repo:fatfish"],"links":[],"exported_images":[]}}
-            """#).session
-        #expect(shown.briefMarkdown == "## Goal\nShip it.")
         let stats = try OnboardRecordStats.read(Data(#"""
             {"v":1,"ok":true,"slug":"s","stats":{"lines_read":9,"malformed_lines":0,"frames_accepted":3,"frames_dropped_visual":1,"events_accepted":1,"words_accepted":0,"audio_chunks_accepted":0,"keystroke_rejects":1,"secret_drops":2,"taint_events":1,"paused_drops":0,"stopped":true}}
             """#.utf8))

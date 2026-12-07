@@ -54,7 +54,7 @@ pub fn load(dir: &Path) -> Result<Gemma, String> {
 }
 
 /// Refuses before the library is opened unless `ORT_DISABLE_TELEMETRY=1`
-/// is already in the environment (FAT-5). `with_telemetry(false)` stays: it
+/// is already in the environment. `with_telemetry(false)` stays: it
 /// is ONNX Runtime's API switch (`DisableTelemetryEvents`), but on 1.31 it
 /// does not stop the runtime's own telemetry, which reads the variable.
 pub(super) fn init_runtime(lib: &Path) -> Result<(), String> {

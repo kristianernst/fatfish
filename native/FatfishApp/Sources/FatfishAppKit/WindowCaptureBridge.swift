@@ -45,7 +45,7 @@ public enum WindowCaptureBridge {
         let front = NSWorkspace.shared.frontmostApplication.flatMap { $0.processIdentifier == getpid() ? nil : $0 }
         let app = AppIdentity(name: front?.localizedName ?? "fatfish", bundleID: front?.bundleIdentifier)
         func preview(_ title: String, _ outcome: CaptureOutcome) -> AppshotPreview {
-            AppshotPreview(id: UUID().uuidString, app: app, windowTitle: title, capturedAt: now, outcome: outcome, allowMask: false)
+            AppshotPreview(id: UUID().uuidString, app: app, windowTitle: title, capturedAt: now, outcome: outcome)
         }
         // Layer-1 bundle denylist: never touch AXUIElement or mutate AXManualAccessibility on excluded apps.
         if front != nil, WindowExclusion.isExcludedApp(bundleID: app.bundleID, appName: app.name) {
@@ -95,17 +95,17 @@ public enum WindowCaptureBridge {
         AXUIElementSetMessagingTimeout(application, 1)
         // Chromium and Electron build their web accessibility tree only when a client asks.
         AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, true as CFTypeRef)
-        let focused = element(attribute(application, kAXFocusedUIElementAttribute))
+        let focused = AXHelper.element(AXHelper.attribute(application, kAXFocusedUIElementAttribute))
         // A password is being typed: nothing of this window is read.
-        if let focused, isSecure(role: attribute(focused, kAXRoleAttribute), subrole: attribute(focused, kAXSubroleAttribute)) {
+        if let focused, AXHelper.isSecure(focused) {
             throw .secureFieldFocused
         }
-        guard let window = element(attribute(application, kAXFocusedWindowAttribute))
-            ?? element(attribute(application, kAXMainWindowAttribute))
+        guard let window = AXHelper.element(AXHelper.attribute(application, kAXFocusedWindowAttribute))
+            ?? AXHelper.element(AXHelper.attribute(application, kAXMainWindowAttribute))
         else { throw .noWindow }
 
         // Check window title for private/incognito browsing or OS auth prompts BEFORE walking children.
-        let windowTitle = sanitizeText(attribute(window, kAXTitleAttribute) as? String ?? "")
+        let windowTitle = sanitizeText(AXHelper.attribute(window, kAXTitleAttribute) as? String ?? "")
         if let reason = WindowExclusion.checkWindowTitle(windowTitle, bundleID: app.bundleID) {
             switch reason {
             case .privateWindow: throw .privateWindow
@@ -132,7 +132,7 @@ public enum WindowCaptureBridge {
             if let values, values.count == 7 {
                 let role = (values[0] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
                 let subrole = (values[1] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
-                if isSecure(role: values[0], subrole: values[1]) {
+                if AXHelper.isSecure(role: values[0], subrole: values[1]) {
                     // Fail closed on secure nodes: skip title, description, value, url, and all children.
                     nodes.append(CapturedNode(
                         depth: depth, role: role, subrole: subrole,
@@ -143,7 +143,7 @@ public enum WindowCaptureBridge {
                 }
                 let title = (values[2] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
                 let desc = (values[3] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
-                let value: String? = (attribute(node, kAXValueAttribute) as? String).flatMap { rawValue in
+                let value: String? = (AXHelper.attribute(node, kAXValueAttribute) as? String).flatMap { rawValue in
                     rawValue.isEmpty ? nil : sanitizeText(String(rawValue.suffix(maxValueCharacters)))
                 }
                 let url = (values[4] as? URL).map { sanitizeText($0.absoluteString) }
@@ -160,7 +160,7 @@ public enum WindowCaptureBridge {
                     title: title, description: desc, value: value, url: url,
                     selected: selected, focused: isFocused ? true : nil
                 ))
-                stack += (values[6] as? [AnyObject] ?? []).compactMap(element).reversed().map { ($0, depth + 1) }
+                stack += (values[6] as? [AnyObject] ?? []).compactMap(AXHelper.element).reversed().map { ($0, depth + 1) }
             } else {
                 nodes.append(CapturedNode(
                     depth: depth, role: nil, subrole: nil,
@@ -184,20 +184,5 @@ public enum WindowCaptureBridge {
 
     private static func sanitizeText(_ text: String) -> String {
         String(decoding: text.utf8, as: UTF8.self)
-    }
-
-    private static func isSecure(role: AnyObject?, subrole: AnyObject?) -> Bool {
-        subrole as? String == kAXSecureTextFieldSubrole || role as? String == "AXSecureTextField"
-    }
-
-    private static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
-        var value: AnyObject?
-        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
-    }
-
-    /// A Core Foundation type passes any Swift cast, so the type is checked by its id.
-    private static func element(_ object: AnyObject?) -> AXUIElement? {
-        guard let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
-        return unsafeDowncast(object, to: AXUIElement.self)
     }
 }

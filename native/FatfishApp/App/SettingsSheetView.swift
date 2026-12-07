@@ -37,50 +37,13 @@ struct SettingsSheetView: View {
         .frame(width: Metric.sheet.width, height: Metric.sheet.height, alignment: .top)
         .background(palette.canvas.color)
         .onDisappear(perform: model.cancelForget)
-        .task {
-            // While Settings stays open beside System Settings, watch for permissions flipping on
-            // as soon as fatfish.app is dropped into the Privacy list.
-            guard !isSnapshot, !model.isSynthetic else { return }
-            while !Task.isCancelled {
-                model.refreshPermissionsOnly()
-                if model.permissions.allAllowed {
-                    try? await Task.sleep(for: .seconds(5))
-                } else {
-                    try? await Task.sleep(for: .seconds(1))
-                }
-            }
-        }
+        .pollPermissions()
     }
 
     @ViewBuilder private var sections: some View {
         VStack(alignment: .leading, spacing: 0) {
-            section("Sources") {
-                ForEach(Feeder.allCases, id: \.self) { feeder in
-                    if feeder != Feeder.allCases.first { RowDivider() }
-                    SourceRow(source: model.source(feeder))
-                    if feeder == .window {
-                        RowDivider(indent: subIndent)
-                        WindowPicturesRow(source: model.source(.window))
-                    }
-                }
-            }
-            section("Permissions") {
-                PermissionRow(
-                    name: "Accessibility", detail: "Reads the front window's text when you capture it",
-                    allowed: model.permissions.accessibility, permission: .accessibility)
-                RowDivider()
-                PermissionRow(
-                    name: "Screen Recording", detail: "Window pictures and /onboard screen sharing",
-                    allowed: model.permissions.screenRecording, permission: .screenRecording)
-                RowDivider()
-                PermissionRow(
-                    name: "Microphone", detail: "Turns what you say in /onboard into words, on this Mac",
-                    allowed: model.permissions.microphone, permission: .microphone)
-                if !model.permissions.allCaptureAllowed {
-                    RowDivider()
-                    PermissionDropHintRow()
-                }
-            }
+            section("Sources") { SourcesGroup() }
+            section("Permissions") { PermissionsGroup() }
             section("Forget") { ForgetRow() }
         }
     }
@@ -88,19 +51,93 @@ struct SettingsSheetView: View {
     /// A titled group of rows, inset on the surface with a hairline edge.
     private func section(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
         let palette = AppPalette.of(scheme)
-        let group = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
         return VStack(alignment: .leading, spacing: 7) {
             Text(title)
                 .font(.dayHeader)
                 .foregroundStyle(palette.ink3.color)
                 .padding(.leading, 14)
                 .accessibilityAddTraits(.isHeader)
-            VStack(alignment: .leading, spacing: 0) { rows() }
-                .padding(.horizontal, 14)
-                .background(palette.surface.color, in: group)
-                .overlay { group.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
+            GroupedCard(rows: rows)
         }
         .padding(.top, 16)
+    }
+}
+
+/// A grouped list card inset on the surface with a hairline border.
+struct GroupedCard<Rows: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    @ViewBuilder let rows: Rows
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        let group = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) { rows }
+            .padding(.horizontal, 14)
+            .background(palette.surface.color, in: group)
+            .overlay { group.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
+    }
+}
+
+/// Every capture source row, including the nested Window pictures toggle.
+struct SourcesGroup: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        ForEach(Feeder.allCases, id: \.self) { feeder in
+            if feeder != Feeder.allCases.first { RowDivider() }
+            SourceRow(source: model.source(feeder))
+            if feeder == .window {
+                RowDivider(indent: subIndent)
+                WindowPicturesRow(source: model.source(.window))
+            }
+        }
+    }
+}
+
+/// All three macOS permission rows plus the drag-and-drop / reset hint when needed.
+struct PermissionsGroup: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        PermissionRow(
+            name: "Accessibility", detail: "Reads the front window's text when you capture it",
+            allowed: model.permissions.accessibility, permission: .accessibility)
+        RowDivider()
+        PermissionRow(
+            name: "Screen Recording", detail: "Window pictures and /onboard screen sharing",
+            allowed: model.permissions.screenRecording, permission: .screenRecording)
+        RowDivider()
+        PermissionRow(
+            name: "Microphone", detail: "Turns what you say in /onboard into words, on this Mac",
+            allowed: model.permissions.microphone, permission: .microphone)
+        if !model.permissions.allCaptureAllowed {
+            RowDivider()
+            PermissionDropHintRow()
+        }
+    }
+}
+
+private struct PermissionPollingModifier: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.isSnapshot) private var isSnapshot
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content.task(id: active) {
+            // While visible beside System Settings, poll read-only so dropping fatfish.app into
+            // a Privacy list flips its row to Allowed in real time.
+            guard active, !isSnapshot, !model.isSynthetic else { return }
+            while !Task.isCancelled {
+                model.refreshPermissionsOnly()
+                try? await Task.sleep(for: .seconds(model.permissions.allAllowed ? 5 : 1))
+            }
+        }
+    }
+}
+
+extension View {
+    func pollPermissions(active: Bool = true) -> some View {
+        modifier(PermissionPollingModifier(active: active))
     }
 }
 
@@ -336,17 +373,12 @@ private struct ForgetRow: View {
         switch (preview.items, preview.gaps) {
         case (0, let g) where g > 0: gapCount(g)
         case (let n, let g) where n > 0 && g > 0: "\(count(n)) and \(gapCount(g))"
-        case (0, 0) where preview.preUpgradeCopy: "the pre-upgrade copy"
         default: count(preview.items)
         }
     }
 
     private func detail(_ preview: ForgetPreview, ending: String) -> String {
-        var parts = span(preview)
-        if preview.preUpgradeCopy && (preview.items > 0 || preview.gaps > 0) {
-            parts += "Includes the pre-upgrade copy. "
-        }
-        return parts + ending
+        span(preview) + ending
     }
 
     private func span(_ preview: ForgetPreview) -> String {

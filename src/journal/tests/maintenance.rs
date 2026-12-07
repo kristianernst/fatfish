@@ -26,17 +26,15 @@ fn reopen_retries_committed_cleanup_without_new_expiry() {
     drop(journal);
 
     // A still-pinned reader keeps cleanup pending without hiding the control surface.
-    let mut journal = fixture.reopen();
+    let journal = fixture.reopen();
     assert!(journal.inspect(&workspace()).unwrap().cleanup_pending);
     assert_eq!(count(&journal, "observations"), 0);
-    journal.persist_pause(PolicyEpoch::ZERO).unwrap();
     reader.execute("ROLLBACK", &[]).unwrap();
     drop(reader);
     drop(journal);
 
     // Logical deletion is already complete, so the persisted marker must trigger retry.
     let journal = fixture.reopen();
-    assert!(journal.is_paused());
     assert!(!journal.inspect(&workspace()).unwrap().cleanup_pending);
     assert!(journal.search(&workspace(), CANARY, 10).unwrap().is_empty());
     assert!(
@@ -176,11 +174,10 @@ fn sqlite_full_rolls_back_and_leaves_control_and_deletion_available() {
     assert_eq!(count(&j, "observations"), 1);
     assert_eq!(count(&j, "payloads"), 1);
     assert_eq!(j.in_flight_bytes(), 0);
-    j.persist_pause(PolicyEpoch::ZERO).unwrap();
     assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
 }
 #[test]
-fn startup_expiry_failure_keeps_paused_recovery_and_forget_available() {
+fn startup_expiry_failure_keeps_recovery_and_forget_available() {
     let f = Fixture::new();
     let mut j = f.create();
     let s = submitted(&j, CANARY, "personal", DATE, false);
@@ -198,7 +195,6 @@ fn startup_expiry_failure_keeps_paused_recovery_and_forget_available() {
     drop(j);
 
     let mut j = f.reopen();
-    assert!(j.is_paused());
     assert_eq!(j.write_failed_count(), 1);
     assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
     assert_eq!(count(&j, "payloads"), 1);
@@ -207,18 +203,15 @@ fn startup_expiry_failure_keeps_paused_recovery_and_forget_available() {
     let s = submitted(&j, CANARY, "personal", DATE, false);
     assert_eq!(
         j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::Paused))
+        Acceptance::Terminal(Outcome::WriteFailed)
     );
-    assert_eq!(j.persist_resume(), Err(GapReason::StorageBlocked));
-    assert!(j.is_paused());
-    j.persist_pause(PolicyEpoch::ZERO).unwrap();
+    assert!(j.expire(&j.now()).is_err());
 
     j.db.execute("DROP TRIGGER expiry_fault", &[]).unwrap();
     assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
     assert_eq!(count(&j, "payloads"), 0);
     assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
-    j.persist_resume().unwrap();
-    assert!(!j.is_paused());
+    j.expire(&j.now()).unwrap();
     assert!(!j.inspect(&workspace()).unwrap().cleanup_pending);
     let s = submitted(&j, CANARY, "personal", DATE, false);
     assert_eq!(commit(&mut j, s).1, 2);

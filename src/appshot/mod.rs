@@ -592,8 +592,8 @@ fn json_value_contains_secret(val: &serde_json::Value) -> bool {
     }
 }
 
-fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, u32), Reject> {
-    if bytes.len() > MAX_PNG_BYTES {
+pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, u32), Reject> {
+    if bytes.is_empty() || bytes.len() > MAX_PNG_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(Reject::from("invalid_image"));
     }
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -607,7 +607,9 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, u32), Rejec
         .read_info()
         .map_err(|_| Reject::from("invalid_image"))?;
     let info = reader.info();
-    if info.animation_control.is_some()
+    if info.width == 0
+        || info.height == 0
+        || info.animation_control.is_some()
         || u64::from(info.width) * u64::from(info.height) > MAX_ORIGINAL_PIXELS
     {
         return Err(Reject::from("invalid_image"));
@@ -626,28 +628,47 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, u32), Rejec
         return Err(Reject::from("invalid_image"));
     }
     let (w, h) = (frame.width, frame.height);
+    let pixel_count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| Reject::from("invalid_image"))?;
+    let expected_rgba = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| Reject::from("invalid_image"))?;
+    let pixels = &buf[..frame.buffer_size()];
     let rgba = match frame.color_type {
         png::ColorType::Rgba => {
-            buf.truncate((w as usize) * (h as usize) * 4);
+            if pixels.len() != expected_rgba {
+                return Err(Reject::from("invalid_image"));
+            }
+            buf.truncate(expected_rgba);
             buf
         }
         png::ColorType::Rgb => {
-            let mut out = Zeroizing::new(Vec::with_capacity((w as usize) * (h as usize) * 4));
-            for px in buf[..frame.buffer_size()].chunks_exact(3) {
+            if pixels.len() != pixel_count.checked_mul(3).ok_or("invalid_image")? {
+                return Err(Reject::from("invalid_image"));
+            }
+            let mut out = Zeroizing::new(Vec::with_capacity(expected_rgba));
+            for px in pixels.chunks_exact(3) {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out
         }
         png::ColorType::Grayscale => {
-            let mut out = Zeroizing::new(Vec::with_capacity((w as usize) * (h as usize) * 4));
-            for &g in &buf[..frame.buffer_size()] {
+            if pixels.len() != pixel_count {
+                return Err(Reject::from("invalid_image"));
+            }
+            let mut out = Zeroizing::new(Vec::with_capacity(expected_rgba));
+            for &g in pixels {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Zeroizing::new(Vec::with_capacity((w as usize) * (h as usize) * 4));
-            for px in buf[..frame.buffer_size()].chunks_exact(2) {
+            if pixels.len() != pixel_count.checked_mul(2).ok_or("invalid_image")? {
+                return Err(Reject::from("invalid_image"));
+            }
+            let mut out = Zeroizing::new(Vec::with_capacity(expected_rgba));
+            for px in pixels.chunks_exact(2) {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             out
@@ -687,37 +708,46 @@ fn is_stripped_png(bytes: &[u8]) -> bool {
 
 /// Minimal zero-dep RFC 4648 base64 decoder (ignores ASCII whitespace).
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks_exact(4) {
-        let val = |b: u8| -> Option<u8> {
-            match b {
-                b'A'..=b'Z' => Some(b - b'A'),
-                b'a'..=b'z' => Some(b - b'a' + 26),
-                b'0'..=b'9' => Some(b - b'0' + 52),
-                b'+' => Some(62),
-                b'/' => Some(63),
-                _ => None,
-            }
-        };
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        } else if chunk[3] != b'=' {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = [0u8; 4];
+    let mut len = 0usize;
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if pad > 0 && b != b'=' {
             return None;
         }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                0
+            }
+            _ => return None,
+        };
+        buf[len] = val;
+        len += 1;
+        if len == 4 {
+            if pad > 2 {
+                return None;
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if pad < 2 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+            }
+            if pad < 1 {
+                out.push((buf[2] << 6) | buf[3]);
+            }
+            len = 0;
+        }
     }
-    Some(out)
+    (len == 0).then_some(out)
 }
 
 /// Minimal zero-dep RFC 4648 base64 encoder (used by tests and CLI fixtures).

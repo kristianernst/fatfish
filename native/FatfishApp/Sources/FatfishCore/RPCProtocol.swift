@@ -1,9 +1,8 @@
 import Foundation
 
 // The wire: what `fatfish` reads and prints. A request is one line for `fatfish rpc`
-// (src/bin/fatfish/rpc.rs), or the arguments of one `fatfish <command> --json` run for a fatfish
-// that has no `rpc`. Both answer with the same JSON, so one set of types decodes both. Result codes
-// and feeder names are compared as strings in this file and nowhere else.
+// (src/bin/fatfish/rpc.rs), or one `fatfish <command> --json` run for commands `rpc` doesn't carry.
+// Result codes and feeder names are compared as strings in this file and nowhere else.
 
 /// What a `recent` or a `search` asks for. The limits are the most the CLI gives.
 public struct RPCQuery: Hashable, Sendable {
@@ -16,10 +15,6 @@ public struct RPCQuery: Hashable, Sendable {
         self.feeders = feeders
         self.limit = limit
         self.snippetBytes = snippetBytes
-    }
-
-    fileprivate var arguments: [String] {
-        ["--limit", "\(limit)", "--snippet-bytes", "\(snippetBytes)"] + feeders.flatMap { ["--feeder", $0.rawValue] }
     }
 }
 
@@ -89,53 +84,10 @@ public enum RPCRequest: Hashable, Sendable {
         encoded.append(0x0A)
         return encoded
     }
-
-    /// The same request as one run of a fatfish without `rpc`. Notes travel over anonymous-pipe
-    /// `stdin` rather than `argv` so plaintext notes and pasted secrets never appear in `ps` / `KERN_PROCARGS2`.
-    public var arguments: [String] {
-        switch self {
-        case .status: ["status", "--json"]
-        case .recent(let query): ["recent", "--json"] + query.arguments
-        case .search(let terms, let query): ["search", "--json"] + query.arguments + Self.words(terms)
-        case .show(let id): ["show", "--json", "--id", id]
-        case .note: ["ingest", "--json"]
-        case .capture: ["capture", "--json"]
-        }
-    }
-
-    public var stdin: Data? {
-        switch self {
-        case .capture(let window):
-            return window
-        case .note(let text):
-            struct NoteLine: Encodable {
-                let v: Int
-                let feeder: String
-                let text: String
-            }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            var encoded = (try? encoder.encode(NoteLine(v: 1, feeder: "note", text: String(decoding: text.utf8, as: UTF8.self))))
-                ?? Data(#"{"feeder":"note","text":"","v":1}"#.utf8)
-            encoded.append(0x0A)
-            return encoded
-        default:
-            return nil
-        }
-    }
-
-    /// `recent` and `search` print one JSON line per item when run once.
-    var printsItems: Bool {
-        switch self {
-        case .recent, .search: true
-        default: false
-        }
-    }
 }
 
 public enum RPCCodec {
-    /// The request a `fatfish rpc` reply line answers. Nil for a line that names none, which is
-    /// also what a fatfish without `rpc` prints before it exits 64.
+    /// The request a `fatfish rpc` reply line answers, or nil if none is named.
     /// Scans top-level JSON object keys without parsing the entire reply tree, avoiding a double
     /// full-JSON decode on every RPC call.
     public static func replyID(_ line: Data) -> Int? {
@@ -255,16 +207,16 @@ public enum RPCCodec {
         throw FatfishError(code: code, retryable: reply.retryable ?? false)
     }
 
-    /// The result one `fatfish <arguments>` run printed: a JSON line, or with `itemLines` one line
-    /// per item. A refusal is the line `{"v":1,"ok":false,"code":"…","retryable":false}`. A search
-    /// that found nothing prints nothing.
-    public static func result<R: Decodable>(_ type: R.Type, stdout: Data, itemLines: Bool = false) throws(FatfishError) -> R {
-        let lines = stdout.split(separator: 0x0A).filter { !$0.allSatisfy { $0 == 0x20 || $0 == 0x0D } }
-        if let first = lines.first, let refusal = try? decoder().decode(Refusal.self, from: first), !refusal.ok {
+    /// The result one `fatfish <arguments>` run printed: a single JSON object line.
+    /// A refusal is the line `{"v":1,"ok":false,"code":"…","retryable":false}`.
+    public static func result<R: Decodable>(_ type: R.Type, stdout: Data) throws(FatfishError) -> R {
+        guard let first = stdout.split(separator: 0x0A).first(where: { !$0.allSatisfy { $0 == 0x20 || $0 == 0x0D } }) else {
+            throw .unreadable
+        }
+        if let refusal = try? decoder().decode(Refusal.self, from: first), !refusal.ok {
             throw FatfishError(code: refusal.code, retryable: refusal.retryable ?? false)
         }
-        let json = itemLines ? Data("[".utf8) + lines.joined(separator: Data(",".utf8)) + Data("]".utf8) : lines.first.map { Data($0) }
-        guard let json, let result = try? decoder().decode(R.self, from: json) else { throw .unreadable }
+        guard let result = try? decoder().decode(R.self, from: first) else { throw .unreadable }
         return result
     }
 
@@ -315,8 +267,8 @@ enum Timestamp {
     }
 }
 
-/// One stored item in `recent`, `search` and `recent --moments`. `image` is there, and true, only
-/// for a window stored with its picture (FAT-29).
+/// One stored item in `recent`, `search` and `recent --moments`. `image` is present and true
+/// only for a window stored with its picture.
 struct Hit: Decodable, Hashable, Sendable {
     var id: String
     var feeder: String
@@ -347,9 +299,9 @@ extension Moment {
     /// Quiet for longer than this starts a new moment.
     public static let quietGap: TimeInterval = 20 * 60
 
-    /// Moments for a fatfish that has no `recent --moments`: items that follow each other within
-    /// `quietGap` are one moment. Sessions, never clock buckets: a moment starts when its first
-    /// item was captured, whatever the clock said.
+    /// Groups items that follow each other within `quietGap` into moments (used for search results).
+    /// Sessions, never clock buckets: a moment starts when its first item was captured, whatever the
+    /// clock said.
     public static func grouped(_ items: [MomentItem]) -> [Moment] {
         var sessions: [[MomentItem]] = []
         for item in items.sorted(by: { ($0.capturedAt, $0.id) < ($1.capturedAt, $1.id) }) {
@@ -363,11 +315,11 @@ extension Moment {
     }
 }
 
-/// `fatfish recent --moments --json` (FAT-30, src/engine/moments.rs): one line,
+/// `fatfish recent --moments --json` (src/engine/moments.rs): one line,
 /// `{"schema_version":1,"moments":[{"id","day","display_time","started_at","ended_at","title","apps","item_ids","has_image"}]}`.
 /// A moment names its items by id; `recent` with the same query carries them. Every field is
-/// required, so a reply in any other shape is unreadable and the client groups the items itself.
-/// The app says days and times with its own clock, so only the id, title and item ids are used.
+/// required, so a reply in any other shape is unreadable. The app says days and times with its own
+/// clock, so only the id, title, started_at, and item ids are used.
 struct MomentsReply: Decodable {
     struct Entry: Decodable {
         let id: String
@@ -436,14 +388,14 @@ struct StatusReply: Decodable {
     }
 }
 
-/// `show`: an item in full. `image_path` is there with `--image` (FAT-29).
+/// `show`: an item in full. `image_path` is present with `--image`.
 struct ShownItem: Decodable {
     let text: String
     let imagePath: String?
 }
 
 /// `note` and `capture`: `{"status":"ok","id":"…"}`, `{"status":"dup"}` or
-/// `{"status":"rejected","code":"secret_detected"}`. A one-shot run adds `v` and `line`.
+/// `{"status":"rejected","code":"secret_detected"}`.
 struct StoreReply: Decodable {
     let status: String
     let id: String?
@@ -475,7 +427,6 @@ struct InitReply: Decodable {
 struct ForgetPreviewReply: Decodable {
     let wouldForget: Int
     let wouldForgetGaps: Int?
-    let preUpgradeCopy: Bool?
     let firstAt: String?
     let lastAt: String?
 
@@ -483,7 +434,6 @@ struct ForgetPreviewReply: Decodable {
         ForgetPreview(
             items: wouldForget,
             gaps: wouldForgetGaps ?? 0,
-            preUpgradeCopy: preUpgradeCopy ?? false,
             firstAt: firstAt.flatMap(Timestamp.date),
             lastAt: lastAt.flatMap(Timestamp.date)
         )

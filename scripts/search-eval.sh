@@ -1,5 +1,5 @@
 #!/bin/sh
-# FAT-5: run the search-quality eval (report only). Exit non-zero only if the
+# Run the search-quality eval (report only). Exit non-zero only if the
 # harness itself breaks; scores never fail the build.
 # Dev example (not a product bin): cargo run --example search-eval.
 # Default mode is lexical. Hybrid is opt-in:

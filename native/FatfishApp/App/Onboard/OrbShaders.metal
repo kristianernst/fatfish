@@ -2,8 +2,8 @@
 #include <SwiftUI/SwiftUI_Metal.h>
 using namespace metal;
 
-// The orb's Metal cores, drawn with SwiftUI's .colorEffect over the orb's frame (DreamyOrb.swift).
-// Every core takes the same arguments:
+// The orb's Metal core, drawn with SwiftUI's .colorEffect over the orb's frame (DreamyOrb.swift).
+// Arguments:
 //   size        the orb's frame in points
 //   time        seconds; pinned for a still frame
 //   w           state weights (capturing, listening, writing, paused), blended while a state changes
@@ -40,44 +40,37 @@ float2x2 rotation(float a) {
     return float2x2(c, s, -s, c);
 }
 
-// What sets the three calibrations apart.
-struct Look {
-    float rim;     // points left clear around the sphere, for the glass to show
-    float soft;    // 0 crisp cloud edges, 1 haze
-    float pace;    // drift speed
-    float pastel;  // how far every colour lifts toward cloud white
-};
+}  // namespace orb
 
-// A sunlit sphere of sky with white cloud drifting through it. No weight scales time, so a state
-// change never makes the clouds jump.
-half4 sky(float2 position, float2 size, float time, float4 w, float3 D, float3 C, float3 G, float3 M, Look look) {
+// Bright sky and crisp white cloud drifting across a sunlit sphere. No weight scales time, so a
+// state change never makes the clouds jump.
+[[ stitchable ]] half4 skyCloud(float2 position, half4 color, float2 size, float time, float4 w,
+                                half4 deep, half4 core, half4 glow, half4 mist) {
+    float3 D = float3(deep.rgb), C = float3(core.rgb), G = float3(glow.rgb), M = float3(mist.rgb);
     float2 delta = position - size * 0.5;
-    float halfExtent = size.x * 0.5;
-    float distFromCenter = length(delta);
-    if (distFromCenter > halfExtent) return half4(0.0);
-    float radius = halfExtent - look.rim;
+    float radius = size.x * 0.5;
+    if (length(delta) > radius) return half4(0.0);
     float2 uv = delta / radius;  // -1...1 across the sphere, y down
     float r = length(uv);
     float z = sqrt(saturate(1.0 - r * r));  // the sphere's height under this point
-    float t = time * look.pace;
     float breath = 0.5 + 0.5 * sin(time * 1.4);
 
     // A ball, not a disc: the middle magnified, the limb crowded. The sky turns slowly; writing
     // curls the middle back and forth.
     float2 p = uv * mix(1.12, 0.88, z);
-    p = rotation(t * 0.05 + w.z * 0.7 * (1.0 - r) * sin(time * 0.8)) * p;
-    float2 q = p * 2.3 + float2(t * 0.04, -t * 0.025);
-    float2 warp = float2(fbm(q + float2(0.0, t * 0.06)), fbm(q + float2(5.2, 1.3) - t * 0.05));
+    p = orb::rotation(time * 0.05 + w.z * 0.7 * (1.0 - r) * sin(time * 0.8)) * p;
+    float2 q = p * 2.3 + float2(time * 0.04, -time * 0.025);
+    float2 warp = float2(orb::fbm(q + float2(0.0, time * 0.06)), orb::fbm(q + float2(5.2, 1.3) - time * 0.05));
     warp += w.z * 0.3 * float2(sin(time * 0.9 + q.y * 1.7), cos(time * 0.7 + q.x * 1.9));
-    float n = fbm(q + 1.6 * warp) - 0.06 * uv.y;  // more cloud toward the sunlit top
+    float n = orb::fbm(q + 1.6 * warp) - 0.06 * uv.y;  // more cloud toward the sunlit top
 
     float from = mix(0.4, 0.35, w.y);  // listening gathers more cloud
-    float cloud = smoothstep(from, from + mix(0.24, 0.32, look.soft), n);
+    float cloud = smoothstep(from, from + 0.24, n);
 
     float3 col = mix(mix(G, M, 0.3), mix(D, C, 0.35), smoothstep(-0.9, 1.0, uv.y + 0.3 * (warp.x - 0.5)));
     col = mix(col, D, 0.3 * w.z);  // writing: a deeper azure
     float3 white = mix(mix(M, C, 0.4), M, saturate(cloud * 1.3 - uv.y * 0.4));  // a blue underside, white tops
-    col = mix(col, white, cloud * mix(0.95, 0.85, look.soft));
+    col = mix(col, white, cloud * 0.95);
 
     // Lit from the upper left: haze on the lit limb, deeper azure on the far one.
     float limb = pow(1.0 - z, 2.5);
@@ -87,40 +80,13 @@ half4 sky(float2 position, float2 size, float time, float4 w, float3 D, float3 C
     col = mix(col, M, w.y * (0.1 + 0.08 * breath) * exp(-r * r * 2.0));  // listening: the middle brightens with each breath
     float2 s = (uv - float2(-0.38, -0.45)) * float2(1.0, 1.4);
     col += 0.1 * exp(-dot(s, s) * 5.0);  // a broad soft sheen
-    col = mix(col, M, look.pastel);
 
     // Paused: the same clouds in pale grey.
     float grey = dot(col, float3(0.299, 0.587, 0.114));
     col = mix(col, float3(0.78, 0.79, 0.80) * (0.7 + 0.35 * grey), w.w);
 
     float a = smoothstep(1.0, 1.0 - 1.0 / radius, r);
-    // Where a look leaves a rim, a little light on the glass's edge, brightest toward the light.
-    float frame = smoothstep(halfExtent, halfExtent - 1.0, distFromCenter);
-    float rim = (frame - a) * (0.08 + 0.42 * lit * lit);
-    return half4(half3(saturate(col) * a + M * rim), half(a + rim));
-}
-
-}  // namespace orb
-
-// 1. Bright sky and crisp white cloud, filling the sphere to its edge.
-[[ stitchable ]] half4 skyCloud(float2 position, half4 color, float2 size, float time, float4 w,
-                                half4 deep, half4 core, half4 glow, half4 mist) {
-    return orb::sky(position, size, time, w, float3(deep.rgb), float3(core.rgb), float3(glow.rgb), float3(mist.rgb),
-                    orb::Look{0.0, 0.0, 1.0, 0.0});
-}
-
-// 2. The same sky, with a hairline of the clear glass behind it left showing at the edge.
-[[ stitchable ]] half4 glassCloud(float2 position, half4 color, float2 size, float time, float4 w,
-                                  half4 deep, half4 core, half4 glow, half4 mist) {
-    return orb::sky(position, size, time, w, float3(deep.rgb), float3(core.rgb), float3(glow.rgb), float3(mist.rgb),
-                    orb::Look{max(1.5, size.x * 0.012), 0.0, 1.0, 0.0});
-}
-
-// 3. Paler and softer, drifting at half the pace.
-[[ stitchable ]] half4 softMist(float2 position, half4 color, float2 size, float time, float4 w,
-                                half4 deep, half4 core, half4 glow, half4 mist) {
-    return orb::sky(position, size, time, w, float3(deep.rgb), float3(core.rgb), float3(glow.rgb), float3(mist.rgb),
-                    orb::Look{0.0, 1.0, 0.5, 0.2});
+    return half4(half3(saturate(col) * a), half(a));
 }
 
 // The display's edge while capture runs: EdgeGlow.profile (FatfishCore), sampled by the distance in

@@ -50,7 +50,7 @@ import Testing
         #expect(brief.canCommit && !brief.hasGuesses)
     }
 
-    @Test func markdownSatisfiesFat31TaskBriefV1Contract() {
+    @Test func markdownSatisfiesTaskBriefV1Contract() {
         let md = brief.markdown(anchors: ["repo:fatfish", "branch:main", "src/PaymentForm.tsx\n", "repo:fatfish"])
         #expect(TaskBrief.validateV1(md) == nil)
         #expect(md.contains("## Goal\n"))
@@ -101,8 +101,8 @@ import Testing
 
     @Test mutating func anUnknownIdChangesNothing() {
         let before = brief
-        let changed = [brief.confirm("missing"), brief.redact("missing"), brief.edit("missing", text: "x"), brief.delete("missing"), brief.pin(7), brief.mask(7), brief.remove(7)]
-        #expect(changed == Array(repeating: false, count: 7))
+        let changed = [brief.confirm("missing"), brief.redact("missing"), brief.edit("missing", text: "x"), brief.delete("missing"), brief.pin(7), brief.remove(7)]
+        #expect(changed == Array(repeating: false, count: 6))
         #expect(brief == before)
     }
 
@@ -113,10 +113,10 @@ import Testing
         #expect(!guesses.canCommit && guesses.hasGuesses)
     }
 
-    @Test mutating func aFrameCanBePinnedAndMasked() {
-        let marked = [brief.pin(Self.frame.id), brief.mask(Self.frame.id)]
-        #expect(marked == [true, true])
-        #expect(brief.evidence[0].isPinned && brief.evidence[0].isMasked)
+    @Test mutating func aFrameCanBePinned() {
+        let pinned = brief.pin(Self.frame.id)
+        #expect(pinned)
+        #expect(brief.evidence[0].isPinned)
         #expect(brief.frame(Self.frame.id)?.provenance == "Design · Payment step")
     }
 
@@ -142,7 +142,7 @@ import Testing
         let brief = SyntheticOnboardData.brief
         #expect(Set(brief.sentences.map(\.state)) == [.confirmed, .inferred, .redacted])
         #expect(Set(brief.sentences.map(\.section)) == Set(TaskBrief.Section.allCases))
-        #expect(brief.evidence.contains(where: \.isPinned) && brief.evidence.contains(where: \.isMasked))
+        #expect(brief.evidence.contains { $0.isPinned })
         #expect(brief.sentences.compactMap(\.evidence).allSatisfy { brief.frame($0) != nil })
         #expect(!brief.markdown.contains("order summary"))
         #expect(brief.evidence.allSatisfy { SyntheticOnboardData.pictures[$0.id] != nil })

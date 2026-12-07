@@ -165,6 +165,9 @@ impl Journal {
         schema::validate_envelope(&envelope.0).map_err(|_| CommitError::Storage)?;
         let wall_start = canonical(&submission.wall_start_utc)?;
         let obs_expires = expiry(&wall_end, TEXT_RETENTION_DAYS)?;
+        let policy_epoch = json_counter(&envelope.0["authorization"]["policy_epoch"])?;
+        let source_epoch = json_counter(&envelope.0["authorization"]["source_epoch"])?;
+        let session_epoch = json_counter(&envelope.0["authorization"]["session_epoch"])?;
         let columns = compact::Columns {
             observation_id: &observation,
             workspace_id: submission.workspace.as_str(),
@@ -173,9 +176,9 @@ impl Journal {
             device_sequence: sequence,
             boot_id: submission.boot.as_str(),
             adapter_submission_id: submission.id.as_str(),
-            policy_epoch: submission.epochs.policy.get() as i64,
-            source_epoch: submission.epochs.source.get() as i64,
-            session_epoch: submission.epochs.session.get() as i64,
+            policy_epoch,
+            source_epoch,
+            session_epoch,
             wall_start_utc: &wall_start,
             wall_end_utc: &wall_end,
             monotonic_start_ns: submission.monotonic_start_ns as i64,
@@ -189,7 +192,6 @@ impl Journal {
         compact::insert(
             &self.db,
             "observations",
-            None,
             &columns,
             &serialized,
             &obs_expires,
@@ -232,10 +234,6 @@ impl Journal {
                 ],
             )?;
         }
-        self.db.execute(
-            "INSERT INTO observation_expiry VALUES(?1,?2)",
-            &[Param::Text(&observation), Param::Text(&obs_expires)],
-        )?;
         if let Some(meta) = &submission.appshot_meta {
             let pinned = i64::from(meta.pinned);
             match &meta.tiled_dhash {
@@ -260,7 +258,7 @@ impl Journal {
         self.check_fault("before_commit")?;
         // Policy mutation and this transaction run on the same actor. The
         // validator is called after the writes, while BEGIN IMMEDIATE is held.
-        live(&submission.source, submission.epochs).map_err(CommitError::Revoked)?;
+        live(&submission.source).map_err(CommitError::Revoked)?;
         Ok(Outcome::Committed {
             observation_id: observation,
             device_sequence: sequence as u64,

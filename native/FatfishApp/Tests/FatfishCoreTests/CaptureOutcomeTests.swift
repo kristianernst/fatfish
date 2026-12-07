@@ -10,7 +10,7 @@ import Testing
 
     @Test func aStoredCaptureIsSaved() throws {
         #expect(try Self.outcome(#"{"v":1,"line":1,"status":"ok","id":"5c2a"}"#) == .saved(id: "5c2a", app: "Editor", hasImage: false))
-        // FAT-29's paired appshot.
+        // Paired appshot.
         let pictured = #"{"v":1,"line":1,"status":"ok","id":"5c2a","image":true,"mime_type":"image/webp","width":1568,"height":980,"opaque_masks":1}"#
         #expect(try Self.outcome(pictured) == .saved(id: "5c2a", app: "Editor", hasImage: true))
         // Over rpc the same reply has no `v` and no `line`.
@@ -75,37 +75,13 @@ import Testing
         #expect(CaptureOutcome(error: .busy) == .failed(FatfishError.busy.sentence))
     }
 
-    @Test func onlyWhatIsStoredCanBeTakenBackAndOnlyPixelsMasked() {
-        #expect(CaptureOutcome.saved(id: "a", app: "Design", hasImage: true).actions == [.undo, .mask])
+    @Test func onlyWhatIsStoredCanBeTakenBack() {
+        #expect(CaptureOutcome.saved(id: "a", app: "Design", hasImage: true).actions == [.undo])
         #expect(CaptureOutcome.saved(id: "a", app: "Editor", hasImage: false).actions == [.undo])
         #expect(CaptureOutcome.permissionNeeded.actions == [.openSettings])
         for outcome in [CaptureOutcome.emptyWindow, .looksLikeSecret, .excludedApp(name: "Passwords"), .captureOff, .capturePaused, .notInstalled, .failed("No")] {
             #expect(outcome.actions.isEmpty)
         }
-    }
-
-    @Test func aPreviewIsMaskedOnce() {
-        var pictured = SyntheticFatfishData.hud[0]
-        #expect(pictured.actions == [.undo, .mask])
-        let masked = pictured.mask()
-        #expect(masked && pictured.isMasked)
-        #expect(pictured.actions == [.undo])
-        let again = pictured.mask()
-        #expect(!again)
-
-        var textOnly = SyntheticFatfishData.hud[1]
-        let nothingToMask = !textOnly.mask()
-        #expect(nothingToMask && !textOnly.isMasked)
-
-        // Real-mode previews default to allowMask == false so unmasked pixels are never claimed masked.
-        var realPreview = AppshotPreview(
-            id: "live-1", app: AppIdentity(name: "Design"), windowTitle: "Mockup",
-            capturedAt: SyntheticFatfishData.now, outcome: .saved(id: "i3", app: "Design", hasImage: true)
-        )
-        #expect(realPreview.actions == [.undo])
-        let realMasked = realPreview.mask()
-        #expect(!realMasked)
-        #expect(!realPreview.isMasked)
     }
 
     @Test func windowExclusionBlocksManagersAuthPromptsAndPrivateWindows() {

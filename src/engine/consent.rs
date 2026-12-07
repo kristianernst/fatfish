@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::policy::ids::Feeder;
+use crate::ids::Feeder;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Consent {

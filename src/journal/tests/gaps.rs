@@ -96,7 +96,8 @@ fn rejection_storms_coalesce_and_bound_pending_gaps() {
             Acceptance::Accepted(_)
         ));
     }
-    journal.request_revoke_at_or_below(PolicyEpoch::ZERO);
+    let outcomes = journal.revoke_pending(GapReason::Paused, |_| true);
+    journal.outcomes.extend(outcomes);
     for _ in 0..512 {
         let submission = submitted(&journal, CANARY, "personal", DATE, false);
         assert_eq!(
@@ -189,15 +190,6 @@ fn gap_pressure_and_failed_checks_do_not_block_pause_or_forget() {
         assert!(
             journal.fault.is_some(),
             "failed checks were not rate-limited"
-        );
-        journal.persist_pause(PolicyEpoch::ZERO).unwrap();
-        assert!(journal.is_paused());
-        assert_eq!(
-            journal
-                .db
-                .scalar("SELECT paused FROM control_state", &[])
-                .unwrap(),
-            Cell::Integer(1)
         );
         assert_eq!(count(&journal, "coverage_gaps"), 0);
         assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);

@@ -1,4 +1,4 @@
-//! `fatfish feed-git`, `scripts/feed-git.sh` and `scripts/fatfish-smoke.sh`
+//! `fatfish feed-git`, `scripts/feed-git.sh` and `scripts/smoke.sh`
 //! against the built `fatfish`, on synthetic git repos made in temp dirs.
 
 use std::fs;
@@ -9,23 +9,23 @@ use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fatfish_spikes::engine::{Engine, Paths};
-use fatfish_spikes::policy::clock::MonotonicClock;
+use crate::common::TempHome;
+use fatfish::clock::MonotonicClock;
+use fatfish::engine::{Engine, Paths};
 
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const DAY: u64 = 86_400;
 
-struct Dir(PathBuf);
+struct Dir(TempHome);
 
 impl Dir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("fatfish-feed-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TempHome::new(&format!("feed-{name}"));
         fs::create_dir_all(dir.join("synth-repo")).unwrap();
         fs::create_dir_all(dir.join("tmp")).unwrap();
-        Self(fs::canonicalize(dir).unwrap())
+        Self(dir)
     }
 
     fn repo(&self) -> PathBuf {
@@ -182,12 +182,6 @@ impl Dir {
     }
 }
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -274,7 +268,7 @@ fn feed_git_stores_recent_commits_once_and_serves_them() {
     assert!(fed.status.success(), "{fed:?}");
     assert_eq!(statuses(&fed), ["ok"; 3]);
 
-    // Newest commit first, each at its own commit time (BRA-238).
+    // Newest commit first, each at its own commit time.
     let recent = dir.fatfish(&["recent", "--feeder", "git", "--snippet-bytes", "2000"]);
     let stored: Vec<(String, String, String, String)> = String::from_utf8(recent.stdout)
         .unwrap()
@@ -288,7 +282,7 @@ fn feed_git_stores_recent_commits_once_and_serves_them() {
     let want: Vec<_> = [
         (2, "Fix flaky clock test: use a manual clock".to_owned()),
         (3, "Rename the snippet helper".into()),
-        // The tab stays a tab in the stored text (BRA-243).
+        // The tab stays a tab in the stored text.
         (1, body.to_owned()),
     ]
     .into_iter()
@@ -318,13 +312,13 @@ fn feed_git_stores_recent_commits_once_and_serves_them() {
 
     let status: Value = serde_json::from_slice(&dir.fatfish(&["status", "--json"]).stdout).unwrap();
     assert_eq!(status["sources"][0]["id"], "git");
-    // The newest commit is 2 days old: git is idle, not live (BRA-238).
+    // The newest commit is 2 days old: git is idle, not live.
     assert_eq!(status["sources"][0]["state"], "idle");
     assert_eq!(status["sources"][0]["detail"], "1 repo");
     assert_eq!(status["continuity"], "healthy");
 }
 
-/// BRA-238: a backfill keeps commit times, so `context --since 1d` shows the last day's
+/// A backfill keeps commit times, so `context --since 1d` shows the last day's
 /// work only, not all 30 days fed just now.
 #[test]
 fn context_since_1d_leaves_out_older_backfilled_commits() {
@@ -476,7 +470,7 @@ fn feed_git_names_a_busy_journal_when_the_gap_is_not_recorded() {
     assert!(states.iter().all(|s| *s == Some("enabled")), "{status}");
 }
 
-/// George P3-2 (BRA-242): Ctrl-C (INT) or a kill (TERM) while git log runs ends feed-git
+/// Ctrl-C (INT) or a kill (TERM) while git log runs ends feed-git
 /// with 130 or 143, not killed by the signal, and leaves no temp files. The signal goes to
 /// the process group, as a terminal's Ctrl-C does, so fatfish gets it, not only git. The
 /// fake git writes a ready file and then blocks, so the signal always lands mid-batch;
@@ -558,7 +552,7 @@ fn poll_for(mut done: impl FnMut() -> bool, limit: std::time::Duration) -> bool 
     true
 }
 
-/// Control characters in the repo folder's name, DEL included (George P3-4), are dropped
+/// Control characters in the repo folder's name, DEL included, are dropped
 /// from the locator, so the line is still valid JSON and the commit is stored.
 #[test]
 fn feed_git_strips_control_characters_from_the_folder_name() {
@@ -578,7 +572,7 @@ fn feed_git_strips_control_characters_from_the_folder_name() {
     );
 }
 
-/// BRA-242 (c): one refused commit doesn't stop feed-git. The repo's oldest commit, in the
+/// One refused commit doesn't stop feed-git. The repo's oldest commit, in the
 /// first batch of 500, is dated tomorrow, so ingest refuses it (`field_invalid`) and exits 1;
 /// feed-git still sends the second batch, stores every other commit, and exits 1.
 #[test]
@@ -757,10 +751,16 @@ fn feed_git_outside_a_repo_fails_and_stores_nothing() {
 #[test]
 fn smoke_script_passes() {
     let dir = Dir::new("smoke");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fatfish-smoke.sh");
-    let out = dir.command("sh", &dir.0).arg(script).output().unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/smoke.sh");
+    let out = dir
+        .command("sh", &dir.0)
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_fatfish"))
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"fatfish smoke: PASS\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("smoke: all steps passed"), "{stdout}");
 }
 
 fn stdout_text(out: &Output) -> String {

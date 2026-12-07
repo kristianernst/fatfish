@@ -250,27 +250,51 @@ pub const MAX_PNG_BYTES: usize = 4 * 1024 * 1024;
 /// Encodes an RGBA8 buffer as a stripped PNG (only `IHDR`, `IDAT`, `IEND` — zero metadata).
 /// Serves as the offline pure-Rust fallback encoder without adding external crates.
 pub fn encode_stripped_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
+    if width > MAX_STORED_LONG_EDGE || height > MAX_STORED_LONG_EDGE {
+        return Err("invalid_image");
+    }
+    encode_stripped_png_rgba(
+        rgba,
+        width,
+        height,
+        u64::from(MAX_STORED_LONG_EDGE) * u64::from(MAX_STORED_LONG_EDGE),
+        false,
+    )
+    .map_err(|_| "invalid_image")
+}
+
+/// Shared stripped RGBA8 PNG encoder bounded by `max_pixels` and `MAX_PNG_BYTES`.
+pub(crate) fn encode_stripped_png_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_pixels: u64,
+    fast: bool,
+) -> Result<Vec<u8>, &'static str> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > max_pixels {
+        return Err("invalid_image_dimensions");
+    }
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
-        .ok_or("invalid_image")?;
-    if width == 0
-        || height == 0
-        || width > MAX_STORED_LONG_EDGE
-        || height > MAX_STORED_LONG_EDGE
-        || rgba.len() != expected
-    {
-        return Err("invalid_image");
+        .ok_or("invalid_image_dimensions")?;
+    if rgba.len() != expected {
+        return Err("invalid_rgba_buffer_len");
     }
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().map_err(|_| "invalid_image")?;
-    writer.write_image_data(rgba).map_err(|_| "invalid_image")?;
-    writer.finish().map_err(|_| "invalid_image")?;
+    if fast {
+        encoder.set_compression(png::Compression::Fast);
+    }
+    let mut writer = encoder.write_header().map_err(|_| "png_encode_failed")?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|_| "png_encode_failed")?;
+    writer.finish().map_err(|_| "png_encode_failed")?;
     if out.len() > MAX_PNG_BYTES {
-        return Err("invalid_image");
+        return Err("png_exceeds_limit");
     }
     Ok(out)
 }

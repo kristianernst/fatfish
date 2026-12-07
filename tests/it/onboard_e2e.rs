@@ -1,21 +1,16 @@
 //! Full end-to-end synthetic `/onboard` and `session` CLI rehearsal.
 
-use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
-use fatfish_spikes::onboard::{base64_encode, encode_stripped_png};
+use crate::common::{TempHome, run_command, run_interactive_pty};
+use fatfish::onboard::{base64_encode, encode_stripped_png};
 use serde_json::{Value, json};
 
-struct CliHome(PathBuf);
+struct CliHome(TempHome);
 
 impl CliHome {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("fat31-e2e-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(fs::canonicalize(dir).unwrap())
+        Self(TempHome::new(&format!("onboard-e2e-{name}")))
     }
 
     fn home_dir(&self) -> PathBuf {
@@ -23,116 +18,19 @@ impl CliHome {
     }
 
     fn run(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fatfish"));
-        cmd.current_dir(&self.0)
-            .env("HOME", &self.0)
-            .env_remove("FATFISH_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .arg("--home")
-            .arg(self.home_dir())
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8(out.stdout).unwrap(),
-            String::from_utf8(out.stderr).unwrap(),
-        )
+        let mut cmd = self.0.command();
+        cmd.arg("--home").arg(self.home_dir()).args(args);
+        let r = run_command(cmd, stdin, false);
+        (r.code, r.out, r.err)
     }
 
     /// Runs `fatfish` attached to a real interactive PTY (with `setsid` + controlling `/dev/tty`)
     /// so TTY-gated human commands (`session start`, `onboard confirm`, `onboard discard`) are
     /// exercised through the genuine production path with zero bypass flags.
     fn run_in_tty(&self, args: &[&str], tty_input: &str) -> (i32, String) {
-        let script = r#"
-import os, pty, select, sys, time
-
-bin_path = sys.argv[1]
-cwd = sys.argv[2]
-home_dir = sys.argv[3]
-tty_in = sys.argv[4].encode("utf-8")
-cmd_args = [bin_path] + sys.argv[5:]
-
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(cwd)
-    os.environ["HOME"] = home_dir
-    for k in ("FATFISH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
-        os.environ.pop(k, None)
-    os.execv(bin_path, cmd_args)
-
-out = bytearray()
-sent = False
-deadline = time.monotonic() + 15.0
-while time.monotonic() < deadline:
-    if tty_in and not sent:
-        time.sleep(0.05)
-        try:
-            os.write(fd, tty_in)
-        except OSError:
-            pass
-        sent = True
-    r, _, _ = select.select([fd], [], [], 0.1)
-    if r:
-        try:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            out.extend(chunk)
-        except OSError:
-            break
-    wpid, status = os.waitpid(pid, os.WNOHANG)
-    if wpid == pid:
-        while True:
-            r, _, _ = select.select([fd], [], [], 0.05)
-            if not r:
-                break
-            try:
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    break
-                out.extend(chunk)
-            except OSError:
-                break
-        os.close(fd)
-        code = os.waitstatus_to_exitcode(status)
-        sys.stdout.buffer.write(bytes(out))
-        sys.exit(code)
-
-os.close(fd)
-_, status = os.waitpid(pid, 0)
-sys.stdout.buffer.write(bytes(out))
-sys.exit(os.waitstatus_to_exitcode(status))
-"#;
-        let mut full_args: Vec<String> = vec![
-            "-c".into(),
-            script.into(),
-            env!("CARGO_BIN_EXE_fatfish").into(),
-            self.0.display().to_string(),
-            self.0.display().to_string(),
-            tty_input.into(),
-            "--home".into(),
-            self.home_dir().display().to_string(),
-        ];
-        full_args.extend(args.iter().map(|s| (*s).to_owned()));
-        let out = Command::new("python3")
-            .args(&full_args)
-            .output()
-            .expect("python3 pty helper failed");
-        (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
+        let mut cmd = self.0.command();
+        cmd.arg("--home").arg(self.home_dir()).args(args);
+        run_interactive_pty(cmd, tty_input)
     }
 }
 
@@ -147,12 +45,6 @@ fn last_json_line(raw: &str) -> Value {
         }
     }
     panic!("no JSON object found in output: {raw:?}");
-}
-
-impl Drop for CliHome {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn synthetic_png_b64(seed: u8) -> String {

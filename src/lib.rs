@@ -1,26 +1,23 @@
 pub mod appshot;
+pub mod clock;
 pub mod engine;
-pub mod fixtures;
+pub mod ids;
 pub mod journal;
 pub mod onboard;
-pub mod owner;
-pub mod owner_ui;
-pub mod policy;
-pub mod runtime;
-pub mod session;
 pub mod storage;
-pub mod window;
 
-use serde_json::Value;
-use std::io::{self, Write};
-
-pub struct Report;
-
-impl Report {
-    pub fn emit(value: Value) {
-        // A closed pipe cannot panic across the native boundary.
-        let mut out = io::stdout().lock();
-        let _ = serde_json::to_writer(&mut out, &value);
-        let _ = out.write_all(b"\n");
+#[cfg(test)]
+mod tests {
+    /// `[profile.dev] debug = "line-tables-only"` must still resolve
+    /// backtrace frames in this crate to file:line. With `debug = 0` this fails.
+    #[test]
+    fn backtrace_keeps_file_and_line() {
+        let (backtrace, line) = (std::backtrace::Backtrace::force_capture(), line!());
+        let rendered = backtrace.to_string();
+        let location = format!("{}:{line}:", file!());
+        assert!(
+            rendered.contains(&location),
+            "no {location} frame in backtrace:\n{rendered}"
+        );
     }
 }

@@ -2,8 +2,7 @@ use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::policy::epoch::Epochs;
-use crate::policy::ids::{
+use crate::ids::{
     BootId, DeviceId, Feeder, GapReason, Modality, RetentionClass, SourceId, SubmissionId,
     WorkspaceId,
 };
@@ -34,7 +33,6 @@ pub struct JournalSubmission {
     pub id: SubmissionId,
     pub workspace: WorkspaceId,
     pub source: SourceId,
-    pub epochs: Epochs,
     pub device: DeviceId,
     pub boot: BootId,
     pub wall_start_utc: String,
@@ -135,7 +133,7 @@ pub struct Filter {
     pub feeders: Vec<Feeder>,
 }
 
-/// A stored coverage gap. Content-free by schema: `feeder` is `git`, `note` or none.
+/// A stored coverage gap. Content-free by schema: `feeder` names the feeder or none.
 pub struct Gap {
     pub gap_id: String,
     pub wall_start_utc: String,
@@ -154,11 +152,6 @@ pub struct Inspection {
     pub oldest_evidence_utc: Option<String>,
     pub directory_bytes: u64,
     pub cleanup_pending: bool,
-    pub paused: bool,
-    /// An upgrade marker outlived a successful open: its unlink (or the copy's re-stamp) keeps
-    /// failing, so every open re-stamps the pre-upgrade copy and it never expires on its own.
-    /// `fatfish status` must surface it.
-    pub upgrade_marker_stuck: bool,
 }
 
 /// In-memory inspector result. No Debug/Serialize: content never becomes a log.

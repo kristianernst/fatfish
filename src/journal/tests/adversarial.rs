@@ -163,7 +163,7 @@ fn second_open_is_the_single_instance_contract() {
         "journal_directory_must_be_new"
     );
     drop(journal);
-    assert!(fixture.reopen().is_paused());
+    let _ = fixture.reopen();
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn drop_releases_writer_lock_despite_inherited_fd() {
     // Drop path only; a forked child holds this copy of the lock fd until its exec.
     let inherited = journal._lock.0.try_clone().unwrap();
     drop(journal);
-    assert!(fixture.reopen().is_paused());
+    let _ = fixture.reopen();
     drop(inherited);
 }
 
@@ -226,7 +226,7 @@ fn pause_inside_commit_rolls_back_every_row() {
         Acceptance::Accepted(_)
     ));
     let calls = Counter::new(0);
-    let live = |_: &SourceId, _: Epochs| {
+    let live = |_: &SourceId| {
         calls.set(calls.get() + 1);
         if calls.get() == 2 {
             Err(GapReason::Paused)
@@ -294,6 +294,39 @@ fn failed_open_releases_writer_lock_despite_inherited_fd() {
     );
     // A forked child still holds this copy of the lock fd until its exec.
     let inherited = take_inherited_writer_lock();
-    assert!(fixture.reopen().is_paused());
+    let _ = fixture.reopen();
     drop(inherited);
+}
+
+#[test]
+fn missing_or_invalid_control_state_refuses_open() {
+    for missing in [false, true] {
+        let fixture = Fixture::new();
+        let journal = fixture.create();
+        if missing {
+            journal
+                .db
+                .execute("DELETE FROM control_state", &[])
+                .unwrap();
+        } else {
+            journal
+                .db
+                .execute("PRAGMA ignore_check_constraints=ON", &[])
+                .unwrap();
+            journal
+                .db
+                .execute("UPDATE control_state SET paused=2", &[])
+                .unwrap();
+        }
+        drop(journal);
+        assert!(
+            Journal::open_with(
+                &fixture.cipher,
+                &fixture.directory,
+                fixture.key.as_ref(),
+                false
+            )
+            .is_err()
+        );
+    }
 }

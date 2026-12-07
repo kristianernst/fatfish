@@ -48,14 +48,6 @@ private let withRPC = #"""
     fi
     """# + "\n" + runScript
 
-/// What fatfish on `main` does today: `rpc` is an unknown command, exit 64.
-private let withoutRPC = #"""
-    if [ "$1" = rpc ]; then
-      echo '{"v":1,"ok":false,"code":"usage","retryable":false}'
-      exit 64
-    fi
-    """# + "\n" + runScript
-
 private struct Echo: Decodable {
     let pid: Int32
     let bytes: Int
@@ -79,8 +71,8 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         defer { fake.cleanup() }
         let transport = FatfishTransport(executable: fake.executable)
         defer { transport.shutdown() }
-        let first = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(line(1), id: 1)))
-        let second = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(line(2), id: 2)))
+        let first = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(1), id: 1))
+        let second = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(2), id: 2))
         #expect(first.pid == second.pid)
         #expect(first.bytes == line(1).count - 1)
         #expect(fake.spawns == ["rpc"])
@@ -92,7 +84,7 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         let transport = FatfishTransport(executable: fake.executable)
         defer { transport.shutdown() }
         let large = Data("{\"cmd\":\"\(String(repeating: "x", count: 1_000_000))\",\"id\":1}\n".utf8)
-        let reply = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(large, id: 1)))
+        let reply = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(large, id: 1))
         #expect(reply.bytes == large.count - 1)
     }
 
@@ -101,10 +93,10 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         defer { fake.cleanup() }
         let transport = FatfishTransport(executable: fake.executable)
         defer { transport.shutdown() }
-        let first = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(line(1), id: 1)))
+        let first = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(1), id: 1))
         kill(first.pid, SIGKILL)
         await waitForExit(pid: first.pid)
-        let second = try RPCCodec.result(Echo.self, rpcReply: try #require(try await transport.rpc(line(2), id: 2)))
+        let second = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(2), id: 2))
         #expect(second.pid != first.pid)
         #expect(fake.spawns == ["rpc", "rpc"])
     }
@@ -115,9 +107,9 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         let transport = FatfishTransport(executable: fake.executable)
         defer { transport.shutdown() }
         // The request may have run, so it is not sent again.
-        await #expect(throws: FatfishError.unreadable) { try await transport.rpc(line(1, "die"), id: 1) }
+        await #expect(throws: FatfishError.unreadable) { _ = try await transport.rpc(line(1, "die"), id: 1) }
         #expect(fake.spawns == ["rpc"])
-        #expect(try await transport.rpc(line(2), id: 2) != nil)
+        #expect(RPCCodec.replyID(try await transport.rpc(line(2), id: 2)) == 2)
         #expect(fake.spawns == ["rpc", "rpc"])
     }
 
@@ -126,36 +118,22 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         defer { fake.cleanup() }
         let transport = FatfishTransport(executable: fake.executable)
         defer { transport.shutdown() }
-        await #expect(throws: FatfishError.unreadable) { try await transport.rpc(line(1, "stranger"), id: 1) }
-        #expect(try await transport.rpc(line(2), id: 2) != nil)
-    }
-
-    @Test func aFatfishWithoutRpcIsFoundOutOnce() async throws {
-        let fake = try FakeFatfish(withoutRPC)
-        defer { fake.cleanup() }
-        let transport = FatfishTransport(executable: fake.executable)
-        #expect(try await transport.rpc(line(1), id: 1) == nil)
-        #expect(try await transport.rpc(line(2), id: 2) == nil)
-        #expect(fake.spawns == ["rpc"])
-        #expect(try await transport.run(["status", "--json"], stdin: nil) == Data("status\n--json\n".utf8))
+        await #expect(throws: FatfishError.unreadable) { _ = try await transport.rpc(line(1, "stranger"), id: 1) }
+        #expect(RPCCodec.replyID(try await transport.rpc(line(2), id: 2)) == 2)
     }
 
     /// The child has left before the line is written: the write fails, and the app lives.
     @Test func writingToAChildThatLeftDoesNotEndTheApp() async throws {
-        let fake = try FakeFatfish(withoutRPC)
         let unread = try FakeFatfish("exit 0")
-        defer {
-            fake.cleanup()
-            unread.cleanup()
-        }
-        let transport = FatfishTransport(executable: fake.executable)
+        defer { unread.cleanup() }
+        let transport = FatfishTransport(executable: unread.executable)
         let large = Data("{\"cmd\":\"\(String(repeating: "x", count: 1_000_000))\",\"id\":1}\n".utf8)
-        #expect(try await transport.rpc(large, id: 1) == nil)
-        #expect(try await FatfishTransport(executable: unread.executable).run(["capture"], stdin: large) == Data())
+        await #expect(throws: FatfishError.unreadable) { _ = try await transport.rpc(large, id: 1) }
+        #expect(try await transport.run(["capture"], stdin: large) == Data())
     }
 
     @Test func stdinReachesARun() async throws {
-        let fake = try FakeFatfish(withoutRPC)
+        let fake = try FakeFatfish(runScript)
         defer { fake.cleanup() }
         let transport = FatfishTransport(executable: fake.executable)
         let window = Data(String(repeating: "{\"depth\":0}", count: 20_000).utf8)
@@ -230,20 +208,22 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         }
     }
 
-    /// The client, the transport, a process and the codec together, over both kinds of fatfish.
-    @Test(arguments: [true, false])
-    func statusReadsThroughARealProcess(hasRPC: Bool) async throws {
-        let status = #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"healthy","continuous_since":"2026-10-01T09:12:00+02:00","paused":null,"gap":null,"sources":[{"id":"git","label":"Git","state":"live","detail":"3 repos","last_event_at":"2026-10-08T14:56:00+02:00","failed_at":null}]}"#
+    /// The client, the transport, a process and the codec together over `fatfish rpc`.
+    @Test func statusReadsThroughARealProcess() async throws {
+        let status = #"{"v":1,"generated_at":"2026-10-08T15:00:00+02:00","stored_on":"this_device","encrypted":true,"capture_enabled":true,"continuity":"healthy","continuous_since":"2026-10-01T09:12:00+02:00","gap":null,"sources":[{"id":"git","label":"Git","state":"live","detail":"3 repos","last_event_at":"2026-10-08T14:56:00+02:00","failed_at":null}]}"#
         let script = """
             if [ "$1" = rpc ]; then
-              \(hasRPC ? "" : "echo '{\"v\":1,\"ok\":false,\"code\":\"usage\",\"retryable\":false}'; exit 64")
               while IFS= read -r line; do
                 id=${line#*\\"id\\":}; id=${id%%[,\\}]*}
-                printf '{"id":%s,"ok":true,"result":%s}\\n' "$id" '\(status)'
+                if printf '%s' "$line" | grep -q '"cmd":"status"'; then
+                  printf '{"id":%s,"ok":true,"result":%s}\\n' "$id" '\(status)'
+                else
+                  printf '{"id":%s,"ok":false,"code":"usage","retryable":false}\\n' "$id"
+                fi
               done
               exit 0
             fi
-            if [ "$1" = status ]; then echo '\(status)'; else echo '{"v":1,"ok":false,"code":"usage","retryable":false}'; exit 64; fi
+            echo '{"v":1,"ok":false,"code":"usage","retryable":false}'; exit 64
             """
         let fake = try FakeFatfish(script)
         defer { fake.cleanup() }
@@ -254,8 +234,7 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         #expect(read.source(.git).state == .live)
         #expect(read.continuity == .healthy)
         #expect(try await client.status() == read)
-        #expect(fake.spawns == (hasRPC ? ["rpc"] : ["rpc", "status", "status"]))
-        // This fatfish has no `recent --moments`, and no `recent` either.
+        #expect(fake.spawns == ["rpc"])
         await #expect(throws: FatfishError.self) { try await client.moments() }
     }
 }
@@ -376,7 +355,7 @@ struct RealFatfishTests {
         #expect(allItems.count == 2)
         #expect(Set(allItems.map(\.id)) == Set([shot, note]))
         let firstMoment = try #require(listed.first)
-        // Client grouping titles from newest window ("Release notes"); FAT-30 server grouping scores the note higher.
+        // Server grouping scores the note title higher than the window title.
         #expect(["Release notes", "Swapped the sleep for a clock"].contains(firstMoment.title))
         let shotItem = try #require(allItems.first { $0.id == shot })
         let noteItem = try #require(allItems.first { $0.id == note })
@@ -399,7 +378,7 @@ struct RealFatfishTests {
         await #expect(throws: FatfishError.notFound) { try await client.text(of: shot) }
         #expect(try await client.forget(.everything) == 1)
         #expect(try await client.moments().isEmpty)
-        // With `rpc` it is one child for the whole test. Without, it was asked for once.
+        // One `rpc` child serves the whole test.
         #expect(fake.spawns.filter { $0 == "rpc" }.count == 1)
     }
 }

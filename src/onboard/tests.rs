@@ -1,4 +1,4 @@
-//! Carbon's 3 falsifiable synthetic benchmarks + unit tests for FAT-31 `/onboard`.
+//! Synthetic benchmarks and unit tests for `/onboard`.
 //! 100% synthetic inputs, deterministic clocks/buffers, zero network.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,10 +35,10 @@ use super::session::{
     status_session, stop_session,
 };
 use super::{base64_encode, encode_stripped_png, is_keystroke_event};
+use crate::clock::ManualClock;
 use crate::engine::{Ask, Brief, Engine, Line, Paths, Reader, Reads, Selector};
+use crate::ids::{Feeder, WorkspaceId};
 use crate::journal::Journal;
-use crate::policy::clock::ManualClock;
-use crate::policy::ids::{Feeder, WorkspaceId};
 use crate::storage::VerifiedCipher;
 use crate::storage::host::{random_key, random_uuid};
 
@@ -113,7 +113,7 @@ fn make_small_png(w: u32, h: u32, seed: u8) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
     (rgba, png)
 }
 
-/// Carbon Benchmark 1: Synthetic 1280x800 UI subtle-change recall vs blink/spinner/clock FPR.
+/// Benchmark 1: Synthetic 1280x800 UI subtle-change recall vs blink/spinner/clock FPR.
 #[test]
 fn bench_hot_detector_subtle_ui_vs_noise() {
     let (w, h) = (1280u32, 800u32);
@@ -229,7 +229,7 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
     let mut positive_trials = 0usize;
     let mut dhash_only_missed_count = 0usize;
 
-    // 1. Monotonic contrast shift (FAT-27 CVC hint: uniform flat band #3A3A3A -> #AFAFAF).
+    // 1. Monotonic contrast shift (uniform flat band #3A3A3A -> #AFAFAF).
     // Pure sign-only horizontal gradient dHash misses uniform flat-band shifts!
     {
         let mut before = base_dark.clone();
@@ -324,7 +324,7 @@ fn bench_hot_detector_subtle_ui_vs_noise() {
     assert!(dhash_only_missed_count >= 1);
 }
 
-/// Carbon Benchmark 2: 10-min walkthrough across 8 scenes verifying 1D-DP utterance integrity,
+/// Benchmark 2: 10-min walkthrough across 8 scenes verifying 1D-DP utterance integrity,
 /// deictic binding, 100% mandatory survival, CELF scene coverage, and determinism.
 #[test]
 fn bench_deictic_and_compaction_invariants() {
@@ -627,7 +627,7 @@ fn hot_sigkill_child() {
     }
 }
 
-/// Carbon Benchmark 3: Real SIGKILL WAL crash recovery, zero plaintext forensic scan,
+/// Benchmark 3: Real SIGKILL WAL crash recovery, zero plaintext forensic scan,
 /// 2.5 s holdback taint + looks_secret zero-leak, < 50 ms crypto-shred, and clean `directory_bytes`.
 #[test]
 fn bench_hot_store_sigkill_and_cryptoshred() {
@@ -1101,7 +1101,7 @@ Confirm whether 24h hold should be exposed in preferences.
 
     // Enable `notes` consent so confirmed onboard notes are admitted (and verify default-deny below).
     engine
-        .set_source(crate::policy::ids::Feeder::Note, crate::engine::Ask::Enable)
+        .set_source(crate::ids::Feeder::Note, crate::engine::Ask::Enable)
         .unwrap();
 
     // Commit atomically + immediate crypto-shred (commit_to_journal closes `store` before shredding).
@@ -1247,7 +1247,7 @@ fn sweep_expired_sessions_and_hold_24h_shreds_past_expiry() {
 }
 
 #[test]
-fn carbon_audit_regressions_p0_and_p1() {
+fn onboard_security_and_boundary_regressions() {
     // 1. P0-3: HoldbackBuffer interval overlap taint + end_ms flush delay for audio/words.
     let mut hb = HoldbackBuffer::new(2_500);
     assert!(hb.push_audio(PendingAudio {

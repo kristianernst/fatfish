@@ -22,7 +22,7 @@ public enum SyntheticOnboardData {
     ]
 
     /// The brief part-way through: some of it the person's, some of it still a guess, one sentence
-    /// taken out. The first frame is pinned and the last is masked.
+    /// taken out. The first frame is pinned.
     public static let brief: TaskBrief = {
         var brief = TaskBrief(
             title: "Checkout payment step",
@@ -42,7 +42,6 @@ public enum SyntheticOnboardData {
             ],
             evidence: frames)
         brief.pin(frames[0].id)
-        brief.mask(frames[3].id)
         return brief
     }()
 
@@ -99,7 +98,6 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         var draft = ""
         var linesRead = 0
         var malformedLines = 0
-        var audioChunks = 0
         var keystrokeRejects = 0
         var secretDrops = 0
         var taintEvents = 0
@@ -128,8 +126,12 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         self.atTerminal = atTerminal
     }
 
-    public func rpc(_ line: Data, id: Int) async -> Data? {
+    public func rpc(_ line: Data, id: Int) async -> Data {
         await journal.rpc(line, id: id)
+    }
+
+    func committedBrief(for slug: String) -> String? {
+        committed[slug]?.brief
     }
 
     public func run(_ arguments: [String], stdin: Data?) async -> Data {
@@ -152,15 +154,6 @@ public actor SyntheticOnboardBackend: FatfishBackend {
                     "recent_commits": ["9c41e07 Keep Apple Pay above the card form"],
                     "recent_context_2h": ["[note] CVC hint reads too quiet next to the card number"],
                     "guess": "Repo: checkout-web, branch: payment-step, dirty files: 2, recent commits: 1",
-                ] as [String: Any],
-            ])
-        case ("onboard", "show"):
-            guard let slug = value("--slug"), let kept = committed[slug] else { return Self.refusal("not_found") }
-            return Self.line([
-                "session": [
-                    "session_id": Self.uuid, "slug": slug, "status": "committed", "mode": kept.mode, "brief_item_id": "onboard-\(slug)",
-                    "committed_at": SyntheticFatfishData.now.formatted(.iso8601), "brief_markdown": kept.brief, "anchors": [String](),
-                    "links": [String](), "exported_images": [String](),
                 ] as [String: Any],
             ])
         case ("onboard", let command?):
@@ -205,24 +198,16 @@ public actor SyntheticOnboardBackend: FatfishBackend {
                     ["seq": stored.seq, "ts_ms": SyntheticOnboardData.startMs, "role": stored.value.role, "text": stored.value.text]
                 },
             ])
-        case "say", "turn":
-            let rawText: String? = if command == "say", arguments.contains("--stdin") {
-                stdin.map { String(decoding: $0, as: UTF8.self) }
-            } else {
-                value(command == "say" ? "--text" : "--send")
-            }
+        case "say":
+            let rawText: String? = arguments.contains("--stdin")
+                ? stdin.map { String(decoding: $0, as: UTF8.self) }
+                : value("--text")
             guard let text = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return Self.refusal("usage") }
             if Self.looksSecret(text) { return Self.refusal("secret_detected") }
             let role = value("--role") ?? "agent"
             let seq = open.next()
             open.turns.append(Stored(seq: seq, value: (role, text)))
-            return command == "say"
-                ? Self.line(["seq": seq, "role": role])
-                : Self.line(["response": ["ok": true, "seq": seq, "code": NSNull()] as [String: Any]])
-        case "stop":
-            open.stopped = true
-            open.status = "stopped"
-            return Self.line(["slug": open.slug, "status": "stopped", "scenes": Set(open.frames.map(\.value.app)).count, "deictic_peaks": 0])
+            return Self.line(["seq": seq, "role": role])
         case "brief":
             let text = String(decoding: stdin ?? Data(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if Self.looksSecret(text) { return Self.refusal("secret_detected") }
@@ -322,8 +307,6 @@ public actor SyntheticOnboardBackend: FatfishBackend {
             } else {
                 open.words.append(Stored(seq: open.next(), value: (startMs, endMs, word, confidence, pass)))
             }
-        case .audioChunk:
-            if open.paused { open.pausedDrops += 1 } else { open.audioChunks += 1 }
         }
         return true
     }
@@ -333,7 +316,7 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         guard atTerminal, let open = session else { return nil }
         return OnboardRecordStats(
             linesRead: open.linesRead, malformedLines: open.malformedLines, framesAccepted: open.frames.count, framesDroppedVisual: 0,
-            eventsAccepted: open.events.count, wordsAccepted: open.words.count, audioChunksAccepted: open.audioChunks,
+            eventsAccepted: open.events.count, wordsAccepted: open.words.count, audioChunksAccepted: 0,
             keystrokeRejects: open.keystrokeRejects, secretDrops: open.secretDrops, taintEvents: open.taintEvents,
             pausedDrops: open.pausedDrops, stopped: open.stopped)
     }

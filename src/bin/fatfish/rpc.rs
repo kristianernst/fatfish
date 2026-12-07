@@ -6,11 +6,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::rc::Rc;
 use std::time::Duration;
 
-use fatfish_spikes::engine::{
-    Engine, Error, Hit, Hold, Line, Query, Reader, Reads, Status, Window,
-};
-use fatfish_spikes::policy::clock::MonotonicClock;
-use fatfish_spikes::policy::ids::Feeder;
+use fatfish::clock::MonotonicClock;
+use fatfish::engine::{Engine, Error, Hit, Hold, Line, Query, Reader, Reads, Status, Window};
+use fatfish::ids::Feeder;
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
 

@@ -481,7 +481,6 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
     let mut description = description.unwrap_or_default();
     let ifaces = ifaces.ok();
     let has = |iface| ifaces.as_ref().is_some_and(|set| set.contains(iface));
-    let mut hidden_text_entry = false;
     let text = async {
         if mapped.read_text && has(Interface::Text) {
             text_of(conn, &job.dest, &job.path, check_text_fail_closed).await
@@ -502,10 +501,7 @@ async fn read_node(conn: &Connection, job: &Job, with_image: bool) -> Option<Rea
     if text_failed {
         return Some(Read::Failed);
     }
-    if hidden {
-        hidden_text_entry = true;
-    }
-    let extra_mask = if with_image && hidden_text_entry {
+    let extra_mask = if with_image && hidden {
         Some(component_extents(conn, &job.dest, &job.path).await)
     } else {
         None

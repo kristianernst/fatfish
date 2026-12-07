@@ -88,7 +88,7 @@ private struct NoteCapsule: View {
         .padding(.leading, 14)
         .padding(.trailing, 5)
         .frame(width: Metric.orbCapsule.width, height: Metric.orbCapsule.height)
-        .orbGlass(in: .capsule, interactive: true)
+        .glassSurface(in: .capsule, interactive: true, style: .floored)
     }
 }
 
@@ -166,7 +166,7 @@ private struct NotesSheet: View {
         .foregroundStyle(palette.ink.color)
         .padding(14)
         .frame(width: Metric.orbSheetWidth, alignment: .leading)
-        .orbGlass(in: .rect(cornerRadius: 20))
+        .glassSurface(in: .rect(cornerRadius: 20), style: .floored)
     }
 
     /// The brief as one paragraph. A redacted sentence is not in it.
@@ -185,39 +185,6 @@ private struct NotesSheet: View {
                 run.link = URL(string: "fatfish-brief:///\(sentence.id)")
             }
             prose += run
-        }
-    }
-}
-
-extension View {
-    /// Liquid Glass over a floor of the elevated grey, with a 0.5 pt hairline. Glass turns light
-    /// over a white page and a tint does not hold it, so without the floor the ink would sit on
-    /// its own colour. The dark floor is denser: black type on a white page would otherwise show
-    /// through it. A solid surface when the person reduced transparency or raised contrast.
-    func orbGlass(in shape: some InsettableShape, interactive: Bool = false) -> some View {
-        modifier(OrbGlass(shape: shape, interactive: interactive))
-    }
-}
-
-private struct OrbGlass<S: InsettableShape>: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.solidSurfaces) private var solidSurfaces
-    let shape: S
-    let interactive: Bool
-
-    func body(content: Content) -> some View {
-        let palette = AppPalette.of(scheme)
-        if solidSurfaces || reduceTransparency || contrast == .increased {
-            content
-                .background(palette.elevated.color, in: shape)
-                .overlay { shape.strokeBorder(palette.border.color, lineWidth: 1).allowsHitTesting(false) }
-        } else {
-            content
-                .background(palette.elevated.color.opacity(scheme == .dark ? 0.9 : 0.84), in: shape)
-                .glassEffect(.regular.interactive(interactive), in: shape)
-                .overlay { shape.strokeBorder(palette.ink.color.opacity(scheme == .dark ? 0.1 : 0.12), lineWidth: 0.5).allowsHitTesting(false) }
         }
     }
 }

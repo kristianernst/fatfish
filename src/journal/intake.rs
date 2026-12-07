@@ -28,10 +28,10 @@ impl Journal {
         live: Live<'_>,
     ) -> Result<(), GapReason> {
         let invalid = GapReason::PolicyExcluded;
-        if self.paused {
-            return Err(GapReason::Paused);
+        if self.maintenance_failed {
+            return Err(GapReason::StorageBlocked);
         }
-        live(&submission.source, submission.epochs)?;
+        live(&submission.source)?;
         schema::validate_submitted(&submission.metadata).map_err(|_| invalid)?;
         let m = &submission.metadata;
         if m["adapter"]["submission_id"] != submission.id.as_str()
@@ -46,18 +46,6 @@ impl Journal {
                 submission.monotonic_start_ns,
             )
             || !decimal_matches(&m["time"]["monotonic_end_ns"], submission.monotonic_end_ns)
-            || !decimal_matches(
-                &m["authorization"]["policy_epoch"],
-                submission.epochs.policy.get(),
-            )
-            || !decimal_matches(
-                &m["authorization"]["source_epoch"],
-                submission.epochs.source.get(),
-            )
-            || !decimal_matches(
-                &m["authorization"]["session_epoch"],
-                submission.epochs.session.get(),
-            )
             || m["actor"] != "unknown"
         {
             return Err(invalid);
@@ -76,8 +64,8 @@ impl Journal {
         }
         let reps = m["representations"].as_array().ok_or(invalid)?;
         let intended_text = reps.iter().any(|rep| rep["kind"] == "text");
-        if (intended_text && submission.retention != crate::policy::ids::RetentionClass::Text)
-            || (!intended_text && submission.retention != crate::policy::ids::RetentionClass::Image)
+        if (intended_text && submission.retention != crate::ids::RetentionClass::Text)
+            || (!intended_text && submission.retention != crate::ids::RetentionClass::Image)
         {
             return Err(invalid);
         }
@@ -244,7 +232,7 @@ mod webp_tests {
 
     #[test]
     fn valid_webp_rejects_vp8x_decompression_bomb_empty_iccp_and_nonzero_pad() {
-        // P0-1 counterexample 1: VP8X 1x1 + VP8L 16384x16384 + illegal 0xFF pad byte.
+        // Reject VP8X 1x1 + VP8L 16384x16384 + illegal 0xFF pad byte.
         let mut bomb = b"RIFF\x22\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
         bomb.extend_from_slice(&[0u8; 10]);
         bomb.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\xff\xff\xff\x0f\xff");
@@ -253,7 +241,7 @@ mod webp_tests {
             &json!({"encoded_bytes": bomb.len(), "stored_width": 1, "stored_height": 1})
         ));
 
-        // P0-1 counterexample 2: VP8X with zero image chunks.
+        // Reject VP8X with zero image chunks.
         let mut empty = b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
         empty.extend_from_slice(&[0u8; 10]);
         assert!(!valid_webp(

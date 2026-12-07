@@ -1,5 +1,5 @@
 #!/bin/sh
-# BRA-211: openssl-src must stay on the OpenSSL 3.5 LTS line (crate 300.5.x =
+# openssl-src must stay on the OpenSSL 3.5 LTS line (crate 300.5.x =
 # OpenSSL 3.5.x). SQLCipher crypto via openssl-sys vendored only; not TLS.
 # Offline: reads Cargo.lock only. check.sh and supply-chain.sh both run this.
 # Every openssl-src package stanza is checked; more than one stanza fails
@@ -26,7 +26,7 @@ versions="$(
 )"
 
 if [ -z "$versions" ]; then
-  echo "openssl-lts: openssl-src not found in $lock (BRA-211)" >&2
+  echo "openssl-lts: openssl-src not found in $lock" >&2
   exit 1
 fi
 
@@ -38,14 +38,14 @@ for version in $versions; do
     300.5.*)
       ;;
     *)
-      echo "openssl-lts: openssl-src $version is not the OpenSSL 3.5 LTS line (need 300.5.x; BRA-211)" >&2
+      echo "openssl-lts: openssl-src $version is not the OpenSSL 3.5 LTS line (need 300.5.x)" >&2
       bad=1
       ;;
   esac
 done
 
 if [ "$count" -ne 1 ]; then
-  echo "openssl-lts: expected exactly one openssl-src in $lock, found $count: $(echo $versions | tr '\n' ' ') (BRA-211)" >&2
+  echo "openssl-lts: expected exactly one openssl-src in $lock, found $count: $(echo $versions | tr '\n' ' ')" >&2
   exit 1
 fi
 

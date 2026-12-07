@@ -1,4 +1,4 @@
-# fatfish.app: the native SwiftUI app over the installed fatfish CLI (FAT-32). No WebKit.
+# fatfish.app: the native SwiftUI app over the installed fatfish CLI. No WebKit.
 # scripts/build-app.sh turns this into FatfishApp.xcodeproj (not tracked) and builds it.
 name: FatfishApp
 options:
@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
-    MARKETING_VERSION: "0.1.3"
-    CURRENT_PROJECT_VERSION: "4"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "5"
 packages:
   FatfishApp:
     path: .

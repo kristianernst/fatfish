@@ -1,4 +1,5 @@
 import AppKit
+import FatfishAppKit
 import SwiftUI
 
 /// The screen-edge glow's window: the whole display, above the person's windows on every Space,
@@ -6,15 +7,7 @@ import SwiftUI
 public final class OnboardEdgeGlowPanel: NSPanel {
     public convenience init() {
         self.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        level = .floating
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        ignoresMouseEvents = true
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        hidesOnDeactivate = false
-        // Swift ARC owns the panel; false avoids AppKit's unbalanced autorelease on close().
-        isReleasedWhenClosed = false
+        configureOverlay(ignoresMouse: true)
     }
 
     public override var canBecomeKey: Bool { false }
@@ -28,8 +21,7 @@ public final class OnboardEdgeGlowPanel: NSPanel {
     }
 
     public func hide() {
-        contentView = nil
-        close()
+        hideOverlay()
     }
 }
 
@@ -39,15 +31,7 @@ public final class OnboardEdgeGlowPanel: NSPanel {
 public final class OnboardHUDPanel: NSPanel {
     public convenience init() {
         self.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        isFloatingPanel = true
-        becomesKeyOnlyIfNeeded = true
-        level = .floating
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        hidesOnDeactivate = false
-        isReleasedWhenClosed = false
+        configureOverlay(floating: true, becomesKeyOnlyIfNeeded: true)
     }
 
     public override var canBecomeKey: Bool { true }
@@ -66,12 +50,6 @@ public final class OnboardHUDPanel: NSPanel {
     }
 
     public func hide() {
-        contentView = nil
-        close()
+        hideOverlay()
     }
-}
-
-/// A panel that is not key gets no second click, so the first one has to count.
-private final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

@@ -1,8 +1,8 @@
 #!/bin/sh
-# FAT-5: the embedding model path makes no network call. ONNX Runtime 1.31
+# Proves the embedding model path makes no network call. ONNX Runtime 1.31
 # has its own telemetry (1DS, mobile.events.data.microsoft.com) that
 # with_telemetry(false) does not stop; ORT_DISABLE_TELEMETRY=1 does, and
-# fatfish sets it itself (docs/scope.md). This proves it on the real model:
+# fatfish sets it itself (docs/embeddings.md). This proves it on the real model:
 # init, embed --backfill, the background embed --backfill child that ingest
 # starts, and search all run under unshare -rn with scripts/netshim/netshim.c
 # preloaded, ORT_DISABLE_TELEMETRY removed from the environment, and HOME and

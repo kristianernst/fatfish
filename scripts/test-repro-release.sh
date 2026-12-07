@@ -1,5 +1,5 @@
 #!/bin/sh
-# Offline tests for BRA-203 P3s: repro-release workdir refuse, and
+# Offline tests for repro-release workdir refuse, and
 # repro-release-flags outside a git checkout. Does not run the multi-minute
 # release builds. Usage: sh scripts/test-repro-release.sh
 set -eu

@@ -64,7 +64,6 @@ fn parameter_binding_preserves_types_and_never_interprets_values() {
     let fixture = Fixture::new();
     let key = StorageProbe::random_key().unwrap();
     let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
-    drop(cipher);
     let text = "synthetic '); DROP TABLE bindings;--\0 λ 🐟";
     let blob = b"\0\xFFsynthetic\0";
     db.execute("CREATE TABLE bindings(t TEXT, b BLOB, i INTEGER, n)", &[])
@@ -159,33 +158,30 @@ fn wrong_and_missing_keys_never_change_or_create_a_store() {
     )
     .unwrap();
     drop(db);
-    let before = StorageProbe::file_hash(&path).unwrap();
+    let before = fs::read(&path).unwrap();
     assert!(
         matches!(cipher.open(&path, wrong.as_slice(), false), Err(reason) if reason == "sqlite_query_26")
     );
-    assert_eq!(StorageProbe::file_hash(&path).unwrap(), before);
+    assert_eq!(fs::read(&path).unwrap(), before);
     assert!(
         matches!(cipher.open(&path, &[], false), Err(reason) if reason == "key_must_be_32_bytes")
     );
-    // api.connection does not canonicalize (a symlinked parent is sqlite_open_14).
+    // Connection::open_raw does not canonicalize (a symlinked parent is sqlite_open_14).
     // Same parent rewrite as keyed().
-    let unkeyed = cipher
-        .api
-        .connection(&super::canonical_store_path(&path), true)
-        .unwrap();
+    let unkeyed = Connection::open_raw(&super::canonical_store_path(&path), true).unwrap();
     assert_eq!(
         unkeyed.query("SELECT count(*) FROM sqlite_schema", &[]),
         Err("sqlite_query_26".into())
     );
     drop(unkeyed);
-    assert_eq!(StorageProbe::file_hash(&path).unwrap(), before);
+    assert_eq!(fs::read(&path).unwrap(), before);
     let writer = cipher.open(&path, key.as_slice(), false).unwrap();
     assert_eq!(
         writer.scalar("PRAGMA auto_vacuum", &[]).unwrap(),
         Cell::Integer(2)
     );
     drop(writer);
-    assert_eq!(StorageProbe::file_hash(&path).unwrap(), before);
+    assert_eq!(fs::read(&path).unwrap(), before);
     let nonexistent = fixture.0.join("must-not-exist.db");
     assert!(cipher.open(&nonexistent, key.as_slice(), false).is_err());
     assert!(!nonexistent.exists());
@@ -263,18 +259,12 @@ fn full_wal_and_memory_temporary_work_hold_at_runtime() {
 #[test]
 fn linked_self_check_matches_pin() {
     let pin: Value = serde_json::from_str(BUILD).unwrap();
-    let report = StorageProbe::inspect_linked().unwrap();
-    assert_eq!(report["backend"], "linked");
-    assert_eq!(report["build_pinned"], true);
-    assert_eq!(report["storage_test_eligible"], true);
-    assert!(
-        report["cipher_version"]
-            .as_str()
-            .unwrap()
-            .starts_with("4.19.0")
-    );
-    assert_eq!(report["sqlite_version"], "3.53.4");
-    assert_eq!(report["sqlite_source_id"], pin["sqlite_source_id"]);
+    let info = StorageProbe::inspect_linked().unwrap();
+    assert!(info.build_pinned);
+    assert!(info.eligible);
+    assert!(info.cipher_version.starts_with("4.19.0"));
+    assert_eq!(info.sqlite_version, "3.53.4");
+    assert_eq!(info.sqlite_source_id, pin["sqlite_source_id"]);
     assert_eq!(
         pin["linked"]["amalgamation_sha256"],
         env!("FATFISH_SQLCIPHER_AMALGAMATION_SHA256")
@@ -321,12 +311,11 @@ fn linked_compile_options_are_exact() {
         .iter()
         .filter_map(|define| define.as_str()?.strip_prefix("SQLITE_"))
         .collect();
-    let report = StorageProbe::inspect_linked().unwrap();
-    let features: BTreeSet<&str> = report["compile_options"]
-        .as_array()
-        .unwrap()
+    let info = StorageProbe::inspect_linked().unwrap();
+    let features: BTreeSet<&str> = info
+        .compile_options
         .iter()
-        .filter_map(Value::as_str)
+        .map(String::as_str)
         .filter(|option| {
             [
                 "ENABLE_",
@@ -381,7 +370,7 @@ fn a_symlinked_parent_opens_but_a_symlinked_store_is_refused() {
     let parent = fixture.0.join("parent");
     std::os::unix::fs::symlink(&fixture.0, &parent).unwrap();
     let through = parent.join("encrypted.db");
-    let raw = cipher.api.connection(&through, true).err();
+    let raw = Connection::open_raw(&through, true).err();
     assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
     assert!(cipher.open(&through, key.as_slice(), false).is_ok());
     // The store itself as a symlink: refused before SQLite, and by NOFOLLOW below it.
@@ -389,7 +378,7 @@ fn a_symlinked_parent_opens_but_a_symlinked_store_is_refused() {
     std::os::unix::fs::symlink(fixture.path(), &store).unwrap();
     let opened = cipher.open(&store, key.as_slice(), true).err();
     assert_eq!(opened.as_deref(), Some("reserved_database_required"));
-    let raw = cipher.api.connection(&store, true).err();
+    let raw = Connection::open_raw(&store, true).err();
     assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
 }
 
@@ -403,14 +392,11 @@ fn snapshot_opens_follow_a_symlinked_parent_but_not_a_symlinked_store() {
     let parent = fixture.0.join("parent");
     std::os::unix::fs::symlink(&fixture.0, &parent).unwrap();
     let through = parent.join("encrypted.db");
-    let raw = cipher
-        .api
-        .snapshot_connection(&through, "immutable=1")
-        .err();
+    let raw = Connection::open_snapshot_uri(&through, "immutable=1").err();
     assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
     assert!(cipher.open_snapshot(&through, key.as_slice()).is_ok());
     assert!(cipher.open_main_file(&through, key.as_slice()).is_ok());
-    assert!(cipher.open_as(&through, key.as_slice(), true, true).is_ok());
+    assert!(cipher.open(&through, key.as_slice(), true).is_ok());
     let store = fixture.0.join("store.db");
     std::os::unix::fs::symlink(fixture.path(), &store).unwrap();
     for opened in [
@@ -419,7 +405,7 @@ fn snapshot_opens_follow_a_symlinked_parent_but_not_a_symlinked_store() {
     ] {
         assert_eq!(opened.err().as_deref(), Some("reserved_database_required"));
     }
-    let raw = cipher.api.snapshot_connection(&store, "immutable=1").err();
+    let raw = Connection::open_snapshot_uri(&store, "immutable=1").err();
     assert_eq!(raw.as_deref(), Some("sqlite_open_14"));
 }
 
@@ -460,39 +446,6 @@ fn open_snapshot_sees_wal_through_symlinked_parent_and_refuses_symlinked_wal() {
     let _ = fs::remove_file(&wal);
 }
 
-#[test]
-fn the_storage_probe_passes_through_a_symlinked_parent() {
-    let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
-    // The probe's wrong- and missing-key opens are raw, so NOFOLLOW would refuse them under a
-    // symlinked parent (macOS /var -> /private/var) without the canonical directory.
-    let parent = fixture.0.join("parent");
-    std::os::unix::fs::symlink(&fixture.0, &parent).unwrap();
-    let probe = parent.join("probe");
-    for create in [true, false] {
-        let report = StorageProbe::exercise(probe.to_str().unwrap(), key.as_slice(), create);
-        assert_eq!(report.unwrap()["status"], "SYNTHETIC_STORAGE_PASS");
-    }
-}
-
-#[test]
-fn the_storage_probe_refuses_a_symlinked_store() {
-    let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
-    let real = fixture.0.join("probe");
-    StorageProbe::exercise(real.to_str().unwrap(), key.as_slice(), true).unwrap();
-    // Only the directory is canonical: a linked store file is still refused.
-    let linked = fixture.0.join("linked");
-    DirBuilder::new().mode(0o700).create(&linked).unwrap();
-    let store = linked.join("synthetic-sp03.db");
-    std::os::unix::fs::symlink(real.join("synthetic-sp03.db"), store).unwrap();
-    let report = StorageProbe::exercise(linked.to_str().unwrap(), key.as_slice(), false);
-    assert_eq!(
-        report.err().as_deref(),
-        Some("existing_fixture_missing_no_reset")
-    );
-}
-
 // Linux only: on macOS, Security.framework loads Apple's libsqlite3 into every
 // process, so a global lookup finds that copy whatever we link.
 #[cfg(target_os = "linux")]
@@ -505,9 +458,8 @@ fn linked_symbols_are_not_exported() {
 
 #[test]
 fn self_check_names_a_failed_key_or_provider_read() {
-    let api = SqlCipher::linked();
-    let db = api.connection(Path::new(":memory:"), false).unwrap();
-    db.key(&[7u8; 32], true).unwrap();
+    let db = Connection::open_raw(Path::new(":memory:"), false).unwrap();
+    db.key(&[7u8; 32]).unwrap();
     let failing = || db.scalar_text("SELECT provider FROM selfcheck_missing_table");
     let provider = || db.scalar_text("PRAGMA cipher_provider");
     let version = || db.scalar_text("PRAGMA cipher_provider_version");
@@ -544,16 +496,26 @@ fn self_check_names_a_failed_key_or_provider_read() {
 
 #[test]
 fn linked_pinned_reports_the_self_check_code() {
-    let blocked = |error: Value| json!({"storage_test_eligible": false, "self_check_error": error});
+    let blocked = |self_check_error: Option<&str>| CipherInfo {
+        cipher_version: String::new(),
+        crypto_provider: String::new(),
+        crypto_provider_version: String::new(),
+        sqlite_version: String::new(),
+        sqlite_source_id: String::new(),
+        compile_options: Vec::new(),
+        build_pinned: false,
+        eligible: false,
+        self_check_error: self_check_error.map(str::to_owned),
+    };
     assert_eq!(
-        VerifiedCipher::verdict(&blocked(json!("selfcheck_provider_sqlite_query_1"))),
+        VerifiedCipher::verdict(&blocked(Some("selfcheck_provider_sqlite_query_1"))),
         Err("selfcheck_provider_sqlite_query_1".into())
     );
     assert_eq!(
-        VerifiedCipher::verdict(&blocked(Value::Null)),
+        VerifiedCipher::verdict(&blocked(None)),
         Err("sqlcipher_build_not_verified".into())
     );
-    let manifest = StorageProbe::inspect_linked().unwrap();
-    assert_eq!(manifest["self_check_error"], Value::Null);
-    assert_eq!(VerifiedCipher::verdict(&manifest), Ok(()));
+    let info = StorageProbe::inspect_linked().unwrap();
+    assert_eq!(info.self_check_error, None);
+    assert_eq!(VerifiedCipher::verdict(&info), Ok(()));
 }

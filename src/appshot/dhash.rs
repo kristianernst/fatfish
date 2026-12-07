@@ -1,4 +1,4 @@
-//! Carbon H6 $4\times 4$ tiled `dHash` (`[u64; 16]`, 128 B) + hybrid AX token-delta dedup.
+//! $4\times 4$ tiled `dHash` (`[u64; 16]`, 128 B) + hybrid AX token-delta dedup.
 //!
 //! Each of the 16 tiles (`4x4` grid) computes a 64-bit `9x8` horizontal gradient hash
 //! without heap allocation. Isolated corner/chrome clock ticks and single-caret blinks are
@@ -434,7 +434,7 @@ mod tests {
         let per_frame_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
         println!("[appshot dhash] 1568x980 luma per-frame latency = {per_frame_ms:.4} ms");
         assert_ne!(acc, u64::MAX);
-        // Release enforces the strict Carbon H6 < 0.15 ms budget; debug builds run unoptimized.
+        // Release enforces the strict < 0.15 ms budget; debug builds run unoptimized.
         #[cfg(not(debug_assertions))]
         assert!(
             per_frame_ms < 0.15,

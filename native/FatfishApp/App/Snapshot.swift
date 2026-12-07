@@ -7,7 +7,7 @@ import SwiftUI
 /// SwiftUI's ImageRenderer draws each plate, so nothing appears on screen, nothing on screen is
 /// captured and no permission is involved. It draws Liquid Glass with its lensing, but nothing
 /// AppKit owns: the window's toolbar and search field are stood in for by ToolbarStandIn, and a
-/// scroll view's content is laid out flat (FAT-28, native/GlassGallery/SPIKE.md section 5).
+/// scroll view's content is laid out flat.
 enum Snapshot {
     static func write(to directory: URL) async -> Int32 {
         // ImageRenderer leaves glass out, and what is on it, until the process has a window that

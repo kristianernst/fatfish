@@ -1,16 +1,21 @@
 # Security
 
-fatfish is a local single-person work capturer. Treat capture data as sensitive.
+fatfish captures work context locally on your machine. Treat journal data and key files as sensitive.
 
-## Reporting
-Who can report now: people who already have access to this private repository.
+## Reporting a vulnerability
 
-How: open a private GitHub Security Advisory for `kristianernst/fatfish` (Security → Advisories):
+Do not open public GitHub issues for security vulnerabilities.
+
+Instead, report vulnerabilities privately through GitHub Security Advisories:
+
 https://github.com/kristianernst/fatfish/security/advisories/new
 
-This is not an external disclosure channel. GitHub private vulnerability reporting for non-collaborators is unavailable while the repository remains private (PVR enable returned 404 / no admin for the agent token).
+Include reproduction steps, affected versions or commits, and impact. Reports receive an initial response as quickly as possible so a fix can be coordinated before public disclosure.
 
-Do not open public issues for vulnerabilities.
+## Security guarantees and threat model
 
-## Scope notes
-What fatfish captures today is in [docs/scope.md](docs/scope.md). Do not weaken default-deny or permission invariants to increase capture coverage.
+- **Local-only:** fatfish never transmits data over the network. Network crates are banned in [deny.toml](deny.toml), socket APIs and network commands are banned in Rust sources by [scripts/no-network.sh](scripts/no-network.sh), and Linux runtime proofs verify zero outbound calls under `unshare -rn`.
+- **Encrypted at rest:** the journal uses SQLCipher 4.19.0 keyed by an owner-only (`0600`) key file in a `0700` directory.
+- **Default-deny:** every capture source starts off and refuses ingest until explicitly enabled.
+
+For the full key-file guarantees, backup notes, and explicit non-goals (malware running as your user, root access, unencrypted disks), see [Key file and threat model](docs/scope.md#key-file-and-threat-model).

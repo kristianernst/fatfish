@@ -1,5 +1,5 @@
 #!/bin/sh
-# BRA-280 synthetic X11 AT-SPI proof. A private Xvfb, D-Bus and AT-SPI bus,
+# Synthetic X11/Wayland AT-SPI proof. A private Xvfb, D-Bus and AT-SPI bus,
 # a temp home, and fixture windows only. Never a real session or journal.
 # check.sh runs this only when FATFISH_LINUX_PROOF=1.
 # The capture commands run under unshare -rn (no network).
@@ -210,8 +210,6 @@ fixture content
   cat "$tmp/gtk.walker.err" >&2
   fail "walker"
 }
-mkdir -p /opt/cursor/artifacts/linux-proof
-cp "$tmp/gtk.walker.json" "$tmp/gtk.walker.err" /opt/cursor/artifacts/linux-proof/ || true
 grep -q 'pw-canary-bra280-secret' "$tmp/gtk.walker.json" && {
   echo "--- walker debug ---" >&2
   cat "$tmp/gtk.walker.err" >&2 || true
@@ -234,8 +232,6 @@ grep -q 'Save' "$tmp/gtk.dry-run.json" && fail "toolbar was stored"
 grep -q 'Close' "$tmp/gtk.dry-run.json" && fail "button was stored"
 "$ff" capture-window --home "$tmp/ff" >"$tmp/stored.json"
 grep -q '"status":"ok"' "$tmp/stored.json" || fail "content was not stored"
-mkdir -p /opt/cursor/artifacts/linux-proof
-cp "$tmp/gtk.walker.json" "$tmp/gtk.dry-run.json" /opt/cursor/artifacts/linux-proof/
 cmp -s "$tmp/gtk.walker.json" "$golden/gtk.walker.json" || {
   diff -u "$golden/gtk.walker.json" "$tmp/gtk.walker.json" >&2 || true
   fail "gtk walker golden"
@@ -245,7 +241,7 @@ cmp -s "$tmp/gtk.dry-run.json" "$golden/gtk.dry-run.json" || {
   fail "gtk dry-run golden"
 }
 
-# FAT-30: synthetic --with-image proof on the GTK content fixture (contains a
+# Synthetic --with-image proof on the GTK content fixture (contains a
 # PasswordEntry with pw-canary-bra280-secret). Runs after golden checks so
 # existing goldens stay untouched.
 "$wl" --with-image >"$tmp/gtk.image.walker.json" 2>"$tmp/gtk.image.walker.err" || {
@@ -418,7 +414,6 @@ grep -q 'XTERM-SCREEN-CANARY' "$tmp/xterm.walker.json" && fail "xterm screen was
 "$ff" capture-window --dry-run --json --home "$tmp/ff" >"$tmp/xterm.dry-run.json"
 grep -q 'XTERM-SCREEN-CANARY' "$tmp/xterm.dry-run.json" && fail "xterm screen was stored"
 grep -q 'Fixture terminal' "$tmp/xterm.dry-run.json" || fail "xterm title missing"
-cp "$tmp/xterm.walker.json" "$tmp/xterm.dry-run.json" /opt/cursor/artifacts/linux-proof/ 2>/dev/null || true
 cmp -s "$tmp/xterm.walker.json" "$golden/xterm.walker.json" || {
   diff -u "$golden/xterm.walker.json" "$tmp/xterm.walker.json" >&2 || true
   fail "xterm walker golden"
@@ -463,7 +458,7 @@ if command -v sway >/dev/null 2>&1 && command -v weston-terminal >/dev/null 2>&1
     }
     "$ff" capture-window --dry-run --json --home "$tmp/ff" >"$tmp/wl.dry-run.json"
     cmp -s "$tmp/wl.dry-run.json" "$golden/gtk.dry-run.json" || fail "wayland dry-run golden"
-    # FAT-30: Wayland --with-image degrades cleanly without popping a portal dialog.
+    # Wayland --with-image degrades cleanly without popping a portal dialog.
     "$wl" --with-image >"$tmp/wl.image.walker.json" 2>"$tmp/wl.image.walker.err" || {
       cat "$tmp/wl.image.walker.err" >&2
       fail "wayland walker --with-image"

@@ -55,16 +55,14 @@ public struct JournalStatus: Hashable, Sendable {
 public struct ForgetPreview: Hashable, Sendable {
     public let items: Int
     public let gaps: Int
-    public let preUpgradeCopy: Bool
     public let firstAt: Date?
     public let lastAt: Date?
 
-    public var hasAnythingToForget: Bool { items > 0 || gaps > 0 || preUpgradeCopy }
+    public var hasAnythingToForget: Bool { items > 0 || gaps > 0 }
 
-    public init(items: Int, gaps: Int = 0, preUpgradeCopy: Bool = false, firstAt: Date? = nil, lastAt: Date? = nil) {
+    public init(items: Int, gaps: Int = 0, firstAt: Date? = nil, lastAt: Date? = nil) {
         self.items = items
         self.gaps = gaps
-        self.preUpgradeCopy = preUpgradeCopy
         self.firstAt = firstAt
         self.lastAt = lastAt
     }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# BRA-220(c): runtime no-network smoke for the shipped fatfish CLI on Linux.
+# Runtime no-network smoke for the shipped fatfish CLI on Linux.
 # Under unshare -rn (no network namespace), CLI output must be byte-identical
 # to a normal run. strace asserts every connect() is AF_UNIX or exact loopback
 # (sin_addr 127.0.0.1 / sin6_addr ::1). Missing strace warns and skips that

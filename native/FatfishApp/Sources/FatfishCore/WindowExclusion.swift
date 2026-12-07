@@ -1,7 +1,7 @@
 import Foundation
 
 /// Layer-1 pre-capture exclusions enforced before walking Accessibility on macOS,
-/// aligned with FAT-29 (`src/capture/redaction.rs`) and FAT-30 (`walker/src/image.rs`).
+/// aligned with `src/appshot/redact.rs` and `walker/src/image.rs`.
 public enum WindowExclusion {
     public enum Reason: Equatable, Sendable {
         case excludedApp
@@ -38,7 +38,6 @@ public enum WindowExclusion {
         "ledger-live",
         "io.trezor.suite",
         "trezor-suite",
-        "sh.fatfish.inspector",
         "org.fatfish.app",
     ]
 

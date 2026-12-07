@@ -6,7 +6,7 @@
 # and copies the files under the fatfish home. About 330 MB.
 # Source: huggingface.co/onnx-community/embeddinggemma-2-ONNX at a fixed
 # revision (the text model, int8). License: Apache 2.0, see
-# docs/design/hybrid-search.md.
+# docs/embeddings.md.
 # Usage: sh scripts/fetch-model.sh DEST
 set -eu
 if [ $# -ne 1 ]; then

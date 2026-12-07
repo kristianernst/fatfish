@@ -1,6 +1,6 @@
 #!/bin/sh
-# Offline proofs for FAT-5 search-eval P2s: not a product bin, exclusive temp
-# dir (pre-planted path survives). Does not run the full eval scoring.
+# Offline proofs for search-eval: not a product bin, exclusive temp dir
+# (pre-planted path survives). Does not validate search quality scores.
 # Usage: sh scripts/test-search-eval.sh
 set -eu
 cd "$(dirname "$0")/.."
@@ -20,7 +20,7 @@ export PATH="${HOME}/.cargo/bin:${PATH:-}"
 bins="$(cargo metadata --no-deps --format-version 1 \
   | python3 -c 'import json,sys; m=json.load(sys.stdin)
 for p in m["packages"]:
-  if p["name"]=="fatfish-spikes":
+  if p["name"]=="fatfish":
     print(" ".join(sorted(t["name"] for t in p["targets"] if "bin" in t["kind"])))')"
 case " $bins " in
   *" search-eval "*) fail "not-a-bin" "search-eval still a bin target: $bins" ;;
@@ -29,7 +29,7 @@ esac
 examples="$(cargo metadata --no-deps --format-version 1 \
   | python3 -c 'import json,sys; m=json.load(sys.stdin)
 for p in m["packages"]:
-  if p["name"]=="fatfish-spikes":
+  if p["name"]=="fatfish":
     print(" ".join(sorted(t["name"] for t in p["targets"] if "example" in t["kind"])))')"
 case " $examples " in
   *" search-eval "*) ok "example-target: search-eval listed ($examples)" ;;

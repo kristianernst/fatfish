@@ -138,7 +138,7 @@ private struct ShareRow: View {
             }
         case .running, .paused:
             let paused = onboard.flow.capture == .paused
-            let mark: ShareTile.Mark = if let sharing = onboard.sharing {
+            let mark: ItemIcon.Mark = if let sharing = onboard.sharing {
                 sharing == onboard.shareTarget?.name ? .app(sharing) : .symbol("square.on.square")
             } else {
                 .symbol("mic")
@@ -158,11 +158,11 @@ private struct ShareRow: View {
     }
 
     private func line(
-        _ mark: ShareTile.Mark, _ title: String, @ViewBuilder detail: () -> some View, @ViewBuilder trailing: () -> some View
+        _ mark: ItemIcon.Mark, _ title: String, @ViewBuilder detail: () -> some View, @ViewBuilder trailing: () -> some View
     ) -> some View {
         let palette = AppPalette.of(scheme)
         return HStack(spacing: 10) {
-            ShareTile(mark: mark)
+            ItemIcon(mark: mark)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.controlStrong).foregroundStyle(palette.ink.color).lineLimit(1)
                 detail().font(.quiet).foregroundStyle(palette.ink3.color).lineLimit(1)
@@ -172,48 +172,6 @@ private struct ShareRow: View {
         }
         .padding(.vertical, 9)
         .accessibilityElement(children: .contain)
-    }
-}
-
-/// A 16 pt squircle: the shared app's own icon, its initial until that loads, or a glyph.
-private struct ShareTile: View {
-    enum Mark {
-        case app(String), symbol(String)
-    }
-
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    let mark: Mark
-
-    var body: some View {
-        let palette = AppPalette.of(scheme)
-        let tile = RoundedRectangle(cornerRadius: Metric.iconRadius(Metric.icon), style: .continuous)
-        Group {
-            if let icon = appName.flatMap({ model.icons[$0] }) {
-                Image(nsImage: icon).resizable().interpolation(.high)
-            } else {
-                glyph
-                    .font(.tile(Metric.icon))
-                    .foregroundStyle(palette.icon.color)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(palette.panel.color, in: tile)
-                    .overlay { tile.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
-            }
-        }
-        .frame(width: Metric.icon, height: Metric.icon)
-        .task(id: appName) { if let appName { await model.ensureIcon(for: appName) } }
-        .accessibilityHidden(true)
-    }
-
-    private var appName: String? {
-        if case .app(let name) = mark { name } else { nil }
-    }
-
-    @ViewBuilder private var glyph: some View {
-        switch mark {
-        case .app(let name): Text(name.prefix(1))
-        case .symbol(let symbol): Image(systemName: symbol).imageScale(.small)
-        }
     }
 }
 
@@ -594,7 +552,6 @@ private struct EvidenceThumbnail: View {
                     HStack(spacing: 3) {
                         if hovered {
                             if !frame.isPinned { tool("pin", "Keep this frame") { onboard.pin(frame.id) } }
-                            if onboard.canMask, !frame.isMasked { tool("eye.slash", "Mask this frame") { onboard.mask(frame.id) } }
                             tool("xmark", "Remove this frame") { onboard.remove(frame.id) }
                         }
                         if frame.isPinned { badge("pin.fill").accessibilityLabel("Pinned") }
@@ -610,9 +567,7 @@ private struct EvidenceThumbnail: View {
     }
 
     @ViewBuilder private func picture(_ palette: AppPalette) -> some View {
-        if frame.isMasked {
-            MaskedPicture()
-        } else if let image = model.onboard.thumbnails[frame.id] {
+        if let image = model.onboard.thumbnails[frame.id] {
             Image(nsImage: image).resizable().scaledToFill()
         } else if model.isSynthetic, let drawn = SyntheticOnboardData.pictures[frame.id] {
             MiniWindow(picture: drawn, title: frame.windowTitle)
@@ -636,37 +591,5 @@ private struct EvidenceThumbnail: View {
             .frame(width: 20, height: 20)
             .background(palette.elevated.color.opacity(0.92), in: .circle)
             .overlay { Circle().strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
-    }
-}
-
-/// A masked keyframe draws none of its pixels: a quiet card with bars where the words were.
-private struct MaskedPicture: View {
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let palette = AppPalette.of(scheme)
-        let bar = palette.ink3.color.opacity(scheme == .dark ? 0.16 : 0.14)
-        ZStack {
-            palette.panel.color
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach([56, 92, 72] as [CGFloat], id: \.self) { width in
-                    Capsule().fill(bar).frame(width: width, height: 5)
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            HStack(spacing: 4) {
-                Image(systemName: "eye.slash").imageScale(.small)
-                Text("Masked")
-            }
-            .font(.quiet.weight(.medium))
-            .foregroundStyle(palette.ink2.color)
-            .padding(.horizontal, 8)
-            .frame(height: 20)
-            .background(palette.elevated.color, in: .capsule)
-            .overlay { Capsule().strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
-            .padding(8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-        }
     }
 }

@@ -130,13 +130,8 @@ import Testing
         encoding: .utf8)
 
     /// A name with no function behind it draws nothing, silently.
-    @Test(arguments: OrbDirection.allCases)
-    func everyDirectionHasItsMetalFunction(direction: OrbDirection) {
-        #expect(Self.source.contains("[[ stitchable ]] half4 \(direction.shader)(float2 position, half4 color,"))
-    }
-
-    @Test func skyCloudIsTheDefault() {
-        #expect(OrbDirection.recommended == .skyCloud)
+    @Test func skyCloudHasItsMetalFunction() {
+        #expect(Self.source.contains("[[ stitchable ]] half4 skyCloud(float2 position, half4 color,"))
     }
 
     /// The shader stops at the profile's last sample, which is 0: nothing is drawn past the reach.

@@ -1,5 +1,4 @@
-//! Help text. The rewrapped screens are CLI copy v1.14 (BRA-248): the same
-//! words, broken at 55 characters. `version` is unchanged.
+//! Help text, wrapped at 55 characters.
 
 pub const TOP: &str = "\
 Usage: fatfish <command> [options]
@@ -555,11 +554,7 @@ Usage: fatfish forget --id ID [--dry-run] [--json]
 Delete stored items for good. There is no undo. It says
 how many items and coverage gaps it forgot and exits 0,
 also when nothing matched. One selector is required;
-with none, nothing is forgotten and forget exits 64. A
-forget that matches anything, or runs when the rollback
-copy has expired, also deletes journal.pre-upgrade.db,
-the rollback copy; if it can't, nothing is forgotten
-and forget exits 2.
+with none, nothing is forgotten and forget exits 64.
 
 Leftover disk blocks stay encrypted and are unreadable
 without your key. Backups made before this still
@@ -574,9 +569,8 @@ Options
   --all        Every item in the journal
   --yes        Confirm --all
   --dry-run    Show how many items and coverage gaps
-               would go, their first and last capture
-               dates, and whether the pre-upgrade copy
-               would be deleted; delete nothing
+               would go and their first and last
+               capture dates; delete nothing
   --json       Print JSON on a terminal too
 
 Example

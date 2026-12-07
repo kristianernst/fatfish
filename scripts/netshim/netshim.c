@@ -1,4 +1,4 @@
-/* LD_PRELOAD shim for scripts/ort-no-network.sh (FAT-5).
+/* LD_PRELOAD shim for scripts/ort-no-network.sh.
  * Logs every socket(), connect() and name lookup (getaddrinfo,
  * gethostbyname, gethostbyname2, gethostbyname_r) to $NETSHIM_LOG, one
  * line each, then calls the real function. It also logs each dlopen() of

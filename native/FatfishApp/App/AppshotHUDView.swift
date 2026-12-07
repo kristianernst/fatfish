@@ -24,7 +24,7 @@ struct AppshotHUDView: View {
                     .font(.system(size: 13, weight: .medium))
                     .frame(width: 16, height: 16)
                     .accessibilityHidden(true)
-                Text(preview.isMasked ? "Saved, masked" : preview.outcome.sentence)
+                Text(preview.outcome.sentence)
                     .font(.controlStrong)
                     .foregroundStyle(palette.ink.color)
                 if preview.outcome.isStored {

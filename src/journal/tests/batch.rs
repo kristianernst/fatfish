@@ -1,8 +1,5 @@
-//! BRA-221: one transaction per ingest batch, a savepoint per item, FULL sync.
+//! One transaction per ingest batch, a savepoint per item, FULL sync.
 use super::*;
-use std::io::Write;
-use std::os::unix::process::ExitStatusExt;
-use std::process::Stdio;
 
 fn sequences(j: &Journal) -> Vec<Cell> {
     j.db.query(
@@ -29,12 +26,7 @@ fn found(j: &Journal, marker: &str) -> i64 {
 
 /// Every row of the batch that committed is there; nothing else is, not even half an item.
 fn assert_clean(j: &Journal, items: i64) {
-    for table in [
-        "observations",
-        "payloads",
-        "text_search",
-        "observation_expiry",
-    ] {
+    for table in ["observations", "payloads", "text_search"] {
         assert_eq!(count(j, table), items, "{table}");
     }
     assert_eq!(
@@ -122,7 +114,7 @@ fn synchronous_is_full_on_the_write_connection() {
     j.commit_batch().unwrap();
     drop(j);
     // The engine's open (`Journal::open_at`).
-    let clock = crate::policy::clock::ManualClock::new(crate::runtime::sink::wall_now_ns());
+    let clock = crate::clock::ManualClock::new(wall_now_ns());
     let j = Journal::open_at(&f.directory, f.key.as_ref(), false, Box::new(clock)).unwrap();
     assert_eq!(full(&j), Cell::Integer(2));
 }
@@ -137,7 +129,6 @@ fn batch_crash_child() {
     std::io::stdin().read_exact(key.as_mut_slice()).unwrap();
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let mut j = Journal::open_with(&cipher, Path::new(&directory), key.as_ref(), false).unwrap();
-    j.persist_resume().unwrap();
     j.begin_batch(1 << 20).unwrap();
     for (n, marker) in ["batchkilledone", "batchkilledtwo", "batchkilledthree"]
         .into_iter()
@@ -177,32 +168,14 @@ fn a_killed_batch_leaves_all_of_it_or_none() {
         commit(&mut j, s);
         j.commit_batch().unwrap();
         drop(j);
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
+        let dir = f.directory.to_str().unwrap();
+        spawn_crash_child(
             "journal::tests::batch::batch_crash_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("FATFISH_BATCH_CRASH_DIRECTORY", &f.directory)
-        .env("FATFISH_BATCH_CRASH_POINT", point)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-        close_inherited(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(f.key.as_ref())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(
-            output.status.signal(),
-            Some(libc::SIGKILL),
-            "point={point} stderr={}",
-            String::from_utf8_lossy(&output.stderr)
+            &[
+                ("FATFISH_BATCH_CRASH_DIRECTORY", dir),
+                ("FATFISH_BATCH_CRASH_POINT", point),
+            ],
+            f.key.as_ref(),
         );
         let j = f.reopen();
         assert_clean(&j, 2 + killed);

@@ -1,4 +1,4 @@
-//! Carbon H6 512 MiB rolling image ring eviction utility $U(i)$.
+//! 512 MiB rolling image ring eviction utility $U(i)$.
 //!
 //! When total unpinned image payload bytes exceed the ring cap (`512 MiB` by default),
 //! unpinned images are greedily evicted in ascending retention utility order:
@@ -38,7 +38,7 @@ pub struct RingEntry {
     pub dhash: Option<TiledDhash>,
 }
 
-/// Computes Carbon's retention utility $U(i)$ for entry `idx` among currently surviving items
+/// Computes the retention utility $U(i)$ for entry `idx` among currently surviving items
 /// sorted chronologically. Returns `f64::INFINITY` for pinned items.
 pub fn retention_utility(entries: &[RingEntry], alive: &[bool], idx: usize, now_secs: f64) -> f64 {
     let item = &entries[idx];

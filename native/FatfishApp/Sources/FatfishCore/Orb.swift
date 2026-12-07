@@ -69,19 +69,6 @@ public enum EdgeGlow {
     }
 }
 
-/// Three calibrations of one look, a bright sky-and-cloud sphere: one stitchable function each in
-/// App/Onboard/OrbShaders.metal.
-public enum OrbDirection: String, CaseIterable, Hashable, Sendable {
-    case skyCloud
-    case glassCloud
-    case softMist
-
-    /// The FAT-28 design review's pick.
-    public static let recommended = OrbDirection.skyCloud
-
-    public var shader: String { rawValue }
-}
-
 /// The orb's sky, deep to pale. Blue leads every stop and red sits below green: never a purple,
 /// never a neon cyan.
 public struct OrbPalette: Hashable, Sendable {

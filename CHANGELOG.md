@@ -2,6 +2,13 @@
 
 High-level notes for shipped releases.
 
+## v0.2.0 (2026-12-07)
+
+- **Hardened zero-network enforcement:** Removed the legacy localhost HTTP exception from `scripts/no-network.sh` and `scripts/test-supply-chain.sh`, banning TCP/UDP/IP sockets unconditionally across all Rust sources while keeping local Unix domain sockets allowlisted strictly for `embed_ipc` and `onboard/ipc`.
+- **Repository & core cleanup:** Removed retired early spike modules, frozen handoff directories (`assets/`, `contracts/`, `schemas/`, `docs/design/`), obsolete example fixtures, and duplicate shell wrappers, and removed hardcoded paths from `scripts/linux-capture-proof.sh` so the Linux capture proof runs on standard hosts.
+- **Automated public CI:** Rewrote `.github/workflows/ci.yml` to run automatically on `push` to `main` and `pull_request` across Ubuntu 24.04 (full offline Rust + guard + script test suite) and macOS 15.
+- **Flagship documentation & roadmap:** Overhauled `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/scope.md`, `docs/embeddings.md`, and `docs/linux-capture.md`, and added `docs/architecture.md` documenting both the current architecture and the upcoming opt-in automatic all-app capture + extensible adapter design.
+
 ## v0.1.3 (2026-12-07)
 
 - **Resume onboarding across Screen Recording Quit & Reopen:** First-run setup now persists its active step (`permissions` / `sources`) until you click **Start using fatfish**, so macOS quitting and reopening `fatfish.app` after granting Screen Recording returns you straight to Step 2 instead of skipping the rest of onboarding.

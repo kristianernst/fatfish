@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build fatfish from this checkout and install it for this user (BRA-235).
+# Build fatfish from this checkout and install it for this user.
 # Usage: sh scripts/install.sh
 #   FATFISH_BIN_DIR  where the binary goes (default: ~/.local/bin)
 #   CARGO_TARGET_DIR honoured when locating the built binary

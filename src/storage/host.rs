@@ -1,11 +1,16 @@
-use std::fs::{self, File};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
 use std::io::Read;
+#[cfg(test)]
 use std::path::PathBuf;
 
 use zeroize::Zeroizing;
 
+#[cfg(test)]
 pub(crate) struct TempDir(pub(crate) PathBuf);
 
+#[cfg(test)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);

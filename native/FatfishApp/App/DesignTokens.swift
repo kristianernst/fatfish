@@ -122,6 +122,13 @@ extension EnvironmentValues {
     @Entry var solidSurfaces = false
 }
 
+enum GlassStyle {
+    case standard
+    /// Liquid Glass over a denser elevated-grey floor with a 0.5 pt hairline, keeping ink legible
+    /// over bright desktop backdrops.
+    case floored
+}
+
 private struct GlassSurface<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -129,6 +136,7 @@ private struct GlassSurface<S: InsettableShape>: ViewModifier {
     @Environment(\.solidSurfaces) private var solidSurfaces
     let shape: S
     let interactive: Bool
+    let style: GlassStyle
 
     func body(content: Content) -> some View {
         let palette = AppPalette.of(scheme)
@@ -137,16 +145,27 @@ private struct GlassSurface<S: InsettableShape>: ViewModifier {
                 .background(palette.elevated.color, in: shape)
                 .overlay { shape.strokeBorder(palette.border.color, lineWidth: 1).allowsHitTesting(false) }
         } else {
-            // The tint is a floor under the words: whatever the glass is over, the ink keeps its contrast.
-            content
-                .glassEffect(.regular.tint(palette.elevated.color.opacity(0.62)).interactive(interactive), in: shape)
-                .overlay { rim.allowsHitTesting(false) }
+            switch style {
+            case .standard:
+                // The tint is a floor under the words: whatever the glass is over, the ink keeps its contrast.
+                content
+                    .glassEffect(.regular.tint(palette.elevated.color.opacity(0.62)).interactive(interactive), in: shape)
+                    .overlay { standardRim.allowsHitTesting(false) }
+            case .floored:
+                content
+                    .background(palette.elevated.color.opacity(scheme == .dark ? 0.9 : 0.84), in: shape)
+                    .glassEffect(.regular.interactive(interactive), in: shape)
+                    .overlay {
+                        shape.strokeBorder(palette.ink.color.opacity(scheme == .dark ? 0.1 : 0.12), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+            }
         }
     }
 
     /// Light glass over a white page has no edge of its own, so it gets a quiet dark one. Dark glass
     /// catches light along its top: a half-point specular edge that fades down the sides.
-    @ViewBuilder private var rim: some View {
+    @ViewBuilder private var standardRim: some View {
         if scheme == .light {
             shape.strokeBorder(Color.black.opacity(0.11), lineWidth: Metric.hairline)
         } else {
@@ -158,7 +177,9 @@ private struct GlassSurface<S: InsettableShape>: ViewModifier {
 extension View {
     /// Liquid Glass, or a solid surface with a clear edge when the person reduced transparency or
     /// raised contrast.
-    func glassSurface(in shape: some InsettableShape = .capsule, interactive: Bool = false) -> some View {
-        modifier(GlassSurface(shape: shape, interactive: interactive))
+    func glassSurface(
+        in shape: some InsettableShape = .capsule, interactive: Bool = false, style: GlassStyle = .standard
+    ) -> some View {
+        modifier(GlassSurface(shape: shape, interactive: interactive, style: style))
     }
 }

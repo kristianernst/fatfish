@@ -1,17 +1,97 @@
-//! One ingest line (schema v1, BRA-188): `v`, `feeder`, `text`, and an
+//! One ingest line (schema v1): `v`, `feeder`, `text`, and an
 //! optional `ref` and `locator`, at the top level or inside `item`, not both.
-//! A git, shell, transcript or codex line may also carry `captured` at the top level
-//! (BRA-238): a backfilled item keeps the time it happened. A line
+//! A git, shell, transcript, codex or cursor line may also carry `captured` at
+//! the top level: a backfilled item keeps the time it happened. A line
 //! with `gap: true` and only `v` and `feeder` records a coverage gap.
 
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
-use crate::policy::ids::Feeder;
-use crate::runtime::sink::{Issue, Item};
+use crate::ids::Feeder;
 
 const MAX_TEXT_BYTES: usize = 32 * 1024;
+
+/// An agent item's own ref (commit SHA, note id) and repo basename, for display
+/// only. It rides in the encrypted envelope, so forget and expire take it too.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Item {
+    reference: Option<String>,
+    locator: Option<String>,
+}
+
+/// Why a ref, locator or `captured` time is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Issue {
+    TooLong,
+    Empty,
+    Control,
+    Dots,
+    Path,
+    /// Not an RFC 3339 time in UTC (`Z`).
+    Time,
+    Future,
+    /// Already past the text retention.
+    Expired,
+}
+
+impl Issue {
+    /// A ref (200 bytes) or, with `locator`, a locator (512 bytes, a basename).
+    pub fn of(value: &str, locator: bool) -> Option<Self> {
+        let path = value.contains(['/', '\\']);
+        match value {
+            _ if value.len() > if locator { 512 } else { 200 } => Some(Self::TooLong),
+            "" => Some(Self::Empty),
+            _ if value.contains(char::is_control) => Some(Self::Control),
+            "." | ".." if locator => Some(Self::Dots),
+            _ if locator && path => Some(Self::Path),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::TooLong => "field_too_long",
+            _ => "field_invalid",
+        }
+    }
+}
+
+impl Item {
+    /// Over a cap is refused, never truncated. Neither may be empty or hold a
+    /// control character (C0, DEL, C1); a locator is a basename only.
+    pub fn new(reference: Option<&str>, locator: Option<&str>) -> Result<Self, &'static str> {
+        let issues = [
+            reference.and_then(|r| Issue::of(r, false)),
+            locator.and_then(|l| Issue::of(l, true)),
+        ];
+        if issues.contains(&Some(Issue::TooLong)) {
+            return Err("field_too_long");
+        }
+        if let Some(issue) = issues.into_iter().flatten().next() {
+            return Err(issue.code());
+        }
+        Ok(Self {
+            reference: reference.map(str::to_owned),
+            locator: locator.map(str::to_owned),
+        })
+    }
+
+    pub fn reference(&self) -> Option<&str> {
+        self.reference.as_deref()
+    }
+
+    pub(crate) fn json(&self) -> Option<Value> {
+        let mut item = Map::new();
+        if let Some(reference) = &self.reference {
+            item.insert("ref".into(), reference.as_str().into());
+        }
+        if let Some(locator) = &self.locator {
+            item.insert("locator".into(), locator.as_str().into());
+        }
+        (!item.is_empty()).then_some(item.into())
+    }
+}
 
 /// Why a line was refused: its v1 code and, for `field_invalid` and
 /// `field_too_long`, the field (`ref`, `item.locator`, `item`, ...) and why.

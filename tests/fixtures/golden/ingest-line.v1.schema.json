@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:fatfish:agents:ingest-line:1",
+  "title": "fatfish ingest line v1",
+  "$comment": "ref and locator go at the top level or inside the optional item envelope, never both. A locator is a basename (no / or \\), 1 to 512 bytes; maxLength counts characters, x-byte-limits holds the byte bound. An empty item is rejected (field_invalid); leave item out to send none. ref and locator refuse control characters (C0, DEL, C1), and a locator is never . or ..; all are field_invalid. Patterns use ECMA-262 semantics: $ is end of string only. Git, shell, transcript, codex and cursor lines may carry captured at the top level (with or without item) as RFC 3339 UTC ending in Z; captured on any other feeder is unknown_field. The engine also refuses invalid calendar dates, future timestamps, and timestamps past the 30-day retention window. A gap line is v 1, feeder git, note or window, and gap true, and nothing else.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "feeder",
+        "text"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "feeder": {
+          "enum": [
+            "git",
+            "note",
+            "window",
+            "shell",
+            "transcript",
+            "codex",
+            "cursor"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          }
+        },
+        "captured": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+        },
+        "item": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "ref": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+            },
+            "locator": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+$",
+              "not": {
+                "enum": [
+                  ".",
+                  ".."
+                ]
+              }
+            }
+          }
+        }
+      },
+      "dependentSchemas": {
+        "item": {
+          "properties": {
+            "ref": false,
+            "locator": false
+          }
+        },
+        "captured": {
+          "properties": {
+            "feeder": {
+              "enum": [
+                "git",
+                "shell",
+                "transcript",
+                "codex",
+                "cursor"
+              ]
+            }
+          }
+        }
+      },
+      "x-byte-limits": {
+        "text": [
+          1,
+          32768
+        ],
+        "ref": [
+          1,
+          200
+        ],
+        "locator": [
+          1,
+          512
+        ],
+        "item.ref": [
+          1,
+          200
+        ],
+        "item.locator": [
+          1,
+          512
+        ]
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "feeder",
+        "gap"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "feeder": {
+          "enum": [
+            "git",
+            "note",
+            "window"
+          ]
+        },
+        "gap": {
+          "const": true
+        }
+      }
+    }
+  ]
+}

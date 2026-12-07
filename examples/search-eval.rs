@@ -1,4 +1,4 @@
-//! FAT-5 / FAT-26 search-quality eval (measurement only). Dev example, not a product
+//! Search-quality eval (measurement only). Dev example, not a product
 //! binary: `cargo run --example search-eval` via `scripts/search-eval.sh`.
 //! Temp journal, pinned clock, synthetic fixtures under
 //! tests/fixtures/search-eval/. Reports recall@5, recall@10 and MRR overall
@@ -19,13 +19,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fatfish_spikes::engine::{Ask, Engine, Paths, Query, Reads, Status};
-use fatfish_spikes::journal::{
+use fatfish::clock::{ManualClock, WallClock};
+use fatfish::engine::{Ask, Engine, Paths, Query, Reads, Status};
+use fatfish::ids::Feeder;
+use fatfish::journal::{
     self, Encoder, MODEL_ID, QuantizedVec, attach_installed_model, extreme_value_z_top,
     relative_z_cut,
 };
-use fatfish_spikes::policy::clock::{ManualClock, WallClock};
-use fatfish_spikes::policy::ids::Feeder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -954,7 +954,7 @@ fn enable_hybrid(paths: &Paths, wall: Rc<dyn WallClock>) -> Result<(Engine, Stri
         );
     }
 
-    // Before any ORT / Gemma init: never phone home (George / no-network).
+    // Before any ORT / Gemma init: never phone home.
     // SAFETY: single-threaded eval process; set before load_gemma / backfill.
     unsafe {
         env::set_var("ORT_DISABLE_TELEMETRY", "1");

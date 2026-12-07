@@ -1,5 +1,5 @@
 #!/bin/sh
-# Offline test of scripts/install.sh and scripts/smoke.sh (BRA-235). Run by
+# Offline test of scripts/install.sh and scripts/smoke.sh. Run by
 # scripts/check.sh: no real cargo build, no network. Checks:
 #   - both scripts parse (sh -n, and dash -n where dash exists);
 #   - no cargo on PATH: install.sh exits non-zero and prints the rustup line;
