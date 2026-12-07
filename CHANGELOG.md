@@ -2,6 +2,11 @@
 
 High-level notes for shipped releases.
 
+## v0.1.2 (2026-12-07)
+
+- **macOS Dock icon & pinning (`fatfish.app`):** Removed `LSUIElement` so `fatfish.app` shows its desktop icon (`AppIcon.icns`) in the macOS Dock and `Cmd+Tab` switcher and can be pinned with right-click → **Options → Keep in Dock**, while keeping the menu bar fish icon and staying active when the window closes. `--background` and `--snapshot-dir` still stay out of the Dock.
+- **LaunchServices registration & installer:** `scripts/install-bin.sh` now registers installed macOS app bundles with `lsregister -f`, bumps `CFBundleVersion` via `$(CURRENT_PROJECT_VERSION)`, supports `FATFISH_APP_DIR`, and directs first-time macOS installs straight to opening `fatfish.app`.
+
 ## v0.1.1 (2026-12-07)
 
 - **In-app first-run setup (`fatfish.app`):** Opening `fatfish.app` on an uninitialized Mac now guides you through a 3-step Liquid Glass setup inside the app instead of telling you to run `fatfish init` in a terminal:

@@ -323,16 +323,23 @@ if [ "$st" -ne 0 ] || ! grep -q "fatfish 9.9.5 (release)" "$tmp/out" ||
   sed 's/^/  out: /' "$tmp/out" >>"$tmp/err"
   bad "release, macOS: want fatfish and fatfish.app installed, no walker (exit $st)"
 fi
-grep -qx "Next: run fatfish init to set up your encrypted journal on this machine." "$tmp/out" &&
-  grep -qx "Then open fatfish from ~/Applications. It lives in the menu bar." "$tmp/out" ||
-  bad "release, macOS first install: want fatfish init, then the app"
+grep -qx "Next: open ~/Applications/fatfish.app to set up your encrypted journal (or run fatfish init)." "$tmp/out" &&
+  grep -qx "It shows in the Dock (right-click -> Options -> Keep in Dock to pin it) and stays in the menu bar." "$tmp/out" ||
+  bad "release, macOS first install: want in-app setup and Dock hint"
 # An upgrade (a key file exists, here under XDG_CONFIG_HOME) says nothing more.
 mkdir -p "$tmp/xdg/fatfish"
 : >"$tmp/xdg/fatfish/agents.key"
 rm -rf "$tmp/rdest"
 release Darwin arm64 XDG_CONFIG_HOME="$tmp/xdg"
-[ "$st" -eq 0 ] && ! grep -q '^Next:' "$tmp/out" && ! grep -q '^Then open' "$tmp/out" ||
+[ "$st" -eq 0 ] && ! grep -q '^Next:' "$tmp/out" && ! grep -q '^It shows in the Dock' "$tmp/out" ||
   bad "release, macOS upgrade: want no next steps (exit $st)"
+# FATFISH_APP_DIR overrides where macOS fatfish.app is installed.
+rm -rf "$tmp/rdest" "$tmp/custom-apps"
+release Darwin arm64 FATFISH_APP_DIR="$tmp/custom-apps"
+[ "$st" -eq 0 ] && [ -f "$tmp/custom-apps/fatfish.app/Contents/Info.plist" ] &&
+  [ ! -e "$tmp/rhome/Applications" ] &&
+  grep -qx "Next: open $tmp/custom-apps/fatfish.app to set up your encrypted journal (or run fatfish init)." "$tmp/out" ||
+  bad "release, macOS FATFISH_APP_DIR: want app installed into custom dir (exit $st)"
 rm -rf "$tmp/rdest"
 echo "0000000000000000000000000000000000000000000000000000000000000000  fatfish-linux-x86_64.tar.gz" \
   >"$rel/fatfish-linux-x86_64.tar.gz.sha256"

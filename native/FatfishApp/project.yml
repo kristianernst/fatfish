@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
-    MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "0.1.2"
+    CURRENT_PROJECT_VERSION: "3"
 packages:
   FatfishApp:
     path: .
@@ -44,9 +44,8 @@ targets:
         CFBundleDisplayName: fatfish
         CFBundleIconFile: AppIcon
         CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.productivity
-        # A menu bar app: no Dock icon.
-        LSUIElement: true
         # /onboard asks for the microphone only when the person turns it on.
         NSMicrophoneUsageDescription: fatfish turns what you say while you explain a task into words, on this Mac. The audio is not kept and nothing is sent anywhere.
         NSSpeechRecognitionUsageDescription: fatfish recognises what you say while you explain a task on this Mac only. Nothing is sent to Apple or anyone else.

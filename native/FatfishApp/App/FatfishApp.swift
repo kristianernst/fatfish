@@ -61,8 +61,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_: Notification) {
         if let directory = LaunchOptions.current.snapshotDirectory {
+            NSApp.setActivationPolicy(.prohibited)
             Task { exit(await Snapshot.write(to: directory)) }
             return
+        }
+        if LaunchOptions.current.background {
+            NSApp.setActivationPolicy(.accessory)
         }
         // The fish silhouette from the bundle, drawn in the menu bar's own colour.
         let fish = NSImage(named: "MenuBarIcon") ?? NSImage(systemSymbolName: "fish", accessibilityDescription: nil) ?? NSImage()
@@ -98,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.shutdown()
     }
 
-    /// A menu bar app stays when its window closes.
+    /// Stay running in the Dock and menu bar when the window closes so hotkeys keep working.
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
@@ -107,6 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showTimeline() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
         NSApp.activate()
         if let existing = timelineWindow {
             existing.window?.makeKeyAndOrderFront(nil)

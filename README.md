@@ -134,7 +134,7 @@ fatfish feed-transcripts
 
 ### The fatfish window (macOS)
 
-A native menu-bar app for macOS 26 or newer shows a timeline of what was captured, searches it, adds notes, explains tasks in `/onboard`, and walks you through first-time setup without needing a terminal. Prebuilt macOS releases install `~/Applications/fatfish.app` automatically alongside `~/.local/bin/fatfish`. On a brand-new Mac, opening `fatfish.app` shows a welcome screen that creates your encrypted journal when you click **Set up fatfish** (never automatically at launch), lets you drag the `fatfish.app` icon straight into macOS System Settings for permissions, and lets you choose which sources to turn on (everything starts off). It forgets only after showing what would go and asking twice, and it opens no network port.
+A native macOS app for macOS 26 or newer shows a timeline of what was captured, searches it, adds notes, explains tasks in `/onboard`, and walks you through first-time setup without needing a terminal. Prebuilt macOS releases install `~/Applications/fatfish.app` automatically alongside `~/.local/bin/fatfish` (override with `FATFISH_APP_DIR`). On a brand-new Mac, opening `fatfish.app` shows a welcome screen that creates your encrypted journal when you click **Set up fatfish** (never automatically at launch), lets you drag the `fatfish.app` icon straight into macOS System Settings for permissions, and lets you choose which sources to turn on (everything starts off). It forgets only after showing what would go and asking twice, and it opens no network port.
 
 If you build from source instead, you need Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`):
 
@@ -143,7 +143,7 @@ sh scripts/build-app.sh ~/Applications/fatfish.app
 open ~/Applications/fatfish.app
 ```
 
-The fish icon in the menu bar reopens the window. A lime dot on it means capture is on; an amber dot means something needs you, and its menu says what. Prebuilt release bundles are ad-hoc signed, so no Apple developer account is needed. `fatfish.app/Contents/MacOS/fatfish --synthetic` runs it over made-up data, without reading your journal.
+`fatfish.app` shows in the Dock (right-click → **Options → Keep in Dock** to pin it) and also keeps a fish icon in the menu bar so closing the window keeps hotkeys running; clicking either icon reopens the window. A lime dot on the menu bar fish means capture is on; an amber dot means something needs you, and its menu says what. Prebuilt release bundles are ad-hoc signed, so no Apple developer account is needed. `fatfish.app/Contents/MacOS/fatfish --synthetic` runs it over made-up data, without reading your journal.
 
 Press Control-Option-Command-F, or choose Capture front window from the fish menu, to store the front window's title and text as a window capture. It captures only when you ask, never in the background, skips password fields, and keeps at most 30 KB. To grant **Accessibility** or **Screen Recording** (for window pictures and `/onboard`), open **Settings → Permissions** in `fatfish.app`, click **Open Settings** on a row, and **drag the `Drag app` icon chip straight into the macOS Privacy list**—the row flips to Allowed automatically as soon as macOS grants it. To keep permissions across local source rebuilds, create a self-signed certificate once in Keychain Access (`Certificate Assistant → Create a Certificate`, name `fatfish`, type Code Signing); local `build-app.sh` signs with it automatically when present. `fatfish forget --feeder window` deletes every window capture.
 
