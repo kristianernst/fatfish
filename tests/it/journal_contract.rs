@@ -388,15 +388,16 @@ INSERT INTO payloads VALUES('p-webp2','personal','image','window-webp/1','image/
         seed()
     ));
 
-    // sessions + session_links enforce FKs (ON DELETE SET NULL & ON DELETE CASCADE).
+    // sessions + session_links + session_frames enforce FKs (ON DELETE CASCADE).
     let remaining = ok(&format!(
-        "{}INSERT INTO sessions VALUES('sess-1','personal','slug','Title','active','2026-09-11T08:15:00Z','2026-09-11T08:15:00Z','o1');
-INSERT INTO session_links VALUES('sess-1','o1','evidence','2026-09-11T08:15:00Z');
+        "{}INSERT INTO sessions VALUES('sess-1','personal','slug','committed','walkthrough','o1','2026-09-11T08:15:00Z','2026-09-11T08:15:00Z','2026-09-11T08:15:00Z');
+INSERT INTO session_links VALUES('sess-1','o1',NULL,'evidence','cap','2026-09-11T08:15:00Z');
+INSERT INTO session_frames VALUES('f-1','sess-1','o1',1,1,1,1,'pinned','cap',X'89504e47','2026-09-11T08:15:00Z');
 DELETE FROM observations WHERE observation_id='o1';
-SELECT ifnull(brief_observation_id,'NULL') || ':' || (SELECT count(*) FROM session_links) FROM sessions WHERE session_id='sess-1';",
+SELECT (SELECT count(*) FROM sessions) || ':' || (SELECT count(*) FROM session_links) || ':' || (SELECT count(*) FROM session_frames);",
         seed()
     ));
-    assert_eq!(remaining, "NULL:0");
+    assert_eq!(remaining, "0:0:0");
 }
 
 #[test]

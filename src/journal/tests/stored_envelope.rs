@@ -186,6 +186,7 @@ CREATE TABLE embedding_v5 (
 ";
 
 const V5_SWAP: &str = "
+DROP TABLE IF EXISTS session_frames;
 DROP TABLE IF EXISTS appshot_meta;
 DROP TABLE IF EXISTS session_links;
 DROP TABLE IF EXISTS sessions;
@@ -613,14 +614,24 @@ fn format_6_supports_webp_dhash_and_sessions_cascade() {
         Cell::Integer(1)
     );
 
-    // Verify sessions + session_links FK behavior on forget.
+    // Verify sessions + session_links + session_frames FK cascade behavior on forget.
     j.db.execute(
-        "INSERT INTO sessions VALUES('sess-1','personal','auth-fix','Auth fix','active',?1,?1,?2)",
+        "INSERT INTO sessions VALUES('sess-1','personal','auth-fix','committed','walkthrough',?2,?1,?1,?1)",
         &[Param::Text(NOW), Param::Text(&obs_id)],
     )
     .unwrap();
     j.db.execute(
-        "INSERT INTO session_links VALUES('sess-1',?1,'evidence',?2)",
+        "INSERT INTO session_links VALUES('sess-1',?1,NULL,'produced','brief',?2)",
+        &[Param::Text(&obs_id), Param::Text(NOW)],
+    )
+    .unwrap();
+    j.db.execute(
+        "INSERT INTO session_links VALUES('sess-1',NULL,'repo:fatfish','anchor','repo:fatfish',?1)",
+        &[Param::Text(NOW)],
+    )
+    .unwrap();
+    j.db.execute(
+        "INSERT INTO session_frames VALUES('frame-1','sess-1',?1,1,1,1,1,'pinned','cap',X'89504e47',?2)",
         &[Param::Text(&obs_id), Param::Text(NOW)],
     )
     .unwrap();
@@ -634,12 +645,12 @@ fn format_6_supports_webp_dhash_and_sessions_cascade() {
     .unwrap();
     assert_eq!(
         j.db.scalar(
-            "SELECT brief_observation_id FROM sessions WHERE session_id='sess-1'",
+            "SELECT count(*) FROM sessions WHERE session_id='sess-1'",
             &[]
         )
         .unwrap(),
-        Cell::Null,
-        "ON DELETE SET NULL on sessions.brief_observation_id"
+        Cell::Integer(0),
+        "ON DELETE CASCADE on sessions.brief_item_id"
     );
     assert_eq!(
         j.db.scalar(
@@ -649,5 +660,14 @@ fn format_6_supports_webp_dhash_and_sessions_cascade() {
         .unwrap(),
         Cell::Integer(0),
         "ON DELETE CASCADE on session_links"
+    );
+    assert_eq!(
+        j.db.scalar(
+            "SELECT count(*) FROM session_frames WHERE session_id='sess-1'",
+            &[]
+        )
+        .unwrap(),
+        Cell::Integer(0),
+        "ON DELETE CASCADE on session_frames"
     );
 }

@@ -59,6 +59,27 @@ impl Journal {
                 _ => return Err("journal_modality_invalid".into()),
             }
         }
+        if self.db.scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_frames'",
+            &[],
+        )? == Cell::Integer(1)
+        {
+            let images_after = expiry(&now, -7)?;
+            let sf_rows = self.db.query(
+                "SELECT count(*), coalesce(sum(length(sf.png_bytes)), 0) \
+                 FROM session_frames sf JOIN sessions s USING(session_id) \
+                 WHERE s.workspace_id=?1 AND sf.created_at>?2",
+                &[Param::Text(workspace.as_str()), Param::Text(&images_after)],
+            )?;
+            if let Some(row) = sf_rows.first() {
+                report.image_payloads = report
+                    .image_payloads
+                    .saturating_add(integer(row[0].clone())? as u64);
+                report.image_bytes = report
+                    .image_bytes
+                    .saturating_add(integer(row[1].clone())? as u64);
+            }
+        }
         Ok(report)
     }
 
@@ -688,10 +709,18 @@ impl Journal {
     pub fn preview_forget(&self, scope: &Forget) -> Result<u64, String> {
         let (predicate, values) = forget_predicate(scope)?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
-        Ok(integer(self.db.scalar(
-            &format!("SELECT count(*) FROM observations WHERE {predicate}"),
-            &params,
-        )?)? as u64)
+        let has_sessions = self.db.scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','session_links')",
+            &[],
+        )? == Cell::Integer(2);
+        let sql = if has_sessions && matches!(scope, Forget::Item { .. }) {
+            format!(
+                "SELECT count(*) FROM observations WHERE ({predicate}) OR (workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL))"
+            )
+        } else {
+            format!("SELECT count(*) FROM observations WHERE {predicate}")
+        };
+        Ok(integer(self.db.scalar(&sql, &params)?)? as u64)
     }
 
     /// How many coverage gaps `forget` would delete: every one for `--all`, none otherwise.
@@ -753,12 +782,30 @@ impl Journal {
                 Vec::new()
             };
         transaction(&self.db, || {
+            let has_sessions = self.db.scalar(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','session_links')",
+                &[],
+            )? == Cell::Integer(2);
+            if has_sessions && matches!(scope, Forget::Item { .. }) {
+                // Deleting an onboard Task Brief must also forget all linked child scene/frame observations.
+                self.db.execute(
+                    "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)",
+                    &params,
+                )?;
+            }
             self.db.execute(
                 &format!("DELETE FROM observations WHERE {predicate}"),
                 &params,
             )?;
             if matches!(scope, Forget::All) {
                 self.db.execute("DELETE FROM coverage_gaps", &[])?;
+                if self.db.scalar(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+                    &[],
+                )? == Cell::Integer(1)
+                {
+                    self.db.execute("DELETE FROM sessions", &[])?;
+                }
             }
             collect_orphans(&self.db)
         })?;
@@ -857,14 +904,25 @@ impl Snapshot {
         let (predicate, values) = forget_predicate(scope)?;
         let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         params.push(Param::Text(&now));
+        let has_sessions = self.db.scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','session_links')",
+            &[],
+        )? == Cell::Integer(2);
+        let where_clause = if has_sessions && matches!(scope, Forget::Item { .. }) {
+            format!(
+                "(({predicate}) OR (workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)))"
+            )
+        } else {
+            format!("({predicate})")
+        };
         let sql = if format_version_of(&self.db)? >= 6 {
             format!(
-                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND expires_at_utc>?{}",
+                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {where_clause} AND expires_at_utc>?{}",
                 params.len()
             )
         } else {
             format!(
-                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
+                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {where_clause} AND NOT EXISTS(SELECT 1 FROM observation_expiry e WHERE e.observation_id=observations.observation_id AND e.expires_at_utc<=?{})",
                 params.len()
             )
         };
@@ -956,10 +1014,22 @@ pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String
     } else {
         "SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observation_expiry WHERE expires_at_utc<=?1)"
     };
-    let records = db.scalar(records_sql, &[Param::Text(now)])? != Cell::Integer(0);
+    let mut records = db.scalar(records_sql, &[Param::Text(now)])? != Cell::Integer(0);
+    let seven_days_ago = expiry(now, -7)?;
+    if !records
+        && db.scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_frames'",
+            &[],
+        )? == Cell::Integer(1)
+    {
+        records = db.scalar(
+            "SELECT EXISTS(SELECT 1 FROM session_frames WHERE created_at<=?1)",
+            &[Param::Text(&seven_days_ago)],
+        )? != Cell::Integer(0);
+    }
     let gaps = db.scalar(
         "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
-        &[Param::Text(&expiry(now, -7)?)],
+        &[Param::Text(&seven_days_ago)],
     )? != Cell::Integer(0);
     Ok((records, gaps))
 }
@@ -1077,6 +1147,17 @@ pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
             "DELETE FROM coverage_gaps WHERE wall_end_utc<=?1",
             &[Param::Text(&gaps_before)],
         )?;
+        if db.scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_frames'",
+            &[],
+        )? == Cell::Integer(1)
+        {
+            // Enforce fatfish's 7-day image retention rule on cold session_frames PNGs.
+            db.execute(
+                "DELETE FROM session_frames WHERE created_at<=?1",
+                &[Param::Text(&gaps_before)],
+            )?;
+        }
         collect_orphans(db)
     })
 }
@@ -1105,6 +1186,16 @@ fn collect_orphans(db: &Connection) -> Result<(), String> {
     }
     db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
     db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
+    if db.scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+        &[],
+    )? == Cell::Integer(1)
+    {
+        db.execute(
+            "DELETE FROM sessions WHERE brief_item_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.observation_id=sessions.brief_item_id)",
+            &[],
+        )?;
+    }
     db.execute(
         "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
         &[],
@@ -1381,6 +1472,13 @@ fn forget_predicate(scope: &Forget) -> Result<(&'static str, Vec<String>), Strin
             "workspace_id=?1 AND observation_id=?2",
             vec![workspace.as_str().into(), observation_id.clone()],
         ),
+        Forget::Ref {
+            workspace,
+            reference,
+        } => (
+            "workspace_id=?1 AND (json_extract(envelope_json,'$.item.ref')=?2 OR (substr(?2,1,8)='onboard:' AND substr(json_extract(envelope_json,'$.item.ref'),1,length(?2)+1)=?2||':'))",
+            vec![workspace.as_str().into(), reference.clone()],
+        ),
         Forget::All => ("1", vec![]),
     })
 }
@@ -1405,6 +1503,19 @@ fn forget_matches_submission(
         Forget::Workspace(workspace) => submission.workspace == *workspace,
         // A pending submission has no observation id yet.
         Forget::Item { .. } => false,
+        Forget::Ref {
+            workspace,
+            reference,
+        } => {
+            submission.workspace == *workspace
+                && submission.metadata["item"]["ref"]
+                    .as_str()
+                    .is_some_and(|r| {
+                        r == reference
+                            || (reference.starts_with("onboard:")
+                                && r.starts_with(&format!("{reference}:")))
+                    })
+        }
         Forget::All => true,
     })
 }

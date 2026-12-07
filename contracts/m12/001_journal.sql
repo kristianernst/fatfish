@@ -161,22 +161,43 @@ CREATE TABLE embedding (
 
 CREATE TABLE sessions (
   session_id TEXT PRIMARY KEY,
-  workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+  workspace_id TEXT NOT NULL DEFAULT 'agents' REFERENCES workspaces(workspace_id),
   slug TEXT NOT NULL,
-  title TEXT NOT NULL,
-  status TEXT NOT NULL,
-  created_at_utc TEXT NOT NULL,
-  updated_at_utc TEXT NOT NULL,
-  brief_observation_id TEXT REFERENCES observations(observation_id) ON DELETE SET NULL
+  status TEXT NOT NULL CHECK(status IN ('draft','active','paused','committed','discarded','expired')),
+  mode TEXT NOT NULL DEFAULT 'walkthrough',
+  brief_item_id TEXT REFERENCES observations(observation_id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  committed_at TEXT,
+  UNIQUE(workspace_id, slug)
 ) STRICT;
-CREATE INDEX sessions_by_workspace_updated ON sessions(workspace_id,updated_at_utc);
+CREATE INDEX sessions_by_workspace_updated ON sessions(workspace_id,updated_at);
 
 CREATE TABLE session_links (
   session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-  observation_id TEXT NOT NULL REFERENCES observations(observation_id) ON DELETE CASCADE,
-  relation TEXT NOT NULL,
-  created_at_utc TEXT NOT NULL,
-  PRIMARY KEY(session_id,observation_id,relation)
-) WITHOUT ROWID, STRICT;
+  item_id TEXT REFERENCES observations(observation_id) ON DELETE CASCADE,
+  anchor TEXT,
+  relation TEXT NOT NULL CHECK(relation IN ('anchor','evidence','pinned','cited','produced')),
+  caption TEXT,
+  created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX session_links_by_session ON session_links(session_id);
+CREATE INDEX session_links_by_item ON session_links(item_id);
+CREATE INDEX session_links_by_anchor ON session_links(anchor);
+
+CREATE TABLE session_frames (
+  frame_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  item_id TEXT REFERENCES observations(observation_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  scene_id INTEGER,
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  relation TEXT NOT NULL CHECK(relation IN ('pinned','cited','evidence')),
+  caption TEXT NOT NULL,
+  png_bytes BLOB NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX session_frames_by_session ON session_frames(session_id, seq);
 
 CREATE TABLE appshot_meta (observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE, tiled_dhash BLOB CHECK(tiled_dhash IS NULL OR length(tiled_dhash)=128), pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))) STRICT;

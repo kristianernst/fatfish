@@ -656,6 +656,54 @@ impl VerifiedCipher {
         self.keyed(path, key, readonly, raw, None)
     }
 
+    /// Opens an ephemeral `/onboard` hot SQLCipher store keyed with a per-session
+    /// 32-byte raw DEK (`PRAGMA cipher_compatibility = 4`, `temp_store = MEMORY`,
+    /// `journal_mode = WAL`, `synchronous = NORMAL`).
+    pub(crate) fn open_hot(
+        &self,
+        path: &Path,
+        key: &[u8],
+        readonly: bool,
+    ) -> Result<Connection, String> {
+        if key.len() != 32 {
+            return Err("key_must_be_32_bytes".into());
+        }
+        let path = &canonical_store_path(path);
+        if !path.is_absolute()
+            || !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        {
+            return Err("reserved_database_required".into());
+        }
+        let connection = self.api.connection(path, readonly)?;
+        connection.key(key, true)?;
+        connection.execute("PRAGMA cipher_compatibility = 4", &[])?;
+        connection.scalar("SELECT count(*) FROM sqlite_schema", &[])?;
+        for sql in [
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA secure_delete=ON",
+            "PRAGMA foreign_keys=ON",
+            "PRAGMA mmap_size=0",
+            "PRAGMA busy_timeout=5000",
+            "PRAGMA synchronous=NORMAL",
+        ] {
+            connection.execute(sql, &[])?;
+        }
+        if readonly {
+            connection.execute("PRAGMA query_only=ON", &[])?;
+        } else {
+            connection.execute("PRAGMA journal_mode=WAL", &[])?;
+        }
+        if connection.scalar_text("PRAGMA temp_store")? != "2"
+            || connection.scalar_text("PRAGMA secure_delete")? != "1"
+            || connection.scalar_text("PRAGMA foreign_keys")? != "1"
+            || connection.scalar_text("PRAGMA synchronous")? != "1"
+            || (!readonly && connection.scalar_text("PRAGMA journal_mode")? != "wal")
+        {
+            return Err("unsafe_runtime_settings".into());
+        }
+        Ok(connection)
+    }
+
     fn keyed(
         &self,
         path: &Path,

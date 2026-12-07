@@ -227,6 +227,7 @@ pub enum Status {
 pub enum Selector {
     Id(String),
     Feeder(Feeder),
+    Ref(String),
     All,
 }
 
@@ -486,6 +487,25 @@ impl Engine {
                 hold,
             });
         }
+        self.store_admitted(line)
+    }
+
+    /// Commits a human-confirmed `/onboard` note inside an already-open batch transaction
+    /// while strictly respecting `source_consent` (`notes` must be enabled and not paused).
+    pub(crate) fn store_confirmed_onboard_note(&mut self, line: &Line) -> Result<Status, Error> {
+        if line.feeder != Feeder::Note {
+            return Err(Error::of("usage"));
+        }
+        if let Some(hold) = self.admit(Feeder::Note)? {
+            return Ok(Status::Refused {
+                feeder: Feeder::Note,
+                hold,
+            });
+        }
+        self.store_admitted(line)
+    }
+
+    fn store_admitted(&mut self, line: &Line) -> Result<Status, Error> {
         let (workspace, source) = (agents(), source(line.feeder));
         let journal = self.runtime.sink();
         let now = OffsetDateTime::from_unix_timestamp_nanos(journal.wall_now_ns().into())
@@ -904,10 +924,12 @@ impl Engine {
         // Nothing is in flight between calls: each line commits before the next.
         let journal = self.runtime.sink_mut();
         let (items, gaps) = journal.forget_counted(&scope(selector), || Ok(()))?;
+        let copy_deleted = journal.pre_upgrade_copy_dropped();
+        cleanup_forgotten_onboard_views(journal, selector);
         Ok(Forgot {
             items,
             gaps,
-            copy_deleted: journal.pre_upgrade_copy_dropped(),
+            copy_deleted,
         })
     }
 
@@ -1104,8 +1126,14 @@ pub trait Reads {
         };
         let journal = self.journal();
         let terms = (!words.is_empty()).then_some(terms);
-        let (records, more) = journal.context(&agents(), terms, &filter)?;
+        let (mut records, more) = journal.context(&agents(), terms, &filter)?;
+        let one_hop_hits = surface_one_hop_onboard_briefs(journal, &words, &filter, &mut records)?;
         let items: Vec<_> = records.iter().filter_map(fields).collect();
+        let hop_refs: std::collections::BTreeMap<&str, usize> = one_hop_hits
+            .iter()
+            .map(|(id, count)| (id.as_str(), *count))
+            .collect();
+        let items = context::rank_with_onboard_prior(items, &hop_refs);
         let empty =
             items.is_empty() && journal.recent(&agents(), &Filter::default(), 1)?.is_empty();
         Ok(context::pack(
@@ -1281,6 +1309,16 @@ fn write_key(path: &Path, key: &[u8; 32]) -> Result<(), Error> {
     fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|_| Error::of("internal"))
+}
+
+/// Reads and verifies the 32-byte `agents.key` (same permission/owner/no-symlink checks as open).
+pub fn read_key_bytes(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
+    read_key(paths)
+}
+
+/// Applies Time Machine exclusion xattr on macOS (best effort, no-op on other OSes).
+pub(crate) fn exclude_from_backup_path(path: &Path) {
+    exclude_from_backup(path);
 }
 
 /// The key must be a 32-byte regular file this user owns, readable by no one
@@ -1565,7 +1603,124 @@ fn scope(selector: &Selector) -> Forget {
             workspace: agents(),
             source: source(*feeder),
         },
+        Selector::Ref(reference) => Forget::Ref {
+            workspace: agents(),
+            reference: reference.clone(),
+        },
         Selector::All => Forget::All,
+    }
+}
+
+fn surface_one_hop_onboard_briefs(
+    journal: &Journal,
+    words: &[&str],
+    filter: &Filter,
+    records: &mut Vec<Record>,
+) -> Result<std::collections::BTreeMap<String, usize>, Error> {
+    if !filter.feeders.is_empty() && !filter.feeders.contains(&Feeder::Note) {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let existing_ids: std::collections::BTreeSet<String> = records
+        .iter()
+        .filter_map(|r| r.envelope["observation_id"].as_str().map(str::to_owned))
+        .collect();
+    let cand_ids: Vec<&str> = existing_ids.iter().map(String::as_str).collect();
+    let cand_locators: Vec<String> = records
+        .iter()
+        .filter_map(|r| r.envelope["item"]["locator"].as_str().map(str::to_owned))
+        .collect();
+    let loc_refs: Vec<&str> = cand_locators.iter().map(String::as_str).collect();
+    let matched =
+        crate::onboard::compact::lookup_one_hop_briefs(journal, words, &cand_ids, &loc_refs)?;
+    let mut boosts = std::collections::BTreeMap::new();
+    let ws = agents();
+    for (brief_id, count) in matched {
+        boosts.insert(brief_id.clone(), count);
+        if existing_ids.contains(&brief_id) {
+            continue;
+        }
+        if let Some(record) = journal.item(&ws, &brief_id)? {
+            let within_since = match filter.since.as_deref() {
+                Some(since) => record.envelope["time"]["wall_start"]
+                    .as_str()
+                    .is_some_and(|w| w >= since),
+                None => true,
+            };
+            if within_since {
+                records.push(record);
+            }
+        }
+    }
+    Ok(boosts)
+}
+
+fn cleanup_forgotten_onboard_views(journal: &Journal, selector: &Selector) {
+    let Ok(root) = crate::onboard::hot::onboard_root_from_journal_dir(journal.directory()) else {
+        return;
+    };
+    if matches!(selector, Selector::All) {
+        let _ = crate::onboard::hot::cleanup_views(&root, None);
+        return;
+    }
+    let views_dir = root.join("views");
+    if crate::onboard::verify_private_dir(&root).is_err()
+        || crate::onboard::verify_private_dir(&views_dir).is_err()
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&views_dir) else {
+        return;
+    };
+    let mut live_sessions = std::collections::BTreeSet::new();
+    if crate::onboard::compact::has_onboard_tables(journal.db()).unwrap_or(false) {
+        let mut cursor = String::new();
+        loop {
+            let Ok(rows) = journal.db().query(
+                "SELECT session_id FROM sessions WHERE session_id>?1 ORDER BY session_id ASC LIMIT 500",
+                &[crate::storage::Param::Text(&cursor)],
+            ) else {
+                break;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for r in &rows {
+                if let Some(crate::storage::Cell::Text(s)) = r.first() {
+                    cursor = s.clone();
+                    live_sessions.insert(s.clone());
+                }
+            }
+            if rows.len() < 500 {
+                break;
+            }
+        }
+    }
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(uuid) = name.to_str() else { continue };
+        let still_hot = fs::symlink_metadata(root.join(uuid)).is_ok();
+        if !still_hot && !live_sessions.contains(uuid) {
+            let _ = crate::onboard::hot::cleanup_views(&root, Some(uuid));
+        } else if !live_sessions.contains(uuid)
+            || matches!(
+                selector,
+                Selector::Id(_) | Selector::Ref(_) | Selector::Feeder(_)
+            )
+        {
+            // Wipe exported cold-frame view PNGs whenever a session is forgotten (even with
+            // `--hold 24h`) or a frame/ref/feeder is forgotten; active hot `f-*.png` views stay intact.
+            let sess_views = views_dir.join(uuid);
+            if crate::onboard::verify_private_dir(&sess_views).is_ok()
+                && let Ok(files) = fs::read_dir(&sess_views)
+            {
+                for f in files.flatten() {
+                    let fname = f.file_name();
+                    if fname.to_str().is_some_and(|n| n.starts_with("cold-f-")) {
+                        let _ = fs::remove_file(f.path());
+                    }
+                }
+            }
+        }
     }
 }
 

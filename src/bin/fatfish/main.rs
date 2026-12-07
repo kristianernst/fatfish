@@ -8,6 +8,7 @@ mod desktop;
 mod feed;
 mod feed_git;
 mod help;
+mod onboard;
 mod rows;
 mod rpc;
 mod status;
@@ -71,7 +72,7 @@ fn options(command: &str) -> &'static [&'static str] {
             "--moments",
         ],
         "show" => &["--id", "--image", "--out"],
-        "forget" => &["--id", "--feeder", "--all", "--yes", "--dry-run"],
+        "forget" => &["--id", "--feeder", "--ref", "--all", "--yes", "--dry-run"],
         "context" => &["--budget", "--since", "--feeder"],
         "embed" => &[
             "--backfill",
@@ -231,6 +232,9 @@ fn main() -> ExitCode {
     unsafe { std::env::set_var(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1) };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let json = !std::io::stdout().is_terminal() || raw.iter().any(|a| a == "--json");
+    if onboard::detect_command(&raw).is_some() {
+        return ExitCode::from(onboard::dispatch(&raw, json));
+    }
     let (args, parsed) = match Args::parse(&raw) {
         Ok(args) => (args, Ok(())),
         Err(fail) => (Args::default(), Err(fail)),
@@ -1226,17 +1230,29 @@ impl Cli {
         let usage = |line: &str| Err(Fail::Usage(line.into()));
         let feeders = self.feeders()?;
         let ids = self.args.all("--id");
+        let refs = self.args.all("--ref");
         if feeders.len() > 1 {
             return usage("forget takes one --feeder. Run it once per feeder");
         }
-        match (ids.as_slice(), feeders.as_slice(), self.args.has("--all")) {
-            ([], [], false) => usage("forget needs --id, --feeder or --all. Nothing was forgotten"),
-            ([], [], true) if !self.args.has("--yes") && !self.args.has("--dry-run") => {
+        if refs.len() > 1 {
+            return usage("forget takes one --ref. Run it once per ref");
+        }
+        match (
+            ids.as_slice(),
+            feeders.as_slice(),
+            refs.as_slice(),
+            self.args.has("--all"),
+        ) {
+            ([], [], [], false) => {
+                usage("forget needs --id, --feeder or --all. Nothing was forgotten")
+            }
+            ([], [], [], true) if !self.args.has("--yes") && !self.args.has("--dry-run") => {
                 usage("forget --all needs --yes. Nothing was forgotten")
             }
-            ([], [], true) => Ok(Selector::All),
-            ([id], [], false) => Ok(Selector::Id((*id).to_owned())),
-            ([], [feeder], false) => Ok(Selector::Feeder(*feeder)),
+            ([], [], [], true) => Ok(Selector::All),
+            ([id], [], [], false) => Ok(Selector::Id((*id).to_owned())),
+            ([], [feeder], [], false) => Ok(Selector::Feeder(*feeder)),
+            ([], [], [reference], false) => Ok(Selector::Ref((*reference).to_owned())),
             _ => usage("forget takes one of --id, --feeder or --all. Nothing was forgotten"),
         }
     }

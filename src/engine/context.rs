@@ -9,9 +9,13 @@
 //! facility-location token/bigram coverage) selects diverse, high-relevance
 //! bullets in O(K^2) (< 0.20 ms for K <= 100) without ML.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::policy::ids::Feeder;
+
+/// RRF score prior applied to committed `onboard:<slug>` Task Briefs during `fatfish context`.
+pub const ONBOARD_BRIEF_RRF_PRIOR: f64 = 0.04;
+const RRF_K: f64 = 60.0;
 
 /// Per-bullet snippet cap in bytes, including the `...`.
 const SNIPPET: usize = 240;
@@ -31,6 +35,47 @@ pub(super) struct Item<'a> {
     pub id: &'a str,
     pub text: &'a str,
     pub has_image: bool,
+}
+
+/// True for a top-level committed Task Brief (`ref = "onboard:<slug>"`, not scene/frame children).
+pub(super) fn is_onboard_brief(item: &Item<'_>) -> bool {
+    item.feeder == Feeder::Note
+        && item
+            .reference
+            .and_then(|r| r.strip_prefix("onboard:"))
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(':'))
+}
+
+/// Deterministic re-ranking applying `+0.04` RRF prior to active/recent committed `onboard:<slug>`
+/// Task Briefs and tie-breaking 1-hop `session_links` hits. Preserves original order identically
+/// when no `onboard:<slug>` brief is present.
+pub(super) fn rank_with_onboard_prior<'a>(
+    items: Vec<Item<'a>>,
+    one_hop_hits: &BTreeMap<&str, usize>,
+) -> Vec<Item<'a>> {
+    if one_hop_hits.is_empty() && !items.iter().any(is_onboard_brief) {
+        return items;
+    }
+    let mut scored: Vec<(f64, usize, Item<'a>)> = items
+        .into_iter()
+        .enumerate()
+        .map(|(rank, item)| {
+            let mut score = 1.0 / (RRF_K + rank as f64 + 1.0);
+            if is_onboard_brief(&item) {
+                score += ONBOARD_BRIEF_RRF_PRIOR;
+            }
+            if let Some(&hits) = one_hop_hits.get(item.id) {
+                score += 0.005 * (hits.min(4) as f64);
+            }
+            (score, rank, item)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.id.cmp(b.2.id))
+    });
+    scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
 /// `more`: the journal had a 101st candidate. `empty`: it has nothing at all.

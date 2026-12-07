@@ -398,6 +398,10 @@ impl Journal {
         &self.directory
     }
 
+    pub(crate) fn db(&self) -> &Connection {
+        &self.db
+    }
+
     fn now(&self) -> String {
         self.clock
             .as_ref()
@@ -1563,7 +1567,21 @@ fn canonical(value: &str) -> Result<String, String> {
         OffsetDateTime::parse(value, &Rfc3339).map_err(|_| "journal_wall_time_invalid")?,
     ))
 }
-fn expiry(value: &str, days: i64) -> Result<String, String> {
+pub(crate) fn format_utc_ns(wall_ns: u64) -> String {
+    format_utc(
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(wall_ns))
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+    )
+}
+
+pub(crate) fn format_utc_ms(wall_ms: i64) -> String {
+    format_utc(
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(wall_ms) * 1_000_000)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+    )
+}
+
+pub(crate) fn expiry(value: &str, days: i64) -> Result<String, String> {
     let parsed = OffsetDateTime::parse(value, &Rfc3339).map_err(|_| "journal_wall_time_invalid")?;
     Ok(format_utc(
         parsed

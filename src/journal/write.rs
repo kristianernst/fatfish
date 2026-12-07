@@ -79,6 +79,12 @@ impl Journal {
         result
     }
 
+    /// Rolls back an open batch transaction cleanly and resets `batch` state.
+    pub(crate) fn abort_batch(&mut self) {
+        self.batch = false;
+        let _ = self.db.execute("ROLLBACK", &[]);
+    }
+
     fn write_observation(
         &mut self,
         submission: &JournalSubmission,

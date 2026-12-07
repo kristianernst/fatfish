@@ -30,6 +30,8 @@ Commands
   status    Show whether capture is healthy
   forget    Delete stored items
   embed     Fill vectors, or install files
+  onboard   Guided task briefing and capture
+  session   Bounded work capture session
   rpc       Serve JSONL requests on stdin/stdout
   version   Show which release is running
 
@@ -66,6 +68,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("status", STATUS),
     ("forget", FORGET),
     ("embed", EMBED),
+    ("onboard", ONBOARD),
+    ("session", SESSION),
     ("rpc", RPC),
     ("version", VERSION),
 ];
@@ -624,6 +628,54 @@ Options
 
 Example
   fatfish embed --backfill
+";
+
+const ONBOARD: &str = "\
+Usage: fatfish onboard <subcommand> [options]
+
+Guided multimodal task briefing with an encrypted hot
+recorder, deterministic scene segmentation, submodular
+keyframe compaction, and atomic cold journal commit.
+
+Subcommands
+  start       Initialize a session and initial guess
+  record      Pipe frames/events/words into hot.db
+  poll        Poll new frames, events, words, turns
+  say         Append an agent or human turn
+  stop        Stop capture and segment scenes
+  scenes      List deterministic scenes
+  scene N     Inspect one scene packet
+  frames      List untainted frames
+  frame SEQ   Inspect or export one frame (cites it)
+  transcript  Print timestamped transcript
+  note        Persist a per-scene note
+  notes       List saved scene notes
+  brief       Validate and store draft Task Brief v1
+  pin         Pin a frame for 100% survival
+  finish      Preview compaction (or --confirm)
+  confirm     Commit to journal and shred (TTY only)
+  discard     Crypto-shred hot session (TTY only)
+  show SLUG   Show a committed brief and keyframes
+  turn        Zero-network 0600 UDS turn bridge
+";
+
+const SESSION: &str = "\
+Usage: fatfish session start|stop|status [options]
+
+Manage an explicit human-started work capture session
+with a hard 2h timer cap and optional app allowlist.
+State lives in sibling fatfish-onboard/, never inside
+the encrypted journal directory.
+
+Subcommands
+  start   Start a bounded session (default 30m, max 2h)
+  stop    Stop the active session
+  status  Show active/paused/remaining session state
+
+Options
+  --duration D      Duration up to 2h (e.g. 30m, 1h)
+  --allow-apps A,B  Comma-separated allowed apps
+  --json            Print JSON on a terminal too
 ";
 
 const RPC: &str = "\

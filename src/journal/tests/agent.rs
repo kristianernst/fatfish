@@ -413,7 +413,13 @@ fn a_fresh_store_is_format_6() {
     let j = Fixture::new().create();
     assert_eq!(scalar(&j, VERSION), Cell::Text("6".into()));
     assert_eq!(CURRENT_FORMAT, "6");
-    for table in ["embedding", "sessions", "session_links", "appshot_meta"] {
+    for table in [
+        "embedding",
+        "sessions",
+        "session_links",
+        "session_frames",
+        "appshot_meta",
+    ] {
         assert_eq!(
             scalar(
                 &j,
