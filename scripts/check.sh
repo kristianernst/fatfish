@@ -38,6 +38,10 @@ python3 -B scripts/space-golden-guard.py
 sh scripts/search-eval.sh
 if [ "$(uname -s)" = Darwin ]; then
   sh scripts/build-app.sh
+  # FAT-32: the app's Swift tests. FATFISH_TEST_BIN adds the app's transport against the fatfish
+  # built here, in a journal the test makes and throws away.
+  cargo build --locked --bin fatfish
+  FATFISH_TEST_BIN="$PWD/target/debug/fatfish" swift test --package-path native/FatfishApp
 fi
 # BRA-220(c): Linux unshare -rn CLI smoke (byte-identical + optional strace).
 # Offline harness first; the real smoke builds fatfish and runs on Linux only.

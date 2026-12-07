@@ -1,0 +1,130 @@
+import Foundation
+
+/// A `fatfish` to talk to. FatfishTransport is the one installed on this Mac; SyntheticBackend is made up.
+public protocol FatfishBackend: Sendable {
+    /// One `fatfish rpc` request line, and the reply line that answers `id`. Nil when this
+    /// fatfish has no `rpc`.
+    func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data?
+    /// One `fatfish <arguments>` run to its end: what it printed. A refusal is a line of that.
+    func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data
+}
+
+public enum SourceAction: String, Hashable, Sendable {
+    case enable, disable, pause, resume
+}
+
+public enum ForgetSelector: Hashable, Sendable {
+    case item(String)
+    case everything
+
+    fileprivate var arguments: [String] {
+        switch self {
+        case .item(let id): ["--id", id]
+        case .everything: ["--all"]
+        }
+    }
+}
+
+/// The journal, as the app asks for it. Every answer comes from `fatfish` through a backend: over
+/// `fatfish rpc` when there is one, else one run per request.
+public actor FatfishClient {
+    private let backend: any FatfishBackend
+    private var nextID = 0
+    private var hasRPC = true
+    /// Cleared the first time this fatfish turns `recent --moments` down.
+    private var serverGroupsMoments = true
+
+    public init(backend: any FatfishBackend) { self.backend = backend }
+
+    public func status() async throws(FatfishError) -> JournalStatus {
+        try await send(.status, as: StatusReply.self).status
+    }
+
+    /// The newest moments, newest first.
+    public func moments(in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
+        let recent = RPCRequest.recent(RPCQuery(feeders: scope.feeders))
+        if serverGroupsMoments {
+            do {
+                return try RPCCodec.result(MomentsReply.self, stdout: try await backend.run(recent.arguments + ["--moments"], stdin: nil)).decoded()
+            } catch .usage, .unreadable {
+                serverGroupsMoments = false
+            }
+        }
+        return Moment.grouped(try await items(recent))
+    }
+
+    /// The moments that hold what matches every word of `terms`.
+    public func search(_ terms: String, in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
+        Moment.grouped(try await items(.search(terms: terms, RPCQuery(feeders: scope.feeders))))
+    }
+
+    /// One item's whole text, not the snippet a moment carries.
+    public func text(of id: String) async throws(FatfishError) -> String {
+        try await send(.show(id: id), as: ShownItem.self).text
+    }
+
+    /// Has fatfish write the item's picture to an owner-only file, and says where it is. Nil when
+    /// the item has no picture, or this fatfish keeps none.
+    public func image(of id: String) async -> URL? {
+        (try? await run(["show", "--id", id, "--image"], as: ShownItem.self))?.imagePath.map { URL(fileURLWithPath: $0) }
+    }
+
+    public func note(_ text: String) async -> CaptureOutcome {
+        await store(.note(text: text), app: Feeder.note.label)
+    }
+
+    /// Stores the front window from its accessibility tree (WindowCaptureBridge).
+    public func capture(window: Data, app: String) async -> CaptureOutcome {
+        await store(.capture(window: window), app: app)
+    }
+
+    public func setSource(_ feeder: Feeder, _ action: SourceAction) async throws(FatfishError) {
+        _ = try await run(["source", action.rawValue, feeder.cliName], as: Done.self)
+    }
+
+    /// Windows only: keep a window's pixels beside its text, or stop.
+    public func setWindowImages(_ on: Bool) async throws(FatfishError) {
+        _ = try await run(["source", on ? "enable" : "disable", Feeder.window.cliName, "--images"], as: Done.self)
+    }
+
+    /// What `forget` would delete, deleting nothing.
+    public func forgetPreview(_ selector: ForgetSelector) async throws(FatfishError) -> ForgetPreview {
+        try await run(["forget"] + selector.arguments + ["--dry-run"], as: ForgetPreviewReply.self).preview
+    }
+
+    /// Deletes for good, and says how many items went.
+    @discardableResult
+    public func forget(_ selector: ForgetSelector) async throws(FatfishError) -> Int {
+        try await run(["forget"] + selector.arguments + (selector == .everything ? ["--yes"] : []), as: Done.self).forgotten ?? 0
+    }
+
+    private func items(_ request: RPCRequest) async throws(FatfishError) -> [MomentItem] {
+        var items: [MomentItem] = []
+        for hit in try await send(request, as: [Hit].self) { items.append(try MomentItem(hit: hit)) }
+        return items
+    }
+
+    private func store(_ request: RPCRequest, app: String) async -> CaptureOutcome {
+        do {
+            return CaptureOutcome(reply: try await send(request, as: StoreReply.self), app: app)
+        } catch {
+            return CaptureOutcome(error: error)
+        }
+    }
+
+    private func send<R: Decodable>(_ request: RPCRequest, as type: R.Type) async throws(FatfishError) -> R {
+        if hasRPC {
+            nextID += 1
+            if let reply = try await backend.rpc(request.line(id: nextID), id: nextID) {
+                return try RPCCodec.result(type, rpcReply: reply)
+            }
+            hasRPC = false
+        }
+        return try RPCCodec.result(type, stdout: try await backend.run(request.arguments, stdin: request.stdin), itemLines: request.printsItems)
+    }
+
+    /// The commands `rpc` doesn't carry.
+    private func run<R: Decodable>(_ arguments: [String], as type: R.Type) async throws(FatfishError) -> R {
+        try RPCCodec.result(type, stdout: try await backend.run(arguments + ["--json"], stdin: nil))
+    }
+}

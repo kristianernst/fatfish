@@ -58,7 +58,7 @@ Fixture JSON is embedded at compile time. Use Cargo after editing `tests/fixture
 | Owner AX rehearsal / new window | [bra73-owner-ax-rehearsal](../../../docs/test-plans/bra73-owner-ax-rehearsal.md) ([BRA-73](https://linear.app/brainf/issue/BRA-73), [BRA-74](https://linear.app/brainf/issue/BRA-74)), `env -u FATFISH_LIVE_AX cargo test --locked --lib selection`, `env -u FATFISH_LIVE_AX cargo test --locked --lib runtime::ax` |
 | SP-03 signed harness, Keychain | Retired (FAT-1); historical record in [sp03-macos-signed-harness](../../../acceptance/sp03-macos-signed-harness.md) |
 
-`FATFISH_SDK` selects the SDK for `scripts/build-app.sh`. Other Unix hosts skip the native build; report that reduced coverage.
+`scripts/build-app.sh` needs Xcode and XcodeGen (`brew install xcodegen`). For the app itself, `fatfish.app/Contents/MacOS/fatfish --synthetic --snapshot-dir DIR` writes every surface as a PNG over made-up data and exits. Other Unix hosts skip the native build; report that reduced coverage.
 
 The storage module uses Unix APIs; do not claim Windows support.
 

@@ -1,0 +1,185 @@
+import FatfishAppKit
+import FatfishCore
+import SwiftUI
+
+/// What fatfish may read, what macOS lets it read, and how to make it forget. Every switch is the
+/// person's own yes or no; nothing here turns itself on.
+struct SettingsSheetView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Settings").font(.sheetTitle).foregroundStyle(palette.ink.color)
+                Spacer()
+                Button("Done") { model.sheet = nil }
+                    .buttonStyle(PillButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.bottom, 14)
+
+            section("Sources") {
+                ForEach(Feeder.allCases, id: \.self) { feeder in
+                    SourceRow(source: model.source(feeder))
+                    if feeder == .window { WindowPicturesRow(source: model.source(.window)) }
+                }
+            }
+            section("Permissions") {
+                PermissionRow(
+                    name: "Accessibility", detail: "Reads the front window's text when you capture it",
+                    allowed: model.permissions.accessibility, permission: .accessibility)
+                PermissionRow(
+                    name: "Screen Recording", detail: "Takes the window's picture, when window pictures are on",
+                    allowed: model.permissions.screenRecording, permission: .screenRecording)
+            }
+            section("Forget") { ForgetRow() }
+            if let notice = model.notice {
+                Text(notice).font(.control).foregroundStyle(palette.ink2.color).padding(.top, 10)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(22)
+        .frame(width: Metric.sheet.width, height: Metric.sheet.height, alignment: .top)
+        .background(palette.elevated.color)
+        .onDisappear(perform: model.cancelForget)
+    }
+
+    private func section(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
+        let palette = AppPalette.of(scheme)
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(.dayHeader)
+                .foregroundStyle(palette.ink3.color)
+                .padding(.top, 14)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+            rows()
+        }
+    }
+}
+
+/// A row of settings: what it is, a line about it, and its control at the trailing edge.
+private struct SettingRow<Control: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let name: String
+    let detail: String
+    var indent: CGFloat = 0
+    @ViewBuilder let control: Control
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.controlStrong).foregroundStyle(palette.ink.color)
+                Text(detail).font(.quiet).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            control
+        }
+        .padding(.leading, indent)
+        .frame(minHeight: 40)
+    }
+}
+
+private struct SourceRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    let source: SourceStatus
+
+    var body: some View {
+        SettingRow(name: source.feeder.label, detail: source.feeder.summary) {
+            Text(state).font(.quiet).foregroundStyle(AppPalette.of(scheme).ink3.color)
+            Toggle(source.feeder.label, isOn: Binding(get: { source.isOn }, set: { on in Task { await model.setSource(source.feeder, on: on) } }))
+                .toggleStyle(SwitchToggleStyle())
+        }
+    }
+
+    /// When it last stored something, or why it is not storing now.
+    private var state: String {
+        switch source.state {
+        case .paused: "Paused"
+        case .failed: "Stopped"
+        case .off: ""
+        case .live, .idle, .enabled: source.lastActiveAt.map(model.clock.ago) ?? ""
+        }
+    }
+}
+
+/// Pixels are their own consent, apart from a window's text.
+private struct WindowPicturesRow: View {
+    @Environment(AppModel.self) private var model
+    let source: SourceStatus
+
+    var body: some View {
+        SettingRow(name: "Window pictures", detail: "Keep a picture beside a window's text", indent: 18) {
+            Toggle("Window pictures", isOn: Binding(get: { source.imagesEnabled }, set: { on in Task { await model.setWindowImages(on) } }))
+                .toggleStyle(SwitchToggleStyle())
+        }
+        .disabled(!source.isOn)
+        .opacity(source.isOn ? 1 : 0.5)
+    }
+}
+
+private struct PermissionRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    let name: String
+    let detail: String
+    let allowed: Bool
+    let permission: PermissionProbe.Permission
+
+    var body: some View {
+        SettingRow(name: name, detail: detail) {
+            if allowed {
+                HStack(spacing: 6) {
+                    StatusDot(color: AppPalette.live)
+                    Text("Allowed").font(.control).foregroundStyle(AppPalette.of(scheme).ink2.color)
+                }
+            } else {
+                Button("Open Settings") { model.openSettings(for: permission) }.buttonStyle(PillButtonStyle())
+            }
+        }
+    }
+}
+
+/// Forgetting is for good, so it is shown first and asked twice.
+private struct ForgetRow: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        switch model.forget {
+        case .idle:
+            SettingRow(name: "Forget everything", detail: "Delete all that fatfish has stored on this Mac. See what would go first.") {
+                Button("Preview") { Task { await model.previewForget() } }.buttonStyle(PillButtonStyle())
+            }
+        case .previewed(let preview):
+            SettingRow(name: Self.count(preview.items) + " would be deleted", detail: span(preview) + "Nothing is deleted yet.") {
+                Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
+                Button("Forget…", action: model.confirmForget).buttonStyle(PillButtonStyle()).disabled(preview.items == 0)
+            }
+        case .confirming(let preview):
+            SettingRow(name: "Forget " + Self.count(preview.items) + " for good?", detail: "This can't be undone.") {
+                Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
+                Button("Forget for good") { Task { await model.forgetEverything() } }.buttonStyle(PillButtonStyle(kind: .primary))
+            }
+        case .done(let items):
+            SettingRow(name: Self.count(items) + " forgotten", detail: "Backups made before this still hold them, encrypted.") {
+                Button("Done", action: model.cancelForget).buttonStyle(PillButtonStyle())
+            }
+        }
+    }
+
+    private static func count(_ items: Int) -> String { items == 1 ? "1 item" : "\(items) items" }
+
+    private func span(_ preview: ForgetPreview) -> String {
+        guard let first = preview.firstAt, let last = preview.lastAt else { return "" }
+        return "From \(model.clock.day(first).lowercasedDay) to \(model.clock.day(last).lowercasedDay). "
+    }
+}
+
+extension String {
+    /// "Today" inside a sentence is "today". "Dec 5" stays as it is.
+    fileprivate var lowercasedDay: String { self == "Today" || self == "Yesterday" ? lowercased() : self }
+}

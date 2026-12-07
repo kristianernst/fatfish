@@ -1,0 +1,318 @@
+import Foundation
+
+/// Made-up data for `--synthetic`, the snapshot plates and the tests: fixed times, invented apps and
+/// work. Nothing here was captured, and nothing here reads a journal or a key.
+public enum SyntheticFatfishData {
+    /// Every fixture time is in UTC, and month names are English, so a plate reads the same anywhere.
+    public static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        calendar.locale = Locale(identifier: "en_GB")
+        return calendar
+    }()
+
+    /// 2026-12-07 14:31 UTC: what every synthetic clock shows.
+    public static let now = at(7, "14:31")
+
+    /// What the journal holds, newest first: today, yesterday and 5 December.
+    static let hits: [Hit] = [
+        hit("i1", "git", at(7, "14:28"), "checkout-web", "Keep Apple Pay above the card form\n\n2 files changed, 14 insertions(+), 6 deletions(-)", ref: "9c41e07"),
+        hit("i2", "note", at(7, "14:24"), "checkout-web", "CVC hint reads too quiet next to the card number\nRaise it to secondary ink and keep it under the field, not in a tooltip."),
+        hit("i3", "window", at(7, "14:21"), "Design", "Checkout redesign — payment step\nPayment form: card number, expiry, CVC and name on card, with Apple Pay above them.", image: true),
+        hit("i4", "window", at(7, "14:16"), "Browser", "RFC 0042: Brief objects\nPayment order\nWallet buttons sit above the card form. A buyer who has one never scrolls past fields they will not fill.", image: true),
+        hit("i5", "window", at(7, "13:42"), "Editor", "lens.rs — fatfish\nfn rank(items: &[Item], now: Instant) -> Vec<Item>: recency first, then kind."),
+        hit("i6", "window", at(7, "13:36"), "Terminal", "cargo test lens::ranking\nrunning 12 tests\ntest result: ok. 12 passed; 0 failed"),
+        hit("i7", "git", at(7, "13:31"), "fatfish", "Rank recent windows above older notes\n\n1 file changed, 22 insertions(+), 9 deletions(-)", ref: "0a71bea"),
+        hit("i8", "note", at(7, "11:40"), "fatfish", "Standup: ranking fix before lunch, payment step after\nDesign review for the payment step is at 16:00."),
+        hit("i9", "window", at(7, "10:05"), "Browser", "RFC 0042: Brief objects — comments\nOpen question: should a brief carry its evidence inline or by reference?"),
+        hit("i10", "note", at(6, "17:52"), "checkout-web", "Shipping step is done; payment step next"),
+        hit("i11", "window", at(6, "17:48"), "Design", "Checkout redesign — shipping step\nAddress, delivery speed and a summary of the order.", image: true),
+        hit("i12", "window", at(6, "16:34"), "Terminal", "cargo bench lens\nrank/1000 items  time: [412.3 µs 415.0 µs 418.1 µs]"),
+        hit("i13", "transcript", at(5, "15:10"), "fatfish", "Explain why the lens ranking test is flaky under load"),
+        hit("i14", "git", at(5, "15:02"), "fatfish", "Add a regression case for stale windows\n\n1 file changed, 31 insertions(+)", ref: "5d02c11"),
+    ]
+
+    /// The titles `recent --moments` gives, by a moment's oldest item. A moment without one is
+    /// named by its newest window.
+    static let titles = ["i7": "lens.rs: rank recent windows above older notes", "i8": "Standup notes", "i9": "RFC 0042 review"]
+
+    /// The timeline as a fatfish without `recent --moments` shows it.
+    public static let moments: [Moment] = Moment.grouped(hits.map { try! MomentItem(hit: $0) })
+
+    /// One capsule for each thing a capture can say.
+    public static let hud: [AppshotPreview] = [
+        preview("a1", "Design", "Checkout redesign — payment step", .saved(id: "i3", app: "Design", hasImage: true)),
+        preview("a2", "Editor", "lens.rs — fatfish", .saved(id: "i5", app: "Editor", hasImage: false)),
+        preview("a3", "Terminal", "checkout-web — zsh", .looksLikeSecret),
+        preview("a4", "Passwords", "Passwords", .excludedApp(name: "Passwords")),
+        preview("a5", "Design", "Untitled", .emptyWindow),
+        preview("a6", "Browser", "RFC 0042: Brief objects", .permissionNeeded),
+    ]
+
+    /// Every consent state a source can be in. Cursor was never configured, so status leaves it out.
+    public static let status = JournalStatus(
+        captureEnabled: true, continuity: .healthy,
+        sources: [
+            SourceStatus(feeder: .git, state: .live, lastActiveAt: at(7, "14:28")),
+            SourceStatus(feeder: .note, state: .live, lastActiveAt: at(7, "14:24")),
+            SourceStatus(feeder: .window, state: .live, lastActiveAt: at(7, "14:21")),
+            SourceStatus(feeder: .shell, state: .paused, lastActiveAt: at(6, "18:02")),
+            SourceStatus(feeder: .transcript, state: .idle, lastActiveAt: at(5, "15:10")),
+            SourceStatus(feeder: .codex, state: .off),
+        ])
+
+    public static let forgetPreview = ForgetPreview(items: hits.count, firstAt: at(5, "15:02"), lastAt: at(7, "14:28"))
+
+    /// What macOS has allowed in the plates: a window's text, not its pixels. Window pictures are off to match.
+    public static let permissions = PermissionStatus(accessibility: true, screenRecording: false)
+
+    static func at(_ day: Int, _ time: String) -> Date {
+        let clock = time.split(separator: ":").compactMap { Int($0) }
+        return calendar.date(from: DateComponents(year: 2026, month: 12, day: day, hour: clock[0], minute: clock[1]))!
+    }
+
+    private static func hit(_ id: String, _ feeder: String, _ at: Date, _ locator: String, _ text: String, ref: String? = nil, image: Bool = false) -> Hit {
+        Hit(id: id, feeder: feeder, ref: ref, locator: locator, at: at.formatted(.iso8601), snippet: text, image: image ? true : nil)
+    }
+
+    private static func preview(_ id: String, _ app: String, _ title: String, _ outcome: CaptureOutcome) -> AppshotPreview {
+        AppshotPreview(id: id, app: AppIdentity(name: app), windowTitle: title, capturedAt: now, outcome: outcome)
+    }
+}
+
+/// A made-up `fatfish`: it answers `rpc` lines and one-shot runs from SyntheticFatfishData, in the
+/// shapes the real one prints, and keeps what it is told in memory. `hasRPC` and `groupsMoments`
+/// stand for an older fatfish that lacks them.
+public actor SyntheticBackend: FatfishBackend {
+    private let hasRPC: Bool
+    private let groupsMoments: Bool
+    private var hits = SyntheticFatfishData.hits
+    private var sources = SyntheticFatfishData.status.sources
+    private var stored = 0
+
+    public init(hasRPC: Bool = true, groupsMoments: Bool = true) {
+        self.hasRPC = hasRPC
+        self.groupsMoments = groupsMoments
+    }
+
+    public func rpc(_ line: Data, id: Int) -> Data? {
+        guard hasRPC, let request = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
+        let feeders = request["feeders"] as? [String] ?? []
+        let result: Result<Any, Refusal> = switch request["cmd"] as? String {
+        case "status": .success(status())
+        case "recent": .success(list(feeders: feeders).map(\.object))
+        case "search": .success(list(feeders: feeders, terms: (request["terms"] as? String ?? "").split(separator: " ").map(String.init)).map(\.object))
+        case "show": show(request["item_id"] as? String).map { $0 }
+        case "note": store("note", locator: nil, text: request["text"] as? String ?? "").map { $0 }
+        case "capture": capture(Data((request["window"] as? String ?? "").utf8)).map { $0 }
+        default: .failure(Refusal(code: "usage"))
+        }
+        return switch result {
+        case .success(let result): Self.line(["id": id, "ok": true, "result": result])
+        case .failure(let refusal): Self.line(["id": id, "ok": false, "code": refusal.code, "retryable": false])
+        }
+    }
+
+    public func run(_ arguments: [String], stdin: Data?) -> Data {
+        let options = Options(arguments.dropFirst())
+        switch arguments.first {
+        case "status":
+            return Self.line(status())
+        case "recent" where options.has("--moments"):
+            return groupsMoments ? Self.line(moments(feeders: options.all("--feeder"))) : Self.refusal("usage")
+        case "recent":
+            return Data(list(feeders: options.all("--feeder")).flatMap { Self.line($0.object) })
+        case "search":
+            return Data(list(feeders: options.all("--feeder"), terms: options.words).flatMap { Self.line($0.object) })
+        case "show" where options.has("--image"):
+            // The made-up journal keeps no pictures. The app draws a stand-in for one.
+            return Self.refusal("image_not_found")
+        case "show":
+            return Self.reply(show(options.one("--id")))
+        case "ingest":
+            return Self.reply(store("note", locator: nil, text: options.one("--text") ?? "").map(Self.oneShot))
+        case "capture":
+            return Self.reply(capture(stdin ?? Data()).map(Self.oneShot))
+        case "source":
+            return Self.reply(source(options))
+        case "forget":
+            return Self.reply(forget(options))
+        default:
+            return Self.refusal("usage")
+        }
+    }
+
+    private struct Refusal: Error {
+        let code: String
+    }
+
+    private func status() -> [String: Any] {
+        [
+            "v": 1, "generated_at": SyntheticFatfishData.now.formatted(.iso8601), "stored_on": "this_device", "encrypted": true,
+            "capture_enabled": sources.contains(where: \.isOn), "continuity": "healthy", "continuous_since": NSNull(),
+            "paused": NSNull(), "gap": NSNull(),
+            "sources": sources.map { source -> [String: Any] in
+                var object: [String: Any] = [
+                    "id": source.feeder.rawValue, "label": source.feeder.label, "state": source.state.rawValue, "detail": NSNull(),
+                    "last_event_at": source.lastActiveAt.map { $0.formatted(.iso8601) } ?? NSNull(), "failed_at": NSNull(),
+                ]
+                if source.imagesEnabled { object["images_enabled"] = true }
+                return object
+            },
+        ]
+    }
+
+    private func list(feeders: [String], terms: [String] = []) -> [Hit] {
+        hits.filter { hit in
+            (feeders.isEmpty || feeders.contains(hit.feeder)) && terms.allSatisfy { hit.snippet.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    private func moments(feeders: [String]) -> [String: Any] {
+        let listed = list(feeders: feeders)
+        let moments = Moment.grouped(listed.compactMap { try? MomentItem(hit: $0) }).map { moment -> [String: Any] in
+            let ids = Set(moment.items.map(\.id))
+            return [
+                "id": moment.id, "title": SyntheticFatfishData.titles[moment.id] ?? moment.title,
+                "items": listed.filter { ids.contains($0.id) }.map(\.object),
+            ]
+        }
+        return ["schema_version": 1, "moments": moments]
+    }
+
+    private func show(_ id: String?) -> Result<[String: Any], Refusal> {
+        guard let hit = hits.first(where: { $0.id == id }) else { return .failure(Refusal(code: "not_found")) }
+        var object = hit.object
+        object["text"] = object.removeValue(forKey: "snippet")
+        return .success(object)
+    }
+
+    /// Stores like `ingest`: a source that is off or paused stores nothing, and neither does a secret.
+    private func store(_ feeder: String, locator: String?, text: String, image: Bool = false) -> Result<[String: Any], Refusal> {
+        let source = sources.first { $0.feeder.rawValue == feeder }
+        let code: String? = switch source?.state {
+        case nil, .off: "source_disabled"
+        case .paused: "source_paused"
+        default: text.contains("API_TOKEN=") ? "secret_detected" : text.allSatisfy(\.isWhitespace) ? "empty_text" : nil
+        }
+        if let code { return .success(["status": "rejected", "code": code]) }
+        stored += 1
+        let hit = Hit(
+            id: "s\(stored)", feeder: feeder, ref: nil, locator: locator,
+            at: SyntheticFatfishData.now.addingTimeInterval(TimeInterval(stored)).formatted(.iso8601), snippet: text, image: image ? true : nil)
+        hits.insert(hit, at: 0)
+        return .success(image ? ["status": "ok", "id": hit.id, "image": true] : ["status": "ok", "id": hit.id])
+    }
+
+    /// The tree WindowCaptureBridge sends: the app, and nodes whose titles and values are the text.
+    private func capture(_ window: Data) -> Result<[String: Any], Refusal> {
+        guard let tree = (try? JSONSerialization.jsonObject(with: window)) as? [String: Any], let app = tree["app"] as? String,
+            let nodes = tree["nodes"] as? [[String: Any]]
+        else { return .success(["status": "rejected", "code": "invalid_json"]) }
+        let text = nodes.flatMap { [$0["title"] as? String, $0["value"] as? String] }.compactMap { $0 }.joined(separator: "\n")
+        return store("window", locator: app, text: text, image: sources.first { $0.feeder == .window }?.imagesEnabled ?? false)
+    }
+
+    private func source(_ options: Options) -> Result<[String: Any], Refusal> {
+        guard options.words.count == 2, let action = SourceAction(rawValue: options.words[0]),
+            let feeder = Feeder.allCases.first(where: { $0.cliName == options.words[1] })
+        else { return .failure(Refusal(code: "usage")) }
+        let old = sources.first { $0.feeder == feeder } ?? SourceStatus(feeder: feeder, state: .off)
+        var state = old.state
+        var images = old.imagesEnabled
+        if options.has("--images") {
+            guard feeder == .window, action == .enable || action == .disable else { return .failure(Refusal(code: "usage")) }
+            images = action == .enable
+        } else {
+            switch action {
+            case .enable: state = .enabled
+            case .disable: state = .off
+            case .pause where old.isOn: state = .paused
+            case .resume where old.state == .paused: state = .enabled
+            default: break
+            }
+        }
+        sources.removeAll { $0.feeder == feeder }
+        sources.append(SourceStatus(feeder: feeder, state: state, lastActiveAt: old.lastActiveAt, imagesEnabled: images))
+        sources.sort { Feeder.allCases.firstIndex(of: $0.feeder)! < Feeder.allCases.firstIndex(of: $1.feeder)! }
+        return .success(["v": 1, "ok": true, "source": feeder.cliName, "state": state == .off || state == .paused ? state.rawValue : "enabled"])
+    }
+
+    private func forget(_ options: Options) -> Result<[String: Any], Refusal> {
+        let going: [Hit]
+        if let id = options.one("--id") {
+            going = hits.filter { $0.id == id }
+        } else if options.has("--all"), options.has("--dry-run") || options.has("--yes") {
+            going = hits
+        } else {
+            return .failure(Refusal(code: "usage"))
+        }
+        if options.has("--dry-run") {
+            return .success([
+                "v": 1, "ok": true, "dry_run": true, "would_forget": going.count, "would_forget_gaps": 0,
+                "first_at": going.last?.at ?? NSNull(), "last_at": going.first?.at ?? NSNull(), "pre_upgrade_copy": false,
+            ])
+        }
+        hits.removeAll { hit in going.contains { $0.id == hit.id } }
+        return .success(["v": 1, "ok": true, "forgotten": going.count, "forgotten_gaps": 0])
+    }
+
+    /// The one-shot store line: the rpc result with `v` and `line` ahead of it.
+    private static func oneShot(_ result: [String: Any]) -> [String: Any] {
+        result.merging(["v": 1, "line": 1]) { $1 }
+    }
+
+    private static func reply(_ result: Result<[String: Any], Refusal>) -> Data {
+        switch result {
+        case .success(let object): line(object)
+        case .failure(let failure): refusal(failure.code)
+        }
+    }
+
+    private static func refusal(_ code: String) -> Data {
+        line(["v": 1, "ok": false, "code": code, "retryable": false])
+    }
+
+    private static func line(_ object: [String: Any]) -> Data {
+        // The objects above hold strings, numbers, booleans, nulls, arrays and objects only.
+        var line = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+        line.append(0x0A)
+        return line
+    }
+}
+
+extension Hit {
+    /// The hit as `recent --json` prints it.
+    fileprivate var object: [String: Any] {
+        var object: [String: Any] = [
+            "v": 1, "id": id, "feeder": feeder, "ref": ref ?? NSNull(), "locator": locator ?? NSNull(), "at": at, "snippet": snippet,
+        ]
+        if image == true { object["image"] = true }
+        return object
+    }
+}
+
+/// The arguments after the command, read as the CLI reads them.
+private struct Options {
+    private static let valued: Set<String> = ["--limit", "--snippet-bytes", "--feeder", "--id", "--text"]
+    private var values: [(String, String)] = []
+    private var flags: Set<String> = []
+    private(set) var words: [String] = []
+
+    init(_ arguments: ArraySlice<String>) {
+        var rest = arguments[...]
+        while let argument = rest.popFirst() {
+            if Self.valued.contains(argument) {
+                values.append((argument, rest.popFirst() ?? ""))
+            } else if argument.hasPrefix("--") {
+                flags.insert(argument)
+            } else {
+                words.append(argument)
+            }
+        }
+    }
+
+    func has(_ flag: String) -> Bool { flags.contains(flag) }
+    func one(_ name: String) -> String? { values.first { $0.0 == name }?.1 }
+    func all(_ name: String) -> [String] { values.filter { $0.0 == name }.map(\.1) }
+}
