@@ -1,4 +1,9 @@
-use super::read::{ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, READ_RECORD_SQL, SEARCH_SQL};
+use super::super::hybrid::LOAD_SQL;
+use super::read::{
+    ACTIVITY_LAST_SQL, ACTIVITY_LOCATORS_SQL, ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, ITEMS_SQL,
+    LATEST_SOURCE_EVENT_SQL, LATEST_WORKSPACE_EVENT_SQL, OLDEST_EVIDENCE_SQL, READ_RECORD_SQL,
+    READ_RECORDS_SQL, SEARCH_SQL,
+};
 use super::*;
 
 /// Loop rows of EXPLAIN QUERY PLAN as (alias, detail), outermost first. A subquery's loops
@@ -128,18 +133,25 @@ fn assert_context_plan(journal: &Journal, since: &str, feeders: &str) {
     assert_fts_first(journal, CONTEXT_SQL, &params);
 }
 
+/// FTS matches drive; r (covering index) and o (keyed on observation_id) follow in that order
+/// with zero observation_expiry join; the feeder filter's json_each subquery is the only other loop.
 fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
+    assert!(
+        !sql.contains("json_extract"),
+        "Format 6 query must not call json_extract: {sql}"
+    );
     let plan = joins(journal, sql, params);
     let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
-    assert_eq!(aliases, ["f", "r", "o", "e"], "{plan:?}");
+    assert_eq!(aliases, ["f", "r", "o"], "{plan:?}");
     let (_, detail) = &plan[0];
     assert!(detail.contains("VIRTUAL TABLE"), "{plan:?}");
     inner_loops_are_keyed(&plan);
-    for (alias, key) in [
-        ("r", "payload_id"),
-        ("o", "observation_id"),
-        ("e", "observation_id"),
-    ] {
+    let (_, r_detail) = plan.iter().find(|(a, _)| a == "r").unwrap();
+    assert!(
+        r_detail.contains("COVERING INDEX payload_refs_by_payload"),
+        "r must use covering index: {plan:?}"
+    );
+    for (alias, key) in [("r", "payload_id"), ("o", "observation_id")] {
         let (_, detail) = plan.iter().find(|(a, _)| a == alias).unwrap();
         assert!(
             keys(detail).contains(&key.into()),
@@ -265,17 +277,17 @@ fn search_join_order_holds_whatever_the_statistics() {
         ];
         let plan = joins(&journal, SEARCH_SQL, &params);
         let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
-        assert_eq!(aliases, ["f", "r", "o", "e"], "{stats:?}: {plan:?}");
+        assert_eq!(aliases, ["f", "r", "o"], "{stats:?}: {plan:?}");
         let context = [&params[..5], &[Param::Text("-1.5")]].concat();
         let plan = joins(&journal, CONTEXT_SQL, &context);
         let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
-        assert_eq!(aliases, ["f", "r", "o", "e"], "{stats:?}: {plan:?}");
+        assert_eq!(aliases, ["f", "r", "o"], "{stats:?}: {plan:?}");
     }
 }
 
-/// The workspace's observations drive; expiry is a keyed lookup and the feeder filter's
-/// json_each is the only other loop. Both unset and set `since` walk the wall index
-/// (BRA-241 captured-time order).
+/// Format 6: the workspace's observations drive alone via observations_by_scope_time
+/// (covering wall_start_utc, device_sequence, expires_at_utc, feeder) with zero expiry join
+/// and zero temp B-tree; the feeder filter's json_each is the only other loop.
 fn assert_recent_plan(journal: &Journal, since: Option<&str>, feeders: &str) {
     let sql = journal.recent_sql(since).unwrap();
     let params = [
@@ -287,15 +299,10 @@ fn assert_recent_plan(journal: &Journal, since: Option<&str>, feeders: &str) {
     ];
     let plan = joins(journal, sql, &params);
     let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
-    assert_eq!(aliases, ["o", "e"], "{plan:?}");
+    assert_eq!(aliases, ["o"], "{plan:?}");
     let (_, detail) = &plan[0];
     assert!(detail.starts_with("SEARCH"), "{plan:?}");
     assert!(keys(detail).contains(&"workspace_id".into()), "{plan:?}");
-    inner_loops_are_keyed(&plan);
-    assert!(
-        keys(&plan[1].1).contains(&"observation_id".into()),
-        "{plan:?}"
-    );
     let all = loops(journal, sql, &params);
     let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
     assert!(
@@ -347,8 +354,8 @@ fn recent_is_driven_by_the_workspace_whatever_the_statistics() {
     }
 }
 
-/// One source's rows drive, by observations_by_source_locator; expiry is a keyed lookup and
-/// nothing else is read.
+/// Format 6: one source's rows drive alone by covering index observations_by_source_locator
+/// (including expires_at_utc) with zero expiry join.
 fn assert_activity_plan(journal: &Journal) {
     let params = [
         Param::Text("git"),
@@ -357,7 +364,7 @@ fn assert_activity_plan(journal: &Journal) {
     ];
     let plan = loops(journal, ACTIVITY_SQL, &params);
     let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
-    assert_eq!(aliases, ["o", "e"], "{plan:?}");
+    assert_eq!(aliases, ["o"], "{plan:?}");
     let (_, detail) = &plan[0];
     assert!(detail.starts_with("SEARCH"), "{plan:?}");
     assert!(
@@ -365,11 +372,6 @@ fn assert_activity_plan(journal: &Journal) {
         "{plan:?}"
     );
     assert!(keys(detail).contains(&"source_id".into()), "{plan:?}");
-    inner_loops_are_keyed(&plan);
-    assert!(
-        keys(&plan[1].1).contains(&"observation_id".into()),
-        "{plan:?}"
-    );
 }
 
 #[test]
@@ -424,4 +426,132 @@ fn gaps_are_one_scan_of_the_gap_table() {
     let plan = loops(&journal, GAPS_SQL, &[Param::Text(DATE)]);
     assert_eq!(plan.len(), 1, "{plan:?}");
     assert!(plan[0].1.starts_with("SCAN coverage_gaps"), "{plan:?}");
+}
+
+#[test]
+fn hybrid_vector_load_walks_without_rowid_pk_and_covering_refs_without_temp_sort() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+    let params = [
+        Param::Text("personal"),
+        Param::Text(MODEL_ID),
+        Param::Text(""),
+        Param::Text(""),
+        Param::Text(DATE),
+    ];
+    let plan = joins(&journal, LOAD_SQL, &params);
+    let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
+    assert_eq!(aliases, ["e", "r", "o"], "{plan:?}");
+    assert!(
+        plan[0].1.contains("PRIMARY KEY"),
+        "e must walk WITHOUT ROWID PRIMARY KEY: {plan:?}"
+    );
+    assert!(
+        plan[1].1.contains("COVERING INDEX payload_refs_by_payload"),
+        "r must use covering index: {plan:?}"
+    );
+    inner_loops_are_keyed(&plan);
+    let lines = details(&journal, LOAD_SQL, &params);
+    assert!(
+        lines.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "LOAD_SQL must not materialize a temp sort: {lines:?}"
+    );
+}
+
+#[test]
+fn fast_activity_skip_scan_and_batched_reads_use_indexes() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+
+    let last = details(
+        &journal,
+        ACTIVITY_LAST_SQL,
+        &[Param::Text("git"), Param::Text("personal")],
+    );
+    assert!(
+        last.iter()
+            .any(|d| d.contains("USING INDEX observations_by_source_time")),
+        "{last:?}"
+    );
+    assert!(last.iter().all(|d| !d.contains("TEMP B-TREE")), "{last:?}");
+
+    let locators = details(
+        &journal,
+        ACTIVITY_LOCATORS_SQL,
+        &[Param::Text("git"), Param::Text("personal")],
+    );
+    let covering_seeks = locators
+        .iter()
+        .filter(|d| d.contains("USING COVERING INDEX observations_by_source_locator"))
+        .count();
+    assert_eq!(covering_seeks, 2, "{locators:?}");
+
+    let oldest = details(
+        &journal,
+        OLDEST_EVIDENCE_SQL,
+        &[Param::Text("personal"), Param::Text(DATE)],
+    );
+    assert!(
+        oldest
+            .iter()
+            .any(|d| d.contains("USING INDEX observations_by_scope_time")),
+        "{oldest:?}"
+    );
+    assert!(
+        oldest.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "{oldest:?}"
+    );
+
+    let latest_src = details(
+        &journal,
+        LATEST_SOURCE_EVENT_SQL,
+        &[
+            Param::Text("git"),
+            Param::Text("personal"),
+            Param::Text(DATE),
+        ],
+    );
+    assert!(
+        latest_src
+            .iter()
+            .any(|d| d.contains("USING INDEX observations_by_source_time")),
+        "{latest_src:?}"
+    );
+    let latest_ws = details(
+        &journal,
+        LATEST_WORKSPACE_EVENT_SQL,
+        &[Param::Text("personal"), Param::Text(DATE)],
+    );
+    assert!(
+        latest_ws
+            .iter()
+            .any(|d| d.contains("USING INDEX observations_by_scope_time")),
+        "{latest_ws:?}"
+    );
+
+    let batch_payloads = joins(
+        &journal,
+        READ_RECORDS_SQL,
+        &[
+            Param::Text("personal"),
+            Param::Text(DATE),
+            Param::Text("[\"id1\",\"id2\"]"),
+        ],
+    );
+    let aliases: Vec<_> = batch_payloads.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(aliases, ["j", "r", "p"], "{batch_payloads:?}");
+    inner_loops_are_keyed(&batch_payloads);
+
+    let batch_items = joins(
+        &journal,
+        ITEMS_SQL,
+        &[
+            Param::Text("personal"),
+            Param::Text(DATE),
+            Param::Text("[\"id1\",\"id2\"]"),
+        ],
+    );
+    let aliases: Vec<_> = batch_items.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(aliases, ["j", "o", "e"], "{batch_items:?}");
+    inner_loops_are_keyed(&batch_items);
 }

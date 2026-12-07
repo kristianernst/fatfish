@@ -9,10 +9,7 @@ fn uncut(j: &Journal, sql: &str, mut params: Vec<Param<'_>>) -> Vec<String> {
     j.db.query(sql, &params)
         .unwrap()
         .iter()
-        .map(|row| {
-            let envelope: Value = serde_json::from_str(text(&row[0]).unwrap()).unwrap();
-            envelope["observation_id"].as_str().unwrap().to_owned()
-        })
+        .map(|row| text(&row[1]).unwrap().to_owned())
         .collect()
 }
 
@@ -51,7 +48,7 @@ fn the_cut_returns_exactly_what_the_whole_query_does() {
     }
     for id in &expired {
         j.db.execute(
-            "UPDATE observation_expiry SET expires_at_utc='2000-01-01T00:00:00.000000000Z' WHERE observation_id=?1",
+            "UPDATE observations SET expires_at_utc='2000-01-01T00:00:00.000000000Z' WHERE observation_id=?1",
             &[Param::Text(id)],
         )
         .unwrap();

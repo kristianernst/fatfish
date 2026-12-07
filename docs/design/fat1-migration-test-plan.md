@@ -50,8 +50,10 @@ plus the `chmod 700` fix line).
 | Refuse non-file key path | `agents.key` as directory | `key_invalid` | **live** |
 | Missing key with journal path | same as Keychain-era | `key_missing` | **live** |
 | O_EXCL: pre-planted key not overwritten | plant `keys/valid-32.hex` | `journal_missing`; bytes unchanged | **live** |
-| Concurrent `init` race | 4 processes | never `journal.db` without key; usable pair or clean refuse | **live** |
-| Mid-init SIGKILL | kill process group at 0–20 ms delays | never `journal.db` without key; reopen refuses or works | **live** (timing; see limits) |
+| Concurrent `init` race | 8 processes | exactly one creates; the other seven exit 0 `already_initialized`; one 0600 32-byte key with one link; no key temp left | **live** |
+| Mid-init SIGKILL | kill process group at 0–20 ms delays | never `journal.db` without key; reopen refuses or works; one more `init` leaves no `.agents.key.*` temp | **live** (timing; see limits) |
+| Crash-orphaned key temp reaped | plant `.agents.key.<dead-pid>.<nonce>` (0600, ≤32 bytes, incl. a hard link to the key) | next `init` (no key yet) or `status` (key present) deletes it; key bytes and link count intact | **live** |
+| Live / unprovable key temps kept | live-pid temp; loose (0640), oversized (33-byte) and symlinked namesakes | all kept; only dead-pid regular private ≤32-byte temps are reaped (engine tests) | **live** |
 | Pre-state: journal dir, no key | Keychain-era plant | `key_missing` | **live** |
 | Pre-state: key, no `journal.db` | planted 32-byte key | `journal_missing` | **live** |
 | Half-written 0-byte key | empty `agents.key` | `key_invalid` | **live** |

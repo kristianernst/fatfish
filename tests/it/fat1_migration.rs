@@ -6,7 +6,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -89,8 +89,8 @@ impl Home {
             .arg(self.home())
             .arg("init")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .process_group(0);
         command.spawn().unwrap()
     }
@@ -161,6 +161,43 @@ fn plant_key(path: &Path, bytes: &[u8], perm: u32) {
     file.write_all(bytes).unwrap();
     file.sync_all().unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(perm)).unwrap();
+}
+
+/// A pid that has exited and been waited for, so `kill(pid, 0)` finds nothing.
+fn dead_pid() -> u32 {
+    let mut child = Command::new("true").spawn().expect("spawn true");
+    let pid = child.id();
+    child.wait().expect("wait for true");
+    pid
+}
+
+/// A `.agents.key.<pid>.<nonce>` temp as `write_key` would leave it (0600).
+fn plant_key_temp(home: &Home, pid: u32, nonce: u64, bytes: &[u8]) -> PathBuf {
+    let path = home.home().join(format!(".agents.key.{pid}.{nonce}"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+    path
+}
+
+fn key_temps(home: &Home) -> Vec<PathBuf> {
+    fs::read_dir(home.home())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(".agents.key."))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn plant_keychain_era(home: &Home) {
@@ -363,24 +400,73 @@ fn concurrent_init_never_leaves_journal_db_without_key() {
         .mode(0o700)
         .create(home.home())
         .unwrap();
-    let mut children: Vec<std::process::Child> = (0..4).map(|_| home.spawn_init()).collect();
-    for child in &mut children {
-        let _ = child.wait();
-    }
-    assert_no_journal_db_without_key(&home);
-    if home.key().exists() {
-        assert_eq!(fs::metadata(home.key()).unwrap().len(), 32);
-        assert_eq!(mode(&home.key()), 0o600);
-    }
-    // At least one init should have produced a usable pair, or all refused cleanly.
-    if home.journal_db().exists() {
-        assert!(home.key().exists());
-        let reopen = home.run(&["status"]);
-        if reopen.code != 0 {
-            let code = reopen.json_code();
-            assert_ne!(code.as_deref(), Some("key_missing"), "{code:?}");
+    // FAT-1 follow-up: every racer exits 0 — one creates, the rest lose the
+    // link race (or see the key first) and report `already_initialized`, never
+    // `internal` or `journal_missing` for a journal still being created.
+    let children: Vec<std::process::Child> = (0..8).map(|_| home.spawn_init()).collect();
+    let mut created = 0;
+    let mut already = 0;
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        let run = Run {
+            code: output.status.code().unwrap_or(-1),
+            out: String::from_utf8_lossy(&output.stdout).into_owned(),
+            err: String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        assert_eq!(run.code, 0, "out={} err={}", run.out, run.err);
+        if run.out.contains("\"status\":\"already_initialized\"") {
+            already += 1;
+        } else if run.out.contains("\"key_path\"") {
+            created += 1;
+        } else {
+            panic!("unexpected init output: out={} err={}", run.out, run.err);
         }
     }
+    assert_eq!((created, already), (1, 7), "exactly one init creates");
+    assert_no_journal_db_without_key(&home);
+    assert!(home.journal_db().is_file());
+    let meta = fs::symlink_metadata(home.key()).unwrap();
+    assert_eq!(
+        (meta.len(), mode(&home.key()), meta.nlink()),
+        (32, 0o600, 1)
+    );
+    assert!(key_temps(&home).is_empty(), "no key temp left behind");
+    assert_eq!(home.run(&["status"]).code, 0);
+}
+
+/// FAT-1 follow-up: temps a crashed publish left behind (dead pid) are reaped —
+/// by the next `init` before a key exists, and by any later command after one
+/// does, including a temp that is a second hard link to the key itself. A temp
+/// whose pid is still alive is never reaped.
+#[test]
+fn crashed_key_temps_are_reaped_by_init_and_by_status() {
+    let dead = dead_pid();
+
+    let fresh = Home::new("reap-fresh");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fresh.home())
+        .unwrap();
+    let orphan = plant_key_temp(&fresh, dead, 61, &[1u8; 32]);
+    let init = fresh.run(&["init"]);
+    assert_eq!(init.code, 0, "out={} err={}", init.out, init.err);
+    assert!(!orphan.exists(), "orphan reaped by init");
+    assert!(key_temps(&fresh).is_empty());
+
+    let home = Home::new("reap-open");
+    assert_eq!(home.run(&["init"]).code, 0);
+    let key_before = fs::read(home.key()).unwrap();
+    let stale = plant_key_temp(&home, dead, 62, &[2u8; 32]);
+    let linked = home.home().join(format!(".agents.key.{dead}.63"));
+    fs::hard_link(home.key(), &linked).unwrap();
+    let live = plant_key_temp(&home, std::process::id(), 64, &[3u8; 32]);
+    let status = home.run(&["status"]);
+    assert_eq!(status.code, 0, "out={} err={}", status.out, status.err);
+    assert!(!stale.exists(), "stale temp reaped by status");
+    assert!(!linked.exists(), "hard-linked temp reaped by status");
+    assert!(live.exists(), "a live pid's temp is kept");
+    assert_eq!(fs::read(home.key()).unwrap(), key_before);
+    assert_eq!(fs::symlink_metadata(home.key()).unwrap().nlink(), 1);
 }
 
 #[test]
@@ -435,6 +521,14 @@ fn mid_init_sigkill_never_leaves_journal_db_without_key() {
                 "{code:?}"
             );
         }
+        // FAT-1 follow-up: whatever the kill left, one more `init` (any outcome)
+        // reaps the dead pid's key temp; no `.agents.key.*` may survive it.
+        let _ = home.run(&["init"]);
+        assert!(
+            key_temps(&home).is_empty(),
+            "key temp left after SIGKILL at {delay_us}us: {:?}",
+            key_temps(&home)
+        );
     }
 }
 

@@ -714,7 +714,7 @@ fn init_refuses_a_newer_journal_before_recovering_it() {
     let path = home.paths.journal.join("journal.db");
     let db = cipher.open(&path, &home.key(), false).unwrap();
     db.execute(
-        "UPDATE schema_meta SET value='6' WHERE key='schema_version'",
+        "UPDATE schema_meta SET value='7' WHERE key='schema_version'",
         &[],
     )
     .unwrap();
@@ -733,7 +733,7 @@ fn init_refuses_a_newer_journal_before_recovering_it() {
         refused.map(|e| (e.code, e.newer_format)),
         Some((
             "journal_schema_version_blocked",
-            Some("Journal format 6 is newer than this build. Upgrade fatfish".into())
+            Some("Journal format 7 is newer than this build. Upgrade fatfish".into())
         ))
     );
     assert_eq!(files(&home), before);
@@ -972,4 +972,158 @@ fn a_note_with_captured_is_refused_and_status_is_unchanged() {
         ]
     );
     assert_eq!(results, [Status::Rejected(Reject::from("unknown_field"))]);
+}
+
+/// FAT-24: Format 5's coverage_gaps CHECK only permits 'git' and 'note' (plus NULL).
+/// A window gap line records cleanly without triggering SQLITE_CONSTRAINT_CHECK,
+/// surfaces as an open gap in status/open_gap, and closes on the next item.
+#[test]
+fn window_gap_line_records_cleanly_under_format_5() {
+    let (home, mut engine) = home_at("2026-10-08T08:00:00Z");
+    let gap = engine
+        .ingest(br#"{"v":1,"feeder":"window","gap":true}"#)
+        .unwrap();
+    assert_eq!(gap, [Status::Gap]);
+    let health = engine.status().unwrap();
+    let Continuity::Gap(g) = &health.continuity else {
+        panic!("expected open gap")
+    };
+    assert_eq!((g.feeder, g.reason.as_str()), (None, "adapter_unavailable"));
+    let (fast_gap, _) = engine.open_gap().unwrap().expect("fast open gap");
+    assert_eq!(fast_gap.gap_id, g.gap_id);
+    assert_eq!(fast_gap.reason, g.reason);
+
+    home.set("2026-10-08T08:05:00Z");
+    let stored = engine
+        .ingest(br#"{"v":1,"feeder":"window","text":"Back online","locator":"Notes"}"#)
+        .unwrap();
+    assert!(matches!(stored[..], [Status::Ok(_)]));
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Healthy { .. }
+    ));
+    assert!(engine.open_gap().unwrap().is_none());
+}
+
+/// FAT-25 #2: fast skip-scan activity agrees with the expired-row fallback on distinct
+/// locators, NULL locators, empty sources, and expired rows in a read-only journal.
+#[test]
+fn activity_skip_scan_matches_expired_and_null_locators() {
+    let (home, mut engine) = home_at("2026-09-01T06:00:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-09-01T06:00:00Z",
+        &git("Expired repo", "a000001", "old-repo"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-09-20T06:00:00Z",
+        &git("Live 1", "a000002", "alpha"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-09-20T07:00:00Z",
+        &git("Live 2", "a000003", "beta"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-09-20T08:00:00Z",
+        &git("Live 3", "a000004", "alpha"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-09-20T09:00:00Z",
+        &note("No locator"),
+    );
+    // Nothing expired yet: fast skip-scan path.
+    home.set("2026-09-25T00:00:00Z");
+    let live = engine.status().unwrap();
+    assert_eq!(
+        sources(&live),
+        [
+            (Feeder::Git, "idle", 3, Some("2026-09-20T08:00:00Z"), None),
+            (Feeder::Note, "idle", 0, Some("2026-09-20T09:00:00Z"), None),
+            (Feeder::Window, "enabled", 0, None, None),
+        ]
+    );
+    drop(engine);
+
+    // Advance past old-repo's 30-day expiry with read-only dir so expiry cannot purge:
+    // activity() must fall back and report 2 distinct locators (alpha, beta), not 3.
+    home.set("2026-10-08T07:00:00Z");
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o500)).unwrap();
+    let r = reader(&home);
+    let ro = r.status().unwrap();
+    drop(r);
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        sources(&ro),
+        [
+            (Feeder::Git, "idle", 2, Some("2026-09-20T08:00:00Z"), None),
+            (Feeder::Note, "idle", 0, Some("2026-09-20T09:00:00Z"), None),
+            (Feeder::Window, "enabled", 0, None, None),
+        ]
+    );
+}
+
+/// FAT-25 #1: concurrent readers holding LOCK_SH do not block each other even when expired
+/// rows are present; the second reader skips exclusive purge and still filters due rows out.
+/// Also verifies that a Reader downgrades back to LOCK_SH after attempting expiry (both when
+/// expiry succeeds on 0o700 and when it fails on a 0o500 read-only dir), so a second concurrent
+/// Reader::open with Duration::ZERO is never blocked by LOCK_EX.
+#[test]
+fn concurrent_readers_succeed_when_rows_are_due() {
+    // 1. Snapshot holding LOCK_SH prevents exclusive upgrade; Reader falls back to LOCK_SH.
+    let home = store_with_rows_due();
+    let _held = Snapshot::open(&home.paths.journal, &home.key(), Box::new(home.clock())).unwrap();
+    let r = reader(&home);
+    assert_eq!(
+        texts(&r.recent(&Query::default()).unwrap()),
+        ["New handoff"]
+    );
+    assert_eq!(gap_ids(&r), ["g-kept"]);
+    drop(r);
+    drop(_held);
+
+    // 2. Two live Reader::open handles when due rows exist on a writable (0o700) store:
+    //    r1 upgrades to LOCK_EX to purge, then MUST downgrade to LOCK_SH so r2 succeeds.
+    let home = store_with_rows_due();
+    let r1 = Reader::open(&home.paths, Rc::new(home.clock()), Duration::ZERO).unwrap();
+    let r2 = Reader::open(&home.paths, Rc::new(home.clock()), Duration::ZERO).unwrap();
+    assert_eq!(
+        texts(&r1.recent(&Query::default()).unwrap()),
+        ["New handoff"]
+    );
+    assert_eq!(
+        texts(&r2.recent(&Query::default()).unwrap()),
+        ["New handoff"]
+    );
+    assert_eq!(gap_ids(&r2), ["g-kept"]);
+    drop(r2);
+    drop(r1);
+
+    // 3. Two live Reader::open handles when due rows exist on a read-only (0o500) store:
+    //    r1 acquires LOCK_EX, writer open fails on 0o500, r1 MUST still downgrade to LOCK_SH
+    //    so r2 succeeds concurrently and both filter expired rows out.
+    let home = store_with_rows_due();
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o500)).unwrap();
+    let r1 = Reader::open(&home.paths, Rc::new(home.clock()), Duration::ZERO);
+    let r2 = Reader::open(&home.paths, Rc::new(home.clock()), Duration::ZERO);
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    let hits1 = r1.recent(&Query::default()).unwrap();
+    let hits2 = r2.recent(&Query::default()).unwrap();
+    let gaps2 = gap_ids(&r2);
+    let status2 = r2.status().unwrap();
+    drop(r2);
+    drop(r1);
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(texts(&hits1), ["New handoff"]);
+    assert_eq!(texts(&hits2), ["New handoff"]);
+    assert_eq!(gaps2, ["g-kept"]);
+    assert_eq!(status2.sources.len(), 3);
 }

@@ -296,7 +296,6 @@ fn modality_presence_and_pairing_are_consistent() {
 #[test]
 fn image_geometry_is_checked_without_trusting_dimensions_or_source_kind() {
     for (pointer, invalid, error) in [
-        ("/original_width", json!(16384), "image_pixel_limit"),
         (
             "/crop_in_source_pixels/x",
             json!(u64::MAX),
@@ -313,6 +312,12 @@ fn image_geometry_is_checked_without_trusting_dimensions_or_source_kind() {
         *value["representations"][1].pointer_mut(pointer).unwrap() = invalid;
         assert_eq!(validate_submitted(&value), Err(error));
     }
+    // Retina 33_177_600 px cap: 16384 * 4096 exceeds limit, while 7680 * 4320 fits.
+    let mut over = submitted(paired());
+    over["representations"][1]["original_width"] = json!(16384);
+    over["representations"][1]["original_height"] = json!(4096);
+    assert_eq!(validate_submitted(&over), Err("image_pixel_limit"));
+
     let mut value = submitted(paired());
     value["source"] = persisted()["source"].clone();
     value["representations"][1]["capture_mode"] = json!("automatic_native");
@@ -548,4 +553,25 @@ fn only_agent_sources_carry_an_item() {
     let mut submission = runtime_submission();
     submission.item = Item::new(Some("a1b2c3"), None).unwrap();
     assert_eq!(from_runtime(&submission), Err("runtime_item_unsupported"));
+}
+
+#[test]
+fn text_body_trusted_matches_validated_payloads_and_enforces_bounds() {
+    let single = approved_text("hello trusted");
+    assert_eq!(
+        text_body_trusted(&single).unwrap().as_str(),
+        text_body(&single).unwrap().as_str()
+    );
+    let multi = serde_json::to_vec(&two_blocks()).unwrap();
+    assert_eq!(
+        text_body_trusted(&multi).unwrap().as_str(),
+        text_body(&multi).unwrap().as_str()
+    );
+    assert_eq!(
+        text_body_trusted(br#"{"blocks":[]}"#).unwrap_err(),
+        "invalid_text_payload"
+    );
+    assert_eq!(text_body_trusted(b"{").unwrap_err(), "invalid_text_payload");
+    let over = approved_text(&"a".repeat(TEXT_LIMIT + 1));
+    assert_eq!(text_body_trusted(&over).unwrap_err(), "text_utf8_limit");
 }

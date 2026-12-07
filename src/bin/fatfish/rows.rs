@@ -1,7 +1,7 @@
 //! search and recent on a terminal:
 //! `<time>  <feeder>  <locator>  <snippet>`, at most 64 columns.
 
-use fatfish_spikes::engine::{Hit, Preview};
+use fatfish_spikes::engine::{Hit, Moment, Preview};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -47,6 +47,36 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
             (head + &body).trim_end().to_owned()
         })
         .collect()
+}
+
+/// `recent --moments` on a terminal: calm day-grouped moments with real timestamps,
+/// sentence-case titles, and stacked app labels (no 15-min buckets, no counts, no feeder jargon).
+pub fn moments(moments: &[Moment]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current_day: Option<&str> = None;
+    for moment in moments {
+        if current_day != Some(moment.day.as_str()) {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(one_line(&moment.day));
+            current_day = Some(moment.day.as_str());
+        }
+        let time = one_line(&moment.display_time);
+        let title = one_line(&moment.title);
+        lines.push(format!("  {time}  {title}"));
+        if !moment.apps.is_empty() {
+            let apps = moment
+                .apps
+                .iter()
+                .map(|app| one_line(app))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let indent = " ".repeat(time.chars().count() + 4);
+            lines.push(format!("{indent}{apps}"));
+        }
+    }
+    lines
 }
 
 /// A local time as `14:02` when it is today, else `Oct 7 14:02` (v1.3).
@@ -380,5 +410,59 @@ mod tests {
                 .all(|r| r.chars().count() <= WIDTH && !r.ends_with(' '))
         );
         assert!(rows.iter().all(|r| !r.contains(char::is_control)));
+    }
+
+    #[test]
+    fn moment_rows_are_day_grouped_calm_and_free_of_feeder_jargon() {
+        let sample = [
+            Moment {
+                id: "0123456789abcdef".into(),
+                day: "Today".into(),
+                display_time: "14:38".into(),
+                started_at: "2026-10-08T14:10:00Z".into(),
+                ended_at: "2026-10-08T14:38:00Z".into(),
+                title: "Fix moments clustering".into(),
+                apps: vec!["fatfish".into(), "Firefox".into()],
+                item_ids: vec!["a".into(), "b".into()],
+                has_image: false,
+            },
+            Moment {
+                id: "fedcba9876543210".into(),
+                day: "Yesterday".into(),
+                display_time: "Oct 7 23:55".into(),
+                started_at: "2026-10-07T21:55:00Z".into(),
+                ended_at: "2026-10-07T21:55:00Z".into(),
+                title: "Late evening commit".into(),
+                apps: vec![],
+                item_ids: vec!["c".into()],
+                has_image: false,
+            },
+        ];
+        let rendered = moments(&sample);
+        assert_eq!(
+            rendered,
+            [
+                "Today",
+                "  14:38  Fix moments clustering",
+                "         fatfish · Firefox",
+                "",
+                "Yesterday",
+                "  Oct 7 23:55  Late evening commit",
+            ]
+        );
+        let joined = rendered.join("\n").to_ascii_lowercase();
+        for forbidden in [
+            "window",
+            "git",
+            "note",
+            "transcript",
+            "14:30-14:45",
+            "2 items",
+        ] {
+            assert!(
+                !joined.contains(forbidden),
+                "unexpected {forbidden} in:\n{joined}"
+            );
+        }
     }
 }
