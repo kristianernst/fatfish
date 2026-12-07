@@ -19,9 +19,10 @@ struct AppshotHUDView: View {
         let palette = AppPalette.of(scheme)
         let shown = (arrived || isSnapshot) && !gone
         GlassEffectContainer {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 mark(palette)
-                    .frame(width: 18, height: 18)
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 16, height: 16)
                     .accessibilityHidden(true)
                 Text(preview.isMasked ? "Saved, masked" : preview.outcome.sentence)
                     .font(.controlStrong)
@@ -29,12 +30,18 @@ struct AppshotHUDView: View {
                 if preview.outcome.isStored {
                     Text(preview.app.name).font(.control).foregroundStyle(palette.quietOnGlass)
                 }
-                ForEach(preview.actions, id: \.self) { action in
-                    Button(action.rawValue) { perform(action) }.buttonStyle(HUDButtonStyle())
+                if !preview.actions.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(preview.actions, id: \.self) { action in
+                            Button(action.rawValue) { perform(action) }.buttonStyle(HUDButtonStyle())
+                        }
+                    }
+                    .padding(.leading, 4)
                 }
             }
-            .padding(.leading, 16)
-            .padding(.trailing, preview.actions.isEmpty ? 18 : 8)
+            // A button sits as far from the capsule's edge as from its top and bottom.
+            .padding(.leading, 12)
+            .padding(.trailing, preview.actions.isEmpty ? 15 : (Metric.hudHeight - Metric.hudButtonHeight) / 2)
             .frame(height: Metric.hudHeight)
             .contentShape(.capsule)
             .glassSurface(in: .capsule, interactive: true)
@@ -52,7 +59,7 @@ struct AppshotHUDView: View {
     @ViewBuilder private func mark(_ palette: AppPalette) -> some View {
         switch preview.outcome {
         // Lime: the capture is done.
-        case .saved: StatusDot(color: AppPalette.live)
+        case .saved: StatusDot(color: palette.live)
         case .looksLikeSecret: Image(systemName: "key.slash").foregroundStyle(palette.ink.color)
         case .excludedApp: Image(systemName: "nosign").foregroundStyle(palette.ink.color)
         case .emptyWindow: Image(systemName: "rectangle.dashed").foregroundStyle(palette.ink.color)
@@ -89,18 +96,20 @@ struct AppshotHUDView: View {
     }
 }
 
-/// A word in the capsule that answers the press the moment it lands.
+/// A word in the capsule that answers the press the moment it lands: a crisp inner capsule, its
+/// own hairline keeping it clear of whatever the glass is over.
 private struct HUDButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
 
     func makeBody(configuration: Configuration) -> some View {
         let ink = AppPalette.of(scheme).ink.color
         configuration.label
-            .font(.controlStrong)
+            .font(.hudAction)
             .foregroundStyle(ink)
-            .padding(.horizontal, 10)
-            .frame(height: Metric.controlHeight)
-            .background(ink.opacity(configuration.isPressed ? 0.18 : 0.08), in: .capsule)
+            .padding(.horizontal, 11)
+            .frame(height: Metric.hudButtonHeight)
+            .background(ink.opacity(configuration.isPressed ? 0.16 : 0.07), in: .capsule)
+            .overlay { Capsule().strokeBorder(ink.opacity(0.1), lineWidth: Metric.hairline) }
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(Motion.press, value: configuration.isPressed)
     }

@@ -100,6 +100,7 @@ public struct MomentDaySection: Identifiable, Hashable, Sendable {
 }
 
 extension MomentItem {
-    /// Where the item came from, for the quiet line under it: "Design", "Git · checkout-web".
-    public var provenance: String { [app.name, place].compactMap { $0 }.joined(separator: " · ") }
+    /// Where the item came from, in a person's words, for the quiet line under it: the app a window
+    /// was in, or the folder a commit or note belongs to. Never the name of the source that stored it.
+    public var provenance: String? { kind == .appshot ? app.name : place }
 }

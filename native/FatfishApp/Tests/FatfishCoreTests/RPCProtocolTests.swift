@@ -201,15 +201,22 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
     }
 }
 
+/// The `recent --moments --json` line is FAT-30's (src/engine/moments.rs).
 @Suite struct MomentsReplyTests {
     static let line =
-        #"{"schema_version":1,"moments":[{"id":"m1","title":"Checkout payment step","items":[{"v":1,"id":"a","feeder":"window","ref":null,"locator":"Design","at":"2026-12-07T14:21:00Z","snippet":"Checkout redesign","image":true},{"v":1,"id":"b","feeder":"git","ref":"9c41e07","locator":"checkout-web","at":"2026-12-07T14:28:00Z","snippet":"Keep Apple Pay above the card form"}]}]}"#
+        #"{"schema_version":1,"moments":[{"id":"0b1c2d3e4f506172","day":"Today","display_time":"14:28","started_at":"2026-12-07T14:21:00Z","ended_at":"2026-12-07T14:28:00Z","title":"Checkout payment step","apps":["Design","checkout-web"],"item_ids":["a","b"],"has_image":false}]}"#
+    static let items = [
+        Hit(id: "a", feeder: "window", locator: "Design", at: "2026-12-07T14:21:00Z", snippet: "Checkout redesign", image: true),
+        Hit(id: "b", feeder: "git", ref: "9c41e07", locator: "checkout-web", at: "2026-12-07T14:28:00Z", snippet: "Keep Apple Pay above the card form"),
+    ].map { try! MomentItem(hit: $0) }
 
-    @Test func momentsKeepTheServersIdAndTitle() throws {
-        let moments = try RPCCodec.result(MomentsReply.self, stdout: Data(Self.line.utf8)).decoded()
+    static func reply(_ line: String) throws -> MomentsReply { try RPCCodec.result(MomentsReply.self, stdout: Data(line.utf8)) }
+
+    @Test func momentsKeepTheServersIdAndTitleAndHoldTheItemsRecentListed() throws {
+        let moments = try Self.reply(Self.line).moments(of: Self.items)
         let moment = try #require(moments.first)
         #expect(moments.count == 1)
-        #expect(moment.id == "m1")
+        #expect(moment.id == "0b1c2d3e4f506172")
         #expect(moment.title == "Checkout payment step")
         #expect(moment.items.map(\.id) == ["b", "a"])
         #expect(moment.items[1].hasImage)
@@ -217,15 +224,39 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(moment.startedAt == Timestamp.date("2026-12-07T14:21:00Z"))
     }
 
-    @Test func aNewerSchemaIsNotGuessedAt() throws {
-        let newer = Self.line.replacingOccurrences(of: #""schema_version":1"#, with: #""schema_version":2"#)
-        let reply = try RPCCodec.result(MomentsReply.self, stdout: Data(newer.utf8))
-        #expect(throws: FatfishError.unreadable) { try reply.decoded() }
+    @Test func anItemStoredBetweenTheTwoReadsWaitsForTheNextRefresh() throws {
+        let line = Self.line.replacingOccurrences(of: #""item_ids":["a","b"]"#, with: #""item_ids":["a","b","c"]"#)
+        #expect(try Self.reply(line).moments(of: Self.items).first?.items.map(\.id) == ["b", "a"])
+        // A moment of nothing `recent` listed is not shown.
+        #expect(try Self.reply(Self.line).moments(of: []).isEmpty)
     }
 
-    @Test func aMomentWithNothingInItIsNotAMoment() throws {
-        let empty = #"{"schema_version":1,"moments":[{"id":"m1","title":"Nothing","items":[]}]}"#
-        let reply = try RPCCodec.result(MomentsReply.self, stdout: Data(empty.utf8))
-        #expect(throws: FatfishError.unreadable) { try reply.decoded() }
+    @Test func aNewerSchemaIsNotGuessedAt() throws {
+        let newer = Self.line.replacingOccurrences(of: #""schema_version":1"#, with: #""schema_version":2"#)
+        #expect(throws: FatfishError.unreadable) { try Self.reply(newer).moments(of: Self.items) }
+    }
+
+    @Test func aReplyInAnyOtherShapeIsUnreadable() {
+        // Moments that carry their items, not FAT-30's ids, and a moment missing a field.
+        let carried = #"{"schema_version":1,"moments":[{"id":"m1","title":"Checkout","items":[]}]}"#
+        let partial = Self.line.replacingOccurrences(of: #","has_image":false"#, with: "")
+        for line in [carried, partial] {
+            #expect(throws: FatfishError.unreadable) { try Self.reply(line) }
+        }
+    }
+}
+
+@Suite struct ProvenanceTests {
+    @Test func provenanceIsAPlaceOrAnAppNeverASource() throws {
+        let at = "2026-12-07T14:21:00Z"
+        let commit = try MomentItem(hit: Hit(id: "a", feeder: "git", locator: "checkout-web", at: at, snippet: "Keep Apple Pay above the card form"))
+        let note = try MomentItem(hit: Hit(id: "b", feeder: "note", at: at, snippet: "Standup"))
+        let window = try MomentItem(hit: Hit(id: "c", feeder: "window", locator: "Design", at: at, snippet: "Checkout redesign"))
+        #expect(commit.provenance == "checkout-web")
+        #expect(note.provenance == nil)
+        #expect(window.provenance == "Design")
+        for item in SyntheticFatfishData.moments.flatMap(\.items) {
+            #expect(!Feeder.allCases.map(\.label).contains(item.provenance ?? ""))
+        }
     }
 }

@@ -43,14 +43,15 @@ public actor FatfishClient {
     /// The newest moments, newest first.
     public func moments(in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
         let recent = RPCRequest.recent(RPCQuery(feeders: scope.feeders))
+        let items = try await items(recent)
         if serverGroupsMoments {
             do {
-                return try RPCCodec.result(MomentsReply.self, stdout: try await backend.run(recent.arguments + ["--moments"], stdin: nil)).decoded()
+                return try RPCCodec.result(MomentsReply.self, stdout: try await backend.run(recent.arguments + ["--moments"], stdin: nil)).moments(of: items)
             } catch .usage, .unreadable {
                 serverGroupsMoments = false
             }
         }
-        return Moment.grouped(try await items(recent))
+        return Moment.grouped(items)
     }
 
     /// The moments that hold what matches every word of `terms`.

@@ -30,37 +30,55 @@ extension Font {
     /// Controls, sheets and the HUD.
     static let control = Font.system(size: 13)
     static let controlStrong = Font.system(size: 13, weight: .medium)
+    static let hudAction = Font.system(size: 12, weight: .medium)
     static let sheetTitle = Font.system(size: 15, weight: .semibold)
     /// Provenance, captions and anything else that should stay quiet.
     static let quiet = Font.system(size: 11)
-    static let tile = Font.system(size: 10.5, weight: .semibold)
+
+    /// An app's initial or a glyph on a tile, in proportion to the tile.
+    static func tile(_ side: CGFloat) -> Font { .system(size: (side * 0.56).rounded(), weight: .semibold) }
 }
 
 enum Metric {
-    static let window = CGSize(width: 1040, height: 680)
-    static let timelineWidth: CGFloat = 348
+    static let window = CGSize(width: 1080, height: 720)
+    static let timelineWidth: CGFloat = 384
     static let rowHeight: CGFloat = 36
     static let rowRadius: CGFloat = 8
     static let rowInset: CGFloat = 10
-    static let gutter: CGFloat = 12
-    static let readingInset: CGFloat = 28
-    static let readingWidth: CGFloat = 620
+    static let gutter: CGFloat = 10
+    static let readingInset: CGFloat = 40
+    static let readingWidth: CGFloat = 640
+    /// 12.5 pt body text on a 1.45 line height.
+    static let bodyLineSpacing: CGFloat = 3.2
+    /// A window's picture in the reading column.
+    static let pictureWidth: CGFloat = 480
+    /// Where an item's body starts: past its icon, under its title.
+    static let entryIndent: CGFloat = icon + 9
+    static let hairline: CGFloat = 0.75
 
-    static let icon: CGFloat = 18
-    static let iconRadius: CGFloat = 5
+    static let icon: CGFloat = 16
+    static let headerIcon: CGFloat = 18
+    /// The ring in the row's own colour that keeps stacked tiles apart.
+    static let iconRing: CGFloat = 1.25
     /// How far a stacked icon tucks under the one before it.
-    static let iconOverlap: CGFloat = -5
+    static let iconOverlap: CGFloat = -6
 
     static let pillRadius: CGFloat = 28
     static let cardRadius: CGFloat = 12
+    static let groupRadius: CGFloat = 10
     static let controlHeight: CGFloat = 28
     static let dot: CGFloat = 7
 
-    static let hudHeight: CGFloat = 44
+    static let hudHeight: CGFloat = 36
+    /// A button inside the capsule, inset evenly from its edge.
+    static let hudButtonHeight: CGFloat = 26
     /// The clear box the HUD floats in: room to follow a drag before it leaves.
     static let hudPanel = CGSize(width: 720, height: 132)
-    static let sheet = CGSize(width: 580, height: 660)
+    static let sheet = CGSize(width: 600, height: 700)
     static let toolbarHeight: CGFloat = 52
+
+    /// The corner of a tile `side` points wide: a squircle at every size.
+    static func iconRadius(_ side: CGFloat) -> CGFloat { side * 0.28 }
 }
 
 enum Motion {
@@ -83,7 +101,7 @@ extension EnvironmentValues {
     @Entry var solidSurfaces = false
 }
 
-private struct GlassSurface<S: Shape>: ViewModifier {
+private struct GlassSurface<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -96,15 +114,22 @@ private struct GlassSurface<S: Shape>: ViewModifier {
         if solidSurfaces || reduceTransparency || contrast == .increased {
             content
                 .background(palette.elevated.color, in: shape)
-                .overlay { shape.stroke(palette.border.color, lineWidth: 1).allowsHitTesting(false) }
+                .overlay { shape.strokeBorder(palette.border.color, lineWidth: 1).allowsHitTesting(false) }
         } else {
             // The tint is a floor under the words: whatever the glass is over, the ink keeps its contrast.
             content
                 .glassEffect(.regular.tint(palette.elevated.color.opacity(0.62)).interactive(interactive), in: shape)
-                .overlay {
-                    // Glass over a white page has no edge of its own in light mode.
-                    if scheme == .light { shape.stroke(Color.black.opacity(0.12), lineWidth: 0.75).allowsHitTesting(false) }
-                }
+                .overlay { rim.allowsHitTesting(false) }
+        }
+    }
+
+    /// Light glass over a white page has no edge of its own, so it gets a quiet dark one. Dark glass
+    /// catches light along its top: a half-point specular edge that fades down the sides.
+    @ViewBuilder private var rim: some View {
+        if scheme == .light {
+            shape.strokeBorder(Color.black.opacity(0.11), lineWidth: Metric.hairline)
+        } else {
+            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.05)], startPoint: .top, endPoint: .bottom), lineWidth: 0.5)
         }
     }
 }
@@ -112,7 +137,7 @@ private struct GlassSurface<S: Shape>: ViewModifier {
 extension View {
     /// Liquid Glass, or a solid surface with a clear edge when the person reduced transparency or
     /// raised contrast.
-    func glassSurface(in shape: some Shape = .capsule, interactive: Bool = false) -> some View {
+    func glassSurface(in shape: some InsettableShape = .capsule, interactive: Bool = false) -> some View {
         modifier(GlassSurface(shape: shape, interactive: interactive))
     }
 }

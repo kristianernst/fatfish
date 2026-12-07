@@ -63,7 +63,7 @@ struct AttentionLabel: View {
     }
 }
 
-/// The window's content: the timeline, a hairline, the reading column. Pure SwiftUI, so a plate
+/// The window's content: the timeline on its surface, a hairline, the reading column. Pure SwiftUI, so a plate
 /// draws exactly what the window shows. The keyboard lives here: ↑ ↓ or j k choose, Return steps
 /// into the moment, Space opens an item large, / searches, Esc backs out one step.
 struct TimelineContent: View {
@@ -85,7 +85,8 @@ struct TimelineContent: View {
                 hasKeyboard = true
             }
             .frame(width: Metric.timelineWidth)
-            palette.line.color.frame(width: 1)
+            .background(palette.surface.color)
+            .overlay(alignment: .trailing) { palette.line.color.frame(width: Metric.hairline).ignoresSafeArea() }
             ReadingColumn(highlightsItem: pane == .reading) {
                 pane = .reading
                 hasKeyboard = true
@@ -160,14 +161,14 @@ private struct TimelineColumn: View {
         if model.sections.isEmpty {
             EmptyTimeline()
         } else {
-            LazyVStack(alignment: .leading, spacing: 2) {
+            LazyVStack(alignment: .leading, spacing: 1) {
                 ForEach(model.sections) { section in
                     Text(section.title(now: model.clock.now(), calendar: model.clock.calendar))
                         .font(.dayHeader)
                         .foregroundStyle(palette.ink3.color)
                         .padding(.horizontal, Metric.rowInset)
-                        .padding(.top, 10)
-                        .padding(.bottom, 4)
+                        .padding(.top, section.id == model.sections.first?.id ? 8 : 18)
+                        .padding(.bottom, 6)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(section.moments) { moment in
                         MomentRow(moment: moment, selected: moment.id == model.selection)
@@ -195,15 +196,16 @@ private struct MomentRow: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme)
-        // The selected row is a grey fill. It has no ring.
-        let fill = selected ? palette.selection.color : hovered ? palette.panel.color.opacity(0.6) : palette.canvas.color
+        // The selected row is a cool grey pill with a hairline edge; the stack's rings take its colour.
+        let fill = selected ? palette.selection.color : hovered ? palette.panel.color : palette.surface.color
+        let pill = RoundedRectangle(cornerRadius: Metric.rowRadius, style: .continuous)
         HStack(spacing: 10) {
             // Every time in a column is as wide as the widest, so the icons line up.
             Text(model.clock.widestTime).hidden()
                 .overlay(alignment: .leading) { Text(model.clock.time(moment.startedAt)).foregroundStyle(palette.ink3.color) }
                 .font(.rowTime)
             IconStack(items: moment.leadItems, ring: fill)
-                .frame(width: Metric.icon * 3 + Metric.iconOverlap * 2 + 9, alignment: .leading)
+                .frame(width: IconStack.width(Metric.icon), alignment: .leading)
             Text(moment.title)
                 .font(.rowTitle)
                 .foregroundStyle(palette.ink.color)
@@ -212,7 +214,8 @@ private struct MomentRow: View {
         }
         .padding(.horizontal, Metric.rowInset)
         .frame(height: Metric.rowHeight)
-        .background(fill, in: .rect(cornerRadius: Metric.rowRadius))
+        .background(fill, in: pill)
+        .overlay { if selected { pill.strokeBorder(palette.border.color.opacity(0.7), lineWidth: Metric.hairline) } }
         .contentShape(.rect)
         .onHover { hovered = $0 }
         .accessibilityElement(children: .combine)
@@ -304,20 +307,29 @@ private struct ReadingColumn: View {
 
     private func page(_ moment: Moment) -> some View {
         let palette = AppPalette.of(scheme)
-        return VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                IconStack(items: moment.leadItems, ring: palette.canvas.color, size: 22)
-                Text(moment.title)
-                    .font(.readingTitle)
-                    .foregroundStyle(palette.ink.color)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                Text("\(model.clock.day(moment.startedAt)) \(model.clock.time(moment.startedAt))")
-                    .font(.rowTime)
-                    .foregroundStyle(palette.ink3.color)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                IconStack(items: moment.leadItems, ring: palette.canvas.color, size: Metric.headerIcon)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(moment.title)
+                        .font(.readingTitle)
+                        .foregroundStyle(palette.ink.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("\(model.clock.day(moment.startedAt)) \(model.clock.time(moment.startedAt))")
+                        .font(.rowTime)
+                        .foregroundStyle(palette.ink3.color)
+                }
             }
             .padding(.horizontal, Metric.rowInset)
+            .padding(.bottom, 14)
             ForEach(moment.items) { item in
+                if item.id != moment.items.first?.id {
+                    palette.line.color
+                        .frame(height: Metric.hairline)
+                        .padding(.leading, Metric.rowInset + Metric.entryIndent)
+                        .padding(.trailing, Metric.rowInset)
+                }
                 ItemEntry(item: item, highlighted: highlightsItem && item.id == model.itemSelection)
                     .onTapGesture {
                         model.itemSelection = item.id
@@ -328,9 +340,11 @@ private struct ReadingColumn: View {
                 .font(.quiet)
                 .foregroundStyle(palette.ink3.color)
                 .padding(.horizontal, Metric.rowInset)
-                .padding(.top, 6)
+                .padding(.top, 18)
         }
-        .padding(Metric.readingInset - Metric.rowInset)
+        .padding(.horizontal, Metric.readingInset - Metric.rowInset)
+        .padding(.top, 26)
+        .padding(.bottom, Metric.readingInset)
         .frame(maxWidth: Metric.readingWidth, alignment: .leading)
     }
 }
@@ -343,49 +357,61 @@ private struct ItemEntry: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                ItemIcon(item: item).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 4 }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: Metric.entryIndent - Metric.icon) {
+                ItemIcon(item: item).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3.5 }
                 Text(item.title).font(.entryTitle).foregroundStyle(palette.ink.color).lineLimit(2)
-                Spacer(minLength: 8)
+                Spacer(minLength: 12)
                 Text(model.clock.time(item.capturedAt)).font(.rowTime).foregroundStyle(palette.ink3.color)
             }
-            if item.hasImage {
-                AppshotFrame(item: item, picture: model.pictures[item.id])
-                    .frame(maxWidth: 440, alignment: .leading)
-                    .onTapGesture { model.inspect(item) }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("Picture of \(item.title)")
+            // What the item holds sits under its title, clear of the icon column.
+            VStack(alignment: .leading, spacing: 8) {
+                if item.hasImage {
+                    AppshotFrame(item: item, picture: model.pictures[item.id])
+                        .frame(maxWidth: Metric.pictureWidth, alignment: .leading)
+                        .padding(.vertical, 4)
+                        .onTapGesture { model.inspect(item) }
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityLabel("Picture of \(item.title)")
+                }
+                if !item.body.isEmpty {
+                    Text(item.body)
+                        .font(item.kind == .code ? .readingCode : .readingBody)
+                        .lineSpacing(Metric.bodyLineSpacing)
+                        .foregroundStyle(palette.ink2.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .modifier(SelectableText())
+                }
+                if let provenance = item.provenance {
+                    Text(provenance).font(.quiet).foregroundStyle(palette.ink3.color)
+                }
             }
-            if !item.body.isEmpty {
-                Text(item.body)
-                    .font(item.kind == .code ? .readingCode : .readingBody)
-                    .lineSpacing(3)
-                    .foregroundStyle(palette.ink2.color)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .modifier(SelectableText())
-            }
-            Text(item.provenance).font(.quiet).foregroundStyle(palette.ink3.color)
+            .padding(.leading, Metric.entryIndent)
         }
-        .padding(Metric.rowInset)
+        .padding(.horizontal, Metric.rowInset)
+        .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(highlighted ? palette.selection.color : .clear, in: .rect(cornerRadius: Metric.rowRadius))
+        .background(highlighted ? palette.selection.color : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .contentShape(.rect)
     }
 }
 
-/// A window's picture, framed. Until the picture is read, and in a made-up journal that keeps
-/// none, the frame holds a quiet sketch of a window instead.
+/// A window's picture, framed. A made-up journal keeps none, so its windows are drawn instead.
+/// Until a real picture is read, the frame holds a quiet sketch of a window.
 struct AppshotFrame: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     let item: MomentItem
     let picture: NSImage?
 
     var body: some View {
         let palette = AppPalette.of(scheme)
+        let card = RoundedRectangle(cornerRadius: Metric.cardRadius, style: .continuous)
         Group {
             if let picture {
                 Image(nsImage: picture).resizable().scaledToFit()
+            } else if model.isSynthetic, let drawn = SyntheticFatfishData.pictures[item.id] {
+                MiniWindow(picture: drawn, title: item.title)
             } else {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack(spacing: 5) {
@@ -401,12 +427,14 @@ struct AppshotFrame: View {
                     Spacer(minLength: 0)
                 }
                 .padding(12)
-                .aspectRatio(16 / 9, contentMode: .fit)
-                .background(palette.panel.color)
+                .aspectRatio(16 / 10, contentMode: .fit)
+                .background(palette.surface.color)
             }
         }
-        .clipShape(.rect(cornerRadius: Metric.cardRadius))
-        .overlay { RoundedRectangle(cornerRadius: Metric.cardRadius).strokeBorder(palette.border.color, lineWidth: 1) }
+        .clipShape(card)
+        .overlay { card.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+        .compositingGroup()
+        .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.06), radius: 8, y: 3)
         .contentShape(.rect)
     }
 }
@@ -433,13 +461,13 @@ private struct InspectOverlay: View {
                         if item.hasImage { AppshotFrame(item: item, picture: model.pictures[item.id]) }
                         Text(model.inspectedText ?? item.body)
                             .font(item.kind == .code ? .readingCode : .readingBody)
-                            .lineSpacing(3)
+                            .lineSpacing(Metric.bodyLineSpacing)
                             .foregroundStyle(palette.ink2.color)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
                 }
-                Text(item.provenance).font(.quiet).foregroundStyle(palette.ink3.color)
+                if let provenance = item.provenance { Text(provenance).font(.quiet).foregroundStyle(palette.ink3.color) }
             }
             .padding(24)
             .frame(maxWidth: 760, maxHeight: 560)

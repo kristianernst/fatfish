@@ -218,28 +218,33 @@ extension Moment {
     }
 }
 
-/// `fatfish recent --moments --json`: one line, `{"schema_version":1,"moments":[{"id":…,"title":…,"items":[…]}]}`.
-/// A newer schema is unreadable here, and the client groups the items itself.
+/// `fatfish recent --moments --json` (FAT-30, src/engine/moments.rs): one line,
+/// `{"schema_version":1,"moments":[{"id","day","display_time","started_at","ended_at","title","apps","item_ids","has_image"}]}`.
+/// A moment names its items by id; `recent` with the same query carries them. Every field is
+/// required, so a reply in any other shape is unreadable and the client groups the items itself.
+/// The app says days and times with its own clock, so only the id, title and item ids are used.
 struct MomentsReply: Decodable {
     struct Entry: Decodable {
         let id: String
+        let day: String
+        let displayTime: String
+        let startedAt: String
+        let endedAt: String
         let title: String
-        let items: [Hit]
+        let apps: [String]
+        let itemIds: [String]
+        let hasImage: Bool
     }
 
     let schemaVersion: Int
     let moments: [Entry]
 
-    func decoded() throws(FatfishError) -> [Moment] {
+    /// The moments, holding the items `recent` listed. An id `recent` did not list (stored between
+    /// the two reads) is left out until the next refresh, and so is a moment left with none.
+    func moments(of items: [MomentItem]) throws(FatfishError) -> [Moment] {
         guard schemaVersion == 1 else { throw .unreadable }
-        var decoded: [Moment] = []
-        for entry in moments {
-            var items: [MomentItem] = []
-            for hit in entry.items { items.append(try MomentItem(hit: hit)) }
-            guard let moment = Moment(id: entry.id, title: entry.title, items: items) else { throw .unreadable }
-            decoded.append(moment)
-        }
-        return decoded
+        let byID = Dictionary(items.map { ($0.id, $0) }) { first, _ in first }
+        return moments.compactMap { Moment(id: $0.id, title: $0.title, items: $0.itemIds.compactMap { byID[$0] }) }
     }
 }
 

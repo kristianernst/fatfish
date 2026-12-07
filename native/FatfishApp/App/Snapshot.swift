@@ -18,6 +18,8 @@ enum Snapshot {
         let model = AppModel(options: .current)
         await model.refresh()
         await model.previewForget()
+        // The settings plates show forgetting's last step: the only crimson in the app.
+        model.confirmForget()
         let plates: [(name: String, scheme: ColorScheme, solid: Bool, view: AnyView)] = [
             ("timeline-light", .light, false, AnyView(TimelinePlate())),
             ("timeline-dark", .dark, false, AnyView(TimelinePlate())),
@@ -93,11 +95,19 @@ private struct ToolbarStandIn: View {
         }
         .padding(.horizontal, Metric.gutter)
         .frame(height: Metric.toolbarHeight)
-        .background(palette.canvas.color)
+        // The timeline's surface and hairline run up under the toolbar, as in the window.
+        .background {
+            HStack(spacing: 0) {
+                palette.surface.color.frame(width: Metric.timelineWidth - Metric.hairline)
+                palette.line.color.frame(width: Metric.hairline)
+                palette.canvas.color
+            }
+        }
     }
 }
 
-/// Every capsule the HUD can show, over a made-up desktop for the glass to bend.
+/// Every capsule the HUD can show, over a made-up desktop for the glass to bend: a design tool with
+/// a white artboard on one side, a dark code editor on the other, so each capsule crosses both.
 private struct HUDPlate: View {
     @Environment(\.colorScheme) private var scheme
 
@@ -105,14 +115,11 @@ private struct HUDPlate: View {
         let palette = AppPalette.of(scheme)
         ZStack {
             LinearGradient(
-                colors: scheme == .dark ? [Color(white: 0.16), Color(white: 0.05)] : [Color(white: 0.9), Color(white: 0.74)],
+                colors: scheme == .dark ? [RGB(0x2A2D33).color, RGB(0x0E0F12).color] : [RGB(0xE9EBEF).color, RGB(0xBFC4CC).color],
                 startPoint: .topLeading, endPoint: .bottomTrailing)
-            HStack(spacing: 28) {
-                ForEach(SyntheticFatfishData.moments.flatMap(\.items).filter(\.hasImage).prefix(2)) { item in
-                    AppshotFrame(item: item, picture: nil).frame(width: 380).shadow(color: .black.opacity(0.25), radius: 18, y: 8)
-                }
-            }
-            VStack(spacing: 14) {
+            desktopWindow(.paymentForm, "Checkout redesign — payment step").offset(x: -190, y: -36)
+            desktopWindow(.code, "lens.rs — fatfish").offset(x: 200, y: 44)
+            VStack(spacing: 12) {
                 ForEach(SyntheticFatfishData.hud) { preview in
                     AppshotHUDView(preview: preview, perform: { _ in }, dismiss: {})
                 }
@@ -121,18 +128,31 @@ private struct HUDPlate: View {
         .frame(width: 960, height: 600)
         .background(palette.canvas.color)
     }
+
+    private func desktopWindow(_ picture: SyntheticFatfishData.Picture, _ title: String) -> some View {
+        let frame = RoundedRectangle(cornerRadius: Metric.cardRadius, style: .continuous)
+        return MiniWindow(picture: picture, title: title)
+            .frame(width: 540)
+            .clipShape(frame)
+            .overlay { frame.strokeBorder(Color.black.opacity(0.18), lineWidth: Metric.hairline) }
+            .compositingGroup()
+            .shadow(color: .black.opacity(0.3), radius: 24, y: 12)
+    }
 }
 
-/// The settings sheet as the window presents it, with the forget preview open.
+/// The settings sheet as the window presents it, at forgetting's last step.
 private struct SettingsPlate: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let palette = AppPalette.of(scheme)
+        let sheet = RoundedRectangle(cornerRadius: Metric.cardRadius, style: .continuous)
         SettingsSheetView()
-            .clipShape(.rect(cornerRadius: Metric.cardRadius))
-            .overlay { RoundedRectangle(cornerRadius: Metric.cardRadius).strokeBorder(palette.border.color, lineWidth: 1) }
+            .clipShape(sheet)
+            .overlay { sheet.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+            .compositingGroup()
+            .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.12), radius: 22, y: 10)
             .padding(40)
-            .background(palette.canvas.color)
+            .background(palette.surface.color)
     }
 }

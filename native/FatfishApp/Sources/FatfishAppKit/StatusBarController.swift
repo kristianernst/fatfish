@@ -35,10 +35,10 @@ public final class StatusBarController: NSObject {
     }
 
     private func render() {
-        let (dot, label): (RGB?, String) = switch state {
+        let (dot, label): ((dark: RGB, light: RGB)?, String) = switch state {
         case .idle: (nil, "fatfish: capture is off")
-        case .live: (AppPalette.live, "fatfish: capturing")
-        case .attention(let sentence): (AppPalette.attention, "fatfish: \(sentence)")
+        case .live: ((AppPalette.dark.live, AppPalette.light.live), "fatfish: capturing")
+        case .attention(let sentence): ((AppPalette.attention, AppPalette.attention), "fatfish: \(sentence)")
         }
         item.button?.image = Self.image(fish: fish, dot: dot)
         item.button?.setAccessibilityLabel(label)
@@ -51,8 +51,9 @@ public final class StatusBarController: NSObject {
         }
     }
 
-    /// The silhouette in the menu bar's own colour, with the dot at its lower right when there is one.
-    static func image(fish: NSImage, dot: RGB?) -> NSImage {
+    /// The silhouette in the menu bar's own colour, with the dot at its lower right when there is one,
+    /// in the shade that reads on the menu bar's appearance.
+    static func image(fish: NSImage, dot: (dark: RGB, light: RGB)?) -> NSImage {
         fish.isTemplate = true
         guard let dot else { return fish }
         let image = NSImage(size: fish.size, flipped: false) { bounds in
@@ -64,7 +65,8 @@ public final class StatusBarController: NSObject {
             NSGraphicsContext.current?.compositingOperation = .clear
             NSBezierPath(ovalIn: spot.insetBy(dx: -1.5, dy: -1.5)).fill()
             NSGraphicsContext.current?.compositingOperation = .sourceOver
-            NSColor(srgbRed: dot.red, green: dot.green, blue: dot.blue, alpha: 1).setFill()
+            let shade = NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dot.dark : dot.light
+            NSColor(srgbRed: shade.red, green: shade.green, blue: shade.blue, alpha: 1).setFill()
             NSBezierPath(ovalIn: spot).fill()
             return true
         }

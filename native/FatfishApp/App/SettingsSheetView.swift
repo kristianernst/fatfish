@@ -18,18 +18,22 @@ struct SettingsSheetView: View {
                     .buttonStyle(PillButtonStyle())
                     .keyboardShortcut(.cancelAction)
             }
-            .padding(.bottom, 14)
 
             section("Sources") {
                 ForEach(Feeder.allCases, id: \.self) { feeder in
+                    if feeder != Feeder.allCases.first { RowDivider() }
                     SourceRow(source: model.source(feeder))
-                    if feeder == .window { WindowPicturesRow(source: model.source(.window)) }
+                    if feeder == .window {
+                        RowDivider(indent: subIndent)
+                        WindowPicturesRow(source: model.source(.window))
+                    }
                 }
             }
             section("Permissions") {
                 PermissionRow(
                     name: "Accessibility", detail: "Reads the front window's text when you capture it",
                     allowed: model.permissions.accessibility, permission: .accessibility)
+                RowDivider()
                 PermissionRow(
                     name: "Screen Recording", detail: "Takes the window's picture, when window pictures are on",
                     allowed: model.permissions.screenRecording, permission: .screenRecording)
@@ -40,25 +44,44 @@ struct SettingsSheetView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(22)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
         .frame(width: Metric.sheet.width, height: Metric.sheet.height, alignment: .top)
-        .background(palette.elevated.color)
+        .background(palette.canvas.color)
         .onDisappear(perform: model.cancelForget)
     }
 
+    /// A titled group of rows, inset on the surface with a hairline edge.
     private func section(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
         let palette = AppPalette.of(scheme)
-        return VStack(alignment: .leading, spacing: 0) {
+        let group = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 7) {
             Text(title)
                 .font(.dayHeader)
                 .foregroundStyle(palette.ink3.color)
-                .padding(.top, 14)
-                .padding(.bottom, 4)
+                .padding(.leading, 14)
                 .accessibilityAddTraits(.isHeader)
-            rows()
+            VStack(alignment: .leading, spacing: 0) { rows() }
+                .padding(.horizontal, 14)
+                .background(palette.surface.color, in: group)
+                .overlay { group.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
         }
+        .padding(.top, 16)
     }
 }
+
+/// The hairline between two rows of a group, from where the words start.
+private struct RowDivider: View {
+    @Environment(\.colorScheme) private var scheme
+    var indent: CGFloat = 0
+
+    var body: some View {
+        AppPalette.of(scheme).line.color.frame(height: Metric.hairline).padding(.leading, indent)
+    }
+}
+
+/// How far a setting that belongs to the one above it is set in.
+private let subIndent: CGFloat = 18
 
 /// A row of settings: what it is, a line about it, and its control at the trailing edge.
 private struct SettingRow<Control: View>: View {
@@ -79,7 +102,8 @@ private struct SettingRow<Control: View>: View {
             control
         }
         .padding(.leading, indent)
-        .frame(minHeight: 40)
+        .padding(.vertical, 7)
+        .frame(minHeight: 44)
     }
 }
 
@@ -113,7 +137,7 @@ private struct WindowPicturesRow: View {
     let source: SourceStatus
 
     var body: some View {
-        SettingRow(name: "Window pictures", detail: "Keep a picture beside a window's text", indent: 18) {
+        SettingRow(name: "Window pictures", detail: "Keep a picture beside a window's text", indent: subIndent) {
             Toggle("Window pictures", isOn: Binding(get: { source.imagesEnabled }, set: { on in Task { await model.setWindowImages(on) } }))
                 .toggleStyle(SwitchToggleStyle())
         }
@@ -134,7 +158,7 @@ private struct PermissionRow: View {
         SettingRow(name: name, detail: detail) {
             if allowed {
                 HStack(spacing: 6) {
-                    StatusDot(color: AppPalette.live)
+                    StatusDot(color: AppPalette.of(scheme).live)
                     Text("Allowed").font(.control).foregroundStyle(AppPalette.of(scheme).ink2.color)
                 }
             } else {
@@ -160,9 +184,9 @@ private struct ForgetRow: View {
                 Button("Forget…", action: model.confirmForget).buttonStyle(PillButtonStyle()).disabled(preview.items == 0)
             }
         case .confirming(let preview):
-            SettingRow(name: "Forget " + Self.count(preview.items) + " for good?", detail: "This can't be undone.") {
+            SettingRow(name: "Forget " + Self.count(preview.items) + " for good?", detail: span(preview) + "This can't be undone.") {
                 Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
-                Button("Forget for good") { Task { await model.forgetEverything() } }.buttonStyle(PillButtonStyle(kind: .primary))
+                Button("Forget for good") { Task { await model.forgetEverything() } }.buttonStyle(PillButtonStyle(kind: .danger))
             }
         case .done(let items):
             SettingRow(name: Self.count(items) + " forgotten", detail: "Backups made before this still hold them, encrypted.") {

@@ -2,7 +2,7 @@ import FatfishCore
 import SwiftUI
 
 /// An item's icon: the app's own for a window, a glyph for a note or code. An app that isn't
-/// installed on this Mac gets its initial on a grey tile.
+/// installed on this Mac gets its initial on a grey squircle.
 struct ItemIcon: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
@@ -11,15 +11,17 @@ struct ItemIcon: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme)
+        let tile = RoundedRectangle(cornerRadius: Metric.iconRadius(size), style: .continuous)
         Group {
             if item.kind == .appshot, let icon = model.icon(for: item.app.name) {
                 Image(nsImage: icon).resizable().interpolation(.high)
             } else {
                 glyph
+                    .font(.tile(size))
                     .foregroundStyle(palette.icon.color)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(palette.panel.color, in: .rect(cornerRadius: Metric.iconRadius))
-                    .overlay { RoundedRectangle(cornerRadius: Metric.iconRadius).strokeBorder(palette.border.color, lineWidth: 1) }
+                    .background(palette.panel.color, in: tile)
+                    .overlay { tile.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
             }
         }
         .frame(width: size, height: size)
@@ -28,26 +30,31 @@ struct ItemIcon: View {
 
     @ViewBuilder private var glyph: some View {
         switch item.kind {
-        case .appshot: Text(item.app.name.prefix(1)).font(.tile)
-        case .note: Image(systemName: "note.text").font(.tile)
-        case .code: Image(systemName: "chevron.left.forwardslash.chevron.right").font(.tile)
+        case .appshot: Text(item.app.name.prefix(1))
+        case .note: Image(systemName: "note.text")
+        case .code: Image(systemName: "chevron.left.forwardslash.chevron.right").imageScale(.small)
         }
     }
 }
 
-/// Up to three icons, each tucked under the one before and ringed in the row's own colour so the
-/// stack reads as separate tiles.
+/// Up to three icons, each tucked under the one before. A ring in the row's own colour knocks each
+/// tile out of the one beneath, so the stack reads as separate tiles.
 struct IconStack: View {
     let items: [MomentItem]
     let ring: Color
     var size = Metric.icon
 
+    /// Three tiles, overlapped: what a stack of any count is laid out in, so titles line up.
+    static func width(_ size: CGFloat) -> CGFloat {
+        CGFloat(Moment.maxStackedApps) * (size + 2 * Metric.iconRing) + CGFloat(Moment.maxStackedApps - 1) * Metric.iconOverlap
+    }
+
     var body: some View {
         HStack(spacing: Metric.iconOverlap) {
             ForEach(items) { item in
                 ItemIcon(item: item, size: size)
-                    .padding(1.5)
-                    .background(ring, in: .rect(cornerRadius: Metric.iconRadius + 1.5))
+                    .padding(Metric.iconRing)
+                    .background(ring, in: .rect(cornerRadius: Metric.iconRadius(size) + Metric.iconRing, style: .continuous))
             }
         }
     }
@@ -61,10 +68,11 @@ struct StatusDot: View {
     }
 }
 
-/// A pill. Steel is for the one primary action on a surface; everything else is quiet.
+/// A pill. Steel is for the one primary action on a surface, crimson for the one that deletes for
+/// good; everything else is quiet.
 struct PillButtonStyle: ButtonStyle {
     enum Kind {
-        case primary, quiet
+        case primary, quiet, danger
     }
 
     @Environment(\.colorScheme) private var scheme
@@ -73,12 +81,22 @@ struct PillButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let palette = AppPalette.of(scheme)
+        let (ink, fill): (Color, Color) = switch kind {
+        case .primary: (palette.onControl.color, palette.control.color)
+        case .quiet: (palette.ink.color, palette.panel.color)
+        case .danger: (.white, palette.danger.color)
+        }
         configuration.label
             .font(.controlStrong)
-            .foregroundStyle(kind == .primary ? palette.onControl.color : palette.ink.color)
+            .foregroundStyle(ink)
             .padding(.horizontal, 14)
             .frame(height: Metric.controlHeight)
-            .background(kind == .primary ? palette.control.color : palette.panel.color, in: .rect(cornerRadius: Metric.pillRadius))
+            .background(fill, in: .rect(cornerRadius: Metric.pillRadius))
+            .overlay {
+                if kind == .quiet {
+                    RoundedRectangle(cornerRadius: Metric.pillRadius).strokeBorder(palette.border.color.opacity(0.6), lineWidth: Metric.hairline)
+                }
+            }
             .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.45)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(Motion.press, value: configuration.isPressed)
@@ -96,10 +114,10 @@ struct SwitchToggleStyle: ToggleStyle {
             configuration.isOn.toggle()
         } label: {
             Capsule()
-                .fill(configuration.isOn ? AppPalette.live.color : palette.border.color)
-                .frame(width: 34, height: 20)
+                .fill(configuration.isOn ? palette.live.color : palette.border.color)
+                .frame(width: 30, height: 18)
                 .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                    Circle().fill(Color.white).padding(2).shadow(color: .black.opacity(0.2), radius: 1, y: 0.5)
+                    Circle().fill(Color.white).padding(2).shadow(color: .black.opacity(0.22), radius: 1, y: 0.5)
                 }
                 .animation(reduceMotion ? nil : Motion.quick, value: configuration.isOn)
         }

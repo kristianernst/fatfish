@@ -20,7 +20,7 @@ public enum SyntheticFatfishData {
         hit("i2", "note", at(7, "14:24"), "checkout-web", "CVC hint reads too quiet next to the card number\nRaise it to secondary ink and keep it under the field, not in a tooltip."),
         hit("i3", "window", at(7, "14:21"), "Design", "Checkout redesign — payment step\nPayment form: card number, expiry, CVC and name on card, with Apple Pay above them.", image: true),
         hit("i4", "window", at(7, "14:16"), "Browser", "RFC 0042: Brief objects\nPayment order\nWallet buttons sit above the card form. A buyer who has one never scrolls past fields they will not fill.", image: true),
-        hit("i5", "window", at(7, "13:42"), "Editor", "lens.rs — fatfish\nfn rank(items: &[Item], now: Instant) -> Vec<Item>: recency first, then kind."),
+        hit("i5", "window", at(7, "13:42"), "Editor", "lens.rs — fatfish\nfn rank(items: &[Item], now: Instant) -> Vec<Item>: recency first, then kind.", image: true),
         hit("i6", "window", at(7, "13:36"), "Terminal", "cargo test lens::ranking\nrunning 12 tests\ntest result: ok. 12 passed; 0 failed"),
         hit("i7", "git", at(7, "13:31"), "fatfish", "Rank recent windows above older notes\n\n1 file changed, 22 insertions(+), 9 deletions(-)", ref: "0a71bea"),
         hit("i8", "note", at(7, "11:40"), "fatfish", "Standup: ranking fix before lunch, payment step after\nDesign review for the payment step is at 16:00."),
@@ -35,6 +35,14 @@ public enum SyntheticFatfishData {
     /// The titles `recent --moments` gives, by a moment's oldest item. A moment without one is
     /// named by its newest window.
     static let titles = ["i7": "lens.rs: rank recent windows above older notes", "i8": "Standup notes", "i9": "RFC 0042 review"]
+
+    /// What a made-up window's picture shows. The made-up journal keeps no pixels, so the app draws
+    /// a miniature of the window instead.
+    public enum Picture: Sendable {
+        case paymentForm, shippingForm, document, code
+    }
+
+    public static let pictures: [MomentItem.ID: Picture] = ["i3": .paymentForm, "i4": .document, "i5": .code, "i11": .shippingForm]
 
     /// The timeline as a fatfish without `recent --moments` shows it.
     public static let moments: [Moment] = Moment.grouped(hits.map { try! MomentItem(hit: $0) })
@@ -168,13 +176,22 @@ public actor SyntheticBackend: FatfishBackend {
         }
     }
 
+    /// `recent --moments` as FAT-30 prints it: each moment names its items, oldest first.
     private func moments(feeders: [String]) -> [String: Any] {
-        let listed = list(feeders: feeders)
-        let moments = Moment.grouped(listed.compactMap { try? MomentItem(hit: $0) }).map { moment -> [String: Any] in
-            let ids = Set(moment.items.map(\.id))
+        let calendar = SyntheticFatfishData.calendar
+        let moments = Moment.grouped(list(feeders: feeders).compactMap { try? MomentItem(hit: $0) }).map { moment -> [String: Any] in
+            let oldestFirst = moment.items.reversed()
+            let end = moment.items[0].capturedAt
+            let day = MomentDaySection.title(of: end, now: SyntheticFatfishData.now, calendar: calendar)
+            let clock = calendar.dateComponents([.hour, .minute], from: end)
+            let time = String(format: "%02d:%02d", clock.hour ?? 0, clock.minute ?? 0)
+            var apps: [String] = []
+            for app in oldestFirst.compactMap(\.provenance) where !apps.contains(app) { apps.append(app) }
             return [
-                "id": moment.id, "title": SyntheticFatfishData.titles[moment.id] ?? moment.title,
-                "items": listed.filter { ids.contains($0.id) }.map(\.object),
+                "id": moment.id, "day": day, "display_time": day == "Today" ? time : "\(day) \(time)",
+                "started_at": moment.startedAt.formatted(.iso8601), "ended_at": end.formatted(.iso8601),
+                "title": SyntheticFatfishData.titles[moment.id] ?? moment.title, "apps": Array(apps.prefix(Moment.maxStackedApps)),
+                "item_ids": oldestFirst.map(\.id), "has_image": moment.items.contains(where: \.hasImage),
             ]
         }
         return ["schema_version": 1, "moments": moments]
