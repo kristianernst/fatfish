@@ -262,7 +262,16 @@ fn run() -> Result<(), String> {
             recency_oauth_mrr.unwrap_or(0.0)
         );
     }
-    if let Some(enc) = synthetic_encoder {
+    let quant_encoder: Option<Arc<dyn Encoder>> = match synthetic_encoder {
+        Some(enc) => Some(enc),
+        None if opts.mode == Mode::Hybrid && env::var_os("FATFISH_EVAL_QUANT_CHECK").is_some() => {
+            Some(journal::load_installed_encoder(&journal::model_dir(
+                &paths.key,
+            ))?)
+        }
+        None => None,
+    };
+    if let Some(enc) = quant_encoder {
         let diag = compare_i8_vs_f32(&all_docs, &queries, enc.as_ref())?;
         println!(
             "quant-check: i8_vs_f32 max_cos_err={:.6} mean_cos_err={:.6} sem_mrr_f32={:.4} sem_mrr_i8={:.4} mrr_delta={:.5}",
@@ -872,27 +881,24 @@ fn compare_i8_vs_f32(
         }
         let qc_f32 = center(&qv);
         let qc_i8 = QuantizedVec::quantize(&qc_f32)?;
-        let rank_scores = |scores: &[f32]| -> Vec<String> {
-            let mut copy = scores.to_vec();
+        let rank_scores = |raw_scores: &[f32], ctr_scores: &[f32]| -> Vec<String> {
+            let mut copy = raw_scores.to_vec();
             copy.sort_by(|a, b| a.total_cmp(b));
             let med = copy[copy.len() / 2];
-            let q3 = copy[(copy.len() * 3) / 4];
             let mut devs: Vec<f32> = copy.iter().map(|&x| (x - med).abs()).collect();
             devs.sort_by(|a, b| a.total_cmp(b));
-            let mad = 1.4826 * devs[devs.len() / 2];
-            let sigma_upper = (q3 - med) / 0.674_489_75;
-            let scale = mad.max(sigma_upper).max(0.04);
+            let scale = (1.4826 * devs[devs.len() / 2]).max(0.025);
             let max_s = *copy.last().unwrap_or(&0.0);
             let z_max = f64::from(max_s - med) / f64::from(scale);
             if z_max < z_top {
                 return Vec::new();
             }
-            let cut = (med + (relative_z_cut(z_top, z_max) as f32) * scale).max(0.15);
-            let mut hits: Vec<(usize, f32)> = scores
+            let cut = med + (relative_z_cut(z_top, z_max) as f32) * scale;
+            let mut hits: Vec<(usize, f32)> = raw_scores
                 .iter()
-                .copied()
+                .zip(ctr_scores.iter())
                 .enumerate()
-                .filter(|&(_, s)| s >= cut)
+                .filter_map(|(i, (&r, &c))| (r >= cut && c >= 0.15).then_some((i, c)))
                 .collect();
             hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             hits.into_iter()
@@ -900,13 +906,18 @@ fn compare_i8_vs_f32(
                 .map(|(i, _)| docs[i].0.clone())
                 .collect()
         };
+        let rf: Vec<f32> = f32_vecs
+            .iter()
+            .map(|d| d.iter().zip(qv.iter()).map(|(a, b)| a * b).sum())
+            .collect();
+        let ri: Vec<f32> = i8_vecs.iter().map(|d| d.dot(&qq)).collect();
         let sf: Vec<f32> = f32_ctr
             .iter()
             .map(|d| d.iter().zip(qc_f32.iter()).map(|(a, b)| a * b).sum())
             .collect();
         let si: Vec<f32> = i8_ctr.iter().map(|d| d.dot(&qc_i8)).collect();
-        mrr_f32_sum += score(&case.expected, &rank_scores(&sf)).mrr;
-        mrr_i8_sum += score(&case.expected, &rank_scores(&si)).mrr;
+        mrr_f32_sum += score(&case.expected, &rank_scores(&rf, &sf)).mrr;
+        mrr_i8_sum += score(&case.expected, &rank_scores(&ri, &si)).mrr;
         scored_n += 1;
     }
     Ok(QuantDiag {

@@ -10,6 +10,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -75,8 +76,8 @@ const CALIBRATION_MIN_N: usize = 8;
 const EV_ALPHA: f64 = 0.02;
 /// Minimum centered cosine required even if MAD collapses.
 const CENTERED_MIN_COSINE: f32 = 0.15;
-/// Floor for robust scale to guard against zero-MAD synthetic / duplicate corpora.
-const ROBUST_SCALE_FLOOR: f32 = 0.04;
+/// Floor for raw-cosine robust scale to guard against zero-MAD synthetic / duplicate corpora.
+const ROBUST_SCALE_FLOOR: f32 = 0.025;
 /// Minimum mean residual norm around the corpus centroid for centering to be active.
 const CENTER_SPREAD_FLOOR: f32 = 0.05;
 /// Backfill batch size (matches embed worker's `[1..=16]` batched inference).
@@ -776,41 +777,56 @@ impl Journal {
                 }
             }
         } else {
-            let Some(q_ctr) = center_and_quantize(query, &cache.mean) else {
+            let Ok(q_raw) = QuantizedVec::quantize(query) else {
                 return Ok(Vec::new());
             };
-            let mut all_scores = Vec::with_capacity(cache.rows.len());
-            let mut dist_scores = Vec::with_capacity(cache.n_eff);
-            let mut max_score = f32::NEG_INFINITY;
+            let mut all_raw = Vec::with_capacity(cache.rows.len());
+            let mut dist_raw = Vec::with_capacity(cache.n_eff);
+            let mut max_raw = f32::NEG_INFINITY;
             let mut prev_payload: Option<&str> = None;
 
             for row in &cache.rows {
-                let score = row.centered.dot(&q_ctr);
-                all_scores.push(score);
-                if matches_filter(row) && score > max_score {
-                    max_score = score;
+                let raw = row.raw.dot(&q_raw);
+                all_raw.push(raw);
+                if matches_filter(row) && raw > max_raw {
+                    max_raw = raw;
                 }
                 if prev_payload != Some(row.payload_id.as_str()) {
-                    dist_scores.push(score);
+                    dist_raw.push(raw);
                     prev_payload = Some(row.payload_id.as_str());
                 }
             }
-            if !max_score.is_finite() || max_score < CENTERED_MIN_COSINE || dist_scores.is_empty() {
+            if !max_raw.is_finite() || dist_raw.is_empty() {
                 return Ok(Vec::new());
             }
 
-            let (median, scale) = robust_location_scale(&mut dist_scores);
+            // Gate admission on query-local raw cosine z-scores: invariant to any
+            // anisotropic cone offset without creating spurious `-mean` alignment
+            // between unrelated out-of-cluster queries and notes on clustered corpora.
+            let (raw_med, raw_scale) = robust_location_scale(&mut dist_raw);
             let z_top = extreme_value_z_top(cache.n_eff, EV_ALPHA);
-            let z_max = f64::from(max_score - median) / f64::from(scale);
+            let z_max = f64::from(max_raw - raw_med) / f64::from(raw_scale);
             if !z_max.is_finite() || z_max < z_top {
                 return Ok(Vec::new());
             }
             let z_cut = relative_z_cut(z_top, z_max);
-            let score_cut = (median + (z_cut as f32) * scale).max(CENTERED_MIN_COSINE);
+            let raw_cut = raw_med + (z_cut as f32) * raw_scale;
+            let q_ctr = center_and_quantize(query, &cache.mean);
 
-            for (row, score) in cache.rows.iter().zip(all_scores.into_iter()) {
-                if score >= score_cut && matches_filter(row) {
-                    scored.push((row.id.clone(), row.wall.clone(), row.sequence, score));
+            for (row, raw) in cache.rows.iter().zip(all_raw.into_iter()) {
+                if raw >= raw_cut && matches_filter(row) {
+                    // Rank admitted candidates by centered cosine to suppress hub distractors.
+                    let rank_score = match q_ctr.as_ref() {
+                        Some(qc) => {
+                            let ctr = row.centered.dot(qc);
+                            if ctr < CENTERED_MIN_COSINE {
+                                continue;
+                            }
+                            ctr
+                        }
+                        None => raw,
+                    };
+                    scored.push((row.id.clone(), row.wall.clone(), row.sequence, rank_score));
                 }
             }
         }
@@ -1049,44 +1065,60 @@ fn center_and_quantize(query: &[f32], mean: &[f32; DIM]) -> Option<QuantizedVec>
     QuantizedVec::quantize(&centered).ok()
 }
 
-/// Computes `(median, robust_sigma)` in O(N) via introselect (`select_nth_unstable_by`),
-/// combining Gaussian-consistent MAD (`1.4826 * MAD`) with upper-quartile scale for
-/// right-tail safety on finite/skewed samples.
+/// Computes `(median, robust_sigma)` in O(N) via introselect (`select_nth_unstable_by`)
+/// using Gaussian-consistent MAD (`1.4826 * MAD`, 50% breakdown point so topic clusters
+/// occupying up to a quarter of a small corpus cannot inflate scale like an upper quartile).
 fn robust_location_scale(scores: &mut [f32]) -> (f32, f32) {
     let n = scores.len();
     let mid = n / 2;
     let (_, med_ref, _) = scores.select_nth_unstable_by(mid, f32::total_cmp);
     let median = *med_ref;
-    let q3_idx = (n * 3) / 4;
-    let (_, q3_ref, _) = scores.select_nth_unstable_by(q3_idx, f32::total_cmp);
-    let q3 = *q3_ref;
 
     let mut devs: Vec<f32> = scores.iter().map(|&s| (s - median).abs()).collect();
     let (_, mad_ref, _) = devs.select_nth_unstable_by(mid, f32::total_cmp);
     let sigma_mad = 1.4826 * *mad_ref;
-    let sigma_upper = ((q3 - median) / 0.674_489_75).max(0.0);
-    let scale = sigma_mad.max(sigma_upper).max(ROBUST_SCALE_FLOOR);
+    let scale = sigma_mad.max(ROBUST_SCALE_FLOOR);
     (median, scale)
 }
 
 pub fn backfill_installed(directory: &Path, key: &[u8], model: &Path) -> Result<u64, String> {
+    backfill_installed_clocked(directory, key, model, None)
+}
+
+/// Like [`backfill_installed`], using `clock` for expiry and timestamp checks instead of system time.
+pub fn backfill_installed_at(
+    directory: &Path,
+    key: &[u8],
+    model: &Path,
+    clock: Rc<dyn WallClock>,
+) -> Result<u64, String> {
+    backfill_installed_clocked(directory, key, model, Some(&clock))
+}
+
+fn backfill_installed_clocked(
+    directory: &Path,
+    key: &[u8],
+    model: &Path,
+    clock: Option<&Rc<dyn WallClock>>,
+) -> Result<u64, String> {
     #[cfg(feature = "embed-ort")]
     {
         let Some(_running) = embed_lock(model) else {
             return Ok(0);
         };
         let cipher = VerifiedCipher::linked()?;
-        let missing =
-            Journal::open_with(&cipher, directory, key, false)?.missing_batch(MODEL_ID)?;
+        let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
+        let missing = Journal::open_clocked(&cipher, directory, key, false, open_clock, None)?
+            .missing_batch(MODEL_ID)?;
         if missing.is_empty() {
             return Ok(0);
         }
         let encoder = load_installed_result(model)?;
-        backfill_with(&cipher, directory, key, encoder.as_ref())
+        backfill_with(&cipher, directory, key, encoder.as_ref(), clock)
     }
     #[cfg(not(feature = "embed-ort"))]
     {
-        let _ = (directory, key, model);
+        let _ = (directory, key, model, clock);
         Ok(0)
     }
 }
@@ -1110,7 +1142,18 @@ fn embed_lock(model: &Path) -> Option<fs::File> {
 
 pub fn backfill(directory: &Path, key: &[u8], encoder: &dyn Encoder) -> Result<u64, String> {
     let cipher = VerifiedCipher::linked()?;
-    backfill_with(&cipher, directory, key, encoder)
+    backfill_with(&cipher, directory, key, encoder, None)
+}
+
+/// Like [`backfill`], using `clock` for expiry and timestamp checks instead of system time.
+pub fn backfill_at(
+    directory: &Path,
+    key: &[u8],
+    encoder: &dyn Encoder,
+    clock: Rc<dyn WallClock>,
+) -> Result<u64, String> {
+    let cipher = VerifiedCipher::linked()?;
+    backfill_with(&cipher, directory, key, encoder, Some(&clock))
 }
 
 pub(crate) fn backfill_with(
@@ -1118,10 +1161,12 @@ pub(crate) fn backfill_with(
     directory: &Path,
     key: &[u8],
     encoder: &dyn Encoder,
+    clock: Option<&Rc<dyn WallClock>>,
 ) -> Result<u64, String> {
     let mut stored = 0u64;
     loop {
-        let journal = Journal::open_with(cipher, directory, key, false)?;
+        let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
+        let journal = Journal::open_clocked(cipher, directory, key, false, open_clock, None)?;
         let batch = journal.missing_batch(encoder.model_id())?;
         drop(journal);
         if batch.is_empty() {
@@ -1132,7 +1177,8 @@ pub(crate) fn backfill_with(
         if vecs.len() != batch.len() {
             return Err("embedding_batch_mismatch".into());
         }
-        let journal = Journal::open_with(cipher, directory, key, false)?;
+        let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
+        let journal = Journal::open_clocked(cipher, directory, key, false, open_clock, None)?;
         for ((id, _), vec) in batch.iter().zip(vecs.iter()) {
             if journal.insert_if_live(id, encoder.model_id(), vec)? {
                 stored += 1;
@@ -1294,6 +1340,16 @@ pub(crate) fn install_pinned(
 /// to rank. Nothing is loaded here.
 pub fn attach_installed_model(journal: &Journal, key_file: &Path) {
     journal.embed.borrow_mut().model_dir = Some(model_dir(key_file));
+}
+
+#[cfg(feature = "embed-ort")]
+pub fn load_installed_encoder(dir: &Path) -> Result<Arc<dyn Encoder>, String> {
+    load_installed_result(dir)
+}
+
+#[cfg(not(feature = "embed-ort"))]
+pub fn load_installed_encoder(_dir: &Path) -> Result<Arc<dyn Encoder>, String> {
+    Err("embeddings unavailable on this build".into())
 }
 
 #[cfg(feature = "embed-ort")]
