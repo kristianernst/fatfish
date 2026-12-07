@@ -223,12 +223,8 @@ impl Journal {
                 by_id.insert(text(&row[1])?.to_owned(), row.clone());
             }
         }
-        let ordered: Zeroizing<Vec<Vec<Cell>>> = Zeroizing::new(
-            unique
-                .iter()
-                .filter_map(|id| by_id.remove(*id))
-                .collect(),
-        );
+        let ordered: Zeroizing<Vec<Vec<Cell>>> =
+            Zeroizing::new(unique.iter().filter_map(|id| by_id.remove(*id)).collect());
         self.read_records(workspace, &ordered, &now)
     }
 
@@ -362,10 +358,7 @@ impl Journal {
     fn activity_mode(&self, now: &str) -> Result<(bool, bool), String> {
         // Format 2 and 3 have no locator column. Reads do not migrate, so they
         // still count from the envelope; a writer open runs the schema steps first.
-        let indexed = indexed_store(&self.db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[],
-        )?)?;
+        let indexed = self.format_version()? >= 4;
         // Only observation expiry affects `observations`: gap-only expiry does not disable
         // the covering-index skip-scan.
         let fast = indexed && !has_expired_observations(&self.db, now)?;
