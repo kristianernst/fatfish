@@ -133,16 +133,26 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 
+    private final class StreamBox: @unchecked Sendable {
+        let stream: SCStream
+        init(_ stream: SCStream) { self.stream = stream }
+    }
+
     public func stop() {
         let (stream, picking) = state.withLock { state -> (SCStream?, CheckedContinuation<Result<Void, Refusal>, Never>?) in
             let s = state.stream
             let p = state.picking
+            state.streamGeneration &+= 1
             state.stream = nil
             state.picking = nil
             state.isOpen = false
+            state.bundleIDs = []
             return (s, p)
         }
-        stream?.stopCapture(completionHandler: nil)
+        if let stream {
+            try? stream.removeStreamOutput(self, type: .screen)
+            stream.stopCapture(completionHandler: nil)
+        }
         close(.shared)
         picking?.resume(returning: .failure(.cancelled))
     }
@@ -179,21 +189,31 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
             state.bundleIDs = Set(apps)
             return (old, state.streamGeneration)
         }
-        replaced?.stopCapture(completionHandler: nil)
-        stream.startCapture { [self] error in
-            if error != nil {
-                let failedStream: SCStream? = state.withLock { state in
-                    guard state.streamGeneration == gen else { return nil }
-                    let s = state.stream
-                    state.stream = nil
-                    state.bundleIDs = []
-                    return s
+        if let replaced {
+            try? replaced.removeStreamOutput(self, type: .screen)
+            replaced.stopCapture(completionHandler: nil)
+        }
+        let streamBox = StreamBox(stream)
+        stream.startCapture { [self, streamBox] error in
+            let stillActive = state.withLock { state -> Bool in
+                let active = state.stream === streamBox.stream && state.streamGeneration == gen
+                if error != nil || !active {
+                    if state.streamGeneration == gen {
+                        state.stream = nil
+                        state.bundleIDs = []
+                    }
+                    return false
                 }
-                if let failedStream {
-                    try? failedStream.removeStreamOutput(self, type: .screen)
+                return true
+            }
+            if error != nil || !stillActive {
+                try? streamBox.stream.removeStreamOutput(self, type: .screen)
+                if error == nil {
+                    // stop() raced in-flight startCapture: stop the now-started stream so it cannot orphan.
+                    streamBox.stream.stopCapture(completionHandler: nil)
                 }
                 close(.shared)
-                done(.failure(.failed))
+                done(.failure(error != nil ? .failed : .cancelled))
             } else {
                 done(.success(()))
             }
@@ -237,6 +257,7 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     // MARK: SCStreamDelegate
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        try? stream.removeStreamOutput(self, type: .screen)
         state.withLock {
             if $0.stream === stream { $0.stream = nil }
             $0.isOpen = false
@@ -248,9 +269,10 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     // MARK: SCContentSharingPickerObserver
 
     public func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
-        // Ignore or tear down unsolicited post-pick updates once picking is over.
+        // Ignore or tear down unsolicited post-pick updates once picking is over, notifying the model.
         guard state.withLock({ $0.picking != nil }) else {
             stop()
+            onEnd()
             return
         }
         guard !filter.includedApplications.isEmpty else {

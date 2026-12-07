@@ -159,6 +159,7 @@ final class OnboardModel {
         starting?.cancel()
         starting = nil
         stopCapturing()
+        cancelSendQueue()
         if let oldRecorder = recorder {
             recorder = nil
             // Never drop/reap a live pipe child synchronously on @MainActor.
@@ -195,10 +196,18 @@ final class OnboardModel {
         starting?.cancel()
         starting = nil
         stopCapturing()
+        cancelSendQueue()
         if let oldRecorder = recorder {
             recorder = nil
             Task.detached(priority: .utility) { _ = oldRecorder }
         }
+    }
+
+    private func cancelSendQueue() {
+        sendQueue?.finish()
+        sendQueue = nil
+        sendDrainTask?.cancel()
+        sendDrainTask = nil
     }
 
     /// False the first time a quit would lose a draft: the person is told, and asked.
@@ -231,7 +240,7 @@ final class OnboardModel {
         let generation = sessionGeneration
 
         guard let slug = await readyToRecord(generation: generation) else { return }
-        guard generation == sessionGeneration, isOpen, !isEnded, flow.capture == .waiting else { return }
+        guard generation == sessionGeneration, isOpen, !isEnded, !isBusy, flow.capture == .waiting else { return }
 
         guard !isSynthetic else {
             guard openRecorderAndPoll(slug: slug, generation: generation) else { return }
@@ -239,9 +248,9 @@ final class OnboardModel {
             return
         }
         guard let pid = sharePID else { return }
-        let capture = makeScreenCapture()
+        let capture = makeScreenCapture(generation: generation)
         let result = await capture.shareFrontWindow(of: target, pid: pid)
-        guard generation == sessionGeneration, isOpen, !isEnded, flow.capture == .waiting else {
+        guard generation == sessionGeneration, isOpen, !isEnded, !isBusy, flow.capture == .waiting else {
             capture.stop()
             return
         }
@@ -273,7 +282,7 @@ final class OnboardModel {
         let generation = sessionGeneration
 
         guard let slug = await readyToRecord(generation: generation) else { return }
-        guard generation == sessionGeneration, isOpen, !isEnded, flow.capture == .waiting else { return }
+        guard generation == sessionGeneration, isOpen, !isEnded, !isBusy, flow.capture == .waiting else { return }
 
         guard !isSynthetic else {
             guard openRecorderAndPoll(slug: slug, generation: generation) else { return }
@@ -283,13 +292,13 @@ final class OnboardModel {
         let excluded = NSWorkspace.shared.runningApplications
             .filter { WindowExclusion.isExcludedApp(bundleID: $0.bundleIdentifier, appName: $0.localizedName ?? "") }
             .compactMap(\.bundleIdentifier) + [Bundle.main.bundleIdentifier].compactMap { $0 }
-        let capture = makeScreenCapture()
+        let capture = makeScreenCapture(generation: generation)
         activePickerCapture = capture
         defer {
             if activePickerCapture === capture { activePickerCapture = nil }
         }
         let result = await capture.chooseApps(excluding: excluded)
-        guard generation == sessionGeneration, isOpen, !isEnded, flow.capture == .waiting else {
+        guard generation == sessionGeneration, isOpen, !isEnded, !isBusy, flow.capture == .waiting else {
             capture.stop()
             return
         }
@@ -340,14 +349,14 @@ final class OnboardModel {
                 onEnd: { [weak self] in self?.speechEnded() })
             self.speech = speech
             listeningSinceMs = Self.nowMs()
-            let blockedAtStart = monitor?.isCaptureAllowed == false
+            let blockedAtStart = wasPaused || monitor?.isCaptureAllowed == false
             let availability = await speech.start(startPaused: blockedAtStart)
-            guard generation == sessionGeneration, isOpen, !isEnded, flow.capture != .stopped else {
+            guard generation == sessionGeneration, isOpen, !isEnded, !isBusy, flow.capture != .stopped else {
                 speech.stop()
                 if self.speech === speech { self.speech = nil }
                 return
             }
-            guard availability == .listening else {
+            guard availability == .listening, self.speech === speech, speech.isListening else {
                 speech.stop()
                 if self.speech === speech { self.speech = nil }
                 notice = .textOnly
@@ -355,11 +364,14 @@ final class OnboardModel {
             }
             // A missing recorder is said in a notice. The words still reach the brief.
             if recorder == nil, let slug = await readyToRecord(generation: generation),
-                generation == sessionGeneration, isOpen, !isEnded, flow.capture != .stopped
+                generation == sessionGeneration, isOpen, !isEnded, !isBusy, flow.capture != .stopped,
+                self.speech === speech, speech.isListening
             {
                 _ = openRecorderAndPoll(slug: slug, generation: generation)
             }
-            guard generation == sessionGeneration, isOpen, !isEnded, flow.capture != .stopped else {
+            guard generation == sessionGeneration, isOpen, !isEnded, !isBusy, flow.capture != .stopped,
+                self.speech === speech, speech.isListening
+            else {
                 speech.stop()
                 if self.speech === speech { self.speech = nil }
                 return
@@ -383,10 +395,10 @@ final class OnboardModel {
         flow.isListening = false
     }
 
-    private func makeScreenCapture() -> OnboardScreenCapture {
+    private func makeScreenCapture(generation: UInt64) -> OnboardScreenCapture {
         OnboardScreenCapture(
-            onFrame: { [weak self] frame in Task { @MainActor in self?.captured(frame) } },
-            onEnd: { [weak self] in Task { @MainActor in self?.sharingEnded() } })
+            onFrame: { [weak self] frame in Task { @MainActor in self?.captured(frame, generation: generation) } },
+            onEnd: { [weak self] in Task { @MainActor in self?.sharingEnded(generation: generation) } })
     }
 
     /// Sharing anything on screen needs Accessibility: without it a password field cannot be seen coming.
@@ -430,7 +442,7 @@ final class OnboardModel {
                 for await item in stream {
                     let result = await newRecorder.send(item.message)
                     if item.isFrame {
-                        self?.frameSendCompleted()
+                        self?.frameSendCompleted(generation: generation)
                     }
                     if result == .broken {
                         await self?.recorderLeft(for: newRecorder, generation: generation)
@@ -452,7 +464,8 @@ final class OnboardModel {
         }
     }
 
-    private func frameSendCompleted() {
+    private func frameSendCompleted(generation: UInt64) {
+        guard generation == sessionGeneration else { return }
         isSendingFrame = false
         screen?.isAcceptingFrames = true
     }
@@ -501,7 +514,8 @@ final class OnboardModel {
     }
 
     /// The person ended sharing from the menu bar: capture is held until they resume.
-    private func sharingEnded() {
+    private func sharingEnded(generation: UInt64) {
+        guard generation == sessionGeneration, screen != nil else { return }
         screen?.stop()
         screen = nil
         if flow.isCaptureActive { togglePause() }
@@ -580,10 +594,9 @@ final class OnboardModel {
         speech?.setPaused(!allowed)
     }
 
-    private func captured(_ captured: OnboardScreenCapture.Frame) {
+    private func captured(_ captured: OnboardScreenCapture.Frame, generation: UInt64) {
         // One frame on its way at a time: a slow recorder costs frames, not memory.
-        guard flow.isCaptureActive, let monitor, monitor.isCaptureAllowed, recorder != nil, !isSendingFrame else { return }
-        let generation = sessionGeneration
+        guard generation == sessionGeneration, flow.isCaptureActive, let monitor, monitor.isCaptureAllowed, recorder != nil, !isSendingFrame else { return }
         var frame = OnboardWireMessage.Frame(tsMs: Self.nowMs(), png: captured.png)
         // A shared window is still in the frame while another app is in front: that app is not named.
         let front = sharedFront
@@ -645,7 +658,8 @@ final class OnboardModel {
         self.recorder = nil
         sendQueue?.finish()
         sendQueue = nil
-        sendDrainTask?.cancel()
+        // Invoked from inside sendDrainTask right before `break`: clear without self-cancelling
+        // so `brokenRecorder.finish()` does not execute inside a cancelled task context.
         sendDrainTask = nil
         stopCapturing()
         do {
@@ -767,6 +781,7 @@ final class OnboardModel {
             notice = OnboardNotice(error: error, command: "fatfish onboard confirm --slug \(slug)")
             return false
         }
+        guard generation == sessionGeneration, isOpen else { return true }
         close()
         return true
     }
@@ -782,6 +797,7 @@ final class OnboardModel {
         guard let slug = await starting?.value, generation == sessionGeneration, isOpen else { return close() }
         do {
             _ = try await client.discard(slug: slug)
+            guard generation == sessionGeneration, isOpen else { return }
             close()
         } catch {
             guard generation == sessionGeneration, isOpen else { return }

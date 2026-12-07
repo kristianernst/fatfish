@@ -159,11 +159,12 @@ public final class OnboardInteractionMonitor {
         // An excluded app is shut out at once, and Accessibility never touches it.
         guard !WindowExclusion.isExcludedApp(bundleID: identity.bundleID, appName: identity.name) else {
             _ = bumpGeneration()
-            decide(identity, windowTitle: nil, secureFieldFocused: false, privateBrowser: nil, recordFront: true)
+            decide(identity, windowTitle: nil, secureFieldFocused: false, sharedBlock: nil, recordFront: true)
             return
         }
         if AXIsProcessTrusted() {
             var pids: Set<pid_t> = [app.processIdentifier]
+            for target in sharedTargetSnapshots() { pids.insert(target.pid) }
             for browser in sharedBrowserSnapshots() { pids.insert(browser.pid) }
             for pid in pids { observe(pid) }
         }
@@ -221,20 +222,10 @@ public final class OnboardInteractionMonitor {
         let browsers = sharedBrowserSnapshots()
         axQueue.async { [weak self] in
             guard let self, self.latestGeneration.withLock({ $0 }) == generation else { return }
-            var resolved = ShareGate.open
-            if let privateBrowser = browsers.first(where: { Self.hasPrivateWindow(pid: $0.pid, bundleID: $0.bundleID) }) {
-                resolved = .blocked(.privateWindow, app: privateBrowser.name)
-            } else {
-                for target in targets {
-                    guard self.latestGeneration.withLock({ $0 }) == generation else { return }
-                    let focus = Self.focus(of: target.pid)
-                    let targetGate = ShareGate(app: target.identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure)
-                    if !targetGate.isOpen {
-                        resolved = targetGate
-                        break
-                    }
-                }
-            }
+            let resolved = Self.evaluateSharedContext(
+                targets: targets, browsers: browsers, skipFocusPID: nil
+            ) { self.latestGeneration.withLock({ $0 }) == generation }
+            guard let resolved else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard self.generation == generation else { return }
@@ -244,33 +235,39 @@ public final class OnboardInteractionMonitor {
         }
     }
 
-    /// Reads the focus and the window's title on a dedicated serial AX queue, skipping stale bursts.
+    /// Reads the focus and window titles of the frontmost app AND all shared targets/browsers
+    /// on a dedicated serial AX queue, skipping stale bursts.
     private func read(_ identity: AppIdentity, pid: pid_t) {
         let generation = bumpGeneration()
         guard AXIsProcessTrusted() else {
             // Accessibility was taken away: a password field can no longer be seen coming, so the gate shuts.
-            decide(identity, windowTitle: nil, secureFieldFocused: true, privateBrowser: nil, recordFront: true)
+            decide(identity, windowTitle: nil, secureFieldFocused: true, sharedBlock: nil, recordFront: true)
             return
         }
+        let targets = sharedTargetSnapshots()
         let browsers = sharedBrowserSnapshots()
         axQueue.async { [weak self] in
             guard let self, self.latestGeneration.withLock({ $0 }) == generation else { return }
             let focus = Self.focus(of: pid)
             guard self.latestGeneration.withLock({ $0 }) == generation else { return }
-            let privateBrowser = browsers.first { Self.hasPrivateWindow(pid: $0.pid, bundleID: $0.bundleID) }?.name
+            let sharedGate = Self.evaluateSharedContext(
+                targets: targets, browsers: browsers, skipFocusPID: pid
+            ) { self.latestGeneration.withLock({ $0 }) == generation }
+            guard let sharedGate else { return }
+            let sharedBlock: ShareGate? = sharedGate.isOpen ? nil : sharedGate
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     // A newer change is already being read.
                     guard self.generation == generation else { return }
-                    self.decide(identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure, privateBrowser: privateBrowser, recordFront: true)
+                    self.decide(identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure, sharedBlock: sharedBlock, recordFront: true)
                 }
             }
         }
     }
 
-    private func decide(_ identity: AppIdentity, windowTitle: String?, secureFieldFocused: Bool, privateBrowser: String?, recordFront: Bool) {
+    private func decide(_ identity: AppIdentity, windowTitle: String?, secureFieldFocused: Bool, sharedBlock: ShareGate?, recordFront: Bool) {
         let frontGate = ShareGate(app: identity, windowTitle: windowTitle, secureFieldFocused: secureFieldFocused)
-        let next = frontGate.isOpen ? privateBrowser.map { ShareGate.blocked(.privateWindow, app: $0) } ?? .open : frontGate
+        let next = frontGate.isOpen ? (sharedBlock ?? .open) : frontGate
         let moved = recordFront && (front.app != identity || front.windowTitle != windowTitle)
         if recordFront { front = (identity, windowTitle) }
         applyGate(next, moved: moved)
@@ -291,6 +288,84 @@ public final class OnboardInteractionMonitor {
 
     // MARK: Accessibility
 
+    /// Evaluates shared browsers and shared targets (both focused element and all non-minimized
+    /// windows, so background auth/vault/private windows in a shared app never leak while another
+    /// app is frontmost). Returns nil if superseded (`stillCurrent()` becomes false).
+    private nonisolated static func evaluateSharedContext(
+        targets: [TargetSnapshot],
+        browsers: [(pid: pid_t, bundleID: String, name: String)],
+        skipFocusPID: pid_t?,
+        stillCurrent: () -> Bool
+    ) -> ShareGate? {
+        for browser in browsers {
+            guard stillCurrent() else { return nil }
+            if hasPrivateWindow(pid: browser.pid, bundleID: browser.bundleID) {
+                return .blocked(.privateWindow, app: browser.name)
+            }
+        }
+        for target in targets {
+            guard stillCurrent() else { return nil }
+            if target.pid != skipFocusPID {
+                let focus = Self.focus(of: target.pid)
+                let focusGate = ShareGate(app: target.identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure)
+                if !focusGate.isOpen { return focusGate }
+            }
+            let secondaryGate = checkNonMinimizedWindows(pid: target.pid, app: target.identity)
+            if !secondaryGate.isOpen { return secondaryGate }
+        }
+        return .open
+    }
+
+    /// Checks a list of non-minimized window titles for a shared app. Browsers fail closed on nil
+    /// or empty titles; non-browsers reject any private or auth-prompt title (e.g. secondary passkey
+    /// or vault dialogs in a multi-window capture).
+    nonisolated static func checkSecondaryWindowTitles(_ titles: [String?], app: AppIdentity) -> ShareGate {
+        let isBrowser = WindowExclusion.isBrowserBundle(app.bundleID)
+        for title in titles {
+            if isBrowser {
+                guard let bundleID = app.bundleID else { return .blocked(.privateWindow, app: app.name) }
+                if isBlockedBrowserTitle(title, bundleID: bundleID) {
+                    let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !trimmed.isEmpty, WindowExclusion.checkWindowTitle(trimmed, bundleID: bundleID) == .excludedApp {
+                        return .blocked(.excludedApp, app: app.name)
+                    }
+                    return .blocked(.privateWindow, app: app.name)
+                }
+            } else if let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                switch WindowExclusion.checkWindowTitle(trimmed, bundleID: app.bundleID) {
+                case .privateWindow: return .blocked(.privateWindow, app: app.name)
+                case .excludedApp: return .blocked(.excludedApp, app: app.name)
+                case nil: break
+                }
+            }
+        }
+        return .open
+    }
+
+    private nonisolated static func checkNonMinimizedWindows(pid: pid_t, app: AppIdentity) -> ShareGate {
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.5)
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value) == .success,
+            let windows = value as? [AXUIElement]
+        else {
+            return WindowExclusion.isBrowserBundle(app.bundleID) ? .blocked(.privateWindow, app: app.name) : .open
+        }
+        var titles: [String?] = []
+        for window in windows {
+            var minimized: AnyObject?
+            AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
+            guard minimized as? Bool != true else { continue }
+            var title: AnyObject?
+            if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success {
+                titles.append(title as? String)
+            } else {
+                titles.append(nil)
+            }
+        }
+        return checkSecondaryWindowTitles(titles, app: app)
+    }
+
     /// Synchronous off-main AX focus and browser-window check used before starting capture.
     package nonisolated static func evaluateFocus(app: AppIdentity, pid: pid_t) -> ShareGate {
         guard AXIsProcessTrusted() else { return .blocked(.secureField, app: app.name) }
@@ -300,10 +375,7 @@ public final class OnboardInteractionMonitor {
         let focus = Self.focus(of: pid)
         let gate = ShareGate(app: app, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure)
         guard gate.isOpen else { return gate }
-        if let bundleID = app.bundleID, WindowExclusion.isBrowserBundle(bundleID), hasPrivateWindow(pid: pid, bundleID: bundleID) {
-            return .blocked(.privateWindow, app: app.name)
-        }
-        return .open
+        return checkNonMinimizedWindows(pid: pid, app: app)
     }
 
     /// Whether a non-minimized browser window title fails closed (nil/empty/private/auth prompt).
@@ -389,7 +461,7 @@ public final class OnboardInteractionMonitor {
         let identity = AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)
         guard !WindowExclusion.isExcludedApp(bundleID: identity.bundleID, appName: identity.name) else {
             _ = bumpGeneration()
-            decide(identity, windowTitle: nil, secureFieldFocused: false, privateBrowser: nil, recordFront: true)
+            decide(identity, windowTitle: nil, secureFieldFocused: false, sharedBlock: nil, recordFront: true)
             return
         }
         read(identity, pid: app.processIdentifier)

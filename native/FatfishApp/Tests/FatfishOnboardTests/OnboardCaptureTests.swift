@@ -137,6 +137,17 @@ private enum Sources {
         #expect(OnboardInteractionMonitor.isBlockedBrowserTitle("Sign in with passkey", bundleID: safari))
         #expect(OnboardInteractionMonitor.isBlockedBrowserTitle("Unlock your vault", bundleID: safari))
         #expect(!OnboardInteractionMonitor.isBlockedBrowserTitle("RFC 0042: Brief objects", bundleID: safari))
+
+        // Multi-window shared targets catch secondary auth/private dialogs even when another app is frontmost.
+        let design = AppIdentity(name: "Design", bundleID: "example.design")
+        #expect(OnboardInteractionMonitor.checkSecondaryWindowTitles(["Main Canvas", "Unlock your vault"], app: design) == .blocked(.excludedApp, app: "Design"))
+        #expect(OnboardInteractionMonitor.checkSecondaryWindowTitles(["Main Canvas", "Sign in with passkey"], app: design) == .blocked(.excludedApp, app: "Design"))
+        #expect(OnboardInteractionMonitor.checkSecondaryWindowTitles(["Main Canvas", nil], app: design) == .open)
+        let safariApp = AppIdentity(name: "Safari", bundleID: safari)
+        #expect(OnboardInteractionMonitor.checkSecondaryWindowTitles(["RFC 0042", nil], app: safariApp) == .blocked(.privateWindow, app: "Safari"))
+        #expect(OnboardInteractionMonitor.checkSecondaryWindowTitles(["RFC 0042", ""], app: safariApp) == .blocked(.privateWindow, app: "Safari"))
+        #expect(OnboardInteractionMonitor.checkSecondaryWindowTitles(["RFC 0042", "Sign in with passkey"], app: safariApp) == .blocked(.excludedApp, app: "Safari"))
+        #expect(OnboardInteractionMonitor.checkSecondaryWindowTitles(["RFC 0042", "Docs"], app: safariApp) == .open)
     }
 
     @Test func speechTimeConversionRejectsIndefiniteAndNonFiniteCMTime() {

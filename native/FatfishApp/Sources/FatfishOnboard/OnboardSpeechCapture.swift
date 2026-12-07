@@ -67,6 +67,7 @@ public final class OnboardSpeechCapture {
         defer { isStarting = false }
         startGeneration &+= 1
         let generation = startGeneration
+        isPaused = startPaused
 
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: break
@@ -130,8 +131,7 @@ public final class OnboardSpeechCapture {
         engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: input) { buffer, _ in feed.take(buffer) }
         tapInstalled = true
         self.feed = feed
-        isPaused = startPaused
-        if !startPaused {
+        if !isPaused {
             do {
                 try engine.start()
             } catch {
