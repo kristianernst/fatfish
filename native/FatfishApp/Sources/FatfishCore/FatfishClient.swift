@@ -15,6 +15,18 @@ public extension FatfishBackend {
     nonisolated var capabilityVersion: UInt64 { 0 }
 }
 
+public struct InitResult: Hashable, Sendable {
+    public let keyPath: String?
+    public let journalPath: String?
+    public let alreadyInitialized: Bool
+
+    public init(keyPath: String? = nil, journalPath: String? = nil, alreadyInitialized: Bool = false) {
+        self.keyPath = keyPath
+        self.journalPath = journalPath
+        self.alreadyInitialized = alreadyInitialized
+    }
+}
+
 public enum SourceAction: String, Hashable, Sendable {
     case enable, disable, pause, resume
 }
@@ -57,6 +69,13 @@ public actor FatfishClient {
 
     public func status() async throws(FatfishError) -> JournalStatus {
         try await send(.status, as: StatusReply.self).status
+    }
+
+    /// Creates the owner-only key file and encrypted journal on an explicit user action.
+    /// Never called automatically at launch; idempotent when already initialized.
+    @discardableResult
+    public func initialize() async throws(FatfishError) -> InitResult {
+        try await run(["init"], as: InitReply.self).result
     }
 
     /// The newest moments, newest first.

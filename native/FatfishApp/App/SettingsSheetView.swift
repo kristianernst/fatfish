@@ -105,7 +105,7 @@ struct SettingsSheetView: View {
 }
 
 /// The hairline between two rows of a group, from where the words start.
-private struct RowDivider: View {
+struct RowDivider: View {
     @Environment(\.colorScheme) private var scheme
     var indent: CGFloat = 0
 
@@ -115,10 +115,10 @@ private struct RowDivider: View {
 }
 
 /// How far a setting that belongs to the one above it is set in.
-private let subIndent: CGFloat = 18
+let subIndent: CGFloat = 18
 
 /// A row of settings: what it is, a line about it, and its control at the trailing edge.
-private struct SettingRow<Control: View>: View {
+struct SettingRow<Control: View>: View {
     @Environment(\.colorScheme) private var scheme
     let name: String
     let detail: String
@@ -141,7 +141,7 @@ private struct SettingRow<Control: View>: View {
     }
 }
 
-private struct SourceRow: View {
+struct SourceRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     let source: SourceStatus
@@ -166,7 +166,7 @@ private struct SourceRow: View {
 }
 
 /// Pixels are their own consent, apart from a window's text.
-private struct WindowPicturesRow: View {
+struct WindowPicturesRow: View {
     @Environment(AppModel.self) private var model
     let source: SourceStatus
 
@@ -180,7 +180,7 @@ private struct WindowPicturesRow: View {
     }
 }
 
-private struct PermissionRow: View {
+struct PermissionRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     let name: String
@@ -209,7 +209,7 @@ private struct PermissionRow: View {
 
 /// Draggable `fatfish.app` pill placed inside each macOS Privacy row that accepts `.app` drops
 /// (Accessibility, Screen Recording). Dragging drops the real `.app` file URL into System Settings.
-private struct DraggableAppChip: View {
+struct DraggableAppChip: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isSnapshot) private var isSnapshot
@@ -258,7 +258,7 @@ private struct DraggableAppChip: View {
 }
 
 /// Quiet one-line setup tip at the bottom of Permissions whenever a drop-capable permission is off.
-private struct PermissionDropHintRow: View {
+struct PermissionDropHintRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
 

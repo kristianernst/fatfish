@@ -134,7 +134,7 @@ fatfish feed-transcripts
 
 ### The fatfish window (macOS)
 
-A native menu-bar app for macOS 26 or newer shows a timeline of what was captured, searches it, adds notes, explains tasks in `/onboard`, and has a settings sheet where you turn each source on or off. Prebuilt macOS releases install `~/Applications/fatfish.app` automatically alongside `~/.local/bin/fatfish`. It can't run `init`, it forgets only after showing what would go and asking twice, and it opens no network port.
+A native menu-bar app for macOS 26 or newer shows a timeline of what was captured, searches it, adds notes, explains tasks in `/onboard`, and walks you through first-time setup without needing a terminal. Prebuilt macOS releases install `~/Applications/fatfish.app` automatically alongside `~/.local/bin/fatfish`. On a brand-new Mac, opening `fatfish.app` shows a welcome screen that creates your encrypted journal when you click **Set up fatfish** (never automatically at launch), lets you drag the `fatfish.app` icon straight into macOS System Settings for permissions, and lets you choose which sources to turn on (everything starts off). It forgets only after showing what would go and asking twice, and it opens no network port.
 
 If you build from source instead, you need Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`):
 

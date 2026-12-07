@@ -31,7 +31,14 @@ enum Snapshot {
             ("appshot-hud-dark", .dark, false, AnyView(HUDPlate()), {}),
             ("settings-light", .light, false, AnyView(SettingsPlate()), {}),
             ("settings-dark", .dark, false, AnyView(SettingsPlate()), {}),
+            ("setup-welcome-dark", .dark, false, AnyView(SetupPlate()), {
+                model.setupStep = .journal
+            }),
+            ("setup-permissions-light", .light, false, AnyView(SetupPlate()), {
+                model.setupStep = .permissions
+            }),
             ("onboard-inapp-light", .light, false, AnyView(OnboardInAppPlate()), {
+                model.setupStep = nil
                 await model.explainTask()
                 await onboard.shareFrontWindow()
                 onboard.surface = .sheet
@@ -161,6 +168,14 @@ private struct HUDPlate: View {
             .overlay { frame.strokeBorder(Color.black.opacity(0.18), lineWidth: Metric.hairline) }
             .compositingGroup()
             .shadow(color: .black.opacity(0.3), radius: 24, y: 12)
+    }
+}
+
+/// The first-run welcome / permissions setup card as the window presents it.
+private struct SetupPlate: View {
+    var body: some View {
+        FirstRunSetupView()
+            .frame(width: Metric.window.width, height: Metric.window.height)
     }
 }
 

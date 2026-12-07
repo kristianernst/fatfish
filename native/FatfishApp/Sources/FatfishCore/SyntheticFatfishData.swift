@@ -124,6 +124,8 @@ public actor SyntheticBackend: FatfishBackend {
     public func run(_ arguments: [String], stdin: Data?) -> Data {
         let options = Options(arguments.dropFirst())
         switch arguments.first {
+        case "init":
+            return Self.line(["v": 1, "ok": true, "key_path": "~/.config/fatfish/agents.key", "journal_path": "~/.local/share/fatfish/agents/", "capture_enabled": false])
         case "status":
             return Self.line(status())
         case "recent" where options.has("--moments"):

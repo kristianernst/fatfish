@@ -19,13 +19,17 @@ struct FatfishApp: App {
                 CommandGroup(replacing: .appSettings) {
                     Button("Settings…") {
                         delegate.showTimeline()
-                        delegate.model.sheet = .settings
+                        if !delegate.model.isNotInitialized {
+                            delegate.model.sheet = .settings
+                        }
                     }.keyboardShortcut(",")
                 }
                 CommandGroup(replacing: .newItem) {
                     Button("New note") {
                         delegate.showTimeline()
-                        delegate.model.sheet = .note
+                        if !delegate.model.isNotInitialized {
+                            delegate.model.sheet = .note
+                        }
                     }.keyboardShortcut("n")
                 }
                 CommandGroup(after: .textEditing) {

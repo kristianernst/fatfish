@@ -50,7 +50,9 @@ public enum AppshotAction: String, Hashable, Sendable {
 public enum FatfishError: Error, Hashable, Sendable {
     /// No `fatfish` at ~/.local/bin.
     case notInstalled
-    /// Not set up, or the key or the journal can't be opened.
+    /// Brand-new machine with no key or journal yet (`not_initialized`).
+    case notInitialized
+    /// Existing setup whose key or journal can't be opened (permissions, missing file, mismatch).
     case journalUnavailable
     /// Another fatfish is writing. Worth trying again.
     case busy
@@ -67,7 +69,8 @@ public enum FatfishError: Error, Hashable, Sendable {
     public var sentence: String {
         switch self {
         case .notInstalled: "fatfish isn't installed yet"
-        case .journalUnavailable: "fatfish isn't set up on this Mac yet"
+        case .notInitialized: "fatfish isn't set up on this Mac yet"
+        case .journalUnavailable: "fatfish couldn't open the journal"
         case .busy: "Another fatfish is finishing a write. Try again in a moment."
         case .notFound: "That item is no longer in the journal"
         case .sourceOff: CaptureOutcome.captureOff.sentence

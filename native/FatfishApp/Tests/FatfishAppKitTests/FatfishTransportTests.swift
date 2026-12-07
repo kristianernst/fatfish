@@ -338,8 +338,11 @@ struct RealFatfishTests {
         defer { transport.shutdown() }
         let client = FatfishClient(backend: transport)
 
-        await #expect(throws: FatfishError.journalUnavailable) { try await client.status() }
-        #expect(String(decoding: try await transport.run(["init"], stdin: nil), as: UTF8.self).contains(#""ok":true"#))
+        await #expect(throws: FatfishError.notInitialized) { try await client.status() }
+        let created = try await client.initialize()
+        #expect(!created.alreadyInitialized)
+        let again = try await client.initialize()
+        #expect(again.alreadyInitialized)
         let fresh = try await client.status()
         #expect(fresh.continuity == .firstRun)
         #expect(!fresh.captureEnabled)

@@ -86,7 +86,7 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(refusal("usage") == .usage)
         #expect(refusal("not_found") == .notFound)
         #expect(refusal("journal_writer_already_open", retryable: true) == .busy)
-        #expect(refusal("not_initialized") == .journalUnavailable)
+        #expect(refusal("not_initialized") == .notInitialized)
         #expect(refusal("key_permissions_too_open") == .journalUnavailable)
         #expect(refusal("journal_missing") == .journalUnavailable)
         #expect(refusal("source_disabled") == .sourceOff)
@@ -129,8 +129,10 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
 
     @Test func aOneShotRefusalIsTheSameTypedError() {
         let refusal = Data(#"{"v":1,"ok":false,"code":"not_initialized","retryable":false}"#.utf8 + [0x0A])
-        #expect(throws: FatfishError.journalUnavailable) { try RPCCodec.result(StatusReply.self, stdout: refusal) }
-        #expect(throws: FatfishError.journalUnavailable) { try RPCCodec.result([Hit].self, stdout: refusal, itemLines: true) }
+        #expect(throws: FatfishError.notInitialized) { try RPCCodec.result(StatusReply.self, stdout: refusal) }
+        #expect(throws: FatfishError.notInitialized) { try RPCCodec.result([Hit].self, stdout: refusal, itemLines: true) }
+        let broken = Data(#"{"v":1,"ok":false,"code":"key_permissions_too_open","retryable":false}"#.utf8 + [0x0A])
+        #expect(throws: FatfishError.journalUnavailable) { try RPCCodec.result(StatusReply.self, stdout: broken) }
         #expect(throws: FatfishError.unreadable) { try RPCCodec.result(StatusReply.self, stdout: Data()) }
     }
 
