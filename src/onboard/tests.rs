@@ -20,7 +20,7 @@ use super::compact::{
     validate_task_brief_v1,
 };
 use super::detector::{
-    DHASH_TILES, DetectDecision, HoldbackBuffer, PendingAudio, PendingEvent, PendingFrame,
+    DHASH_TILES, DetectDecision, HoldbackBuffer, PendingEvent, PendingFrame, PendingWord,
     PreClickRing, RingFrame, VisualDetector, compute_signature, tile_dhash_distance,
 };
 use super::hot::{
@@ -1206,14 +1206,18 @@ fn sweep_expired_sessions_and_hold_24h_shreds_past_expiry() {
 
 #[test]
 fn onboard_security_and_boundary_regressions() {
-    // 1. P0-3: HoldbackBuffer interval overlap taint + end_ms flush delay for audio/words.
+    // 1. P0-3: HoldbackBuffer interval overlap taint + end_ms flush delay for words.
     let mut hb = HoldbackBuffer::new(2_500);
-    assert!(hb.push_audio(PendingAudio {
-        start_ms: 900,
-        end_ms: 2_900,
-        sample_rate: 16_000,
-        pcm_i16_le: Zeroizing::new(vec![1, 2, 3, 4]),
-    }));
+    assert!(
+        hb.push_word(PendingWord {
+            start_ms: 900,
+            end_ms: 2_900,
+            word: Zeroizing::new("synthetic".into()),
+            confidence_bp: 9_500,
+            pass: 1,
+        })
+        .unwrap()
+    );
     // At t=3400, start_ms+2500 == 3400, but end_ms+2500 == 5400 -> MUST stay held in RAM!
     assert!(hb.drain_ready(3_400).is_empty());
     // Taint [1000, 3000] overlaps [900, 2900] -> MUST drop from RAM!

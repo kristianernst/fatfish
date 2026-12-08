@@ -8,9 +8,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::detector::{
-    DEFAULT_HOLDBACK_MS, HoldbackBuffer, PendingAudio, PendingEvent, PendingFrame, PendingItem,
-    PendingWord, PngPreClickRing, PngRingFrame, PreClickRing, RingPixels, VisualDetector,
-    compute_signature,
+    DEFAULT_HOLDBACK_MS, HoldbackBuffer, PendingEvent, PendingFrame, PendingItem, PendingWord,
+    PngPreClickRing, PngRingFrame, PreClickRing, RingPixels, VisualDetector, compute_signature,
 };
 use super::hot::{HotEventInsert, HotFrameInsert, HotStore};
 use super::segment;
@@ -31,7 +30,6 @@ pub struct RecordStats {
     pub frames_dropped_visual: usize,
     pub events_accepted: usize,
     pub words_accepted: usize,
-    pub audio_chunks_accepted: usize,
     pub keystroke_rejects: usize,
     pub secret_drops: usize,
     pub taint_events: usize,
@@ -139,21 +137,6 @@ impl Drop for TranscriptWordMsg {
 }
 
 #[derive(Deserialize)]
-struct AudioChunkMsg {
-    start_ms: i64,
-    end_ms: i64,
-    #[serde(default = "default_sample_rate")]
-    sample_rate: i64,
-    pcm_b64: String,
-}
-
-impl Drop for AudioChunkMsg {
-    fn drop(&mut self) {
-        self.pcm_b64.zeroize();
-    }
-}
-
-#[derive(Deserialize)]
 struct TaintMsg {
     ts_ms: i64,
     #[serde(default = "default_taint_window")]
@@ -174,7 +157,6 @@ enum WireMessage {
     Frame(Box<FrameMsg>),
     Event(EventMsg),
     TranscriptWord(TranscriptWordMsg),
-    AudioChunk(AudioChunkMsg),
     Taint(TaintMsg),
     Pin {
         #[serde(default)]
@@ -198,9 +180,6 @@ fn default_confidence() -> f64 {
 }
 fn default_pass() -> i64 {
     1
-}
-fn default_sample_rate() -> i64 {
-    16_000
 }
 fn default_taint_window() -> i64 {
     DEFAULT_HOLDBACK_MS
@@ -320,7 +299,6 @@ impl<'a> PipeRecorder<'a> {
             WireMessage::Frame(frame) => self.handle_frame(*frame)?,
             WireMessage::Event(ev) => self.handle_event(ev)?,
             WireMessage::TranscriptWord(word) => self.handle_word(word)?,
-            WireMessage::AudioChunk(chunk) => self.handle_audio_chunk(chunk)?,
         }
         Ok(false)
     }
@@ -641,29 +619,6 @@ impl<'a> PipeRecorder<'a> {
         self.flush_ready(msg.end_ms)
     }
 
-    fn handle_audio_chunk(&mut self, chunk: AudioChunkMsg) -> Result<(), String> {
-        if self.paused || self.load_active_session().is_err() {
-            self.stats.paused_drops += 1;
-            return Ok(());
-        }
-        self.last_ts_ms = self.last_ts_ms.max(chunk.end_ms);
-        let Ok(pcm) = base64_decode(&chunk.pcm_b64) else {
-            self.stats.malformed_lines += 1;
-            return Ok(());
-        };
-        if pcm.len() > 4 * 1024 * 1024 {
-            self.stats.malformed_lines += 1;
-            return Ok(());
-        }
-        self.holdback.push_audio(PendingAudio {
-            start_ms: chunk.start_ms,
-            end_ms: chunk.end_ms,
-            sample_rate: chunk.sample_rate,
-            pcm_i16_le: pcm,
-        });
-        self.flush_ready(chunk.end_ms)
-    }
-
     fn flush_ready(&mut self, now_ms: i64) -> Result<(), String> {
         let ready = self.holdback.drain_ready(now_ms);
         if !ready.is_empty() {
@@ -679,7 +634,6 @@ impl<'a> PipeRecorder<'a> {
         let mut frames = 0usize;
         let mut events = 0usize;
         let mut words = 0usize;
-        let mut audio = 0usize;
         self.store.write_batch(|| {
             for item in items {
                 match item {
@@ -728,15 +682,6 @@ impl<'a> PipeRecorder<'a> {
                         )?;
                         words += 1;
                     }
-                    PendingItem::Audio(a) => {
-                        self.store.insert_audio_chunk(
-                            a.start_ms,
-                            a.end_ms,
-                            a.sample_rate,
-                            &a.pcm_i16_le,
-                        )?;
-                        audio += 1;
-                    }
                 }
             }
             Ok(())
@@ -744,7 +689,6 @@ impl<'a> PipeRecorder<'a> {
         self.stats.frames_accepted += frames;
         self.stats.events_accepted += events;
         self.stats.words_accepted += words;
-        self.stats.audio_chunks_accepted += audio;
         Ok(())
     }
 }
