@@ -37,7 +37,7 @@ use super::session::{
 use super::{base64_encode, encode_stripped_png, is_keystroke_event};
 use crate::clock::ManualClock;
 use crate::engine::{Ask, Brief, Engine, Line, Paths, Reader, Reads, Selector};
-use crate::ids::{Feeder, WorkspaceId};
+use crate::ids::Feeder;
 use crate::journal::Journal;
 use crate::storage::VerifiedCipher;
 use crate::storage::host::{random_key, random_uuid};
@@ -700,11 +700,15 @@ fn bench_hot_store_sigkill_and_cryptoshred() {
     );
     assert_eq!(frames[0].window_title, format!("{SIGKILL_CANARY}_0"));
 
-    // Verify Journal::inspect (`directory_bytes`) stays 100% unaffected by sibling fatfish-onboard/.
-    let journal = Journal::open(&home.paths.journal, key.as_ref()).unwrap();
-    let ws = WorkspaceId::parse("agents").unwrap();
-    let inspection = journal.inspect(&ws).unwrap();
-    assert!(inspection.directory_bytes > 0);
+    // Verify journal directory accounting (`directory_bytes`) stays 100% unaffected by sibling fatfish-onboard/.
+    let journal = Journal::open_read_with_views(
+        &home.paths.journal,
+        key.as_ref(),
+        Box::new(ManualClock::new(1_790_000_000_000_000_000)),
+        None,
+    )
+    .unwrap();
+    assert!(crate::journal::directory_bytes(journal.directory()).unwrap() > 0);
     drop(journal);
 
     // Take a pre-shred forensic copy of hot.db + WAL to prove crypto-shred destroys recoverability.
@@ -1517,9 +1521,14 @@ fn onboard_security_and_boundary_regressions() {
         shown_d8.exported_images.is_empty(),
         "Cold session_frames PNGs must expire after 7 days"
     );
-    let insp = reader_d8
+    let image_payloads = reader_d8
         .journal()
-        .inspect(&WorkspaceId::parse("agents").unwrap())
+        .db()
+        .scalar(
+            "SELECT (SELECT count(*) FROM payloads WHERE modality='image') \
+             + (SELECT count(*) FROM session_frames)",
+            &[],
+        )
         .unwrap();
-    assert_eq!(insp.image_payloads, 0);
+    assert_eq!(image_payloads, crate::storage::Cell::Integer(0));
 }

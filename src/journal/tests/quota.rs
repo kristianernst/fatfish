@@ -377,7 +377,7 @@ fn quota_pressure_suppresses_optional_image_before_permitted_text() {
     let rows = j.timeline(&workspace(), 10).unwrap();
     assert!(rows[0].envelope["modality_status"]["image"] == "suppressed");
     assert!(rows[0].text.is_some());
-    assert_eq!(j.inspect(&workspace()).unwrap().image_payloads, 0);
+    assert_eq!(image_payload_count(&j), 0);
 }
 #[test]
 fn quota_pressure_reclaims_expiry_and_wal_before_suppressing_images() {
@@ -450,8 +450,7 @@ fn image_ring_eviction_pages_past_1000_live_images() {
     );
     fs::create_dir_all(&views.0).unwrap();
 
-    let mut j = f.create();
-    j.set_views_dir(Some(views.0.clone()));
+    let mut j = f.create_with_views(views.0.clone());
     j.set_image_ring_cap(u64::MAX);
 
     let pinned_png = tiny_2x2_png([10, 20, 30]);

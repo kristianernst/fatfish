@@ -7,7 +7,7 @@ fn reopen_retries_committed_cleanup_without_new_expiry() {
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
     register(&mut journal, &submission);
     commit(&mut journal, submission);
-    assert!(!journal.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(!cleanup_pending(&journal));
     journal.checkpoint().unwrap();
     let reader = fixture
         .cipher
@@ -22,12 +22,12 @@ fn reopen_retries_committed_cleanup_without_new_expiry() {
         .query("SELECT observation_id FROM observations", &[])
         .unwrap();
     assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);
-    assert!(journal.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(cleanup_pending(&journal));
     drop(journal);
 
     // A still-pinned reader keeps cleanup pending without hiding the control surface.
     let journal = fixture.reopen();
-    assert!(journal.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(cleanup_pending(&journal));
     assert_eq!(count(&journal, "observations"), 0);
     reader.execute("ROLLBACK", &[]).unwrap();
     drop(reader);
@@ -35,8 +35,12 @@ fn reopen_retries_committed_cleanup_without_new_expiry() {
 
     // Logical deletion is already complete, so the persisted marker must trigger retry.
     let journal = fixture.reopen();
-    assert!(!journal.inspect(&workspace()).unwrap().cleanup_pending);
-    assert!(journal.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(!cleanup_pending(&journal));
+    assert!(
+        search(&journal, &workspace(), CANARY, 10)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         fs::metadata(fixture.directory.join("journal.db-wal"))
             .map_or(true, |m| m.len() < 16 * 1024)
@@ -196,9 +200,9 @@ fn startup_expiry_failure_keeps_recovery_and_forget_available() {
 
     let mut j = f.reopen();
     assert_eq!(j.write_failed_count(), 1);
-    assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(cleanup_pending(&j));
     assert_eq!(count(&j, "payloads"), 1);
-    assert!(j.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(search(&j, &workspace(), CANARY, 10).unwrap().is_empty());
     assert!(j.timeline(&workspace(), 10).unwrap()[0].text.is_none());
     let s = submitted(&j, CANARY, "personal", DATE, false);
     assert_eq!(
@@ -210,9 +214,9 @@ fn startup_expiry_failure_keeps_recovery_and_forget_available() {
     j.db.execute("DROP TRIGGER expiry_fault", &[]).unwrap();
     assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
     assert_eq!(count(&j, "payloads"), 0);
-    assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(cleanup_pending(&j));
     j.expire(&j.now()).unwrap();
-    assert!(!j.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(!cleanup_pending(&j));
     let s = submitted(&j, CANARY, "personal", DATE, false);
     assert_eq!(commit(&mut j, s).1, 2);
 }
@@ -361,8 +365,7 @@ fn expire_pages_past_1000_expired_observations_with_views_and_cleans_orphans() {
     );
     fs::create_dir_all(&views.0).unwrap();
 
-    let mut j = f.create();
-    j.set_views_dir(Some(views.0.clone()));
+    let mut j = f.create_with_views(views.0.clone());
     let first = submitted(&j, "expirepage0", "personal", DATE, false);
     register(&mut j, &first);
     j.begin_batch(8 * 1024 * 1024).unwrap();

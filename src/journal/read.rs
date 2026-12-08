@@ -3,70 +3,6 @@ use super::evict::{collect_orphans, unlink_views};
 use super::*;
 
 impl Journal {
-    pub fn inspect(&self, workspace: &WorkspaceId) -> Result<Inspection, String> {
-        let now = canonical(&self.now())?;
-        let params = [Param::Text(workspace.as_str()), Param::Text(&now)];
-        let oldest = self.db.scalar(
-            "SELECT min(o.wall_start_utc) FROM observations o WHERE o.workspace_id=?1 AND o.expires_at_utc>?2 AND EXISTS(SELECT 1 FROM observation_payloads p WHERE p.observation_id=o.observation_id AND p.expires_at_utc>?2)",
-            &params,
-        )?;
-        let mut report = Inspection {
-            observations: integer(self.db.scalar(
-                "SELECT count(*) FROM observations o WHERE o.workspace_id=?1 AND o.expires_at_utc>?2",
-                &params,
-            )?)? as u64,
-            text_payloads: 0,
-            image_payloads: 0,
-            text_bytes: 0,
-            image_bytes: 0,
-            oldest_evidence_utc: match oldest {
-                Cell::Text(s) => Some(s),
-                _ => None,
-            },
-            directory_bytes: directory_bytes(&self.directory)?,
-            cleanup_pending: self.maintenance_failed
-                || self.db.scalar(
-                    "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
-                    &[],
-                )? != Cell::Integer(0),
-        };
-        let rows = self.db.query(
-            "SELECT modality,count(*),sum(encoded_bytes) FROM payloads p WHERE workspace_id=?1 AND EXISTS(SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id WHERE r.payload_id=p.payload_id AND r.expires_at_utc>?2 AND o.expires_at_utc>?2) GROUP BY modality",
-            &params,
-        )?;
-        for row in rows {
-            let count = integer(row[1].clone())? as u64;
-            let bytes = integer(row[2].clone())? as u64;
-            match text(&row[0])? {
-                "text" => {
-                    report.text_payloads = count;
-                    report.text_bytes = bytes;
-                }
-                "image" => {
-                    report.image_payloads = count;
-                    report.image_bytes = bytes;
-                }
-                _ => return Err("journal_modality_invalid".into()),
-            }
-        }
-        let images_after = expiry(&now, -7)?;
-        let sf_rows = self.db.query(
-            "SELECT count(*), coalesce(sum(length(sf.png_bytes)), 0) \
-             FROM session_frames sf JOIN sessions s USING(session_id) \
-             WHERE s.workspace_id=?1 AND sf.created_at>?2",
-            &[Param::Text(workspace.as_str()), Param::Text(&images_after)],
-        )?;
-        if let Some(row) = sf_rows.first() {
-            report.image_payloads = report
-                .image_payloads
-                .saturating_add(integer(row[0].clone())? as u64);
-            report.image_bytes = report
-                .image_bytes
-                .saturating_add(integer(row[1].clone())? as u64);
-        }
-        Ok(report)
-    }
-
     /// Every workspace this store holds.
     pub fn workspaces(&self) -> Result<Vec<String>, String> {
         let rows = self.db.query("SELECT workspace_id FROM workspaces", &[])?;
@@ -75,7 +11,12 @@ impl Journal {
             .collect()
     }
 
-    pub fn timeline(&self, workspace: &WorkspaceId, limit: usize) -> Result<Vec<Record>, String> {
+    #[cfg(test)]
+    pub(crate) fn timeline(
+        &self,
+        workspace: &WorkspaceId,
+        limit: usize,
+    ) -> Result<Vec<Record>, String> {
         self.recent(workspace, &Filter::default(), limit)
     }
 
@@ -119,15 +60,6 @@ impl Journal {
             ],
         )?);
         self.read_records(workspace, &rows, &now)
-    }
-
-    pub fn search(
-        &self,
-        workspace: &WorkspaceId,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<Record>, String> {
-        self.search_filtered(workspace, query, &Filter::default(), limit)
     }
 
     pub fn search_filtered(
@@ -390,18 +322,6 @@ impl Journal {
             Cell::Text(at) => Some(at),
             _ => None,
         })
-    }
-
-    /// A source's newest retained item (wall start, canonical) and how many distinct
-    /// locators its retained items carry.
-    pub fn activity(
-        &self,
-        workspace: &WorkspaceId,
-        source: &SourceId,
-    ) -> Result<(Option<String>, u64), String> {
-        let now = canonical(&self.now())?;
-        let fast = !has_expired_observations(&self.db, &now)?;
-        self.activity_with(workspace, source, &now, fast)
     }
 
     /// Batched `activity()` across multiple sources: checks for expired observations

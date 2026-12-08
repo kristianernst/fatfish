@@ -113,9 +113,10 @@ fn synchronous_is_full_on_the_write_connection() {
     assert_eq!(full(&j), Cell::Integer(2), "inside a batch");
     j.commit_batch().unwrap();
     drop(j);
-    // The engine's open (`Journal::open_at`).
+    // The engine's open (`Journal::open_at_with_views`).
     let clock = crate::clock::ManualClock::new(wall_now_ns());
-    let j = Journal::open_at(&f.directory, f.key.as_ref(), false, Box::new(clock)).unwrap();
+    let j = Journal::open_at_with_views(&f.directory, f.key.as_ref(), false, Box::new(clock), None)
+        .unwrap();
     assert_eq!(full(&j), Cell::Integer(2));
 }
 
@@ -128,7 +129,7 @@ fn batch_crash_child() {
     let mut key = Zeroizing::new([0u8; 32]);
     std::io::stdin().read_exact(key.as_mut_slice()).unwrap();
     let cipher = VerifiedCipher::test_fixture().unwrap();
-    let mut j = Journal::open_with(&cipher, Path::new(&directory), key.as_ref(), false).unwrap();
+    let mut j = open_with(&cipher, Path::new(&directory), key.as_ref(), false).unwrap();
     j.begin_batch(1 << 20).unwrap();
     for (n, marker) in ["batchkilledone", "batchkilledtwo", "batchkilledthree"]
         .into_iter()

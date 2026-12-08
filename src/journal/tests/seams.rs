@@ -81,7 +81,7 @@ fn injected_wall_clock_stamps_reads_and_expires() {
     // Text is kept 30 days from capture by the injected clock, not the system's.
     wall.advance(29 * DAY);
     assert_eq!(
-        journal.search(&agents(), "seamcanary", 10).unwrap().len(),
+        search(&journal, &agents(), "seamcanary", 10).unwrap().len(),
         1
     );
     wall.advance(2 * DAY);
@@ -153,8 +153,7 @@ fn a_ref_dedupes_and_its_item_is_display_only() {
     );
     assert!(rows[0].envelope.get("item").is_none());
     assert!(
-        journal
-            .search(&agents(), "refcanary7", 10)
+        search(&journal, &agents(), "refcanary7", 10)
             .unwrap()
             .is_empty()
     );

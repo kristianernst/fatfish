@@ -19,11 +19,7 @@ use zeroize::Zeroizing;
 use super::compact::Columns;
 #[cfg(feature = "embed-ort")]
 pub(super) use super::install::load_gemma;
-pub use super::install::{
-    RUNTIME_TELEMETRY_OFF, attach_installed_model, embedding_runtime, install_model,
-    install_runtime, load_installed_encoder, model_dir, model_installed, runtime_dir, runtime_file,
-    runtime_telemetry_off, verify_model_pins,
-};
+use super::install::load_installed_encoder;
 use super::*;
 
 pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
@@ -152,8 +148,10 @@ impl QuantizedVec {
 }
 
 /// Deterministic unit vector. Tests do not need the model file.
-pub struct FakeEncoder;
+#[cfg(test)]
+pub(crate) struct FakeEncoder;
 
+#[cfg(test)]
 impl Encoder for FakeEncoder {
     fn model_id(&self) -> &str {
         MODEL_ID
@@ -166,16 +164,18 @@ impl Encoder for FakeEncoder {
     }
 }
 
-pub struct FnEncoder<F> {
+#[cfg(test)]
+pub(crate) struct FnEncoder<F> {
     model_id: String,
     embed: F,
 }
 
+#[cfg(test)]
 impl<F> FnEncoder<F>
 where
     F: Fn(&str) -> Result<Vec<f32>, String> + Send + Sync,
 {
-    pub fn new(model_id: impl Into<String>, embed: F) -> Self {
+    pub(crate) fn new(model_id: impl Into<String>, embed: F) -> Self {
         Self {
             model_id: model_id.into(),
             embed,
@@ -183,6 +183,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<F> Encoder for FnEncoder<F>
 where
     F: Fn(&str) -> Result<Vec<f32>, String> + Send + Sync,
@@ -198,7 +199,8 @@ where
     }
 }
 
-pub fn fake_vec(text: &str) -> Vec<f32> {
+#[cfg(test)]
+pub(crate) fn fake_vec(text: &str) -> Vec<f32> {
     let mut vec = vec![0.0f32; DIM];
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in text.bytes() {
@@ -338,10 +340,6 @@ impl Journal {
             }
             stored += self.store_embeddings_batch(&batch, encoder.model_id(), &vecs)?;
         }
-    }
-
-    pub fn has_encoder(&self) -> bool {
-        self.embed.borrow().encoder.is_some()
     }
 
     #[cfg(test)]
@@ -979,11 +977,16 @@ fn robust_location_scale(scores: &mut [f32]) -> (f32, f32) {
     (median, scale)
 }
 
-pub fn backfill_installed(directory: &Path, key: &[u8], model: &Path) -> Result<u64, String> {
+#[cfg(test)]
+pub(crate) fn backfill_installed(
+    directory: &Path,
+    key: &[u8],
+    model: &Path,
+) -> Result<u64, String> {
     backfill_installed_clocked(directory, key, model, None)
 }
 
-/// Like [`backfill_installed`], using `clock` for expiry and timestamp checks instead of system time.
+/// Encodes missing text payloads using the installed model and `clock` for expiry and timestamps.
 pub fn backfill_installed_at(
     directory: &Path,
     key: &[u8],
@@ -993,19 +996,22 @@ pub fn backfill_installed_at(
     backfill_installed_clocked(directory, key, model, Some(&clock))
 }
 
-enum EncoderRef<'a> {
-    Borrowed(&'a dyn Encoder),
-    #[cfg(feature = "embed-ort")]
-    Owned(Arc<dyn Encoder>),
+#[cfg(any(feature = "embed-ort", test))]
+trait EncoderHandle {
+    fn as_encoder(&self) -> &dyn Encoder;
 }
 
-impl EncoderRef<'_> {
+#[cfg(test)]
+impl EncoderHandle for &dyn Encoder {
     fn as_encoder(&self) -> &dyn Encoder {
-        match self {
-            Self::Borrowed(encoder) => *encoder,
-            #[cfg(feature = "embed-ort")]
-            Self::Owned(encoder) => encoder.as_ref(),
-        }
+        *self
+    }
+}
+
+#[cfg(feature = "embed-ort")]
+impl EncoderHandle for Arc<dyn Encoder> {
+    fn as_encoder(&self) -> &dyn Encoder {
+        self.as_ref()
     }
 }
 
@@ -1022,7 +1028,7 @@ fn backfill_installed_clocked(
         };
         let cipher = VerifiedCipher::linked()?;
         backfill_batches(&cipher, directory, key, MODEL_ID, clock, || {
-            load_installed_encoder(model).map(EncoderRef::Owned)
+            load_installed_encoder(model)
         })
     }
     #[cfg(not(feature = "embed-ort"))]
@@ -1049,13 +1055,15 @@ fn embed_lock(model: &Path) -> Option<fs::File> {
     (unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(lock)
 }
 
-pub fn backfill(directory: &Path, key: &[u8], encoder: &dyn Encoder) -> Result<u64, String> {
+#[cfg(test)]
+pub(crate) fn backfill(directory: &Path, key: &[u8], encoder: &dyn Encoder) -> Result<u64, String> {
     let cipher = VerifiedCipher::linked()?;
     backfill_with(&cipher, directory, key, encoder, None)
 }
 
 /// Like [`backfill`], using `clock` for expiry and timestamp checks instead of system time.
-pub fn backfill_at(
+#[cfg(test)]
+pub(crate) fn backfill_at(
     directory: &Path,
     key: &[u8],
     encoder: &dyn Encoder,
@@ -1065,6 +1073,7 @@ pub fn backfill_at(
     backfill_with(&cipher, directory, key, encoder, Some(&clock))
 }
 
+#[cfg(test)]
 pub(crate) fn backfill_with(
     cipher: &VerifiedCipher,
     directory: &Path,
@@ -1073,17 +1082,18 @@ pub(crate) fn backfill_with(
     clock: Option<&Rc<dyn WallClock>>,
 ) -> Result<u64, String> {
     backfill_batches(cipher, directory, key, encoder.model_id(), clock, || {
-        Ok(EncoderRef::Borrowed(encoder))
+        Ok(encoder)
     })
 }
 
-fn backfill_batches<'a>(
+#[cfg(any(feature = "embed-ort", test))]
+fn backfill_batches<E: EncoderHandle>(
     cipher: &VerifiedCipher,
     directory: &Path,
     key: &[u8],
     model_id: &str,
     clock: Option<&Rc<dyn WallClock>>,
-    load_encoder: impl FnOnce() -> Result<EncoderRef<'a>, String>,
+    load_encoder: impl FnOnce() -> Result<E, String>,
 ) -> Result<u64, String> {
     let open = || {
         let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);

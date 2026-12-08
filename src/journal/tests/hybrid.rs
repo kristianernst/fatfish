@@ -14,8 +14,7 @@ fn payload_of(journal: &Journal, observation: &str) -> String {
 }
 
 fn ids(journal: &Journal, query: &str) -> Vec<String> {
-    journal
-        .search(&workspace(), query, 10)
+    search(journal, &workspace(), query, 10)
         .unwrap()
         .into_iter()
         .map(|record| {
@@ -158,7 +157,15 @@ fn backfill_does_not_restore_a_forgotten_payload() {
     let directory = f.directory.clone();
     let key = *f.key;
     let encoder = FnEncoder::new(MODEL_ID, move |text: &str| {
-        let mut open = Journal::open(&directory, &key).unwrap();
+        let mut open = Journal::open_clocked(
+            &VerifiedCipher::test_fixture().unwrap(),
+            &directory,
+            &key,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         open.forget(&Forget::All, || Ok(())).unwrap();
         Ok(super::super::hybrid::fake_vec(text))
     });
@@ -227,7 +234,7 @@ fn fake_search_timing() {
     }
     assert_eq!(journal.backfill_with_encoder(&FakeEncoder).unwrap(), 8);
     let started = Instant::now();
-    let hits = journal.search(&workspace(), "alpha", 10).unwrap();
+    let hits = search(&journal, &workspace(), "alpha", 10).unwrap();
     eprintln!(
         "fake hybrid search: {} us, {} hits",
         started.elapsed().as_micros(),
@@ -249,7 +256,7 @@ fn install_runtime_rejects_a_bad_hash() {
     fs::write(dir.join(foreign), b"nope").unwrap();
     let err = install_runtime(&dest, &dir.join(foreign)).unwrap_err();
     assert!(err.contains("named"), "{err}");
-    let own = super::super::hybrid::runtime_file();
+    let own = runtime_file();
     fs::write(dir.join(own), b"nope").unwrap();
     let err = install_runtime(&dest, &dir.join(own)).unwrap_err();
     assert!(err.contains("sha256"), "{err}");
@@ -355,9 +362,7 @@ fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() 
     let models = std::env::temp_dir().join(format!("fatfish-models-{}", random_id().unwrap()));
     let model = models.join("embeddinggemma-2");
     fs::create_dir_all(&model).unwrap();
-    let installed = |f: &Fixture| {
-        super::super::hybrid::backfill_installed(&f.directory, f.key.as_ref(), &model)
-    };
+    let installed = |f: &Fixture| backfill_installed(&f.directory, f.key.as_ref(), &model);
     assert_eq!(installed(&f), Ok(0));
     journal = f.reopen();
     note(&mut journal, "alpha");
@@ -377,7 +382,6 @@ fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() 
 /// ONNX Runtime is only started with its telemetry off.
 #[test]
 fn runtime_telemetry_must_be_off_to_load() {
-    use super::super::hybrid::{RUNTIME_TELEMETRY_OFF, runtime_telemetry_off};
     use std::ffi::OsStr;
     assert_eq!(RUNTIME_TELEMETRY_OFF, ("ORT_DISABLE_TELEMETRY", "1"));
     assert!(runtime_telemetry_off(Some(OsStr::new("1"))).is_ok());
@@ -621,8 +625,14 @@ fn backfill_at_respects_caller_clock_and_does_not_expire_past_items() {
     // 2025-01-01T12:00:00Z — far more than 30 days before real wall time.
     let past_ns: u64 = 1_735_732_800_000_000_000;
     let clock: Rc<dyn WallClock> = Rc::new(ManualClock::new(past_ns));
-    let mut j =
-        Journal::open_at(&f.directory, f.key.as_ref(), true, Box::new(clock.clone())).unwrap();
+    let mut j = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        true,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
     let s = submitted(
         &j,
         "pinned-clock backfill canary",
@@ -638,7 +648,9 @@ fn backfill_at_respects_caller_clock_and_does_not_expire_past_items() {
         backfill_at(&f.directory, f.key.as_ref(), &FakeEncoder, clock.clone()).unwrap(),
         1
     );
-    let reopened = Journal::open_at(&f.directory, f.key.as_ref(), false, Box::new(clock)).unwrap();
+    let reopened =
+        Journal::open_at_with_views(&f.directory, f.key.as_ref(), false, Box::new(clock), None)
+            .unwrap();
     assert_eq!(count(&reopened, "observations"), 1);
     assert_eq!(count(&reopened, "embedding"), 1);
 }

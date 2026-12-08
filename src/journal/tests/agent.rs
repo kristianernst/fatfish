@@ -87,7 +87,7 @@ fn unknown_or_unsupported_versions_fail_closed() {
     }
     for (f, version) in &stores {
         let before = files(&f.directory);
-        let opened = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
+        let opened = open_with(&f.cipher, &f.directory, f.key.as_ref(), false);
         assert!(opened.is_err(), "{version}");
         assert!(before == files(&f.directory), "{version}");
     }

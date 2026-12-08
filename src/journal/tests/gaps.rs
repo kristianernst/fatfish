@@ -65,7 +65,11 @@ fn rejected_submissions_cannot_grow_a_pinned_wal() {
     assert_eq!(count(&journal, "coverage_gaps"), 1);
     assert!(journal.pending_gaps.is_empty());
     assert!(fs::metadata(&wal).unwrap().len() < wal_ceiling());
-    assert!(journal.search(&workspace(), DENIED, 10).unwrap().is_empty());
+    assert!(
+        search(&journal, &workspace(), DENIED, 10)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -145,7 +149,11 @@ fn rejection_storms_coalesce_and_bound_pending_gaps() {
             .unwrap(),
         Cell::Integer(0)
     );
-    assert!(journal.search(&workspace(), DENIED, 10).unwrap().is_empty());
+    assert!(
+        search(&journal, &workspace(), DENIED, 10)
+            .unwrap()
+            .is_empty()
+    );
     scan_encrypted(&fixture.directory, DENIED.as_bytes());
 }
 

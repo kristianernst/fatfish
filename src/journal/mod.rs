@@ -17,15 +17,16 @@ mod write;
 
 pub use embed_ipc::{DEFAULT_IDLE_SECS, run_worker as run_embed_worker};
 pub use hybrid::{
-    Encoder, FakeEncoder, FnEncoder, MODEL_ID, QuantizedVec, RUNTIME_TELEMETRY_OFF,
-    attach_installed_model, backfill, backfill_at, backfill_installed, backfill_installed_at,
-    embedding_runtime, extreme_value_z_top, install_model, install_runtime, load_installed_encoder,
-    model_dir, model_installed, relative_z_cut, runtime_dir, runtime_file, runtime_telemetry_off,
-    verify_model_pins,
+    Encoder, MODEL_ID, QuantizedVec, backfill_installed_at, extreme_value_z_top, relative_z_cut,
+};
+pub use install::{
+    RUNTIME_TELEMETRY_OFF, attach_installed_model, embedding_runtime, install_model,
+    install_runtime, load_installed_encoder, model_dir, model_installed, runtime_dir, runtime_file,
+    runtime_telemetry_off, verify_model_pins,
 };
 pub use model::{
-    Acceptance, AppshotMeta, Filter, Forget, Gap, Inspection, JournalSubmission, Outcome, Payload,
-    Record, StoredImage,
+    Acceptance, AppshotMeta, Filter, Forget, Gap, JournalSubmission, Outcome, Payload, Record,
+    StoredImage,
 };
 pub use read::snippet;
 pub(crate) use schema::approved_text;
@@ -131,18 +132,9 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn create(directory: &Path, key: &[u8]) -> Result<Self, String> {
-        let cipher = VerifiedCipher::linked()?;
-        Self::open_with(&cipher, directory, key, true)
-    }
-
-    pub fn open(directory: &Path, key: &[u8]) -> Result<Self, String> {
-        let cipher = VerifiedCipher::linked()?;
-        Self::open_with(&cipher, directory, key, false)
-    }
-
     /// Stamps, reads and expiry follow `clock` instead of the system time.
-    pub fn open_at(
+    #[cfg(test)]
+    pub(crate) fn open_at(
         directory: &Path,
         key: &[u8],
         create: bool,
@@ -151,7 +143,7 @@ impl Journal {
         Self::open_at_with_views(directory, key, create, clock, None)
     }
 
-    /// Like [`Self::open_at`], wiring `<cache>/views` so `expire`, `forget`, and ring
+    /// Opens or creates a writer journal, wiring `<cache>/views` so `expire`, `forget`, and ring
     /// eviction atomically unlink materialized view files.
     pub fn open_at_with_views(
         directory: &Path,
@@ -162,15 +154,6 @@ impl Journal {
     ) -> Result<Self, String> {
         let cipher = VerifiedCipher::linked()?;
         Self::open_clocked(&cipher, directory, key, create, Some(clock), views_dir)
-    }
-
-    pub(crate) fn open_with(
-        cipher: &VerifiedCipher,
-        directory: &Path,
-        key: &[u8],
-        create: bool,
-    ) -> Result<Self, String> {
-        Self::open_clocked(cipher, directory, key, create, None, None)
     }
 
     pub(crate) fn open_clocked(
@@ -269,14 +252,6 @@ impl Journal {
     /// lock), then downgrades back to shared; if expiry cannot run the reads leave due rows out
     /// themselves. WAL frames without their index are refused (`journal_snapshot_unavailable`);
     /// `recover` (`fatfish init`) fixes that.
-    pub fn open_read(
-        directory: &Path,
-        key: &[u8],
-        clock: Box<dyn WallClock>,
-    ) -> Result<Self, String> {
-        Self::open_read_with_views(directory, key, clock, None)
-    }
-
     pub fn open_read_with_views(
         directory: &Path,
         key: &[u8],
@@ -363,16 +338,8 @@ impl Journal {
         }
     }
 
-    pub fn set_views_dir(&mut self, views_dir: Option<PathBuf>) {
-        self.views_dir = views_dir;
-    }
-
     pub fn set_image_ring_cap(&mut self, cap_bytes: u64) {
         self.image_ring_cap = cap_bytes;
-    }
-
-    pub fn image_ring_cap(&self) -> u64 {
-        self.image_ring_cap
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -495,19 +462,6 @@ impl Journal {
         })
     }
 
-    pub fn latest_source(&self, workspace: &WorkspaceId) -> Result<Option<SourceId>, String> {
-        match self.db.scalar(
-            "SELECT source_id FROM sources WHERE workspace_id=?1 ORDER BY rowid DESC LIMIT 1",
-            &[Param::Text(workspace.as_str())],
-        )? {
-            Cell::Text(id) => Ok(Some(
-                SourceId::parse(&id).map_err(|err| err.code().to_string())?,
-            )),
-            Cell::Null => Ok(None),
-            _ => Err("journal_column_type".into()),
-        }
-    }
-
     /// One coverage gap at the journal clock: the feeder failed, so nothing was stored.
     pub(crate) fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<(), String> {
         let now = canonical(&self.now())?;
@@ -613,14 +567,6 @@ impl Journal {
         })
     }
 
-    pub fn source_registered(
-        &self,
-        workspace: &WorkspaceId,
-        source: &SourceId,
-    ) -> Result<bool, String> {
-        Ok(self.approved_identity(workspace, source)?.is_some())
-    }
-
     /// Registered sources for `workspace`: `source_id -> (kind, approved_identity_json)`.
     pub(crate) fn registered_sources(
         &self,
@@ -638,27 +584,6 @@ impl Journal {
             );
         }
         Ok(out)
-    }
-
-    pub fn approved_identity(
-        &self,
-        workspace: &WorkspaceId,
-        source: &SourceId,
-    ) -> Result<Option<Value>, String> {
-        let rows = Zeroizing::new(self.db.query(
-            "SELECT approved_identity_json FROM sources WHERE source_id=?1 AND workspace_id=?2",
-            &[
-                Param::Text(source.as_str()),
-                Param::Text(workspace.as_str()),
-            ],
-        )?);
-        match rows.first().and_then(|row| row.first()) {
-            Some(Cell::Text(json)) => Ok(Some(
-                serde_json::from_str(json).map_err(|_| "stored_identity_invalid")?,
-            )),
-            None => Ok(None),
-            Some(_) => Err("journal_column_type".into()),
-        }
     }
 
     pub fn accept(&mut self, mut submission: JournalSubmission, live: Live<'_>) -> Acceptance {
@@ -1217,7 +1142,7 @@ fn now_utc() -> String {
         .format(&Rfc3339)
         .expect("current UTC date")
 }
-fn directory_bytes(directory: &Path) -> Result<u64, String> {
+pub(crate) fn directory_bytes(directory: &Path) -> Result<u64, String> {
     fs::read_dir(directory)
         .map_err(|_| "journal_stat_failed")?
         .try_fold(0u64, |sum, entry| {

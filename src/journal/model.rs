@@ -1,4 +1,3 @@
-use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -140,18 +139,6 @@ pub struct Gap {
     pub wall_end_utc: String,
     pub reason: String,
     pub feeder: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct Inspection {
-    pub observations: u64,
-    pub text_payloads: u64,
-    pub image_payloads: u64,
-    pub text_bytes: u64,
-    pub image_bytes: u64,
-    pub oldest_evidence_utc: Option<String>,
-    pub directory_bytes: u64,
-    pub cleanup_pending: bool,
 }
 
 /// In-memory inspector result. No Debug/Serialize: content never becomes a log.
