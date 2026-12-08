@@ -160,8 +160,8 @@ final class AppModel {
         isSynthetic = options.synthetic
         clock = options.synthetic ? .synthetic : .system
         self.updater = updater
-        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
-        currentAppVersion = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 2, patch: 0)!
+        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1"
+        currentAppVersion = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 2, patch: 1)!
         if options.synthetic {
             let synthetic = SyntheticOnboardBackend()
             transport = nil
