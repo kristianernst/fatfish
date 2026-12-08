@@ -748,3 +748,235 @@ fn clustered_corpus_rejects_out_of_cluster_no_answer_queries() {
         "clustered no-answer clean_rate collapsed: {clean}/30"
     );
 }
+
+#[test]
+fn lean_and_full_vector_loads_produce_identical_rankings_and_reload_on_filter() {
+    let f = Fixture::new();
+    let mut j = f.create();
+
+    // Seed 24 notes: distinct texts, duplicate text sharing one payload across timestamps,
+    // tied timestamps, and an expired row.
+    let times = [
+        "2026-09-10T08:00:00.000000000Z",
+        "2026-09-12T08:00:00.000000000Z",
+        "2026-09-14T08:00:00.000000000Z",
+    ];
+    let mut shared_ids = Vec::new();
+    for (idx, at) in times.iter().enumerate() {
+        let s = submitted(&j, "shared-vector-topic alpha", "personal", at, false);
+        if idx == 0 {
+            register(&mut j, &s);
+        }
+        shared_ids.push(commit(&mut j, s).0);
+    }
+    // Two more observations with the exact same timestamp to exercise sequence + id tie-breaks.
+    for _ in 0..2 {
+        let s = submitted(&j, "shared-vector-topic alpha", "personal", times[2], false);
+        shared_ids.push(commit(&mut j, s).0);
+    }
+    for i in 0..20usize {
+        let at = times[i % times.len()];
+        let s = submitted(
+            &j,
+            &format!("distractor-note-{i} topic{i}"),
+            "personal",
+            at,
+            false,
+        );
+        commit(&mut j, s);
+    }
+    // Expire one observation + its text ref directly.
+    let expired_s = submitted(&j, "shared-vector-topic alpha", "personal", times[0], false);
+    let expired_id = commit(&mut j, expired_s).0;
+    for table in ["observations", "observation_payloads"] {
+        j.db.execute(
+            &format!("UPDATE {table} SET expires_at_utc='2000-01-01T00:00:00.000000000Z' WHERE observation_id=?1"),
+            &[Param::Text(&expired_id)],
+        )
+        .unwrap();
+    }
+
+    let enc = Arc::new(FakeEncoder);
+    assert_eq!(j.backfill_with_encoder(enc.as_ref()).unwrap(), 21);
+    j.set_encoder(enc);
+
+    let now = canonical(&j.now()).unwrap();
+    let empty_filter = Filter::default();
+    for query in [
+        "shared-vector-topic alpha",
+        "distractor-note-5 topic5",
+        "unrelated-no-match-xyz",
+    ] {
+        let qv = super::super::hybrid::fake_vec(query);
+        j.invalidate_vectors();
+        let lean = j
+            .rank_vectors_with_shape(
+                MODEL_ID,
+                &qv,
+                "personal",
+                &empty_filter,
+                "",
+                &now,
+                100,
+                super::super::hybrid::CacheShape::Lean,
+            )
+            .unwrap();
+        assert_eq!(
+            j.cache_shape(),
+            Some(super::super::hybrid::CacheShape::Lean)
+        );
+        j.invalidate_vectors();
+        let full = j
+            .rank_vectors_with_shape(
+                MODEL_ID,
+                &qv,
+                "personal",
+                &empty_filter,
+                "",
+                &now,
+                100,
+                super::super::hybrid::CacheShape::Full,
+            )
+            .unwrap();
+        assert_eq!(
+            j.cache_shape(),
+            Some(super::super::hybrid::CacheShape::Full)
+        );
+        assert_eq!(lean, full, "lean vs full diverged on query {query:?}");
+    }
+
+    // Cache-shape reload: unfiltered search populates Lean, then filtered search reloads as Full.
+    j.invalidate_vectors();
+    let unfiltered = j
+        .search_filtered(&workspace(), "shared-vector-topic alpha", &empty_filter, 10)
+        .unwrap();
+    assert_eq!(unfiltered.len(), 5);
+    assert_eq!(
+        j.cache_shape(),
+        Some(super::super::hybrid::CacheShape::Lean)
+    );
+    let since_filter = Filter {
+        since: Some(times[2].into()),
+        ..Filter::default()
+    };
+    let filtered = j
+        .search_filtered(&workspace(), "shared-vector-topic alpha", &since_filter, 10)
+        .unwrap();
+    assert_eq!(filtered.len(), 3);
+    assert_eq!(
+        j.cache_shape(),
+        Some(super::super::hybrid::CacheShape::Full)
+    );
+}
+
+#[test]
+fn lean_vector_load_and_linear_backfill_plans_avoid_observations_and_temp_sorts() {
+    use super::super::hybrid::{CANDIDATE_META_SQL, LOAD_LEAN_SQL, MISSING_SQL};
+
+    let f = Fixture::new();
+    let j = f.create();
+
+    let eqp = |sql: &str, params: &[Param<'_>]| -> Vec<String> {
+        j.db.query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+            .unwrap()
+            .iter()
+            .filter_map(|row| match row.last() {
+                Some(Cell::Text(detail)) => Some(detail.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let lean = eqp(
+        LOAD_LEAN_SQL,
+        &[
+            Param::Text("personal"),
+            Param::Text(MODEL_ID),
+            Param::Text(""),
+            Param::Text(""),
+            Param::Text(DATE),
+        ],
+    );
+    assert!(
+        lean.iter()
+            .any(|d| d.contains("SEARCH e USING PRIMARY KEY")),
+        "LOAD_LEAN_SQL must walk embedding PK: {lean:?}"
+    );
+    assert!(
+        lean.iter()
+            .any(|d| d.contains("COVERING INDEX payload_refs_by_payload")),
+        "LOAD_LEAN_SQL must use covering index on observation_payloads: {lean:?}"
+    );
+    assert!(
+        lean.iter().all(|d| !d.contains("observations")),
+        "LOAD_LEAN_SQL must not join observations: {lean:?}"
+    );
+    assert!(
+        lean.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "LOAD_LEAN_SQL must not materialize a temp sort: {lean:?}"
+    );
+
+    let meta = eqp(
+        CANDIDATE_META_SQL,
+        &[
+            Param::Text("personal"),
+            Param::Text("[\"id1\",\"id2\"]"),
+            Param::Text(DATE),
+        ],
+    );
+    assert!(
+        meta.iter()
+            .any(|d| d.contains("SEARCH o USING") && d.contains("observation_id=?")),
+        "CANDIDATE_META_SQL must look up observations by PK: {meta:?}"
+    );
+
+    let missing = eqp(
+        MISSING_SQL,
+        &[
+            Param::Text(MODEL_ID),
+            Param::Text(DATE),
+            Param::Integer(16),
+            Param::Integer(0),
+        ],
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|d| d.contains("SEARCH p USING INTEGER PRIMARY KEY (rowid>?)")),
+        "MISSING_SQL must resume by payloads.rowid cursor: {missing:?}"
+    );
+    assert!(
+        missing.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "MISSING_SQL must not sort in a temp B-tree: {missing:?}"
+    );
+}
+
+#[test]
+fn linear_backfill_encodes_multi_batch_backlog_once_per_payload() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let first = submitted(&j, "backlog-0", "personal", DATE, false);
+    register(&mut j, &first);
+    j.begin_batch(4 * 1024 * 1024).unwrap();
+    commit(&mut j, first);
+    for i in 1..40usize {
+        let s = submitted(&j, &format!("backlog-{i}"), "personal", DATE, false);
+        commit(&mut j, s);
+    }
+    j.commit_batch().unwrap();
+    drop(j);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let enc = FnEncoder::new(MODEL_ID, move |text: &str| {
+        calls_ref.fetch_add(1, Ordering::Relaxed);
+        Ok(super::super::hybrid::fake_vec(text))
+    });
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &enc).unwrap(), 40);
+    assert_eq!(calls.load(Ordering::Relaxed), 40);
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &enc).unwrap(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 40);
+    assert_eq!(count(&f.reopen(), "embedding"), 40);
+}
