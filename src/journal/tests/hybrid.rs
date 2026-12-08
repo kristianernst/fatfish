@@ -264,6 +264,7 @@ fn install_runtime_rejects_a_bad_hash() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "embed-ort")]
 #[test]
 #[ignore]
 fn real_model_smoke() {
@@ -280,32 +281,29 @@ fn real_model_smoke() {
         eprintln!("real model smoke skipped: run it with ORT_DISABLE_TELEMETRY=1");
         return;
     }
-    #[cfg(feature = "embed-ort")]
-    {
-        let encoder = super::super::install::load_gemma(&dir).unwrap();
-        let _ = encoder.embed_query("warmup").unwrap();
-        let started = Instant::now();
-        let vec = encoder.embed_query("alpha").unwrap();
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(vec.len(), 256);
-        let single = encoder.embed_document("short alpha").unwrap();
-        let batched = encoder
-            .embed_documents(&[
-                "short alpha",
-                "much longer document spanning many additional tokens so right padding is exercised cleanly",
-            ])
-            .unwrap();
-        let dot: f32 = single
-            .iter()
-            .zip(batched[0].iter())
-            .map(|(a, b)| a * b)
-            .sum();
-        assert!(dot > 0.999, "batched B=2 short doc drifted: dot={dot}");
-        eprintln!(
-            "real model smoke: dim {} in {ms:.2} ms (B=2 parity dot={dot:.6})",
-            vec.len()
-        );
-    }
+    let encoder = super::super::install::load_gemma(&dir).unwrap();
+    let _ = encoder.embed_query("warmup").unwrap();
+    let started = Instant::now();
+    let vec = encoder.embed_query("alpha").unwrap();
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(vec.len(), 256);
+    let single = encoder.embed_document("short alpha").unwrap();
+    let batched = encoder
+        .embed_documents(&[
+            "short alpha",
+            "much longer document spanning many additional tokens so right padding is exercised cleanly",
+        ])
+        .unwrap();
+    let dot: f32 = single
+        .iter()
+        .zip(batched[0].iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    assert!(dot > 0.999, "batched B=2 short doc drifted: dot={dot}");
+    eprintln!(
+        "real model smoke: dim {} in {ms:.2} ms (B=2 parity dot={dot:.6})",
+        vec.len()
+    );
 }
 
 #[test]
@@ -367,15 +365,22 @@ fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() 
     journal = f.reopen();
     note(&mut journal, "alpha");
     drop(journal);
-    assert!(installed(&f).is_err());
-    let held = fs::File::open(model.parent().unwrap().join("embed.lock")).unwrap();
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
-    // SAFETY: a valid open fd, unlocked when `held` drops.
-    let locked = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    assert_eq!(locked, 0);
-    assert_eq!(installed(&f), Ok(0));
-    drop(held);
-    assert!(installed(&f).is_err());
+    #[cfg(feature = "embed-ort")]
+    {
+        assert!(installed(&f).is_err());
+        let held = fs::File::open(model.parent().unwrap().join("embed.lock")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
+        // SAFETY: a valid open fd, unlocked when `held` drops.
+        let locked = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(locked, 0);
+        assert_eq!(installed(&f), Ok(0));
+        drop(held);
+        assert!(installed(&f).is_err());
+    }
+    #[cfg(not(feature = "embed-ort"))]
+    {
+        assert_eq!(installed(&f), Ok(0));
+    }
     fs::remove_dir_all(&models).unwrap();
 }
 
