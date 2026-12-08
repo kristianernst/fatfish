@@ -199,7 +199,7 @@ pub fn attach_installed_model(journal: &Journal, key_file: &Path) {
 
 #[cfg(feature = "embed-ort")]
 pub fn load_installed_encoder(dir: &Path) -> Result<Arc<dyn Encoder>, String> {
-    if let Some(client) = super::embed_ipc::try_connect_for_model(dir) {
+    if let Some(client) = super::embed_ipc::connect_or_start_for_model(dir) {
         return Ok(Arc::new(client));
     }
     load_gemma(dir).map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)

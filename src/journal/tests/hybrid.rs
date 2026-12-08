@@ -1000,3 +1000,66 @@ fn file_matches_pin_streams_across_multiple_1mib_chunks() {
     assert!(!super::super::install::file_matches_pin(&path, &pin));
     let _ = fs::remove_file(&path);
 }
+
+#[cfg(feature = "embed-ort")]
+#[test]
+fn journal_search_and_backfill_reuse_live_worker_without_reloading() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let repeated = note(&mut j, "alpha alpha alpha alpha");
+    let once = note(&mut j, "alpha");
+    drop(j);
+
+    let base =
+        std::path::PathBuf::from("/tmp").join(format!("ff-worker-reuse-{}", random_id().unwrap()));
+    let model = base.join("models").join("embeddinggemma-2");
+    fs::create_dir_all(&model).unwrap();
+    let key_file = base.join("agents.key");
+    let (run_dir, sock) = super::super::embed_ipc::socket_paths(&base).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let srv_dir = run_dir.clone();
+    let srv_sock = sock.clone();
+    let handle = std::thread::spawn(move || {
+        let enc = FnEncoder::new(MODEL_ID, move |text: &str| {
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            Ok(super::super::hybrid::fake_vec(text))
+        });
+        super::super::embed_ipc::serve(
+            &srv_dir,
+            &srv_sock,
+            Arc::new(enc),
+            Duration::from_millis(600),
+            false,
+        )
+        .unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !embed_worker_ready(&model) {
+        assert!(Instant::now() < deadline, "synthetic worker did not bind");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // No model files exist on disk, so backfill and both search opens MUST connect to
+    // the live worker socket (in-process fallback would fail with missing model).
+    assert_eq!(
+        backfill_installed(&f.directory, f.key.as_ref(), &model),
+        Ok(2)
+    );
+    for _ in 0..2 {
+        let reader = f.reopen();
+        attach_installed_model(&reader, &key_file);
+        let hits = ids(&reader, "alpha");
+        assert_eq!(hits[0], once);
+        assert_eq!(hits[1], repeated);
+    }
+    // 2 documents in backfill + 2 query calls across the two separate opens.
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&base);
+}

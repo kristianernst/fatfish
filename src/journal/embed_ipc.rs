@@ -13,7 +13,9 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,12 +23,15 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::hybrid::{DIM, Encoder, MODEL_ID};
+use super::install::RUNTIME_TELEMETRY_OFF;
 
 pub const DEFAULT_IDLE_SECS: u64 = 90;
 pub const MAX_BATCH: usize = 16;
 const MAX_ITEM_BYTES: usize = 512 * 1024;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const WORKER_START_TIMEOUT: Duration = Duration::from_secs(8);
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAGIC: [u8; 4] = *b"FFE1";
 const KIND_DOCUMENT: u8 = 0;
 const KIND_QUERY: u8 = 1;
@@ -512,6 +517,94 @@ impl Encoder for Client {
     }
 }
 
+/// Builds the detached keyless `fatfish embed --worker` command with ONNX Runtime
+/// telemetry forced off and optional `--home` isolation.
+pub fn worker_command(exe: &Path, home: Option<&Path>) -> Command {
+    let mut child = Command::new(exe);
+    child.args(["embed", "--worker"]);
+    if let Some(home) = home {
+        child.arg("--home").arg(home);
+    }
+    child.env(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1);
+    child
+}
+
+fn spawn_detached(mut cmd: Command) -> std::io::Result<Child> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+}
+
+fn reap_detached(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("ff-reap-worker".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+fn runtime_file_present(model_dir: &Path) -> bool {
+    if let Some(path) = std::env::var_os("FATFISH_ORT_LIB") {
+        return Path::new(&path).is_file();
+    }
+    model_dir.parent().is_some_and(|models| {
+        models
+            .join("onnxruntime")
+            .join(super::install::runtime_file())
+            .is_file()
+    })
+}
+
+/// Read-only check whether a live worker currently holds the exclusive worker flock.
+fn worker_lock_held(run_dir: &Path, sock_name: &str) -> bool {
+    if check_private_dir(run_dir).is_err() {
+        return false;
+    }
+    let lock_path = run_dir.join(format!("{sock_name}.lock"));
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(lock) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    // SAFETY: valid open fd; a non-blocking shared flock fails with EWOULDBLOCK
+    // iff a live worker holds LOCK_EX on this lockfile.
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if rc == 0 {
+        // SAFETY: valid open fd locked by this call.
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
+}
+
+/// True when a worker for `model_dir` is already answering or actively warming up under lock.
+pub fn embed_worker_ready(model_dir: &Path) -> bool {
+    if try_connect_for_model(model_dir).is_some() {
+        return true;
+    }
+    let Some(base) = base_from_model_dir(model_dir) else {
+        return false;
+    };
+    let Ok((run_dir, sock_path)) = socket_paths(&base) else {
+        return false;
+    };
+    let Some(sock_name) = sock_path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    worker_lock_held(&run_dir, sock_name)
+}
+
 /// Fast path for readers/backfill: if a worker socket already exists for `model_dir`,
 /// connect and return a `Client`; otherwise return `None` without creating any socket.
 pub fn try_connect_for_model(model_dir: &Path) -> Option<Client> {
@@ -521,6 +614,83 @@ pub fn try_connect_for_model(model_dir: &Path) -> Option<Client> {
         return None;
     }
     Client::connect(sock_path).ok()
+}
+
+/// Connects to a live keyless `embed --worker` for `model_dir`, or starts one detached
+/// (isolated via `--home <base_dir>`) when the model and runtime files are installed and
+/// no worker socket answers yet.
+///
+/// Returns `None` on any spawn, startup, permission, or timeout failure so callers fall
+/// back safely to in-process loading.
+pub fn connect_or_start_for_model(model_dir: &Path) -> Option<Client> {
+    if let Some(client) = try_connect_for_model(model_dir) {
+        return Some(client);
+    }
+    if !super::install::model_installed(model_dir) || !runtime_file_present(model_dir) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    connect_or_start_with(model_dir, WORKER_START_TIMEOUT, |base_dir| {
+        spawn_detached(worker_command(&exe, Some(base_dir)))
+    })
+}
+
+fn connect_or_start_with(
+    model_dir: &Path,
+    timeout: Duration,
+    spawn: impl FnOnce(&Path) -> std::io::Result<Child>,
+) -> Option<Client> {
+    if let Some(client) = try_connect_for_model(model_dir) {
+        return Some(client);
+    }
+    let base = base_from_model_dir(model_dir)?;
+    let (run_dir, sock_path) = socket_paths(&base).ok()?;
+    let sock_name = sock_path.file_name().and_then(|s| s.to_str())?;
+
+    let mut child = if worker_lock_held(&run_dir, sock_name) {
+        None
+    } else {
+        match spawn(&base) {
+            Ok(child) => Some(child),
+            Err(_) => return None,
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(client) = try_connect_for_model(model_dir) {
+            if let Some(child) = child.take() {
+                reap_detached(child);
+            }
+            return Some(client);
+        }
+        if let Some(c) = child.as_mut() {
+            match c.try_wait() {
+                Ok(Some(status)) => {
+                    child = None;
+                    if !status.success() {
+                        return None;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if let Some(child) = child.take() {
+                        reap_detached(child);
+                    }
+                    return None;
+                }
+            }
+        } else if !worker_lock_held(&run_dir, sock_name) {
+            return try_connect_for_model(model_dir);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if let Some(child) = child.take() {
+                reap_detached(child);
+            }
+            return None;
+        };
+        std::thread::sleep(remaining.min(WORKER_POLL_INTERVAL));
+    }
 }
 
 /// Runs the CLI keyless worker for a fatfish `base_dir` (owning zero keys and zero DBs).
@@ -758,5 +928,125 @@ mod tests {
         let vec = client.embed_document(&big).unwrap();
         assert_eq!(vec, FakeEncoder.embed_document(&big).unwrap());
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn auto_start_launches_worker_once_and_reuses_it_across_repeated_calls() {
+        if let Ok(base) = std::env::var("FATFISH_TEST_AUTOSTART_WORKER") {
+            let base = PathBuf::from(base);
+            let (run_dir, sock) = socket_paths(&base).unwrap();
+            serve(
+                &run_dir,
+                &sock,
+                Arc::new(FakeEncoder),
+                Duration::from_millis(600),
+                true,
+            )
+            .unwrap();
+            unreachable!("hard_exit must terminate via _exit(0)");
+        }
+
+        let tmp = temp_dir("autostart");
+        let model_dir = tmp.0.join("models").join("embeddinggemma-2");
+        fs::create_dir_all(&model_dir).unwrap();
+        assert!(!embed_worker_ready(&model_dir));
+
+        let spawns = std::sync::atomic::AtomicUsize::new(0);
+        let spawn_worker = |base: &Path| {
+            spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            spawn_detached({
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "journal::embed_ipc::tests::auto_start_launches_worker_once_and_reuses_it_across_repeated_calls",
+                    "--test-threads=1",
+                ])
+                .env("FATFISH_TEST_AUTOSTART_WORKER", base);
+                cmd
+            })
+        };
+
+        // First call starts the detached worker and connects once it binds.
+        let c1 = connect_or_start_with(&model_dir, Duration::from_secs(5), spawn_worker)
+            .expect("first call must start and connect to worker");
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(embed_worker_ready(&model_dir));
+        assert_eq!(
+            c1.embed_query("first call").unwrap(),
+            FakeEncoder.embed_query("first call").unwrap()
+        );
+
+        // Subsequent calls connect directly to the live worker without spawning again.
+        for label in ["second call", "third call"] {
+            let c = connect_or_start_with(&model_dir, Duration::from_secs(5), |_| {
+                panic!("running worker must be reused without spawning again")
+            })
+            .expect("must connect to running worker");
+            assert_eq!(
+                c.embed_document(label).unwrap(),
+                FakeEncoder.embed_document(label).unwrap()
+            );
+        }
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Wait for idle exit so the subprocess cleans up its socket before TempDir drops.
+        let (_, sock) = socket_paths(&tmp.0).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while sock.exists() && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!sock.exists());
+    }
+
+    #[test]
+    fn auto_start_falls_back_cleanly_on_spawn_failure_or_immediate_exit() {
+        let tmp = temp_dir("fallback");
+        let model_dir = tmp.0.join("models").join("embeddinggemma-2");
+        fs::create_dir_all(&model_dir).unwrap();
+
+        // Spawn error returns None immediately.
+        let started = Instant::now();
+        let failed = connect_or_start_with(&model_dir, Duration::from_secs(5), |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing binary",
+            ))
+        });
+        assert!(failed.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Child exiting non-zero stops waiting immediately instead of hanging until timeout.
+        let started = Instant::now();
+        let exited = connect_or_start_with(&model_dir, Duration::from_secs(5), |_| {
+            spawn_detached(Command::new("/usr/bin/false"))
+        });
+        assert!(exited.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "failing worker took {:?} to fall back",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn worker_command_sets_telemetry_off_and_passes_home() {
+        for home in [None, Some(Path::new("/tmp/fatfish-synth-home"))] {
+            let cmd = worker_command(Path::new("/bin/fatfish"), home);
+            let envs: Vec<_> = cmd.get_envs().collect();
+            assert!(
+                envs.contains(&(
+                    std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.0),
+                    Some(std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.1))
+                )),
+                "{envs:?}"
+            );
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(&args[..2], ["embed", "--worker"]);
+            if let Some(h) = home {
+                assert_eq!(&args[2..], [std::ffi::OsStr::new("--home"), h.as_os_str()]);
+            } else {
+                assert_eq!(args.len(), 2);
+            }
+        }
     }
 }

@@ -15,7 +15,10 @@ mod schema;
 mod tests;
 mod write;
 
-pub use embed_ipc::{DEFAULT_IDLE_SECS, run_worker as run_embed_worker};
+pub use embed_ipc::{
+    DEFAULT_IDLE_SECS, embed_worker_ready, run_worker as run_embed_worker,
+    worker_command as embed_worker_command,
+};
 pub use hybrid::{
     Encoder, MODEL_ID, QuantizedVec, backfill_installed_at, extreme_value_z_top, relative_z_cut,
 };

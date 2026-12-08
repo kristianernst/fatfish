@@ -25,6 +25,22 @@ fn backfill_command(exe: &Path, home: Option<&Path>) -> Command {
     child
 }
 
+fn spawn_detached(mut cmd: Command) {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    {
+        let _ = std::thread::Builder::new()
+            .name("ff-reap-embed".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
 impl Cli {
     pub(super) fn embed(&self, wait: Duration) -> Result<u8, Fail> {
         let paths = self.paths.as_ref().expect("resolved");
@@ -109,28 +125,31 @@ impl Cli {
         Ok(0)
     }
 
-    /// With a model and runtime installed, a detached `embed --backfill`
-    /// encodes what was just stored, so the command returns without waiting.
+    /// With a model and runtime installed, ensures the detached keyless
+    /// `embed --worker` is running and starts a detached `embed --backfill`
+    /// to encode what was just stored without blocking the command.
     pub(super) fn embed_later(&self) {
         let Some(paths) = &self.paths else {
             return;
         };
+        let model = fatfish::journal::model_dir(&paths.key);
         let runtime =
             fatfish::journal::runtime_dir(&paths.key).join(fatfish::journal::runtime_file());
-        if !fatfish::journal::model_installed(&fatfish::journal::model_dir(&paths.key))
-            || !runtime.is_file()
-        {
+        let has_runtime = runtime.is_file()
+            || std::env::var_os("FATFISH_ORT_LIB").is_some_and(|p| Path::new(&p).is_file());
+        if !fatfish::journal::model_installed(&model) || !has_runtime {
             return;
         }
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        let _ = backfill_command(&exe, self.args.home.as_deref())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
+        if !fatfish::journal::embed_worker_ready(&model) {
+            spawn_detached(fatfish::journal::embed_worker_command(
+                &exe,
+                self.args.home.as_deref(),
+            ));
+        }
+        spawn_detached(backfill_command(&exe, self.args.home.as_deref()));
     }
 }
 
@@ -155,6 +174,24 @@ mod tests {
             assert_eq!(RUNTIME_TELEMETRY_OFF, ("ORT_DISABLE_TELEMETRY", "1"));
             let args: Vec<_> = child.get_args().collect();
             assert_eq!(&args[..2], ["embed", "--backfill"]);
+            assert_eq!(args.len(), if home.is_some() { 4 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn the_worker_child_turns_runtime_telemetry_off_and_passes_home() {
+        for home in [None, Some(Path::new("/tmp/fatfish-home"))] {
+            let child = fatfish::journal::embed_worker_command(Path::new("/bin/fatfish"), home);
+            let envs: Vec<_> = child.get_envs().collect();
+            assert!(
+                envs.contains(&(
+                    std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.0),
+                    Some(std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.1))
+                )),
+                "{envs:?}"
+            );
+            let args: Vec<_> = child.get_args().collect();
+            assert_eq!(&args[..2], ["embed", "--worker"]);
             assert_eq!(args.len(), if home.is_some() { 4 } else { 2 });
         }
     }
