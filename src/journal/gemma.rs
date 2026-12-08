@@ -5,7 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use ort::memory::Allocator;
 use ort::session::Session;
@@ -55,24 +55,39 @@ pub fn load(dir: &Path, lib: &Path) -> Result<Gemma, String> {
 /// is already in the environment. `with_telemetry(false)` stays: it
 /// is ONNX Runtime's API switch (`DisableTelemetryEvents`), but on 1.31 it
 /// does not stop the runtime's own telemetry, which reads the variable.
+///
+/// Only successful initialization is cached so transient load failures (e.g.
+/// runtime installed or repaired later in a long-lived `fatfish rpc` process)
+/// are retried rather than permanently wedging semantic search.
 pub(super) fn init_runtime(lib: &Path) -> Result<(), String> {
     runtime_telemetry_off(std::env::var_os(RUNTIME_TELEMETRY_OFF.0).as_deref())?;
-    static READY: OnceLock<Result<(), String>> = OnceLock::new();
-    READY
-        .get_or_init(|| {
-            let path = lib.display().to_string();
-            match catch_unwind(AssertUnwindSafe(|| {
-                ort::init_from(path)
-                    .map(|builder| {
-                        builder.with_telemetry(false).commit();
-                    })
-                    .map_err(|err| err.to_string())
-            })) {
-                Ok(result) => result.map(|_| ()),
-                Err(_) => Err("onnx runtime failed to load".into()),
-            }
-        })
-        .clone()
+    static READY: Mutex<bool> = Mutex::new(false);
+    init_once_ok(&READY, || {
+        let path = lib.display().to_string();
+        match catch_unwind(AssertUnwindSafe(|| {
+            ort::init_from(path)
+                .map(|builder| {
+                    builder.with_telemetry(false).commit();
+                })
+                .map_err(|err| err.to_string())
+        })) {
+            Ok(result) => result,
+            Err(_) => Err("onnx runtime failed to load".into()),
+        }
+    })
+}
+
+fn init_once_ok(
+    ready: &Mutex<bool>,
+    init: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut guard = ready.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return Ok(());
+    }
+    init()?;
+    *guard = true;
+    Ok(())
 }
 
 impl Encoder for Gemma {
@@ -186,4 +201,36 @@ fn unit(wide: &[f32]) -> Vec<f32> {
         *value /= norm;
     }
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_once_ok_retries_after_transient_error_and_caches_success() {
+        let flag = Mutex::new(false);
+        let mut calls = 0usize;
+
+        let first = init_once_ok(&flag, || {
+            calls += 1;
+            Err("transient load failure".into())
+        });
+        assert_eq!(first, Err("transient load failure".into()));
+        assert_eq!(calls, 1);
+
+        let second = init_once_ok(&flag, || {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(second, Ok(()));
+        assert_eq!(calls, 2);
+
+        let third = init_once_ok(&flag, || {
+            calls += 1;
+            Err("must not run after success is cached".into())
+        });
+        assert_eq!(third, Ok(()));
+        assert_eq!(calls, 2);
+    }
 }

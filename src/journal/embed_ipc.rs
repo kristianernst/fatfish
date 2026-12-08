@@ -244,6 +244,28 @@ mod ipc {
         serve_with_lock(sock_path, lock, encoder, idle_ttl, hard_exit)
     }
 
+    #[derive(Debug, Eq, PartialEq)]
+    pub(super) enum AcceptAction {
+        Continue,
+        Backoff,
+        Break,
+    }
+
+    pub(super) fn classify_accept_error(err: &std::io::Error) -> AcceptAction {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ) {
+            return AcceptAction::Continue;
+        }
+        match err.raw_os_error() {
+            Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP | libc::EFAULT) => {
+                AcceptAction::Break
+            }
+            _ => AcceptAction::Backoff,
+        }
+    }
+
     fn serve_with_lock(
         sock_path: &Path,
         _lock: File,
@@ -267,6 +289,7 @@ mod ipc {
             .map_err(|_| "embed_ipc_nonblock_failed")?;
 
         let mut last_active = Instant::now();
+        let mut accept_backoff = Duration::from_millis(10);
         loop {
             let elapsed = last_active.elapsed();
             if elapsed >= idle_ttl {
@@ -294,16 +317,32 @@ mod ipc {
                 }
                 continue;
             }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
             match listener.accept() {
                 Ok((stream, _)) => {
+                    accept_backoff = Duration::from_millis(10);
                     if !verify_peer_uid(&stream) {
                         continue;
                     }
                     let _ = handle_connection(stream, encoder.as_ref());
                     last_active = Instant::now();
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(_) => continue,
+                Err(err) => match classify_accept_error(&err) {
+                    AcceptAction::Continue => continue,
+                    AcceptAction::Break => break,
+                    AcceptAction::Backoff => {
+                        let Some(left) = idle_ttl.checked_sub(last_active.elapsed()) else {
+                            break;
+                        };
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(accept_backoff.min(left));
+                        accept_backoff = (accept_backoff * 2).min(Duration::from_millis(200));
+                    }
+                },
             }
         }
 
@@ -1077,5 +1116,31 @@ mod tests {
                 assert_eq!(args.len(), 2);
             }
         }
+    }
+
+    #[test]
+    fn classify_accept_error_breaks_on_fatal_and_backs_off_on_transient() {
+        for errno in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EOPNOTSUPP] {
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(errno)),
+                AcceptAction::Break,
+                "errno {errno}"
+            );
+        }
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(errno)),
+                AcceptAction::Backoff,
+                "errno {errno}"
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            AcceptAction::Continue
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            AcceptAction::Continue
+        );
     }
 }
