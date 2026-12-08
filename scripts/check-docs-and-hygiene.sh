@@ -21,26 +21,36 @@ fi
 
 fails=0
 
+scan() {
+  label="$1"
+  message="$2"
+  shift 2
+  if [ "${1:-}" = "--" ]; then
+    shift
+  fi
+  status=0
+  hits="$(rg --no-config --no-heading --line-number --color never "$@" 2>/dev/null)" || status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "$message" >&2
+    printf '%s\n' "$hits" | sed 's/^/  /' >&2
+    fails=$((fails + 1))
+  elif [ "$status" -ne 1 ]; then
+    echo "hygiene: rg failed (exit $status) on $label" >&2
+    exit 2
+  fi
+}
+
 # 1. Legacy names, ticket tags, and leaked internal paths/names.
 # Excluded: CHANGELOG.md (historical release notes), vendor/, target/, .git/,
 # and the hygiene guard + its self-test.
 legacy_pat='(fatfish-spikes|owner-ui|SHA256SUMS\.txt|\b(?:BRA|FAT)-[0-9]+\b|/opt/cursor|/workspace/lars|Carbon H6|\bGeorge\b|\bRyan\b|\bformat-2\b)'
-status=0
-hits="$(rg --no-config --no-heading --line-number --color never -i \
+scan "legacy scan" "hygiene: FAIL legacy or internal identifier leaked:" -- -i \
   --glob '!/target/' --glob '!/vendor/' --glob '!/.git/' \
   --glob '!/native/FatfishApp/.build/' --glob '!/dist/' \
   --glob '!/CHANGELOG.md' \
   --glob '!/scripts/check-docs-and-hygiene.sh' \
   --glob '!/scripts/test-hygiene.sh' \
-  -e "$legacy_pat" . 2>/dev/null)" || status=$?
-if [ "$status" -eq 0 ]; then
-  echo "hygiene: FAIL legacy or internal identifier leaked:" >&2
-  printf '%s\n' "$hits" | sed 's/^/  /' >&2
-  fails=$((fails + 1))
-elif [ "$status" -ne 1 ]; then
-  echo "hygiene: rg failed (exit $status) on legacy scan" >&2
-  exit 2
-fi
+  -e "$legacy_pat" .
 
 # 2. Markdown relative link and concrete repo-path integrity.
 if ! python3 - <<'PY'
@@ -112,16 +122,9 @@ fi
 keychain_pat='\b(SecItem[A-Za-z0-9_]*|kSecClass[A-Za-z0-9_]*|SecKeychain[A-Za-z0-9_]*|SecAccessControl[A-Za-z0-9_]*)\b'
 for dir in tests native/FatfishApp/Tests; do
   [ -d "$dir" ] || continue
-  status=0
-  hits="$(rg --no-config --no-heading --line-number --color never -e "$keychain_pat" "$dir" 2>/dev/null)" || status=$?
-  if [ "$status" -eq 0 ]; then
-    echo "hygiene: FAIL Keychain API referenced in $dir (tests must stay synthetic):" >&2
-    printf '%s\n' "$hits" | sed 's/^/  /' >&2
-    fails=$((fails + 1))
-  elif [ "$status" -ne 1 ]; then
-    echo "hygiene: rg failed (exit $status) on keychain scan" >&2
-    exit 2
-  fi
+  scan "keychain scan" \
+    "hygiene: FAIL Keychain API referenced in $dir (tests must stay synthetic):" \
+    -- -e "$keychain_pat" "$dir"
 done
 
 # 4. Swift zero-WebKit, zero-Keychain, and isolated-network source guard.
@@ -131,56 +134,26 @@ done
 swift_hard_ban='(\bimport\s+(WebKit|Network)\b|\b(WKWebView|NWConnection|NWListener|CFStreamCreatePairWithSocketToHost|SecItem[A-Za-z0-9_]*|kSecClass[A-Za-z0-9_]*)\b)'
 for dir in native/FatfishApp/App native/FatfishApp/Sources; do
   [ -d "$dir" ] || continue
-  status=0
-  hits="$(rg --no-config --no-heading --line-number --color never --glob '*.swift' -e "$swift_hard_ban" "$dir" 2>/dev/null)" || status=$?
-  if [ "$status" -eq 0 ]; then
-    echo "hygiene: FAIL forbidden Swift WebKit/Network/Keychain API in $dir:" >&2
-    printf '%s\n' "$hits" | sed 's/^/  /' >&2
-    fails=$((fails + 1))
-  elif [ "$status" -ne 1 ]; then
-    echo "hygiene: rg failed (exit $status) on Swift hard guard" >&2
-    exit 2
-  fi
-  status=0
-  hits="$(rg --no-config --no-heading --line-number --color never --glob '*.swift' \
-    --glob '!**/ReleaseUpdater.swift' -e '\bURLSession\b' "$dir" 2>/dev/null)" || status=$?
-  if [ "$status" -eq 0 ]; then
-    echo "hygiene: FAIL URLSession outside audited ReleaseUpdater.swift in $dir:" >&2
-    printf '%s\n' "$hits" | sed 's/^/  /' >&2
-    fails=$((fails + 1))
-  elif [ "$status" -ne 1 ]; then
-    echo "hygiene: rg failed (exit $status) on Swift URLSession guard" >&2
-    exit 2
-  fi
+  scan "Swift hard guard" \
+    "hygiene: FAIL forbidden Swift WebKit/Network/Keychain API in $dir:" \
+    -- --glob '*.swift' -e "$swift_hard_ban" "$dir"
+  scan "Swift URLSession guard" \
+    "hygiene: FAIL URLSession outside audited ReleaseUpdater.swift in $dir:" \
+    -- --glob '*.swift' --glob '!**/ReleaseUpdater.swift' -e '\bURLSession\b' "$dir"
 done
 updater_file="native/FatfishApp/Sources/FatfishAppKit/ReleaseUpdater.swift"
 if [ -f "$updater_file" ]; then
-  status=0
-  hits="$(rg --no-config --no-heading --line-number --color never \
-    -e '(\bFatfishClient\b|\bFatfishTransport\b|agents\.key|http://)' "$updater_file" 2>/dev/null)" || status=$?
-  if [ "$status" -eq 0 ]; then
-    echo "hygiene: FAIL ReleaseUpdater.swift must stay isolated from journal/key state and plain HTTP:" >&2
-    printf '%s\n' "$hits" | sed 's/^/  /' >&2
-    fails=$((fails + 1))
-  elif [ "$status" -ne 1 ]; then
-    echo "hygiene: rg failed (exit $status) on ReleaseUpdater isolation guard" >&2
-    exit 2
-  fi
+  scan "ReleaseUpdater isolation guard" \
+    "hygiene: FAIL ReleaseUpdater.swift must stay isolated from journal/key state and plain HTTP:" \
+    -- -e '(\bFatfishClient\b|\bFatfishTransport\b|agents\.key|http://)' "$updater_file"
 fi
 
 # 5. Rust JSON serialization must propagate errors, never silently turn into null.
 if [ -d src ]; then
-  status=0
-  hits="$(rg --no-config --no-heading --line-number --color never --glob '*.rs' \
-    -e 'to_value\([^)]*\)\.unwrap_or\((serde_json::)?Value::Null\)' src 2>/dev/null)" || status=$?
-  if [ "$status" -eq 0 ]; then
-    echo "hygiene: FAIL serde_json::to_value(...).unwrap_or(Value::Null) swallows serialization errors:" >&2
-    printf '%s\n' "$hits" | sed 's/^/  /' >&2
-    fails=$((fails + 1))
-  elif [ "$status" -ne 1 ]; then
-    echo "hygiene: rg failed (exit $status) on Rust serialization guard" >&2
-    exit 2
-  fi
+  scan "Rust serialization guard" \
+    "hygiene: FAIL serde_json::to_value(...).unwrap_or(Value::Null) swallows serialization errors:" \
+    -- --glob '*.rs' \
+    -e 'to_value\([^)]*\)\.unwrap_or\((serde_json::)?Value::Null\)' src
 fi
 
 # 6. Headless Swift AppKit tests: NSMenu.performActionForItem silently no-ops

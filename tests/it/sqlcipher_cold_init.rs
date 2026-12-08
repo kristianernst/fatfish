@@ -5,7 +5,7 @@
 //! and run the linked self-check first thing. A child that passes prints `SENTINEL`
 //! on stdout, and the parent counts a trial as passed only with that line, so a child
 //! that ran no test (for example, `TEST` drifted from the fn name) fails. Without the
-//! once-guard in `connection::linked_ready`, cold trials raced with
+//! `OnceLock` guard in `Connection::connect`, cold trials raced with
 //! `selfcheck_key_status_1`.
 //! The default `DEFAULT_TRIALS` (500) is the gate; `FATFISH_COLD_INIT_TRIALS` overrides
 //! it with a positive integer.
@@ -79,9 +79,14 @@ fn concurrent_first_self_check_in_a_cold_process() {
     let trials = trials();
     let marker = child_marker(std::process::id());
     let exe = std::env::current_exe().unwrap();
+    // Spawn children from a private directory: macOS CoreFoundation scans the executable's
+    // directory on first bundle init, which stalls if target/debug/deps holds 10k+ entries.
+    let cold = crate::common::TempHome::new("cold-init");
+    let child_exe = cold.root().join("it");
+    std::fs::copy(&exe, &child_exe).unwrap();
     let mut failed = Vec::new();
     for index in 0..trials {
-        let output = Command::new(&exe)
+        let output = Command::new(&child_exe)
             .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
             .env(CHILD, &marker)
             .output()
