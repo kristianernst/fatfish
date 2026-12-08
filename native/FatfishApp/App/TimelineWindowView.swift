@@ -46,10 +46,7 @@ struct TimelineWindowView: View {
         let showsOnboard = !showsSetup && model.isShowingOnboard && model.onboard.isOpen
         return ZStack {
             if showsSetup {
-                // The window is clear for vibrancy, so setup stands on the same ground the timeline does.
-                FirstRunSetupView()
-                    .background { WindowBackdrop(surface: .canvas).ignoresSafeArea() }
-                    .transition(.opacity)
+                FirstRunSetupView().transition(.opacity)
             } else if showsOnboard {
                 OnboardView().transition(.opacity)
             } else {
