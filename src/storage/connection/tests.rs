@@ -505,3 +505,209 @@ fn linked_pinned_reports_the_self_check_code() {
     assert_eq!(info.self_check_error, None);
     assert_eq!(VerifiedCipher::verdict(&info), Ok(()));
 }
+
+#[test]
+fn prepared_statement_cache_reuses_handles_and_clears_bindings() {
+    let cipher = VerifiedCipher::test_fixture().unwrap();
+    let fixture = Fixture::new();
+    let key = random_key().unwrap();
+    let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
+    db.execute("CREATE TABLE items(k INTEGER PRIMARY KEY, v TEXT)", &[])
+        .unwrap();
+    let (_, hits0, misses0, _, _) = db.stmt_cache_stats();
+
+    let insert = "INSERT INTO items(k, v) VALUES(?1, ?2)";
+    let select = "SELECT v FROM items WHERE k=?1";
+    for i in 0..10i64 {
+        let label = format!("row-{i}");
+        db.execute(insert, &[Param::Integer(i), Param::Text(&label)])
+            .unwrap();
+    }
+    db.execute(insert, &[Param::Integer(10), Param::Null])
+        .unwrap();
+
+    for i in 0..10i64 {
+        assert_eq!(
+            db.scalar(select, &[Param::Integer(i)]).unwrap(),
+            Cell::Text(format!("row-{i}"))
+        );
+    }
+    assert_eq!(
+        db.scalar(select, &[Param::Integer(10)]).unwrap(),
+        Cell::Null
+    );
+
+    let (len, hits, misses, evictions, _) = db.stmt_cache_stats();
+    assert_eq!(len, 2, "only insert + select should be cached");
+    assert_eq!(misses - misses0, 2, "each distinct SQL prepared once");
+    assert_eq!(
+        hits - hits0,
+        20,
+        "10 repeat inserts + 10 repeat selects must hit cache"
+    );
+    assert_eq!(evictions, 0);
+}
+
+#[test]
+fn prepared_statement_cache_evicts_lru_without_leaking_handles() {
+    let cipher = VerifiedCipher::test_fixture().unwrap();
+    let fixture = Fixture::new();
+    let key = random_key().unwrap();
+    let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
+    db.clear_statement_cache();
+
+    // Fill cache to exact capacity: queries 0..STMT_CACHE_CAP.
+    for i in 0..STMT_CACHE_CAP {
+        let sql = format!("SELECT {i} + ?1");
+        assert_eq!(
+            db.scalar(&sql, &[Param::Integer(1)]).unwrap(),
+            Cell::Integer(i as i64 + 1)
+        );
+    }
+    let (len, _, _, evictions0, finalized0) = db.stmt_cache_stats();
+    assert_eq!(len, STMT_CACHE_CAP);
+    assert_eq!(evictions0, 0);
+
+    // Touch query 0 so it moves to MRU; query 1 becomes LRU.
+    assert_eq!(
+        db.scalar("SELECT 0 + ?1", &[Param::Integer(5)]).unwrap(),
+        Cell::Integer(5)
+    );
+    let (_, hits_before, misses_before, _, _) = db.stmt_cache_stats();
+
+    // Insert 10 more distinct queries to force 10 LRU evictions (evicting 1..=10, keeping 0).
+    for i in STMT_CACHE_CAP..(STMT_CACHE_CAP + 10) {
+        let sql = format!("SELECT {i} + ?1");
+        assert_eq!(
+            db.scalar(&sql, &[Param::Integer(0)]).unwrap(),
+            Cell::Integer(i as i64)
+        );
+    }
+    let (len, _, _, evictions, finalized) = db.stmt_cache_stats();
+    assert_eq!(len, STMT_CACHE_CAP);
+    assert_eq!(evictions, 10);
+    assert_eq!(finalized - finalized0, 10);
+
+    // Query 0 must still be a cache hit (MRU touch saved it from eviction).
+    let (_, hits_mid, misses_mid, _, _) = db.stmt_cache_stats();
+    assert_eq!(
+        db.scalar("SELECT 0 + ?1", &[Param::Integer(2)]).unwrap(),
+        Cell::Integer(2)
+    );
+    let (_, hits_after_0, misses_after_0, _, _) = db.stmt_cache_stats();
+    assert_eq!(hits_after_0, hits_mid + 1);
+    assert_eq!(misses_after_0, misses_mid);
+
+    // Query 1 was evicted, so calling it again must miss and re-prepare.
+    assert_eq!(
+        db.scalar("SELECT 1 + ?1", &[Param::Integer(2)]).unwrap(),
+        Cell::Integer(3)
+    );
+    let (_, _, misses_after_1, evictions_after_1, _) = db.stmt_cache_stats();
+    assert_eq!(misses_after_1, misses_after_0 + 1);
+    assert_eq!(evictions_after_1, 11);
+    assert!(hits_mid >= hits_before && misses_mid >= misses_before);
+
+    // Drop verifies via `sqlite3_next_stmt` that every cached statement is finalized before close.
+    drop(db);
+}
+
+#[test]
+fn prepared_statement_cache_finalizes_cleanly_on_error_panic_and_drop() {
+    let cipher = VerifiedCipher::test_fixture().unwrap();
+    let fixture = Fixture::new();
+    let key = random_key().unwrap();
+    let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
+    db.execute("CREATE TABLE uniq(k INTEGER PRIMARY KEY)", &[])
+        .unwrap();
+    db.clear_statement_cache();
+
+    let insert = "INSERT INTO uniq(k) VALUES(?1)";
+    db.execute(insert, &[Param::Integer(1)]).unwrap();
+    let (len_ok, _, _, _, finalized_before_err) = db.stmt_cache_stats();
+    assert_eq!(len_ok, 1);
+
+    // Step error (UNIQUE constraint) on a cached handle: reset + clear_bindings + finalize.
+    assert!(db.execute(insert, &[Param::Integer(1)]).is_err());
+    let (len_after_err, _, _, _, finalized_after_err) = db.stmt_cache_stats();
+    assert_eq!(len_after_err, 0);
+    assert_eq!(finalized_after_err, finalized_before_err + 1);
+
+    // Re-populate cache, then trigger parameter_count and parameter_limit errors.
+    db.execute(insert, &[Param::Integer(2)]).unwrap();
+    assert_eq!(db.execute(insert, &[]), Err("parameter_count".into()));
+    assert_eq!(db.stmt_cache_stats().0, 0);
+
+    db.execute(insert, &[Param::Integer(3)]).unwrap();
+    let oversized = "x".repeat(MAX_TEXT_BYTES + 1);
+    assert_eq!(
+        db.execute(insert, &[Param::Text(&oversized)]),
+        Err("parameter_limit".into())
+    );
+    assert_eq!(db.stmt_cache_stats().0, 0);
+
+    // Row-limit error during step must not leave an unfinalized statement behind.
+    assert_eq!(
+        db.query(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1001) SELECT x FROM n",
+            &[],
+        ),
+        Err("row_limit".into())
+    );
+    assert_eq!(db.stmt_cache_stats().0, 0);
+
+    // Panic unwind while holding a borrowed cached Statement must reset/clear/finalize cleanly.
+    db.execute(insert, &[Param::Integer(4)]).unwrap();
+    assert_eq!(db.stmt_cache_stats().0, 1);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _stmt = db.prepare(insert, &[Param::Integer(5)]).unwrap();
+        panic!("synthetic unwind with active statement");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(db.stmt_cache_stats().0, 0);
+
+    // Subsequent queries still work cleanly, clear finalizes every SQLite stmt, and
+    // Connection::drop asserts prepared == finalized.
+    db.execute(insert, &[Param::Integer(5)]).unwrap();
+    assert_eq!(
+        db.scalar("SELECT count(*) FROM uniq", &[]).unwrap(),
+        Cell::Integer(5)
+    );
+    assert!(db.has_live_sqlite_stmt());
+    db.clear_statement_cache();
+    assert!(
+        !db.has_live_sqlite_stmt(),
+        "every cached sqlite3_stmt must be finalized on clear"
+    );
+    drop(db);
+}
+
+#[test]
+fn cached_pragma_data_version_observes_external_writes() {
+    let cipher = VerifiedCipher::test_fixture().unwrap();
+    let fixture = Fixture::new();
+    let key = random_key().unwrap();
+    let writer = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
+    writer.execute("CREATE TABLE log(v TEXT)", &[]).unwrap();
+    writer
+        .execute("INSERT INTO log VALUES('first')", &[])
+        .unwrap();
+
+    let reader = cipher.open(&fixture.path(), key.as_slice(), true).unwrap();
+    let dv1 = reader.scalar("PRAGMA data_version", &[]).unwrap();
+    let dv2 = reader.scalar("PRAGMA data_version", &[]).unwrap();
+    assert_eq!(dv1, dv2);
+
+    writer
+        .execute("INSERT INTO log VALUES('second')", &[])
+        .unwrap();
+    let dv3 = reader.scalar("PRAGMA data_version", &[]).unwrap();
+    assert_ne!(
+        dv3, dv2,
+        "cached PRAGMA data_version must observe external write"
+    );
+    assert_eq!(
+        reader.scalar("SELECT count(*) FROM log", &[]).unwrap(),
+        Cell::Integer(2)
+    );
+}
