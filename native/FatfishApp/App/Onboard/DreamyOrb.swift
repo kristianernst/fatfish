@@ -140,11 +140,41 @@ struct DreamyEdgeHue: View {
     private func field(_ time: Double) -> some View {
         let palette = OrbPalette.dreamyBlue
         let r = Float(EdgeGlow.cornerRadius)
+        let reach = CGFloat(EdgeGlow.reach)
         return GeometryReader { proxy in
-            Rectangle().fill(.white).colorEffect(
-                ShaderLibrary.dreamyEdgeHue(
-                    .float2(proxy.size), .float4(r, r, r, r), .float(time), .floatArray(EdgeGlow.profile), .float(EdgeGlow.resolution),
-                    .color(palette.core.color), .color(palette.glow.color)))
+            let size = proxy.size
+            let topH = min(reach, size.height)
+            let bottomH = min(reach, max(0, size.height - topH))
+            let midH = max(0, size.height - topH - bottomH)
+            let leftW = min(reach, size.width)
+            let rightW = min(reach, max(0, size.width - leftW))
+            VStack(spacing: 0) {
+                strip(fullSize: size, origin: .zero, radii: r, time: time, palette: palette)
+                    .frame(width: size.width, height: topH)
+                if midH > 0 {
+                    HStack(spacing: 0) {
+                        strip(fullSize: size, origin: CGPoint(x: 0, y: topH), radii: r, time: time, palette: palette)
+                            .frame(width: leftW, height: midH)
+                        Spacer(minLength: 0)
+                        if rightW > 0 {
+                            strip(fullSize: size, origin: CGPoint(x: size.width - rightW, y: topH), radii: r, time: time, palette: palette)
+                                .frame(width: rightW, height: midH)
+                        }
+                    }
+                    .frame(width: size.width, height: midH)
+                }
+                if bottomH > 0 {
+                    strip(fullSize: size, origin: CGPoint(x: 0, y: size.height - bottomH), radii: r, time: time, palette: palette)
+                        .frame(width: size.width, height: bottomH)
+                }
+            }
         }
+    }
+
+    private func strip(fullSize: CGSize, origin: CGPoint, radii r: Float, time: Double, palette: OrbPalette) -> some View {
+        Rectangle().fill(.white).colorEffect(
+            ShaderLibrary.dreamyEdgeHue(
+                .float2(fullSize), .float4(r, r, r, r), .float(time), .floatArray(EdgeGlow.profile), .float(EdgeGlow.resolution),
+                .color(palette.core.color), .color(palette.glow.color), .float2(origin)))
     }
 }
