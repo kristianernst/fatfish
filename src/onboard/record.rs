@@ -268,6 +268,25 @@ impl<'a> PipeRecorder<'a> {
         self.rolling_utterance_start_ms = self.rolling_words.front().map_or(0, |w| w.start_ms);
     }
 
+    fn rolling_tail_has_secret(&self) -> bool {
+        let len = self.rolling_words.len();
+        if len < 2 {
+            return false;
+        }
+        let max_k = len.min(6);
+        let mut buf = Zeroizing::new(String::new());
+        for k in 2..=max_k {
+            buf.zeroize();
+            for rw in self.rolling_words.range((len - k)..) {
+                buf.push_str(rw.word.trim());
+            }
+            if contains_secret_anywhere(&[&buf]) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn purge_retry_batch(&mut self, t0_ms: i64, t1_ms: i64) {
         self.retry_batch.retain(|item| {
             let (s, e) = item.span_ms();
@@ -810,13 +829,15 @@ impl<'a> PipeRecorder<'a> {
         }
         self.rolling_utterance_end_ms = msg.end_ms;
 
-        // Screen individual word, bounded space-joined sliding window, and whitespace-collapsed
-        // window so secrets tokenized across adjacent ASR words are caught in O(1) time per word.
-        if contains_secret_anywhere(&[
+        // Screen individual word, bounded space-joined sliding window, whitespace-collapsed
+        // window, and word-bounded tail joins (last 2..=6 words) so secrets tokenized across
+        // adjacent ASR words are caught even after word-boundary checks in O(1) time per word.
+        let secret_hit = contains_secret_anywhere(&[
             &msg.word,
             &self.rolling_utterance_text,
             &self.rolling_utterance_compact,
-        ]) {
+        ]) || self.rolling_tail_has_secret();
+        if secret_hit {
             self.stats.secret_drops += 1;
             let win = msg
                 .end_ms
