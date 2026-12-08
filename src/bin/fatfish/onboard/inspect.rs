@@ -9,7 +9,7 @@ use std::time::Duration;
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Paths, Reader, Reads};
 use fatfish::onboard::compact::{MAX_BRIEF_BYTES, show_committed_session};
-use fatfish::onboard::hot::{HotStore, export_view_png};
+use fatfish::onboard::hot::{HotStore, VIEW_TTL_SECS, export_view_png, sweep_stale_views};
 use fatfish::onboard::segment::{group_utterances, segment_and_align};
 use fatfish::onboard::{contains_secret_anywhere, now_wall_ms};
 use serde_json::json;
@@ -38,10 +38,21 @@ pub(super) fn show(
         .or_else(|| args.positionals.first().map(String::as_str))
         .ok_or_else(|| CmdFail::usage("Usage: fatfish onboard show <slug> [--with-images]"))?;
     let reader = Reader::open(paths, clock, wait).map_err(CmdFail::from_engine)?;
-    let view = show_committed_session(reader.journal(), root, slug, args.has("--with-images"))
+    let with_images = args.has("--with-images");
+    let view = show_committed_session(reader.journal(), root, slug, with_images)
         .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let _ = sweep_stale_views(root, VIEW_TTL_SECS);
     if args.json {
-        emit_json(&json!({ "v": 1, "ok": true, "session": view }))?;
+        if with_images {
+            emit_json(&json!({
+                "v": 1,
+                "ok": true,
+                "view_ttl_secs": VIEW_TTL_SECS,
+                "session": view,
+            }))?;
+        } else {
+            emit_json(&json!({ "v": 1, "ok": true, "session": view }))?;
+        }
     } else {
         say(&format!(
             "Session {} ({}) [{}]",
@@ -57,11 +68,12 @@ pub(super) fn show(
         }
         if !view.exported_images.is_empty() {
             say("")?;
+            let ttl_mins = VIEW_TTL_SECS / 60;
             for img in &view.exported_images {
                 match &img.path {
                     Some(p) => say(&format!(
-                        "  f-{:04} ({}x{}, {}) {}",
-                        img.seq, img.width, img.height, img.relation, p
+                        "  f-{:04} ({}x{}, {}) {} (expires in {}m)",
+                        img.seq, img.width, img.height, img.relation, p, ttl_mins
                     ))?,
                     None => say(&format!(
                         "  f-{:04} ({}x{}, {}) {}",
@@ -209,7 +221,7 @@ pub(super) fn scene(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
         .map_err(|e| CmdFail::blocked("internal", e))?
         .is_empty()
     {
-        let _ = segment_and_align(&store);
+        segment_and_align(&store).map_err(|e| CmdFail::blocked("internal", e))?;
     }
     let scene = store
         .scene_by_id(n)

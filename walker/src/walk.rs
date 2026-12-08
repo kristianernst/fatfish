@@ -27,6 +27,7 @@ const MAX_NODES: usize = 20_000;
 const BATCH: usize = 32;
 const DISCOVER_BATCH: usize = 8;
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5);
+const READ_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_CHARS: i32 = 1_000_000;
 const NULL_PATH: &str = "/org/a11y/atspi/null";
 
@@ -98,14 +99,20 @@ async fn registry(session_addr: &str) -> Result<(Connection, Vec<ObjectRefOwned>
 }
 
 pub async fn tree(session_addr: &str, focus: &Focus) -> Result<Tree, String> {
-    let (a11y, apps) = registry(session_addr).await?;
     let deadline = Instant::now() + DISCOVERY_DEADLINE;
+    let Some(reg) = with_deadline(deadline, registry(session_addr)).await else {
+        return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+    };
+    let (a11y, apps) = reg?;
     let Some(found) = with_deadline(deadline, discover_tree(&a11y, &apps, focus, deadline)).await
     else {
         return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
     };
     match found? {
-        Some((dest, path, frame)) => Ok(read_app(&a11y, dest, path, &frame, focus).await),
+        Some((dest, path, frame)) => {
+            let read_deadline = Instant::now() + READ_DEADLINE;
+            Ok(read_app(&a11y, dest, path, &frame, focus, read_deadline).await)
+        }
         None => Ok(title_only(focus)),
     }
 }
@@ -169,8 +176,11 @@ async fn discover_tree<'a>(
 /// Wayland has no focus API, so the one frame on the a11y bus whose state
 /// is active is the window in front. None or several: nothing is read.
 pub async fn active(session_addr: &str) -> Result<(Focus, Tree), String> {
-    let (a11y, apps) = registry(session_addr).await?;
     let deadline = Instant::now() + DISCOVERY_DEADLINE;
+    let Some(reg) = with_deadline(deadline, registry(session_addr)).await else {
+        return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+    };
+    let (a11y, apps) = reg?;
     let candidates: Vec<(&str, &str)> = apps
         .iter()
         .filter_map(|app| {
@@ -186,20 +196,26 @@ pub async fn active(session_addr: &str) -> Result<(Focus, Tree), String> {
     let Some((dest, path, frame)) = found? else {
         return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
     };
-    let dbus = dbus_proxy(&a11y).await;
-    let app = match proxy(&a11y, dest, path).await {
-        Ok(node) => node.name().await.unwrap_or_default(),
-        Err(_) => String::new(),
-    };
+    let read_deadline = Instant::now() + READ_DEADLINE;
+    let dbus = with_deadline(read_deadline, dbus_proxy(&a11y))
+        .await
+        .flatten();
+    let app = with_deadline(read_deadline, app_name(&a11y, dest, path))
+        .await
+        .unwrap_or_default();
+    let pid = with_deadline(read_deadline, process_id(dbus.as_ref(), dest))
+        .await
+        .flatten()
+        .unwrap_or(0);
     let focus = Focus {
-        pid: process_id(dbus.as_ref(), dest).await.unwrap_or(0),
+        pid,
         title: frame.name.clone(),
         instance: String::new(),
         class: app.clone(),
         gtk_id: app,
         kde: String::new(),
     };
-    let tree = read_app(&a11y, dest, path, &frame, &focus).await;
+    let tree = read_app(&a11y, dest, path, &frame, &focus, read_deadline).await;
     Ok((focus, tree))
 }
 
@@ -459,24 +475,31 @@ async fn with_deadline<T>(deadline: Instant, fut: impl Future<Output = T>) -> Op
     .await
 }
 
+async fn app_name(conn: &Connection, dest: &str, path: &str) -> String {
+    match proxy(conn, dest, path).await {
+        Ok(node) => node.name().await.unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
 async fn read_app(
     conn: &Connection,
     dest: &str,
     app_path: &str,
     frame: &Frame,
     focus: &Focus,
+    deadline: Instant,
 ) -> Tree {
-    let app = match proxy(conn, dest, app_path).await {
-        Ok(node) => node.name().await.unwrap_or_default(),
-        Err(_) => String::new(),
-    };
+    let app = with_deadline(deadline, app_name(conn, dest, app_path))
+        .await
+        .unwrap_or_default();
     let root = Job {
         dest: dest.to_string(),
         path: frame.path.clone(),
         depth: 0,
         in_nav: false,
     };
-    let Some(mut nodes) = walk(conn, root).await else {
+    let Some(mut nodes) = walk(conn, root, deadline).await else {
         return title_only(focus);
     };
     if nodes.is_empty() {
@@ -499,33 +522,40 @@ struct Slot {
     parent: Option<(usize, usize)>,
 }
 
-/// Depth-first walk that reads up to `BATCH` queued nodes at once, then
+async fn walk_batch(conn: &Connection, batch: &[Slot]) -> Vec<Option<Read>> {
+    let ex = LocalExecutor::new();
+    let tasks: Vec<_> = batch
+        .iter()
+        .map(|slot| ex.spawn(read_node(conn, &slot.job)))
+        .collect();
+    ex.run(async {
+        let mut out = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            out.push(task.await);
+        }
+        out
+    })
+    .await
+}
+
+/// Depth-first walk that reads up to `BATCH` queued nodes at once under `deadline`, then
 /// rebuilds document order from the parent links. `None` when a terminal
 /// role was met: the window is title-only.
-async fn walk(conn: &Connection, root: Job) -> Option<Vec<Node>> {
+async fn walk(conn: &Connection, root: Job, deadline: Instant) -> Option<Vec<Node>> {
     let mut read: Vec<(Option<Node>, Vec<Option<usize>>)> = Vec::new();
     let mut stack = vec![Slot {
         job: root,
         parent: None,
     }];
     while !stack.is_empty() && read.len() < MAX_NODES {
+        if Instant::now() >= deadline {
+            break;
+        }
         let take = stack.len().min(BATCH).min(MAX_NODES - read.len());
         // The stack's top, the next nodes in document order, is its end.
         let batch = stack.split_off(stack.len() - take);
-        let results = {
-            let ex = LocalExecutor::new();
-            let tasks: Vec<_> = batch
-                .iter()
-                .map(|slot| ex.spawn(read_node(conn, &slot.job)))
-                .collect();
-            ex.run(async {
-                let mut out = Vec::with_capacity(tasks.len());
-                for task in tasks {
-                    out.push(task.await);
-                }
-                out
-            })
-            .await
+        let Some(results) = with_deadline(deadline, walk_batch(conn, &batch)).await else {
+            break;
         };
         for (slot, result) in batch.into_iter().zip(results) {
             let (node, children) = match result {
@@ -769,5 +799,12 @@ mod tests {
         assert_eq!(out, None);
         assert!(start.elapsed() >= Duration::from_millis(45));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn with_deadline_returns_none_when_already_elapsed() {
+        let past = Instant::now();
+        let out: Option<u32> = zbus::block_on(with_deadline(past, std::future::pending()));
+        assert_eq!(out, None);
     }
 }

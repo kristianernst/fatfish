@@ -258,8 +258,9 @@ pub(super) fn record(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
     let holdback_ms = match args.one("--holdback-ms") {
         Some(v) => v
             .parse::<i64>()
-            .map_err(|_| CmdFail::usage("--holdback-ms must be an integer >= 0"))?
-            .max(0),
+            .ok()
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| CmdFail::usage("--holdback-ms must be an integer >= 0"))?,
         None => DEFAULT_HOLDBACK_MS,
     };
     let store = HotStore::find_by_slug(root, key, slug, false)

@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     CLICK_CROP_EDGE, contains_secret_anywhere, crop_rgba_centered, encode_stripped_png,
@@ -22,6 +22,13 @@ const CLOCK_TILE: usize = 7;
 pub struct FrameSignature {
     pub tiled_dhash: [u64; DHASH_TILES],
     pub luma_means: [u8; LUMA_CELLS],
+}
+
+impl Zeroize for FrameSignature {
+    fn zeroize(&mut self) {
+        self.tiled_dhash.zeroize();
+        self.luma_means.zeroize();
+    }
 }
 
 impl FrameSignature {
@@ -231,8 +238,22 @@ pub const BLINK_MAX_CHANGED_TILES: usize = 2;
 pub struct VisualDetector {
     prev2: Option<(i64, FrameSignature)>,
     prev1: Option<(i64, FrameSignature)>,
-    last_kept: Option<FrameSignature>,
+    last_kept: Option<(i64, FrameSignature)>,
     mask_clock_tile: bool,
+}
+
+impl Drop for VisualDetector {
+    fn drop(&mut self) {
+        if let Some((_, ref mut s)) = self.prev2 {
+            s.zeroize();
+        }
+        if let Some((_, ref mut s)) = self.prev1 {
+            s.zeroize();
+        }
+        if let Some((_, ref mut s)) = self.last_kept {
+            s.zeroize();
+        }
+    }
 }
 
 impl Default for VisualDetector {
@@ -248,6 +269,31 @@ impl VisualDetector {
             prev1: None,
             last_kept: None,
             mask_clock_tile,
+        }
+    }
+
+    /// Purges and zeroizes any cached frame signatures falling inside `[t0_ms, t1_ms]`.
+    pub fn purge_range(&mut self, t0_ms: i64, t1_ms: i64) {
+        if let Some((ts, ref mut sig)) = self.prev2
+            && ts >= t0_ms
+            && ts <= t1_ms
+        {
+            sig.zeroize();
+            self.prev2 = None;
+        }
+        if let Some((ts, ref mut sig)) = self.prev1
+            && ts >= t0_ms
+            && ts <= t1_ms
+        {
+            sig.zeroize();
+            self.prev1 = None;
+        }
+        if let Some((ts, ref mut sig)) = self.last_kept
+            && ts >= t0_ms
+            && ts <= t1_ms
+        {
+            sig.zeroize();
+            self.last_kept = None;
         }
     }
 
@@ -281,8 +327,8 @@ impl VisualDetector {
             let rect = self
                 .last_kept
                 .as_ref()
-                .and_then(|ref_sig| self.changed_tile_rect(ref_sig, &curr, width, height));
-            self.last_kept = Some(curr.clone());
+                .and_then(|(_, ref_sig)| self.changed_tile_rect(ref_sig, &curr, width, height));
+            self.last_kept = Some((ts_ms, curr.clone()));
             DetectDecision::Keep {
                 reason: if force_keep { "forced" } else { "initial" },
                 dirty_rect: rect,
@@ -290,10 +336,10 @@ impl VisualDetector {
         } else if is_blink {
             DetectDecision::DropBlinkOscillation
         } else {
-            let ref_sig = self.last_kept.as_ref().expect("last_kept checked");
+            let (_, ref_sig) = self.last_kept.as_ref().expect("last_kept checked");
             let (keep_reason, rect) = self.compare(ref_sig, &curr, width, height, ax_delta);
             if let Some(reason) = keep_reason {
-                self.last_kept = Some(curr.clone());
+                self.last_kept = Some((ts_ms, curr.clone()));
                 DetectDecision::Keep {
                     reason,
                     dirty_rect: rect,
@@ -448,6 +494,16 @@ pub struct RingFrame {
     pub sig: FrameSignature,
 }
 
+impl Drop for RingFrame {
+    fn drop(&mut self) {
+        self.app.zeroize();
+        self.bundle.zeroize();
+        self.window_title.zeroize();
+        self.url.zeroize();
+        self.sig.zeroize();
+    }
+}
+
 /// 2-slot `Zeroizing` pre-click ring buffer + clamped `512x512` click crop extractor.
 #[derive(Default)]
 pub struct PreClickRing {
@@ -530,6 +586,16 @@ pub(crate) struct PngRingFrame {
     pub sig: FrameSignature,
 }
 
+impl Drop for PngRingFrame {
+    fn drop(&mut self) {
+        self.app.zeroize();
+        self.bundle.zeroize();
+        self.window_title.zeroize();
+        self.url.zeroize();
+        self.sig.zeroize();
+    }
+}
+
 /// 2-slot `Zeroizing` pre-click ring holding compressed PNG bytes (decoded only on click).
 #[derive(Default)]
 pub(crate) struct PngPreClickRing {
@@ -586,6 +652,18 @@ pub struct PendingFrame {
     pub user_pinned: bool,
 }
 
+impl Drop for PendingFrame {
+    fn drop(&mut self) {
+        self.trigger.zeroize();
+        self.app.zeroize();
+        self.bundle.zeroize();
+        self.window_title.zeroize();
+        self.url.zeroize();
+        self.dirty_rect_json.zeroize();
+        self.signature.zeroize();
+    }
+}
+
 /// Candidate interaction event held in the 2.5 s RAM holdback.
 pub struct PendingEvent {
     pub ts_ms: i64,
@@ -597,6 +675,16 @@ pub struct PendingEvent {
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub detail_json: Zeroizing<String>,
+}
+
+impl Drop for PendingEvent {
+    fn drop(&mut self) {
+        self.kind.zeroize();
+        self.app.zeroize();
+        self.bundle.zeroize();
+        self.window_title.zeroize();
+        self.url.zeroize();
+    }
 }
 
 /// Candidate transcript word held in the 2.5 s RAM holdback.

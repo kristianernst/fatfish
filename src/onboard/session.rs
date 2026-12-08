@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{ensure_private_dir, now_wall_ms, read_private_file_nofollow, verify_private_dir};
+use super::{
+    ensure_private_dir, now_wall_ms, read_private_file_nofollow, verify_private_dir,
+    verify_private_file,
+};
 use crate::storage::host::{fill_random, random_uuid};
 
 pub const DEFAULT_SESSION_DURATION_SECS: u64 = 30 * 60;
@@ -22,11 +25,65 @@ pub struct BoundedSessionState {
     pub active: bool,
     pub paused: bool,
     pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_mono_ms: Option<i64>,
     pub expires_at_ms: i64,
     pub duration_secs: u64,
     pub allow_apps: Vec<String>,
     pub stopped_at_ms: Option<i64>,
     pub auto_paused_reason: Option<String>,
+}
+
+/// System monotonic clock in milliseconds since an arbitrary fixed boot epoch (never jumps
+/// backward on NTP or manual wall-clock changes).
+pub fn now_mono_ms() -> Option<i64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid aligned pointer to `libc::timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return None;
+    }
+    let sec_ms = ts.tv_sec.checked_mul(1_000)?;
+    let nsec_ms = ts.tv_nsec / 1_000_000;
+    sec_ms.checked_add(nsec_ms)
+}
+
+/// Computes remaining active time in milliseconds, enforcing both wall-clock expiry and the
+/// monotonic hard 2h cap so backward wall-clock jumps can never extend a session.
+pub fn session_remaining_ms(
+    state: &BoundedSessionState,
+    now_wall: i64,
+    now_mono: Option<i64>,
+) -> i64 {
+    if !state.active {
+        return 0;
+    }
+    let cap_secs = state.duration_secs.min(MAX_SESSION_DURATION_SECS);
+    let cap_ms = (cap_secs as i64).saturating_mul(1_000);
+    if cap_ms <= 0 {
+        return 0;
+    }
+    let wall_deadline = state
+        .expires_at_ms
+        .min(state.started_at_ms.saturating_add(cap_ms));
+    let mut rem = wall_deadline.saturating_sub(now_wall);
+    if rem <= 0 {
+        return 0;
+    }
+    rem = rem.min(cap_ms);
+    if let (Some(start_mono), Some(cur_mono)) = (state.started_mono_ms, now_mono) {
+        if cur_mono < start_mono {
+            // Monotonic counter reset (machine reboot): session is expired.
+            return 0;
+        }
+        let mono_elapsed = cur_mono.saturating_sub(start_mono);
+        let mono_rem = cap_ms.saturating_sub(mono_elapsed);
+        rem = rem.min(mono_rem);
+    }
+    rem.max(0)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,10 +208,13 @@ pub fn start_session(
     now_ms: Option<i64>,
 ) -> Result<BoundedSessionState, String> {
     let duration_secs = validate_duration_secs(duration_secs)?;
-    let now = now_ms.unwrap_or_else(now_wall_ms);
+    let (now, mono) = match now_ms {
+        Some(t) => (t, None),
+        None => (now_wall_ms(), now_mono_ms()),
+    };
     if let Some(existing) = load_state(onboard_root)?
         && existing.active
-        && now < existing.expires_at_ms
+        && session_remaining_ms(&existing, now, mono) > 0
     {
         return Err("session_already_active".into());
     }
@@ -170,6 +230,7 @@ pub fn start_session(
         active: true,
         paused: false,
         started_at_ms: now,
+        started_mono_ms: mono,
         expires_at_ms: now.saturating_add((duration_secs as i64) * 1000),
         duration_secs,
         allow_apps: cleaned_apps,
@@ -180,13 +241,23 @@ pub fn start_session(
     Ok(state)
 }
 
-/// Stops any active bounded session immediately.
+/// Stops any active bounded session immediately, and clears a corrupt `session-state.json`
+/// so recovery never requires manual file deletion.
 pub fn stop_session(
     onboard_root: &Path,
     now_ms: Option<i64>,
 ) -> Result<Option<BoundedSessionState>, String> {
-    let Some(mut state) = load_state(onboard_root)? else {
-        return Ok(None);
+    let mut state = match load_state(onboard_root) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(None),
+        Err(ref e) if e == "session_state_corrupt" => {
+            let path = state_path(onboard_root)?;
+            verify_private_dir(path.parent().ok_or("invalid_path")?)?;
+            verify_private_file(&path)?;
+            fs::remove_file(&path).map_err(|_| "session_state_write_failed")?;
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
     };
     let now = now_ms.unwrap_or_else(now_wall_ms);
     if state.active {
@@ -198,12 +269,13 @@ pub fn stop_session(
     Ok(Some(state))
 }
 
-/// Checks current bounded session status, automatically enforcing the hard expiry timer.
+/// Checks current bounded session status strictly read-only, enforcing the hard 2h cap
+/// monotonically without mutating disk.
 pub fn status_session(
     onboard_root: &Path,
     now_ms: Option<i64>,
 ) -> Result<SessionStatusView, String> {
-    let Some(mut state) = load_state(onboard_root)? else {
+    let Some(state) = load_state(onboard_root)? else {
         return Ok(SessionStatusView {
             active: false,
             paused: false,
@@ -215,39 +287,55 @@ pub fn status_session(
             auto_paused_reason: None,
         });
     };
-    let now = now_ms.unwrap_or_else(now_wall_ms);
-    let mut expired = false;
-    if state.active && now >= state.expires_at_ms {
-        state.active = false;
-        state.paused = false;
-        state.stopped_at_ms = Some(state.expires_at_ms);
-        state.auto_paused_reason = Some("expired".to_owned());
-        save_state(onboard_root, &state)?;
-        expired = true;
-    } else if !state.active && state.auto_paused_reason.as_deref() == Some("expired") {
-        expired = true;
-    }
-    let remaining_secs = if state.active {
-        (state.expires_at_ms.saturating_sub(now) as u64).div_ceil(1000)
+    let (now, mono) = match now_ms {
+        Some(t) => (t, None),
+        None => (now_wall_ms(), now_mono_ms()),
+    };
+    let rem_ms = session_remaining_ms(&state, now, mono);
+    let (active, paused, expired, auto_paused_reason, remaining_secs) = if state.active {
+        if rem_ms == 0 {
+            (false, false, true, Some("expired".to_owned()), 0)
+        } else {
+            let cap_secs = state.duration_secs.min(MAX_SESSION_DURATION_SECS);
+            let rem_secs = (rem_ms as u64).div_ceil(1000).min(cap_secs);
+            (
+                true,
+                state.paused,
+                false,
+                state.auto_paused_reason,
+                rem_secs,
+            )
+        }
     } else {
-        0
+        let was_expired = state.auto_paused_reason.as_deref() == Some("expired");
+        (false, false, was_expired, state.auto_paused_reason, 0)
     };
     Ok(SessionStatusView {
-        active: state.active,
-        paused: false,
+        active,
+        paused,
         expired,
         session_id: Some(state.session_id),
         duration_secs: state.duration_secs,
         remaining_secs,
         allow_apps: state.allow_apps,
-        auto_paused_reason: state.auto_paused_reason,
+        auto_paused_reason,
     })
 }
 
 /// Returns true iff `app` is permitted by the active session's `--allow-apps` list.
 /// When `allow_apps` is empty, all non-denylisted apps are permitted while active & unpaused.
 pub fn app_allowed(state: &BoundedSessionState, app: &str, now_ms: i64) -> bool {
-    if !state.active || state.paused || now_ms >= state.expires_at_ms {
+    app_allowed_with_mono(state, app, now_ms, None)
+}
+
+/// Monotonic-aware variant of [`app_allowed`] enforcing both wall and monotonic deadlines.
+pub fn app_allowed_with_mono(
+    state: &BoundedSessionState,
+    app: &str,
+    now_wall: i64,
+    now_mono: Option<i64>,
+) -> bool {
+    if !state.active || state.paused || session_remaining_ms(state, now_wall, now_mono) == 0 {
         return false;
     }
     if state.allow_apps.is_empty() {
