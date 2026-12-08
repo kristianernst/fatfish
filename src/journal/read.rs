@@ -1,3 +1,6 @@
+#[path = "typo.rs"]
+mod typo;
+
 use super::compact::{self, stored};
 use super::evict::{collect_orphans, unlink_views};
 use super::*;
@@ -91,7 +94,27 @@ impl Journal {
             ],
             limit,
         )?;
-        self.read_records(workspace, &rows, &now)
+        if !rows.is_empty() {
+            return self.read_records(workspace, &rows, &now);
+        }
+        if let Some(expanded) =
+            typo::expand_fts_query(&self.db, workspace.as_str(), query, " AND ")?
+        {
+            let rows = self.ranked(
+                SEARCH_SQL,
+                &[
+                    Param::Text(&expanded),
+                    Param::Text(workspace.as_str()),
+                    Param::Text(&now),
+                    Param::Text(&since),
+                    Param::Text(&feeders),
+                    Param::Integer(limit),
+                ],
+                limit,
+            )?;
+            return self.read_records(workspace, &rows, &now);
+        }
+        Ok(Vec::new())
     }
 
     /// A `ranked_match!` query for `limit` rows: scores matching FTS rows once into a
@@ -256,7 +279,7 @@ impl Journal {
                 let Some(expr) = keyword_query(terms, " OR ")? else {
                     return Ok((Vec::new(), false));
                 };
-                std::mem::take(&mut *self.ranked(
+                let mut rows = std::mem::take(&mut *self.ranked(
                     CONTEXT_SQL,
                     &[
                         Param::Text(&expr),
@@ -266,7 +289,24 @@ impl Journal {
                         Param::Text(&feeders),
                     ],
                     CONTEXT_ROWS + 1,
-                )?)
+                )?);
+                if rows.is_empty()
+                    && let Some(expanded) =
+                        typo::expand_fts_query(&self.db, workspace.as_str(), terms, " OR ")?
+                {
+                    rows = std::mem::take(&mut *self.ranked(
+                        CONTEXT_SQL,
+                        &[
+                            Param::Text(&expanded),
+                            Param::Text(workspace.as_str()),
+                            Param::Text(&now),
+                            Param::Text(&since),
+                            Param::Text(&feeders),
+                        ],
+                        CONTEXT_ROWS + 1,
+                    )?);
+                }
+                rows
             }
             None => self.db.query(
                 RECENT_SQL,

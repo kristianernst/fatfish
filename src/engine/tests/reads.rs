@@ -803,7 +803,9 @@ fn prefix_matches_without_letting_the_query_inject_operators() {
         "{found:?}"
     );
     assert!(found.iter().any(|s| s == "hello sqlite"), "{found:?}");
-    assert!(snippets(&engine, "sqlitt").is_empty());
+    // One-edit typo recovers "sqlite", while a distant miss stays empty.
+    assert!(snippets(&engine, "sqlitt").iter().any(|s| s == "sqlite"));
+    assert!(snippets(&engine, "sqlitexyz").is_empty());
     assert_eq!(snippets(&engine, "hello sqlit"), ["hello sqlite"]);
     let briefed = engine.context("sqlit", &brief(None, 800)).unwrap();
     assert!(
