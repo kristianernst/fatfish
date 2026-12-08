@@ -7,7 +7,7 @@
 //! window captures or high bigram overlap), Leskovec–Krause 2-pass monotone
 //! submodular knapsack greedy packing (`max(unit-gain, gain/cost)` over
 //! facility-location token/bigram coverage) selects diverse, high-relevance
-//! bullets in O(K^2) (< 0.20 ms for K <= 100) without ML.
+//! bullets in O(K^2) without ML.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -89,10 +89,18 @@ pub(super) fn pack(
 ) -> String {
     let limit = budget as isize * 4;
     let active = drop_superseded_notes(items);
+    let lower_terms: Vec<String> = terms.iter().map(|t| t.to_ascii_lowercase()).collect();
     let mut seen = HashSet::new();
     let unique: Vec<_> = active
         .into_iter()
-        .map(|item| (item, window(&collapse(item.text), terms, SNIPPET)))
+        .map(|item| {
+            let snippet = if lower_terms.is_empty() {
+                cut(&collapse_upto(item.text, SNIPPET), SNIPPET)
+            } else {
+                window_lower(&collapse(item.text), &lower_terms, SNIPPET)
+            };
+            (item, snippet)
+        })
         .filter(|(item, snippet)| seen.insert((item.feeder.id(), snippet.clone())))
         .collect();
     let what = what(terms, since);
@@ -182,18 +190,59 @@ fn needs_submodular(unique: &[(&Item<'_>, String)]) -> bool {
     if unique.iter().any(|(item, _)| item.feeder == Feeder::Window) {
         return true;
     }
-    let bigrams: Vec<Vec<u64>> = unique
-        .iter()
-        .map(|(_, snippet)| bigram_hashes(snippet))
-        .collect();
-    for i in 0..bigrams.len() {
-        for j in (i + 1)..bigrams.len() {
-            if jaccard(&bigrams[i], &bigrams[j]) >= NEAR_DUP_BIGRAM_JACCARD {
-                return true;
+    let k = unique.len();
+    let (lengths, inter) = pairwise_intersections(unique, false);
+    for i in 0..k {
+        let row_off = i * k;
+        for j in (i + 1)..k {
+            let ov = inter[row_off + j];
+            if ov > 0 {
+                let union = lengths[i] + lengths[j] - ov;
+                if (ov as f64) / (union as f64) >= NEAR_DUP_BIGRAM_JACCARD {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+/// Computes per-document feature counts and upper-triangular K x K intersection
+/// counts via sorted inverted postings (zero per-document Vec/HashMap allocs).
+fn pairwise_intersections(
+    unique: &[(&Item<'_>, String)],
+    include_unigrams: bool,
+) -> (Vec<u32>, Vec<u32>) {
+    let k = unique.len();
+    let mut lengths = vec![0u32; k];
+    let mut postings: Vec<(u64, u32)> = Vec::with_capacity(k * 32);
+    let mut scratch = Vec::with_capacity(64);
+    for (doc, (_, snippet)) in unique.iter().enumerate() {
+        token_hashes_into(snippet, include_unigrams, &mut scratch);
+        lengths[doc] = scratch.len() as u32;
+        for &h in &scratch {
+            postings.push((h, doc as u32));
+        }
+    }
+    postings.sort_unstable();
+
+    let mut inter = vec![0u32; k * k];
+    let mut p = 0;
+    while p < postings.len() {
+        let h = postings[p].0;
+        let start = p;
+        while p < postings.len() && postings[p].0 == h {
+            p += 1;
+        }
+        let run = &postings[start..p];
+        for a_idx in 0..run.len() {
+            let row_off = (run[a_idx].1 as usize) * k;
+            for b_item in &run[a_idx + 1..] {
+                inter[row_off + (b_item.1 as usize)] += 1;
+            }
+        }
+    }
+    (lengths, inter)
 }
 
 /// Strict rank-order prefix packing when all candidates are already distinct.
@@ -258,34 +307,7 @@ fn pack_submodular(
     let costs: Vec<isize> = lines.iter().map(|line| line.len() as isize + 1).collect();
 
     // Build exact Jaccard similarity matrix via sorted inverted postings (zero HashMap/String allocs).
-    let mut lengths = vec![0u32; k];
-    let mut postings: Vec<(u64, u16)> = Vec::with_capacity(k * 32);
-    let mut scratch = Vec::with_capacity(64);
-    for (doc, (_, snippet)) in unique.iter().enumerate() {
-        feature_hashes_into(snippet, &mut scratch);
-        lengths[doc] = scratch.len() as u32;
-        for &h in &scratch {
-            postings.push((h, doc as u16));
-        }
-    }
-    postings.sort_unstable();
-
-    let mut inter = vec![0u32; k * k];
-    let mut p = 0;
-    while p < postings.len() {
-        let h = postings[p].0;
-        let start = p;
-        while p < postings.len() && postings[p].0 == h {
-            p += 1;
-        }
-        let run = &postings[start..p];
-        for a_idx in 0..run.len() {
-            let row_off = (run[a_idx].1 as usize) * k;
-            for b_item in &run[a_idx + 1..] {
-                inter[row_off + (b_item.1 as usize)] += 1;
-            }
-        }
-    }
+    let (lengths, inter) = pairwise_intersections(unique, true);
 
     let mut sim = vec![0.0f32; k * k];
     for i in 0..k {
@@ -458,12 +480,24 @@ fn pack_submodular(
 
 fn fnv1a_chars(tag: u8, a: &str, b: Option<&str>) -> u64 {
     fn feed(hash: &mut u64, s: &str) {
+        if s.is_ascii() {
+            for &byte in s.as_bytes() {
+                *hash ^= u64::from(byte.to_ascii_lowercase());
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+            return;
+        }
         for ch in s.chars() {
-            for low in ch.to_lowercase() {
-                let mut buf = [0u8; 4];
-                for &byte in low.encode_utf8(&mut buf).as_bytes() {
-                    *hash ^= u64::from(byte);
-                    *hash = hash.wrapping_mul(0x100000001b3);
+            if ch.is_ascii() {
+                *hash ^= u64::from((ch as u8).to_ascii_lowercase());
+                *hash = hash.wrapping_mul(0x100000001b3);
+            } else {
+                for low in ch.to_lowercase() {
+                    let mut buf = [0u8; 4];
+                    for &byte in low.encode_utf8(&mut buf).as_bytes() {
+                        *hash ^= u64::from(byte);
+                        *hash = hash.wrapping_mul(0x100000001b3);
+                    }
                 }
             }
         }
@@ -485,11 +519,16 @@ fn fnv1a_char_pair(tag: u8, c1: char, c2: char) -> u64 {
     hash ^= u64::from(tag);
     hash = hash.wrapping_mul(0x100000001b3);
     for ch in [c1, c2] {
-        for low in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            for &byte in low.encode_utf8(&mut buf).as_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x100000001b3);
+        if ch.is_ascii() {
+            hash ^= u64::from((ch as u8).to_ascii_lowercase());
+            hash = hash.wrapping_mul(0x100000001b3);
+        } else {
+            for low in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                for &byte in low.encode_utf8(&mut buf).as_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
             }
         }
         hash ^= 0xfe;
@@ -517,71 +556,62 @@ fn push_non_ascii_char_bigrams(word: &str, out: &mut Vec<u64>) {
     }
 }
 
-fn bigram_hashes(text: &str) -> Vec<u64> {
-    let mut words = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty());
-    let mut hashes = Vec::new();
-    let Some(mut prev) = words.next() else {
-        return hashes;
-    };
-    push_non_ascii_char_bigrams(prev, &mut hashes);
-    let mut saw_pair = false;
-    for next in words {
-        hashes.push(fnv1a_chars(b'b', prev, Some(next)));
-        push_non_ascii_char_bigrams(next, &mut hashes);
-        prev = next;
-        saw_pair = true;
-    }
-    if !saw_pair && hashes.is_empty() {
-        hashes.push(fnv1a_chars(b'u', prev, None));
-    }
-    hashes.sort_unstable();
-    hashes.dedup();
-    hashes
-}
-
-fn feature_hashes_into(text: &str, out: &mut Vec<u64>) {
+/// Extracts sorted, deduplicated token hashes into `out`.
+/// Always emits word bigrams (`b`) and non-ASCII character bigrams (`c`).
+/// When `include_unigrams` is true, also emits every word unigram (`u`); when false,
+/// falls back to a single unigram (`u`) only when a single word produced no other hash.
+fn token_hashes_into(text: &str, include_unigrams: bool, out: &mut Vec<u64>) {
     out.clear();
     let mut prev: Option<&str> = None;
-    for w in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-    {
-        out.push(fnv1a_chars(b'u', w, None));
-        push_non_ascii_char_bigrams(w, out);
-        if let Some(p) = prev {
-            out.push(fnv1a_chars(b'b', p, Some(w)));
+    let mut saw_pair = false;
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if start < i {
+                let w = &text[start..i];
+                if include_unigrams {
+                    out.push(fnv1a_chars(b'u', w, None));
+                }
+                if let Some(p) = prev {
+                    out.push(fnv1a_chars(b'b', p, Some(w)));
+                    saw_pair = true;
+                }
+                prev = Some(w);
+            }
         }
-        prev = Some(w);
+    } else {
+        for w in text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+        {
+            if include_unigrams {
+                out.push(fnv1a_chars(b'u', w, None));
+            }
+            push_non_ascii_char_bigrams(w, out);
+            if let Some(p) = prev {
+                out.push(fnv1a_chars(b'b', p, Some(w)));
+                saw_pair = true;
+            }
+            prev = Some(w);
+        }
+    }
+    if !include_unigrams
+        && !saw_pair
+        && out.is_empty()
+        && let Some(only) = prev
+    {
+        out.push(fnv1a_chars(b'u', only, None));
     }
     out.sort_unstable();
     out.dedup();
-}
-
-/// Exact Jaccard similarity on sorted, deduplicated hash sets in O(|a| + |b|).
-fn jaccard(a: &[u64], b: &[u64]) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return 0.0;
-    }
-    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                inter += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    let union = a.len() + b.len() - inter;
-    if union == 0 {
-        0.0
-    } else {
-        inter as f64 / union as f64
-    }
 }
 
 /// A commit's short sha, a note's ref cut to 24 bytes, else the item id's start.
@@ -626,6 +656,161 @@ fn trailer(hidden: usize, more: bool) -> String {
 /// every other run of whitespace and control characters (C0, DEL, C1) becomes
 /// one space, and the ends are trimmed.
 fn collapse(text: &str) -> String {
+    collapse_upto(text, usize::MAX)
+}
+
+/// Single-pass `collapse` that returns as soon as its output exceeds `limit` bytes.
+/// Output is always an exact byte prefix of `collapse(text)` (equal when length <= `limit`).
+fn collapse_upto(text: &str, limit: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(limit.saturating_add(16)));
+    let mut pending = String::new();
+    let mut pending_capped = false;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    let emit_space = |out: &String, pending: &mut String, pending_capped: &mut bool| {
+        if !out.is_empty() && !*pending_capped && !pending.ends_with(' ') {
+            pending.push(' ');
+            if pending.len() > limit.saturating_sub(out.len()) {
+                *pending_capped = true;
+            }
+        }
+    };
+
+    let flush_pending = |out: &mut String, pending: &mut String, pending_capped: bool| -> bool {
+        if !pending.is_empty() {
+            out.push_str(pending);
+            pending.clear();
+        }
+        pending_capped
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b > b' ' && b < 0x7f {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] > b' ' && bytes[i] < 0x7f {
+                    i += 1;
+                }
+                if flush_pending(&mut out, &mut pending, pending_capped) {
+                    return out;
+                }
+                let run = &text[start..i];
+                let rem = limit.saturating_sub(out.len());
+                if run.len() > rem {
+                    out.push_str(&run[..rem + 1]);
+                    return out;
+                }
+                out.push_str(run);
+                let last = bytes[i - 1];
+                if !matches!(last, b'.' | b'!' | b'?' | b':' | b';' | b',')
+                    && let Some(next_i) = paragraph_break(text, i)
+                {
+                    i = next_i;
+                    out.push('.');
+                    if out.len() > limit {
+                        return out;
+                    }
+                    emit_space(&out, &mut pending, &mut pending_capped);
+                }
+                continue;
+            }
+            if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+                {
+                    i += 1;
+                }
+                emit_space(&out, &mut pending, &mut pending_capped);
+            } else {
+                // Non-whitespace ASCII control (C0 other than whitespace, or DEL):
+                // maps to `' '`, and triggers paragraph-break lookahead.
+                i += 1;
+                emit_space(&out, &mut pending, &mut pending_capped);
+                if let Some(next_i) = paragraph_break(text, i) {
+                    i = next_i;
+                    if flush_pending(&mut out, &mut pending, pending_capped) {
+                        return out;
+                    }
+                    out.push('.');
+                    if out.len() > limit {
+                        return out;
+                    }
+                    emit_space(&out, &mut pending, &mut pending_capped);
+                }
+            }
+        } else {
+            let c = text[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            let mapped = match c {
+                '\x7f'..='\u{9f}' => ' ',
+                c => c,
+            };
+            if mapped.is_whitespace() {
+                if mapped == ' ' {
+                    emit_space(&out, &mut pending, &mut pending_capped);
+                } else if !out.is_empty() && !pending_capped {
+                    pending.push(mapped);
+                    if pending.len() > limit.saturating_sub(out.len()) {
+                        pending_capped = true;
+                    }
+                }
+            } else {
+                if flush_pending(&mut out, &mut pending, pending_capped) {
+                    return out;
+                }
+                out.push(mapped);
+                if out.len() > limit {
+                    return out;
+                }
+            }
+            if !c.is_whitespace()
+                && let Some(next_i) = paragraph_break(text, i)
+            {
+                i = next_i;
+                if flush_pending(&mut out, &mut pending, pending_capped) {
+                    return out;
+                }
+                out.push('.');
+                if out.len() > limit {
+                    return out;
+                }
+                emit_space(&out, &mut pending, &mut pending_capped);
+            }
+        }
+    }
+    out
+}
+
+/// Look ahead across `' '`, `'\t'`, `'\n'` only; when two `'\n'` are seen, skip
+/// all following Unicode whitespace and return the resumed byte offset.
+fn paragraph_break(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = from;
+    let mut breaks = 0usize;
+    while breaks < 2 && j < bytes.len() {
+        match bytes[j] {
+            b' ' | b'\t' => j += 1,
+            b'\n' => {
+                breaks += 1;
+                j += 1;
+            }
+            _ => break,
+        }
+    }
+    if breaks == 2 {
+        let trimmed = text[j..].trim_start();
+        Some(text.len() - trimmed.len())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn collapse_reference(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut joined = String::with_capacity(text.len());
     let mut i = 0;
@@ -661,15 +846,65 @@ fn collapse(text: &str) -> String {
     words.join(" ").trim().to_owned()
 }
 
+fn find_ignore_ascii_case(haystack: &str, lower_needle: &str) -> Option<usize> {
+    let needle = lower_needle.as_bytes();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let first = needle[0];
+    let limit = hay.len() - needle.len() + 1;
+    if first.is_ascii_lowercase() {
+        let upper = first - 32;
+        for i in 0..limit {
+            let b = hay[i];
+            if (b == first || b == upper) && hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                return Some(i);
+            }
+        }
+    } else {
+        for i in 0..limit {
+            if hay[i] == first && hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 /// The start of the text, unless no term appears early: then from a word
-/// boundary about 60 bytes before the first match, after `...`. Terms match
-/// ASCII-case-insensitively.
-fn window(text: &str, terms: &[&str], cap: usize) -> String {
-    let lower = text.to_ascii_lowercase();
-    let first = terms
-        .iter()
-        .filter_map(|t| lower.find(&t.to_ascii_lowercase()))
-        .min();
+/// boundary about 60 bytes before the first match, after `...`. Terms are
+/// pre-lowercased ASCII strings matched ASCII-case-insensitively.
+fn window_lower(text: &str, lower_terms: &[String], cap: usize) -> String {
+    let mut first: Option<usize> = None;
+    for term in lower_terms {
+        let search_in = match first {
+            Some(best) => {
+                let max_end = best.saturating_add(term.len()).saturating_sub(1);
+                if max_end < text.len() {
+                    let mut end = max_end;
+                    while !text.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    &text[..end]
+                } else {
+                    text
+                }
+            }
+            None => text,
+        };
+        if let Some(at) = find_ignore_ascii_case(search_in, term)
+            && first.is_none_or(|best| at < best)
+        {
+            first = Some(at);
+            if at + 20 < cap.saturating_sub(3) {
+                break;
+            }
+        }
+    }
     match first {
         Some(at) if at + 20 >= cap - 3 => {
             let back = at.saturating_sub(60);
@@ -680,10 +915,21 @@ fn window(text: &str, terms: &[&str], cap: usize) -> String {
                     .rposition(|b| *b == b' ')
                     .map_or(0, |space| space + 1),
             };
-            cut(&format!("...{}", &text[start..]), cap)
+            let rest = &text[start..];
+            let mut end = rest.len().min(cap);
+            while end < rest.len() && !rest.is_char_boundary(end) {
+                end += 1;
+            }
+            cut(&format!("...{}", &rest[..end]), cap)
         }
         _ => cut(text, cap),
     }
+}
+
+#[cfg(test)]
+fn window(text: &str, terms: &[&str], cap: usize) -> String {
+    let lower_terms: Vec<String> = terms.iter().map(|t| t.to_ascii_lowercase()).collect();
+    window_lower(text, &lower_terms, cap)
 }
 
 /// At most `cap` bytes: cut at the last space within the final 40 bytes
@@ -721,6 +967,69 @@ mod tests {
             "a b 31m c\u{a0}d"
         );
         assert_eq!(collapse("list:\n\n- x"), "list: - x");
+    }
+
+    #[test]
+    fn collapse_matches_reference_across_differential_corpus() {
+        const ALPHABET: &[char] = &[
+            'a', 'b', '.', ':', ',', ' ', '\t', '\n', '\r', '\x1b', '\u{85}', '\u{a0}', '\u{2028}',
+            '\u{3000}', 'é', '日', '🎂',
+        ];
+        let fixed = [
+            "",
+            "Subject\n\nBody\n",
+            "Done.\n \n\n  next",
+            "a \t\n\t\n b",
+            "one\ntwo\x1b[31m\x7f end ",
+            "a\u{80}b\u{9b}31m\u{9f}c\u{a0}d",
+            "list:\n\n- x",
+            "\x1b\n\n",
+            "\u{80}\n\nb",
+            "\u{85}\n\nb",
+            "a\u{a0}\u{a0}  \u{3000}b",
+            "a\u{a0}\n\nb",
+        ];
+        let check = |s: &str| {
+            let expected = collapse_reference(s);
+            assert_eq!(collapse(s), expected, "full mismatch for {s:?}");
+            for cap in [43, 80, 240] {
+                let got_upto = collapse_upto(s, cap);
+                assert!(
+                    expected.starts_with(&got_upto),
+                    "prefix mismatch cap={cap} for {s:?}: got {got_upto:?} vs {expected:?}"
+                );
+                assert_eq!(
+                    cut(&got_upto, cap),
+                    cut(&expected, cap),
+                    "cut mismatch cap={cap} for {s:?}"
+                );
+            }
+        };
+        for s in fixed {
+            check(s);
+        }
+        // Fixed-seed xorshift64 over ALPHABET, lengths 0..=600, 20,000 strings.
+        let mut state: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut buf = String::with_capacity(1200);
+        for case in 0..20_000 {
+            let len = if case < 601 {
+                case
+            } else {
+                (next_u64() as usize) % 601
+            };
+            buf.clear();
+            for _ in 0..len {
+                let idx = (next_u64() as usize) % ALPHABET.len();
+                buf.push(ALPHABET[idx]);
+            }
+            check(&buf);
+        }
     }
 
     #[test]
@@ -1159,20 +1468,7 @@ mod tests {
                 has_image: false,
             })
             .collect();
-        for _ in 0..5 {
-            let _ = pack(&[], Some("1d"), &items, true, false, 800);
-        }
-        let t0 = std::time::Instant::now();
-        let mut out = String::new();
-        for _ in 0..50 {
-            out = pack(&[], Some("1d"), &items, true, false, 800);
-        }
-        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
-        eprintln!(
-            "H5 submodular pack K=100 budget=800: {avg_us:.1} us ({:.3} ms, {} bytes)",
-            avg_us / 1000.0,
-            out.len()
-        );
+        let out = pack(&[], Some("1d"), &items, true, false, 800);
         assert!(out.len() <= 800 * 4);
     }
 }

@@ -14,6 +14,8 @@ public actor FatfishTransport: FatfishBackend {
     private let maxReplyBytes: Int
     private let requestTimeout: Duration
     private let queue = DispatchSerialQueue(label: "org.fatfish.transport")
+    private let runQueue = DispatchQueue(label: "org.fatfish.transport.run", qos: .userInitiated, attributes: .concurrent)
+    private let runSlots = DispatchSemaphore(value: 4)
     private let registry = ActiveChildRegistry()
     private var child: Child?
     private var lastExecutableStamp: ExecutableStamp?
@@ -62,13 +64,32 @@ public actor FatfishTransport: FatfishBackend {
         return try result.get()
     }
 
-    public func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data {
-        refreshIfBinaryChanged()
+    public nonisolated func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data {
         let cancel = CancelFlag()
         let deadline = ContinuousClock.now + requestTimeout
         let result: Result<Data, FatfishError> = await withTaskCancellationHandler {
-            Result { () throws(FatfishError) in
-                try self.runLocked(arguments, stdin: stdin, deadline: deadline, cancel: cancel)
+            await withCheckedContinuation { continuation in
+                runQueue.async { [self] in
+                    while true {
+                        if cancel.isCancelled || self.registry.isShutDown || ContinuousClock.now >= deadline {
+                            continuation.resume(returning: .failure(.busy))
+                            return
+                        }
+                        let slice = pollSliceMs(until: deadline)
+                        if slice <= 0 {
+                            continuation.resume(returning: .failure(.busy))
+                            return
+                        }
+                        if self.runSlots.wait(timeout: .now() + .milliseconds(Int(slice))) == .success {
+                            break
+                        }
+                    }
+                    defer { self.runSlots.signal() }
+                    let outcome = Result { () throws(FatfishError) in
+                        try self.runSync(arguments, stdin: stdin, deadline: deadline, cancel: cancel)
+                    }
+                    continuation.resume(returning: outcome)
+                }
             }
         } onCancel: {
             cancel.cancel()
@@ -111,7 +132,7 @@ public actor FatfishTransport: FatfishBackend {
         }
     }
 
-    private func runLocked(
+    private nonisolated func runSync(
         _ arguments: [String], stdin: Data?, deadline: ContinuousClock.Instant, cancel: CancelFlag
     ) throws(FatfishError) -> Data {
         if cancel.isCancelled { throw .busy }
@@ -157,22 +178,22 @@ public actor FatfishTransport: FatfishBackend {
 }
 
 private struct ExecutableStamp: Equatable {
-    let inode: UInt64
-    let mtimeSec: Int64
-    let mtimeNsec: Int64
-    let size: UInt64
+    let device: dev_t
+    let inode: ino_t
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let size: off_t
 
     static func of(_ url: URL) -> ExecutableStamp? {
-        let resolved = url.resolvingSymlinksInPath()
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
-            let inode = attrs[.systemFileNumber] as? UInt64,
-            let mtime = attrs[.modificationDate] as? Date,
-            let size = attrs[.size] as? UInt64
-        else { return nil }
-        let ti = mtime.timeIntervalSince1970
-        let sec = Int64(ti)
-        let nsec = Int64((ti - Double(sec)) * 1_000_000_000)
-        return ExecutableStamp(inode: inode, mtimeSec: sec, mtimeNsec: nsec, size: size)
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return ExecutableStamp(
+            device: st.st_dev,
+            inode: st.st_ino,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: st.st_size
+        )
     }
 }
 
@@ -245,7 +266,7 @@ private final class ActiveChildRegistry: Sendable {
 
 /// Minimal subprocess environment allowlist: strips ambient secrets and `DYLD_*`/`LD_*` injectors,
 /// normalizes UTF-8, and drops any value containing NUL bytes before `Process.run()`.
-private func sanitizedEnvironment() -> [String: String] {
+private let sanitizedEnvironment: [String: String] = {
     func clean(_ value: String) -> String? {
         let utf8 = String(decoding: value.utf8, as: UTF8.self)
         return utf8.contains("\0") ? nil : utf8
@@ -262,7 +283,7 @@ private func sanitizedEnvironment() -> [String: String] {
         }
     }
     return env
-}
+}()
 
 private func setNonBlocking(_ fd: Int32) {
     let flags = fcntl(fd, F_GETFL)
@@ -294,6 +315,7 @@ package final class Child {
     private let output: FileHandle
     private let registry: ActiveChildRegistry
     private let registryToken: UInt64
+    private let exited = DispatchGroup()
     private var inputClosed = false
     private var outputClosed = false
     private var finished = false
@@ -316,7 +338,7 @@ package final class Child {
         process.executableURL = executable
         process.arguments = safeArgs
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
-        process.environment = sanitizedEnvironment()
+        process.environment = sanitizedEnvironment
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
@@ -334,12 +356,17 @@ package final class Child {
             finished = true
             throw .busy
         }
-        process.terminationHandler = { [registry] _ in
+        let exited = self.exited
+        exited.enter()
+        process.terminationHandler = { [registry, exited] _ in
             registry.unregister(token: token)
+            exited.leave()
         }
         do {
             try process.run()
         } catch {
+            process.terminationHandler = nil
+            exited.leave()
             try? input.close()
             try? output.close()
             inputClosed = true
@@ -569,9 +596,6 @@ package final class Child {
     }
 
     private func waitForExit(upToMs: Int) {
-        let deadline = ContinuousClock.now + .milliseconds(upToMs)
-        while process.isRunning && ContinuousClock.now < deadline {
-            usleep(10_000)
-        }
+        _ = exited.wait(timeout: .now() + .milliseconds(upToMs))
     }
 }

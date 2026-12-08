@@ -294,7 +294,9 @@ pub fn looks_secret(text: &str) -> bool {
     [
         "ghp_",
         "gho_",
+        "ghu_",
         "ghs_",
+        "ghr_",
         "github_pat_",
         "sk-ant-",
         "xoxa-",
@@ -314,6 +316,8 @@ pub fn looks_secret(text: &str) -> bool {
         || after("glpat-").any(|i| run(i, key) >= 8)
         || after("npm_").any(|i| run(i, u8::is_ascii_alphanumeric) >= 12)
         || after("pypi-").any(|i| run(i, key) >= 12)
+        || after("Bearer ").any(|i| run(i, |b| !b.is_ascii_whitespace()) >= 20)
+        || after("bearer ").any(|i| run(i, |b| !b.is_ascii_whitespace()) >= 20)
         || has_dotenv_secret(text)
 }
 
@@ -446,4 +450,23 @@ fn is_secret_env_value(val: &str) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_secret;
+
+    #[test]
+    fn looks_secret_catches_github_user_refresh_and_bearer_tokens() {
+        assert!(looks_secret("token ghu_1234567890abcdef"));
+        assert!(looks_secret("refresh ghr_1234567890abcdef"));
+        assert!(looks_secret("Authorization: Bearer abcdefghij0123456789"));
+        assert!(looks_secret(
+            "Authorization: bearer abcdefghij0123456789xyz"
+        ));
+        // Below 20-byte non-whitespace threshold stays allowed.
+        assert!(!looks_secret("Authorization: Bearer 1234567890123456789"));
+        assert!(!looks_secret("Authorization: bearer short token here"));
+        assert!(!looks_secret("The Bearer of good news arrived today"));
+    }
 }

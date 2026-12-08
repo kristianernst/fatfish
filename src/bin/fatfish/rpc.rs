@@ -7,12 +7,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
-use fatfish::engine::{Engine, Error, Hit, Hold, Line, Query, Reader, Reads, Status, Window};
+use fatfish::engine::{Engine, Error, Hit, Line, Query, Reader, Reads, Status, Window};
 use fatfish::ids::Feeder;
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Cli, Fail, MAX_INPUT_BYTES, Ordered, V1, feed_git, local_offset, status};
+use super::{
+    Cli, Fail, MAX_INPUT_BYTES, Ordered, V1, feed_git, hold_code, local_offset, show_item, status,
+};
 
 /// JSON value whose string/key buffers are scrubbed on drop so plaintext never lingers across
 /// idle waits in the long-lived `fatfish rpc` process.
@@ -205,8 +207,7 @@ impl Cli {
             "status" => {
                 let health = Reader::open(paths, clock, wait)?.status()?;
                 let hook = feed_git::global_hook_installed(paths);
-                let rendered = Zeroizing::new(status::json(&health, &local_offset, hook));
-                serde_json::from_str(&rendered)
+                serde_json::to_value(status::payload(&health, &local_offset, hook))
                     .map(SensitiveValue)
                     .map_err(|_| Error::of("internal"))
             }
@@ -288,14 +289,17 @@ impl Cli {
                 Ok(status_value(&status))
             }
             "capture" => {
-                let raw = match req.get("window") {
-                    Some(Value::String(s)) => Zeroizing::new(s.as_bytes().to_vec()),
-                    Some(v @ Value::Object(_)) => Zeroizing::new(
-                        serde_json::to_vec(v).map_err(|_| Error::of("invalid_json"))?,
-                    ),
+                let parsed = match req.get("window") {
+                    Some(Value::String(s)) => Window::parse(s.as_bytes()),
+                    Some(v @ Value::Object(_)) => {
+                        let raw = Zeroizing::new(
+                            serde_json::to_vec(v).map_err(|_| Error::of("invalid_json"))?,
+                        );
+                        Window::parse(&raw)
+                    }
                     _ => return Err(Error::of("usage")),
                 };
-                let status = match Window::parse(&raw).and_then(Window::line) {
+                let status = match parsed.and_then(Window::line) {
                     Ok(line) => {
                         let mut engine = Engine::open(paths, clock, wait)?;
                         engine.store(&line)?
@@ -360,22 +364,9 @@ fn hits_value(hits: &[Hit]) -> Result<SensitiveValue, Error> {
 }
 
 fn show_value(hit: &Hit) -> Result<SensitiveValue, Error> {
-    let mut fields = [
-        ("v", json!(1)),
-        ("id", json!(hit.id)),
-        ("feeder", json!(hit.feeder)),
-        ("ref", json!(hit.reference)),
-        ("locator", json!(hit.locator)),
-        ("at", json!(hit.at)),
-        ("text", json!(hit.snippet)),
-    ];
-    let value = serde_json::to_value(Ordered(&fields))
+    serde_json::to_value(show_item(hit))
         .map(SensitiveValue)
-        .map_err(|_| Error::of("internal"));
-    for (_, v) in &mut fields {
-        zeroize_value(v);
-    }
-    value
+        .map_err(|_| Error::of("internal"))
 }
 
 fn status_value(status: &Status) -> SensitiveValue {
@@ -386,11 +377,7 @@ fn status_value(status: &Status) -> SensitiveValue {
         Status::Gap => json!({"status": "gap"}),
         Status::Rejected(reject) => json!({"status": "rejected", "code": reject.code}),
         Status::Refused { hold, .. } => {
-            let code = match hold {
-                Hold::Paused => "source_paused",
-                Hold::Off => "source_disabled",
-            };
-            json!({"status": "rejected", "code": code})
+            json!({"status": "rejected", "code": hold_code(*hold)})
         }
     })
 }

@@ -6,10 +6,10 @@ use std::time::{Duration, SystemTime};
 
 use fatfish::engine::looks_secret;
 use fatfish::ids::Feeder;
-use serde_json::{Value, json};
+use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-use super::{DAYS, FeedGate, MAX_TEXT, clean, cut, home, rfc3339};
+use super::{DAYS, MAX_TEXT, SkipCounts, clean, cut, home, ingest_line, rfc3339};
 use crate::{Cli, Fail};
 
 /// The prompt a person typed, from one Claude Code transcript line. Tool
@@ -86,11 +86,14 @@ fn transcript_lines(bytes: &[u8], fallback: &str, now: OffsetDateTime) -> (Vec<S
             .map(clean)
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| fallback.to_owned());
-        lines.push(
-            json!({"v": 1, "feeder": "transcript", "text": text, "ref": cut(uuid, 200),
-                "locator": locator, "captured": rfc3339(at.to_offset(UtcOffset::UTC))})
-            .to_string(),
-        );
+        let captured = rfc3339(at.to_offset(UtcOffset::UTC));
+        lines.push(ingest_line(
+            "transcript",
+            &text,
+            cut(uuid, 200),
+            &locator,
+            Some(&captured),
+        ));
     }
     (lines, secret)
 }
@@ -146,41 +149,28 @@ fn transcript_files(root: &Path) -> Vec<(PathBuf, String)> {
 
 impl Cli {
     pub(crate) fn feed_transcripts(&self, wait: Duration) -> Result<u8, Fail> {
-        match self.args.words.as_slice() {
-            [] | [_] => {}
-            _ => {
-                return Err(Fail::Usage(
-                    "feed-transcripts takes at most one folder. See fatfish feed-transcripts --help"
-                        .into(),
-                ));
-            }
-        };
-        let mut engine = match self.open_admitted_feed(Feeder::Transcript, wait)? {
-            FeedGate::Ready(engine) => engine,
-            FeedGate::Done(code) => return Ok(code),
-        };
-        let root = match self.args.words.as_slice() {
-            [] => transcripts_dir(),
-            [dir] => Some(PathBuf::from(dir)),
-            _ => unreachable!(),
-        };
-        let Some(root) = root.filter(|root| root.is_dir()) else {
-            eprintln!(
-                "No Claude Code transcripts found. Pass the folder, for example ~/.claude/projects"
-            );
-            return Ok(1);
-        };
-        let now = OffsetDateTime::now_utc();
-        let (mut lines, mut secret) = (Vec::new(), 0);
-        for (file, project) in transcript_files(&root) {
-            let Ok(bytes) = fs::read(&file) else {
-                continue;
-            };
-            let (more, skipped) = transcript_lines(&bytes, &project, now);
-            lines.extend(more);
-            secret += skipped;
-        }
-        self.feed_into(&mut engine, &lines, secret, "prompt")
+        self.feed_dir(
+            Feeder::Transcript,
+            "feed-transcripts",
+            "No Claude Code transcripts found. Pass the folder, for example ~/.claude/projects",
+            wait,
+            |arg| match arg {
+                None => transcripts_dir(),
+                Some(dir) => Some(PathBuf::from(dir)),
+            },
+            |root, now| {
+                let (mut lines, mut secret) = (Vec::new(), 0);
+                for (file, project) in transcript_files(root) {
+                    let Ok(bytes) = fs::read(&file) else {
+                        continue;
+                    };
+                    let (more, skipped) = transcript_lines(&bytes, &project, now);
+                    lines.extend(more);
+                    secret += skipped;
+                }
+                (lines, secret, SkipCounts::default())
+            },
+        )
     }
 }
 

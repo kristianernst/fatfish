@@ -15,6 +15,7 @@ mod rows;
 mod rpc;
 mod status;
 
+use std::cell::Cell;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -209,6 +210,7 @@ struct Cli {
     args: Args,
     json: bool,
     paths: Option<Paths>,
+    stored: Cell<usize>,
 }
 
 fn main() -> ExitCode {
@@ -232,6 +234,7 @@ fn main() -> ExitCode {
         args,
         json,
         paths: None,
+        stored: Cell::new(0),
     };
     let result = parsed.and_then(|()| cli.run());
     ExitCode::from(result.unwrap_or_else(|fail| cli.fail(fail)))
@@ -300,7 +303,7 @@ impl Cli {
         self.paths = Some(resolve(self.args.home.as_deref())?);
         if command == "feed-git" {
             let exit = self.feed_git(wait);
-            self.embed_later();
+            self.embed_if_stored();
             return exit;
         }
         if command == "feed-shell"
@@ -314,7 +317,7 @@ impl Cli {
                 "feed-codex" => self.feed_codex(wait),
                 _ => self.feed_cursor(wait),
             };
-            self.embed_later();
+            self.embed_if_stored();
             return exit;
         }
         if command == "embed" {
@@ -337,7 +340,7 @@ impl Cli {
         match command.as_str() {
             "ingest" => {
                 let exit = self.ingest(&mut Engine::open(paths, clock, wait)?);
-                self.embed_later();
+                self.embed_if_stored();
                 exit
             }
             "source" => {
@@ -359,14 +362,14 @@ impl Cli {
             "capture" => {
                 let exit = self.capture(|| Engine::open(paths, clock, wait));
                 if !self.args.has("--dry-run") {
-                    self.embed_later();
+                    self.embed_if_stored();
                 }
                 exit
             }
             "capture-window" => {
                 let exit = self.capture_window(|| Engine::open(paths, clock.clone(), wait));
                 if !self.args.has("--dry-run") {
-                    self.embed_later();
+                    self.embed_if_stored();
                 }
                 exit
             }
@@ -467,19 +470,22 @@ impl Cli {
             let out = self.args.one("--out").map(Path::new);
             let view = r.materialize_image(id, &paths.views, out)?;
             if self.json {
-                emit(Ordered(&[
-                    ("v", json!(1)),
-                    ("id", json!(hit.id)),
-                    ("feeder", json!(hit.feeder)),
-                    ("ref", json!(hit.reference)),
-                    ("locator", json!(hit.locator)),
-                    ("at", json!(hit.at)),
-                    ("text", json!(hit.snippet)),
-                    ("image_path", json!(view.path)),
-                    ("mime_type", json!(view.mime_type)),
-                    ("width", json!(view.width)),
-                    ("height", json!(view.height)),
-                ]))?;
+                #[derive(Serialize)]
+                struct ShowImage<'a> {
+                    #[serde(flatten)]
+                    item: ShowItem<'a>,
+                    image_path: &'a Path,
+                    mime_type: &'a str,
+                    width: u32,
+                    height: u32,
+                }
+                emit(ShowImage {
+                    item: show_item(&hit),
+                    image_path: &view.path,
+                    mime_type: &view.mime_type,
+                    width: view.width,
+                    height: view.height,
+                })?;
             } else {
                 let text = std::mem::take(&mut hit.snippet);
                 let now = OffsetDateTime::now_utc();
@@ -508,15 +514,7 @@ impl Cli {
         let now = OffsetDateTime::now_utc();
         for (index, mut hit) in hits.into_iter().enumerate() {
             if self.json {
-                emit(Ordered(&[
-                    ("v", json!(1)),
-                    ("id", json!(hit.id)),
-                    ("feeder", json!(hit.feeder)),
-                    ("ref", json!(hit.reference)),
-                    ("locator", json!(hit.locator)),
-                    ("at", json!(hit.at)),
-                    ("text", json!(hit.snippet)),
-                ]))?;
+                emit(show_item(&hit))?;
             } else {
                 // recent's row without its snippet, a blank line, then the whole text.
                 let text = std::mem::take(&mut hit.snippet);
@@ -696,6 +694,16 @@ impl Cli {
         self.report(&statuses)
     }
 
+    fn note_stored(&self, count: usize) {
+        self.stored.set(self.stored.get() + count);
+    }
+
+    fn embed_if_stored(&self) {
+        if self.stored.get() > 0 {
+            self.embed_later();
+        }
+    }
+
     fn report(&self, statuses: &[Status]) -> Result<u8, Fail> {
         let (mut stored, mut dups, mut rejected, mut gaps) = (0, 0, 0, 0);
         for (n, status) in statuses.iter().enumerate() {
@@ -707,8 +715,7 @@ impl Cli {
                 Status::Gap => ("gap", None, None, None),
                 Status::Rejected(reject) => ("rejected", None, Some(reject), None),
                 Status::Refused { feeder, hold } => {
-                    let paused = matches!(hold, Hold::Paused);
-                    ("rejected", None, None, Some((*feeder, paused)))
+                    ("rejected", None, None, Some((*feeder, *hold)))
                 }
             };
             match status {
@@ -725,22 +732,19 @@ impl Cli {
                 ];
                 fields.extend(id.map(|id| ("id", json!(id))));
                 fields.extend(code.map(|r| ("code", json!(r.code))));
-                fields.extend(refusal.map(|(_, paused)| {
-                    let code = if paused {
-                        "source_paused"
-                    } else {
-                        "source_disabled"
-                    };
-                    ("code", json!(code))
-                }));
+                fields.extend(refusal.map(|(_, hold)| ("code", json!(hold_code(hold)))));
                 emit(Ordered(&fields))?;
             } else if let Some(reject) = code {
                 eprintln!("Line {line} not stored: {}", copy::rejected(reject));
-            } else if let Some((feeder, paused)) = refusal {
+            } else if let Some((feeder, hold)) = refusal {
                 let id = feeder.id();
-                eprintln!("Line {line} not stored: {}", copy::source_line(id, paused));
+                eprintln!(
+                    "Line {line} not stored: {}",
+                    copy::source_line(id, matches!(hold, Hold::Paused))
+                );
             }
         }
+        self.note_stored(stored);
         if !self.json {
             let plural = if dups == 1 { "duplicate" } else { "duplicates" };
             let mut line = format!("Stored {stored}, {dups} {plural}, {rejected} rejected");
@@ -756,11 +760,7 @@ impl Cli {
 
     fn apply_window_images(&self, engine: &mut Engine, enable: bool) -> Result<u8, Fail> {
         let set = engine.set_window_images(enable)?;
-        let state = match set.state {
-            Consent::Enabled => "enabled",
-            Consent::Paused => "paused",
-            Consent::Off => "off",
-        };
+        let state = consent_name(set.state);
         if self.json {
             emit(Ordered(&[
                 ("v", json!(1)),
@@ -785,11 +785,7 @@ impl Cli {
     fn apply_source(&self, engine: &mut Engine, feeder: Feeder, ask: Ask) -> Result<u8, Fail> {
         let set = engine.set_source(feeder, ask)?;
         let name = feeder.cli_name();
-        let state = match set.state {
-            Consent::Enabled => "enabled",
-            Consent::Paused => "paused",
-            Consent::Off => "off",
-        };
+        let state = consent_name(set.state);
         if self.json {
             emit(Ordered(&[
                 ("v", json!(1)),
@@ -1189,6 +1185,45 @@ impl Serialize for Ordered<'_> {
 }
 
 #[derive(Serialize)]
+struct ShowItem<'a> {
+    v: u8,
+    id: &'a str,
+    feeder: Feeder,
+    #[serde(rename = "ref")]
+    reference: Option<&'a str>,
+    locator: Option<&'a str>,
+    at: &'a str,
+    text: &'a str,
+}
+
+fn show_item(hit: &Hit) -> ShowItem<'_> {
+    ShowItem {
+        v: 1,
+        id: &hit.id,
+        feeder: hit.feeder,
+        reference: hit.reference.as_deref(),
+        locator: hit.locator.as_deref(),
+        at: &hit.at,
+        text: &hit.snippet,
+    }
+}
+
+fn consent_name(state: Consent) -> &'static str {
+    match state {
+        Consent::Enabled => "enabled",
+        Consent::Paused => "paused",
+        Consent::Off => "off",
+    }
+}
+
+fn hold_code(hold: Hold) -> &'static str {
+    match hold {
+        Hold::Paused => "source_paused",
+        Hold::Off => "source_disabled",
+    }
+}
+
+#[derive(Serialize)]
 struct V1<T> {
     v: u8,
     #[serde(flatten)]
@@ -1319,6 +1354,7 @@ mod tests {
             args: Args::parse(&raw).ok().unwrap(),
             json: false,
             paths: None,
+            stored: Cell::new(0),
         };
         let (terms, brief) = cli.brief(&cli.query().ok().unwrap()).ok().unwrap();
         let reader = Reader::open(&paths, clock, Duration::ZERO).unwrap();

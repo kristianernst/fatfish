@@ -53,7 +53,7 @@ struct FirstRunSetupView: View {
 
     private func header(step: SetupStep) -> some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        let icon = PermissionProbe.appIconImage(for: model.draggableAppURL)
+        let icon = model.isSynthetic ? PermissionProbe.fallbackAppIcon : PermissionProbe.runningAppIcon
         return HStack(spacing: 12) {
             Image(nsImage: icon)
                 .resizable()

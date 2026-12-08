@@ -405,8 +405,8 @@ struct DraggableAppChip: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        let appURL = model.draggableAppURL
-        let icon = PermissionProbe.appIconImage(for: appURL)
+        let appURL = model.isSynthetic ? nil : PermissionProbe.runningAppURL
+        let icon = model.isSynthetic ? PermissionProbe.fallbackAppIcon : PermissionProbe.runningAppIcon
 
         HStack(spacing: 4) {
             Image(nsImage: icon)

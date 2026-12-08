@@ -97,7 +97,6 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         var turns: [Stored<(role: String, text: String)>] = []
         var draft = ""
         var linesRead = 0
-        var malformedLines = 0
         var keystrokeRejects = 0
         var secretDrops = 0
         var taintEvents = 0
@@ -115,7 +114,6 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         }
     }
 
-    private static let uuid = "5d02c11e-0000-4000-8000-000000000033"
     private let journal: SyntheticBackend
     private let atTerminal: Bool
     private var session: Session?
@@ -134,26 +132,26 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         committed[slug]?.brief
     }
 
+    func recordedFrames() -> [OnboardWireMessage.Frame] { session?.frames.map(\.value) ?? [] }
+    func recordedEvents() -> [OnboardWireMessage.Event] { session?.events.map(\.value) ?? [] }
+    func recordedWords() -> [String] { session?.words.map(\.value.word) ?? [] }
+    func sessionPaused() -> Bool { session?.paused ?? false }
+
     public func run(_ arguments: [String], stdin: Data?) async -> Data {
         func value(_ flag: String) -> String? {
             arguments.firstIndex(of: flag).flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }
         }
         switch (arguments.first, arguments.dropFirst().first) {
         case ("session", "status"):
-            return Self.line([
-                "active": atTerminal, "paused": false, "expired": false, "session_id": atTerminal ? Self.uuid : NSNull(),
-                "duration_secs": 1800, "remaining_secs": atTerminal ? 1740 : 0, "allow_apps": [String](), "auto_paused_reason": NSNull(),
-            ])
+            return Self.line(["active": atTerminal, "paused": false])
         case ("onboard", "start"):
             let mode = value("--mode") ?? "walkthrough"
             session = Session(slug: SyntheticOnboardData.slug, mode: mode)
             return Self.line([
-                "session_uuid": Self.uuid, "slug": SyntheticOnboardData.slug, "mode": mode, "status": "waiting_for_person",
+                "slug": SyntheticOnboardData.slug,
                 "initial_guess": [
-                    "repo": "checkout-web", "branch": "payment-step", "dirty_files": ["M src/PaymentForm.tsx", "M src/CvcHint.tsx"],
-                    "recent_commits": ["9c41e07 Keep Apple Pay above the card form"],
-                    "recent_context_2h": ["[note] CVC hint reads too quiet next to the card number"],
-                    "guess": "Repo: checkout-web, branch: payment-step, dirty files: 2, recent commits: 1",
+                    "repo": "checkout-web", "branch": "payment-step",
+                    "dirty_files": ["M src/PaymentForm.tsx", "M src/CvcHint.tsx"],
                 ] as [String: Any],
             ])
         case ("onboard", let command?):
@@ -170,32 +168,9 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         case "poll":
             let after = value("--after-seq").flatMap { Int64($0) } ?? 0
             return Self.line([
-                "session_uuid": Self.uuid, "slug": open.slug, "status": open.status, "cursor": open.seq,
-                "frames": open.frames.filter { $0.seq > after }.map { stored -> [String: Any] in
-                    let frame = stored.value
-                    return [
-                        "seq": stored.seq, "ts_ms": frame.tsMs, "trigger": frame.trigger, "app": frame.app, "bundle": frame.bundle,
-                        "window_title": frame.windowTitle, "url": frame.url, "cursor_x": frame.cursorX ?? NSNull(),
-                        "cursor_y": frame.cursorY ?? NSNull(), "dirty_rect_json": "{}", "width": 1, "height": 1, "png_len": frame.png.count,
-                        "has_crop": false, "ax_diff": frame.axDiff, "tainted": false, "user_pinned": frame.userPinned, "agent_cited": false,
-                        "deictic_score": 0.0, "scene_id": NSNull(),
-                    ]
-                },
-                "events": open.events.filter { $0.seq > after }.map { stored -> [String: Any] in
-                    let event = stored.value
-                    return [
-                        "seq": stored.seq, "ts_ms": event.tsMs, "kind": event.kind, "app": event.app, "bundle": event.bundle,
-                        "window_title": event.windowTitle, "url": event.url, "x": event.x ?? NSNull(), "y": event.y ?? NSNull(), "detail_json": "{}",
-                    ]
-                },
-                "transcript_words": open.words.filter { $0.seq > after }.map { stored -> [String: Any] in
-                    [
-                        "seq": stored.seq, "start_ms": stored.value.startMs, "end_ms": stored.value.endMs, "word": stored.value.word,
-                        "confidence": stored.value.confidence, "pass": stored.value.pass,
-                    ]
-                },
+                "cursor": open.seq,
                 "turns": open.turns.filter { $0.seq > after }.map { stored -> [String: Any] in
-                    ["seq": stored.seq, "ts_ms": SyntheticOnboardData.startMs, "role": stored.value.role, "text": stored.value.text]
+                    ["seq": stored.seq, "role": stored.value.role, "text": stored.value.text]
                 },
             ])
         case "say":
@@ -207,29 +182,23 @@ public actor SyntheticOnboardBackend: FatfishBackend {
             let role = value("--role") ?? "agent"
             let seq = open.next()
             open.turns.append(Stored(seq: seq, value: (role, text)))
-            return Self.line(["seq": seq, "role": role])
+            return Self.line(["seq": seq])
         case "brief":
             let text = String(decoding: stdin ?? Data(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if Self.looksSecret(text) { return Self.refusal("secret_detected") }
             if TaskBrief.validateV1(text) != nil { return Self.refusal("invalid_brief") }
             open.draft = text
-            return Self.line(["slug": open.slug, "anchors": [String](), "bytes": text.utf8.count])
+            return Self.line(["slug": open.slug])
         case "confirm":
             guard atTerminal else { return Self.refusal("tty_required") }
             guard !open.draft.isEmpty else { return Self.refusal("rejected") }
             committed[open.slug] = (open.mode, open.draft)
             session = nil
-            return Self.line([
-                "receipt": [
-                    "session_id": Self.uuid, "slug": open.slug, "brief_item_id": "onboard-\(open.slug)",
-                    "scenes_committed": Set(open.frames.map(\.value.app)).count, "frames_committed": open.frames.count, "anchors_linked": 0,
-                    "hot_shredded": true, "shred_elapsed_ms": 1.0, "hold_until_ms": NSNull(),
-                ] as [String: Any],
-            ])
+            return Self.line(["receipt": ["brief_item_id": "onboard-\(open.slug)"]])
         case "discard":
             guard atTerminal else { return Self.refusal("tty_required") }
             session = nil
-            return Self.line(["slug": open.slug, "shred": ["session_uuid": Self.uuid, "elapsed_ms": 1.0, "files_removed": 2] as [String: Any]])
+            return Self.line(["slug": open.slug])
         default:
             return Self.refusal("usage")
         }
@@ -242,8 +211,8 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         let backend: SyntheticOnboardBackend
 
         func send(_ message: OnboardWireMessage) async -> OnboardSendResult {
-            guard let line = message.line() else { return .dropped }
-            return await backend.record(line) ? .sent : .broken
+            guard message.line() != nil else { return .dropped }
+            return await backend.record(message) ? .sent : .broken
         }
 
         func finish() async throws(FatfishError) -> OnboardRecordStats {
@@ -253,15 +222,11 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         }
     }
 
-    /// One line, as record.rs's process_line takes it. False when nothing is reading.
-    func record(_ line: Data) -> Bool {
+    /// One message, as record.rs's process_line takes it. False when nothing is reading.
+    func record(_ message: OnboardWireMessage) -> Bool {
         guard atTerminal, var open = session, !open.stopped else { return false }
         defer { session = open }
         open.linesRead += 1
-        guard let message = OnboardWireMessage(line: line.prefix { $0 != 0x0A }) else {
-            open.malformedLines += 1
-            return true
-        }
         switch message {
         case .pause:
             open.paused = true
@@ -284,9 +249,7 @@ public actor SyntheticOnboardBackend: FatfishBackend {
                 open.pausedDrops += 1
             } else if Self.looksSecret(frame.windowTitle) || Self.looksSecret(frame.url) {
                 open.secretDrops += 1
-            } else if !frame.png.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
-                open.malformedLines += 1
-            } else {
+            } else if frame.png.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
                 open.status = "active"
                 open.frames.append(Stored(seq: open.next(), value: frame))
             }
@@ -315,10 +278,9 @@ public actor SyntheticOnboardBackend: FatfishBackend {
     func recorded() -> OnboardRecordStats? {
         guard atTerminal, let open = session else { return nil }
         return OnboardRecordStats(
-            linesRead: open.linesRead, malformedLines: open.malformedLines, framesAccepted: open.frames.count, framesDroppedVisual: 0,
-            eventsAccepted: open.events.count, wordsAccepted: open.words.count, audioChunksAccepted: 0,
-            keystrokeRejects: open.keystrokeRejects, secretDrops: open.secretDrops, taintEvents: open.taintEvents,
-            pausedDrops: open.pausedDrops, stopped: open.stopped)
+            linesRead: open.linesRead, framesAccepted: open.frames.count, eventsAccepted: open.events.count,
+            wordsAccepted: open.words.count, keystrokeRejects: open.keystrokeRejects, secretDrops: open.secretDrops,
+            taintEvents: open.taintEvents, pausedDrops: open.pausedDrops, stopped: open.stopped)
     }
 
     /// The made-up secret, as SyntheticBackend knows it.
