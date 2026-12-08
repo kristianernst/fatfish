@@ -549,13 +549,13 @@ impl VerifiedCipher {
         let connection = Connection::open_raw(path, readonly)?;
         connection.key(key)?;
         connection.execute("PRAGMA cipher_compatibility = 4", &[])?;
+        connection.execute("PRAGMA busy_timeout=5000", &[])?;
         connection.scalar("SELECT count(*) FROM sqlite_schema", &[])?;
         for sql in [
             "PRAGMA temp_store=MEMORY",
             "PRAGMA secure_delete=ON",
             "PRAGMA foreign_keys=ON",
             "PRAGMA mmap_size=0",
-            "PRAGMA busy_timeout=5000",
             "PRAGMA synchronous=NORMAL",
         ] {
             connection.execute(sql, &[])?;
