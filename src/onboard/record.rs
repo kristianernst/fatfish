@@ -9,14 +9,14 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::detector::{
     DEFAULT_HOLDBACK_MS, HoldbackBuffer, PendingEvent, PendingFrame, PendingItem, PendingWord,
-    PngPreClickRing, PngRingFrame, PreClickRing, RingPixels, VisualDetector, compute_signature,
+    PngPreClickRing, PngRingFrame, PreClickRing, VisualDetector, compute_signature,
 };
 use super::hot::{HotEventInsert, HotFrameInsert, HotStore};
 use super::segment;
 use super::session::{BoundedSessionState, app_allowed, load_state};
 use super::{
-    MAX_IMAGE_PIXELS, MAX_PNG_BYTES, base64_decode, contains_secret_anywhere, decode_png_rgba,
-    encode_stripped_png, is_keystroke_event, now_wall_ms,
+    MAX_PNG_BYTES, base64_decode, contains_secret_anywhere, decode_png_rgba, encode_stripped_png,
+    is_keystroke_event, now_wall_ms,
 };
 
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -56,14 +56,7 @@ struct FrameMsg {
     cursor_y: Option<i32>,
     #[serde(default)]
     dirty_rect: Option<serde_json::Value>,
-    #[serde(default)]
-    width: Option<u32>,
-    #[serde(default)]
-    height: Option<u32>,
-    #[serde(default)]
-    png_b64: Option<String>,
-    #[serde(default)]
-    rgba_b64: Option<String>,
+    png_b64: String,
     #[serde(default)]
     ax_diff: String,
     #[serde(default)]
@@ -80,12 +73,7 @@ impl Drop for FrameMsg {
         self.bundle.zeroize();
         self.window_title.zeroize();
         self.url.zeroize();
-        if let Some(s) = &mut self.png_b64 {
-            s.zeroize();
-        }
-        if let Some(s) = &mut self.rgba_b64 {
-            s.zeroize();
-        }
+        self.png_b64.zeroize();
         self.ax_diff.zeroize();
     }
 }
@@ -366,18 +354,12 @@ impl<'a> PipeRecorder<'a> {
             self.stats.secret_drops += 1;
             return Ok(());
         }
-        let decoded = decode_frame_payload(
-            msg.png_b64.as_deref(),
-            msg.rgba_b64.as_deref(),
-            msg.width,
-            msg.height,
-        );
         let Ok(DecodedFrame {
             width: w,
             height: h,
             rgba,
             raw_png,
-        }) = decoded
+        }) = decode_frame_payload(&msg.png_b64)
         else {
             self.stats.malformed_lines += 1;
             return Ok(());
@@ -405,10 +387,6 @@ impl<'a> PipeRecorder<'a> {
         if !decision.should_keep() {
             // Still refresh pre-click ring with compressed PNG bytes so an upcoming click
             // has the freshest frame without holding raw RGBA or re-encoding dropped frames.
-            let pixels = match raw_png {
-                Some(png) => RingPixels::Png(png),
-                None => RingPixels::Rgba(rgba),
-            };
             self.ring.push(PngRingFrame {
                 ts_ms,
                 width: w,
@@ -417,23 +395,23 @@ impl<'a> PipeRecorder<'a> {
                 bundle,
                 window_title,
                 url,
-                pixels,
+                png: raw_png,
                 sig,
             });
             self.stats.frames_dropped_visual += 1;
             return self.flush_ready(ts_ms);
         }
 
-        let png_bytes = match raw_png {
-            Some(raw) if raw.len() <= MAX_PNG_BYTES && crate::appshot::is_stripped_png(&raw) => raw,
-            _ => {
+        let png_bytes =
+            if raw_png.len() <= MAX_PNG_BYTES && crate::appshot::is_stripped_png(&raw_png) {
+                raw_png
+            } else {
                 let Ok(encoded) = encode_stripped_png(&rgba, w, h) else {
                     self.stats.malformed_lines += 1;
                     return Ok(());
                 };
                 encoded
-            }
-        };
+            };
 
         if matches!(trigger.as_str(), "click" | "after_click") {
             self.enqueue_before_click(ts_ms, msg.cursor_x, msg.cursor_y);
@@ -460,7 +438,7 @@ impl<'a> PipeRecorder<'a> {
             bundle: bundle.clone(),
             window_title: window_title.clone(),
             url: url.clone(),
-            pixels: RingPixels::Png(png_bytes.clone()),
+            png: png_bytes.clone(),
             sig: sig.clone(),
         });
 
@@ -493,35 +471,25 @@ impl<'a> PipeRecorder<'a> {
         if prev.ts_ms >= ts_ms || ts_ms - prev.ts_ms > 1_000 {
             return;
         }
-        let (before_png, before_crop) = match &prev.pixels {
-            RingPixels::Png(png) => {
-                let stripped_ok =
-                    png.len() <= MAX_PNG_BYTES && crate::appshot::is_stripped_png(png);
-                if stripped_ok && (cursor_x.is_none() || cursor_y.is_none()) {
-                    (png.clone(), None)
-                } else {
-                    let Ok((w, h, rgba)) = decode_png_rgba(png) else {
-                        return;
-                    };
-                    let png_bytes = if stripped_ok {
-                        png.clone()
-                    } else {
-                        let Ok(clean) = encode_stripped_png(&rgba, w, h) else {
-                            return;
-                        };
-                        clean
-                    };
-                    let crop = extract_crop(&rgba, w, h, cursor_x, cursor_y);
-                    (png_bytes, crop)
-                }
-            }
-            RingPixels::Rgba(rgba) => {
-                let Ok(png_bytes) = encode_stripped_png(rgba, prev.width, prev.height) else {
+        let stripped_ok =
+            prev.png.len() <= MAX_PNG_BYTES && crate::appshot::is_stripped_png(&prev.png);
+        let (before_png, before_crop) = if stripped_ok && (cursor_x.is_none() || cursor_y.is_none())
+        {
+            (prev.png.clone(), None)
+        } else {
+            let Ok((w, h, rgba)) = decode_png_rgba(&prev.png) else {
+                return;
+            };
+            let png_bytes = if stripped_ok {
+                prev.png.clone()
+            } else {
+                let Ok(clean) = encode_stripped_png(&rgba, w, h) else {
                     return;
                 };
-                let crop = extract_crop(rgba, prev.width, prev.height, cursor_x, cursor_y);
-                (png_bytes, crop)
-            }
+                clean
+            };
+            let crop = extract_crop(&rgba, w, h, cursor_x, cursor_y);
+            (png_bytes, crop)
         };
         let _ = self.holdback.push_frame(PendingFrame {
             ts_ms: prev.ts_ms,
@@ -710,45 +678,18 @@ struct DecodedFrame {
     width: u32,
     height: u32,
     rgba: Zeroizing<Vec<u8>>,
-    raw_png: Option<Zeroizing<Vec<u8>>>,
+    raw_png: Zeroizing<Vec<u8>>,
 }
 
-fn decode_frame_payload(
-    png_b64: Option<&str>,
-    rgba_b64: Option<&str>,
-    width: Option<u32>,
-    height: Option<u32>,
-) -> Result<DecodedFrame, String> {
-    if let Some(b64) = png_b64 {
-        let raw_png = base64_decode(b64)?;
-        let (w, h, rgba) = decode_png_rgba(&raw_png)?;
-        Ok(DecodedFrame {
-            width: w,
-            height: h,
-            rgba,
-            raw_png: Some(raw_png),
-        })
-    } else if let (Some(b64), Some(w), Some(h)) = (rgba_b64, width, height) {
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
-            return Err("invalid_image_dimensions".into());
-        }
-        let expected = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or("invalid_image_dimensions")?;
-        let rgba = base64_decode(b64)?;
-        if rgba.len() != expected {
-            return Err("invalid_rgba_buffer_len".into());
-        }
-        Ok(DecodedFrame {
-            width: w,
-            height: h,
-            rgba,
-            raw_png: None,
-        })
-    } else {
-        Err("missing_frame_pixels".into())
-    }
+fn decode_frame_payload(png_b64: &str) -> Result<DecodedFrame, String> {
+    let raw_png = base64_decode(png_b64)?;
+    let (w, h, rgba) = decode_png_rgba(&raw_png)?;
+    Ok(DecodedFrame {
+        width: w,
+        height: h,
+        rgba,
+        raw_png,
+    })
 }
 
 enum LineRead {

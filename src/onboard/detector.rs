@@ -517,12 +517,6 @@ impl PreClickRing {
     }
 }
 
-/// Compressed PNG (or raw RGBA fallback) payload kept in the recorder's 2-slot pre-click ring.
-pub(crate) enum RingPixels {
-    Png(Zeroizing<Vec<u8>>),
-    Rgba(Zeroizing<Vec<u8>>),
-}
-
 /// One compressed pre-click frame kept in the recorder's 2-slot `Zeroizing` RAM ring.
 pub(crate) struct PngRingFrame {
     pub ts_ms: i64,
@@ -532,7 +526,7 @@ pub(crate) struct PngRingFrame {
     pub bundle: String,
     pub window_title: String,
     pub url: String,
-    pub pixels: RingPixels,
+    pub png: Zeroizing<Vec<u8>>,
     pub sig: FrameSignature,
 }
 
