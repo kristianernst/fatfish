@@ -89,7 +89,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 pub struct Journal {
     db: Connection,
     directory: PathBuf,
-    _lock: WriterLock,
+    _lock: Option<WriterLock>,
     digest_key: Zeroizing<[u8; 32]>,
     submission_key: Zeroizing<[u8; 32]>,
     owner_principal_id: String,
@@ -223,7 +223,7 @@ impl Journal {
         let mut journal = Self::assemble(
             db,
             directory,
-            lock,
+            Some(lock),
             key,
             owner_principal_id,
             clock,
@@ -301,7 +301,7 @@ impl Journal {
         Ok(Self::assemble(
             db,
             directory,
-            _lock,
+            Some(_lock),
             key,
             owner,
             Some(clock),
@@ -309,10 +309,127 @@ impl Journal {
         ))
     }
 
+    /// Opens a long-lived read-only WAL `Journal` for `fatfish rpc` without keeping `writer.lock`
+    /// inside `Journal`. Returns `(journal, shared_lock_guard, data_version, schema_version)` so
+    /// the caller drops the shared lock as soon as the initial read finishes and never holds
+    /// `writer.lock` across idle waits.
+    pub(crate) fn open_persistent_read_with_views(
+        directory: &Path,
+        key: &[u8],
+        clock: Box<dyn WallClock>,
+        views_dir: Option<PathBuf>,
+    ) -> Result<(Self, SharedLockGuard, i64, i64), String> {
+        if key.len() != 32 || !directory.is_absolute() {
+            return Err("journal_key_or_path_invalid".into());
+        }
+        if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+            return Err("journal_missing_no_reset".into());
+        }
+        let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
+        let path = directory.join("journal.db");
+        refuse_missing_or_empty_journal(&path)?;
+        let lock = WriterLock::take_shared(&directory)?;
+        refuse_plaintext_journal(&path)?;
+        check_wal_for_persistent_read(&directory)?;
+        let cipher = VerifiedCipher::linked()?;
+        let mut db = cipher.open(&path, key, true)?;
+        if !supported_format(&db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?) {
+            return Err("journal_schema_version_blocked".into());
+        }
+        let now = canonical(&wall_utc(clock.wall_ns()))?;
+        let due = if evict::expiry_sweep_due(&db, &now)? {
+            evict::expired(&db, &now)?
+        } else {
+            (false, false)
+        };
+        if due != (false, false) {
+            // Drop the connection before touching locks: LOCK_SH <-> LOCK_EX conversions are not
+            // atomic on Linux/BSD and may transiently release the lock.
+            drop(db);
+            if lock.try_exclusive() {
+                drop(open_verified_snapshot(&cipher, &path, key)?);
+                let _ = cipher.open(&path, key, false).and_then(|writer| {
+                    evict::expire_due_chunk(
+                        &writer,
+                        views_dir.as_deref(),
+                        &now,
+                        evict::EXPIRE_CHUNK_LIMIT,
+                    )?;
+                    if fs::metadata(directory.join("journal.db-wal"))
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                        >= wal_ceiling() / 2
+                    {
+                        let _ = writer.query("PRAGMA wal_checkpoint(TRUNCATE)", &[]);
+                    }
+                    Ok(())
+                });
+            }
+            lock.relock_shared()?;
+            check_wal_for_persistent_read(&directory)?;
+            db = cipher.open(&path, key, true)?;
+            if !supported_format(&db.scalar(
+                "SELECT value FROM schema_meta WHERE key='schema_version'",
+                &[],
+            )?) {
+                return Err("journal_schema_version_blocked".into());
+            }
+        }
+        let owner = text(&db.scalar(
+            "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
+            &[],
+        )?)?
+        .to_owned();
+        let (data_version, schema_version) = db_versions(&db)?;
+        let journal = Self::assemble(db, directory, None, key, owner, Some(clock), views_dir);
+        Ok((journal, SharedLockGuard(lock), data_version, schema_version))
+    }
+
+    /// Acquires a scoped shared lock on `writer.lock` for one read on a persistent `Journal`.
+    pub(crate) fn lock_shared(&self) -> Result<SharedLockGuard, String> {
+        WriterLock::take_shared(&self.directory).map(SharedLockGuard)
+    }
+
+    /// Checks `PRAGMA data_version` (and WAL file hygiene) on a persistent `Journal` to detect
+    /// external writes. Returns `Ok(true)` when external changes occurred (invalidating the
+    /// in-memory vector cache and, if `PRAGMA schema_version` changed, the statement cache).
+    pub(crate) fn sync_external_changes(
+        &self,
+        last_data_version: &mut i64,
+        last_schema_version: &mut i64,
+    ) -> Result<bool, String> {
+        check_wal_for_persistent_read(&self.directory)?;
+        let dv = integer(self.db.scalar("PRAGMA data_version", &[])?)?;
+        if dv == *last_data_version {
+            return Ok(false);
+        }
+        *last_data_version = dv;
+        let sv = integer(self.db.scalar("PRAGMA schema_version", &[])?)?;
+        if sv != *last_schema_version {
+            *last_schema_version = sv;
+            self.db.clear_statement_cache();
+        }
+        if !supported_format(&self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )?) {
+            return Err("journal_schema_version_blocked".into());
+        }
+        self.invalidate_vectors();
+        Ok(true)
+    }
+
+    pub(crate) fn has_encoder(&self) -> bool {
+        self.embed.borrow().encoder.is_some()
+    }
+
     fn assemble(
         db: Connection,
         directory: PathBuf,
-        lock: WriterLock,
+        lock: Option<WriterLock>,
         key: &[u8],
         owner_principal_id: String,
         clock: Option<Box<dyn WallClock>>,
@@ -703,6 +820,33 @@ impl Journal {
 /// release it while a child forked meanwhile still holds the inherited fd (until its exec), so a
 /// prompt reopen after a failed open or drop would see `journal_writer_already_open`.
 struct WriterLock(File);
+
+/// Scoped shared `writer.lock` guard held only for the duration of one persistent-reader call.
+pub(crate) struct SharedLockGuard(#[allow(dead_code)] WriterLock);
+
+fn db_versions(db: &Connection) -> Result<(i64, i64), String> {
+    let data_version = integer(db.scalar("PRAGMA data_version", &[])?)?;
+    let schema_version = integer(db.scalar("PRAGMA schema_version", &[])?)?;
+    Ok((data_version, schema_version))
+}
+
+/// Fail closed on symlinked/non-regular WAL or unrecovered WAL frames without a `-shm` index.
+fn check_wal_for_persistent_read(directory: &Path) -> Result<(), String> {
+    let wal = directory.join("journal.db-wal");
+    match fs::symlink_metadata(&wal) {
+        Ok(meta) if !meta.is_file() => return Err("journal_snapshot_unavailable".into()),
+        Ok(meta) if meta.len() > 0 => {
+            let shm = directory.join("journal.db-shm");
+            if !fs::symlink_metadata(&shm).is_ok_and(|m| m.is_file()) {
+                return Err("journal_snapshot_unavailable".into());
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("journal_snapshot_unavailable".into()),
+    }
+    Ok(())
+}
 
 impl WriterLock {
     fn take(directory: &Path, create: bool) -> Result<Self, String> {

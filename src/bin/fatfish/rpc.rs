@@ -1,6 +1,7 @@
 //! Zero-socket stdio JSONL bridge (`fatfish rpc`): reads one JSON request per line on stdin,
-//! opens a short-lived `Reader` or `Engine` per call (keeping `VerifiedCipher` warm in-process
-//! while never holding `writer.lock` across idle waits), and flushes one JSON reply line on stdout.
+//! keeps a `PRAGMA data_version`-checked read-only `ReaderCache` warm across read calls (never
+//! holding `writer.lock` across idle waits; invalidated immediately on write commands, storage/I/O
+//! errors, or shutdown), and flushes one JSON reply line on stdout.
 
 use std::io::{ErrorKind, Read, Write};
 use std::process::Child;
@@ -8,7 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
-use fatfish::engine::{Engine, Error, Hit, Line, Query, Reader, Reads, Status, Window};
+use fatfish::engine::{Engine, Error, Hit, Line, Query, ReaderCache, Reads, Status, Window};
 use fatfish::ids::Feeder;
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
@@ -216,6 +217,7 @@ impl Cli {
         let mut stdout = std::io::stdout().lock();
         let mut buf = Zeroizing::new(Vec::new());
         let mut embed = BackgroundEmbed::default();
+        let mut reader_cache = ReaderCache::new();
         let max_bytes = usize::try_from(MAX_INPUT_BYTES).unwrap_or(usize::MAX);
         loop {
             embed.reap(self);
@@ -256,10 +258,11 @@ impl Cli {
                 }
             };
             let id = SensitiveValue(req.0.get("id").cloned().unwrap_or(Value::Null));
-            let reply = self.dispatch_rpc(&req.0, wait, &mut embed);
+            let reply = self.dispatch_rpc(&req.0, wait, &mut embed, &mut reader_cache);
             drop(req);
             write_reply(&mut stdout, &id.0, reply)?;
         }
+        reader_cache.invalidate();
         embed.shutdown();
         Ok(0)
     }
@@ -269,6 +272,7 @@ impl Cli {
         req: &Value,
         wait: Duration,
         embed: &mut BackgroundEmbed,
+        reader_cache: &mut ReaderCache,
     ) -> Result<SensitiveValue, Error> {
         let paths = self.paths.as_ref().expect("rpc paths");
         let clock = Rc::new(MonotonicClock::default());
@@ -278,7 +282,7 @@ impl Cli {
             .ok_or_else(|| Error::of("usage"))?;
         match cmd {
             "status" => {
-                let health = Reader::open(paths, clock, wait)?.status()?;
+                let health = reader_cache.with_reader(paths, clock, wait, |r| r.status())?;
                 let hook = feed_git::global_hook_installed(paths);
                 serde_json::to_value(status::payload(&health, &local_offset, hook))
                     .map(SensitiveValue)
@@ -286,7 +290,8 @@ impl Cli {
             }
             "recent" => {
                 let query = rpc_query(req)?;
-                let mut hits = Reader::open(paths, clock, wait)?.recent(&query)?;
+                let mut hits =
+                    reader_cache.with_reader(paths, clock, wait, |r| r.recent(&query))?;
                 let out = hits_value(&hits);
                 hits.iter_mut().for_each(zeroize_hit);
                 out
@@ -297,7 +302,8 @@ impl Cli {
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::of("usage"))?;
                 let query = rpc_query(req)?;
-                let mut hits = Reader::open(paths, clock, wait)?.search(terms, &query)?;
+                let mut hits =
+                    reader_cache.with_reader(paths, clock, wait, |r| r.search(terms, &query))?;
                 let out = hits_value(&hits);
                 hits.iter_mut().for_each(zeroize_hit);
                 out
@@ -309,7 +315,8 @@ impl Cli {
                         .iter()
                         .map(|v| v.as_str().ok_or_else(|| Error::of("usage")))
                         .collect::<Result<_, _>>()?;
-                    let mut hits = Reader::open(paths, clock, wait)?.show_many(&ids)?;
+                    let mut hits =
+                        reader_cache.with_reader(paths, clock, wait, |r| r.show_many(&ids))?;
                     let mut out = SensitiveValue(Value::Array(Vec::with_capacity(hits.len())));
                     let mut err = None;
                     if let Value::Array(arr) = &mut out.0 {
@@ -332,12 +339,14 @@ impl Cli {
                     .get("item_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::of("usage"))?;
-                let mut hit = Reader::open(paths, clock, wait)?.show(id)?;
+                let mut hit = reader_cache.with_reader(paths, clock, wait, |r| r.show(id))?;
                 let out = show_value(&hit);
                 zeroize_hit(&mut hit);
                 out
             }
+            // Write commands immediately drop the cached reader before opening Engine.
             "note" => {
+                reader_cache.invalidate();
                 let text = req
                     .get("text")
                     .and_then(Value::as_str)
@@ -362,6 +371,7 @@ impl Cli {
                 Ok(status_value(&status))
             }
             "capture" => {
+                reader_cache.invalidate();
                 let parsed = match req.get("window") {
                     Some(Value::String(s)) => Window::parse(s.as_bytes()),
                     Some(v @ Value::Object(_)) => {
@@ -570,6 +580,7 @@ mod tests {
             stored: Cell::new(0),
         };
         let mut embed = BackgroundEmbed::default();
+        let mut reader_cache = ReaderCache::new();
         let mut spawned_pids: Vec<i32> = Vec::new();
 
         for i in 0..20usize {
@@ -581,7 +592,7 @@ mod tests {
                 "ref": format!("rpc-z-{i}")
             });
             let reply = cli
-                .dispatch_rpc(&req, Duration::from_secs(5), &mut embed)
+                .dispatch_rpc(&req, Duration::from_secs(5), &mut embed, &mut reader_cache)
                 .unwrap();
             assert_eq!(reply.0["status"], "ok");
             if let Some(child) = embed.backfill.as_ref() {

@@ -1166,3 +1166,163 @@ fn concurrent_status_readers_never_block_each_other() {
     drop(r1);
     fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[test]
+fn reader_cache_reuses_connection_observes_external_writes_and_drops_lock_between_reads() {
+    let (home, mut engine) = home_at("2026-10-08T12:00:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T12:00:00Z",
+        &note("first warm note"),
+    );
+    drop(engine);
+
+    let mut cache = ReaderCache::new();
+    let hits1 = cache
+        .with_reader(&home.paths, home.clock(), Duration::ZERO, |r| {
+            r.recent(&Query::default())
+        })
+        .unwrap();
+    assert_eq!(texts(&hits1), ["first warm note"]);
+    assert_eq!(cache.stats(), (true, 1, 0, 0));
+
+    // Second read reuses the warm SQLCipher connection (no second open).
+    let hits2 = cache
+        .with_reader(&home.paths, home.clock(), Duration::ZERO, |r| {
+            r.search("warm", &Query::default())
+        })
+        .unwrap();
+    assert_eq!(texts(&hits2), ["first warm note"]);
+    assert_eq!(cache.stats(), (true, 1, 1, 0));
+
+    // While cache stays warm and idle, an external writer with wait=0 must succeed (zero lock held).
+    let mut ext = Engine::open(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    ingest_at(
+        &home,
+        &mut ext,
+        "2026-10-08T12:05:00Z",
+        &note("second external note"),
+    );
+    drop(ext);
+
+    // Warm reader detects PRAGMA data_version change and observes the external write immediately
+    // without reopening SQLCipher.
+    let hits3 = cache
+        .with_reader(&home.paths, home.clock(), Duration::ZERO, |r| {
+            r.recent(&Query::default())
+        })
+        .unwrap();
+    assert_eq!(texts(&hits3), ["second external note", "first warm note"]);
+    assert_eq!(cache.stats(), (true, 1, 2, 1));
+
+    // A user-level not_found keeps the warm connection alive.
+    let missing = cache.with_reader(&home.paths, home.clock(), Duration::ZERO, |r| {
+        r.show("00000000-0000-4000-8000-000000000099")
+    });
+    assert_eq!(missing.err().map(|e| e.code), Some("not_found"));
+    assert_eq!(cache.stats(), (true, 1, 3, 1));
+
+    // Explicit invalidate (used on write commands / shutdown) drops the cached handle.
+    cache.invalidate();
+    assert!(!cache.stats().0);
+    let hits4 = cache
+        .with_reader(&home.paths, home.clock(), Duration::ZERO, |r| {
+            r.search("external", &Query::default())
+        })
+        .unwrap();
+    assert_eq!(texts(&hits4), ["second external note"]);
+    assert_eq!(cache.stats(), (true, 2, 3, 1));
+
+    // Widening key permissions invalidates the cached handle and fails closed.
+    fs::set_permissions(&home.paths.key, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = cache
+        .with_reader(&home.paths, home.clock(), Duration::ZERO, |r| r.status())
+        .err()
+        .expect("widened key must fail closed");
+    assert_eq!(err.code, "key_permissions_too_open");
+    assert!(!cache.stats().0);
+    fs::set_permissions(&home.paths.key, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Read-only journal directory falls back cleanly to one-shot Reader::open.
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o500)).unwrap();
+    let ro_hits = cache
+        .with_reader(&home.paths, home.clock(), Duration::ZERO, |r| {
+            r.recent(&Query::default())
+        })
+        .unwrap();
+    assert_eq!(texts(&ro_hits), ["second external note", "first warm note"]);
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn reader_cache_invalidates_vector_cache_on_external_backfill_without_reopening() {
+    use crate::journal::Encoder;
+    use std::sync::Arc;
+
+    struct TopicEncoder;
+    impl Encoder for TopicEncoder {
+        fn model_id(&self) -> &str {
+            crate::journal::MODEL_ID
+        }
+        fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
+            let mut v = vec![0.0f32; 256];
+            if text.contains("paraphrase-target") {
+                v[0] = 1.0;
+            } else {
+                v[1] = 1.0;
+            }
+            Ok(v)
+        }
+        fn embed_query(&self, _text: &str) -> Result<Vec<f32>, String> {
+            let mut v = vec![0.0f32; 256];
+            v[0] = 1.0;
+            Ok(v)
+        }
+    }
+
+    let (home, mut engine) = home_at("2026-10-08T12:00:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T12:00:00Z",
+        &note("initial unrelated note"),
+    );
+    assert_eq!(
+        engine.journal.backfill_with_encoder(&TopicEncoder).unwrap(),
+        1
+    );
+    drop(engine);
+
+    let enc: Arc<dyn Encoder> = Arc::new(TopicEncoder);
+    let mut cache = ReaderCache::new();
+    let first = cache
+        .with_reader(&home.paths, home.clock(), Duration::ZERO, |r| {
+            r.journal().set_encoder(Arc::clone(&enc));
+            r.search("semantic query", &Query::default())
+        })
+        .unwrap();
+    assert!(first.is_empty());
+    assert_eq!(cache.stats(), (true, 1, 0, 0));
+
+    // External writer stores a new semantic match and backfills its vector while cache is warm.
+    let mut ext = Engine::open(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    ingest_at(
+        &home,
+        &mut ext,
+        "2026-10-08T12:05:00Z",
+        &note("paraphrase-target billing retry"),
+    );
+    assert_eq!(ext.journal.backfill_with_encoder(&TopicEncoder).unwrap(), 1);
+    drop(ext);
+
+    // Warm reader sees PRAGMA data_version change, invalidates its vector cache while keeping the
+    // SQLCipher connection + encoder warm, and immediately returns the new semantic match!
+    let second = cache
+        .with_reader(&home.paths, home.clock(), Duration::ZERO, |r| {
+            r.search("semantic query", &Query::default())
+        })
+        .unwrap();
+    assert_eq!(texts(&second), ["paraphrase-target billing retry"]);
+    assert_eq!(cache.stats(), (true, 1, 1, 1));
+}

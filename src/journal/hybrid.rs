@@ -277,7 +277,7 @@ struct Cache {
 
 #[derive(Default)]
 pub(super) struct Embed {
-    encoder: Option<Arc<dyn Encoder>>,
+    pub(super) encoder: Option<Arc<dyn Encoder>>,
     generation: u64,
     cache: Option<Cache>,
     /// Installed model, loaded on the first query that has vectors to rank.
