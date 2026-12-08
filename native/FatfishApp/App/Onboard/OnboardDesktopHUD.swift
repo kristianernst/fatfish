@@ -22,8 +22,10 @@ struct OrbHUD: View {
                     DreamyOrb(phase: onboard.flow.phase)
                         .glassEffectID("orb", in: glass)
                         .onTapGesture { set(onboard.surface == .orb ? .capsule : .orb) }
+                        .help(onboard.surface == .orb ? "Open note field" : "Close note field")
                         .accessibilityAddTraits(.isButton)
                         .accessibilityHint(onboard.surface == .orb ? "Opens the note field" : "Closes the note field")
+                        .accessibilityAction { set(onboard.surface == .orb ? .capsule : .orb) }
                 }
                 if onboard.surface == .sheet {
                     NotesSheet(openApp: openApp).glassEffectID("sheet", in: glass)
@@ -67,6 +69,7 @@ private struct NoteCapsule: View {
                 } else {
                     TextField("Add a note…", text: $note)
                         .textFieldStyle(.plain)
+                        .accessibilityLabel("Note")
                         .onSubmit {
                             onboard.submit(note)
                             note = ""
@@ -126,7 +129,8 @@ private struct NotesSheet: View {
         let palette = AppPalette.of(scheme)
         let onboard = model.onboard
         let phase = onboard.flow.phase
-        let quiet = palette.ink.color.opacity(0.58)
+        // 0.64 keeps quiet words above 4.5:1 on light glass.
+        let quiet = palette.ink.color.opacity(0.64)
         let hairline = palette.ink.color.opacity(scheme == .dark ? 0.1 : 0.12)
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {

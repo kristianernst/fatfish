@@ -266,7 +266,7 @@ final class OnboardModel {
 
     /// Takes a keyframe out of the draft and out of what the recorder holds.
     func remove(_ id: EvidenceFrame.ID) {
-        guard withAnimation(Motion.unfold, { brief.remove(id) }) else { return }
+        guard withAnimation(Motion.adaptive(Motion.unfold), { brief.remove(id) }) else { return }
         thumbnails[id] = nil
         send(.taint(tsMs: id, windowMs: 0, reason: .removed))
     }
@@ -274,7 +274,7 @@ final class OnboardModel {
     /// Changes the brief, and lets the orb show it writing for a moment.
     @discardableResult
     func write<Result>(_ change: (inout TaskBrief) -> Result) -> Result {
-        let result = withAnimation(Motion.quick) { change(&brief) }
+        let result = withAnimation(Motion.adaptive(Motion.quick)) { change(&brief) }
         flow.isWriting = true
         writingTask?.cancel()
         writingTask = Task {

@@ -7,6 +7,7 @@ import Testing
 @Suite @MainActor struct StatusBarControllerTests {
     @Test func updateMenuItemUpdatesDynamicallyAndInvokesCallbacks() throws {
         _ = NSApplication.shared
+        var settingsClicks = 0
         var updateClicks = 0
         var quitClicks = 0
 
@@ -14,10 +15,17 @@ import Testing
             fish: NSImage(),
             statusItem: nil,
             open: {},
+            openSettings: { settingsClicks += 1 },
             capture: {},
             onboard: {},
             checkForUpdates: { updateClicks += 1 },
             quit: { quitClicks += 1 })
+
+        let settingsIndex = controller.menu.index(of: controller.settingsItem)
+        #expect(settingsIndex >= 0)
+        #expect(controller.settingsItem.title == "Settings…")
+        controller.menu.performActionForItem(at: settingsIndex)
+        #expect(settingsClicks == 1)
 
         #expect(controller.updateItem.title == "Check for updates…")
         let updateIndex = controller.menu.index(of: controller.updateItem)

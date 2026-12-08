@@ -29,9 +29,23 @@ enum Snapshot {
             ("timeline-reduced-transparency", .light, true, AnyView(TimelinePlate()), {}),
             ("appshot-hud-light", .light, false, AnyView(HUDPlate()), {}),
             ("appshot-hud-dark", .dark, false, AnyView(HUDPlate()), {}),
-            ("settings-light", .light, false, AnyView(SettingsPlate()), {}),
-            ("settings-dark", .dark, false, AnyView(SettingsPlate()), {}),
+            ("settings-light", .light, false, AnyView(SettingsPlate()), {
+                model.settingsTab = .sources
+            }),
+            ("settings-dark", .dark, false, AnyView(SettingsPlate()), {
+                model.settingsTab = .permissions
+            }),
+            ("settings-updates-dark", .dark, false, AnyView(SettingsPlate()), {
+                model.settingsTab = .updates
+            }),
+            ("settings-data-dark", .dark, false, AnyView(SettingsPlate()), {
+                model.settingsTab = .data
+            }),
+            ("timeline-empty-dark", .dark, false, AnyView(TimelinePlate()), {
+                model.setSyntheticEmptyTimeline()
+            }),
             ("setup-welcome-dark", .dark, false, AnyView(SetupPlate()), {
+                await model.refresh()
                 model.setupStep = .journal
             }),
             ("setup-permissions-light", .light, false, AnyView(SetupPlate()), {
@@ -100,37 +114,67 @@ private struct TimelinePlate: View {
 struct ToolbarStandIn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let hasUpdate = model.updateState.availableUpdate != nil
+        let symbols = (hasUpdate ? ["arrow.down.circle"] : []) + [
+            model.isShowingOnboard ? "text.bubble.fill" : "text.bubble",
+            "square.and.pencil",
+            "gearshape",
+        ]
         HStack(spacing: 8) {
             if case .attention(let sentence) = model.fishState { AttentionLabel(sentence: sentence) }
             Spacer()
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                Text("Search")
-                Spacer()
+                    .foregroundStyle(palette.ink2.color)
+                Text(model.query.isEmpty ? "Search" : model.query)
+                    .foregroundStyle(model.query.isEmpty ? palette.ink2.color : palette.ink.color)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+                if !model.query.isEmpty {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink3.color)
+                }
             }
             .font(.control)
-            .foregroundStyle(palette.ink2.color)
             .padding(.horizontal, 10)
             .frame(width: 220, height: Metric.controlHeight)
-            .glassSurface()
-            ForEach([model.isShowingOnboard ? "text.bubble.fill" : "text.bubble", "square.and.pencil", "gearshape"], id: \.self) { symbol in
-                Image(systemName: symbol)
-                    .font(.control)
-                    .foregroundStyle(palette.ink.color)
-                    .frame(width: Metric.controlHeight + 4, height: Metric.controlHeight)
-                    .glassSurface()
+            .glassSurface(style: .subtle)
+            HStack(spacing: 0) {
+                ForEach(symbols, id: \.self) { symbol in
+                    Image(systemName: symbol)
+                        .font(.control)
+                        .foregroundStyle(palette.ink.color)
+                        .overlay(alignment: .topTrailing) {
+                            if symbol == "arrow.down.circle" {
+                                Circle()
+                                    .fill(palette.live.color)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
+                        .frame(width: 32, height: Metric.controlHeight)
+                }
             }
+            .glassSurface(style: .subtle)
         }
         .padding(.horizontal, Metric.gutter)
         .frame(height: Metric.toolbarHeight)
-        // The timeline's surface and hairline run up under the toolbar, as in the window.
+        // The timeline's surface and hairline run up under the toolbar only when the split is shown.
         .background {
-            HStack(spacing: 0) {
-                palette.surface.color.frame(width: Metric.timelineWidth - Metric.hairline)
-                palette.line.color.frame(width: Metric.hairline)
+            if model.showsTimelineSplit {
+                let hairline = Metric.hairline(contrast: contrast)
+                HStack(spacing: 0) {
+                    palette.surface.color.frame(width: Metric.timelineWidth - hairline)
+                    palette.line.color.frame(width: hairline)
+                    palette.canvas.color
+                }
+            } else {
                 palette.canvas.color
             }
         }

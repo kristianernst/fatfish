@@ -10,15 +10,23 @@ struct TimelineWindowView: View {
     var body: some View {
         @Bindable var model = model
         content
-            .frame(minWidth: 820, minHeight: 520)
+            .frame(
+                minWidth: Metric.minWindow.width,
+                idealWidth: Metric.window.width,
+                minHeight: Metric.minWindow.height,
+                idealHeight: Metric.window.height)
             .toolbar { toolbar }
             .searchable(text: $model.query, placement: .toolbar, prompt: "Search")
             .searchFocused($searchFocused)
             .sheet(item: $model.sheet) { sheet in
-                switch sheet {
-                case .settings: SettingsSheetView()
-                case .note: QuickNoteView()
+                Group {
+                    switch sheet {
+                    case .settings: SettingsSheetView()
+                    case .note: QuickNoteView()
+                    }
                 }
+                // Every sheet stands on Liquid Glass: vibrancy under a calm veil, solid when reduced.
+                .presentationBackground { WindowBackdrop(surface: .sheet) }
             }
             .onChange(of: model.searchRequests) { searchFocused = true }
             .task(id: [model.query, model.scope.rawValue]) {
@@ -38,7 +46,10 @@ struct TimelineWindowView: View {
         let showsOnboard = !showsSetup && model.isShowingOnboard && model.onboard.isOpen
         return ZStack {
             if showsSetup {
-                FirstRunSetupView().transition(.opacity)
+                // The window is clear for vibrancy, so setup stands on the same ground the timeline does.
+                FirstRunSetupView()
+                    .background { WindowBackdrop(surface: .canvas).ignoresSafeArea() }
+                    .transition(.opacity)
             } else if showsOnboard {
                 OnboardView().transition(.opacity)
             } else {
@@ -52,14 +63,16 @@ struct TimelineWindowView: View {
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         // A healthy fish says nothing here either; first-run setup already explains itself in full.
         if !model.showsFirstRunSetup, case .attention(let sentence) = model.fishState {
-            ToolbarItem(placement: .navigation) { AttentionLabel(sentence: sentence) }
+            ToolbarItem(placement: .navigation) {
+                AttentionLabel(sentence: sentence) {
+                    model.openSettings(model.attentionSettingsTab)
+                }
+            }
         }
         if !model.showsFirstRunSetup, let update = model.updateState.availableUpdate {
             ToolbarItem(placement: .primaryAction) {
-                Button("Update \(update.version.description)", systemImage: "arrow.down.circle") {
-                    model.sheet = .settings
-                }
-                .help("fatfish \(update.version.description) is available — open Settings to install")
+                Button("Update", systemImage: "arrow.down.circle") { model.openSettings(.updates) }
+                    .help("Update to \(update.version.description)")
             }
         }
         ToolbarItem(placement: .primaryAction) {
@@ -78,30 +91,52 @@ struct TimelineWindowView: View {
                 .disabled(model.isNotInitialized)
         }
         ToolbarItem(placement: .primaryAction) {
-            Button("Settings", systemImage: "gearshape") { model.sheet = .settings }
+            Button("Settings", systemImage: "gearshape") { model.openSettings() }
                 .help("Settings (⌘,)")
-                .disabled(model.isNotInitialized)
         }
     }
 }
 
 struct AttentionLabel: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let sentence: String
+    var action: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 6) {
-            StatusDot(color: AppPalette.attention)
-            Text(sentence).font(.control).foregroundStyle(AppPalette.of(scheme).ink.color)
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let label = HStack(spacing: 6) {
+            StatusDot(color: palette.attention)
+            Text(sentence)
+                .font(.control)
+                .foregroundStyle(palette.ink.color)
+                .lineLimit(1)
         }
         .padding(.horizontal, 10)
-        .accessibilityElement(children: .combine)
+        .contentShape(.capsule)
+        if let action {
+            Button(action: action) { label }
+                .buttonStyle(.plain)
+                .help("Open Settings")
+                .accessibilityHint("Opens Settings")
+        } else {
+            label.accessibilityElement(children: .combine)
+        }
     }
 }
 
-/// The window's content: the timeline on its surface, a hairline, the reading column. Pure SwiftUI, so a plate
-/// draws exactly what the window shows. The keyboard lives here: ↑ ↓ or j k choose, Return steps
-/// into the moment, Space opens an item large, / searches, Esc backs out one step.
+extension AppModel {
+    /// The timeline and reading column side by side. Not while the first status is on its way, and
+    /// not when there is nothing at all to list: then the whole window is one empty canvas.
+    var showsTimelineSplit: Bool {
+        !(status == nil && !isSynthetic) && !(sections.isEmpty && !isFiltered)
+    }
+}
+
+/// The window's content: the timeline on its frosted rail, a hairline, the reading column. Pure
+/// SwiftUI, so a plate draws exactly what the window shows. The keyboard lives here: ↑ ↓ or j k
+/// choose, Home End and Page Up Page Down jump, Tab switches column, Return steps into the moment,
+/// Space opens an item large, / searches, Esc backs out one step.
 struct TimelineContent: View {
     private enum Pane {
         case timeline, reading
@@ -109,29 +144,45 @@ struct TimelineContent: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let searchActive: Bool
     @State private var pane = Pane.timeline
     @FocusState private var hasKeyboard: Bool
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
-        HStack(spacing: 0) {
-            TimelineColumn(showsScopes: searchActive || model.isFiltered) {
-                pane = .timeline
-                hasKeyboard = true
-            }
-            .frame(width: Metric.timelineWidth)
-            .background(palette.surface.color)
-            .overlay(alignment: .trailing) { palette.line.color.frame(width: Metric.hairline).ignoresSafeArea() }
-            ReadingColumn(highlightsItem: pane == .reading) {
-                pane = .reading
-                hasKeyboard = true
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        Group {
+            if model.showsTimelineSplit {
+                HStack(spacing: 0) {
+                    TimelineColumn(showsScopes: searchActive || model.isFiltered) {
+                        pane = .timeline
+                        hasKeyboard = true
+                    }
+                    .frame(width: Metric.timelineWidth)
+                    .background { WindowBackdrop(surface: .sidebar).ignoresSafeArea() }
+                    .overlay(alignment: .trailing) {
+                        palette.line.color.frame(width: Metric.hairline(contrast: contrast)).ignoresSafeArea()
+                    }
+                    ReadingColumn(highlightsItem: pane == .reading) {
+                        pane = .reading
+                        hasKeyboard = true
+                    }
+                }
+            } else if model.status == nil && !model.isSynthetic {
+                // The bare ground while the first status returns, so no empty state flashes by.
+                Color.clear
+            } else {
+                EmptyTimelineCanvas()
             }
         }
-        .background(palette.canvas.color)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityHidden(model.inspected != nil)
+        .background { WindowBackdrop(surface: .canvas).ignoresSafeArea() }
         .overlay {
-            if let item = model.inspected { InspectOverlay(item: item) }
+            if let item = model.inspected { InspectOverlay(item: item).transition(.opacity) }
         }
+        .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.inspected?.id)
         .focusable(interactions: .edit)
         .focused($hasKeyboard)
         .focusEffectDisabled()
@@ -139,12 +190,22 @@ struct TimelineContent: View {
         .onAppear { hasKeyboard = true }
         .onChange(of: searchActive) { if !searchActive { hasKeyboard = true } }
         .onChange(of: model.selection) { pane = .timeline }
+        // A closed sheet or overlay hands the keyboard back, so the arrows work without a click.
+        .onChange(of: model.sheet) { _, sheet in if sheet == nil { hasKeyboard = true } }
+        .onChange(of: model.inspected) { _, item in if item == nil { hasKeyboard = true } }
     }
 
     private func press(_ press: KeyPress) -> KeyPress.Result {
         switch press.key {
         case .upArrow, "k": step(-1)
         case .downArrow, "j": step(1)
+        case .pageUp: step(-10)
+        case .pageDown: step(10)
+        case .home: step(-count)
+        case .end: step(count)
+        case .tab where press.modifiers.isEmpty:
+            pane = pane == .timeline ? .reading : .timeline
+            if pane == .reading, model.itemSelection == nil { model.moveItem(0) }
         case .return:
             pane = .reading
             if model.itemSelection == nil { model.moveItem(0) }
@@ -166,6 +227,11 @@ struct TimelineContent: View {
         return .handled
     }
 
+    /// As many steps as the focused column has rows: enough to reach either end.
+    private var count: Int {
+        pane == .reading ? model.selected?.items.count ?? 0 : model.sections.reduce(0) { $0 + $1.moments.count }
+    }
+
     private func step(_ delta: Int) {
         if pane == .reading { model.moveItem(delta) } else { model.move(delta) }
     }
@@ -174,6 +240,7 @@ struct TimelineContent: View {
 private struct TimelineColumn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     let showsScopes: Bool
     let takeKeyboard: () -> Void
@@ -193,7 +260,7 @@ private struct TimelineColumn: View {
     }
 
     @ViewBuilder private var rows: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         if model.sections.isEmpty {
             EmptyTimeline()
         } else {
@@ -209,16 +276,21 @@ private struct TimelineColumn: View {
                     ForEach(section.moments) { moment in
                         MomentRow(moment: moment, selected: moment.id == model.selection)
                             .id(moment.id)
-                            .onTapGesture {
-                                model.selection = moment.id
-                                takeKeyboard()
-                            }
+                            .onTapGesture { choose(moment) }
+                            .accessibilityAction { choose(moment) }
                     }
                 }
             }
             .padding(.horizontal, Metric.gutter)
             .padding(.bottom, Metric.gutter)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Timeline")
         }
+    }
+
+    private func choose(_ moment: Moment) {
+        model.selection = moment.id
+        takeKeyboard()
     }
 }
 
@@ -226,21 +298,23 @@ private struct TimelineColumn: View {
 private struct MomentRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let moment: Moment
     let selected: Bool
     @State private var hovered = false
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
-        // The selected row is a cool grey pill with a hairline edge; the stack's rings take its colour.
-        let fill = selected ? palette.selection.color : hovered ? palette.panel.color : palette.surface.color
-        let pill = RoundedRectangle(cornerRadius: Metric.rowRadius, style: .continuous)
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        // At rest the frosted rail shows through. The stack's rings stay opaque, so tucked tiles
+        // never show through each other.
+        let fill = selected ? palette.selection.color : hovered ? palette.hoverFill : .clear
+        let ring = selected ? palette.selection.color : hovered ? palette.panel.color : palette.surface.color
         HStack(spacing: 10) {
             // Every time in a column is as wide as the widest, so the icons line up.
             Text(model.clock.widestTime).hidden()
                 .overlay(alignment: .leading) { Text(model.clock.time(moment.startedAt)).foregroundStyle(palette.ink3.color) }
                 .font(.rowTime)
-            IconStack(items: moment.leadItems, ring: fill)
+            IconStack(items: moment.leadItems, ring: ring)
                 .frame(width: IconStack.width(Metric.icon), alignment: .leading)
             Text(moment.title)
                 .font(.rowTitle)
@@ -250,8 +324,8 @@ private struct MomentRow: View {
         }
         .padding(.horizontal, Metric.rowInset)
         .frame(height: Metric.rowHeight)
-        .background(fill, in: pill)
-        .overlay { if selected { pill.strokeBorder(palette.border.color.opacity(0.7), lineWidth: Metric.hairline) } }
+        .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+        .overlay(alignment: .leading) { SelectionBar(visible: selected) }
         .contentShape(.rect)
         .onHover { hovered = $0 }
         .accessibilityElement(children: .combine)
@@ -259,24 +333,34 @@ private struct MomentRow: View {
     }
 }
 
-/// Where a search looks. Shown only while the search field has the cursor, or a filter is on.
+/// Where a search looks. Shown only while the search field has the cursor, or a filter is on. A
+/// strip of subtle glass; the chosen scope is a selection-grey segment in full ink.
 private struct ScopeBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
-        HStack(spacing: 4) {
-            ForEach(SearchScope.allCases) { scope in
-                Button(scope.label) { model.scope = scope }
-                    .buttonStyle(.plain)
-                    .font(.control)
-                    .foregroundStyle(scope == model.scope ? palette.ink.color : palette.ink2.color)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(scope == model.scope ? palette.selection.color : .clear, in: .rect(cornerRadius: Metric.pillRadius))
-                    .contentShape(.rect)
-                    .accessibilityAddTraits(scope == model.scope ? .isSelected : [])
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        HStack(spacing: 0) {
+            GlassEffectContainer {
+                HStack(spacing: 2) {
+                    ForEach(SearchScope.allCases) { scope in
+                        let chosen = scope == model.scope
+                        Button(scope.label) { model.scope = scope }
+                            .buttonStyle(.plain)
+                            .font(.compactControl)
+                            .foregroundStyle(chosen ? palette.ink.color : palette.ink2.color)
+                            .padding(.horizontal, 10)
+                            .frame(height: Metric.compactControlHeight - 4)
+                            .background(chosen ? palette.selection.color : .clear, in: .capsule)
+                            .contentShape(.capsule)
+                            .accessibilityAddTraits(chosen ? .isSelected : [])
+                    }
+                }
+                .padding(2)
+                .frame(height: Metric.compactControlHeight)
+                .glassSurface(in: .capsule, style: .subtle)
             }
             Spacer(minLength: 0)
         }
@@ -287,74 +371,121 @@ private struct ScopeBar: View {
     }
 }
 
-/// What the timeline says when it has no rows: why, in words, and the one thing to do about it.
+/// What the timeline says when it has no rows: why, in a few words, and the one thing to do about it.
 private struct EmptyTimeline: View {
     private static let installCommand = "curl -fsSL https://github.com/kristianernst/fatfish/releases/latest/download/install-release.sh | sh"
 
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var copiedCommand = false
+    /// How far the words sit in from the column's edge; the full-window canvas centres them instead.
+    var inset = Metric.gutter + Metric.rowInset
+    var centered = false
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.controlStrong).foregroundStyle(palette.ink.color)
-            Text(detail).font(.control).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
-            if case .failure(.notInstalled) = model.status {
-                HStack(spacing: 8) {
-                    Text(Self.installCommand)
-                        .font(.readingCode)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(palette.ink.color)
-                        .padding(.horizontal, 10)
-                        .frame(height: Metric.controlHeight)
-                        .background(palette.panel.color, in: .rect(cornerRadius: Metric.rowRadius))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: Metric.rowRadius)
-                                .strokeBorder(palette.border.color.opacity(0.65), lineWidth: Metric.hairline)
-                        }
-                    Button(copiedCommand ? "Copied" : "Copy") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(Self.installCommand, forType: .string)
-                        copiedCommand = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(2))
-                            copiedCommand = false
-                        }
-                    }
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        VStack(alignment: centered ? .center : .leading, spacing: 8) {
+            Text(title).font(.emptyTitle).foregroundStyle(palette.ink.color)
+            if let detail {
+                Text(detail).font(.control).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
+            }
+            actions(palette)
+        }
+        .multilineTextAlignment(centered ? .center : .leading)
+        .padding(inset)
+        .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+    }
+
+    @ViewBuilder private func actions(_ palette: AppPalette) -> some View {
+        if case .failure(.notInstalled) = model.status {
+            HStack(spacing: 4) {
+                Text(Self.installCommand)
+                    .font(.readingCode)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(palette.ink.color)
+                    .padding(.horizontal, 10)
+                    .frame(height: Metric.controlHeight)
+                    .background(palette.quietFill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+                IconButton(
+                    title: copiedCommand ? "Copied" : "Copy install command",
+                    symbol: copiedCommand ? "checkmark" : "doc.on.doc",
+                    action: copy)
+            }
+            .padding(.top, 4)
+            retry.padding(.top, 2)
+        } else if case .failure(.journalUnavailable) = model.status {
+            retry.padding(.top, 4)
+        } else if case .success(let health) = model.status, !model.isFiltered {
+            if health.sources.contains(where: \.isOn) {
+                Button("New note") { model.sheet = .note }
                     .buttonStyle(PillButtonStyle(kind: .primary))
-                }
-                .padding(.top, 4)
-                Button("Check again") { Task { await model.refresh() } }
-                    .buttonStyle(PillButtonStyle())
-                    .padding(.top, 2)
-            } else if case .failure(.journalUnavailable) = model.status {
-                Button("Check again") { Task { await model.refresh() } }
-                    .buttonStyle(PillButtonStyle())
-                    .padding(.top, 4)
-            } else if case .success = model.status, !model.isFiltered {
-                Button("Choose what to capture") { model.sheet = .settings }
+                    .padding(.top, 6)
+            } else {
+                Button("Choose sources") { model.openSettings(.sources) }
                     .buttonStyle(PillButtonStyle(kind: .primary))
                     .padding(.top, 6)
             }
+        } else if model.isFiltered {
+            Button("Clear search") { model.clearSearch() }
+                .buttonStyle(PillButtonStyle())
+                .padding(.top, 6)
         }
-        .padding(Metric.gutter + Metric.rowInset)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var retry: some View {
+        Button { Task { await model.refresh() } } label: { Label("Retry", systemImage: "arrow.clockwise") }
+            .buttonStyle(PillButtonStyle())
+    }
+
+    private func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(Self.installCommand, forType: .string)
+        copiedCommand = true
+        AccessibilityNotification.Announcement("Copied").post()
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            copiedCommand = false
+        }
     }
 
     private var title: String {
         if case .failure(let error) = model.status { return error.sentence }
-        return model.isFiltered ? "No matches" : "Nothing captured yet"
+        return model.isFiltered ? "No matches" : "Nothing yet"
     }
 
-    private var detail: String {
+    private var detail: String? {
         switch model.status {
-        case .failure(.notInstalled): "Install the fatfish CLI, then click Check again."
-        case .failure(.notInitialized): "Set up fatfish on this Mac to get started."
-        case .failure(.journalUnavailable): "Run fatfish status in a terminal to check your key or journal permissions."
-        case .failure: "Run fatfish status in a terminal to see why."
-        default: model.isFiltered ? "Try fewer or different words." : "fatfish starts when you say so. What it keeps stays on this Mac, encrypted."
+        case .failure(.notInstalled): "Install the fatfish CLI:"
+        case .failure(.journalUnavailable): "Check the folder and key permissions."
+        case .failure: nil
+        case .success where model.isFiltered: nil
+        case .success(let health) where health.sources.contains(where: \.isOn): "Press ⌃⌥⌘F to capture a window."
+        default: "Every source is off until you turn it on."
         }
+    }
+}
+
+/// The whole window, when nothing exists yet: a glass medallion and a few words, centred on the
+/// window's own ground. No card, no edge.
+private struct EmptyTimelineCanvas: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        VStack(spacing: 12) {
+            Image(systemName: "fish")
+                .font(.emptySymbol)
+                .foregroundStyle(palette.icon.color)
+                .frame(width: 56, height: 56)
+                .glassSurface(in: .circle, style: .subtle)
+                .accessibilityHidden(true)
+            EmptyTimeline(inset: 0, centered: true)
+        }
+        .frame(maxWidth: 360)
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
