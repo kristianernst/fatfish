@@ -465,6 +465,8 @@ private struct ShortcutRecorderPill: View {
 /// The three macOS permissions fatfish can use.
 struct PermissionsGroup: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         PermissionRow(
@@ -478,6 +480,14 @@ struct PermissionsGroup: View {
         PermissionRow(
             name: "Microphone", detail: "Dictation in /onboard",
             allowed: model.permissions.microphone, permission: .microphone)
+        if !model.isSynthetic && PermissionProbe.isAdHocSigned && !model.permissions.allCaptureAllowed {
+            RowDivider()
+            Text("Ad-hoc builds reset macOS permissions on update. If a switch already looks on in System Settings, use ··· → Reset.")
+                .font(.quiet)
+                .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 6)
+        }
     }
 }
 

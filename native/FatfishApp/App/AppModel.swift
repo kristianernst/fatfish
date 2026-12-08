@@ -197,11 +197,13 @@ final class AppModel {
             transport = nil
             client = FatfishClient(backend: synthetic)
             onboard = OnboardModel(synthetic: synthetic)
+            permissions = SyntheticFatfishData.permissions
         } else {
             let live = FatfishTransport()
             transport = live
             client = FatfishClient(backend: live)
             onboard = OnboardModel(transport: live)
+            permissions = PermissionProbe.read()
             setupStep = SetupProgressStore.load()
             automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
             let savedShortcuts = ShortcutPreferencesStore.loadPair()

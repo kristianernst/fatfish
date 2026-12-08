@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import FatfishCore
+import Security
 
 /// What macOS lets this app do. `read` only looks, so it is safe at launch. macOS asks the person
 /// only from `openSettings`, which runs on a click.
@@ -36,6 +37,26 @@ public enum PermissionProbe {
     public static let runningAppURL: URL? = appBundleURL()
     public static let runningAppIcon: NSImage = appIconImage(for: runningAppURL)
     public static let fallbackAppIcon: NSImage = appIconImage(for: nil)
+
+    /// True when the running app bundle carries an ad-hoc code signature (per-build CDHash),
+    /// which causes macOS TCC to invalidate Accessibility and Screen Recording on updates.
+    /// Strictly inspects our own code signature; never touches the Keychain.
+    public static let isAdHocSigned: Bool = {
+        var selfCode: SecCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else { return false }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let staticCode else { return false }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+            let dict = info as? [String: Any],
+            let flags = dict[kSecCodeInfoFlags as String] as? UInt32
+        else { return false }
+        return isAdHocFlags(flags)
+    }()
+
+    public static func isAdHocFlags(_ flags: UInt32) -> Bool {
+        (flags & SecCodeSignatureFlags.adhoc.rawValue) != 0
+    }
 
     /// The `.app` bundle a person can drag into System Settings -> Privacy & Security.
     /// Prefers the running `.app` bundle, falling back to installed `~/Applications/fatfish.app`
