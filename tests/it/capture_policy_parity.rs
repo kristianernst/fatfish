@@ -263,8 +263,7 @@ fn walker_looks_secret_catches_all_core_secret_patterns() {
 }
 
 #[test]
-#[ignore = "X-2 handled in Stream B"]
-fn core_looks_secret_matches_walker_ghu_ghr_bearer_x2() {
+fn core_looks_secret_matches_walker_ghu_ghr_bearer() {
     for sample in [
         "ghu_1234567890abcdef1234567890abcdef",
         "ghr_1234567890abcdef1234567890abcdef",
@@ -272,11 +271,11 @@ fn core_looks_secret_matches_walker_ghu_ghr_bearer_x2() {
     ] {
         assert!(
             walker_looks_secret(sample),
-            "walker catches X-2 sample {sample:?}"
+            "walker catches secret sample {sample:?}"
         );
         assert!(
             core_looks_secret(sample),
-            "core misses X-2 sample {sample:?}"
+            "core misses secret sample {sample:?}"
         );
     }
 }
