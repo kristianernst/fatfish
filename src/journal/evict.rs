@@ -4,6 +4,10 @@
 use super::*;
 
 const QUERY_PAGE: usize = 1000;
+/// Minimum interval between automatic physical expiry sweeps on open/write.
+/// Reads always filter `expires_at_utc > now` immediately with zero visibility lag.
+const EXPIRY_CADENCE_SECS: i64 = 3600;
+const LAST_EXPIRY_KEY: &str = "last_expiry_at";
 
 /// Live image payload total driven from the refs covering index, reading `length(data)` from
 /// the record header instead of walking overflow pages for `encoded_bytes`.
@@ -143,15 +147,30 @@ impl Journal {
         Ok(evicted)
     }
 
-    pub fn expire(&mut self, now: &str) -> Result<(), String> {
-        let result = self.expire_inner(now);
+    /// Automatic maintenance on open/write: runs physical expiry at most once per hour
+    /// while still finishing any previously committed `cleanup_pending` checkpoint.
+    pub(super) fn expire_if_due(&mut self, now: &str) -> Result<(), String> {
+        let result = self.expire_inner(now, true);
         self.maintenance_failed = result.is_err();
         result
     }
 
-    fn expire_inner(&mut self, now: &str) -> Result<(), String> {
+    /// Forced physical expiry sweep (unthrottled): used by explicit `forget`, storage
+    /// quota reclamation, and forced retention maintenance.
+    pub fn expire(&mut self, now: &str) -> Result<(), String> {
+        let result = self.expire_inner(now, false);
+        self.maintenance_failed = result.is_err();
+        result
+    }
+
+    fn expire_inner(&mut self, now: &str, throttled: bool) -> Result<(), String> {
         let now = canonical(now)?;
-        let (records, gaps) = expired(&self.db, &now)?;
+        let run_sweep = !throttled || expiry_sweep_due(&self.db, &now)?;
+        let (records, gaps) = if run_sweep {
+            expired(&self.db, &now)?
+        } else {
+            (false, false)
+        };
         if !records && !gaps {
             if self.db.scalar(
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
@@ -192,6 +211,23 @@ impl Journal {
         let _ = self.truncate_wal()?;
         Ok(())
     }
+}
+
+/// True when at least one hour has elapsed since the last physical expiry sweep
+/// (or no sweep has been recorded yet, or wall time moved backwards).
+pub(super) fn expiry_sweep_due(db: &Connection, now: &str) -> Result<bool, String> {
+    let Cell::Text(last) = db.scalar(
+        "SELECT value FROM schema_meta WHERE key=?1",
+        &[Param::Text(LAST_EXPIRY_KEY)],
+    )?
+    else {
+        return Ok(true);
+    };
+    let Ok(last_at) = OffsetDateTime::parse(&last, &Rfc3339) else {
+        return Ok(true);
+    };
+    let now_at = OffsetDateTime::parse(now, &Rfc3339).map_err(|_| "journal_wall_time_invalid")?;
+    Ok(now_at < last_at || now_at - last_at >= Duration::seconds(EXPIRY_CADENCE_SECS))
 }
 
 /// What expiry deletes at `now` (canonical): (records, coverage gaps).
@@ -316,6 +352,11 @@ pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
         db.execute(
             "DELETE FROM session_frames WHERE created_at<=?1",
             &[Param::Text(&gaps_before)],
+        )?;
+        db.execute(
+            "INSERT INTO schema_meta VALUES(?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            &[Param::Text(LAST_EXPIRY_KEY), Param::Text(now)],
         )?;
         collect_orphans(db)
     })

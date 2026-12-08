@@ -2,7 +2,7 @@ use super::*;
 
 fn persisted() -> Value {
     serde_json::from_str(include_str!(
-        "../../tests/fixtures/journal/observation-text.json"
+        "../../tests/fixtures/journal/observation-agent.json"
     ))
     .unwrap()
 }
@@ -24,30 +24,136 @@ fn submitted(mut value: Value) -> Value {
 }
 
 fn paired() -> Value {
-    serde_json::from_str(include_str!(
-        "../../tests/fixtures/journal/observation-paired.json"
-    ))
-    .unwrap()
+    json!({
+        "schema_version": 1,
+        "observation_id": "00000000-0000-4000-8000-000000000032",
+        "device_id": SYNTHETIC_DEVICE,
+        "device_sequence": "3",
+        "boot_id": SYNTHETIC_BOOT,
+        "workspace_id": "agents",
+        "adapter": {
+            "name": "appshot-window",
+            "version": "0.1.0-spec",
+            "submission_id": "00000000-0000-4000-8000-000000000033"
+        },
+        "source": {
+            "source_id": "00000000-0000-4000-8000-000000000005",
+            "kind": "agent",
+            "identity_method": "agent_feeder",
+            "agent": {"feeder": "window"},
+            "approved_label": null,
+            "approved_locator": null
+        },
+        "authorization": {
+            "class": "capture",
+            "policy_version": 1,
+            "policy_epoch": "4",
+            "session_epoch": "2",
+            "source_epoch": "7",
+            "grant_ids": ["agents-window-text"]
+        },
+        "time": {
+            "wall_start": "2026-09-11T08:15:00.100Z",
+            "wall_end": "2026-09-11T08:15:00.180Z",
+            "monotonic_start_ns": "1000000000",
+            "monotonic_end_ns": "1080000000",
+            "clock_domain_id": SYNTHETIC_BOOT
+        },
+        "trigger": "source_changed",
+        "actor": "unknown",
+        "capture_group_id": "00000000-0000-4000-8000-000000000034",
+        "temporal_relation": "time_adjacent",
+        "representations": [
+            {
+                "representation_id": "00000000-0000-4000-8000-000000000035",
+                "payload_id": "00000000-0000-4000-8000-000000000014",
+                "time": {
+                    "wall_start": "2026-09-11T08:15:00.100Z",
+                    "wall_end": "2026-09-11T08:15:00.140Z",
+                    "monotonic_start_ns": "1000000000",
+                    "monotonic_end_ns": "1040000000",
+                    "clock_domain_id": SYNTHETIC_BOOT
+                },
+                "projection_version": "synthetic-text/1",
+                "quality": {
+                    "status": "complete_for_extent",
+                    "reasons": [],
+                    "redacted_regions": 0,
+                    "limits_reached": []
+                },
+                "kind": "text",
+                "extent": "explicit_document",
+                "approved_text_utf8_bytes": 125,
+                "editable_state": "unknown"
+            },
+            {
+                "representation_id": "00000000-0000-4000-8000-000000000020",
+                "payload_id": "00000000-0000-4000-8000-000000000015",
+                "time": {
+                    "wall_start": "2026-09-11T08:15:00.140Z",
+                    "wall_end": "2026-09-11T08:15:00.180Z",
+                    "monotonic_start_ns": "1040000000",
+                    "monotonic_end_ns": "1080000000",
+                    "clock_domain_id": SYNTHETIC_BOOT
+                },
+                "projection_version": "window-png/1",
+                "quality": {
+                    "status": "redacted",
+                    "reasons": ["ax_secure_text_field"],
+                    "redacted_regions": 1,
+                    "limits_reached": []
+                },
+                "kind": "image",
+                "extent": "window_surface",
+                "mime_type": "image/png",
+                "capture_mode": "automatic_native",
+                "review": null,
+                "original_width": 1280,
+                "original_height": 800,
+                "stored_width": 1000,
+                "stored_height": 600,
+                "encoded_bytes": 27968,
+                "color_space": "sRGB",
+                "crop_in_source_pixels": {
+                    "x": 140,
+                    "y": 100,
+                    "width": 1000,
+                    "height": 600
+                },
+                "opaque_masks_in_stored_pixels": [
+                    {"x": 750, "y": 0, "width": 250, "height": 80}
+                ],
+                "source_scale": {
+                    "reference_space": "window_points",
+                    "pixels_per_unit_x": 2.0,
+                    "pixels_per_unit_y": 2.0
+                }
+            }
+        ],
+        "modality_status": {"text": "available", "image": "available"}
+    })
 }
 
 #[test]
-fn frozen_examples_validate_and_derive_the_submit_shape() {
-    for value in [
-        persisted(),
-        paired(),
-        serde_json::from_str(include_str!(
-            "../../tests/fixtures/journal/observation-image.json"
-        ))
-        .unwrap(),
-        serde_json::from_str(include_str!(
-            "../../tests/fixtures/journal/observation-agent.json"
-        ))
-        .unwrap(),
-    ] {
+fn agent_examples_validate_and_non_agent_write_paths_are_rejected() {
+    for value in [persisted(), paired()] {
         assert_eq!(validate_envelope(&value), Ok(()));
         let submit = submitted(value);
         assert_eq!(validate_submitted(&submit), Ok(()));
         assert_eq!(validate_envelope(&submit), Err("invalid_envelope"));
+    }
+    // Legacy native, browser, and editor fixtures are rejected on the write path.
+    for raw in [
+        include_str!("../../tests/fixtures/journal/observation-text.json"),
+        include_str!("../../tests/fixtures/journal/observation-paired.json"),
+        include_str!("../../tests/fixtures/journal/observation-image.json"),
+    ] {
+        let value: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(validate_envelope(&value), Err("invalid_envelope"));
+        assert_eq!(
+            validate_submitted(&submitted(value)),
+            Err("invalid_submitted_metadata")
+        );
     }
 }
 
@@ -88,16 +194,19 @@ fn writer_fields_are_rejected_at_every_injection_site() {
 fn formats_patterns_required_fields_and_nested_extras_are_enforced() {
     for (pointer, invalid) in [
         ("/device_id", json!("not-a-uuid")),
+        ("/device_id", json!("00000000-0000-4000-8000-00000000000A")),
         ("/adapter/submission_id", json!("not-a-uuid")),
         ("/source/source_id", json!("not-a-uuid")),
         ("/capture_group_id", json!("not-a-uuid")),
         ("/workspace_id", json!("UPPERCASE")),
+        ("/workspace_id", json!("-leading-dash")),
+        ("/workspace_id", json!("_leading_underscore")),
         ("/time/wall_start", json!("2026-02-30T10:00:00Z")),
         ("/time/wall_end", json!("2026-09-15T10:00:00+00:00")),
         ("/time/monotonic_start_ns", json!("01")),
         ("/representations/0/projection_version", json!("arbitrary")),
         ("/representations/0/extent", json!("whole_device")),
-        ("/source/browser/private_mode", json!(true)),
+        ("/source/agent/feeder", json!("mail")),
         (
             "/authorization/grant_ids",
             json!(["duplicate", "duplicate"]),
@@ -111,12 +220,7 @@ fn formats_patterns_required_fields_and_nested_extras_are_enforced() {
             "{pointer}"
         );
     }
-    for pointer in [
-        "/adapter",
-        "/source/application",
-        "/time",
-        "/representations/0/quality",
-    ] {
+    for pointer in ["/adapter", "/source", "/time", "/representations/0/quality"] {
         let mut value = submitted(persisted());
         value.pointer_mut(pointer).unwrap()["unapproved"] = json!("sensitive-value");
         assert_eq!(
@@ -125,7 +229,7 @@ fn formats_patterns_required_fields_and_nested_extras_are_enforced() {
         );
     }
     let mut value = submitted(persisted());
-    value["source"].as_object_mut().unwrap().remove("browser");
+    value["source"].as_object_mut().unwrap().remove("agent");
     assert_eq!(
         validate_submitted(&value),
         Err("invalid_submitted_metadata")
@@ -221,7 +325,7 @@ fn image_geometry_is_checked_without_trusting_dimensions_or_source_kind() {
             json!(u64::MAX),
             "image_rectangle_bounds",
         ),
-        ("/stored_width", json!(999), "image_crop_dimensions"),
+        ("/stored_width", json!(1001), "image_crop_dimensions"),
         (
             "/opaque_masks_in_stored_pixels/0/x",
             json!(751),
@@ -238,15 +342,24 @@ fn image_geometry_is_checked_without_trusting_dimensions_or_source_kind() {
     over["representations"][1]["original_height"] = json!(4096);
     assert_eq!(validate_submitted(&over), Err("image_pixel_limit"));
 
+    // Non-window agent feeders cannot attach images.
     let mut value = submitted(paired());
     value["source"] = persisted()["source"].clone();
-    value["representations"][1]["capture_mode"] = json!("automatic_native");
-    value["representations"][1]["extent"] = json!("window_surface");
-    value["representations"][1]["review"] = Value::Null;
-    assert_eq!(validate_submitted(&value), Err("automatic_image_source"));
+    assert_eq!(validate_submitted(&value), Err("agent_text_only"));
+
+    // Reviewed capture mode and non-agent identity methods are rejected on the write path.
+    value = submitted(paired());
+    value["representations"][1]["capture_mode"] = json!("reviewed");
+    assert_eq!(
+        validate_submitted(&value),
+        Err("invalid_submitted_metadata")
+    );
     value = submitted(paired());
     value["source"]["identity_method"] = json!("editor_resource");
-    assert_eq!(validate_submitted(&value), Err("source_identity_mismatch"));
+    assert_eq!(
+        validate_submitted(&value),
+        Err("invalid_submitted_metadata")
+    );
 }
 
 fn two_blocks() -> Value {
@@ -393,33 +506,46 @@ fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
         wrong["source"][field] = bad;
         assert!(validate_submitted(&wrong).is_err(), "{field}");
     }
-    let mut image: Value = serde_json::from_str(include_str!(
-        "../../tests/fixtures/journal/observation-image.json"
-    ))
-    .unwrap();
+    let mut image = paired();
     assert_eq!(validate_envelope(&image), Ok(()));
     image["source"] = value["source"].clone();
     assert_eq!(validate_envelope(&image), Err("agent_text_only"));
 }
 
 #[test]
-fn explicit_editor_metadata_uses_the_same_schema_boundary() {
-    let mut value = submitted(persisted());
-    let source = value["source"].as_object_mut().unwrap();
-    source.remove("browser");
-    source.insert("kind".into(), json!("editor"));
-    source.insert("identity_method".into(), json!("editor_resource"));
-    source.insert(
-        "editor".into(),
-        json!({"workspace_root_id": "fixture-root", "resource_scheme": "file"}),
-    );
-    value["representations"][0]["extent"] = json!("editor_visible_lines");
-    assert_eq!(validate_submitted(&value), Ok(()));
-    value["source"]["editor"]["resource_scheme"] = json!("untitled");
-    assert_eq!(
-        validate_submitted(&value),
-        Err("invalid_submitted_metadata")
-    );
+fn non_agent_source_kinds_are_rejected_on_write_path() {
+    for (kind, method, extra_key, extra_val) in [
+        (
+            "editor",
+            "editor_resource",
+            "editor",
+            json!({"workspace_root_id": "fixture-root", "resource_scheme": "file"}),
+        ),
+        (
+            "browser",
+            "browser_sender_document",
+            "browser",
+            json!({"profile_id": "p", "tab_id": 1, "document_id": "d", "origin": "https://example.invalid", "private_mode": false}),
+        ),
+        (
+            "native",
+            "native_process_window",
+            "source_token",
+            json!("window-1"),
+        ),
+    ] {
+        let mut value = submitted(persisted());
+        let source = value["source"].as_object_mut().unwrap();
+        source.remove("agent");
+        source.insert("kind".into(), json!(kind));
+        source.insert("identity_method".into(), json!(method));
+        source.insert(extra_key.into(), extra_val);
+        assert_eq!(
+            validate_submitted(&value),
+            Err("invalid_submitted_metadata"),
+            "{kind}"
+        );
+    }
 }
 
 #[test]

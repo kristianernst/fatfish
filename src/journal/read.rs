@@ -506,39 +506,22 @@ impl Journal {
         forget_gaps(&self.db, scope, None)
     }
 
-    /// The control owner revokes live leases before this removes any history.
-    /// Cancelled work is reported once through `take_outcomes` or completion,
-    /// including when deletion fails after authority was revoked.
-    pub fn forget(
-        &mut self,
-        scope: &Forget,
-        invalidate: impl FnOnce() -> Result<(), GapReason>,
-    ) -> Result<u64, String> {
-        self.forget_counted(scope, invalidate)
-            .map(|(items, _)| items)
+    /// Deletes stored history matching `scope` and scrubs orphaned payloads/FTS/vectors.
+    pub fn forget(&mut self, scope: &Forget) -> Result<u64, String> {
+        self.forget_counted(scope).map(|(items, _)| items)
     }
 
     /// `forget`, also returning how many coverage gaps it deleted (counted once, under the
-    /// writer lock, before the delete).
-    pub fn forget_counted(
-        &mut self,
-        scope: &Forget,
-        invalidate: impl FnOnce() -> Result<(), GapReason>,
-    ) -> Result<(u64, u64), String> {
+    /// writer lock, before the delete). Always forces an immediate physical expiry sweep
+    /// first unless maintenance is already degraded, so due rows are physically purged and
+    /// counts match `forget --dry-run`.
+    pub fn forget_counted(&mut self, scope: &Forget) -> Result<(u64, u64), String> {
+        if !self.maintenance_failed {
+            self.expire(&self.now())?;
+        }
         let count = self.preview_forget(scope)?;
         let gaps = self.preview_forget_gaps(scope)?;
         let (predicate, values) = forget_predicate(scope)?;
-        let mut selected = Vec::new();
-        for submission in self.pending.values() {
-            if forget_matches_submission(scope, &values, submission)? {
-                selected.push(submission.id.clone());
-            }
-        }
-        invalidate().map_err(|_| "forget_authority_not_revoked")?;
-        let cancelled = self.revoke_pending(GapReason::SourceChanged, |submission| {
-            selected.contains(&submission.id)
-        });
-        self.outcomes.extend(cancelled);
         self.check_fault("delete")?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
         let mut forgotten_ids = Vec::new();
@@ -912,42 +895,5 @@ fn forget_predicate(scope: &Forget) -> Result<(&'static str, Vec<String>), Strin
             vec![workspace.as_str().into(), reference.clone()],
         ),
         Forget::All => ("1", vec![]),
-    })
-}
-
-fn forget_matches_submission(
-    scope: &Forget,
-    values: &[String],
-    submission: &JournalSubmission,
-) -> Result<bool, String> {
-    Ok(match scope {
-        Forget::Period { workspace, .. } => {
-            if submission.workspace != *workspace {
-                return Ok(false);
-            }
-            let start = canonical(&submission.wall_start_utc)?;
-            let end = canonical(&submission.wall_end_utc)?;
-            std::cmp::min(&start, &end) < &values[2] && std::cmp::max(&start, &end) >= &values[1]
-        }
-        Forget::Source { workspace, source } => {
-            submission.workspace == *workspace && submission.source == *source
-        }
-        Forget::Workspace(workspace) => submission.workspace == *workspace,
-        // A pending submission has no observation id yet.
-        Forget::Item { .. } => false,
-        Forget::Ref {
-            workspace,
-            reference,
-        } => {
-            submission.workspace == *workspace
-                && submission.metadata["item"]["ref"]
-                    .as_str()
-                    .is_some_and(|r| {
-                        r == reference
-                            || (reference.starts_with("onboard:")
-                                && r.starts_with(&format!("{reference}:")))
-                    })
-        }
-        Forget::All => true,
     })
 }

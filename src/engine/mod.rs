@@ -43,9 +43,8 @@ use crate::ids::{
     WorkspaceId,
 };
 use crate::journal::{
-    self, Acceptance, AppshotMeta, Filter, Forget, Journal, JournalSubmission, Outcome, Record,
-    SYNTHETIC_BOOT, SYNTHETIC_DEVICE, Snapshot, StoredImage, TEXT_ENCODING, approved_text,
-    wall_utc,
+    self, AppshotMeta, Filter, Forget, Journal, JournalSubmission, Outcome, Record, SYNTHETIC_BOOT,
+    SYNTHETIC_DEVICE, Snapshot, StoredImage, TEXT_ENCODING, approved_text, wall_utc,
 };
 use crate::storage::StorageProbe;
 use crate::storage::host::{fill_random, random_key, random_uuid};
@@ -302,10 +301,6 @@ pub struct Engine {
     monotonic: MonotonicClock,
 }
 
-fn allow(_: &SourceId) -> Result<(), GapReason> {
-    Ok(())
-}
-
 fn storage_write_error(journal: &mut Journal) -> Error {
     Error::with_detail("internal", journal.take_last_storage_error())
 }
@@ -414,6 +409,7 @@ impl Engine {
             return Err(Error::of("batch_too_large"));
         }
         let (mut statuses, mut failed, mut batch) = (Vec::new(), None, false);
+        let mut consent: Option<consent::Book> = None;
         for (index, raw) in lines.into_iter().enumerate() {
             let line_no = index + 1;
             let line = match Line::parse(raw) {
@@ -427,21 +423,13 @@ impl Engine {
                 Ingested::Item(line) => line.feeder,
                 Ingested::Gap(feeder) => *feeder,
             };
-            let hold = match self.admit(feeder) {
-                Ok(hold) => hold,
-                Err(error) => {
-                    // Admit is a consent read. Once a batch is open, a later admit
-                    // failure must not drop neighbours' statuses.
-                    if !self.journal.batch_open() {
-                        failed.get_or_insert(error);
-                        break;
-                    }
-                    ingest_diag(line_no, &error);
-                    statuses.push(Status::Rejected(Reject::from("source_state_unreadable")));
-                    continue;
-                }
+            // One consent read covers the batch: Engine holds the exclusive writer lock
+            // and ingest never mutates source_consent.
+            let book = match &consent {
+                Some(book) => book,
+                None => consent.insert(self.book()?),
             };
-            if let Some(hold) = hold {
+            if let Some(hold) = book.hold(feeder) {
                 statuses.push(Status::Refused { feeder, hold });
                 continue;
             }
@@ -559,18 +547,11 @@ impl Engine {
                 mono_end,
             )
             .map_err(|_| Error::of("internal"))?;
-        let outcome = match self.journal.accept(submission, &allow) {
-            Acceptance::Accepted(id) => self
-                .journal
-                .commit_accepted(&id, &allow)
-                .ok_or_else(|| Error::of("internal"))?,
-            Acceptance::Terminal(outcome) => outcome,
-        };
-        match outcome {
+        match self.journal.store(submission) {
             Outcome::Committed { observation_id, .. } => Ok(Status::Ok(observation_id)),
             Outcome::Superseded { observation_id } => Ok(Status::Dup(Some(observation_id))),
             Outcome::WriteFailed => Err(storage_write_error(&mut self.journal)),
-            _ => Err(Error::of("internal")),
+            Outcome::Rejected(_) => Err(Error::of("internal")),
         }
     }
 
@@ -584,10 +565,6 @@ impl Engine {
         match reference {
             Some(r) => {
                 let id = self.journal.ref_submission_id(feeder, r);
-                // Re-sending a ref must never replace its pending first copy.
-                if self.journal.is_pending(&id) {
-                    return Ok(Err(Status::Dup(None)));
-                }
                 if let Some(stored) = self.journal.observation_for(workspace, src, &id)? {
                     return Ok(Err(Status::Dup(Some(stored))));
                 }
@@ -669,7 +646,8 @@ impl Engine {
         appshot: &PreparedAppshot,
         fallback_text: bool,
     ) -> Result<AppshotStore, Error> {
-        if let Some(hold) = self.admit(Feeder::Window)? {
+        let book = self.book()?;
+        if let Some(hold) = book.hold(Feeder::Window) {
             return Ok(AppshotStore::Status(Status::Refused {
                 feeder: Feeder::Window,
                 hold,
@@ -684,13 +662,13 @@ impl Engine {
             Ok(line) => line,
             Err(reject) => return Ok(AppshotStore::Status(Status::Rejected(reject))),
         };
-        if !self.window_images_enabled()? {
+        if !book.window_images_allowed() {
             if !fallback_text {
                 return Ok(AppshotStore::Status(Status::Rejected(Reject::from(
                     "window_images_disabled",
                 ))));
             }
-            return Ok(match self.store(&line)? {
+            return Ok(match self.store_admitted(&line)? {
                 Status::Ok(id) => AppshotStore::TextOnlyFallback(id),
                 other => AppshotStore::Status(other),
             });
@@ -850,19 +828,10 @@ impl Engine {
                 pinned: appshot.pinned,
             }),
         };
-        let outcome = match self.journal.accept(submission, &allow) {
-            Acceptance::Accepted(id) => {
-                if !fallback_text && !self.journal.pending_has_image(&id) {
-                    self.journal.cancel_accepted(&id);
-                    return Ok(AppshotStore::Status(Status::Rejected(Reject::from(
-                        "storage_quota_exceeded",
-                    ))));
-                }
-                self.journal
-                    .commit_accepted(&id, &allow)
-                    .ok_or_else(|| Error::of("internal"))?
-            }
-            Acceptance::Terminal(outcome) => outcome,
+        let outcome = if fallback_text {
+            self.journal.store(submission)
+        } else {
+            self.journal.store_without_image_fallback(submission)
         };
         match outcome {
             Outcome::Committed { observation_id, .. } => {
@@ -880,7 +849,10 @@ impl Engine {
                 Ok(AppshotStore::Status(Status::Dup(Some(observation_id))))
             }
             Outcome::WriteFailed => Err(storage_write_error(&mut self.journal)),
-            _ => Ok(AppshotStore::Status(Status::Rejected(Reject::from(
+            Outcome::Rejected(GapReason::StorageBlocked) => Ok(AppshotStore::Status(
+                Status::Rejected(Reject::from("storage_quota_exceeded")),
+            )),
+            Outcome::Rejected(_) => Ok(AppshotStore::Status(Status::Rejected(Reject::from(
                 "invalid_image",
             )))),
         }
@@ -902,8 +874,7 @@ impl Engine {
 
     /// Returns how many items and coverage gaps were forgotten.
     pub fn forget(&mut self, selector: &Selector) -> Result<Forgot, Error> {
-        // Nothing is in flight between calls: each line commits before the next.
-        let (items, gaps) = self.journal.forget_counted(&scope(selector), || Ok(()))?;
+        let (items, gaps) = self.journal.forget_counted(&scope(selector))?;
         cleanup_forgotten_onboard_views(&self.journal, selector);
         Ok(Forgot { items, gaps })
     }
@@ -1140,14 +1111,17 @@ impl Engine {
             return Err(Error::of("usage"));
         }
         let key = read_key(paths)?;
-        drop(open_waiting(paths, &key, &clock, wait)?);
-        journal::backfill_installed_at(
-            &paths.journal,
-            key.as_ref(),
-            &journal::model_dir(&paths.key),
-            clock,
-        )
-        .map_err(Error::from)
+        let mut validated_workspace = false;
+        journal::backfill_installed_with(&journal::model_dir(&paths.key), || {
+            let journal = open_waiting(paths, &key, &clock, wait)?;
+            if !validated_workspace {
+                if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
+                    return Err(Error::of("workspace_mismatch"));
+                }
+                validated_workspace = true;
+            }
+            Ok(journal)
+        })
     }
 }
 

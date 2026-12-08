@@ -172,7 +172,7 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
             &agents(),
             &source(Feeder::Git),
             Feeder::Git,
-            id.clone(),
+            id,
             "firstcopy",
             &item,
             now,
@@ -182,13 +182,10 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
         )
         .unwrap();
     assert!(matches!(
-        engine.journal.accept(submission, &allow),
-        Acceptance::Accepted(ref a) if *a == id
+        engine.journal.store(submission),
+        Outcome::Committed { .. }
     ));
     let line = item_line(br#"{"v":1,"feeder":"git","text":"second","ref":"abc"}"#);
-    assert_eq!(engine.store(&line).unwrap(), Status::Dup(None));
-    let done = engine.journal.commit_accepted(&id, &allow);
-    assert!(matches!(done, Some(Outcome::Committed { .. })));
     assert!(matches!(engine.store(&line).unwrap(), Status::Dup(Some(_))));
     let hits = engine.recent(&Query::default()).unwrap();
     assert_eq!(
@@ -252,61 +249,80 @@ fn a_mid_batch_storage_error_is_a_per_line_write_failed() {
     assert_eq!(engine.journal.page_hits("faultline"), 0);
 }
 
-/// An admit (consent-read) fault mid-batch is a per-line
-/// `source_state_unreadable`; neighbours still commit. Disk matches statuses.
+/// One consent read covers an entire `ingest` batch, and a consent read failure
+/// fails closed before opening the batch so nothing is written.
 #[test]
-fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
+fn batch_ingest_reads_consent_once_and_fails_closed_when_unreadable() {
     let home = Home::new();
     let mut engine = home.init();
     let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
-    // Each line reads consent once in `ingest`: fail on the 2nd read (line 2's
-    // admit), after line 1 has already opened the batch.
+
+    // Fault on the 1st read fails the entire batch closed before any line writes.
+    engine.journal.inject_consent_read_fault_on(1);
+    let batch = [note("drop_a"), note("drop_b")].join("\n");
+    assert_eq!(code(engine.ingest(batch.as_bytes())), "internal");
+    assert!(engine.recent(&Query::default()).unwrap().is_empty());
+    assert_eq!(engine.journal.page_hits("drop_a"), 0);
+
+    // Fault on the 2nd read does NOT fire during a 3-line batch (which reads once),
+    // and then fires on the very next `store` call.
     engine.journal.inject_consent_read_fault_on(2);
-    let _ = take_ingest_diag();
-    let batch = [note("keep_a"), note("drop_b"), note("keep_c")].join("\n");
+    let batch = [note("keep_a"), note("keep_b"), note("keep_c")].join("\n");
     let statuses = engine.ingest(batch.as_bytes()).unwrap();
     assert!(
-        matches!(
-            statuses[..],
-            [
-                Status::Ok(_),
-                Status::Rejected(Reject {
-                    code: "source_state_unreadable",
-                    field: None
-                }),
-                Status::Ok(_),
-            ]
-        ),
+        matches!(statuses[..], [Status::Ok(_), Status::Ok(_), Status::Ok(_)]),
         "{statuses:?}"
     );
-    let diag = take_ingest_diag();
+    let snippets: Vec<_> = engine
+        .recent(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.snippet)
+        .collect();
+    assert_eq!(snippets, ["keep_c", "keep_b", "keep_a"]);
+
+    let line = item_line(note("next_fails").as_bytes());
+    assert_eq!(code(engine.store(&line)), "internal");
+    assert_eq!(engine.journal.page_hits("next_fails"), 0);
+}
+
+#[test]
+fn backfill_validates_lock_wait_and_workspace_mismatch_in_single_open() {
+    let home = Home::new();
+    let engine = home.init();
+    // While another writer holds writer.lock, backfill respects wait=0 and reports busy.
     assert_eq!(
-        diag,
-        [(2, "injected_consent_read_fault".into())],
-        "{diag:?}"
+        code(Engine::backfill(&home.paths, home.clock(), Duration::ZERO)),
+        "journal_writer_already_open"
     );
-    assert!(
-        diag.iter().all(|(_, kind)| !kind.contains("drop_b")),
-        "diagnostic must not carry line text: {diag:?}"
-    );
-    let snippets: Vec<_> = engine
-        .recent(&Query::default())
-        .unwrap()
-        .into_iter()
-        .map(|h| h.snippet)
-        .collect();
-    assert_eq!(snippets, ["keep_c", "keep_a"]);
-    assert_eq!(engine.journal.page_hits("drop_b"), 0);
     drop(engine);
-    let engine = home.open().unwrap();
-    let snippets: Vec<_> = engine
-        .recent(&Query::default())
-        .unwrap()
-        .into_iter()
-        .map(|h| h.snippet)
-        .collect();
-    assert_eq!(snippets, ["keep_c", "keep_a"]);
-    assert_eq!(engine.journal.page_hits("drop_b"), 0);
+
+    // On an empty journal, backfill opens once, validates workspace, sees nothing missing -> Ok(0).
+    assert_eq!(
+        Engine::backfill(&home.paths, home.clock(), Duration::ZERO).unwrap(),
+        0
+    );
+
+    // Injecting a foreign workspace must still fail closed with workspace_mismatch.
+    let mut j = Journal::open_at_with_views(
+        &home.paths.journal,
+        &home.key(),
+        false,
+        Box::new(home.clock()),
+        None,
+    )
+    .unwrap();
+    let personal = WorkspaceId::parse("personal").unwrap();
+    let id = "00000000-0000-4000-8000-000000000077";
+    let approved = json!({"source_id": id, "kind": "agent", "identity_method": "agent_feeder",
+        "agent": {"feeder": "note"}, "approved_label": null, "approved_locator": null});
+    j.register_source(&personal, &SourceId::parse(id).unwrap(), &approved)
+        .unwrap();
+    drop(j);
+    assert_eq!(
+        code(Engine::backfill(&home.paths, home.clock(), Duration::ZERO)),
+        "workspace_mismatch"
+    );
 }
 
 /// A line that fails to store mid-batch rolls back alone; the lines

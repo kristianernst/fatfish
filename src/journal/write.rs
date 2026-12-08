@@ -4,7 +4,6 @@ impl Journal {
     pub(super) fn commit_transaction(
         &mut self,
         submission: &JournalSubmission,
-        live: Live<'_>,
     ) -> Result<Outcome, CommitError> {
         // In a batch, `begin_batch` already expired and reserved capacity for every item.
         let (begin, commit) = if self.batch {
@@ -14,12 +13,12 @@ impl Journal {
             }
             ("SAVEPOINT item", "RELEASE item")
         } else {
-            self.expire(&self.now())?;
+            self.expire_if_due(&self.now())?;
             self.ensure_capacity(self.new_payload_bytes(submission)?)?;
             ("BEGIN IMMEDIATE", "COMMIT")
         };
         self.db.execute(begin, &[])?;
-        let result = self.write_observation(submission, live);
+        let result = self.write_observation(submission);
         match result {
             Ok(value) => match self.db.execute(commit, &[]) {
                 Ok(()) => Ok(value),
@@ -50,7 +49,7 @@ impl Journal {
     /// inside it, so a failed item rolls back alone and nothing of the batch is durable
     /// before its one COMMIT.
     pub fn begin_batch(&mut self, incoming: u64) -> Result<(), String> {
-        self.expire(&self.now())?;
+        self.expire_if_due(&self.now())?;
         self.ensure_capacity(incoming)?;
         self.db.execute("BEGIN IMMEDIATE", &[])?;
         self.batch = true;
@@ -90,18 +89,7 @@ impl Journal {
     fn write_observation(
         &mut self,
         submission: &JournalSubmission,
-        live: Live<'_>,
     ) -> Result<Outcome, CommitError> {
-        if let Some(id) = self.existing(submission)? {
-            return Ok(Outcome::Superseded { observation_id: id });
-        }
-        if !self.check_scope(
-            &submission.workspace,
-            &submission.source,
-            &submission.metadata["source"],
-        )? {
-            return Err(CommitError::Revoked(GapReason::SourceChanged));
-        }
         let sequence = integer(self.db.scalar(
             "SELECT next_device_sequence FROM control_state WHERE singleton=1",
             &[],
@@ -258,9 +246,6 @@ impl Journal {
             &[Param::Integer(next)],
         )?;
         self.check_fault("before_commit")?;
-        // Policy mutation and this transaction run on the same actor. The
-        // validator is called after the writes, while BEGIN IMMEDIATE is held.
-        live(&submission.source).map_err(CommitError::Revoked)?;
         Ok(Outcome::Committed {
             observation_id: observation,
             device_sequence: sequence as u64,
@@ -406,44 +391,15 @@ impl Journal {
         }
     }
 
-    pub(super) fn cancel_where(&mut self, matches: impl Fn(&JournalSubmission) -> bool) -> usize {
-        let outcomes = self.revoke_pending(GapReason::SourceChanged, matches);
-        let count = outcomes.len();
-        self.outcomes.extend(outcomes);
-        count
-    }
-
-    pub fn take_outcomes(&mut self) -> impl Iterator<Item = (SubmissionId, Outcome)> + '_ {
-        self.outcomes.drain(..)
-    }
-
-    pub fn revoke_pending(
-        &mut self,
-        reason: GapReason,
-        matches: impl Fn(&JournalSubmission) -> bool,
-    ) -> Vec<(SubmissionId, Outcome)> {
-        let ids: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, s)| matches(s))
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.into_iter()
-            .map(|id| {
-                if let Some(submission) = self.pending.remove(&id) {
-                    self.queue_gap(&submission.device, reason);
-                }
-                (id, Outcome::RevokedInFlight(reason))
-            })
-            .collect()
-    }
-
     fn ensure_capacity(&mut self, incoming: u64) -> Result<(), String> {
         self.check_fault("capacity")?;
         let allowance = incoming.saturating_mul(4) + 1024 * 1024;
         let wal_tight = self.wal_len().saturating_add(allowance) >= wal_ceiling();
         let quota_tight = !self.payload_budget(incoming)?;
         if wal_tight || quota_tight {
+            if quota_tight {
+                let _ = self.expire(&self.now());
+            }
             if !self.checkpoint()? && wal_tight {
                 return Err("journal_wal_reader_blocked".into());
             }

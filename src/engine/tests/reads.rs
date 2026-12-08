@@ -561,6 +561,20 @@ fn a_read_with_rows_due_only_expires_them() {
         if name == "journal_maintenance" {
             continue;
         }
+        if name == "schema_meta" {
+            fn non_expiry(rows: &[Vec<Cell>]) -> Vec<&Vec<Cell>> {
+                rows.iter()
+                    .filter(|row| row.first() != Some(&Cell::Text("last_expiry_at".into())))
+                    .collect()
+            }
+            assert_eq!(non_expiry(now), non_expiry(was), "schema_meta drifted");
+            assert!(
+                now.iter()
+                    .any(|row| row.first() == Some(&Cell::Text("last_expiry_at".into()))),
+                "expiry must stamp schema_meta.last_expiry_at"
+            );
+            continue;
+        }
         assert!(
             now.iter().all(|row| was.contains(row)),
             "{name} gained rows"

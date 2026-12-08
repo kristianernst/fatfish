@@ -6,8 +6,8 @@ fn reject(journal: &mut Journal) {
     let mut submission = submitted(journal, DENIED, "personal", DATE, false);
     submission.metadata["forbidden"] = json!(DENIED);
     assert_eq!(
-        journal.accept(submission, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::PolicyExcluded))
+        journal.store(submission),
+        Outcome::Rejected(GapReason::PolicyExcluded)
     );
 }
 
@@ -89,46 +89,23 @@ fn rejection_storms_coalesce_and_bound_pending_gaps() {
         let mut submission = submitted(&journal, DENIED, "personal", DATE, false);
         submission.payloads[0].bytes = Zeroizing::new(vec![0; 512 * 1024 + 1]);
         assert_eq!(
-            journal.accept(submission, &allow),
-            Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SizeLimit))
+            journal.store(submission),
+            Outcome::Rejected(GapReason::SizeLimit)
         );
     }
-    for _ in 0..32 {
-        let submission = submitted(&journal, CANARY, "personal", DATE, false);
-        assert!(matches!(
-            journal.accept(submission, &allow),
-            Acceptance::Accepted(_)
-        ));
-    }
-    let outcomes = journal.revoke_pending(GapReason::Paused, |_| true);
-    journal.outcomes.extend(outcomes);
-    for _ in 0..512 {
-        let submission = submitted(&journal, CANARY, "personal", DATE, false);
-        assert_eq!(
-            journal.accept(submission, &allow),
-            Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::QueueFull))
-        );
-    }
-    assert_eq!(journal.pending_gaps.len(), 4);
-    assert_eq!(journal.take_outcomes().count(), 32);
-    // Revocations with new device identities use the same bounded queue.
+    assert_eq!(journal.pending_gaps.len(), 2);
+    // Rejections with new device identities use the same bounded pending-gap table.
     for _ in 0..128 {
         let mut submission = submitted(&journal, CANARY, "personal", DATE, false);
         submission.device = DeviceId::parse(&random_id().unwrap()).unwrap();
         submission.metadata["device_id"] = json!(submission.device.as_str());
-        assert!(matches!(
-            journal.accept(submission, &allow),
-            Acceptance::Accepted(_)
-        ));
+        submission.metadata["source"]["approved_label"] = json!("mismatched");
         assert_eq!(
-            journal
-                .revoke_pending(GapReason::SourceChanged, |_| true)
-                .len(),
-            1
+            journal.store(submission),
+            Outcome::Rejected(GapReason::SourceChanged)
         );
     }
     assert_eq!(journal.pending_gaps.len(), MAX_PENDING_GAPS);
-    assert_eq!(journal.in_flight_bytes(), 0);
     assert_eq!(fs::metadata(&wal).unwrap().len(), before);
     assert_eq!(count(&journal, "coverage_gaps"), 1);
     assert_eq!(count(&journal, "observations"), 0);
@@ -200,7 +177,7 @@ fn gap_pressure_and_failed_checks_do_not_block_pause_or_forget() {
             "failed checks were not rate-limited"
         );
         assert_eq!(count(&journal, "coverage_gaps"), 0);
-        assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);
+        assert_eq!(journal.forget(&Forget::All).unwrap(), 1);
         assert!(journal.pending_gaps.is_empty());
         journal.next_gap_flush = Instant::now();
         journal.flush_gaps();

@@ -15,7 +15,11 @@ mod schema;
 mod tests;
 mod write;
 
-pub use embed_ipc::{DEFAULT_IDLE_SECS, run_worker as run_embed_worker};
+pub use embed_ipc::{
+    DEFAULT_IDLE_SECS, embed_worker_ready, run_worker as run_embed_worker,
+    worker_command as embed_worker_command,
+};
+pub(crate) use hybrid::backfill_installed_with;
 pub use hybrid::{
     Encoder, MODEL_ID, QuantizedVec, backfill_installed_at, extreme_value_z_top, relative_z_cut,
 };
@@ -25,14 +29,13 @@ pub use install::{
     runtime_telemetry_off, verify_model_pins,
 };
 pub use model::{
-    Acceptance, AppshotMeta, Filter, Forget, Gap, JournalSubmission, Outcome, Payload, Record,
-    StoredImage,
+    AppshotMeta, Filter, Forget, Gap, JournalSubmission, Outcome, Payload, Record, StoredImage,
 };
 pub use read::snippet;
 pub(crate) use schema::approved_text;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -66,20 +69,9 @@ pub const TEXT_RETENTION_DAYS: i64 = 30;
 /// How long image payloads stay: from the capture time, `expires_at_utc`.
 pub const IMAGE_RETENTION_DAYS: i64 = 7;
 const WAL_CEILING: u64 = 64 * 1024 * 1024;
-const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const DIGEST_SCHEME_VERSION: i64 = 1;
 const MAX_PENDING_GAPS: usize = 32;
 const GAP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-fn queue_bytes() -> usize {
-    #[cfg(test)]
-    {
-        tests::queue_byte_cap()
-    }
-    #[cfg(not(test))]
-    {
-        QUEUE_BYTES
-    }
-}
 
 fn wal_ceiling() -> u64 {
     #[cfg(test)]
@@ -93,7 +85,6 @@ fn wal_ceiling() -> u64 {
 }
 
 const SCHEMA: &str = include_str!("schema.sql");
-pub(crate) type Live<'a> = &'a dyn Fn(&SourceId) -> Result<(), GapReason>;
 
 pub struct Journal {
     db: Connection,
@@ -102,8 +93,6 @@ pub struct Journal {
     digest_key: Zeroizing<[u8; 32]>,
     submission_key: Zeroizing<[u8; 32]>,
     owner_principal_id: String,
-    pending: BTreeMap<SubmissionId, JournalSubmission>,
-    outcomes: VecDeque<(SubmissionId, Outcome)>,
     pending_gaps: Vec<(DeviceId, GapReason, String)>,
     next_gap_flush: Instant,
     maintenance_failed: bool,
@@ -237,7 +226,7 @@ impl Journal {
             clock,
             views_dir,
         );
-        if journal.expire(&now).is_err() {
+        if journal.expire_if_due(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
             // deletion available even when storage cannot complete maintenance.
             journal.write_failed += 1;
@@ -266,7 +255,11 @@ impl Journal {
             _lock,
         } = Snapshot::open_with(&cipher, directory, key, clock)?;
         let now = canonical(&wall_utc(clock.wall_ns()))?;
-        let due = evict::expired(&db, &now)?;
+        let due = if evict::expiry_sweep_due(&db, &now)? {
+            evict::expired(&db, &now)?
+        } else {
+            (false, false)
+        };
         if due != (false, false) {
             // Drop the snapshot before touching locks: LOCK_SH <-> LOCK_EX conversions are not
             // atomic on Linux/BSD and may transiently release the lock.
@@ -316,8 +309,6 @@ impl Journal {
             digest_key: derive_key(key, b"fatfish/journal/payload-digest/v1"),
             submission_key: derive_key(key, b"fatfish/agents/submission/v1"),
             owner_principal_id,
-            pending: BTreeMap::new(),
-            outcomes: VecDeque::new(),
             pending_gaps: Vec::new(),
             next_gap_flush: Instant::now(),
             maintenance_failed: false,
@@ -356,18 +347,9 @@ impl Journal {
             .map_or_else(wall_now_ns, |c| c.wall_ns())
     }
 
-    pub fn is_pending(&self, id: &SubmissionId) -> bool {
-        self.pending.contains_key(id)
-    }
-
     #[cfg(test)]
     pub(crate) fn write_failed_count(&self) -> u64 {
         self.write_failed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_flight_bytes(&self) -> usize {
-        self.pending.values().map(JournalSubmission::byte_len).sum()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -445,7 +427,6 @@ impl Journal {
         let encoded = Zeroizing::new(
             serde_json::to_string(approved_source).map_err(|_| "source_registration_invalid")?,
         );
-        self.cancel_where(|s| s.source == *source);
         transaction(&self.db, || {
             self.db.execute(
                 "INSERT INTO workspaces VALUES(?1,?1,?2) ON CONFLICT DO NOTHING",
@@ -586,112 +567,93 @@ impl Journal {
         Ok(out)
     }
 
-    pub fn accept(&mut self, mut submission: JournalSubmission, live: Live<'_>) -> Acceptance {
+    /// Validates and synchronously commits one submission in a single transaction
+    /// (or savepoint inside an open batch). Under storage quota pressure on a paired
+    /// `[text, image]` submission, optional image evidence is suppressed so text still
+    /// commits.
+    pub fn store(&mut self, submission: JournalSubmission) -> Outcome {
+        self.store_inner(submission, true)
+    }
+
+    /// Like [`Self::store`], but refuses to fall back to text-only if a paired
+    /// submission's image fails validation or exceeds storage quota.
+    pub(crate) fn store_without_image_fallback(
+        &mut self,
+        submission: JournalSubmission,
+    ) -> Outcome {
+        self.store_inner(submission, false)
+    }
+
+    fn store_inner(
+        &mut self,
+        mut submission: JournalSubmission,
+        allow_image_suppression: bool,
+    ) -> Outcome {
         self.flush_gaps();
-        let checked = self.validate_submission(&mut submission, live);
-        if let Err(reason) = checked {
+        let had_image = submission
+            .payloads
+            .iter()
+            .any(|p| p.modality == Modality::Image);
+        if let Err(reason) = self.validate_submission(&mut submission) {
             if reason == GapReason::StorageBlocked {
                 self.write_failed += 1;
-                return Acceptance::Terminal(Outcome::WriteFailed);
+                return Outcome::WriteFailed;
             }
             // Rejected metadata is never used as the content of a gap.
             self.record_gap(&submission, reason);
-            return Acceptance::Terminal(Outcome::RejectedBeforeAccept(reason));
+            return Outcome::Rejected(reason);
+        }
+        if !allow_image_suppression
+            && had_image
+            && !submission
+                .payloads
+                .iter()
+                .any(|p| p.modality == Modality::Image)
+        {
+            return Outcome::Rejected(GapReason::SizeLimit);
         }
         match self.existing(&submission) {
-            Ok(Some(id)) => {
-                return Acceptance::Terminal(Outcome::Superseded { observation_id: id });
-            }
+            Ok(Some(id)) => return Outcome::Superseded { observation_id: id },
             Err(_) => {
                 self.write_failed += 1;
-                return Acceptance::Terminal(Outcome::WriteFailed);
+                return Outcome::WriteFailed;
             }
             Ok(None) => {}
         }
-        let image_fits = if submission.payloads.len() == 2 {
-            match self.payload_budget_after_cleanup(&submission) {
+        if submission.payloads.len() == 2 {
+            let image_fits = match self.payload_budget_after_cleanup(&submission) {
                 Ok(fits) => fits,
                 Err(_) => {
                     self.write_failed += 1;
-                    return Acceptance::Terminal(Outcome::WriteFailed);
+                    return Outcome::WriteFailed;
                 }
-            }
-        } else {
-            true
-        };
-        if !image_fits {
-            submission
-                .payloads
-                .retain(|payload| payload.modality == Modality::Text);
-            let reps = submission.metadata["representations"]
-                .as_array_mut()
-                .expect("validated representations");
-            for rep in reps.iter_mut().filter(|rep| rep["kind"] == "image") {
-                model::erase_json(rep);
-            }
-            reps.retain(|rep| rep["kind"] == "text");
-            submission.metadata["modality_status"]["image"] = json!("suppressed");
-            submission.metadata["temporal_relation"] = json!("single_modality");
-            submission.metadata["capture_group_id"] = Value::Null;
-            submission.appshot_meta = None;
-        }
-        if self.pending.contains_key(&submission.id)
-            || self.outcomes.iter().any(|(id, _)| id == &submission.id)
-        {
-            return Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SourceChanged));
-        }
-        let bytes: usize = self.pending.values().map(JournalSubmission::byte_len).sum();
-        let images = self
-            .pending
-            .values()
-            .filter(|s| s.payloads.iter().any(|p| p.modality == Modality::Image))
-            .count();
-        if self.pending.len() + self.outcomes.len() >= 32
-            || (images >= 2
-                && submission
+            };
+            if !image_fits {
+                if !allow_image_suppression {
+                    return Outcome::Rejected(GapReason::StorageBlocked);
+                }
+                submission
                     .payloads
-                    .iter()
-                    .any(|p| p.modality == Modality::Image))
-            || bytes.saturating_add(submission.byte_len()) > queue_bytes()
-        {
-            self.record_gap(&submission, GapReason::QueueFull);
-            return Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::QueueFull));
+                    .retain(|payload| payload.modality == Modality::Text);
+                let reps = submission.metadata["representations"]
+                    .as_array_mut()
+                    .expect("validated representations");
+                for rep in reps.iter_mut().filter(|rep| rep["kind"] == "image") {
+                    model::erase_json(rep);
+                }
+                reps.retain(|rep| rep["kind"] == "text");
+                submission.metadata["modality_status"]["image"] = json!("suppressed");
+                submission.metadata["temporal_relation"] = json!("single_modality");
+                submission.metadata["capture_group_id"] = Value::Null;
+                submission.appshot_meta = None;
+            }
         }
-        let id = submission.id.clone();
-        self.pending.insert(id.clone(), submission);
-        Acceptance::Accepted(id)
-    }
-
-    pub fn pending_has_image(&self, id: &SubmissionId) -> bool {
-        self.pending
-            .get(id)
-            .is_some_and(|s| s.payloads.iter().any(|p| p.modality == Modality::Image))
-    }
-
-    pub fn cancel_accepted(&mut self, id: &SubmissionId) {
-        self.pending.remove(id);
-    }
-
-    pub fn commit_accepted(&mut self, id: &SubmissionId, live: Live<'_>) -> Option<Outcome> {
-        if let Some(index) = self.outcomes.iter().position(|(pending, _)| pending == id) {
-            return self.outcomes.remove(index).map(|(_, outcome)| outcome);
-        }
-        let submission = self.pending.remove(id)?;
         if self.maintenance_failed {
             self.write_failed += 1;
-            return Some(Outcome::WriteFailed);
+            return Outcome::WriteFailed;
         }
-        if let Err(reason) = live(&submission.source) {
-            self.record_gap(&submission, reason);
-            return Some(Outcome::RevokedInFlight(reason));
-        }
-        let result = self.commit_transaction(&submission, live);
-        let outcome = match result {
+        let outcome = match self.commit_transaction(&submission) {
             Ok(outcome) => outcome,
-            Err(CommitError::Revoked(reason)) => {
-                self.record_gap(&submission, reason);
-                Outcome::RevokedInFlight(reason)
-            }
             Err(CommitError::Storage) => {
                 self.write_failed += 1;
                 self.record_gap(&submission, GapReason::StorageBlocked);
@@ -717,7 +679,7 @@ impl Journal {
                 let _ = self.evict_image_ring(self.image_ring_cap);
             }
         }
-        Some(outcome)
+        outcome
     }
 }
 
@@ -811,7 +773,6 @@ pub(crate) fn force_snapshot_probe_error(reason: Option<&'static str>) -> Option
 }
 
 enum CommitError {
-    Revoked(GapReason),
     /// Structural failure with no SQLite/journal string (validation, missing fields).
     Storage,
     /// A journal/SQLite string cause; kept for ingest diagnostics.

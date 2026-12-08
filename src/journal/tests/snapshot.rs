@@ -295,7 +295,7 @@ fn a_dry_run_matches_as_the_forget_does() {
         let (n, g, _, _) = s.preview_forget(&Forget::All).unwrap();
         drop(s);
         let mut j = open_on(&f, day).unwrap();
-        let (n_real, g_real) = j.forget_counted(&Forget::All, || Ok(())).unwrap();
+        let (n_real, g_real) = j.forget_counted(&Forget::All).unwrap();
         assert_eq!((n, g), forgot, "{case}: dry run");
         assert_eq!((n_real, g_real), forgot, "{case}");
     }

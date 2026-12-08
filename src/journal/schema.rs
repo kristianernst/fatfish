@@ -9,7 +9,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{SYNTHETIC_BOOT, SYNTHETIC_DEVICE, TEXT_PROJECTION};
 use crate::engine::Item;
-use crate::ids::{Feeder, SourceId, SubmissionId, WorkspaceId};
+use crate::ids::{Feeder, SourceId, SubmissionId, WorkspaceId, is_uuid, is_workspace_id};
 
 const TEXT_LIMIT: usize = 256 * 1024;
 const TEXT_ENCODED_LIMIT: usize = 512 * 1024;
@@ -66,61 +66,22 @@ struct RawAdapter<'a> {
 struct RawSource<'a> {
     source_id: &'a str,
     kind: SourceKind,
-    #[serde(default, borrow)]
-    application: Option<RawApplication<'a>>,
     identity_method: IdentityMethod,
-    #[serde(default)]
-    source_token: Option<&'a str>,
     approved_label: Option<&'a str>,
     approved_locator: Option<&'a str>,
-    #[serde(default, borrow)]
-    browser: Option<RawBrowser<'a>>,
-    #[serde(default, borrow)]
-    editor: Option<RawEditor<'a>>,
-    #[serde(default)]
-    agent: Option<RawAgent>,
+    agent: RawAgent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SourceKind {
-    Native,
-    Browser,
-    Editor,
     Agent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum IdentityMethod {
-    NativeProcessWindow,
-    BrowserSenderDocument,
-    EditorResource,
     AgentFeeder,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawApplication<'a> {
-    bundle_id: &'a str,
-    process_instance_id: &'a str,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawBrowser<'a> {
-    profile_id: &'a str,
-    tab_id: u64,
-    document_id: &'a str,
-    origin: &'a str,
-    private_mode: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawEditor<'a> {
-    workspace_root_id: &'a str,
-    resource_scheme: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -226,8 +187,7 @@ struct RawImageRep<'a> {
     extent: ImageExtent,
     mime_type: ImageMime,
     capture_mode: CaptureMode,
-    #[serde(borrow)]
-    review: Option<RawReview<'a>>,
+    review: Option<()>,
     original_width: u64,
     original_height: u64,
     stored_width: u64,
@@ -303,17 +263,12 @@ enum LimitReached {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum TextExtent {
-    ViewportEstimate,
-    WindowText,
-    EditorVisibleLines,
     ExplicitDocument,
 }
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum EditableState {
-    NotEditable,
-    DraftUnsubmitted,
     Unknown,
 }
 
@@ -321,8 +276,6 @@ enum EditableState {
 #[serde(rename_all = "snake_case")]
 enum ImageExtent {
     WindowSurface,
-    BrowserViewportReviewed,
-    ReviewedRegion,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -336,15 +289,7 @@ enum ImageMime {
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CaptureMode {
-    Reviewed,
     AutomaticNative,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawReview<'a> {
-    approved_at: &'a str,
-    approval_id: &'a str,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -368,8 +313,6 @@ struct RawSourceScale {
 #[serde(rename_all = "snake_case")]
 enum ReferenceSpace {
     WindowPoints,
-    BrowserCssPixels,
-    SourcePixels,
 }
 
 #[derive(Deserialize)]
@@ -425,7 +368,7 @@ fn validate(value: &Value, submitted: bool, error: &'static str) -> Result<(), &
     }
 
     validate_adapter(&env.adapter, error)?;
-    validate_source(root, &env.source, error)?;
+    validate_source(&env.source, error)?;
     if let Some(item) = &env.item {
         validate_item(root, item, error)?;
     }
@@ -451,17 +394,7 @@ fn validate(value: &Value, submitted: bool, error: &'static str) -> Result<(), &
         decimal(sequence)?;
     }
     let observed = interval(&env.time, env.boot_id)?;
-    let expected_method = match env.source.kind {
-        SourceKind::Native => IdentityMethod::NativeProcessWindow,
-        SourceKind::Browser => IdentityMethod::BrowserSenderDocument,
-        SourceKind::Editor => IdentityMethod::EditorResource,
-        SourceKind::Agent => IdentityMethod::AgentFeeder,
-    };
-    if env.source.identity_method != expected_method {
-        return Err("source_identity_mismatch");
-    }
 
-    let agent_feeder = env.source.agent.as_ref().map(|a| a.feeder);
     let mut present = BTreeSet::new();
     let mut times = Vec::with_capacity(2);
     for rep in &representations {
@@ -478,7 +411,7 @@ fn validate(value: &Value, submitted: bool, error: &'static str) -> Result<(), &
         }
         times.push(captured);
         if let RawRepresentation::Image(img) = rep {
-            image_geometry(img, env.source.kind, agent_feeder)?;
+            image_geometry(img)?;
         }
     }
 
@@ -556,12 +489,8 @@ fn validate_adapter(adapter: &RawAdapter<'_>, error: &'static str) -> Result<(),
     Ok(())
 }
 
-fn validate_source(
-    root: &Map<String, Value>,
-    source: &RawSource<'_>,
-    error: &'static str,
-) -> Result<(), &'static str> {
-    let raw = root["source"].as_object().ok_or(error)?;
+fn validate_source(source: &RawSource<'_>, error: &'static str) -> Result<(), &'static str> {
+    let _ = (source.kind, source.identity_method, source.agent.feeder);
     if !is_uuid(source.source_id)
         || source
             .approved_label
@@ -571,71 +500,6 @@ fn validate_source(
             .is_some_and(|s| s.chars().count() > 2048)
     {
         return Err(error);
-    }
-    let has = |k: &str| raw.contains_key(k);
-    match source.kind {
-        SourceKind::Agent => {
-            if has("application") || has("source_token") || has("browser") || has("editor") {
-                return Err(error);
-            }
-            if source.agent.is_none() {
-                return Err(error);
-            }
-        }
-        SourceKind::Native | SourceKind::Browser | SourceKind::Editor => {
-            if has("agent") {
-                return Err(error);
-            }
-            let Some(app) = &source.application else {
-                return Err(error);
-            };
-            let Some(token) = source.source_token else {
-                return Err(error);
-            };
-            if !(1..=200).contains(&app.bundle_id.chars().count())
-                || !(1..=128).contains(&app.process_instance_id.chars().count())
-                || !(1..=200).contains(&token.chars().count())
-            {
-                return Err(error);
-            }
-            match source.kind {
-                SourceKind::Browser => {
-                    if has("editor") {
-                        return Err(error);
-                    }
-                    let Some(browser) = &source.browser else {
-                        return Err(error);
-                    };
-                    let _ = browser.tab_id;
-                    if browser.private_mode
-                        || browser.profile_id.chars().count() > 100
-                        || browser.document_id.chars().count() > 100
-                        || browser.origin.chars().count() > 300
-                    {
-                        return Err(error);
-                    }
-                }
-                SourceKind::Editor => {
-                    if has("browser") {
-                        return Err(error);
-                    }
-                    let Some(editor) = &source.editor else {
-                        return Err(error);
-                    };
-                    if editor.workspace_root_id.chars().count() > 100
-                        || editor.resource_scheme != "file"
-                    {
-                        return Err(error);
-                    }
-                }
-                SourceKind::Native => {
-                    if has("browser") || has("editor") {
-                        return Err(error);
-                    }
-                }
-                SourceKind::Agent => unreachable!(),
-            }
-        }
     }
     Ok(())
 }
@@ -772,6 +636,7 @@ fn validate_representation_shape(
             source_scale,
             ..
         }) => {
+            let _ = (extent, capture_mode);
             if !submitted
                 && (!representation_id.is_some_and(is_uuid) || !payload_id.is_some_and(is_uuid))
             {
@@ -779,7 +644,8 @@ fn validate_representation_shape(
             }
             validate_time_shape(time, error)?;
             validate_quality(quality, error)?;
-            if !is_projection_version(projection_version)
+            if review.is_some()
+                || !is_projection_version(projection_version)
                 || *color_space != "sRGB"
                 || !(1..=MAX_IMAGE_DIM).contains(original_width)
                 || !(1..=MAX_IMAGE_DIM).contains(original_height)
@@ -796,22 +662,6 @@ fn validate_representation_shape(
             {
                 return Err(error);
             }
-            match capture_mode {
-                CaptureMode::Reviewed => {
-                    let Some(rev) = review else {
-                        return Err(error);
-                    };
-                    wall_ns(rev.approved_at).map_err(|_| error)?;
-                    if !is_uuid(rev.approval_id) {
-                        return Err(error);
-                    }
-                }
-                CaptureMode::AutomaticNative => {
-                    if review.is_some() || *extent != ImageExtent::WindowSurface {
-                        return Err(error);
-                    }
-                }
-            }
         }
     }
     Ok(())
@@ -821,23 +671,6 @@ fn valid_scale(scale: &RawSourceScale) -> bool {
     let _ = scale.reference_space;
     let ok = |v: f64| v.is_finite() && v > 0.0 && v <= 16.0;
     ok(scale.pixels_per_unit_x) && ok(scale.pixels_per_unit_y)
-}
-
-fn is_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
-        })
-}
-
-fn is_workspace_id(s: &str) -> bool {
-    let b = s.as_bytes();
-    (1..=64).contains(&b.len())
-        && matches!(b[0], b'a'..=b'z' | b'0'..=b'9')
-        && b.iter()
-            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
 fn is_decimal_shape(s: &str) -> bool {
@@ -889,7 +722,7 @@ fn interval(time: &RawTime<'_>, boot: &str) -> Result<(i64, i64), &'static str> 
     if end < start {
         return Err("invalid_monotonic_interval");
     }
-    if !time.clock_domain_id.eq_ignore_ascii_case(boot) {
+    if time.clock_domain_id != boot {
         return Err("clock_domain_mismatch");
     }
     // Wall time can go backwards. Monotonic time orders and bounds acquisition.
@@ -898,14 +731,9 @@ fn interval(time: &RawTime<'_>, boot: &str) -> Result<(i64, i64), &'static str> 
     Ok((start, end))
 }
 
-fn image_geometry(
-    rep: &RawImageRep<'_>,
-    source_kind: SourceKind,
-    agent_feeder: Option<Feeder>,
-) -> Result<(), &'static str> {
+fn image_geometry(rep: &RawImageRep<'_>) -> Result<(), &'static str> {
     let RawImageRep {
         mime_type,
-        capture_mode,
         original_width,
         original_height,
         stored_width,
@@ -915,13 +743,6 @@ fn image_geometry(
         opaque_masks_in_stored_pixels,
         ..
     } = rep;
-    let window_agent = source_kind == SourceKind::Agent && agent_feeder == Some(Feeder::Window);
-    if *capture_mode == CaptureMode::AutomaticNative
-        && source_kind != SourceKind::Native
-        && !window_agent
-    {
-        return Err("automatic_image_source");
-    }
     if original_width
         .checked_mul(*original_height)
         .is_none_or(|n| n > crate::appshot::MAX_ORIGINAL_PIXELS)
@@ -933,30 +754,12 @@ fn image_geometry(
     if *stored_width > max_edge || *stored_height > max_edge {
         return Err("image_pixel_limit");
     }
-    match mime_type {
-        ImageMime::Webp => {
-            if *encoded_bytes > crate::appshot::MAX_WEBP_BYTES as u64 {
-                return Err("image_pixel_limit");
-            }
-            if *stored_width > crop_in_source_pixels.width
-                || *stored_height > crop_in_source_pixels.height
-            {
-                return Err("image_crop_dimensions");
-            }
-        }
-        ImageMime::Png => {
-            if window_agent {
-                if *stored_width > crop_in_source_pixels.width
-                    || *stored_height > crop_in_source_pixels.height
-                {
-                    return Err("image_crop_dimensions");
-                }
-            } else if *stored_width != crop_in_source_pixels.width
-                || *stored_height != crop_in_source_pixels.height
-            {
-                return Err("image_crop_dimensions");
-            }
-        }
+    if *mime_type == ImageMime::Webp && *encoded_bytes > crate::appshot::MAX_WEBP_BYTES as u64 {
+        return Err("image_pixel_limit");
+    }
+    if *stored_width > crop_in_source_pixels.width || *stored_height > crop_in_source_pixels.height
+    {
+        return Err("image_crop_dimensions");
     }
     for mask in opaque_masks_in_stored_pixels {
         rectangle(mask, *stored_width, *stored_height)?;

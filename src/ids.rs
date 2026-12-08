@@ -21,17 +21,16 @@ impl fmt::Display for InvalidId {
 
 impl std::error::Error for InvalidId {}
 
-fn is_label(value: &str, max: usize) -> bool {
+pub(crate) fn is_workspace_id(value: &str) -> bool {
     let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= max
-        && bytes[0].is_ascii_alphanumeric()
+    (1..=64).contains(&bytes.len())
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
         && bytes
             .iter()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
-fn is_uuid(value: &str) -> bool {
+pub(crate) fn is_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36
         && bytes.iter().enumerate().all(|(index, b)| match index {
@@ -78,9 +77,7 @@ macro_rules! string_id {
     };
 }
 
-string_id!(WorkspaceId, "invalid_workspace_id", |value| is_label(
-    value, 64
-));
+string_id!(WorkspaceId, "invalid_workspace_id", is_workspace_id);
 
 string_id!(SourceId, "invalid_source_id", is_uuid);
 
@@ -171,7 +168,6 @@ pub enum GapReason {
     PermissionMissing,
     AdapterUnavailable,
     Timeout,
-    QueueFull,
     StorageBlocked,
     SizeLimit,
     SamplingGap,

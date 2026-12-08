@@ -44,46 +44,10 @@ pub struct JournalSubmission {
     pub appshot_meta: Option<AppshotMeta>,
 }
 
-impl JournalSubmission {
-    pub(crate) fn byte_len(&self) -> usize {
-        Self::json_bytes(&self.metadata).saturating_add(
-            self.payloads
-                .iter()
-                .map(|payload| {
-                    payload
-                        .bytes
-                        .len()
-                        .saturating_add(payload.encoding.len())
-                        .saturating_add(payload.projection_version.len())
-                        .saturating_add(payload.keyed_digest.len())
-                })
-                .sum(),
-        )
-    }
-
-    fn json_bytes(value: &Value) -> usize {
-        match value {
-            Value::Null | Value::Bool(_) => 4,
-            Value::Number(n) => n.to_string().len(),
-            Value::String(s) => s.len(),
-            Value::Array(items) => items.iter().map(Self::json_bytes).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(key, value)| key.len().saturating_add(Self::json_bytes(value)))
-                .sum(),
-        }
-    }
-}
 impl Drop for JournalSubmission {
     fn drop(&mut self) {
         erase_json(&mut self.metadata);
     }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub enum Acceptance {
-    Accepted(SubmissionId),
-    Terminal(Outcome),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -92,11 +56,10 @@ pub enum Outcome {
         observation_id: String,
         device_sequence: u64,
     },
-    RejectedBeforeAccept(GapReason),
+    Rejected(GapReason),
     Superseded {
         observation_id: String,
     },
-    RevokedInFlight(GapReason),
     WriteFailed,
 }
 

@@ -121,13 +121,10 @@ fn forget_deletes_vectors_before_the_next_query() {
     journal.set_encoder(Arc::new(FakeEncoder));
     assert_eq!(count(&journal, "embedding"), 2);
     journal
-        .forget(
-            &Forget::Item {
-                workspace: workspace(),
-                observation_id: gone.clone(),
-            },
-            || Ok(()),
-        )
+        .forget(&Forget::Item {
+            workspace: workspace(),
+            observation_id: gone.clone(),
+        })
         .unwrap();
     assert_eq!(
         integer(
@@ -166,7 +163,7 @@ fn backfill_does_not_restore_a_forgotten_payload() {
             None,
         )
         .unwrap();
-        open.forget(&Forget::All, || Ok(())).unwrap();
+        open.forget(&Forget::All).unwrap();
         Ok(super::super::hybrid::fake_vec(text))
     });
     let stored = backfill(&f.directory, f.key.as_ref(), &encoder).unwrap();
@@ -264,6 +261,7 @@ fn install_runtime_rejects_a_bad_hash() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "embed-ort")]
 #[test]
 #[ignore]
 fn real_model_smoke() {
@@ -280,32 +278,29 @@ fn real_model_smoke() {
         eprintln!("real model smoke skipped: run it with ORT_DISABLE_TELEMETRY=1");
         return;
     }
-    #[cfg(feature = "embed-ort")]
-    {
-        let encoder = super::super::install::load_gemma(&dir).unwrap();
-        let _ = encoder.embed_query("warmup").unwrap();
-        let started = Instant::now();
-        let vec = encoder.embed_query("alpha").unwrap();
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(vec.len(), 256);
-        let single = encoder.embed_document("short alpha").unwrap();
-        let batched = encoder
-            .embed_documents(&[
-                "short alpha",
-                "much longer document spanning many additional tokens so right padding is exercised cleanly",
-            ])
-            .unwrap();
-        let dot: f32 = single
-            .iter()
-            .zip(batched[0].iter())
-            .map(|(a, b)| a * b)
-            .sum();
-        assert!(dot > 0.999, "batched B=2 short doc drifted: dot={dot}");
-        eprintln!(
-            "real model smoke: dim {} in {ms:.2} ms (B=2 parity dot={dot:.6})",
-            vec.len()
-        );
-    }
+    let encoder = super::super::install::load_gemma(&dir).unwrap();
+    let _ = encoder.embed_query("warmup").unwrap();
+    let started = Instant::now();
+    let vec = encoder.embed_query("alpha").unwrap();
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(vec.len(), 256);
+    let single = encoder.embed_document("short alpha").unwrap();
+    let batched = encoder
+        .embed_documents(&[
+            "short alpha",
+            "much longer document spanning many additional tokens so right padding is exercised cleanly",
+        ])
+        .unwrap();
+    let dot: f32 = single
+        .iter()
+        .zip(batched[0].iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    assert!(dot > 0.999, "batched B=2 short doc drifted: dot={dot}");
+    eprintln!(
+        "real model smoke: dim {} in {ms:.2} ms (B=2 parity dot={dot:.6})",
+        vec.len()
+    );
 }
 
 #[test]
@@ -367,15 +362,22 @@ fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() 
     journal = f.reopen();
     note(&mut journal, "alpha");
     drop(journal);
-    assert!(installed(&f).is_err());
-    let held = fs::File::open(model.parent().unwrap().join("embed.lock")).unwrap();
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
-    // SAFETY: a valid open fd, unlocked when `held` drops.
-    let locked = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    assert_eq!(locked, 0);
-    assert_eq!(installed(&f), Ok(0));
-    drop(held);
-    assert!(installed(&f).is_err());
+    #[cfg(feature = "embed-ort")]
+    {
+        assert!(installed(&f).is_err());
+        let held = fs::File::open(model.parent().unwrap().join("embed.lock")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
+        // SAFETY: a valid open fd, unlocked when `held` drops.
+        let locked = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(locked, 0);
+        assert_eq!(installed(&f), Ok(0));
+        drop(held);
+        assert!(installed(&f).is_err());
+    }
+    #[cfg(not(feature = "embed-ort"))]
+    {
+        assert_eq!(installed(&f), Ok(0));
+    }
     fs::remove_dir_all(&models).unwrap();
 }
 
@@ -999,4 +1001,67 @@ fn file_matches_pin_streams_across_multiple_1mib_chunks() {
     fs::write(&path, &bytes).unwrap();
     assert!(!super::super::install::file_matches_pin(&path, &pin));
     let _ = fs::remove_file(&path);
+}
+
+#[cfg(feature = "embed-ort")]
+#[test]
+fn journal_search_and_backfill_reuse_live_worker_without_reloading() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let repeated = note(&mut j, "alpha alpha alpha alpha");
+    let once = note(&mut j, "alpha");
+    drop(j);
+
+    let base =
+        std::path::PathBuf::from("/tmp").join(format!("ff-worker-reuse-{}", random_id().unwrap()));
+    let model = base.join("models").join("embeddinggemma-2");
+    fs::create_dir_all(&model).unwrap();
+    let key_file = base.join("agents.key");
+    let (run_dir, sock) = super::super::embed_ipc::socket_paths(&base).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let srv_dir = run_dir.clone();
+    let srv_sock = sock.clone();
+    let handle = std::thread::spawn(move || {
+        let enc = FnEncoder::new(MODEL_ID, move |text: &str| {
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            Ok(super::super::hybrid::fake_vec(text))
+        });
+        super::super::embed_ipc::serve(
+            &srv_dir,
+            &srv_sock,
+            Arc::new(enc),
+            Duration::from_millis(600),
+            false,
+        )
+        .unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !embed_worker_ready(&model) {
+        assert!(Instant::now() < deadline, "synthetic worker did not bind");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // No model files exist on disk, so backfill and both search opens MUST connect to
+    // the live worker socket (in-process fallback would fail with missing model).
+    assert_eq!(
+        backfill_installed(&f.directory, f.key.as_ref(), &model),
+        Ok(2)
+    );
+    for _ in 0..2 {
+        let reader = f.reopen();
+        attach_installed_model(&reader, &key_file);
+        let hits = ids(&reader, "alpha");
+        assert_eq!(hits[0], once);
+        assert_eq!(hits[1], repeated);
+    }
+    // 2 documents in backfill + 2 query calls across the two separate opens.
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&base);
 }
