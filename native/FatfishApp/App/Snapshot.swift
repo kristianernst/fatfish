@@ -9,104 +9,127 @@ import SwiftUI
 /// AppKit owns: the window's toolbar and search field are stood in for by ToolbarStandIn, and a
 /// scroll view's content is laid out flat.
 enum Snapshot {
-    static func write(to directory: URL) async -> Int32 {
+    struct RenderCase {
+        let name: String
+        let scheme: ColorScheme
+        var solid = false
+        var expectedSize: CGSize?
+        let view: AnyView
+        var before: () async -> Void = {}
+    }
+
+    static func render(
+        cases: [RenderCase],
+        model: AppModel,
+        to directory: URL,
+        okPrefix: String = "",
+        failPrefix: String = ""
+    ) async -> Int32 {
         // ImageRenderer leaves glass out, and what is on it, until the process has a window that
         // hosts SwiftUI. This one is never put on screen. Measured on macOS 27.2, screen locked.
         let stage = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: .borderless, backing: .buffered, defer: false)
         stage.isReleasedWhenClosed = false
         stage.contentView = NSHostingView(rootView: Text(""))
         defer { stage.close() }
+
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for item in cases {
+                await item.before()
+                let renderer = ImageRenderer(
+                    content: item.view
+                        .environment(model)
+                        .environment(\.colorScheme, item.scheme)
+                        .environment(\.isSnapshot, true)
+                        .environment(\.solidSurfaces, item.solid))
+                renderer.scale = 2
+                guard let image = renderer.cgImage,
+                    let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+                else {
+                    print("\(failPrefix)\(item.name) rendered empty")
+                    return 1
+                }
+                if let expected = item.expectedSize {
+                    let expectedW = Int(expected.width * 2)
+                    let expectedH = Int(expected.height * 2)
+                    guard image.width == expectedW, image.height == expectedH else {
+                        print("\(failPrefix)\(item.name) size \(image.width)x\(image.height) != expected \(expectedW)x\(expectedH)")
+                        return 1
+                    }
+                }
+                try png.write(to: directory.appendingPathComponent("\(item.name).png"))
+                print("\(okPrefix)\(item.name).png \(image.width)x\(image.height)")
+            }
+            return 0
+        } catch {
+            print("\(failPrefix)\(error.localizedDescription)")
+            return 1
+        }
+    }
+
+    static func write(to directory: URL) async -> Int32 {
         let model = AppModel(options: .current)
         await model.refresh()
         await model.previewForget()
         // The settings plates show forgetting's last step: the only crimson in the app.
         model.confirmForget(immediate: true)
         let onboard = model.onboard
-        // `before` puts the made-up `/onboard` in the state a plate shows.
-        let plates: [(name: String, scheme: ColorScheme, solid: Bool, view: AnyView, before: () async -> Void)] = [
-            ("timeline-light", .light, false, AnyView(TimelinePlate()), {}),
-            ("timeline-dark", .dark, false, AnyView(TimelinePlate()), {}),
-            ("timeline-reduced-transparency", .light, true, AnyView(TimelinePlate()), {}),
-            ("appshot-hud-light", .light, false, AnyView(HUDPlate()), {}),
-            ("appshot-hud-dark", .dark, false, AnyView(HUDPlate()), {}),
-            ("settings-light", .light, false, AnyView(SettingsPlate()), {
-                model.settingsTab = .sources
-            }),
-            ("settings-dark", .dark, false, AnyView(SettingsPlate()), {
-                model.settingsTab = .permissions
-            }),
-            ("settings-updates-dark", .dark, false, AnyView(SettingsPlate()), {
-                model.settingsTab = .updates
-            }),
-            ("settings-data-dark", .dark, false, AnyView(SettingsPlate()), {
-                model.settingsTab = .data
-            }),
-            ("timeline-empty-dark", .dark, false, AnyView(TimelinePlate()), {
-                model.setSyntheticEmptyTimeline()
-            }),
-            ("setup-welcome-dark", .dark, false, AnyView(SetupPlate()), {
+        let timeline = AnyView(WindowStandIn(size: Metric.window))
+        let setup = AnyView(FirstRunSetupView().frame(width: Metric.window.width, height: Metric.window.height))
+        let plates: [RenderCase] = [
+            RenderCase(name: "timeline-light", scheme: .light, view: timeline),
+            RenderCase(name: "timeline-dark", scheme: .dark, view: timeline),
+            RenderCase(name: "timeline-reduced-transparency", scheme: .light, solid: true, view: timeline),
+            RenderCase(name: "appshot-hud-light", scheme: .light, view: AnyView(HUDPlate())),
+            RenderCase(name: "appshot-hud-dark", scheme: .dark, view: AnyView(HUDPlate())),
+            RenderCase(name: "settings-light", scheme: .light, view: AnyView(SettingsPlate())) { model.settingsTab = .sources },
+            RenderCase(name: "settings-dark", scheme: .dark, view: AnyView(SettingsPlate())) { model.settingsTab = .permissions },
+            RenderCase(name: "settings-updates-dark", scheme: .dark, view: AnyView(SettingsPlate())) { model.settingsTab = .updates },
+            RenderCase(name: "settings-data-dark", scheme: .dark, view: AnyView(SettingsPlate())) { model.settingsTab = .data },
+            RenderCase(name: "timeline-empty-dark", scheme: .dark, view: timeline) { model.setSyntheticEmptyTimeline() },
+            RenderCase(name: "setup-welcome-dark", scheme: .dark, view: setup) {
                 await model.refresh()
                 model.setupStep = .journal
-            }),
-            ("setup-permissions-light", .light, false, AnyView(SetupPlate()), {
-                model.setupStep = .permissions
-            }),
-            ("onboard-inapp-light", .light, false, AnyView(OnboardInAppPlate()), {
+            },
+            RenderCase(name: "setup-permissions-light", scheme: .light, view: setup) { model.setupStep = .permissions },
+            RenderCase(name: "onboard-inapp-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
                 model.setupStep = nil
                 await model.explainTask()
                 await onboard.shareFrontWindow()
                 onboard.surface = .sheet
-            }),
-            ("onboard-inapp-dark", .dark, false, AnyView(OnboardInAppPlate()), {}),
-            ("onboard-hud-dark", .dark, false, AnyView(OnboardHUDPlate()), {}),
+            },
+            RenderCase(name: "onboard-inapp-dark", scheme: .dark, view: AnyView(OnboardInAppPlate())),
+            RenderCase(name: "onboard-hud-dark", scheme: .dark, view: AnyView(OnboardHUDPlate())),
             // Light shows the orb listening.
-            ("onboard-hud-light", .light, false, AnyView(OnboardHUDPlate()), { await onboard.toggleMic() }),
-            ("onboard-hud-paused-dark", .dark, false, AnyView(OnboardHUDPlate()), {
+            RenderCase(name: "onboard-hud-light", scheme: .light, view: AnyView(OnboardHUDPlate())) { await onboard.toggleMic() },
+            RenderCase(name: "onboard-hud-paused-dark", scheme: .dark, view: AnyView(OnboardHUDPlate())) {
                 await onboard.toggleMic()
                 onboard.togglePause()
-            }),
-            ("onboard-edge-states-dark", .dark, false, AnyView(OnboardEdgeStatesPlate()), {}),
+            },
+            RenderCase(name: "onboard-edge-states-dark", scheme: .dark, view: AnyView(OnboardEdgeStatesPlate())),
         ]
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            for plate in plates {
-                await plate.before()
-                let renderer = ImageRenderer(
-                    content: plate.view
-                        .environment(model)
-                        .environment(\.colorScheme, plate.scheme)
-                        .environment(\.isSnapshot, true)
-                        .environment(\.solidSurfaces, plate.solid))
-                renderer.scale = 2
-                guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-                    print("\(plate.name): nothing rendered")
-                    return 1
-                }
-                try png.write(to: directory.appendingPathComponent("\(plate.name).png"))
-                print("\(plate.name).png \(image.width)x\(image.height)")
-            }
-            // The made-up walkthrough ends as a real one does: committed, and back at the timeline.
-            await model.commitOnboard()
-            guard !onboard.isOpen, !model.isShowingOnboard else {
-                print("onboard: the made-up brief was not committed")
-                return 1
-            }
-            return 0
-        } catch {
-            print("Snapshot failed: \(error.localizedDescription)")
+        let status = await render(cases: plates, model: model, to: directory, failPrefix: "Snapshot failed: ")
+        guard status == 0 else { return status }
+        // The made-up walkthrough ends as a real one does: committed, and back at the timeline.
+        await model.commitOnboard()
+        guard !onboard.isOpen, !model.isShowingOnboard else {
+            print("onboard: the made-up brief was not committed")
             return 1
         }
+        return 0
     }
 }
 
-/// The window as a plate: the content, under a stand-in for the toolbar AppKit draws.
-private struct TimelinePlate: View {
+/// The window as a plate or QA capture: the content, under a stand-in for the toolbar AppKit draws.
+struct WindowStandIn: View {
+    let size: CGSize
+
     var body: some View {
         VStack(spacing: 0) {
             ToolbarStandIn()
             TimelineContent(searchActive: false)
         }
-        .frame(width: Metric.window.width, height: Metric.window.height)
+        .frame(width: size.width, height: size.height)
     }
 }
 
@@ -212,14 +235,6 @@ private struct HUDPlate: View {
             .overlay { frame.strokeBorder(Color.black.opacity(0.18), lineWidth: Metric.hairline) }
             .compositingGroup()
             .shadow(color: .black.opacity(0.3), radius: 24, y: 12)
-    }
-}
-
-/// The first-run welcome / permissions setup card as the window presents it.
-private struct SetupPlate: View {
-    var body: some View {
-        FirstRunSetupView()
-            .frame(width: Metric.window.width, height: Metric.window.height)
     }
 }
 
