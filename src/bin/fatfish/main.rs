@@ -124,11 +124,69 @@ struct Args {
     json: bool,
 }
 
+fn has_json_flag(raw: &[String]) -> bool {
+    let mut iter = raw.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+        if VALUES.iter().any(|(name, _)| *name == arg.as_str()) {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
 impl Args {
     fn parse(raw: &[String]) -> Result<Self, Fail> {
         let mut args = Self::default();
         let mut raw = raw.iter();
+        let mut end_of_options = false;
         while let Some(arg) = raw.next() {
+            if !end_of_options && arg == "--" {
+                end_of_options = true;
+                continue;
+            }
+            if end_of_options {
+                if args.command.is_empty() {
+                    args.command = arg.to_owned();
+                } else {
+                    args.words.push(arg.to_owned());
+                }
+                continue;
+            }
+            let unknown_opt = |option: &str, command: &str| {
+                Fail::Usage(match command {
+                    "" => format!("Unknown option: {option}. See fatfish --help"),
+                    // An unknown command says so, flags or not.
+                    _ if unknown(command) => unknown_line(command),
+                    _ => format!(
+                        "Unknown option for {command}: {option}. See fatfish {command} --help"
+                    ),
+                })
+            };
+            if let Some((flag, inline_val)) =
+                arg.strip_prefix("--").and_then(|rest| rest.split_once('='))
+            {
+                let full_flag = format!("--{flag}");
+                match full_flag.as_str() {
+                    "--home" => args.home = Some(PathBuf::from(inline_val)),
+                    "--wait" => args.wait = Some(inline_val.to_owned()),
+                    option => {
+                        if !options(&args.command).contains(&option)
+                            || !VALUES.iter().any(|(name, _)| *name == option)
+                        {
+                            return Err(unknown_opt(arg, &args.command));
+                        }
+                        args.options
+                            .push((option.to_owned(), Some(inline_val.to_owned())));
+                    }
+                }
+                continue;
+            }
             let mut value = || {
                 let example = VALUES.iter().find(|(name, _)| name == arg).map(|v| v.1);
                 raw.next().cloned().ok_or_else(|| {
@@ -140,7 +198,6 @@ impl Args {
             };
             match arg.as_str() {
                 "-h" | "--help" => args.help = true,
-                // Read in main, so a parse error is JSON when asked too.
                 "--json" => args.json = true,
                 "--home" => args.home = Some(value()?.into()),
                 "--wait" => args.wait = Some(value()?),
@@ -148,15 +205,7 @@ impl Args {
                 "-V" | "--version" if args.command.is_empty() => args.command = "version".into(),
                 option if option.starts_with('-') && option.len() > 1 => {
                     if !options(&args.command).contains(&option) {
-                        let command = args.command.as_str();
-                        return Err(Fail::Usage(match command {
-                            "" => format!("Unknown option: {option}. See fatfish --help"),
-                            // An unknown command says so, flags or not.
-                            _ if unknown(command) => unknown_line(command),
-                            _ => format!(
-                                "Unknown option for {command}: {option}. See fatfish {command} --help"
-                            ),
-                        }));
+                        return Err(unknown_opt(option, &args.command));
                     }
                     let takes = VALUES.iter().any(|(name, _)| name == arg);
                     let value = if takes { Some(value()?) } else { None };
@@ -222,13 +271,16 @@ fn main() -> ExitCode {
     // other thread can read or write the environment while it is set.
     unsafe { std::env::set_var(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1) };
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let json = !std::io::stdout().is_terminal() || raw.iter().any(|a| a == "--json");
+    let piped = !std::io::stdout().is_terminal();
     if onboard::detect_command(&raw).is_some() {
-        return ExitCode::from(onboard::dispatch(&raw, json));
+        return ExitCode::from(onboard::dispatch(&raw, piped || has_json_flag(&raw)));
     }
-    let (args, parsed) = match Args::parse(&raw) {
-        Ok(args) => (args, Ok(())),
-        Err(fail) => (Args::default(), Err(fail)),
+    let (args, parsed, json) = match Args::parse(&raw) {
+        Ok(args) => {
+            let json = piped || args.json;
+            (args, Ok(()), json)
+        }
+        Err(fail) => (Args::default(), Err(fail), piped || has_json_flag(&raw)),
     };
     let mut cli = Cli {
         args,
@@ -253,7 +305,14 @@ impl Cli {
         }
         let command = self.args.command.clone();
         if self.args.help {
-            say(help::command(&command).unwrap_or(help::TOP).trim_end())?;
+            if command.is_empty() {
+                say(help::TOP.trim_end())?;
+                return Ok(0);
+            }
+            let Some(text) = help::command(&command) else {
+                return Err(Fail::Usage(unknown_line(&command)));
+            };
+            say(text.trim_end())?;
             return Ok(0);
         }
         if command.is_empty() {
@@ -1396,5 +1455,60 @@ mod tests {
             arm.contains("write_all_flushed(std::io::stdout().lock(), brief.as_bytes())?;"),
             "context must flush and propagate the error:\n{arm}"
         );
+    }
+
+    #[test]
+    fn arg_parser_supports_double_dash_inline_values_json_post_parse_and_bogus_help() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // `--` ends option parsing so hyphen-prefixed search terms work.
+        let search = Args::parse(&to_vec(&["search", "--", "-Wall", "--limit"]))
+            .ok()
+            .unwrap();
+        assert_eq!(search.command, "search");
+        assert_eq!(search.words, vec!["-Wall", "--limit"]);
+        assert!(!search.json);
+
+        // `--flag=value` works for global and command options.
+        let recent = Args::parse(&to_vec(&[
+            "recent",
+            "--limit=5",
+            "--wait=3",
+            "--home=/tmp/x",
+        ]))
+        .ok()
+        .unwrap();
+        assert_eq!(recent.one("--limit"), Some("5"));
+        assert_eq!(recent.wait.as_deref(), Some("3"));
+        assert_eq!(recent.home.as_deref(), Some(Path::new("/tmp/x")));
+
+        // Boolean flag given `=value` is rejected cleanly.
+        assert!(Args::parse(&to_vec(&["recent", "--moments=true"])).is_err());
+
+        // `--text --json` treats `--json` as the value of `--text`, not as the JSON output flag.
+        let raw_text_json = to_vec(&["ingest", "--feeder", "note", "--text", "--json"]);
+        let ingest = Args::parse(&raw_text_json).ok().unwrap();
+        assert_eq!(ingest.one("--text"), Some("--json"));
+        assert!(!ingest.json);
+        assert!(!has_json_flag(&raw_text_json));
+
+        // Passing a second `--json` after `--text --json` enables JSON output cleanly.
+        let raw_both = to_vec(&["ingest", "--feeder", "note", "--text", "--json", "--json"]);
+        let ingest_both = Args::parse(&raw_both).ok().unwrap();
+        assert_eq!(ingest_both.one("--text"), Some("--json"));
+        assert!(ingest_both.json);
+        assert!(has_json_flag(&raw_both));
+
+        // `bogus --help` returns usage error (exit 64), matching `help bogus`.
+        let mut bogus_cli = Cli {
+            args: Args::parse(&to_vec(&["bogus", "--help"])).ok().unwrap(),
+            json: false,
+            paths: None,
+            stored: Cell::new(0),
+        };
+        match bogus_cli.run() {
+            Err(Fail::Usage(msg)) => assert_eq!(msg, unknown_line("bogus")),
+            _ => panic!("bogus --help must fail with Fail::Usage"),
+        }
     }
 }
