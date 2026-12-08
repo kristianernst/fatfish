@@ -7,7 +7,7 @@ pub mod ring;
 pub mod webp;
 
 use serde::Deserialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::engine::{Reject, Window, looks_secret};
 
@@ -91,6 +91,20 @@ pub struct PreparedAppshot {
     pub pinned: bool,
 }
 
+struct ProcessedImage {
+    mime_type: &'static str,
+    projection_version: &'static str,
+    image_bytes: Zeroizing<Vec<u8>>,
+    original_width: u32,
+    original_height: u32,
+    stored_width: u32,
+    stored_height: u32,
+    pixels_per_unit: f64,
+    opaque_masks: Vec<Rect>,
+    tiled_dhash: Option<TiledDhash>,
+    computed_ocr: Option<String>,
+}
+
 /// Runs the full 4-layer redaction pipeline in strict order:
 /// 1. Pre-capture bundle & private-window denylist -> aborts both AX text and pixels.
 /// 2. Solid `#080808` (`+4 px` padded, clamped) redaction onto raw pixels BEFORE OCR & encode.
@@ -124,19 +138,7 @@ where
 
     // Layer 2 & 3: Redact raw pixels first, then run OCR callback only on redacted pixels,
     // then validate/encode clean metadata-free WebP or PNG.
-    let (
-        mime_type,
-        projection_version,
-        image_bytes,
-        original_width,
-        original_height,
-        stored_width,
-        stored_height,
-        pixels_per_unit,
-        opaque_masks,
-        tiled_dhash,
-        computed_ocr,
-    ) = match input.image {
+    let processed = match input.image {
         ImageInput::RawRgba {
             mut frame,
             original_width,
@@ -150,7 +152,7 @@ where
                 redact_rgba_buffer(&mut frame.pixels, frame.width, frame.height, &secure_rects)
                     .map_err(Reject::from)?;
             let (mut scaled, sw, sh) = downscale_rgba_if_needed(
-                &frame.pixels,
+                frame.pixels,
                 frame.width,
                 frame.height,
                 MAX_STORED_LONG_EDGE,
@@ -166,19 +168,19 @@ where
             let ocr_from_pixels = ocr_on_redacted.and_then(|f| f(&scaled, sw, sh));
             let dhash = TiledDhash::from_rgba(&scaled, sw, sh).ok();
             let png = encode_stripped_png(&scaled, sw, sh).map_err(Reject::from)?;
-            (
-                "image/png",
-                APPSHOT_PNG_PROJECTION,
-                Zeroizing::new(png),
-                original_width.max(sw),
-                original_height.max(sh),
-                sw,
-                sh,
-                sanitize_scale(pixels_per_unit),
-                masks,
-                dhash,
-                ocr_from_pixels,
-            )
+            ProcessedImage {
+                mime_type: "image/png",
+                projection_version: APPSHOT_PNG_PROJECTION,
+                image_bytes: Zeroizing::new(png),
+                original_width: original_width.max(sw),
+                original_height: original_height.max(sh),
+                stored_width: sw,
+                stored_height: sh,
+                pixels_per_unit: sanitize_scale(pixels_per_unit),
+                opaque_masks: masks,
+                tiled_dhash: dhash,
+                computed_ocr: ocr_from_pixels,
+            }
         }
         ImageInput::Encoded {
             mime_type,
@@ -201,19 +203,19 @@ where
                 let orig_h = original_height.max(info.height);
                 check_original_pixels(orig_w, orig_h)?;
                 validate_masks(&opaque_masks, info.width, info.height)?;
-                (
-                    "image/webp",
-                    APPSHOT_WEBP_PROJECTION,
-                    bytes,
-                    orig_w,
-                    orig_h,
-                    info.width,
-                    info.height,
-                    sanitize_scale(pixels_per_unit),
+                ProcessedImage {
+                    mime_type: "image/webp",
+                    projection_version: APPSHOT_WEBP_PROJECTION,
+                    image_bytes: bytes,
+                    original_width: orig_w,
+                    original_height: orig_h,
+                    stored_width: info.width,
+                    stored_height: info.height,
+                    pixels_per_unit: sanitize_scale(pixels_per_unit),
                     opaque_masks,
                     tiled_dhash,
-                    None,
-                )
+                    computed_ocr: None,
+                }
             }
             "image/png" => {
                 let (mut rgba, w, h) = decode_png_rgba(&bytes)?;
@@ -234,7 +236,7 @@ where
                     }
                 }
                 let (mut scaled, sw, sh) =
-                    downscale_rgba_if_needed(&rgba, w, h, MAX_STORED_LONG_EDGE)
+                    downscale_rgba_if_needed(rgba, w, h, MAX_STORED_LONG_EDGE)
                         .map_err(Reject::from)?;
                 if (sw, sh) != (w, h) {
                     let scaled_rects = scale_rects(&masks, w, h, sw, sh);
@@ -254,26 +256,27 @@ where
                     }
                     bytes
                 };
-                (
-                    "image/png",
-                    APPSHOT_PNG_PROJECTION,
-                    reencoded,
-                    orig_w,
-                    orig_h,
-                    sw,
-                    sh,
-                    sanitize_scale(pixels_per_unit),
-                    masks,
-                    dhash,
-                    ocr_from_pixels,
-                )
+                ProcessedImage {
+                    mime_type: "image/png",
+                    projection_version: APPSHOT_PNG_PROJECTION,
+                    image_bytes: reencoded,
+                    original_width: orig_w,
+                    original_height: orig_h,
+                    stored_width: sw,
+                    stored_height: sh,
+                    pixels_per_unit: sanitize_scale(pixels_per_unit),
+                    opaque_masks: masks,
+                    tiled_dhash: dhash,
+                    computed_ocr: ocr_from_pixels,
+                }
             }
             _ => return Err(Reject::from("invalid_image")),
         },
     };
 
     // Merge AX text + visible screen OCR text.
-    let ocr_owned = computed_ocr
+    let ocr_owned = processed
+        .computed_ocr
         .map(Zeroizing::new)
         .or(input.ocr_text)
         .filter(|s| !s.trim().is_empty());
@@ -303,16 +306,16 @@ where
         locator,
         reference: input.reference,
         text: Zeroizing::new(combined),
-        mime_type,
-        projection_version,
-        image_bytes,
-        original_width,
-        original_height,
-        stored_width,
-        stored_height,
-        pixels_per_unit,
-        opaque_masks,
-        tiled_dhash,
+        mime_type: processed.mime_type,
+        projection_version: processed.projection_version,
+        image_bytes: processed.image_bytes,
+        original_width: processed.original_width,
+        original_height: processed.original_height,
+        stored_width: processed.stored_width,
+        stored_height: processed.stored_height,
+        pixels_per_unit: processed.pixels_per_unit,
+        opaque_masks: processed.opaque_masks,
+        tiled_dhash: processed.tiled_dhash,
         pinned: input.pinned,
     })
 }
@@ -386,7 +389,7 @@ pub fn parse_capture_json(raw: &[u8]) -> Result<AppshotInput, Reject> {
         window_title.clone()
     };
 
-    let img = parsed.image.ok_or_else(|| Reject::from("invalid_image"))?;
+    let mut img = parsed.image.ok_or_else(|| Reject::from("invalid_image"))?;
     let bytes = Zeroizing::new(decode_base64(&img.data_base64).ok_or("invalid_image")?);
     let pixels_per_unit = img.pixels_per_unit.unwrap_or(1.0);
     let tiled_dhash = match img.tiled_dhash_base64.as_deref() {
@@ -410,17 +413,17 @@ pub fn parse_capture_json(raw: &[u8]) -> Result<AppshotInput, Reject> {
                 original_width: img.original_width.unwrap_or(width),
                 original_height: img.original_height.unwrap_or(height),
                 pixels_per_unit,
-                secure_rects: img.secure_rects,
+                secure_rects: std::mem::take(&mut img.secure_rects),
             }
         }
         "image/webp" | "image/png" => ImageInput::Encoded {
-            mime_type: img.mime_type,
+            mime_type: std::mem::take(&mut img.mime_type),
             bytes,
             original_width: img.original_width.or(img.width).unwrap_or(0),
             original_height: img.original_height.or(img.height).unwrap_or(0),
             pixels_per_unit,
-            secure_rects: img.secure_rects,
-            opaque_masks: img.opaque_masks_in_stored_pixels,
+            secure_rects: std::mem::take(&mut img.secure_rects),
+            opaque_masks: std::mem::take(&mut img.opaque_masks_in_stored_pixels),
             tiled_dhash,
         },
         _ => return Err(Reject::from("invalid_image")),
@@ -482,6 +485,12 @@ struct CaptureImageJson {
     opaque_masks_in_stored_pixels: Vec<Rect>,
     #[serde(default)]
     tiled_dhash_base64: Option<String>,
+}
+
+impl Drop for CaptureImageJson {
+    fn drop(&mut self) {
+        self.data_base64.zeroize();
+    }
 }
 
 fn check_original_pixels(w: u32, h: u32) -> Result<(), Reject> {
@@ -647,26 +656,6 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, 
             buf.truncate(expected_rgba);
             buf
         }
-        png::ColorType::Rgb => {
-            if pixels.len() != pixel_count.checked_mul(3).ok_or("invalid_image")? {
-                return Err(Reject::from("invalid_image"));
-            }
-            let mut out = Zeroizing::new(Vec::with_capacity(expected_rgba));
-            for px in pixels.chunks_exact(3) {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            out
-        }
-        png::ColorType::Grayscale => {
-            if pixels.len() != pixel_count {
-                return Err(Reject::from("invalid_image"));
-            }
-            let mut out = Zeroizing::new(Vec::with_capacity(expected_rgba));
-            for &g in pixels {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            out
-        }
         png::ColorType::GrayscaleAlpha => {
             if pixels.len() != pixel_count.checked_mul(2).ok_or("invalid_image")? {
                 return Err(Reject::from("invalid_image"));
@@ -677,7 +666,10 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, 
             }
             out
         }
-        png::ColorType::Indexed => return Err(Reject::from("invalid_image")),
+        // EXPAND | ALPHA always promotes Rgb/Indexed -> Rgba and Grayscale -> GrayscaleAlpha.
+        png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::Indexed => {
+            return Err(Reject::from("invalid_image"));
+        }
     };
     Ok((rgba, w, h))
 }
@@ -1071,5 +1063,46 @@ mod tests {
                 "mismatch on case {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn decode_png_rgba_handles_rgb_and_grayscale_via_alpha_transform() {
+        let encode_with_color = |color: png::ColorType, raw: &[u8], w: u32, h: u32| {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(color);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(raw).unwrap();
+            writer.finish().unwrap();
+            out
+        };
+
+        // 2x2 RGB PNG: EXPAND | ALPHA promotes to ColorType::Rgba.
+        let rgb_png = encode_with_color(
+            png::ColorType::Rgb,
+            &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+            2,
+            2,
+        );
+        let (rgba, w, h) = decode_png_rgba(&rgb_png).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba.as_slice(),
+            &[
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255
+            ]
+        );
+
+        // 2x2 Grayscale PNG: EXPAND | ALPHA promotes to ColorType::GrayscaleAlpha.
+        let gray_png = encode_with_color(png::ColorType::Grayscale, &[12, 84, 156, 240], 2, 2);
+        let (rgba, w, h) = decode_png_rgba(&gray_png).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba.as_slice(),
+            &[
+                12, 12, 12, 255, 84, 84, 84, 255, 156, 156, 156, 255, 240, 240, 240, 255
+            ]
+        );
     }
 }

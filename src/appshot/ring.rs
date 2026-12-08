@@ -41,7 +41,17 @@ pub struct RingEntry {
 /// Computes the retention utility $U(i)$ for entry `idx` among currently surviving items
 /// sorted chronologically. Returns `f64::INFINITY` for pinned items.
 pub fn retention_utility(entries: &[RingEntry], alive: &[bool], idx: usize, now_secs: f64) -> f64 {
-    let item = &entries[idx];
+    utility_at(entries.len(), |i| &entries[i], alive, idx, now_secs)
+}
+
+fn utility_at<'a>(
+    len: usize,
+    entry_at: impl Fn(usize) -> &'a RingEntry,
+    alive: &[bool],
+    idx: usize,
+    now_secs: f64,
+) -> f64 {
+    let item = entry_at(idx);
     if item.pinned {
         return f64::INFINITY;
     }
@@ -49,19 +59,19 @@ pub fn retention_utility(entries: &[RingEntry], alive: &[bool], idx: usize, now_
     let recency = 1.0 / (1.0 + (1.0 + age / RECENCY_SCALE_SECS).ln());
 
     let prev = (0..idx).rev().find(|&j| alive[j]);
-    let next = (idx + 1..entries.len()).find(|&j| alive[j]);
+    let next = (idx + 1..len).find(|&j| alive[j]);
 
     // Removing `idx` merges `[prev, idx]` and `[idx, next]` into a gap of `left + right`.
     // Scoring by half that resulting hole `(left + right) / 2` makes greedy eviction thin
     // dense bursts evenly (alternating frames) instead of collapsing them from one edge.
     let dt = match (prev, next) {
         (Some(p), Some(n)) => {
-            let left = (item.captured_secs - entries[p].captured_secs).max(0.0);
-            let right = (entries[n].captured_secs - item.captured_secs).max(0.0);
+            let left = (item.captured_secs - entry_at(p).captured_secs).max(0.0);
+            let right = (entry_at(n).captured_secs - item.captured_secs).max(0.0);
             0.5 * (left + right)
         }
-        (Some(p), None) => (item.captured_secs - entries[p].captured_secs).max(0.0),
-        (None, Some(n)) => (entries[n].captured_secs - item.captured_secs).max(0.0),
+        (Some(p), None) => (item.captured_secs - entry_at(p).captured_secs).max(0.0),
+        (None, Some(n)) => (entry_at(n).captured_secs - item.captured_secs).max(0.0),
         (None, None) => f64::MAX,
     };
 
@@ -74,10 +84,10 @@ pub fn retention_utility(entries: &[RingEntry], alive: &[bool], idx: usize, now_
     };
 
     let novelty = match (prev, next) {
-        (Some(p), Some(n)) => pair_novelty(item.dhash, entries[p].dhash)
-            .min(pair_novelty(item.dhash, entries[n].dhash)),
-        (Some(p), None) => pair_novelty(item.dhash, entries[p].dhash),
-        (None, Some(n)) => pair_novelty(item.dhash, entries[n].dhash),
+        (Some(p), Some(n)) => pair_novelty(item.dhash, entry_at(p).dhash)
+            .min(pair_novelty(item.dhash, entry_at(n).dhash)),
+        (Some(p), None) => pair_novelty(item.dhash, entry_at(p).dhash),
+        (None, Some(n)) => pair_novelty(item.dhash, entry_at(n).dhash),
         (None, None) => 1.0,
     };
 
@@ -91,75 +101,95 @@ fn pair_novelty(a: Option<TiledDhash>, b: Option<TiledDhash>) -> f64 {
     }
 }
 
+struct PayloadAccounting {
+    bytes: u64,
+    pinned_refs: usize,
+    unpinned_refs: usize,
+}
+
 /// Selects `observation_id`s whose `image` payloads should be evicted so total unpinned image
 /// bytes fall at or below `cap_bytes`. Pinned entries are never returned.
 pub fn select_evictions(entries: &[RingEntry], now_secs: f64, cap_bytes: u64) -> Vec<String> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let mut ordered: Vec<RingEntry> = entries.to_vec();
-    ordered.sort_by(|a, b| {
-        a.captured_secs
-            .total_cmp(&b.captured_secs)
-            .then_with(|| a.observation_id.cmp(&b.observation_id))
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        entries[a]
+            .captured_secs
+            .total_cmp(&entries[b].captured_secs)
+            .then_with(|| entries[a].observation_id.cmp(&entries[b].observation_id))
     });
 
-    // Track ref counts per payload_id (pinned vs unpinned) so deduplicated image payloads
-    // are accounted accurately and only count against the unpinned quota when not pinned.
-    let mut payload_bytes: HashMap<&str, u64> = HashMap::new();
-    let mut pinned_refs: HashMap<&str, usize> = HashMap::new();
-    let mut unpinned_refs: HashMap<&str, usize> = HashMap::new();
-    for entry in &ordered {
-        payload_bytes.insert(entry.payload_id.as_str(), entry.encoded_bytes);
+    // Track bytes and pinned/unpinned ref counts per payload_id in one map so deduplicated
+    // image payloads only count against the unpinned quota when no pinned reference survives.
+    let mut payloads: HashMap<&str, PayloadAccounting> = HashMap::with_capacity(entries.len());
+    for &idx in &order {
+        let entry = &entries[idx];
+        let acc = payloads
+            .entry(entry.payload_id.as_str())
+            .or_insert(PayloadAccounting {
+                bytes: entry.encoded_bytes,
+                pinned_refs: 0,
+                unpinned_refs: 0,
+            });
+        acc.bytes = entry.encoded_bytes;
         if entry.pinned {
-            *pinned_refs.entry(entry.payload_id.as_str()).or_insert(0) += 1;
+            acc.pinned_refs += 1;
         } else {
-            *unpinned_refs.entry(entry.payload_id.as_str()).or_insert(0) += 1;
+            acc.unpinned_refs += 1;
         }
     }
 
-    let mut unpinned_total: u64 = unpinned_refs
-        .iter()
-        .filter(|(pid, count)| **count > 0 && pinned_refs.get(*pid).copied().unwrap_or(0) == 0)
-        .map(|(pid, _)| payload_bytes[pid])
+    let mut unpinned_total: u64 = payloads
+        .values()
+        .filter(|acc| acc.unpinned_refs > 0 && acc.pinned_refs == 0)
+        .map(|acc| acc.bytes)
         .sum();
 
     if unpinned_total <= cap_bytes {
         return Vec::new();
     }
 
-    let effective_now = ordered
+    let effective_now = entries
         .iter()
         .map(|e| e.captured_secs)
         .fold(now_secs, f64::max);
-    let mut alive = vec![true; ordered.len()];
+    let mut alive = vec![true; order.len()];
     let mut evicted = Vec::new();
 
     while unpinned_total > cap_bytes {
-        let victim = (0..ordered.len())
-            .filter(|&i| alive[i] && !ordered[i].pinned)
-            .min_by(|&a, &b| {
-                let ua = retention_utility(&ordered, &alive, a, effective_now);
-                let ub = retention_utility(&ordered, &alive, b, effective_now);
+        let victim = (0..order.len())
+            .filter(|&pos| alive[pos] && !entries[order[pos]].pinned)
+            .map(|pos| {
+                let u = utility_at(
+                    order.len(),
+                    |p| &entries[order[p]],
+                    &alive,
+                    pos,
+                    effective_now,
+                );
+                (pos, u)
+            })
+            .min_by(|&(pos_a, ua), &(pos_b, ub)| {
+                let ea = &entries[order[pos_a]];
+                let eb = &entries[order[pos_b]];
                 ua.total_cmp(&ub)
-                    .then_with(|| {
-                        ordered[a]
-                            .captured_secs
-                            .total_cmp(&ordered[b].captured_secs)
-                    })
-                    .then_with(|| ordered[a].observation_id.cmp(&ordered[b].observation_id))
-            });
-        let Some(idx) = victim else {
+                    .then_with(|| ea.captured_secs.total_cmp(&eb.captured_secs))
+                    .then_with(|| ea.observation_id.cmp(&eb.observation_id))
+            })
+            .map(|(pos, _)| pos);
+        let Some(pos) = victim else {
             break;
         };
-        alive[idx] = false;
-        evicted.push(ordered[idx].observation_id.clone());
+        alive[pos] = false;
+        let entry = &entries[order[pos]];
+        evicted.push(entry.observation_id.clone());
 
-        let pid = ordered[idx].payload_id.as_str();
-        if let Some(refs) = unpinned_refs.get_mut(pid) {
-            *refs = refs.saturating_sub(1);
-            if *refs == 0 && pinned_refs.get(pid).copied().unwrap_or(0) == 0 {
-                unpinned_total = unpinned_total.saturating_sub(payload_bytes[pid]);
+        if let Some(acc) = payloads.get_mut(entry.payload_id.as_str()) {
+            acc.unpinned_refs = acc.unpinned_refs.saturating_sub(1);
+            if acc.unpinned_refs == 0 && acc.pinned_refs == 0 {
+                unpinned_total = unpinned_total.saturating_sub(acc.bytes);
             }
         }
     }
