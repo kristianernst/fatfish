@@ -14,8 +14,9 @@ use crate::engine::{Reject, Window, looks_secret};
 pub use dhash::{DedupConfig, DedupDecision, TiledDhash, ax_token_delta, evaluate_dedup};
 pub use redact::{
     ExcludeReason, MAX_OPAQUE_MASKS, NormalizedRect, REDACT_PADDING_PX, REDACT_RGBA, Rect,
-    check_window_exclusion, contains_secret_anywhere, is_browser_bundle, is_excluded_bundle,
-    push_bounded_mask, redact_rgba_buffer,
+    check_window_exclusion, check_window_exclusion_with_app, contains_secret_anywhere, is_browser,
+    is_browser_bundle, is_excluded_app_name, is_excluded_bundle, push_bounded_mask,
+    redact_rgba_buffer,
 };
 pub use ring::{DEFAULT_IMAGE_RING_BYTES, RingEntry, retention_utility, select_evictions};
 pub use webp::{
@@ -104,10 +105,13 @@ pub fn prepare_appshot_with_ocr<F>(
 where
     F: FnOnce(&[u8], u32, u32) -> Option<String>,
 {
-    // Layer 1: Pre-capture bundle & private-window denylist.
-    if let Some(reason) =
-        check_window_exclusion(&input.bundle_id, &input.window_title, input.private_mode)
-    {
+    // Layer 1: Pre-capture bundle, app-name & private-window denylist.
+    if let Some(reason) = check_window_exclusion_with_app(
+        &input.bundle_id,
+        &input.app,
+        &input.window_title,
+        input.private_mode,
+    ) {
         return Err(Reject::from(reason.code()));
     }
 

@@ -1,4 +1,5 @@
 mod appshots;
+mod capture_policy_parity;
 mod common;
 mod fatfish_cli;
 mod feed_git;
