@@ -423,3 +423,91 @@ fn quota_pressure_reclaims_expiry_and_wal_before_suppressing_images() {
         assert_eq!(rows[0].image_availability, "retained");
     }
 }
+
+fn tiny_2x2_png(rgb: [u8; 3]) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    let mut encoder = png::Encoder::new(&mut encoded, 2, 2);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let pixels = [
+        rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2], rgb[0], rgb[1],
+        rgb[2],
+    ];
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    encoded
+}
+
+#[test]
+fn image_ring_eviction_pages_past_1000_live_images() {
+    let f = Fixture::new();
+    let views = crate::storage::host::TempDir(
+        f.directory
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-ring-views-{}", random_id().unwrap())),
+    );
+    fs::create_dir_all(&views.0).unwrap();
+
+    let mut j = f.create();
+    j.set_views_dir(Some(views.0.clone()));
+    j.set_image_ring_cap(u64::MAX);
+
+    let pinned_png = tiny_2x2_png([10, 20, 30]);
+    let victim_png = tiny_2x2_png([200, 100, 50]);
+
+    let seed_first = submitted(&j, "ringnote0", "personal", DATE, true);
+    register(&mut j, &seed_first);
+    drop(seed_first);
+
+    j.begin_batch(16 * 1024 * 1024).unwrap();
+    let mut ids = Vec::with_capacity(1001);
+    for i in 0..1001usize {
+        // Same timestamp for every item so keyset paging exercises (wall_start_utc, device_sequence, observation_id).
+        let mut s = submitted(&j, &format!("ringnote{i}"), "personal", DATE, true);
+        let img = if i == 1000 { &victim_png } else { &pinned_png };
+        s.payloads[1].bytes = Zeroizing::new(img.clone());
+        s.payloads[1].keyed_digest = j.digest(&s.workspace, &s.payloads[1]);
+        let rep = &mut s.metadata["representations"][1];
+        rep["encoded_bytes"] = json!(img.len());
+        rep["original_width"] = json!(2);
+        rep["original_height"] = json!(2);
+        rep["stored_width"] = json!(2);
+        rep["stored_height"] = json!(2);
+        rep["crop_in_source_pixels"] = json!({"x": 0, "y": 0, "width": 2, "height": 2});
+        rep["opaque_masks_in_stored_pixels"] = json!([{"x": 0, "y": 0, "width": 1, "height": 1}]);
+        if i < 1000 {
+            s.appshot_meta = Some(AppshotMeta {
+                tiled_dhash: None,
+                pinned: true,
+            });
+        }
+        let (obs_id, _) = commit(&mut j, s);
+        ids.push(obs_id);
+    }
+    j.commit_batch().unwrap();
+
+    let victim_id = &ids[1000];
+    let pinned_id = &ids[0];
+    fs::write(views.0.join(format!("{victim_id}.png")), b"victim").unwrap();
+    fs::write(views.0.join(format!("{pinned_id}.png")), b"pinned").unwrap();
+
+    // The 1001st observation sits on page 2 of RING_ROWS_SQL and is the only unpinned image.
+    let evicted = j.evict_image_ring(0).unwrap();
+    assert_eq!(evicted, vec![victim_id.clone()]);
+    assert!(!views.0.join(format!("{victim_id}.png")).exists());
+    assert!(views.0.join(format!("{pinned_id}.png")).exists());
+
+    // Orphaned image payload is removed while the observation and its text survive.
+    let live_image_payloads = integer(
+        j.db.scalar("SELECT count(*) FROM payloads WHERE modality='image'", &[])
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(live_image_payloads, 1);
+    assert_eq!(count(&j, "observations"), 1001);
+    let victim_rec = j.item(&workspace(), victim_id).unwrap().unwrap();
+    assert_eq!(victim_rec.image_availability, "expired");
+    assert_eq!(victim_rec.text_availability, "retained");
+}
