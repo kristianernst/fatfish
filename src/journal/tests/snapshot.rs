@@ -96,7 +96,7 @@ fn newer_journal_is_blocked_with_the_upgrade_line() {
         )
         .unwrap();
     let before = snapshot_dir(&f.directory);
-    let Err(code) = Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false) else {
+    let Err(code) = open_with(&f.cipher, &f.directory, f.key.as_ref(), false) else {
         panic!("opened")
     };
     assert_eq!(

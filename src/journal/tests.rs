@@ -1,3 +1,4 @@
+use super::hybrid::{FakeEncoder, FnEncoder, backfill, backfill_at, backfill_installed};
 use super::*;
 use crate::ids::{BootId, RetentionClass};
 use std::cell::Cell as Counter;
@@ -162,7 +163,7 @@ fn a_journal_under_a_symlinked_parent_creates_opens_and_reopens() {
     drop(journal);
     let journal = fixture.reopen();
     assert_eq!(journal.directory(), real.join("journal"));
-    assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    assert_eq!(search(&journal, &workspace(), CANARY, 10).unwrap().len(), 1);
     drop(journal);
     let key = fixture.key.as_ref();
     assert_eq!(stored_format(&fixture.directory, key).as_deref(), Ok("6"));
@@ -175,13 +176,13 @@ fn a_symlinked_journal_file_is_still_refused() {
     let (_base, real, link) = symlinked_parent();
     let key = crate::storage::host::random_key().unwrap();
     let cipher = VerifiedCipher::test_fixture().unwrap();
-    drop(Journal::open_with(&cipher, &real.join("journal"), key.as_ref(), true).unwrap());
+    drop(open_with(&cipher, &real.join("journal"), key.as_ref(), true).unwrap());
     let directory = link.join("other");
-    drop(Journal::open_with(&cipher, &directory, key.as_ref(), true).unwrap());
+    drop(open_with(&cipher, &directory, key.as_ref(), true).unwrap());
     let path = directory.join("journal.db");
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(real.join("journal/journal.db"), &path).unwrap();
-    let refused = Journal::open_with(&cipher, &directory, key.as_ref(), false).err();
+    let refused = open_with(&cipher, &directory, key.as_ref(), false).err();
     assert_eq!(refused.as_deref(), Some("journal_missing_no_reset"));
     assert_eq!(
         stored_format(&directory, key.as_ref()).err().as_deref(),
@@ -191,6 +192,46 @@ fn a_symlinked_journal_file_is_still_refused() {
         cipher.open(&path, key.as_ref(), true).err().as_deref(),
         Some("reserved_database_required")
     );
+}
+
+fn open_with(
+    cipher: &VerifiedCipher,
+    directory: &Path,
+    key: &[u8],
+    create: bool,
+) -> Result<Journal, String> {
+    Journal::open_clocked(cipher, directory, key, create, None, None)
+}
+
+fn search(
+    journal: &Journal,
+    workspace: &WorkspaceId,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Record>, String> {
+    journal.search_filtered(workspace, query, &Filter::default(), limit)
+}
+
+fn cleanup_pending(journal: &Journal) -> bool {
+    journal.maintenance_failed
+        || journal
+            .db
+            .scalar(
+                "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
+                &[],
+            )
+            .unwrap()
+            != Cell::Integer(0)
+}
+
+fn image_payload_count(journal: &Journal) -> i64 {
+    integer(
+        journal
+            .db
+            .scalar("SELECT count(*) FROM payloads WHERE modality='image'", &[])
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 struct Fixture {
@@ -209,10 +250,21 @@ impl Fixture {
         }
     }
     fn create(&self) -> Journal {
-        Journal::open_with(&self.cipher, &self.directory, self.key.as_ref(), true).unwrap()
+        open_with(&self.cipher, &self.directory, self.key.as_ref(), true).unwrap()
+    }
+    fn create_with_views(&self, views_dir: PathBuf) -> Journal {
+        Journal::open_clocked(
+            &self.cipher,
+            &self.directory,
+            self.key.as_ref(),
+            true,
+            None,
+            Some(views_dir),
+        )
+        .unwrap()
     }
     fn reopen(&self) -> Journal {
-        Journal::open_with(&self.cipher, &self.directory, self.key.as_ref(), false).unwrap()
+        open_with(&self.cipher, &self.directory, self.key.as_ref(), false).unwrap()
     }
 }
 impl Drop for Fixture {
@@ -386,7 +438,7 @@ fn encrypted_round_trip_fts_dedup_and_workspace_isolation() {
     register(&mut j, &s);
     commit(&mut j, s);
     assert_eq!(count(&j, "payloads"), 2);
-    let hits = j.search(&workspace(), CANARY, 10).unwrap();
+    let hits = search(&j, &workspace(), CANARY, 10).unwrap();
     assert_eq!(hits.len(), 2);
     assert!(hits.iter().all(|r| {
         r.text
@@ -395,19 +447,34 @@ fn encrypted_round_trip_fts_dedup_and_workspace_isolation() {
     }));
     assert!(hits.iter().any(|r| r.envelope["observation_id"] == id));
     assert!(
-        j.search(&workspace(), "journalcanaryeightyseven OR nonexistent", 10)
-            .unwrap()
-            .is_empty()
+        search(
+            &j,
+            &workspace(),
+            "journalcanaryeightyseven OR nonexistent",
+            10
+        )
+        .unwrap()
+        .is_empty()
     );
-    assert!(j.search(&workspace(), "\" OR *", 10).unwrap().is_empty());
-    assert!(j.search(&workspace(), "", 10).is_err());
+    assert!(search(&j, &workspace(), "\" OR *", 10).unwrap().is_empty());
+    assert!(search(&j, &workspace(), "", 10).is_err());
     assert!(j.timeline(&workspace(), 101).is_err());
     scan_encrypted(&f.directory, CANARY.as_bytes());
     drop(hits);
     drop(j);
     let j = f.reopen();
-    assert_eq!(j.search(&workspace(), CANARY, 10).unwrap().len(), 2);
-    assert_eq!(j.inspect(&workspace()).unwrap().observations, 2);
+    assert_eq!(search(&j, &workspace(), CANARY, 10).unwrap().len(), 2);
+    assert_eq!(
+        integer(
+            j.db.scalar(
+                "SELECT count(*) FROM observations WHERE workspace_id='personal'",
+                &[],
+            )
+            .unwrap()
+        )
+        .unwrap(),
+        2
+    );
     scan_encrypted(&f.directory, CANARY.as_bytes());
 }
 
@@ -442,7 +509,7 @@ fn writer_stamps_capture_class_scheme_custodian_and_representation_clocks() {
     other.metadata["source"]["source_id"] = json!(other.source.as_str());
     register(&mut j, &other);
     let (id, _) = commit(&mut j, s);
-    let envelope = j.search(&workspace(), CANARY, 1).unwrap();
+    let envelope = search(&j, &workspace(), CANARY, 1).unwrap();
     assert_eq!(envelope[0].envelope["authorization"]["class"], "capture");
     assert!(envelope[0].envelope.get("digest_scheme_version").is_none());
     drop(envelope);
@@ -525,20 +592,20 @@ fn wrong_missing_key_and_second_writer_never_reset_the_store() {
     let s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
     commit(&mut j, s);
-    assert!(Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false).is_err());
+    assert!(open_with(&f.cipher, &f.directory, f.key.as_ref(), false).is_err());
     drop(j);
     let before = fs::read(f.directory.join("journal.db")).unwrap();
     let mut wrong = Zeroizing::new(*f.key);
     wrong[0] ^= 1;
-    assert!(Journal::open_with(&f.cipher, &f.directory, wrong.as_ref(), false).is_err());
-    assert!(Journal::open_with(&f.cipher, &f.directory, &[], false).is_err());
+    assert!(open_with(&f.cipher, &f.directory, wrong.as_ref(), false).is_err());
+    assert!(open_with(&f.cipher, &f.directory, &[], false).is_err());
     assert!(before == fs::read(f.directory.join("journal.db")).unwrap());
     assert_eq!(
-        f.reopen().search(&workspace(), CANARY, 10).unwrap().len(),
+        search(&f.reopen(), &workspace(), CANARY, 10).unwrap().len(),
         1
     );
     let fresh = f.directory.with_extension("missing");
-    assert!(Journal::open_with(&f.cipher, &fresh, &[], true).is_err());
+    assert!(open_with(&f.cipher, &fresh, &[], true).is_err());
     assert!(!fresh.exists());
 }
 
@@ -729,7 +796,7 @@ fn png_metadata_and_trailing_bytes_are_rejected_before_storage() {
         rows.iter()
             .all(|row| row.text.is_some() && row.envelope["modality_status"]["image"] == "failed")
     );
-    assert_eq!(j.inspect(&workspace()).unwrap().image_payloads, 0);
+    assert_eq!(image_payload_count(&j), 0);
     scan_encrypted(&f.directory, b"metadata-canary");
 }
 
@@ -879,7 +946,7 @@ fn newer_or_interrupted_schema_blocks_without_reinterpretation() {
     .unwrap();
     drop(j);
     let before = fs::read(f.directory.join("journal.db")).unwrap();
-    assert!(Journal::open_with(&f.cipher, &f.directory, f.key.as_ref(), false).is_err());
+    assert!(open_with(&f.cipher, &f.directory, f.key.as_ref(), false).is_err());
     assert!(before == fs::read(f.directory.join("journal.db")).unwrap());
     let f = Fixture::new();
     let j = f.create();
@@ -983,7 +1050,7 @@ fn equal_rank_breaks_by_observation_id() {
             .map(|row| row.envelope["observation_id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    let searched = ids(j.search(&workspace(), marker, 10).unwrap());
+    let searched = ids(search(&j, &workspace(), marker, 10).unwrap());
     let (context, more) = j
         .context(&workspace(), Some(marker), &Filter::default())
         .unwrap();

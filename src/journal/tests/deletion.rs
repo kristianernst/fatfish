@@ -95,8 +95,7 @@ fn deletion_oracle(disable_secure_delete: bool) -> (usize, usize) {
     assert!(journal.checkpoint().unwrap());
     scan_encrypted(&fixture.directory, DELETED_MARKER.as_bytes());
     assert_eq!(
-        journal
-            .search(&workspace(), DELETED_MARKER, 10)
+        search(&journal, &workspace(), DELETED_MARKER, 10)
             .unwrap()
             .len(),
         1
@@ -120,14 +119,12 @@ fn deletion_oracle(disable_secure_delete: bool) -> (usize, usize) {
     drop(journal);
     let journal = fixture.reopen();
     assert!(
-        journal
-            .search(&workspace(), DELETED_MARKER, 10)
+        search(&journal, &workspace(), DELETED_MARKER, 10)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        journal
-            .search(&workspace(), RETAINED_MARKER, 10)
+        search(&journal, &workspace(), RETAINED_MARKER, 10)
             .unwrap()
             .len(),
         1
@@ -175,7 +172,7 @@ fn retention_expires_links_then_shared_payloads_and_metadata() {
     j.expire("2026-10-15T08:00:00Z").unwrap();
     assert_eq!(count(&j, "observations"), 1);
     assert_eq!(count(&j, "payloads"), 1);
-    assert_eq!(j.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    assert_eq!(search(&j, &workspace(), CANARY, 10).unwrap().len(), 1);
     j.expire("2026-10-20T03:00:00-05:00").unwrap();
     assert_eq!(count(&j, "observations"), 0);
     assert_eq!(count(&j, "payloads"), 0);
@@ -216,7 +213,7 @@ fn forget_is_scoped_and_cancels_pending_work_before_deletion() {
     );
     assert!(j.commit_accepted(&id, &allow).is_none());
     assert_eq!(count(&j, "payloads"), 1);
-    assert_eq!(j.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    assert_eq!(search(&j, &workspace(), CANARY, 10).unwrap().len(), 1);
     assert_eq!(
         j.forget(
             &Forget::Source {
@@ -228,7 +225,7 @@ fn forget_is_scoped_and_cancels_pending_work_before_deletion() {
         .unwrap(),
         1
     );
-    assert!(j.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(search(&j, &workspace(), CANARY, 10).unwrap().is_empty());
     drop(j);
     assert!(f.reopen().timeline(&workspace(), 10).unwrap().is_empty());
 }
@@ -244,7 +241,7 @@ fn reads_hide_expired_references_before_maintenance_and_open_purges_them() {
         &[],
     )
     .unwrap();
-    assert!(j.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(search(&j, &workspace(), CANARY, 10).unwrap().is_empty());
     let rows = j.timeline(&workspace(), 10).unwrap();
     assert_eq!(rows[0].text_availability, "expired");
     assert!(rows[0].text.is_none());
@@ -254,4 +251,58 @@ fn reads_hide_expired_references_before_maintenance_and_open_purges_them() {
     assert_eq!(count(&j, "payloads"), 0);
     assert_eq!(count(&j, "text_search"), 0);
     assert_eq!(count(&j, "observations"), 1);
+}
+
+#[test]
+fn forget_by_source_pages_past_1000_items_and_unlinks_views() {
+    let f = Fixture::new();
+    let views = crate::storage::host::TempDir(
+        f.directory
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-forget-views-{}", random_id().unwrap())),
+    );
+    fs::create_dir_all(&views.0).unwrap();
+
+    let mut j = f.create_with_views(views.0.clone());
+    let first = submitted(&j, "forgetpage0", "personal", DATE, false);
+    let source = first.source.clone();
+    register(&mut j, &first);
+
+    j.begin_batch(8 * 1024 * 1024).unwrap();
+    let mut ids = Vec::with_capacity(1001);
+    ids.push(commit(&mut j, first).0);
+    for i in 1..1001usize {
+        let s = submitted(&j, &format!("forgetpage{i}"), "personal", DATE, false);
+        ids.push(commit(&mut j, s).0);
+    }
+    j.commit_batch().unwrap();
+    assert_eq!(count(&j, "observations"), 1001);
+
+    let mut sorted_ids = ids.clone();
+    sorted_ids.sort();
+    let checked = [&sorted_ids[0], &sorted_ids[999], &sorted_ids[1000]];
+    for id in checked {
+        fs::write(views.0.join(format!("{id}.webp")), b"synthetic-view").unwrap();
+    }
+
+    let (items, gaps) = j
+        .forget_counted(
+            &Forget::Source {
+                workspace: workspace(),
+                source,
+            },
+            || Ok(()),
+        )
+        .unwrap();
+    assert_eq!((items, gaps), (1001, 0));
+    assert_eq!(count(&j, "observations"), 0);
+    assert_eq!(count(&j, "payloads"), 0);
+    assert_eq!(count(&j, "text_search"), 0);
+    for id in checked {
+        assert!(
+            !views.0.join(format!("{id}.webp")).exists(),
+            "view file for forgotten observation {id} was not unlinked"
+        );
+    }
 }

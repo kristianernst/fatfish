@@ -5,7 +5,7 @@
 //! robust z-scores against a size-aware extreme-value gate, and fuses bm25 and
 //! dense ranks with smooth RRF plus a gentle recency tie-breaker.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[cfg(feature = "embed-ort")]
 use std::fs::{self, OpenOptions};
 #[cfg(feature = "embed-ort")]
@@ -13,20 +13,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
 
 use zeroize::Zeroizing;
 
 use super::compact::Columns;
-pub(super) use super::install::load_installed;
-pub use super::install::{
-    RUNTIME_TELEMETRY_OFF, attach_installed_model, embedding_runtime, install_model,
-    install_runtime, load_installed_encoder, model_dir, model_installed, runtime_dir, runtime_file,
-    runtime_telemetry_off, verify_model_pins,
-};
 #[cfg(feature = "embed-ort")]
-pub(super) use super::install::{load_gemma, load_installed_result, runtime_library};
+pub(super) use super::install::load_gemma;
+use super::install::load_installed_encoder;
 use super::*;
 
 pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
@@ -155,8 +148,10 @@ impl QuantizedVec {
 }
 
 /// Deterministic unit vector. Tests do not need the model file.
-pub struct FakeEncoder;
+#[cfg(test)]
+pub(crate) struct FakeEncoder;
 
+#[cfg(test)]
 impl Encoder for FakeEncoder {
     fn model_id(&self) -> &str {
         MODEL_ID
@@ -169,16 +164,18 @@ impl Encoder for FakeEncoder {
     }
 }
 
-pub struct FnEncoder<F> {
+#[cfg(test)]
+pub(crate) struct FnEncoder<F> {
     model_id: String,
     embed: F,
 }
 
+#[cfg(test)]
 impl<F> FnEncoder<F>
 where
     F: Fn(&str) -> Result<Vec<f32>, String> + Send + Sync,
 {
-    pub fn new(model_id: impl Into<String>, embed: F) -> Self {
+    pub(crate) fn new(model_id: impl Into<String>, embed: F) -> Self {
         Self {
             model_id: model_id.into(),
             embed,
@@ -186,6 +183,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<F> Encoder for FnEncoder<F>
 where
     F: Fn(&str) -> Result<Vec<f32>, String> + Send + Sync,
@@ -201,7 +199,8 @@ where
     }
 }
 
-pub fn fake_vec(text: &str) -> Vec<f32> {
+#[cfg(test)]
+pub(crate) fn fake_vec(text: &str) -> Vec<f32> {
     let mut vec = vec![0.0f32; DIM];
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in text.bytes() {
@@ -247,14 +246,12 @@ pub fn relative_z_cut(z_top: f64, z_max: f64) -> f64 {
     (0.65 * z_max).max(floor).min(z_max)
 }
 
-struct EmbedJob {
-    payload_id: String,
-    text: Zeroizing<String>,
-}
+type MissingBatch = Vec<(String, Zeroizing<String>)>;
 
-struct EmbedDone {
-    payload_id: String,
-    vec: Vec<f32>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CacheShape {
+    Lean,
+    Full,
 }
 
 struct VecRow {
@@ -271,6 +268,7 @@ struct Cache {
     generation: u64,
     workspace: String,
     model_id: String,
+    shape: CacheShape,
     mean: [f32; DIM],
     centered_active: bool,
     n_eff: usize,
@@ -280,30 +278,33 @@ struct Cache {
 #[derive(Default)]
 pub(super) struct Embed {
     encoder: Option<Arc<dyn Encoder>>,
-    tx: Option<Sender<EmbedJob>>,
-    rx: Option<Receiver<EmbedDone>>,
-    inflight: BTreeSet<String>,
     generation: u64,
     cache: Option<Cache>,
     /// Installed model, loaded on the first query that has vectors to rank.
     pub(super) model_dir: Option<PathBuf>,
 }
 
-const MISSING_SQL: &str = "SELECT p.payload_id, p.data FROM payloads p WHERE p.modality='text' AND NOT EXISTS (SELECT 1 FROM embedding e WHERE e.workspace_id=p.workspace_id AND e.payload_id=p.payload_id AND e.model_id=?1) AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE r.payload_id=p.payload_id AND r.workspace_id=p.workspace_id AND r.modality='text' AND r.expires_at_utc>?2 AND o.expires_at_utc>?2) LIMIT ?3";
+pub(super) const MISSING_SQL: &str = "SELECT p.rowid, p.payload_id, p.data FROM payloads p WHERE p.rowid>?4 AND p.modality='text' AND NOT EXISTS (SELECT 1 FROM embedding e WHERE e.workspace_id=p.workspace_id AND e.payload_id=p.payload_id AND e.model_id=?1) AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE r.payload_id=p.payload_id AND r.workspace_id=p.workspace_id AND r.modality='text' AND r.expires_at_utc>?2 AND o.expires_at_utc>?2) ORDER BY p.rowid ASC LIMIT ?3";
 
 const INSERT_SQL: &str = "INSERT INTO embedding (workspace_id, payload_id, model_id, vec_i8, created_at) SELECT p.workspace_id, p.payload_id, ?2, ?3, ?4 FROM payloads p WHERE p.payload_id=?1 AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE r.payload_id=p.payload_id AND r.workspace_id=p.workspace_id AND r.modality='text' AND r.expires_at_utc>?5 AND o.expires_at_utc>?5) ON CONFLICT(workspace_id, payload_id) DO UPDATE SET model_id=excluded.model_id, vec_i8=excluded.vec_i8, created_at=excluded.created_at WHERE embedding.model_id<>excluded.model_id RETURNING payload_id";
 
-/// Format 6 vector load: sequential PK scan of `WITHOUT ROWID` `embedding(workspace_id, payload_id)`,
-/// covering lookup on `observation_payloads`, PK lookup on `observations`, zero `json_extract`.
-/// Plan pinned by `journal::tests::plans`.
+/// Format 6 vector load (filtered path): sequential PK scan of `WITHOUT ROWID`
+/// `embedding(workspace_id, payload_id)`, covering lookup on `observation_payloads`,
+/// PK lookup on `observations`, zero `json_extract`. Plan pinned by `journal::tests::plans`.
 pub(super) const LOAD_SQL: &str = "SELECT e.payload_id, r.observation_id, o.device_sequence, o.wall_start_utc, coalesce(o.feeder,''), e.vec_i8 FROM embedding e CROSS JOIN observation_payloads r ON r.payload_id=e.payload_id AND r.workspace_id=e.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE e.workspace_id=?1 AND e.model_id=?2 AND e.payload_id>=?3 AND (e.payload_id>?3 OR r.observation_id>?4) AND r.expires_at_utc>?5 AND o.expires_at_utc>?5 ORDER BY e.payload_id, r.observation_id LIMIT 500";
+
+/// Lean Format 6 vector load (empty filter): walks `WITHOUT ROWID` `embedding(workspace_id, payload_id)`
+/// joined only to the `observation_payloads` covering index (no `observations` table lookups).
+pub(super) const LOAD_LEAN_SQL: &str = "SELECT e.payload_id, r.observation_id, e.vec_i8 FROM embedding e CROSS JOIN observation_payloads r ON r.payload_id=e.payload_id AND r.workspace_id=e.workspace_id AND r.modality='text' WHERE e.workspace_id=?1 AND e.model_id=?2 AND e.payload_id>=?3 AND (e.payload_id>?3 OR r.observation_id>?4) AND r.expires_at_utc>?5 ORDER BY e.payload_id, r.observation_id LIMIT 500";
+
+/// Tie-break metadata lookup for admitted lean-load candidates only.
+pub(super) const CANDIDATE_META_SQL: &str = "SELECT o.observation_id, o.device_sequence, o.wall_start_utc FROM json_each(?2) j CROSS JOIN observations o ON o.observation_id=j.value AND o.workspace_id=?1 WHERE o.expires_at_utc>?3";
+
+const META_CHUNK: usize = 500;
 
 impl Journal {
     pub fn set_encoder(&self, encoder: Arc<dyn Encoder>) {
         let mut embed = self.embed.borrow_mut();
-        embed.tx = None;
-        embed.rx = None;
-        embed.inflight.clear();
         embed.encoder = Some(encoder);
         embed.generation = embed.generation.wrapping_add(1);
         embed.cache = None;
@@ -316,7 +317,7 @@ impl Journal {
             return Some(encoder);
         }
         let dir = self.embed.borrow_mut().model_dir.take()?;
-        let encoder = load_installed(&dir)?;
+        let encoder = load_installed_encoder(&dir).ok()?;
         self.set_encoder(Arc::clone(&encoder));
         Some(encoder)
     }
@@ -325,32 +326,25 @@ impl Journal {
     /// (preserving this handle's clock, e.g. for deterministic eval harnesses).
     pub fn backfill_with_encoder(&self, encoder: &dyn Encoder) -> Result<u64, String> {
         let mut stored = 0u64;
+        let mut after_rowid = 0i64;
         loop {
-            let batch = self.missing_batch(encoder.model_id())?;
+            let (batch, next_rowid) = self.missing_batch_after(encoder.model_id(), after_rowid)?;
             if batch.is_empty() {
                 return Ok(stored);
             }
+            after_rowid = next_rowid;
             let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
             let vecs = encoder.embed_documents(&refs)?;
             if vecs.len() != batch.len() {
                 return Err("embedding_batch_mismatch".into());
             }
-            for ((id, _), vec) in batch.iter().zip(vecs.iter()) {
-                if self.insert_if_live(id, encoder.model_id(), vec)? {
-                    stored += 1;
-                }
-            }
+            stored += self.store_embeddings_batch(&batch, encoder.model_id(), &vecs)?;
         }
     }
 
-    pub fn has_encoder(&self) -> bool {
-        self.embed.borrow().encoder.is_some()
-    }
-
-    /// Encode finished jobs. Commit does not wait on this.
-    pub fn poll_embeddings(&self) {
-        self.drain_embeddings();
-        self.enqueue_missing();
+    #[cfg(test)]
+    pub(super) fn cache_shape(&self) -> Option<CacheShape> {
+        self.embed.borrow().cache.as_ref().map(|c| c.shape)
     }
 
     pub(super) fn invalidate_vectors(&self) {
@@ -359,115 +353,7 @@ impl Journal {
         embed.cache = None;
     }
 
-    pub(super) fn enqueue_missing(&self) {
-        let encoder = self.embed.borrow().encoder.clone();
-        let Some(encoder) = encoder else {
-            return;
-        };
-        let Ok(now) = canonical(&self.now()) else {
-            return;
-        };
-        let Ok(rows) = self.db.query(
-            MISSING_SQL,
-            &[
-                Param::Text(encoder.model_id()),
-                Param::Text(&now),
-                Param::Integer(BATCH),
-            ],
-        ) else {
-            return;
-        };
-        for row in rows {
-            let Ok(id) = text(&row[0]).map(str::to_owned) else {
-                continue;
-            };
-            let Cell::Blob(data) = &row[1] else {
-                continue;
-            };
-            let Ok(body) = schema::text_body_trusted(data) else {
-                continue;
-            };
-            if self.embed.borrow().inflight.contains(&id) {
-                continue;
-            }
-            self.ensure_worker(&encoder);
-            let mut embed = self.embed.borrow_mut();
-            let Some(tx) = embed.tx.as_ref() else {
-                return;
-            };
-            if tx
-                .send(EmbedJob {
-                    payload_id: id.clone(),
-                    text: body,
-                })
-                .is_err()
-            {
-                return;
-            }
-            embed.inflight.insert(id);
-        }
-    }
-
-    fn ensure_worker(&self, encoder: &Arc<dyn Encoder>) {
-        if self.embed.borrow().tx.is_some() {
-            return;
-        }
-        let (job_tx, job_rx) = mpsc::channel::<EmbedJob>();
-        let (done_tx, done_rx) = mpsc::channel();
-        let encoder = Arc::clone(encoder);
-        let spawned = thread::Builder::new()
-            .name("fatfish-embed".into())
-            .spawn(move || {
-                while let Ok(job) = job_rx.recv() {
-                    let Ok(vec) = encoder.embed_document(&job.text) else {
-                        continue;
-                    };
-                    if done_tx
-                        .send(EmbedDone {
-                            payload_id: job.payload_id,
-                            vec,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .is_ok();
-        if !spawned {
-            return;
-        }
-        let mut embed = self.embed.borrow_mut();
-        embed.tx = Some(job_tx);
-        embed.rx = Some(done_rx);
-    }
-
-    pub(super) fn drain_embeddings(&self) {
-        let dones = {
-            let embed = self.embed.borrow();
-            let Some(rx) = embed.rx.as_ref() else {
-                return;
-            };
-            let mut dones = Vec::new();
-            while let Ok(done) = rx.try_recv() {
-                dones.push(done);
-            }
-            dones
-        };
-        for done in dones {
-            self.embed.borrow_mut().inflight.remove(&done.payload_id);
-            let model = self
-                .embed
-                .borrow()
-                .encoder
-                .as_ref()
-                .map(|encoder| encoder.model_id().to_owned());
-            if let Some(model) = model {
-                let _ = self.insert_if_live(&done.payload_id, &model, &done.vec);
-            }
-        }
-    }
-
+    #[cfg(test)]
     pub(super) fn insert_if_live(
         &self,
         payload_id: &str,
@@ -493,7 +379,47 @@ impl Journal {
         Ok(!rows.is_empty())
     }
 
-    fn missing_batch(&self, model_id: &str) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    fn store_embeddings_batch(
+        &self,
+        batch: &[(String, Zeroizing<String>)],
+        model_id: &str,
+        vecs: &[Vec<f32>],
+    ) -> Result<u64, String> {
+        let now = canonical(&self.now())?;
+        let mut prepared = Vec::with_capacity(batch.len());
+        for ((id, _), vec) in batch.iter().zip(vecs.iter()) {
+            prepared.push((id.as_str(), QuantizedVec::quantize(vec)?.to_bytes()));
+        }
+        let inserted = transaction(&self.db, || {
+            let mut count = 0u64;
+            for (id, blob) in &prepared {
+                let rows = self.db.query(
+                    INSERT_SQL,
+                    &[
+                        Param::Text(id),
+                        Param::Text(model_id),
+                        Param::Blob(blob),
+                        Param::Text(&now),
+                        Param::Text(&now),
+                    ],
+                )?;
+                if !rows.is_empty() {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })?;
+        if inserted > 0 {
+            self.invalidate_vectors();
+        }
+        Ok(inserted)
+    }
+
+    fn missing_batch_after(
+        &self,
+        model_id: &str,
+        after_rowid: i64,
+    ) -> Result<(MissingBatch, i64), String> {
         let now = canonical(&self.now())?;
         let rows = self.db.query(
             MISSING_SQL,
@@ -501,19 +427,22 @@ impl Journal {
                 Param::Text(model_id),
                 Param::Text(&now),
                 Param::Integer(BATCH),
+                Param::Integer(after_rowid),
             ],
         )?;
-        let mut batch: Vec<(String, Zeroizing<String>)> = Vec::new();
+        let mut last_rowid = after_rowid;
+        let mut batch: Vec<(String, Zeroizing<String>)> = Vec::with_capacity(rows.len());
         for row in rows {
-            let Cell::Blob(data) = &row[1] else {
+            last_rowid = integer(row[0].clone())?;
+            let Cell::Blob(data) = &row[2] else {
                 continue;
             };
             batch.push((
-                text(&row[0])?.to_owned(),
+                text(&row[1])?.to_owned(),
                 Zeroizing::new(schema::text_body_trusted(data)?.to_string()),
             ));
         }
-        Ok(batch)
+        Ok((batch, last_rowid))
     }
 
     /// `None` keeps the caller's bm25 query. `Some` is fused order, at most `cap`.
@@ -550,8 +479,15 @@ impl Journal {
             return Ok(None);
         }
         let pool = cap.max(101);
-        let vectors =
-            self.rank_vectors(&model, &query, workspace.as_str(), filter, &since, pool)?;
+        let vectors = self.rank_vectors(
+            &model,
+            &query,
+            workspace.as_str(),
+            filter,
+            &since,
+            now,
+            pool,
+        )?;
         if vectors.is_empty() {
             return Ok(None);
         }
@@ -631,6 +567,7 @@ impl Journal {
         Ok(ranks)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rank_vectors(
         &self,
         model: &str,
@@ -638,15 +575,37 @@ impl Journal {
         workspace: &str,
         filter: &Filter,
         since: &str,
+        now: &str,
         cap: usize,
     ) -> Result<Vec<(String, String, i64, f32)>, String> {
-        self.ensure_cache(workspace, model)?;
+        let shape = if since.is_empty() && filter.feeders.is_empty() {
+            CacheShape::Lean
+        } else {
+            CacheShape::Full
+        };
+        self.rank_vectors_with_shape(model, query, workspace, filter, since, now, cap, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rank_vectors_with_shape(
+        &self,
+        model: &str,
+        query: &[f32],
+        workspace: &str,
+        filter: &Filter,
+        since: &str,
+        now: &str,
+        cap: usize,
+        shape: CacheShape,
+    ) -> Result<Vec<(String, String, i64, f32)>, String> {
+        self.ensure_cache(workspace, model, shape)?;
         let embed = self.embed.borrow();
         let cache = embed.cache.as_ref().ok_or("embedding_cache")?;
         if cache.rows.is_empty() {
             return Ok(Vec::new());
         }
 
+        let has_meta = cache.shape == CacheShape::Full;
         let matches_filter = |row: &VecRow| -> bool {
             if !since.is_empty() && row.wall.as_str() < since {
                 return false;
@@ -662,7 +621,8 @@ impl Journal {
             true
         };
 
-        let mut scored: Vec<(String, String, i64, f32)> = Vec::new();
+        let mut scored_full: Vec<(String, String, i64, f32)> = Vec::new();
+        let mut scored_lean: Vec<(String, f32)> = Vec::new();
         if !cache.centered_active || cache.n_eff < CALIBRATION_MIN_N {
             let Ok(q_raw) = QuantizedVec::quantize(query) else {
                 return Ok(Vec::new());
@@ -673,7 +633,11 @@ impl Journal {
                 }
                 let score = row.raw.dot(&q_raw);
                 if score >= SMALL_CORPUS_MIN_COSINE {
-                    scored.push((row.id.clone(), row.wall.clone(), row.sequence, score));
+                    if has_meta {
+                        scored_full.push((row.id.clone(), row.wall.clone(), row.sequence, score));
+                    } else {
+                        scored_lean.push((row.id.clone(), score));
+                    }
                 }
             }
         } else {
@@ -726,11 +690,26 @@ impl Journal {
                         }
                         None => raw,
                     };
-                    scored.push((row.id.clone(), row.wall.clone(), row.sequence, rank_score));
+                    if has_meta {
+                        scored_full.push((
+                            row.id.clone(),
+                            row.wall.clone(),
+                            row.sequence,
+                            rank_score,
+                        ));
+                    } else {
+                        scored_lean.push((row.id.clone(), rank_score));
+                    }
                 }
             }
         }
         drop(embed);
+
+        let mut scored = if has_meta {
+            scored_full
+        } else {
+            self.attach_candidate_meta(workspace, now, scored_lean)?
+        };
         scored.sort_by(|a, b| {
             b.3.total_cmp(&a.3)
                 .then_with(|| b.1.cmp(&a.1))
@@ -741,7 +720,44 @@ impl Journal {
         Ok(scored)
     }
 
-    fn ensure_cache(&self, workspace: &str, model: &str) -> Result<(), String> {
+    fn attach_candidate_meta(
+        &self,
+        workspace: &str,
+        now: &str,
+        candidates: Vec<(String, f32)>,
+    ) -> Result<Vec<(String, String, i64, f32)>, String> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut meta: BTreeMap<String, (i64, String)> = BTreeMap::new();
+        for chunk in candidates.chunks(META_CHUNK) {
+            let ids: Vec<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
+            let ids_json = serde_json::to_string(&ids).map_err(|_| "journal_read_failed")?;
+            let rows = self.db.query(
+                CANDIDATE_META_SQL,
+                &[
+                    Param::Text(workspace),
+                    Param::Text(&ids_json),
+                    Param::Text(now),
+                ],
+            )?;
+            for row in rows {
+                let id = text(&row[0])?.to_owned();
+                let seq = integer(row[1].clone())?;
+                let wall = text(&row[2])?.to_owned();
+                meta.insert(id, (seq, wall));
+            }
+        }
+        let mut out = Vec::with_capacity(candidates.len());
+        for (id, score) in candidates {
+            if let Some((seq, wall)) = meta.remove(&id) {
+                out.push((id, wall, seq, score));
+            }
+        }
+        Ok(out)
+    }
+
+    fn ensure_cache(&self, workspace: &str, model: &str, shape: CacheShape) -> Result<(), String> {
         loop {
             let generation = {
                 let embed = self.embed.borrow();
@@ -749,12 +765,13 @@ impl Journal {
                     cache.generation == embed.generation
                         && cache.workspace == workspace
                         && cache.model_id == model
+                        && (cache.shape == CacheShape::Full || shape == CacheShape::Lean)
                 }) {
                     return Ok(());
                 }
                 embed.generation
             };
-            let cache = self.load_vectors(generation, workspace, model)?;
+            let cache = self.load_vectors(generation, workspace, model, shape)?;
             let mut embed = self.embed.borrow_mut();
             if embed.generation == generation {
                 embed.cache = Some(cache);
@@ -763,14 +780,24 @@ impl Journal {
         }
     }
 
-    fn load_vectors(&self, generation: u64, workspace: &str, model: &str) -> Result<Cache, String> {
+    fn load_vectors(
+        &self,
+        generation: u64,
+        workspace: &str,
+        model: &str,
+        shape: CacheShape,
+    ) -> Result<Cache, String> {
         let now = canonical(&self.now())?;
         let mut raw_rows: Vec<(String, String, i64, String, String, QuantizedVec)> = Vec::new();
         let mut after_payload = String::new();
         let mut after_obs = String::new();
+        let sql = match shape {
+            CacheShape::Lean => LOAD_LEAN_SQL,
+            CacheShape::Full => LOAD_SQL,
+        };
         loop {
             let batch = self.db.query(
-                LOAD_SQL,
+                sql,
                 &[
                     Param::Text(workspace),
                     Param::Text(model),
@@ -787,20 +814,33 @@ impl Journal {
                 let obs_id = text(&row[1])?.to_owned();
                 after_payload.clone_from(&payload_id);
                 after_obs.clone_from(&obs_id);
-                let Cell::Blob(bytes) = &row[5] else {
-                    continue;
-                };
-                let Some(raw) = QuantizedVec::from_bytes(bytes) else {
-                    continue;
-                };
-                raw_rows.push((
-                    obs_id,
-                    payload_id,
-                    integer(row[2].clone())?,
-                    text(&row[3])?.to_owned(),
-                    text(&row[4])?.to_owned(),
-                    raw,
-                ));
+                match shape {
+                    CacheShape::Lean => {
+                        let Cell::Blob(bytes) = &row[2] else {
+                            continue;
+                        };
+                        let Some(raw) = QuantizedVec::from_bytes(bytes) else {
+                            continue;
+                        };
+                        raw_rows.push((obs_id, payload_id, 0, String::new(), String::new(), raw));
+                    }
+                    CacheShape::Full => {
+                        let Cell::Blob(bytes) = &row[5] else {
+                            continue;
+                        };
+                        let Some(raw) = QuantizedVec::from_bytes(bytes) else {
+                            continue;
+                        };
+                        raw_rows.push((
+                            obs_id,
+                            payload_id,
+                            integer(row[2].clone())?,
+                            text(&row[3])?.to_owned(),
+                            text(&row[4])?.to_owned(),
+                            raw,
+                        ));
+                    }
+                }
             }
             if batch.len() < 500 {
                 break;
@@ -881,6 +921,7 @@ impl Journal {
             generation,
             workspace: workspace.to_owned(),
             model_id: model.to_owned(),
+            shape,
             mean,
             centered_active,
             n_eff,
@@ -936,11 +977,16 @@ fn robust_location_scale(scores: &mut [f32]) -> (f32, f32) {
     (median, scale)
 }
 
-pub fn backfill_installed(directory: &Path, key: &[u8], model: &Path) -> Result<u64, String> {
+#[cfg(test)]
+pub(crate) fn backfill_installed(
+    directory: &Path,
+    key: &[u8],
+    model: &Path,
+) -> Result<u64, String> {
     backfill_installed_clocked(directory, key, model, None)
 }
 
-/// Like [`backfill_installed`], using `clock` for expiry and timestamp checks instead of system time.
+/// Encodes missing text payloads using the installed model and `clock` for expiry and timestamps.
 pub fn backfill_installed_at(
     directory: &Path,
     key: &[u8],
@@ -948,6 +994,25 @@ pub fn backfill_installed_at(
     clock: Rc<dyn WallClock>,
 ) -> Result<u64, String> {
     backfill_installed_clocked(directory, key, model, Some(&clock))
+}
+
+#[cfg(any(feature = "embed-ort", test))]
+trait EncoderHandle {
+    fn as_encoder(&self) -> &dyn Encoder;
+}
+
+#[cfg(test)]
+impl EncoderHandle for &dyn Encoder {
+    fn as_encoder(&self) -> &dyn Encoder {
+        *self
+    }
+}
+
+#[cfg(feature = "embed-ort")]
+impl EncoderHandle for Arc<dyn Encoder> {
+    fn as_encoder(&self) -> &dyn Encoder {
+        self.as_ref()
+    }
 }
 
 fn backfill_installed_clocked(
@@ -962,14 +1027,9 @@ fn backfill_installed_clocked(
             return Ok(0);
         };
         let cipher = VerifiedCipher::linked()?;
-        let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
-        let missing = Journal::open_clocked(&cipher, directory, key, false, open_clock, None)?
-            .missing_batch(MODEL_ID)?;
-        if missing.is_empty() {
-            return Ok(0);
-        }
-        let encoder = load_installed_result(model)?;
-        backfill_with(&cipher, directory, key, encoder.as_ref(), clock)
+        backfill_batches(&cipher, directory, key, MODEL_ID, clock, || {
+            load_installed_encoder(model)
+        })
     }
     #[cfg(not(feature = "embed-ort"))]
     {
@@ -995,13 +1055,15 @@ fn embed_lock(model: &Path) -> Option<fs::File> {
     (unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(lock)
 }
 
-pub fn backfill(directory: &Path, key: &[u8], encoder: &dyn Encoder) -> Result<u64, String> {
+#[cfg(test)]
+pub(crate) fn backfill(directory: &Path, key: &[u8], encoder: &dyn Encoder) -> Result<u64, String> {
     let cipher = VerifiedCipher::linked()?;
     backfill_with(&cipher, directory, key, encoder, None)
 }
 
 /// Like [`backfill`], using `clock` for expiry and timestamp checks instead of system time.
-pub fn backfill_at(
+#[cfg(test)]
+pub(crate) fn backfill_at(
     directory: &Path,
     key: &[u8],
     encoder: &dyn Encoder,
@@ -1011,6 +1073,7 @@ pub fn backfill_at(
     backfill_with(&cipher, directory, key, encoder, Some(&clock))
 }
 
+#[cfg(test)]
 pub(crate) fn backfill_with(
     cipher: &VerifiedCipher,
     directory: &Path,
@@ -1018,26 +1081,47 @@ pub(crate) fn backfill_with(
     encoder: &dyn Encoder,
     clock: Option<&Rc<dyn WallClock>>,
 ) -> Result<u64, String> {
-    let mut stored = 0u64;
-    loop {
+    backfill_batches(cipher, directory, key, encoder.model_id(), clock, || {
+        Ok(encoder)
+    })
+}
+
+#[cfg(any(feature = "embed-ort", test))]
+fn backfill_batches<E: EncoderHandle>(
+    cipher: &VerifiedCipher,
+    directory: &Path,
+    key: &[u8],
+    model_id: &str,
+    clock: Option<&Rc<dyn WallClock>>,
+    load_encoder: impl FnOnce() -> Result<E, String>,
+) -> Result<u64, String> {
+    let open = || {
         let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
-        let journal = Journal::open_clocked(cipher, directory, key, false, open_clock, None)?;
-        let batch = journal.missing_batch(encoder.model_id())?;
-        drop(journal);
-        if batch.is_empty() {
-            return Ok(stored);
-        }
+        Journal::open_clocked(cipher, directory, key, false, open_clock, None)
+    };
+    let (mut batch, mut after_rowid) = {
+        let journal = open()?;
+        journal.missing_batch_after(model_id, 0)?
+    };
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let encoder = load_encoder()?;
+    let encoder = encoder.as_encoder();
+    let enc_model_id = encoder.model_id();
+    let mut stored = 0u64;
+    while !batch.is_empty() {
         let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
         let vecs = encoder.embed_documents(&refs)?;
         if vecs.len() != batch.len() {
             return Err("embedding_batch_mismatch".into());
         }
-        let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
-        let journal = Journal::open_clocked(cipher, directory, key, false, open_clock, None)?;
-        for ((id, _), vec) in batch.iter().zip(vecs.iter()) {
-            if journal.insert_if_live(id, encoder.model_id(), vec)? {
-                stored += 1;
-            }
-        }
+        let journal = open()?;
+        stored += journal.store_embeddings_batch(&batch, enc_model_id, &vecs)?;
+        let (next_batch, next_rowid) = journal.missing_batch_after(enc_model_id, after_rowid)?;
+        drop(journal);
+        batch = next_batch;
+        after_rowid = next_rowid;
     }
+    Ok(stored)
 }

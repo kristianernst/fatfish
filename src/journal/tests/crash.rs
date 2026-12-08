@@ -9,7 +9,7 @@ fn crash_child() {
     let mut key = Zeroizing::new([0u8; 32]);
     std::io::stdin().read_exact(key.as_mut_slice()).unwrap();
     let cipher = VerifiedCipher::test_fixture().unwrap();
-    let mut j = Journal::open_with(&cipher, Path::new(&directory), key.as_ref(), false).unwrap();
+    let mut j = open_with(&cipher, Path::new(&directory), key.as_ref(), false).unwrap();
     let s = submitted(&j, CANARY, "personal", DATE, false);
     let id = s.id.clone();
     assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));

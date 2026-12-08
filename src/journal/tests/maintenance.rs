@@ -7,7 +7,7 @@ fn reopen_retries_committed_cleanup_without_new_expiry() {
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
     register(&mut journal, &submission);
     commit(&mut journal, submission);
-    assert!(!journal.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(!cleanup_pending(&journal));
     journal.checkpoint().unwrap();
     let reader = fixture
         .cipher
@@ -22,12 +22,12 @@ fn reopen_retries_committed_cleanup_without_new_expiry() {
         .query("SELECT observation_id FROM observations", &[])
         .unwrap();
     assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);
-    assert!(journal.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(cleanup_pending(&journal));
     drop(journal);
 
     // A still-pinned reader keeps cleanup pending without hiding the control surface.
     let journal = fixture.reopen();
-    assert!(journal.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(cleanup_pending(&journal));
     assert_eq!(count(&journal, "observations"), 0);
     reader.execute("ROLLBACK", &[]).unwrap();
     drop(reader);
@@ -35,8 +35,12 @@ fn reopen_retries_committed_cleanup_without_new_expiry() {
 
     // Logical deletion is already complete, so the persisted marker must trigger retry.
     let journal = fixture.reopen();
-    assert!(!journal.inspect(&workspace()).unwrap().cleanup_pending);
-    assert!(journal.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(!cleanup_pending(&journal));
+    assert!(
+        search(&journal, &workspace(), CANARY, 10)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         fs::metadata(fixture.directory.join("journal.db-wal"))
             .map_or(true, |m| m.len() < 16 * 1024)
@@ -196,9 +200,9 @@ fn startup_expiry_failure_keeps_recovery_and_forget_available() {
 
     let mut j = f.reopen();
     assert_eq!(j.write_failed_count(), 1);
-    assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(cleanup_pending(&j));
     assert_eq!(count(&j, "payloads"), 1);
-    assert!(j.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(search(&j, &workspace(), CANARY, 10).unwrap().is_empty());
     assert!(j.timeline(&workspace(), 10).unwrap()[0].text.is_none());
     let s = submitted(&j, CANARY, "personal", DATE, false);
     assert_eq!(
@@ -210,9 +214,228 @@ fn startup_expiry_failure_keeps_recovery_and_forget_available() {
     j.db.execute("DROP TRIGGER expiry_fault", &[]).unwrap();
     assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
     assert_eq!(count(&j, "payloads"), 0);
-    assert!(j.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(cleanup_pending(&j));
     j.expire(&j.now()).unwrap();
-    assert!(!j.inspect(&workspace()).unwrap().cleanup_pending);
+    assert!(!cleanup_pending(&j));
     let s = submitted(&j, CANARY, "personal", DATE, false);
     assert_eq!(commit(&mut j, s).1, 2);
+}
+
+fn eqp_details(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<String> {
+    journal
+        .db
+        .query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+        .unwrap()
+        .iter()
+        .filter_map(|row| match row.last() {
+            Some(Cell::Text(detail)) => Some(detail.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn evict_statements_use_covering_indexes_and_keyed_deletes() {
+    use super::super::evict::{
+        DELETE_ORPHAN_EMBEDDINGS_SQL, DELETE_ORPHAN_FTS_SQL, DELETE_ORPHAN_PAYLOADS_SQL,
+        EXPIRED_IDS_SQL, ORPHAN_PAYLOADS_SQL, RING_ROWS_SQL, RING_SIZE_SQL,
+    };
+
+    let f = Fixture::new();
+    let j = f.create();
+
+    let ring_size = eqp_details(&j, RING_SIZE_SQL, &[Param::Text(DATE)]);
+    assert!(
+        ring_size
+            .iter()
+            .any(|d| d.contains("COVERING INDEX payload_refs_by_payload")),
+        "RING_SIZE_SQL must drive from payload_refs_by_payload: {ring_size:?}"
+    );
+    assert!(
+        ring_size
+            .iter()
+            .any(|d| d.contains("SEARCH p USING INDEX") && d.contains("payload_id=?")),
+        "RING_SIZE_SQL must look up payloads by primary key: {ring_size:?}"
+    );
+    assert!(
+        ring_size
+            .iter()
+            .all(|d| !d.contains("SCAN p") && !d.contains("SCAN payloads")),
+        "RING_SIZE_SQL must not scan payloads: {ring_size:?}"
+    );
+
+    let ring_rows = eqp_details(
+        &j,
+        RING_ROWS_SQL,
+        &[
+            Param::Text(DATE),
+            Param::Text(""),
+            Param::Integer(0),
+            Param::Text(""),
+        ],
+    );
+    assert!(
+        ring_rows
+            .iter()
+            .any(|d| d.contains("SEARCH p USING") && d.contains("payload_id=?")),
+        "RING_ROWS_SQL must key-lookup payloads: {ring_rows:?}"
+    );
+    assert!(
+        ring_rows
+            .iter()
+            .any(|d| d.contains("SEARCH o USING") && d.contains("observation_id=?")),
+        "RING_ROWS_SQL must key-lookup observations: {ring_rows:?}"
+    );
+    assert!(
+        ring_rows
+            .iter()
+            .all(|d| !d.contains("SCAN p") && !d.contains("SCAN o")),
+        "RING_ROWS_SQL must drive from observation_payloads: {ring_rows:?}"
+    );
+
+    let expired_ids = eqp_details(&j, EXPIRED_IDS_SQL, &[Param::Text(DATE), Param::Text("")]);
+    assert!(
+        expired_ids
+            .iter()
+            .any(|d| d.contains("payload_refs_by_expiry")),
+        "EXPIRED_IDS_SQL must use payload_refs_by_expiry: {expired_ids:?}"
+    );
+    assert!(
+        expired_ids
+            .iter()
+            .any(|d| d.contains("observations_by_expiry")),
+        "EXPIRED_IDS_SQL must use observations_by_expiry: {expired_ids:?}"
+    );
+
+    let orphans = eqp_details(&j, ORPHAN_PAYLOADS_SQL, &[]);
+    assert!(
+        orphans
+            .iter()
+            .any(|d| d.contains("SCAN p USING COVERING INDEX")),
+        "ORPHAN_PAYLOADS_SQL must scan payloads via covering index: {orphans:?}"
+    );
+    assert!(
+        orphans
+            .iter()
+            .any(|d| d.contains("SEARCH r USING COVERING INDEX payload_refs_by_payload")),
+        "ORPHAN_PAYLOADS_SQL must probe payload_refs_by_payload covering index: {orphans:?}"
+    );
+
+    let del_emb = eqp_details(
+        &j,
+        DELETE_ORPHAN_EMBEDDINGS_SQL,
+        &[Param::Text("personal"), Param::Text("[\"p1\",\"p2\"]")],
+    );
+    assert!(
+        del_emb
+            .iter()
+            .any(|d| d.contains("SEARCH embedding USING PRIMARY KEY")
+                && d.contains("workspace_id=?")
+                && d.contains("payload_id=?")),
+        "DELETE_ORPHAN_EMBEDDINGS_SQL must delete by (workspace_id, payload_id) PK: {del_emb:?}"
+    );
+
+    let del_fts = eqp_details(&j, DELETE_ORPHAN_FTS_SQL, &[Param::Text("[\"p1\"]")]);
+    assert!(
+        del_fts.iter().any(|d| d.contains("LIST SUBQUERY")),
+        "DELETE_ORPHAN_FTS_SQL must materialize json_each once: {del_fts:?}"
+    );
+
+    let del_pay = eqp_details(
+        &j,
+        DELETE_ORPHAN_PAYLOADS_SQL,
+        &[Param::Text("[\"p1\",\"p2\"]")],
+    );
+    assert!(
+        del_pay
+            .iter()
+            .any(|d| { d.contains("SEARCH payloads USING") && d.contains("(payload_id=?)") }),
+        "DELETE_ORPHAN_PAYLOADS_SQL must delete payloads by primary key: {del_pay:?}"
+    );
+}
+
+#[test]
+fn expire_pages_past_1000_expired_observations_with_views_and_cleans_orphans() {
+    let f = Fixture::new();
+    let views = crate::storage::host::TempDir(
+        f.directory
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-views-{}", random_id().unwrap())),
+    );
+    fs::create_dir_all(&views.0).unwrap();
+
+    let mut j = f.create_with_views(views.0.clone());
+    let first = submitted(&j, "expirepage0", "personal", DATE, false);
+    register(&mut j, &first);
+    j.begin_batch(8 * 1024 * 1024).unwrap();
+    let mut ids = Vec::with_capacity(1001);
+    ids.push(commit(&mut j, first).0);
+    for i in 1..1001usize {
+        let s = submitted(&j, &format!("expirepage{i}"), "personal", DATE, false);
+        let (obs_id, _) = commit(&mut j, s);
+        ids.push(obs_id);
+    }
+    j.commit_batch().unwrap();
+    assert_eq!(count(&j, "observations"), 1001);
+    assert_eq!(count(&j, "payloads"), 1001);
+    assert_eq!(count(&j, "text_search"), 1001);
+
+    // Attach embeddings across the 1000-row orphan page boundary.
+    let first_pid = text(
+        &j.db
+            .scalar(
+                "SELECT payload_id FROM observation_payloads WHERE observation_id=?1",
+                &[Param::Text(&ids[0])],
+            )
+            .unwrap(),
+    )
+    .unwrap()
+    .to_owned();
+    let last_pid = text(
+        &j.db
+            .scalar(
+                "SELECT payload_id FROM observation_payloads WHERE observation_id=?1",
+                &[Param::Text(&ids[1000])],
+            )
+            .unwrap(),
+    )
+    .unwrap()
+    .to_owned();
+    let vec = super::super::hybrid::fake_vec("expirepage");
+    assert!(j.insert_if_live(&first_pid, MODEL_ID, &vec).unwrap());
+    assert!(j.insert_if_live(&last_pid, MODEL_ID, &vec).unwrap());
+    assert_eq!(count(&j, "embedding"), 2);
+
+    // Materialize synthetic view files for observations on both sides of the 1000-row boundary.
+    let mut sorted_ids = ids.clone();
+    sorted_ids.sort();
+    let checked = [&sorted_ids[0], &sorted_ids[999], &sorted_ids[1000]];
+    for id in checked {
+        fs::write(views.0.join(format!("{id}.webp")), b"synthetic-view").unwrap();
+    }
+
+    j.expire("2026-11-01T00:00:00.000000000Z").unwrap();
+    assert_eq!(count(&j, "observations"), 0);
+    assert_eq!(count(&j, "observation_payloads"), 0);
+    assert_eq!(count(&j, "payloads"), 0);
+    assert_eq!(count(&j, "text_search"), 0);
+    assert_eq!(count(&j, "embedding"), 0);
+    for id in checked {
+        assert!(
+            !views.0.join(format!("{id}.webp")).exists(),
+            "view file for expired observation {id} was not unlinked"
+        );
+    }
+
+    // A following commit succeeds cleanly (maintenance_failed is false).
+    let fresh = submitted(
+        &j,
+        "after-large-expiry",
+        "personal",
+        "2026-11-01T00:00:00.000000000Z",
+        false,
+    );
+    commit(&mut j, fresh);
+    assert_eq!(count(&j, "observations"), 1);
 }

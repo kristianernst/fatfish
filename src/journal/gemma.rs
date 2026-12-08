@@ -12,10 +12,8 @@ use ort::session::Session;
 use ort::value::Tensor;
 use tokenizers::{Tokenizer, TruncationParams};
 
-use super::hybrid::{
-    Encoder, MODEL_ID, RUNTIME_TELEMETRY_OFF, runtime_library, runtime_telemetry_off,
-    verify_model_pins,
-};
+use super::hybrid::{Encoder, MODEL_ID};
+use super::install::{RUNTIME_TELEMETRY_OFF, runtime_telemetry_off, verify_model_pins};
 
 const DIM: usize = 256;
 const WIDE: usize = 768;
@@ -28,10 +26,10 @@ pub struct Gemma {
     session: Mutex<Session>,
 }
 
-pub fn load(dir: &Path) -> Result<Gemma, String> {
+/// Loads EmbeddingGemma 2 from `dir` using an already pin-verified ONNX Runtime library `lib`.
+pub fn load(dir: &Path, lib: &Path) -> Result<Gemma, String> {
     verify_model_pins(dir)?;
-    let lib = runtime_library(dir).ok_or_else(|| "onnx runtime is not installed".to_owned())?;
-    init_runtime(&lib)?;
+    init_runtime(lib)?;
     let mut tokenizer =
         Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|err| err.to_string())?;
     let truncation = TruncationParams {

@@ -1,6 +1,5 @@
 use super::*;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn payload_of(journal: &Journal, observation: &str) -> String {
@@ -15,8 +14,7 @@ fn payload_of(journal: &Journal, observation: &str) -> String {
 }
 
 fn ids(journal: &Journal, query: &str) -> Vec<String> {
-    journal
-        .search(&workspace(), query, 10)
+    search(journal, &workspace(), query, 10)
         .unwrap()
         .into_iter()
         .map(|record| {
@@ -43,7 +41,6 @@ fn note(journal: &mut Journal, text: &str) -> String {
 
 struct Gate {
     go: Mutex<bool>,
-    cv: Condvar,
 }
 
 impl Encoder for Gate {
@@ -51,10 +48,10 @@ impl Encoder for Gate {
         MODEL_ID
     }
     fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
-        let mut go = self.go.lock().unwrap();
-        while !*go {
-            go = self.cv.wait(go).unwrap();
-        }
+        assert!(
+            *self.go.lock().unwrap(),
+            "commit invoked encoder while gated"
+        );
         Ok(super::super::hybrid::fake_vec(text))
     }
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
@@ -160,7 +157,15 @@ fn backfill_does_not_restore_a_forgotten_payload() {
     let directory = f.directory.clone();
     let key = *f.key;
     let encoder = FnEncoder::new(MODEL_ID, move |text: &str| {
-        let mut open = Journal::open(&directory, &key).unwrap();
+        let mut open = Journal::open_clocked(
+            &VerifiedCipher::test_fixture().unwrap(),
+            &directory,
+            &key,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         open.forget(&Forget::All, || Ok(())).unwrap();
         Ok(super::super::hybrid::fake_vec(text))
     });
@@ -188,7 +193,6 @@ fn backfill_is_idempotent() {
 fn commit_does_not_wait_for_the_encoder() {
     let gate = Arc::new(Gate {
         go: Mutex::new(false),
-        cv: Condvar::new(),
     });
     let f = Fixture::new();
     let mut journal = f.create();
@@ -202,13 +206,8 @@ fn commit_does_not_wait_for_the_encoder() {
     );
     assert_eq!(count(&journal, "embedding"), 0);
     *gate.go.lock().unwrap() = true;
-    gate.cv.notify_all();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while count(&journal, "embedding") == 0 {
-        journal.poll_embeddings();
-        assert!(Instant::now() < deadline, "embedding did not land");
-        thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(journal.backfill_with_encoder(gate.as_ref()).unwrap(), 1);
+    assert_eq!(count(&journal, "embedding"), 1);
 }
 
 #[test]
@@ -233,14 +232,9 @@ fn fake_search_timing() {
     for n in 0..8 {
         note(&mut journal, &format!("alpha item {n}"));
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while count(&journal, "embedding") < 8 {
-        journal.poll_embeddings();
-        assert!(Instant::now() < deadline, "embeddings did not land");
-        thread::sleep(Duration::from_millis(5));
-    }
+    assert_eq!(journal.backfill_with_encoder(&FakeEncoder).unwrap(), 8);
     let started = Instant::now();
-    let hits = journal.search(&workspace(), "alpha", 10).unwrap();
+    let hits = search(&journal, &workspace(), "alpha", 10).unwrap();
     eprintln!(
         "fake hybrid search: {} us, {} hits",
         started.elapsed().as_micros(),
@@ -262,7 +256,7 @@ fn install_runtime_rejects_a_bad_hash() {
     fs::write(dir.join(foreign), b"nope").unwrap();
     let err = install_runtime(&dest, &dir.join(foreign)).unwrap_err();
     assert!(err.contains("named"), "{err}");
-    let own = super::super::hybrid::runtime_file();
+    let own = runtime_file();
     fs::write(dir.join(own), b"nope").unwrap();
     let err = install_runtime(&dest, &dir.join(own)).unwrap_err();
     assert!(err.contains("sha256"), "{err}");
@@ -288,7 +282,7 @@ fn real_model_smoke() {
     }
     #[cfg(feature = "embed-ort")]
     {
-        let encoder = super::super::gemma::load(&dir).unwrap();
+        let encoder = super::super::install::load_gemma(&dir).unwrap();
         let _ = encoder.embed_query("warmup").unwrap();
         let started = Instant::now();
         let vec = encoder.embed_query("alpha").unwrap();
@@ -368,9 +362,7 @@ fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() 
     let models = std::env::temp_dir().join(format!("fatfish-models-{}", random_id().unwrap()));
     let model = models.join("embeddinggemma-2");
     fs::create_dir_all(&model).unwrap();
-    let installed = |f: &Fixture| {
-        super::super::hybrid::backfill_installed(&f.directory, f.key.as_ref(), &model)
-    };
+    let installed = |f: &Fixture| backfill_installed(&f.directory, f.key.as_ref(), &model);
     assert_eq!(installed(&f), Ok(0));
     journal = f.reopen();
     note(&mut journal, "alpha");
@@ -390,7 +382,6 @@ fn installed_backfill_loads_nothing_when_nothing_is_missing_or_one_is_running() 
 /// ONNX Runtime is only started with its telemetry off.
 #[test]
 fn runtime_telemetry_must_be_off_to_load() {
-    use super::super::hybrid::{RUNTIME_TELEMETRY_OFF, runtime_telemetry_off};
     use std::ffi::OsStr;
     assert_eq!(RUNTIME_TELEMETRY_OFF, ("ORT_DISABLE_TELEMETRY", "1"));
     assert!(runtime_telemetry_off(Some(OsStr::new("1"))).is_ok());
@@ -634,8 +625,14 @@ fn backfill_at_respects_caller_clock_and_does_not_expire_past_items() {
     // 2025-01-01T12:00:00Z — far more than 30 days before real wall time.
     let past_ns: u64 = 1_735_732_800_000_000_000;
     let clock: Rc<dyn WallClock> = Rc::new(ManualClock::new(past_ns));
-    let mut j =
-        Journal::open_at(&f.directory, f.key.as_ref(), true, Box::new(clock.clone())).unwrap();
+    let mut j = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        true,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
     let s = submitted(
         &j,
         "pinned-clock backfill canary",
@@ -651,7 +648,9 @@ fn backfill_at_respects_caller_clock_and_does_not_expire_past_items() {
         backfill_at(&f.directory, f.key.as_ref(), &FakeEncoder, clock.clone()).unwrap(),
         1
     );
-    let reopened = Journal::open_at(&f.directory, f.key.as_ref(), false, Box::new(clock)).unwrap();
+    let reopened =
+        Journal::open_at_with_views(&f.directory, f.key.as_ref(), false, Box::new(clock), None)
+            .unwrap();
     assert_eq!(count(&reopened, "observations"), 1);
     assert_eq!(count(&reopened, "embedding"), 1);
 }
@@ -747,4 +746,257 @@ fn clustered_corpus_rejects_out_of_cluster_no_answer_queries() {
         clean >= 28,
         "clustered no-answer clean_rate collapsed: {clean}/30"
     );
+}
+
+#[test]
+fn lean_and_full_vector_loads_produce_identical_rankings_and_reload_on_filter() {
+    let f = Fixture::new();
+    let mut j = f.create();
+
+    // Seed 24 notes: distinct texts, duplicate text sharing one payload across timestamps,
+    // tied timestamps, and an expired row.
+    let times = [
+        "2026-09-10T08:00:00.000000000Z",
+        "2026-09-12T08:00:00.000000000Z",
+        "2026-09-14T08:00:00.000000000Z",
+    ];
+    let mut shared_ids = Vec::new();
+    for (idx, at) in times.iter().enumerate() {
+        let s = submitted(&j, "shared-vector-topic alpha", "personal", at, false);
+        if idx == 0 {
+            register(&mut j, &s);
+        }
+        shared_ids.push(commit(&mut j, s).0);
+    }
+    // Two more observations with the exact same timestamp to exercise sequence + id tie-breaks.
+    for _ in 0..2 {
+        let s = submitted(&j, "shared-vector-topic alpha", "personal", times[2], false);
+        shared_ids.push(commit(&mut j, s).0);
+    }
+    for i in 0..20usize {
+        let at = times[i % times.len()];
+        let s = submitted(
+            &j,
+            &format!("distractor-note-{i} topic{i}"),
+            "personal",
+            at,
+            false,
+        );
+        commit(&mut j, s);
+    }
+    // Expire one observation + its text ref directly.
+    let expired_s = submitted(&j, "shared-vector-topic alpha", "personal", times[0], false);
+    let expired_id = commit(&mut j, expired_s).0;
+    for table in ["observations", "observation_payloads"] {
+        j.db.execute(
+            &format!("UPDATE {table} SET expires_at_utc='2000-01-01T00:00:00.000000000Z' WHERE observation_id=?1"),
+            &[Param::Text(&expired_id)],
+        )
+        .unwrap();
+    }
+
+    let enc = Arc::new(FakeEncoder);
+    assert_eq!(j.backfill_with_encoder(enc.as_ref()).unwrap(), 21);
+    j.set_encoder(enc);
+
+    let now = canonical(&j.now()).unwrap();
+    let empty_filter = Filter::default();
+    for query in [
+        "shared-vector-topic alpha",
+        "distractor-note-5 topic5",
+        "unrelated-no-match-xyz",
+    ] {
+        let qv = super::super::hybrid::fake_vec(query);
+        j.invalidate_vectors();
+        let lean = j
+            .rank_vectors_with_shape(
+                MODEL_ID,
+                &qv,
+                "personal",
+                &empty_filter,
+                "",
+                &now,
+                100,
+                super::super::hybrid::CacheShape::Lean,
+            )
+            .unwrap();
+        assert_eq!(
+            j.cache_shape(),
+            Some(super::super::hybrid::CacheShape::Lean)
+        );
+        j.invalidate_vectors();
+        let full = j
+            .rank_vectors_with_shape(
+                MODEL_ID,
+                &qv,
+                "personal",
+                &empty_filter,
+                "",
+                &now,
+                100,
+                super::super::hybrid::CacheShape::Full,
+            )
+            .unwrap();
+        assert_eq!(
+            j.cache_shape(),
+            Some(super::super::hybrid::CacheShape::Full)
+        );
+        assert_eq!(lean, full, "lean vs full diverged on query {query:?}");
+    }
+
+    // Cache-shape reload: unfiltered search populates Lean, then filtered search reloads as Full.
+    j.invalidate_vectors();
+    let unfiltered = j
+        .search_filtered(&workspace(), "shared-vector-topic alpha", &empty_filter, 10)
+        .unwrap();
+    assert_eq!(unfiltered.len(), 5);
+    assert_eq!(
+        j.cache_shape(),
+        Some(super::super::hybrid::CacheShape::Lean)
+    );
+    let since_filter = Filter {
+        since: Some(times[2].into()),
+        ..Filter::default()
+    };
+    let filtered = j
+        .search_filtered(&workspace(), "shared-vector-topic alpha", &since_filter, 10)
+        .unwrap();
+    assert_eq!(filtered.len(), 3);
+    assert_eq!(
+        j.cache_shape(),
+        Some(super::super::hybrid::CacheShape::Full)
+    );
+}
+
+#[test]
+fn lean_vector_load_and_linear_backfill_plans_avoid_observations_and_temp_sorts() {
+    use super::super::hybrid::{CANDIDATE_META_SQL, LOAD_LEAN_SQL, MISSING_SQL};
+
+    let f = Fixture::new();
+    let j = f.create();
+
+    let eqp = |sql: &str, params: &[Param<'_>]| -> Vec<String> {
+        j.db.query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+            .unwrap()
+            .iter()
+            .filter_map(|row| match row.last() {
+                Some(Cell::Text(detail)) => Some(detail.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let lean = eqp(
+        LOAD_LEAN_SQL,
+        &[
+            Param::Text("personal"),
+            Param::Text(MODEL_ID),
+            Param::Text(""),
+            Param::Text(""),
+            Param::Text(DATE),
+        ],
+    );
+    assert!(
+        lean.iter()
+            .any(|d| d.contains("SEARCH e USING PRIMARY KEY")),
+        "LOAD_LEAN_SQL must walk embedding PK: {lean:?}"
+    );
+    assert!(
+        lean.iter()
+            .any(|d| d.contains("COVERING INDEX payload_refs_by_payload")),
+        "LOAD_LEAN_SQL must use covering index on observation_payloads: {lean:?}"
+    );
+    assert!(
+        lean.iter().all(|d| !d.contains("observations")),
+        "LOAD_LEAN_SQL must not join observations: {lean:?}"
+    );
+    assert!(
+        lean.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "LOAD_LEAN_SQL must not materialize a temp sort: {lean:?}"
+    );
+
+    let meta = eqp(
+        CANDIDATE_META_SQL,
+        &[
+            Param::Text("personal"),
+            Param::Text("[\"id1\",\"id2\"]"),
+            Param::Text(DATE),
+        ],
+    );
+    assert!(
+        meta.iter()
+            .any(|d| d.contains("SEARCH o USING") && d.contains("observation_id=?")),
+        "CANDIDATE_META_SQL must look up observations by PK: {meta:?}"
+    );
+
+    let missing = eqp(
+        MISSING_SQL,
+        &[
+            Param::Text(MODEL_ID),
+            Param::Text(DATE),
+            Param::Integer(16),
+            Param::Integer(0),
+        ],
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|d| d.contains("SEARCH p USING INTEGER PRIMARY KEY (rowid>?)")),
+        "MISSING_SQL must resume by payloads.rowid cursor: {missing:?}"
+    );
+    assert!(
+        missing.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "MISSING_SQL must not sort in a temp B-tree: {missing:?}"
+    );
+}
+
+#[test]
+fn linear_backfill_encodes_multi_batch_backlog_once_per_payload() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let first = submitted(&j, "backlog-0", "personal", DATE, false);
+    register(&mut j, &first);
+    j.begin_batch(4 * 1024 * 1024).unwrap();
+    commit(&mut j, first);
+    for i in 1..40usize {
+        let s = submitted(&j, &format!("backlog-{i}"), "personal", DATE, false);
+        commit(&mut j, s);
+    }
+    j.commit_batch().unwrap();
+    drop(j);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let enc = FnEncoder::new(MODEL_ID, move |text: &str| {
+        calls_ref.fetch_add(1, Ordering::Relaxed);
+        Ok(super::super::hybrid::fake_vec(text))
+    });
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &enc).unwrap(), 40);
+    assert_eq!(calls.load(Ordering::Relaxed), 40);
+    assert_eq!(backfill(&f.directory, f.key.as_ref(), &enc).unwrap(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 40);
+    assert_eq!(count(&f.reopen(), "embedding"), 40);
+}
+
+#[test]
+fn file_matches_pin_streams_across_multiple_1mib_chunks() {
+    use sha2::Digest;
+
+    let path = std::env::temp_dir().join(format!("fatfish-pin-stream-{}", random_id().unwrap()));
+    let mut bytes = vec![0u8; 2 * 1024 * 1024 + 137];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(31) ^ (i >> 8)) as u8;
+    }
+    fs::write(&path, &bytes).unwrap();
+    let digest = Sha256::digest(&bytes);
+    let pin: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+    assert!(super::super::install::file_matches_pin(&path, &pin));
+    // Flip a byte in the third chunk (past 2 MiB) and confirm streaming detects it.
+    bytes[2 * 1024 * 1024 + 50] ^= 0xff;
+    fs::write(&path, &bytes).unwrap();
+    assert!(!super::super::install::file_matches_pin(&path, &pin));
+    let _ = fs::remove_file(&path);
 }

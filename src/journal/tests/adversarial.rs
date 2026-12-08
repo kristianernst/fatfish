@@ -13,7 +13,7 @@ fn reserve_empty(directory: &Path) {
 }
 
 fn open_err(fixture: &Fixture, key: &[u8], create: bool) -> String {
-    match Journal::open_with(&fixture.cipher, &fixture.directory, key, create) {
+    match open_with(&fixture.cipher, &fixture.directory, key, create) {
         Err(reason) => reason,
         Ok(_) => panic!("journal open succeeded"),
     }
@@ -64,7 +64,7 @@ fn exclusive_lock_fd_must_be_writable() {
 #[test]
 fn missing_wrong_and_unavailable_keys_never_replace_a_journal() {
     let fixture = Fixture::new();
-    assert!(Journal::open_with(&fixture.cipher, &fixture.directory, &[], true).is_err());
+    assert!(open_with(&fixture.cipher, &fixture.directory, &[], true).is_err());
     assert!(!fixture.directory.exists());
     assert_eq!(
         open_err(&fixture, fixture.key.as_ref(), false),
@@ -80,10 +80,8 @@ fn missing_wrong_and_unavailable_keys_never_replace_a_journal() {
     let before = fs::read(fixture.directory.join("journal.db")).unwrap();
     let mut wrong = Zeroizing::new(*fixture.key);
     wrong[0] ^= 1;
-    assert!(
-        Journal::open_with(&fixture.cipher, &fixture.directory, wrong.as_ref(), false).is_err()
-    );
-    assert!(Journal::open_with(&fixture.cipher, &fixture.directory, &[], false).is_err());
+    assert!(open_with(&fixture.cipher, &fixture.directory, wrong.as_ref(), false).is_err());
+    assert!(open_with(&fixture.cipher, &fixture.directory, &[], false).is_err());
     assert_eq!(
         open_err(&fixture, fixture.key.as_ref(), true),
         "journal_directory_must_be_new"
@@ -94,9 +92,7 @@ fn missing_wrong_and_unavailable_keys_never_replace_a_journal() {
     );
     scan_encrypted(&fixture.directory, CANARY.as_bytes());
     assert_eq!(
-        fixture
-            .reopen()
-            .search(&workspace(), CANARY, 10)
+        search(&fixture.reopen(), &workspace(), CANARY, 10)
             .unwrap()
             .len(),
         1
@@ -192,7 +188,7 @@ fn rejected_reopen_preserves_live_writer_locks() {
         open_err(&fixture, fixture.key.as_ref(), false),
         "journal_writer_already_open"
     );
-    assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    assert_eq!(search(&journal, &workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
@@ -210,7 +206,7 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
         open_err(&fixture, fixture.key.as_ref(), false),
         "journal_file_unavailable_no_reset"
     );
-    assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    assert_eq!(search(&journal, &workspace(), CANARY, 10).unwrap().len(), 1);
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
@@ -277,9 +273,13 @@ fn index_and_delete_faults_are_explicit_and_atomic() {
     });
     assert!(journal.forget(&Forget::All, || Ok(())).is_err());
     assert_eq!(count(&journal, "observations"), 1);
-    assert_eq!(journal.search(&workspace(), CANARY, 10).unwrap().len(), 1);
+    assert_eq!(search(&journal, &workspace(), CANARY, 10).unwrap().len(), 1);
     assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);
-    assert!(journal.search(&workspace(), CANARY, 10).unwrap().is_empty());
+    assert!(
+        search(&journal, &workspace(), CANARY, 10)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -289,9 +289,7 @@ fn failed_open_releases_writer_lock_despite_inherited_fd() {
     let mut wrong = Zeroizing::new(*fixture.key);
     wrong[0] ^= 1;
     arm_inherited_writer_lock();
-    assert!(
-        Journal::open_with(&fixture.cipher, &fixture.directory, wrong.as_ref(), false).is_err()
-    );
+    assert!(open_with(&fixture.cipher, &fixture.directory, wrong.as_ref(), false).is_err());
     // A forked child still holds this copy of the lock fd until its exec.
     let inherited = take_inherited_writer_lock();
     let _ = fixture.reopen();
@@ -320,7 +318,7 @@ fn missing_or_invalid_control_state_refuses_open() {
         }
         drop(journal);
         assert!(
-            Journal::open_with(
+            open_with(
                 &fixture.cipher,
                 &fixture.directory,
                 fixture.key.as_ref(),

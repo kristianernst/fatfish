@@ -3,6 +3,48 @@
 
 use super::*;
 
+const QUERY_PAGE: usize = 1000;
+
+/// Live image payload total driven from the refs covering index, reading `length(data)` from
+/// the record header instead of walking overflow pages for `encoded_bytes`.
+pub(super) const RING_SIZE_SQL: &str = "SELECT COALESCE(SUM(length(p.data)),0) \
+     FROM (SELECT DISTINCT r.payload_id AS pid FROM observation_payloads r WHERE r.modality='image' AND r.expires_at_utc>?1) d \
+     CROSS JOIN payloads p ON p.payload_id=d.pid";
+
+/// Keyset-paged live image refs ordered by `(wall_start_utc, device_sequence, observation_id)`.
+pub(super) const RING_ROWS_SQL: &str = "SELECT r.observation_id, r.payload_id, length(p.data), o.wall_start_utc, o.device_sequence, COALESCE(m.pinned, 0), m.tiled_dhash \
+     FROM observation_payloads r \
+     CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality='image' \
+     CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id \
+     LEFT JOIN appshot_meta m ON m.observation_id=r.observation_id \
+     WHERE r.modality='image' AND r.expires_at_utc>?1 \
+     AND (o.wall_start_utc, o.device_sequence, r.observation_id) > (?2, ?3, ?4) \
+     ORDER BY o.wall_start_utc ASC, o.device_sequence ASC, r.observation_id ASC \
+     LIMIT 1000";
+
+/// Keyset-paged expired observation ids whose materialized views must be unlinked.
+/// `INDEXED BY` keeps SQLite on the expiry indexes rather than scanning every live row
+/// by `observation_id` to satisfy `ORDER BY observation_id LIMIT 1000`.
+pub(super) const EXPIRED_IDS_SQL: &str = "SELECT observation_id FROM (\
+     SELECT observation_id FROM observation_payloads INDEXED BY payload_refs_by_expiry WHERE modality='image' AND expires_at_utc<=?1 \
+     UNION \
+     SELECT observation_id FROM observations INDEXED BY observations_by_expiry WHERE expires_at_utc<=?1\
+     ) WHERE observation_id>?2 ORDER BY observation_id LIMIT 1000";
+
+/// Index-only sweep for orphaned payloads (`SCAN p USING COVERING INDEX` + `SEARCH r USING COVERING INDEX`).
+pub(super) const ORPHAN_PAYLOADS_SQL: &str = "SELECT p.payload_id, p.workspace_id, p.modality \
+     FROM payloads p \
+     WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id) \
+     LIMIT 1000";
+
+pub(super) const DELETE_ORPHAN_EMBEDDINGS_SQL: &str = "DELETE FROM embedding WHERE workspace_id=?1 AND payload_id IN (SELECT value FROM json_each(?2))";
+
+pub(super) const DELETE_ORPHAN_FTS_SQL: &str =
+    "DELETE FROM text_search WHERE payload_id IN (SELECT value FROM json_each(?1))";
+
+pub(super) const DELETE_ORPHAN_PAYLOADS_SQL: &str =
+    "DELETE FROM payloads WHERE payload_id IN (SELECT value FROM json_each(?1))";
+
 impl Journal {
     /// Pins or unpins an observation's image so ring eviction never drops pinned frames.
     pub fn set_image_pinned(&mut self, observation_id: &str, pinned: bool) -> Result<(), String> {
@@ -25,46 +67,58 @@ impl Journal {
     /// `<views_dir>/<id>.*` file, keeping the observation and its text intact (`image_availability = "expired"`).
     pub fn evict_image_ring(&mut self, cap_bytes: u64) -> Result<Vec<String>, String> {
         let now = canonical(&self.now())?;
-        let quick_sql = "SELECT COALESCE(SUM(p.encoded_bytes), 0) FROM payloads p \
-             WHERE p.modality='image' \
-             AND EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id AND r.modality='image' AND r.expires_at_utc>?1)";
-        let total = integer(self.db.scalar(quick_sql, &[Param::Text(&now)])?)? as u64;
+        let total = integer(self.db.scalar(RING_SIZE_SQL, &[Param::Text(&now)])?)? as u64;
         if total <= cap_bytes {
             return Ok(Vec::new());
         }
-        let rows_sql = "SELECT r.observation_id, r.payload_id, p.encoded_bytes, o.wall_start_utc, COALESCE(m.pinned, 0), m.tiled_dhash \
-             FROM observation_payloads r \
-             JOIN payloads p ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality='image' \
-             JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id \
-             LEFT JOIN appshot_meta m ON m.observation_id=r.observation_id \
-             WHERE r.modality='image' AND r.expires_at_utc>?1 \
-             ORDER BY o.wall_start_utc ASC, o.device_sequence ASC";
-        let rows = self.db.query(rows_sql, &[Param::Text(&now)])?;
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows {
-            let obs_id = text(&row[0])?.to_owned();
-            let payload_id = text(&row[1])?.to_owned();
-            let encoded_bytes = integer(row[2].clone())? as u64;
-            let wall = text(&row[3])?;
-            let captured_secs = OffsetDateTime::parse(wall, &Rfc3339)
-                .map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
-                .unwrap_or(0.0);
-            let pinned = integer(row[4].clone())? != 0;
-            let dhash = match &row[5] {
-                Cell::Blob(blob) if blob.len() == 128 => {
-                    let arr: [u8; 128] = blob.as_slice().try_into().expect("128 bytes");
-                    Some(crate::appshot::TiledDhash::from_bytes(&arr))
-                }
-                _ => None,
-            };
-            entries.push(crate::appshot::RingEntry {
-                observation_id: obs_id,
-                payload_id,
-                encoded_bytes,
-                captured_secs,
-                pinned,
-                dhash,
-            });
+        let mut entries = Vec::new();
+        let mut after_wall = String::new();
+        let mut after_seq = 0i64;
+        let mut after_obs = String::new();
+        loop {
+            let rows = self.db.query(
+                RING_ROWS_SQL,
+                &[
+                    Param::Text(&now),
+                    Param::Text(&after_wall),
+                    Param::Integer(after_seq),
+                    Param::Text(&after_obs),
+                ],
+            )?;
+            let count = rows.len();
+            entries.reserve(count);
+            for row in rows {
+                let obs_id = text(&row[0])?.to_owned();
+                let payload_id = text(&row[1])?.to_owned();
+                let encoded_bytes = integer(row[2].clone())? as u64;
+                let wall = text(&row[3])?.to_owned();
+                let seq = integer(row[4].clone())?;
+                let captured_secs = OffsetDateTime::parse(&wall, &Rfc3339)
+                    .map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
+                    .unwrap_or(0.0);
+                let pinned = integer(row[5].clone())? != 0;
+                let dhash = match &row[6] {
+                    Cell::Blob(blob) if blob.len() == 128 => {
+                        let arr: [u8; 128] = blob.as_slice().try_into().expect("128 bytes");
+                        Some(crate::appshot::TiledDhash::from_bytes(&arr))
+                    }
+                    _ => None,
+                };
+                after_wall = wall;
+                after_seq = seq;
+                after_obs.clone_from(&obs_id);
+                entries.push(crate::appshot::RingEntry {
+                    observation_id: obs_id,
+                    payload_id,
+                    encoded_bytes,
+                    captured_secs,
+                    pinned,
+                    dhash,
+                });
+            }
+            if count < QUERY_PAGE {
+                break;
+            }
         }
         let now_secs = OffsetDateTime::parse(&now, &Rfc3339)
             .map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
@@ -166,18 +220,23 @@ pub(super) fn expire_due(
     views_dir: Option<&Path>,
     now: &str,
 ) -> Result<(), String> {
-    let expired_ids: Vec<String> = if views_dir.is_some() {
-        db.query(
-            "SELECT DISTINCT observation_id FROM observation_payloads WHERE modality='image' AND expires_at_utc<=?1 \
-             UNION SELECT observation_id FROM observations WHERE expires_at_utc<=?1",
-            &[Param::Text(now)],
-        )?
-        .iter()
-        .filter_map(|row| text(&row[0]).ok().map(str::to_owned))
-        .collect()
-    } else {
-        Vec::new()
-    };
+    let mut expired_ids = Vec::new();
+    if views_dir.is_some() {
+        let mut last = String::new();
+        loop {
+            let rows = db.query(EXPIRED_IDS_SQL, &[Param::Text(now), Param::Text(&last)])?;
+            let count = rows.len();
+            expired_ids.reserve(count);
+            for row in rows {
+                let id = text(&row[0])?.to_owned();
+                last.clone_from(&id);
+                expired_ids.push(id);
+            }
+            if count < QUERY_PAGE {
+                break;
+            }
+        }
+    }
     delete_expired(db, now)?;
     if let Some(dir) = views_dir {
         unlink_views(dir, &expired_ids, false);
@@ -263,9 +322,45 @@ pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
 }
 
 pub(super) fn collect_orphans(db: &Connection) -> Result<(), String> {
-    db.execute("DELETE FROM embedding WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=embedding.payload_id)", &[])?;
-    db.execute("DELETE FROM text_search WHERE payload_id IN (SELECT p.payload_id FROM payloads p WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=p.payload_id))", &[])?;
-    db.execute("DELETE FROM payloads WHERE NOT EXISTS(SELECT 1 FROM observation_payloads r WHERE r.payload_id=payloads.payload_id)", &[])?;
+    loop {
+        let rows = db.query(ORPHAN_PAYLOADS_SQL, &[])?;
+        let count = rows.len();
+        if count == 0 {
+            break;
+        }
+        let mut all_ids = Vec::with_capacity(count);
+        let mut text_ids = Vec::new();
+        let mut by_workspace: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for row in &rows {
+            let pid = text(&row[0])?;
+            let ws = text(&row[1])?;
+            let modality = text(&row[2])?;
+            all_ids.push(pid);
+            by_workspace.entry(ws).or_default().push(pid);
+            if modality == "text" {
+                text_ids.push(pid);
+            }
+        }
+        for (ws, ids) in &by_workspace {
+            let ids_json =
+                serde_json::to_string(ids).map_err(|_| "journal_orphan_cleanup_failed")?;
+            db.execute(
+                DELETE_ORPHAN_EMBEDDINGS_SQL,
+                &[Param::Text(ws), Param::Text(&ids_json)],
+            )?;
+        }
+        if !text_ids.is_empty() {
+            let text_json =
+                serde_json::to_string(&text_ids).map_err(|_| "journal_orphan_cleanup_failed")?;
+            db.execute(DELETE_ORPHAN_FTS_SQL, &[Param::Text(&text_json)])?;
+        }
+        let all_json =
+            serde_json::to_string(&all_ids).map_err(|_| "journal_orphan_cleanup_failed")?;
+        db.execute(DELETE_ORPHAN_PAYLOADS_SQL, &[Param::Text(&all_json)])?;
+        if count < QUERY_PAGE {
+            break;
+        }
+    }
     db.execute(
         "DELETE FROM sessions WHERE brief_item_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.observation_id=sessions.brief_item_id)",
         &[],
