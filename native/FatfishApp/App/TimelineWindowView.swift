@@ -137,25 +137,23 @@ extension AppModel {
     }
 }
 
-/// The window's content: the timeline on its frosted rail, a hairline, the reading column. Pure
-/// SwiftUI, so a plate draws exactly what the window shows. The keyboard lives here: ↑ ↓ or j k
-/// choose, Home End and Page Up Page Down jump, Tab switches column, Return steps into the moment,
-/// Space opens an item large, / searches, Esc backs out one step.
+/// The window's content: the timeline on its frosted rail beside the reading column, parted by
+/// tonal surface and breathing room rather than a dividing line. Pure SwiftUI, so a plate draws
+/// exactly what the window shows. The keyboard lives here: ↑ ↓ or j k choose, Home End and Page
+/// Up Page Down jump, Tab switches column, Return steps into the moment, Space opens an item
+/// large, / searches, Esc backs out one step.
 struct TimelineContent: View {
     private enum Pane {
         case timeline, reading
     }
 
     @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let searchActive: Bool
     @State private var pane = Pane.timeline
     @FocusState private var hasKeyboard: Bool
 
     var body: some View {
-        let palette = AppPalette.of(scheme, contrast: contrast)
         Group {
             if model.showsTimelineSplit {
                 HStack(spacing: 0) {
@@ -165,9 +163,6 @@ struct TimelineContent: View {
                     }
                     .frame(width: Metric.timelineWidth)
                     .background { WindowBackdrop(surface: .sidebar).ignoresSafeArea() }
-                    .overlay(alignment: .trailing) {
-                        palette.line.color.frame(width: Metric.hairline(contrast: contrast)).ignoresSafeArea()
-                    }
                     ReadingColumn(highlightsItem: pane == .reading) {
                         pane = .reading
                         hasKeyboard = true
@@ -271,8 +266,11 @@ private struct TimelineColumn: View {
                 rows.fixedSize(horizontal: false, vertical: true).frame(minHeight: 0, maxHeight: .infinity, alignment: .top).clipped()
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView { rows }
-                        .onChange(of: model.selection) { _, selection in proxy.scrollTo(selection) }
+                    ScrollView {
+                        rows.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onChange(of: model.selection) { _, selection in proxy.scrollTo(selection) }
                 }
             }
         }
@@ -283,13 +281,13 @@ private struct TimelineColumn: View {
         if model.sections.isEmpty {
             EmptyTimeline()
         } else {
-            LazyVStack(alignment: .leading, spacing: 1) {
+            LazyVStack(alignment: .leading, spacing: 2) {
                 ForEach(model.sections) { section in
                     Text(section.title(now: model.clock.now(), calendar: model.clock.calendar))
                         .font(.dayHeader)
                         .foregroundStyle(palette.ink3.color)
                         .padding(.horizontal, Metric.rowInset)
-                        .padding(.top, section.id == model.sections.first?.id ? 8 : 18)
+                        .padding(.top, section.id == model.sections.first?.id ? 10 : 20)
                         .padding(.bottom, 6)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(section.moments) { moment in
@@ -344,7 +342,6 @@ private struct MomentRow: View {
         .padding(.horizontal, Metric.rowInset)
         .frame(height: Metric.rowHeight)
         .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
-        .overlay(alignment: .leading) { SelectionBar(visible: selected) }
         .contentShape(.rect)
         .onHover { hovered = $0 }
         .accessibilityElement(children: .combine)

@@ -62,7 +62,7 @@ private struct NoteCapsule: View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         let paused = onboard.flow.capture == .paused
-        HStack(spacing: 4) {
+        HStack(spacing: 8) {
             Group {
                 // ImageRenderer cannot draw an AppKit text field, so a plate shows its placeholder.
                 if isSnapshot {
@@ -79,15 +79,16 @@ private struct NoteCapsule: View {
             }
             .font(.orbBody)
             .frame(maxWidth: .infinity, alignment: .leading)
-            palette.ink.color.opacity(0.16).frame(width: 0.5, height: 14).padding(.horizontal, 2)
-            OrbIcon(symbol: onboard.isMicOn ? "mic.fill" : "mic", name: onboard.isMicOn ? "Stop listening" : "Talk instead", on: onboard.isMicOn) {
-                Task { await onboard.toggleMic() }
+            HStack(spacing: 2) {
+                OrbIcon(symbol: onboard.isMicOn ? "mic.fill" : "mic", name: onboard.isMicOn ? "Stop listening" : "Talk instead", on: onboard.isMicOn) {
+                    Task { await onboard.toggleMic() }
+                }
+                OrbIcon(symbol: paused ? "play" : "pause", name: paused ? "Resume" : "Pause") { onboard.togglePause() }
+                OrbIcon(symbol: "sidebar.right", name: "Notes", on: onboard.surface == .sheet) {
+                    withAnimation(reduceMotion ? Motion.reduced : Motion.unfold) { onboard.surface = onboard.surface == .sheet ? .capsule : .sheet }
+                }
+                OrbIcon(symbol: "arrow.up.right", name: "Open in fatfish", action: openApp)
             }
-            OrbIcon(symbol: paused ? "play" : "pause", name: paused ? "Resume" : "Pause") { onboard.togglePause() }
-            OrbIcon(symbol: "sidebar.right", name: "Notes", on: onboard.surface == .sheet) {
-                withAnimation(reduceMotion ? Motion.reduced : Motion.unfold) { onboard.surface = onboard.surface == .sheet ? .capsule : .sheet }
-            }
-            OrbIcon(symbol: "arrow.up.right", name: "Open in fatfish", action: openApp)
         }
         .padding(.leading, 14)
         .padding(.trailing, 5)
@@ -135,10 +136,9 @@ private struct NotesSheet: View {
         let phase = onboard.flow.phase
         // 0.64 keeps quiet words above 4.5:1 on light glass.
         let quiet = palette.ink.color.opacity(contrast == .increased ? 0.85 : 0.64)
-        let hairline = palette.ink.color.opacity(scheme == .dark ? 0.1 : 0.12)
         let bodyText = Text(prose(onboard.brief, quiet: quiet))
             .font(.orbBody)
-            .lineSpacing(3)
+            .lineSpacing(3.5)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.openURL, OpenURLAction { url in
@@ -156,15 +156,17 @@ private struct NotesSheet: View {
                 .font(.orbControl)
                 .foregroundStyle(quiet)
             }
-            Text("/onboard").font(.orbControl).foregroundStyle(quiet).padding(.top, 2)
-            hairline.frame(height: 0.5).padding(.vertical, 11)
+            Text("/onboard")
+                .font(.orbControl)
+                .foregroundStyle(quiet)
+                .padding(.top, 2)
+                .padding(.bottom, 12)
             if isSnapshot {
                 bodyText
             } else {
                 ScrollView { bodyText }
                     .frame(maxHeight: 240)
             }
-            hairline.frame(height: 0.5).padding(.vertical, 11)
             HStack {
                 Button {
                     onboard.togglePause()
@@ -177,6 +179,7 @@ private struct NotesSheet: View {
             .font(.orbControl.weight(.medium))
             .buttonStyle(.plain)
             .foregroundStyle(quiet)
+            .padding(.top, 14)
         }
         .foregroundStyle(palette.ink.color)
         .padding(14)

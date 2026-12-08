@@ -89,14 +89,15 @@ struct FirstRunSetupView: View {
     private var journalStep: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         return VStack(alignment: .leading, spacing: 10) {
-            GroupedCard {
+            GroupedCard(spacing: 4) {
                 SettingRow(
                     name: "Key", detail: "~/.config/fatfish/agents.key",
+                    detailFont: .quietCode, symbol: "key",
                     help: "Owner-only (0600), excluded from Time Machine"
                 ) { EmptyView() }
-                RowDivider()
                 SettingRow(
                     name: "Journal", detail: "~/.local/share/fatfish/agents/",
+                    detailFont: .quietCode, symbol: "externaldrive",
                     help: "SQLCipher. Stays on this Mac."
                 ) { EmptyView() }
             }
@@ -114,15 +115,11 @@ struct FirstRunSetupView: View {
     }
 
     private var permissionsStep: some View {
-        GroupedCard {
-            PermissionsGroup()
-        }
+        PermissionsGroup()
     }
 
     private var sourcesStep: some View {
-        let content = GroupedCard {
-            SourcesGroup()
-        }
+        let content = SourcesGroup()
         return Group {
             if isSnapshot {
                 content

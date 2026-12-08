@@ -30,8 +30,11 @@ struct SettingsSheetView: View {
                     .clipped()
             } else {
                 ScrollView {
-                    activeTabContent.padding(.bottom, 4)
+                    activeTabContent
+                        .padding(.bottom, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scrollIndicators(.automatic)
                 .padding(.top, 16)
             }
@@ -135,13 +138,13 @@ struct SettingsSheetView: View {
     @ViewBuilder private var activeTabContent: some View {
         switch model.settingsTab {
         case .sources:
-            GroupedCard { SourcesGroup() }
+            SourcesGroup()
         case .shortcuts:
-            GroupedCard { ShortcutsGroup() }
+            GroupedCard(spacing: 4) { ShortcutsGroup() }
         case .permissions:
-            GroupedCard { PermissionsGroup() }
+            PermissionsGroup()
         case .updates:
-            GroupedCard { UpdatesGroup() }
+            GroupedCard(spacing: 4) { UpdatesGroup() }
         case .data:
             GroupedCard { ForgetRow() }
         }
@@ -212,37 +215,68 @@ private extension AppModel.SettingsTab {
     }
 }
 
-/// A group of rows: one tonal step up from the ground, and no edge.
+/// A group of rows: one tonal step up from the ground, parted by space and subtle hover fills
+/// rather than horizontal hairlines.
 struct GroupedCard<Rows: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    var spacing: CGFloat = 2
     @ViewBuilder let rows: Rows
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        VStack(alignment: .leading, spacing: 0) { rows }
-            .padding(.horizontal, Metric.groupInset)
+        VStack(alignment: .leading, spacing: spacing) { rows }
+            .padding(5)
             .background(palette.surface.color, in: .rect(cornerRadius: Metric.groupRadius, style: .continuous))
     }
 }
 
-/// Every capture source row, including the nested Window pictures toggle.
+/// Every capture source row, grouped by workspace sources and coding agents with no divider lines.
 struct SourcesGroup: View {
+    private static let workspaceFeeders: [Feeder] = [.git, .note, .window, .shell]
+
     @Environment(AppModel.self) private var model
 
+    private var agentFeeders: [Feeder] {
+        Feeder.allCases.filter { !Self.workspaceFeeders.contains($0) }
+    }
+
     var body: some View {
-        ForEach(Feeder.allCases, id: \.self) { feeder in
-            if feeder != Feeder.allCases.first { RowDivider() }
-            SourceRow(source: model.source(feeder))
-            if feeder == .window {
-                RowDivider(indent: subIndent)
-                WindowPicturesRow(source: model.source(.window))
+        VStack(alignment: .leading, spacing: 0) {
+            GroupedCard(spacing: 2) {
+                ForEach(Self.workspaceFeeders, id: \.self) { feeder in
+                    if feeder == .window {
+                        VStack(alignment: .leading, spacing: 0) {
+                            SourceRow(source: model.source(feeder))
+                            WindowPicturesRow(source: model.source(.window))
+                        }
+                        .padding(.bottom, 4)
+                    } else {
+                        SourceRow(source: model.source(feeder))
+                    }
+                }
             }
-        }
-        if !model.onboardHotkeyRegistered {
-            RowDivider()
-            SettingRow(name: "Explain a task shortcut", detail: "\(model.onboardShortcut.displayLabel) is already used by another app.") {
-                EmptyView()
+            if !agentFeeders.isEmpty {
+                SectionLabel(text: "Agents", inset: 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 5)
+                GroupedCard(spacing: 2) {
+                    ForEach(agentFeeders, id: \.self) { feeder in
+                        SourceRow(source: model.source(feeder))
+                    }
+                }
+            }
+            if !model.onboardHotkeyRegistered {
+                GroupedCard {
+                    SettingRow(
+                        name: "Explain a task shortcut",
+                        detail: "\(model.onboardShortcut.displayLabel) is already used by another app.",
+                        symbol: "exclamationmark.triangle"
+                    ) {
+                        EmptyView()
+                    }
+                }
+                .padding(.top, 10)
             }
         }
     }
@@ -359,13 +393,16 @@ struct ShortcutsGroup: View {
         ShortcutRow(
             shortcut: .capture,
             name: "Capture front window",
+            subtitle: "From anywhere on your Mac",
+            symbol: "viewfinder",
             help: "Captures the front window from anywhere on your Mac",
             recorder: recorder
         )
-        RowDivider()
         ShortcutRow(
             shortcut: .onboard,
             name: "Explain a task",
+            subtitle: "Walk through a task with /onboard",
+            symbol: "text.bubble",
             help: "Opens /onboard to walk through a task",
             recorder: recorder
         )
@@ -383,6 +420,8 @@ private struct ShortcutRow: View {
     @Environment(AppModel.self) private var model
     let shortcut: GlobalHotkey.Shortcut
     let name: String
+    let subtitle: String
+    let symbol: String
     let help: String
     let recorder: ShortcutRecorderSession
 
@@ -390,7 +429,7 @@ private struct ShortcutRow: View {
         let binding = model.shortcut(for: shortcut)
         let isRecording = recorder.recording == shortcut
         let isDefault = binding == shortcut.defaultBinding
-        let detail: String? = {
+        let detail: String = {
             if isRecording {
                 return "Press a shortcut, or Left ⌥ + Right ⌥. Esc cancels."
             }
@@ -400,10 +439,10 @@ private struct ShortcutRow: View {
             if !model.isHotkeyRegistered(for: shortcut) {
                 return "\(binding.displayLabel) is already used by another app."
             }
-            return nil
+            return subtitle
         }()
 
-        SettingRow(name: name, detail: detail, help: help) {
+        SettingRow(name: name, detail: detail, symbol: symbol, help: help) {
             if !isDefault && !isRecording {
                 Button("Reset") {
                     recorder.clearFeedback()
@@ -469,24 +508,30 @@ struct PermissionsGroup: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        PermissionRow(
-            name: "Accessibility", detail: "Window text",
-            allowed: model.permissions.accessibility, permission: .accessibility)
-        RowDivider()
-        PermissionRow(
-            name: "Screen Recording", detail: "Window pictures, /onboard",
-            allowed: model.permissions.screenRecording, permission: .screenRecording)
-        RowDivider()
-        PermissionRow(
-            name: "Microphone", detail: "Dictation in /onboard",
-            allowed: model.permissions.microphone, permission: .microphone)
-        if !model.isSynthetic && PermissionProbe.isAdHocSigned && !model.permissions.allCaptureAllowed {
-            RowDivider()
-            Text("Ad-hoc builds reset macOS permissions on update. If a switch already looks on in System Settings, use ··· → Reset.")
-                .font(.quiet)
+        VStack(alignment: .leading, spacing: 10) {
+            GroupedCard(spacing: 4) {
+                PermissionRow(
+                    name: "Accessibility", detail: "Window text", symbol: "accessibility",
+                    allowed: model.permissions.accessibility, permission: .accessibility)
+                PermissionRow(
+                    name: "Screen Recording", detail: "Window pictures, /onboard", symbol: "display",
+                    allowed: model.permissions.screenRecording, permission: .screenRecording)
+                PermissionRow(
+                    name: "Microphone", detail: "Dictation in /onboard", symbol: "mic",
+                    allowed: model.permissions.microphone, permission: .microphone)
+            }
+            if !model.isSynthetic && PermissionProbe.isAdHocSigned && !model.permissions.allCaptureAllowed {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                    Text("Ad-hoc builds reset macOS permissions on update. If a switch already looks on in System Settings, use ··· → Reset.")
+                        .font(.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
         }
     }
 }
@@ -516,50 +561,71 @@ extension View {
 }
 
 
-/// The hairline between two rows of a group, from where the words start.
-struct RowDivider: View {
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    var indent: CGFloat = 0
+/// How far a setting that belongs to the one above it is set in: aligned with the parent's label.
+let subIndent: CGFloat = Metric.settingIconWidth + 10
 
-    var body: some View {
-        AppPalette.of(scheme, contrast: contrast).line.color
-            .frame(height: Metric.hairline(contrast: contrast))
-            .padding(.leading, indent)
-    }
-}
-
-/// How far a setting that belongs to the one above it is set in.
-let subIndent: CGFloat = 18
-
-/// A row of settings: its name, a short line only when the person must see it, and its control at
-/// the trailing edge, which never truncates. Anything more is the row's tooltip.
+/// A row of settings: a quiet leading icon, its name, a smaller muted detail line only when
+/// helpful, and its control at the trailing edge, which never truncates.
 struct SettingRow<Control: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
     let name: String
     var detail: String? = nil
+    var detailFont: Font = .quiet
+    var symbol: String? = nil
     var help: String? = nil
     var indent: CGFloat = 0
+    var compact = false
     @ViewBuilder let control: () -> Control
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        let row = HStack(spacing: 12) {
+        let row = HStack(spacing: 10) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(compact ? .compactControl : .rowIcon)
+                    .foregroundStyle(hovered ? palette.icon.color : palette.ink3.color)
+                    .frame(width: Metric.settingIconWidth, alignment: .center)
+                    .accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.controlStrong).foregroundStyle(palette.ink.color).lineLimit(1)
+                Text(name)
+                    .font(compact ? .compactControl : .controlStrong)
+                    .foregroundStyle(compact ? palette.ink2.color : palette.ink.color)
+                    .lineLimit(1)
                 if let detail {
-                    Text(detail).font(.quiet).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
+                    Text(detail)
+                        .font(detailFont)
+                        .foregroundStyle(palette.ink3.color)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 12)
             HStack(spacing: 8) { control() }.fixedSize()
         }
-        .padding(.leading, indent)
-        .padding(.vertical, detail == nil ? 4 : 7)
-        .frame(minHeight: detail == nil ? Metric.settingRowHeight : 44)
+        .padding(.leading, 9 + indent)
+        .padding(.trailing, 9)
+        .padding(.vertical, compact ? 3 : (detail == nil ? 4 : 7))
+        .frame(minHeight: compact ? 28 : (detail == nil ? Metric.settingRowHeight : 46))
+        .background(hovered ? palette.hoverFill : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .contentShape(.rect)
+        .onHover { hovered = $0 }
         if let help { row.help(help) } else { row }
+    }
+}
+
+private extension Feeder {
+    var symbol: String {
+        switch self {
+        case .git: "arrow.triangle.branch"
+        case .note: "note.text"
+        case .window: "macwindow"
+        case .shell: "terminal"
+        case .transcript: "sparkles"
+        case .codex: "chevron.left.forwardslash.chevron.right"
+        case .cursor: "cursorarrow.rays"
+        }
     }
 }
 
@@ -578,7 +644,7 @@ struct SourceRow: View {
             ? "The text of the front window, when you press \(model.captureShortcut.displayLabel)"
             : source.feeder.summary
         let showGitHookPrompt = source.feeder == .git && source.isOn && !model.isGlobalGitHookInstalled
-        SettingRow(name: source.feeder.label, detail: hotkeyWarning, help: help) {
+        SettingRow(name: source.feeder.label, detail: hotkeyWarning, symbol: source.feeder.symbol, help: help) {
             if showGitHookPrompt {
                 Text("Hook off").font(.quiet).foregroundStyle(palette.ink3.color)
                 Button(model.isInstallingGitHook ? "Installing…" : "Install hook") {
@@ -612,7 +678,10 @@ struct WindowPicturesRow: View {
     let source: SourceStatus
 
     var body: some View {
-        SettingRow(name: "Pictures", help: "Keep a picture beside a window's text", indent: subIndent) {
+        SettingRow(
+            name: "Pictures", symbol: "photo",
+            help: "Keep a picture beside a window's text", indent: subIndent, compact: true
+        ) {
             Toggle("Window pictures", isOn: Binding(get: { source.imagesEnabled }, set: { on in Task { await model.setWindowImages(on) } }))
                 .toggleStyle(SwitchToggleStyle())
         }
@@ -627,12 +696,13 @@ struct PermissionRow: View {
     @Environment(\.colorSchemeContrast) private var contrast
     let name: String
     let detail: String
+    let symbol: String
     let allowed: Bool
     let permission: PermissionProbe.Permission
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        SettingRow(name: name, detail: detail) {
+        SettingRow(name: name, detail: detail, symbol: symbol) {
             if allowed {
                 HStack(spacing: 6) {
                     StatusDot(color: palette.live)
@@ -751,13 +821,22 @@ struct UpdatesGroup: View {
 
     var body: some View {
         @Bindable var model = model
-        SettingRow(name: title, detail: detail) {
+        SettingRow(name: title, detail: detail, symbol: statusSymbol) {
             updateControl
         }
-        RowDivider()
-        SettingRow(name: "Check daily", help: "Checks GitHub Releases at launch and once a day") {
+        SettingRow(
+            name: "Check daily", detail: "Checks GitHub Releases at launch and once a day",
+            symbol: "clock"
+        ) {
             Toggle("Check daily", isOn: $model.automaticUpdateChecksEnabled)
                 .toggleStyle(SwitchToggleStyle())
+        }
+    }
+
+    private var statusSymbol: String {
+        switch model.updateState {
+        case .upToDate: "checkmark.circle"
+        default: "arrow.down.circle"
         }
     }
 
@@ -771,7 +850,7 @@ struct UpdatesGroup: View {
     private var detail: String? {
         switch model.updateState {
         case .idle:
-            nil
+            "Installed version"
         case .checking:
             "Checking…"
         case .upToDate(let checkedAt):
@@ -814,11 +893,11 @@ private struct ForgetRow: View {
     var body: some View {
         switch model.forget {
         case .idle:
-            SettingRow(name: "Forget everything", detail: "Everything on this Mac. Preview first.") {
+            SettingRow(name: "Forget everything", detail: "Everything on this Mac. Preview first.", symbol: "trash") {
                 Button("Preview") { Task { await model.previewForget() } }.buttonStyle(PillButtonStyle())
             }
         case .previewed(let preview):
-            SettingRow(name: Self.scopeSummary(preview) + " would be deleted", detail: span(preview)?.trimmingCharacters(in: .whitespaces)) {
+            SettingRow(name: Self.scopeSummary(preview) + " would be deleted", detail: span(preview)?.trimmingCharacters(in: .whitespaces), symbol: "trash") {
                 Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
                 Button("Forget…") { model.confirmForget() }
                     .id("forget-preview")
@@ -826,7 +905,7 @@ private struct ForgetRow: View {
                     .disabled(!preview.hasAnythingToForget)
             }
         case .confirming(let preview):
-            SettingRow(name: "Forget " + Self.scopeSummary(preview) + " for good?", detail: (span(preview) ?? "") + "Can't be undone.") {
+            SettingRow(name: "Forget " + Self.scopeSummary(preview) + " for good?", detail: (span(preview) ?? "") + "Can't be undone.", symbol: "trash") {
                 Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
                 Button("Forget for good") { Task { await model.forgetEverything() } }
                     .id("forget-confirm")
@@ -835,7 +914,7 @@ private struct ForgetRow: View {
                     .help(model.forgetConfirmArmed ? "Deletes everything fatfish stored" : "Available in a moment")
             }
         case .done(let result):
-            SettingRow(name: Self.doneSummary(result) + " forgotten", detail: "Earlier backups still hold them, encrypted.") {
+            SettingRow(name: Self.doneSummary(result) + " forgotten", detail: "Earlier backups still hold them, encrypted.", symbol: "checkmark.circle") {
                 Button("Done", action: model.cancelForget).buttonStyle(PillButtonStyle())
             }
         }

@@ -56,6 +56,12 @@ extension Font {
     static let emptySymbol = Font.system(size: 28, weight: .light)
     /// Provenance, captions and anything else that should stay quiet.
     static let quiet = Font.system(size: 11)
+    /// Paths and technical captions in setup and metadata.
+    static let quietCode = Font.system(size: 11, design: .monospaced)
+    /// Quiet leading icons on settings, setup and list rows.
+    static let rowIcon = Font.system(size: 13, weight: .medium)
+    /// Quiet micro-icons beside timestamps and provenance.
+    static let metaIcon = Font.system(size: 10, weight: .medium)
     /// Compact icon glyphs inside chips and badges.
     static let badge = Font.system(size: 9, weight: .semibold)
     /// The desktop orb's surfaces, set tighter: a 13 pt title, 12 pt prose and input, 11 pt controls.
@@ -75,8 +81,7 @@ enum Metric {
     static let rowRadius: CGFloat = 8
     static let rowInset: CGFloat = 10
     static let gutter: CGFloat = 10
-    static let readingInset: CGFloat = 40
-    static let readingWidth: CGFloat = 640
+    static let readingInset: CGFloat = 44
     /// 13 pt body text on a ~1.5 line height.
     static let bodyLineSpacing: CGFloat = 4.5
     /// A window's picture in the reading column.
@@ -102,11 +107,13 @@ enum Metric {
     static let dot: CGFloat = 7
     /// An icon-only button's square hit target.
     static let iconButton: CGFloat = 28
-    /// A single-line setting row: all eight sources fit the sheet without scrolling.
-    static let settingRowHeight: CGFloat = 36
+    /// A single-line setting row: all sources fit comfortably without scrolling.
+    static let settingRowHeight: CGFloat = 34
+    /// Leading icon column width inside a setting row so labels align cleanly.
+    static let settingIconWidth: CGFloat = 18
     static let setupWidth: CGFloat = 520
     /// How far a group's rows and its section label sit in from the group's edge.
-    static let groupInset: CGFloat = 12
+    static let groupInset: CGFloat = 10
 
     static let hudHeight: CGFloat = 36
     /// A button inside the capsule, inset evenly from its edge.

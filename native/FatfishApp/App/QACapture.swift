@@ -40,6 +40,22 @@ enum QACapture {
             return 1
         }
 
+        // Verify the reading-pane NSScrollView expands to the full right edge on wide windows so the
+        // scrollbar never floats mid-window and scrollwheel events work across the entire pane.
+        let wideSize = NSSize(width: 1440, height: 900)
+        window.setContentSize(wideSize)
+        window.layoutIfNeeded()
+        if let root = window.contentView {
+            let maxScrollWidth = scrollViews(in: root).map(\.frame.width).max() ?? 0
+            let expectedReadingWidth = wideSize.width - Metric.timelineWidth
+            guard maxScrollWidth >= expectedReadingWidth - 4 else {
+                print("QA FAIL: reading NSScrollView width \(maxScrollWidth) < expected full pane width \(expectedReadingWidth) at \(wideSize)")
+                return 1
+            }
+        }
+        window.setContentSize(Metric.window)
+        window.layoutIfNeeded()
+
         // Verify tab routing invariants.
         model.openSettings(.updates)
         guard model.sheet == .settings, model.settingsTab == .updates else {
@@ -118,6 +134,17 @@ enum QACapture {
             print("QA PASS: all \(cases.count) layout checks and assertions succeeded")
         }
         return status
+    }
+
+    private static func scrollViews(in view: NSView) -> [NSScrollView] {
+        var found: [NSScrollView] = []
+        if let scroll = view as? NSScrollView {
+            found.append(scroll)
+        }
+        for subview in view.subviews {
+            found.append(contentsOf: scrollViews(in: subview))
+        }
+        return found
     }
 }
 

@@ -5,20 +5,14 @@ import SwiftUI
 /// shared and one question at a time; on the right, the brief as it grows, and the keyframes
 /// behind it. Return shares the front window, Esc skips a question, ⌘↩ commits.
 struct OnboardView: View {
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
     /// A plate opens one sentence to show what a click gives.
     var selection: BriefSentence.ID?
 
     var body: some View {
-        let palette = AppPalette.of(scheme, contrast: contrast)
         HStack(spacing: 0) {
             ConversationColumn()
                 .frame(width: Metric.timelineWidth)
                 .background { WindowBackdrop(surface: .sidebar).ignoresSafeArea() }
-                .overlay(alignment: .trailing) {
-                    palette.line.color.frame(width: Metric.hairline(contrast: contrast)).ignoresSafeArea()
-                }
             BriefColumn(selection: selection)
                 .background { WindowBackdrop(surface: .canvas).ignoresSafeArea() }
         }
@@ -43,19 +37,18 @@ private struct ConversationColumn: View {
                 .padding(.bottom, 20)
             if !onboard.recentWork.isEmpty {
                 SidebarGroup(title: "Recent") {
-                    ForEach(Array(onboard.recentWork.enumerated()), id: \.element.id) { index, moment in
-                        if index > 0 { palette.line.color.frame(height: Metric.hairline) }
+                    ForEach(onboard.recentWork) { moment in
                         HStack(spacing: 10) {
                             IconStack(items: moment.leadItems, ring: palette.surface.color)
                                 .frame(width: IconStack.width(Metric.icon), alignment: .leading)
                             Text(moment.title).font(.control).foregroundStyle(palette.ink.color).lineLimit(1)
                             Spacer(minLength: 0)
                         }
-                        .frame(height: 34)
+                        .frame(height: 32)
                         .accessibilityElement(children: .combine)
                     }
                 }
-                .padding(.bottom, 18)
+                .padding(.bottom, 20)
             }
             if !onboard.isEnded {
                 SidebarGroup(title: "Sharing", note: shareNote(onboard.flow.capture)) { ShareRow() }
@@ -73,8 +66,8 @@ private struct ConversationColumn: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
             } else {
                 PromptCard()
-                palette.line.color.frame(height: Metric.hairline).padding(.vertical, 14)
                 Footer()
+                    .padding(.top, 20)
             }
         }
         .padding(.horizontal, Metric.gutter + Metric.rowInset)
@@ -92,8 +85,8 @@ private struct ConversationColumn: View {
     }
 }
 
-/// A titled group of rows set straight on the sidebar: a section label, rows parted by hairlines,
-/// and no card around them.
+/// A titled group of rows set straight on the sidebar: a quiet section label, rows parted by
+/// space rather than hairlines, and no card around them.
 private struct SidebarGroup<Rows: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -103,11 +96,11 @@ private struct SidebarGroup<Rows: View>: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             SectionLabel(text: title, inset: 0)
-            VStack(alignment: .leading, spacing: 0) { rows }
+            VStack(alignment: .leading, spacing: 2) { rows }
             if let note {
-                Text(note).font(.quiet).foregroundStyle(palette.ink3.color).padding(.top, 1)
+                Text(note).font(.quiet).foregroundStyle(palette.ink3.color).padding(.top, 2)
             }
         }
     }
@@ -135,7 +128,6 @@ private struct ShareRow: View {
                         .help("Share (↩)")
                         .accessibilityLabel("Share \(target.name)")
                 }
-                palette.line.color.frame(height: Metric.hairline)
             }
             line(.symbol("square.on.square"), "Other apps") {
                 EmptyView()
@@ -263,7 +255,13 @@ private struct Footer: View {
         let onboard = model.onboard
         VStack(alignment: .leading, spacing: 10) {
             if onboard.brief.hasGuesses {
-                Text("Unconfirmed guesses are left out.").font(.quiet).foregroundStyle(palette.ink3.color)
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                    Text("Unconfirmed guesses are left out.").font(.quiet)
+                }
+                .foregroundStyle(palette.ink3.color)
             }
             HStack(spacing: 8) {
                 IconButton(title: "Discard draft", symbol: "trash") { Task { await model.discardOnboard() } }
@@ -363,7 +361,14 @@ private struct BriefColumn: View {
 
     var body: some View {
         Group {
-            if isSnapshot { page.fixedSize(horizontal: false, vertical: true) } else { ScrollView { page } }
+            if isSnapshot {
+                page.fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    page.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
@@ -377,11 +382,16 @@ private struct BriefColumn: View {
                 .font(.readingTitle)
                 .foregroundStyle(palette.ink.color)
                 .accessibilityAddTraits(.isHeader)
-            Text("Draft · kept only when you commit")
-                .font(.rowTime)
-                .foregroundStyle(palette.ink3.color)
-                .padding(.top, 5)
-                .padding(.bottom, 8)
+            HStack(spacing: 5) {
+                Image(systemName: "doc.text")
+                    .font(.metaIcon)
+                    .accessibilityHidden(true)
+                Text("Draft · kept only when you commit")
+                    .font(.rowTime)
+            }
+            .foregroundStyle(palette.ink3.color)
+            .padding(.top, 5)
+            .padding(.bottom, 10)
             ForEach(TaskBrief.Section.allCases, id: \.self) { section in
                 BriefSection(section: section, sentences: brief.sentences(in: section), selection: $selection)
             }
@@ -393,7 +403,7 @@ private struct BriefColumn: View {
         .padding(.horizontal, Metric.readingInset)
         .padding(.top, 26)
         .padding(.bottom, Metric.readingInset)
-        .frame(maxWidth: Metric.readingWidth + 2 * Metric.readingInset, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -410,7 +420,7 @@ private struct BriefSection: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(section.rawValue)
                 .font(.dayHeader)
                 .foregroundStyle(palette.ink3.color)
@@ -432,7 +442,7 @@ private struct BriefSection: View {
                 }
             }
         }
-        .padding(.top, 18)
+        .padding(.top, 20)
     }
 
     private func prose(_ palette: AppPalette) -> AttributedString {
@@ -500,7 +510,14 @@ private struct SentenceActions: View {
                     }
                 }
                 Spacer(minLength: 8)
-                Text(provenance(onboard.brief)).font(.quiet).foregroundStyle(palette.ink3.color).lineLimit(1).padding(.trailing, 7)
+                HStack(spacing: 4) {
+                    Image(systemName: onboard.brief.frame(sentence.evidence) != nil ? "macwindow" : "quote.bubble")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                    Text(provenance(onboard.brief)).font(.quiet).lineLimit(1)
+                }
+                .foregroundStyle(palette.ink3.color)
+                .padding(.trailing, 7)
             }
         }
         .padding(5)

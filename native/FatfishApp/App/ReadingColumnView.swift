@@ -20,7 +20,12 @@ struct ReadingColumn: View {
                 if isSnapshot {
                     page(moment).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    ScrollView { page(moment) }.id(moment.id)
+                    ScrollView {
+                        page(moment)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .id(moment.id)
                 }
             }
         }
@@ -39,36 +44,37 @@ struct ReadingColumn: View {
                         .foregroundStyle(palette.ink.color)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
-                    Text("\(model.clock.day(moment.startedAt)) \(model.clock.time(moment.startedAt))")
-                        .font(.rowTime)
-                        .foregroundStyle(palette.ink3.color)
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
+                        Text("\(model.clock.day(moment.startedAt)) · \(model.clock.time(moment.startedAt))")
+                            .font(.rowTime)
+                    }
+                    .foregroundStyle(palette.ink3.color)
                 }
             }
             .padding(.horizontal, Metric.rowInset)
-            .padding(.bottom, 14)
+            .padding(.bottom, 16)
             if isSnapshot {
-                itemList(moment, palette: palette)
+                VStack(alignment: .leading, spacing: 6) {
+                    itemList(moment)
+                }
             } else {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    itemList(moment, palette: palette)
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    itemList(moment)
                 }
             }
         }
         .padding(.horizontal, Metric.readingInset - Metric.rowInset)
-        .padding(.top, 26)
+        .padding(.top, 22)
         .padding(.bottom, Metric.readingInset)
-        .frame(maxWidth: Metric.readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
-    private func itemList(_ moment: Moment, palette: AppPalette) -> some View {
+    private func itemList(_ moment: Moment) -> some View {
         ForEach(moment.items) { item in
-            if item.id != moment.items.first?.id {
-                palette.line.color
-                    .frame(height: Metric.hairline)
-                    .padding(.leading, Metric.rowInset + Metric.entryIndent)
-                    .padding(.trailing, Metric.rowInset)
-            }
             ItemEntry(item: item, highlighted: highlightsItem && item.id == model.itemSelection)
                 .onTapGesture {
                     model.itemSelection = item.id
@@ -85,10 +91,12 @@ private struct ItemEntry: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: MomentItem
     let highlighted: Bool
+    @State private var rowHovered = false
     @State private var pictureHovered = false
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
+        let fill = highlighted ? palette.selection.color : rowHovered ? palette.hoverFill : .clear
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: Metric.entryIndent - Metric.icon) {
                 ItemIcon(item: item).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3.5 }
@@ -97,7 +105,7 @@ private struct ItemEntry: View {
                 Text(model.clock.time(item.capturedAt)).font(.rowTime).foregroundStyle(palette.ink3.color)
             }
             // What the item holds sits under its title, clear of the icon column.
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 if item.hasImage && !model.media.missingPictures.contains(item.id) {
                     AppshotFrame(item: item, picture: model.pictures[item.id])
                         .frame(maxWidth: Metric.pictureWidth, alignment: .leading)
@@ -132,18 +140,23 @@ private struct ItemEntry: View {
                         .modifier(SelectableText())
                 }
                 if let provenance = item.provenance {
-                    Text(provenance).font(.quiet).foregroundStyle(palette.ink3.color)
+                    HStack(spacing: 4) {
+                        Image(systemName: item.kind == .appshot ? "macwindow" : "folder")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
+                        Text(provenance).font(.quiet)
+                    }
+                    .foregroundStyle(palette.ink3.color)
                 }
             }
             .padding(.leading, Metric.entryIndent)
         }
         .padding(.horizontal, Metric.rowInset)
-        .padding(.vertical, 14)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(highlighted ? palette.selection.color : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
-        // Level with the title, however tall the entry runs.
-        .overlay(alignment: .topLeading) { SelectionBar(visible: highlighted).padding(.top, 15) }
+        .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .contentShape(.rect)
+        .onHover { rowHovered = $0 }
         .accessibilityAction(named: "Open large") { model.inspect(item) }
     }
 }
@@ -207,7 +220,7 @@ struct InspectOverlay: View {
             Color.black.opacity(0.45)
                 .onTapGesture { model.inspect(nil) }
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 8) {
                     ItemIcon(item: item)
                     Text(item.title)
@@ -249,7 +262,15 @@ struct InspectOverlay: View {
                             .textSelection(.enabled)
                     }
                 }
-                if let provenance = item.provenance { Text(provenance).font(.quiet).foregroundStyle(palette.ink3.color) }
+                if let provenance = item.provenance {
+                    HStack(spacing: 4) {
+                        Image(systemName: item.kind == .appshot ? "macwindow" : "folder")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
+                        Text(provenance).font(.quiet)
+                    }
+                    .foregroundStyle(palette.ink3.color)
+                }
             }
             .padding(24)
             .frame(maxWidth: 760, maxHeight: 560)
