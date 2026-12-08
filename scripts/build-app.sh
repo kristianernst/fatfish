@@ -19,6 +19,8 @@ xcodebuild -project native/FatfishApp/FatfishApp.xcodeproj -scheme FatfishApp -c
 rm -rf "$app"
 mkdir -p "$(dirname "$app")"
 ditto "$build/fatfish.app" "$app"
+# Strip local symbols before signing; the dSYM stays in target/native/FatfishApp/ for crash logs.
+strip -x "$app/Contents/MacOS/fatfish"
 # The microphone, for /onboard. Signing again drops entitlements unless they are named.
 entitlements=native/FatfishApp/fatfish.entitlements
 identity=${FATFISH_CODESIGN_IDENTITY:-}
