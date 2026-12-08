@@ -267,79 +267,143 @@ fn submitted(
     date: &str,
     paired: bool,
 ) -> JournalSubmission {
-    let mut metadata: Value = serde_json::from_str(if paired {
-        include_str!("../../tests/fixtures/journal/observation-paired.json")
-    } else {
-        include_str!("../../tests/fixtures/journal/observation-text.json")
-    })
-    .unwrap();
-    metadata.as_object_mut().unwrap().remove("observation_id");
-    metadata.as_object_mut().unwrap().remove("device_sequence");
-    metadata["authorization"]
-        .as_object_mut()
-        .unwrap()
-        .remove("class");
     let id = SubmissionId::parse(&random_id().unwrap()).unwrap();
     let workspace = WorkspaceId::parse(workspace).unwrap();
-    metadata["workspace_id"] = json!(workspace.as_str());
-    metadata["adapter"]["submission_id"] = json!(id.as_str());
-    metadata["authorization"]["policy_epoch"] = json!("0");
-    metadata["authorization"]["source_epoch"] = json!("0");
-    metadata["authorization"]["session_epoch"] = json!("0");
-    metadata["time"]["wall_start"] = json!(date);
-    metadata["time"]["wall_end"] = json!(date);
-    let clocks = metadata["time"].clone();
-    for rep in metadata["representations"].as_array_mut().unwrap() {
-        rep.as_object_mut().unwrap().remove("representation_id");
-        rep.as_object_mut().unwrap().remove("payload_id");
-        rep["time"] = clocks.clone();
-        if rep["kind"] == "text" {
-            rep["approved_text_utf8_bytes"] = json!(marker.len());
-        }
-    }
-    let bytes=serde_json::to_vec(&json!({"schema_version":1,"encoding":"UTF-8","stage":"approved_projection","offset_unit":"utf8_bytes","blocks":[{"block_id":"fixture","order":0,"role":"code","text":marker,"visibility":"window_text"}]})).unwrap();
-    let mut payloads = vec![
-        journal.prepare_payload(
-            &workspace,
-            Modality::Text,
-            "approved-text-json",
-            metadata["representations"][0]["projection_version"]
-                .as_str()
-                .unwrap(),
-            bytes,
-        ),
-    ];
+    let (source_id, feeder, mono_end) = if paired {
+        (
+            "00000000-0000-4000-8000-000000000005",
+            "window",
+            1080000000u64,
+        )
+    } else {
+        (
+            "00000000-0000-4000-8000-000000000004",
+            "note",
+            1080000000u64,
+        )
+    };
+    let time = json!({
+        "wall_start": date,
+        "wall_end": date,
+        "monotonic_start_ns": "1000000000",
+        "monotonic_end_ns": mono_end.to_string(),
+        "clock_domain_id": SYNTHETIC_BOOT,
+    });
+    let mut representations = vec![json!({
+        "time": time,
+        "projection_version": TEXT_PROJECTION,
+        "quality": {
+            "status": "complete_for_extent",
+            "reasons": [],
+            "redacted_regions": 0,
+            "limits_reached": [],
+        },
+        "kind": "text",
+        "extent": "explicit_document",
+        "approved_text_utf8_bytes": marker.len(),
+        "editable_state": "unknown",
+    })];
+    let png_bytes = include_bytes!("../../tests/fixtures/journal/image-payload.png");
     if paired {
-        payloads.push(
-            journal.prepare_payload(
-                &workspace,
-                Modality::Image,
-                "image/png",
-                metadata["representations"][1]["projection_version"]
-                    .as_str()
-                    .unwrap(),
-                include_bytes!("../../tests/fixtures/journal/image-payload.png").to_vec(),
-            ),
-        );
+        representations.push(json!({
+            "time": time,
+            "projection_version": "window-png/1",
+            "quality": {
+                "status": "redacted",
+                "reasons": ["ax_secure_text_field"],
+                "redacted_regions": 1,
+                "limits_reached": [],
+            },
+            "kind": "image",
+            "extent": "window_surface",
+            "mime_type": "image/png",
+            "capture_mode": "automatic_native",
+            "review": null,
+            "original_width": 1280,
+            "original_height": 800,
+            "stored_width": 1000,
+            "stored_height": 600,
+            "encoded_bytes": png_bytes.len(),
+            "color_space": "sRGB",
+            "crop_in_source_pixels": {
+                "x": 140,
+                "y": 100,
+                "width": 1000,
+                "height": 600,
+            },
+            "opaque_masks_in_stored_pixels": [
+                {"x": 750, "y": 0, "width": 250, "height": 80}
+            ],
+            "source_scale": {
+                "reference_space": "window_points",
+                "pixels_per_unit_x": 2.0,
+                "pixels_per_unit_y": 2.0,
+            },
+        }));
+    }
+    let metadata = json!({
+        "schema_version": 1,
+        "device_id": SYNTHETIC_DEVICE,
+        "boot_id": SYNTHETIC_BOOT,
+        "workspace_id": workspace.as_str(),
+        "adapter": {
+            "name": "synthetic-runtime",
+            "version": "0.1.0-spec",
+            "submission_id": id.as_str(),
+        },
+        "source": {
+            "source_id": source_id,
+            "kind": "agent",
+            "identity_method": "agent_feeder",
+            "agent": {"feeder": feeder},
+            "approved_label": null,
+            "approved_locator": null,
+        },
+        "authorization": {
+            "policy_version": 1,
+            "policy_epoch": "0",
+            "session_epoch": "0",
+            "source_epoch": "0",
+            "grant_ids": [format!("agents-{feeder}-text")],
+        },
+        "time": time,
+        "trigger": "manual",
+        "actor": "unknown",
+        "capture_group_id": if paired { json!("00000000-0000-4000-8000-000000000034") } else { Value::Null },
+        "temporal_relation": if paired { "time_adjacent" } else { "single_modality" },
+        "representations": representations,
+        "modality_status": {
+            "text": "available",
+            "image": if paired { "available" } else { "not_enabled" },
+        },
+    });
+    let bytes=serde_json::to_vec(&json!({"schema_version":1,"encoding":"UTF-8","stage":"approved_projection","offset_unit":"utf8_bytes","blocks":[{"block_id":"fixture","order":0,"role":"code","text":marker,"visibility":"window_text"}]})).unwrap();
+    let mut payloads = vec![journal.prepare_payload(
+        &workspace,
+        Modality::Text,
+        "approved-text-json",
+        TEXT_PROJECTION,
+        bytes,
+    )];
+    if paired {
+        payloads.push(journal.prepare_payload(
+            &workspace,
+            Modality::Image,
+            "image/png",
+            "window-png/1",
+            png_bytes.to_vec(),
+        ));
     }
     JournalSubmission {
         id,
         workspace,
-        source: SourceId::parse(metadata["source"]["source_id"].as_str().unwrap()).unwrap(),
-        device: DeviceId::parse(metadata["device_id"].as_str().unwrap()).unwrap(),
-        boot: BootId::parse(metadata["boot_id"].as_str().unwrap()).unwrap(),
+        source: SourceId::parse(source_id).unwrap(),
+        device: DeviceId::parse(SYNTHETIC_DEVICE).unwrap(),
+        boot: BootId::parse(SYNTHETIC_BOOT).unwrap(),
         wall_start_utc: date.into(),
         wall_end_utc: date.into(),
-        monotonic_start_ns: metadata["time"]["monotonic_start_ns"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap(),
-        monotonic_end_ns: metadata["time"]["monotonic_end_ns"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap(),
+        monotonic_start_ns: 1_000_000_000,
+        monotonic_end_ns: mono_end,
         retention: RetentionClass::Text,
         metadata,
         payloads,

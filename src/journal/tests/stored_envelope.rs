@@ -284,3 +284,34 @@ fn format_6_supports_webp_dhash_and_sessions_cascade() {
         "ON DELETE CASCADE on session_frames"
     );
 }
+
+#[test]
+fn legacy_non_agent_rows_remain_readable_in_existing_journals() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    for (name, kind) in [("text", "browser"), ("paired", "native")] {
+        let mut envelope = example(name);
+        envelope["workspace_id"] = json!("personal");
+        let obs_id = envelope["observation_id"].as_str().unwrap().to_owned();
+        let src = envelope["source"].clone();
+        let src_id = SourceId::parse(src["source_id"].as_str().unwrap()).unwrap();
+        j.register_source(&workspace(), &src_id, &src).unwrap();
+        let row = columns(&envelope);
+        let mut stored = envelope.clone();
+        compact::compact(&mut stored, &view(&row));
+        compact::insert(
+            &j.db,
+            "observations",
+            &view(&row),
+            &stored.to_string(),
+            EXPIRY,
+        )
+        .unwrap();
+
+        let rec = j.item(&workspace(), &obs_id).unwrap().unwrap();
+        assert_eq!(rec.envelope["source"]["kind"], kind);
+        assert_eq!(rec.envelope, envelope);
+    }
+    let recent = j.recent(&workspace(), &Filter::default(), 10).unwrap();
+    assert_eq!(recent.len(), 2);
+}
