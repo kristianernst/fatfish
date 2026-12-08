@@ -1,7 +1,5 @@
-//! Local display check, image redaction/encoding helpers, and the exits `fatfish capture-window` reads.
+//! Local display check and the exits `fatfish capture-window` reads.
 //! The walk itself is Linux-only. The `fatfish` binary does not link this crate.
-
-pub mod image;
 
 /// X11 found no focused window.
 pub const NO_FOCUSED_WINDOW: &str = "No focused window.";

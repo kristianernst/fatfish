@@ -1,38 +1,27 @@
 use fatfish::appshot::{
-    AppshotInput, ExcludeReason as CoreExcludeReason, ImageInput, MAX_OPAQUE_MASKS, MAX_PNG_BYTES,
-    MAX_STORED_LONG_EDGE, REDACT_PADDING_PX, REDACT_RGBA, TiledDhash,
-    check_window_exclusion_with_app, prepare_appshot, webp::synthetic_webp_vp8l,
+    AppshotInput, ExcludeReason, ImageInput, MAX_OPAQUE_MASKS, MAX_PNG_BYTES, MAX_STORED_LONG_EDGE,
+    REDACT_PADDING_PX, REDACT_RGBA, TiledDhash, check_window_exclusion_with_app, prepare_appshot,
+    webp::synthetic_webp_vp8l,
 };
 use fatfish::engine::looks_secret as core_looks_secret;
-use fatfish_walker::image::{
-    ExcludeReason as WalkerExcludeReason, MAX_MASKS as WALKER_MAX_MASKS,
-    MAX_PNG_BYTES as WALKER_MAX_PNG_BYTES, MAX_STORED_LONG_EDGE as WALKER_MAX_STORED_LONG_EDGE,
-    REDACT_PADDING_PX as WALKER_REDACT_PADDING_PX, REDACT_RGBA as WALKER_REDACT_RGBA,
-    check_window_exclusion as walker_check_window_exclusion, looks_secret as walker_looks_secret,
-    tiled_dhash_4x4 as walker_tiled_dhash_4x4,
-};
 use zeroize::Zeroizing;
 
 #[test]
-fn capture_policy_constants_match_between_core_and_walker() {
-    assert_eq!(REDACT_RGBA, WALKER_REDACT_RGBA);
-    assert_eq!(REDACT_PADDING_PX as i32, WALKER_REDACT_PADDING_PX);
-    assert_eq!(MAX_OPAQUE_MASKS, WALKER_MAX_MASKS);
-    assert_eq!(MAX_STORED_LONG_EDGE, WALKER_MAX_STORED_LONG_EDGE);
-    assert_eq!(MAX_PNG_BYTES, WALKER_MAX_PNG_BYTES);
+fn capture_policy_constants_and_reason_codes() {
+    assert_eq!(REDACT_RGBA, [8, 8, 8, 255]);
+    assert_eq!(REDACT_PADDING_PX, 4);
+    assert_eq!(MAX_OPAQUE_MASKS, 128);
+    assert_eq!(MAX_STORED_LONG_EDGE, 1568);
+    assert_eq!(MAX_PNG_BYTES, 4 * 1024 * 1024);
+    assert_eq!(ExcludeReason::ExcludedApp.code(), "appshot_excluded_app");
     assert_eq!(
-        CoreExcludeReason::ExcludedApp.code(),
-        "appshot_excluded_app"
-    );
-    assert_eq!(
-        CoreExcludeReason::PrivateWindow.code(),
+        ExcludeReason::PrivateWindow.code(),
         "appshot_private_window"
     );
 }
 
 #[test]
-fn core_window_exclusion_is_superset_of_walker_table() {
-    // Every ExcludedApp case from walker/src/image/policy.rs plus additional core-superset checks.
+fn core_window_exclusion_covers_password_managers_auth_prompts_and_private_windows() {
     let excluded_app_cases = [
         ("com.1password.1password", "1Password", "Vault"),
         ("1password", "1Password", "Main"),
@@ -68,18 +57,12 @@ fn core_window_exclusion_is_superset_of_walker_table() {
     ];
     for (bundle, app, title) in excluded_app_cases {
         assert_eq!(
-            walker_check_window_exclusion(bundle, app, title),
-            Some(WalkerExcludeReason::ExcludedApp),
-            "walker should exclude ({bundle}, {app}, {title})"
-        );
-        assert_eq!(
             check_window_exclusion_with_app(bundle, app, title, false),
-            Some(CoreExcludeReason::ExcludedApp),
+            Some(ExcludeReason::ExcludedApp),
             "core must exclude ({bundle}, {app}, {title}) as ExcludedApp"
         );
     }
 
-    // Every PrivateWindow case from walker/src/image/policy.rs.
     let private_window_cases = [
         (
             "google-chrome",
@@ -103,18 +86,13 @@ fn core_window_exclusion_is_superset_of_walker_table() {
     ];
     for (bundle, app, title) in private_window_cases {
         assert_eq!(
-            walker_check_window_exclusion(bundle, app, title),
-            Some(WalkerExcludeReason::PrivateWindow),
-            "walker should mark PrivateWindow ({bundle}, {app}, {title})"
-        );
-        assert_eq!(
             check_window_exclusion_with_app(bundle, app, title, false),
-            Some(CoreExcludeReason::PrivateWindow),
+            Some(ExcludeReason::PrivateWindow),
             "core must mark PrivateWindow ({bundle}, {app}, {title})"
         );
     }
 
-    // Normal dev/work windows must pass cleanly in both crates.
+    // Normal dev/work windows must pass cleanly.
     let allowed_cases = [
         ("org.fatfish.Fixture", "Fixture", "Fixture notes"),
         (
@@ -131,11 +109,6 @@ fn core_window_exclusion_is_superset_of_walker_table() {
         ),
     ];
     for (bundle, app, title) in allowed_cases {
-        assert_eq!(
-            walker_check_window_exclusion(bundle, app, title),
-            None,
-            "walker falsely excluded ({bundle}, {app}, {title})"
-        );
         assert_eq!(
             check_window_exclusion_with_app(bundle, app, title, false),
             None,
@@ -170,7 +143,7 @@ fn core_window_exclusion_is_superset_of_walker_table() {
 }
 
 #[test]
-fn tiled_dhash_4x4_matches_between_core_and_walker_on_random_and_edge_sizes() {
+fn tiled_dhash_4x4_handles_random_and_edge_sizes() {
     let mut rng = 0xD1A5_4040_1234_ABCDu64;
     let mut next_u8 = || {
         rng ^= rng << 13;
@@ -192,17 +165,31 @@ fn tiled_dhash_4x4_matches_between_core_and_walker_on_random_and_edge_sizes() {
         for b in &mut rgba {
             *b = next_u8();
         }
-        let core_bytes = TiledDhash::from_rgba(&rgba, w, h).unwrap().to_bytes();
-        let walker_bytes = walker_tiled_dhash_4x4(&rgba, w, h).unwrap();
-        assert_eq!(
-            core_bytes, walker_bytes,
-            "tiled_dhash mismatch on {w}x{h} frame"
-        );
+        let hash = TiledDhash::from_rgba(&rgba, w, h).unwrap();
+        let bytes = hash.to_bytes();
+        assert_eq!(bytes.len(), 128, "expected 128-byte dHash for {w}x{h}");
+        assert_eq!(TiledDhash::from_bytes(&bytes), hash);
+        assert_eq!(hash.normalized_distance(&hash), 0.0);
+
+        // Inverting channels flips horizontal gradient signs on multi-column frames.
+        if w >= 17 && h >= 19 {
+            let inverted: Vec<u8> = rgba
+                .chunks_exact(4)
+                .flat_map(|px| [255 - px[0], 255 - px[1], 255 - px[2], px[3]])
+                .collect();
+            let inv_hash = TiledDhash::from_rgba(&inverted, w, h).unwrap();
+            assert!(
+                hash.normalized_distance(&inv_hash) > 0.2,
+                "inverted {w}x{h} frame must diverge in tiled dHash"
+            );
+        }
     }
+    assert!(TiledDhash::from_rgba(&[], 0, 0).is_err());
+    assert!(TiledDhash::from_rgba(&[0u8; 3], 1, 1).is_err());
 }
 
 #[test]
-fn walker_looks_secret_catches_all_core_secret_patterns() {
+fn core_looks_secret_catches_all_secret_patterns_without_false_positives() {
     let secret_cases = [
         // JSON Web Token
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
@@ -215,10 +202,12 @@ fn walker_looks_secret_catches_all_core_secret_patterns() {
         "12 | SECRET_TOKEN=my_real_secret_token_42",
         "export DATABASE_PASSWORD=\"hunter2_prod_pass\"",
         "env KEY=mysecretval123 cmd",
-        // Shared cloud / GitHub / Slack / OpenAI / Anthropic / PEM patterns
+        // Cloud / GitHub / Slack / OpenAI / Anthropic / PEM / Bearer patterns
         "ghp_1234567890abcdef1234567890abcdef",
         "gho_1234567890abcdef1234567890abcdef",
         "ghs_1234567890abcdef1234567890abcdef",
+        "ghu_1234567890abcdef1234567890abcdef",
+        "ghr_1234567890abcdef1234567890abcdef",
         "github_pat_11ABCDEFG_0123456789",
         "sk-ant-api03-abcdef1234567890",
         "sk-1234567890abcdefghij1234",
@@ -228,15 +217,12 @@ fn walker_looks_secret_catches_all_core_secret_patterns() {
         "ASIAIOSFODNN7EXAMPLE",
         "AIzaSyD-0123456789abcdefGHIJKLMNOPQRSTU",
         "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "Authorization: Bearer super_secret_token_value_12345",
     ];
     for sample in secret_cases {
         assert!(
             core_looks_secret(sample),
             "core looks_secret expected true for {sample:?}"
-        );
-        assert!(
-            walker_looks_secret(sample),
-            "walker looks_secret must catch core pattern {sample:?}"
         );
     }
 
@@ -254,28 +240,6 @@ fn walker_looks_secret_catches_all_core_secret_patterns() {
         assert!(
             !core_looks_secret(sample),
             "core looks_secret false positive on {sample:?}"
-        );
-        assert!(
-            !walker_looks_secret(sample),
-            "walker looks_secret false positive on {sample:?}"
-        );
-    }
-}
-
-#[test]
-fn core_looks_secret_matches_walker_ghu_ghr_bearer() {
-    for sample in [
-        "ghu_1234567890abcdef1234567890abcdef",
-        "ghr_1234567890abcdef1234567890abcdef",
-        "Authorization: Bearer super_secret_token_value_12345",
-    ] {
-        assert!(
-            walker_looks_secret(sample),
-            "walker catches secret sample {sample:?}"
-        );
-        assert!(
-            core_looks_secret(sample),
-            "core misses secret sample {sample:?}"
         );
     }
 }

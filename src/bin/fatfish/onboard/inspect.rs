@@ -1,5 +1,5 @@
 //! Read, inspect, and turn-exchange handlers for `fatfish onboard`:
-//! `show`, `poll`, `say`, `scenes`, `scene`, `frames`, `frame`, `transcript`, `note`, `notes`, `turn`.
+//! `show`, `poll`, `say`, `scenes`, `scene`, `frames`, `frame`, `transcript`, `note`, `notes`.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -10,7 +10,6 @@ use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Paths, Reader, Reads};
 use fatfish::onboard::compact::{MAX_BRIEF_BYTES, show_committed_session};
 use fatfish::onboard::hot::{HotStore, export_view_png};
-use fatfish::onboard::ipc::{bind_turn_listener, send_turn, serve_turns};
 use fatfish::onboard::segment::{group_utterances, segment_and_align};
 use fatfish::onboard::{contains_secret_anywhere, now_wall_ms};
 use serde_json::json;
@@ -476,58 +475,4 @@ pub(super) fn notes(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
         }
     }
     Ok(0)
-}
-
-pub(super) fn turn(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
-    let slug = require_slug(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
-    let uuid = store.session_uuid().to_owned();
-    if args.has("--listen") {
-        let timeout_secs: u64 = args
-            .one("--timeout")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30)
-            .clamp(1, 300);
-        let max_turns: usize = args
-            .one("--max-turns")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1)
-            .clamp(1, 100);
-        let (listener, sock_path) =
-            bind_turn_listener(root, &uuid).map_err(|e| CmdFail::blocked("internal", e))?;
-        let turns = serve_turns(
-            &listener,
-            &sock_path,
-            &store,
-            max_turns,
-            Duration::from_secs(timeout_secs),
-        )
-        .map_err(|e| CmdFail::blocked("internal", e))?;
-        if args.json {
-            emit_json(&json!({ "v": 1, "ok": true, "slug": slug, "turns": turns }))?;
-        } else {
-            say(&format!("Received {} turn(s) on UDS bridge.", turns.len()))?;
-        }
-        Ok(0)
-    } else if let Some(text) = args.one("--send") {
-        let role = args.one("--role").unwrap_or("agent");
-        let resp =
-            send_turn(root, &uuid, role, text).map_err(|e| CmdFail::rejected("ipc_error", e))?;
-        if args.json {
-            emit_json(&json!({ "v": 1, "ok": resp.ok, "response": resp }))?;
-        } else if resp.ok {
-            say(&format!("Sent turn #{:?} via UDS.", resp.seq))?;
-        } else {
-            return Err(CmdFail::rejected(
-                "ipc_error",
-                resp.code.unwrap_or_else(|| "turn_rejected".into()),
-            ));
-        }
-        Ok(0)
-    } else {
-        Err(CmdFail::usage(
-            "Usage: fatfish onboard turn --slug <slug> [--listen | --send \"<text>\"]",
-        ))
-    }
 }

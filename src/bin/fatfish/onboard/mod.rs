@@ -103,9 +103,6 @@ const VALUE_FLAGS: &[&str] = &[
     "--text",
     "--frame",
     "--keep-frames",
-    "--send",
-    "--timeout",
-    "--max-turns",
     "--duration",
     "--allow-apps",
     "--holdback-ms",
@@ -170,12 +167,7 @@ impl SubArgs {
                         out.options.push((flag.to_owned(), Some(v.clone())));
                     } else if matches!(
                         flag,
-                        "--crop"
-                            | "--export"
-                            | "--stdin"
-                            | "--confirm"
-                            | "--with-images"
-                            | "--listen"
+                        "--crop" | "--export" | "--stdin" | "--confirm" | "--with-images"
                     ) {
                         out.options.push((flag.to_owned(), None));
                     } else {
@@ -384,7 +376,6 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
         "finish" => finish::finish(args, paths, &root, &key, clock, wait),
         "confirm" => finish::confirm(args, paths, &root, &key, clock, wait),
         "discard" => finish::discard(args, &root, &key),
-        "turn" => inspect::turn(args, &root, &key),
         other => Err(CmdFail::usage(format!(
             "Unknown onboard subcommand: {other}. See fatfish onboard --help"
         ))),

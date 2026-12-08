@@ -18,18 +18,9 @@ pub const MAX_WEBP_BYTES: usize = 1_048_576;
 pub const MAX_ORIGINAL_PIXELS: u64 = 33_177_600;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WebpKind {
-    LossyVp8,
-    LosslessVp8l,
-    Extended,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WebpInfo {
     pub width: u32,
     pub height: u32,
-    pub kind: WebpKind,
-    pub has_alpha: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,7 +83,7 @@ pub fn validate_webp(bytes: &[u8]) -> Result<WebpInfo, WebpError> {
     let mut offset = 12usize;
     let mut vp8x_dims: Option<(u32, u32, bool)> = None;
     let mut seen_alph = false;
-    let mut image_info: Option<(u32, u32, WebpKind, bool)> = None;
+    let mut image_info: Option<(u32, u32, bool)> = None;
 
     while offset < bytes.len() {
         let Some(header) = bytes.get(offset..offset + 8) else {
@@ -164,24 +155,14 @@ pub fn validate_webp(bytes: &[u8]) -> Result<WebpInfo, WebpError> {
                     return Err(WebpError::InvalidBitstream);
                 }
                 let (w, h) = parse_vp8_dimensions(payload)?;
-                let kind = if vp8x_dims.is_some() {
-                    WebpKind::Extended
-                } else {
-                    WebpKind::LossyVp8
-                };
-                image_info = Some((w, h, kind, seen_alph));
+                image_info = Some((w, h, seen_alph));
             }
             b"VP8L" => {
                 if image_info.is_some() || seen_alph {
                     return Err(WebpError::InvalidBitstream);
                 }
                 let (w, h, alpha) = parse_vp8l_dimensions(payload)?;
-                let kind = if vp8x_dims.is_some() {
-                    WebpKind::Extended
-                } else {
-                    WebpKind::LosslessVp8l
-                };
-                image_info = Some((w, h, kind, alpha));
+                image_info = Some((w, h, alpha));
             }
             _ => return Err(WebpError::UnknownChunk),
         }
@@ -189,26 +170,21 @@ pub fn validate_webp(bytes: &[u8]) -> Result<WebpInfo, WebpError> {
         offset = padded_end;
     }
 
-    let Some((width, height, kind, has_alpha)) = image_info else {
+    let Some((width, height, bitstream_alpha)) = image_info else {
         return Err(WebpError::InvalidBitstream);
     };
     if let Some((xw, xh, x_alpha)) = vp8x_dims {
         if width != xw || height != xh {
             return Err(WebpError::DimensionMismatch);
         }
-        if x_alpha && !seen_alph && !has_alpha {
+        if x_alpha && !seen_alph && !bitstream_alpha {
             return Err(WebpError::InvalidBitstream);
         }
     }
     if width == 0 || height == 0 || width > MAX_STORED_LONG_EDGE || height > MAX_STORED_LONG_EDGE {
         return Err(WebpError::DimensionsOutOfRange);
     }
-    Ok(WebpInfo {
-        width,
-        height,
-        kind,
-        has_alpha,
-    })
+    Ok(WebpInfo { width, height })
 }
 
 fn parse_vp8_dimensions(payload: &[u8]) -> Result<(u32, u32), WebpError> {
@@ -421,8 +397,6 @@ mod tests {
             Ok(WebpInfo {
                 width: 1568,
                 height: 980,
-                kind: WebpKind::LosslessVp8l,
-                has_alpha: false,
             })
         );
 
@@ -432,8 +406,6 @@ mod tests {
             Ok(WebpInfo {
                 width: 1280,
                 height: 800,
-                kind: WebpKind::LossyVp8,
-                has_alpha: false,
             })
         );
 
@@ -445,8 +417,6 @@ mod tests {
             Ok(WebpInfo {
                 width: 640,
                 height: 480,
-                kind: WebpKind::Extended,
-                has_alpha: true,
             })
         );
     }

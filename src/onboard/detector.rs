@@ -517,12 +517,6 @@ impl PreClickRing {
     }
 }
 
-/// Compressed PNG (or raw RGBA fallback) payload kept in the recorder's 2-slot pre-click ring.
-pub(crate) enum RingPixels {
-    Png(Zeroizing<Vec<u8>>),
-    Rgba(Zeroizing<Vec<u8>>),
-}
-
 /// One compressed pre-click frame kept in the recorder's 2-slot `Zeroizing` RAM ring.
 pub(crate) struct PngRingFrame {
     pub ts_ms: i64,
@@ -532,7 +526,7 @@ pub(crate) struct PngRingFrame {
     pub bundle: String,
     pub window_title: String,
     pub url: String,
-    pub pixels: RingPixels,
+    pub png: Zeroizing<Vec<u8>>,
     pub sig: FrameSignature,
 }
 
@@ -614,19 +608,10 @@ pub struct PendingWord {
     pub pass: i64,
 }
 
-/// Candidate raw audio chunk held in the 2.5 s RAM holdback (hot-only, purged on compact).
-pub struct PendingAudio {
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub sample_rate: i64,
-    pub pcm_i16_le: Zeroizing<Vec<u8>>,
-}
-
 pub enum PendingItem {
     Frame(Box<PendingFrame>),
     Event(PendingEvent),
     Word(PendingWord),
-    Audio(PendingAudio),
 }
 
 impl PendingItem {
@@ -643,7 +628,6 @@ impl PendingItem {
             Self::Frame(f) => (f.ts_ms, f.ts_ms),
             Self::Event(e) => (e.ts_ms, e.ts_ms),
             Self::Word(w) => (w.start_ms, w.end_ms.max(w.start_ms)),
-            Self::Audio(a) => (a.start_ms, a.end_ms.max(a.start_ms)),
         }
     }
 }
@@ -753,15 +737,6 @@ impl HoldbackBuffer {
         Ok(true)
     }
 
-    pub fn push_audio(&mut self, audio: PendingAudio) -> bool {
-        if self.is_span_tainted(audio.start_ms, audio.end_ms) {
-            self.taint_drops += 1;
-            return false;
-        }
-        self.queue.push_back(PendingItem::Audio(audio));
-        true
-    }
-
     /// Pins any buffered frame closest to `ts_ms` (within 2.5 s). Returns true if matched in RAM.
     pub fn pin_near(&mut self, ts_ms: i64) -> bool {
         let best = self
@@ -781,7 +756,7 @@ impl HoldbackBuffer {
         false
     }
 
-    /// Retroactively drops every buffered frame/event/word/audio overlapping `[ts_ms - window_ms, ts_ms]`.
+    /// Retroactively drops every buffered frame/event/word overlapping `[ts_ms - window_ms, ts_ms]`.
     pub fn taint(&mut self, ts_ms: i64, window_ms: i64, _reason: &str) -> TaintOutcome {
         let t0_ms = ts_ms.saturating_sub(window_ms.max(0));
         let t1_ms = ts_ms;

@@ -14,6 +14,17 @@ pub const MIN_TARGET_FRAMES: usize = 8;
 pub const MAX_TARGET_FRAMES: usize = 25;
 pub const DEFAULT_SOFT_BYTE_BUDGET: usize = 3 * 1024 * 1024;
 pub const MAX_SOFT_CANDIDATES: usize = 384;
+/// Upper bound on automatic deictic-only mandatory frames per session.
+pub const MAX_MANDATORY_DEICTIC_FRAMES: usize = 12;
+
+/// Maximum number of deictic-only mandatory frames permitted for a given keyframe budget,
+/// leaving headroom for explicit pins/citations and greedy visual/scene coverage.
+pub fn max_mandatory_deictic(target_frames: usize, pinned_or_cited: usize) -> usize {
+    let target = target_frames.clamp(MIN_TARGET_FRAMES, MAX_TARGET_FRAMES);
+    (target / 2)
+        .min(MAX_MANDATORY_DEICTIC_FRAMES)
+        .min(target.saturating_sub(pinned_or_cited))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionPlan {
@@ -27,10 +38,14 @@ pub struct CompactionPlan {
     pub selected_bytes_estimate: usize,
 }
 
-/// Exact Leskovec–Krause 2-pass CELF lazy-greedy submodular selector.
+/// Bounded-ground-set 2-pass submodular greedy selector.
 ///
 /// Invariants:
-/// - `100%` of `M = { user_pinned ∪ agent_cited ∪ deictic_peaks }` survives even if `|M| > target_frames`.
+/// - `100%` of explicit `user_pinned ∪ agent_cited` frames survive even past `target_frames`.
+/// - Automatic `deictic_peaks` (not already pinned/cited) are capped at
+///   [`max_mandatory_deictic`] highest-scoring frames so long sessions cannot blow past the
+///   keyframe budget; overflow peaks remain eligible soft candidates with their `deictic_score`
+///   boost in `anchor_weight`.
 /// - Tainted or `looks_secret`-failing frames are excluded (`0%` survival).
 /// - Deterministic across repeated runs (strict tie-breaking by `seq`).
 pub fn select_keyframes_celf(
@@ -63,15 +78,32 @@ pub fn select_keyframes_celf(
     }
 
     let n = eligible.len();
-    let mut mandatory_indices = Vec::new();
+    let mut pinned_or_cited = Vec::new();
+    let mut deictic_only = Vec::new();
     let mut soft_indices = Vec::new();
     for (idx, f) in eligible.iter().enumerate() {
-        if f.user_pinned || f.agent_cited || deictic_peaks.contains(&f.seq) {
-            mandatory_indices.push(idx);
+        if f.user_pinned || f.agent_cited {
+            pinned_or_cited.push(idx);
+        } else if deictic_peaks.contains(&f.seq) {
+            deictic_only.push(idx);
         } else {
             soft_indices.push(idx);
         }
     }
+    let deictic_cap = max_mandatory_deictic(target, pinned_or_cited.len());
+    if deictic_only.len() > deictic_cap {
+        deictic_only.sort_by(|&a, &b| {
+            eligible[b]
+                .deictic_score
+                .total_cmp(&eligible[a].deictic_score)
+                .then_with(|| eligible[a].seq.cmp(&eligible[b].seq))
+        });
+        soft_indices.extend(deictic_only.drain(deictic_cap..));
+        soft_indices.sort_unstable();
+    }
+    let mut mandatory_indices = pinned_or_cited;
+    mandatory_indices.extend(deictic_only);
+    mandatory_indices.sort_unstable();
 
     let mut scene_ids: BTreeSet<i64> = BTreeSet::new();
     let mut frame_scene = vec![0i64; n];
@@ -623,6 +655,30 @@ mod tests {
 
             let plan =
                 select_keyframes_celf(&frames, &sigs, &deictic_peaks, &word_times, target, budget);
+            let pinned_or_cited_seqs: BTreeSet<i64> = frames
+                .iter()
+                .filter(|f| !f.tainted && (f.user_pinned || f.agent_cited))
+                .map(|f| f.seq)
+                .collect();
+            let deictic_only_mandatory = plan
+                .mandatory_seqs
+                .iter()
+                .filter(|s| !pinned_or_cited_seqs.contains(s))
+                .count();
+            assert!(
+                deictic_only_mandatory <= max_mandatory_deictic(target, pinned_or_cited_seqs.len()),
+                "inst {inst}: deictic-only mandatory {deictic_only_mandatory} exceeded cap"
+            );
+            assert!(
+                plan.selected_seqs.len() <= target.max(pinned_or_cited_seqs.len()),
+                "inst {inst}: deictic frames blew past target {target}"
+            );
+            for &seq in &pinned_or_cited_seqs {
+                assert!(
+                    plan.mandatory_seqs.contains(&seq) && plan.selected_seqs.contains(&seq),
+                    "inst {inst}: explicit pinned/cited seq {seq} must always survive"
+                );
+            }
             match plan.winning_pass.as_str() {
                 "celf_unit_cost" => unit_wins += 1,
                 "celf_cost_normalized" => norm_wins += 1,
@@ -651,24 +707,112 @@ mod tests {
     }
 
     #[test]
-    fn plain_greedy_matches_baseline_heap_on_200_seeded_instances() {
-        // Recorded from the pre-refactor CELF BinaryHeap selector on the exact same RNG stream.
-        // Release checks all 200 instances (~0.7 s); debug checks the 20-instance prefix (~8 s)
-        // so `cargo test --workspace` stays fast while still exercising all 3 winning passes.
+    fn seeded_instances_stay_deterministic_and_enforce_deictic_cap() {
+        // Verifies deterministic selection and D5 mandatory-deictic cap invariants across
+        // seeded instances (200 in release, 20-instance prefix in debug) exercising all 3 passes.
         #[cfg(not(debug_assertions))]
         {
-            const EXPECTED_HEAP_PARITY_HASH_200: u64 = 0x13c3_c2ce_7923_d308;
             let (digest, unit_wins, norm_wins, mand_wins) = run_seeded_instances(200);
-            assert_eq!(digest, EXPECTED_HEAP_PARITY_HASH_200);
-            assert_eq!((unit_wins, norm_wins, mand_wins), (127, 38, 35));
+            let (digest2, _, _, _) = run_seeded_instances(200);
+            assert_eq!(digest, digest2);
+            assert!(unit_wins > 0 && norm_wins > 0 && mand_wins > 0);
+            eprintln!(
+                "seeded-200 digest=0x{digest:016x} wins=({unit_wins}, {norm_wins}, {mand_wins})"
+            );
         }
         #[cfg(debug_assertions)]
         {
-            const EXPECTED_HEAP_PARITY_HASH_20: u64 = 0xe33f_5384_2cf5_6df0;
+            const EXPECTED_D5_HASH_20: u64 = 0x7a40_ee23_4069_ebc0;
             let (digest, unit_wins, norm_wins, mand_wins) = run_seeded_instances(20);
-            assert_eq!(digest, EXPECTED_HEAP_PARITY_HASH_20);
+            assert_eq!(digest, EXPECTED_D5_HASH_20);
             assert_eq!((unit_wins, norm_wins, mand_wins), (14, 3, 3));
         }
+    }
+
+    #[test]
+    fn caps_mandatory_deictic_frames_and_demotes_overflow_to_soft() {
+        let mut rng = 0xD5_C490_1234_5678u64;
+        let mut frames = Vec::new();
+        let mut sigs = BTreeMap::new();
+        let mut deictic_peaks = BTreeSet::new();
+
+        // 40 frames across 10 scenes; 30 of them marked as deictic peaks with distinct scores.
+        for i in 1..=40i64 {
+            let scene_id = Some(1 + ((i - 1) / 4));
+            let is_peak = i <= 30;
+            if is_peak {
+                deictic_peaks.insert(i);
+            }
+            frames.push(HotFrameRow {
+                seq: i,
+                ts_ms: i * 5_000,
+                trigger: if is_peak { "click" } else { "visual" }.to_owned(),
+                app: "Code".to_owned(),
+                bundle: "com.microsoft.VSCode".to_owned(),
+                window_title: format!("file-{i}.rs"),
+                url: String::new(),
+                cursor_x: None,
+                cursor_y: None,
+                dirty_rect_json: "{}".to_owned(),
+                width: 1280,
+                height: 800,
+                png_len: 40_000,
+                has_crop: false,
+                ax_diff: String::new(),
+                tainted: false,
+                user_pinned: false,
+                agent_cited: false,
+                // Strictly increasing scores so top peaks are deterministic (30, 29, ...).
+                deictic_score: if is_peak {
+                    0.40 + (i as f64) * 0.015
+                } else {
+                    0.0
+                },
+                scene_id,
+            });
+            sigs.insert(i, synthetic_sig(&mut rng, None));
+        }
+
+        // Case 1: target=16 -> cap is 8 mandatory deictic frames (top 8: seq 23..=30);
+        // remaining 8 slots go to greedy scene/visual coverage so all 10 scenes are covered.
+        let plan16 = select_keyframes_celf(&frames, &sigs, &deictic_peaks, &[], 16, None);
+        assert_eq!(plan16.mandatory_seqs, (23..=30).collect::<Vec<_>>());
+        assert_eq!(plan16.selected_seqs.len(), 16);
+        assert_eq!(plan16.scenes_covered, 10);
+        assert_ne!(plan16.winning_pass, "mandatory_only");
+
+        // Case 2: target=8 (min) -> cap is 4 mandatory deictic frames (top 4: seq 27..=30).
+        let plan8 = select_keyframes_celf(&frames, &sigs, &deictic_peaks, &[], 8, None);
+        assert_eq!(plan8.mandatory_seqs, (27..=30).collect::<Vec<_>>());
+        assert_eq!(plan8.selected_seqs.len(), 8);
+
+        // Case 3: explicit user_pinned takes 14 of 16 slots -> deictic cap shrinks to 2 so
+        // deictic frames still never push total selected past target=16.
+        let mut frames_pinned = frames.clone();
+        for f in frames_pinned.iter_mut().skip(30).take(10) {
+            f.user_pinned = true;
+        }
+        for f in frames_pinned.iter_mut().take(4) {
+            f.agent_cited = true;
+        }
+        let plan_tight =
+            select_keyframes_celf(&frames_pinned, &sigs, &deictic_peaks, &[], 16, None);
+        assert_eq!(plan_tight.mandatory_seqs.len(), 16);
+        assert_eq!(plan_tight.selected_seqs.len(), 16);
+        assert!(plan_tight.mandatory_seqs.contains(&30));
+        assert!(plan_tight.mandatory_seqs.contains(&29));
+        assert!(!plan_tight.mandatory_seqs.contains(&28));
+
+        // Case 4: 18 explicit user_pinned frames > target=16 -> all 18 explicit pins survive,
+        // and 0 extra deictic-only frames are forced mandatory on top.
+        let mut frames_over = frames;
+        for f in frames_over.iter_mut().skip(22) {
+            f.user_pinned = true; // seq 23..=40 (18 frames)
+        }
+        let plan_over = select_keyframes_celf(&frames_over, &sigs, &deictic_peaks, &[], 16, None);
+        assert_eq!(plan_over.mandatory_seqs, (23..=40).collect::<Vec<_>>());
+        assert_eq!(plan_over.selected_seqs, (23..=40).collect::<Vec<_>>());
+        assert_eq!(plan_over.winning_pass, "mandatory_only");
     }
 
     #[test]

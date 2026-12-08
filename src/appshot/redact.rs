@@ -23,46 +23,6 @@ pub struct Rect {
     pub height: u32,
 }
 
-/// Normalized `[0.0, 1.0]` rectangle convertible to pixel bounds without under-covering.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NormalizedRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl NormalizedRect {
-    /// Converts normalized coordinates to pixel bounds using floor/ceil so redaction never shrinks.
-    pub fn to_pixels(self, image_width: u32, image_height: u32) -> Option<Rect> {
-        if !self.x.is_finite()
-            || !self.y.is_finite()
-            || !self.width.is_finite()
-            || !self.height.is_finite()
-            || self.width <= 0.0
-            || self.height <= 0.0
-            || image_width == 0
-            || image_height == 0
-        {
-            return None;
-        }
-        let w = image_width as f32;
-        let h = image_height as f32;
-        let x0 = (self.x.clamp(0.0, 1.0) * w).floor() as u32;
-        let y0 = (self.y.clamp(0.0, 1.0) * h).floor() as u32;
-        let x1 = ((self.x + self.width).clamp(0.0, 1.0) * w).ceil() as u32;
-        let y1 = ((self.y + self.height).clamp(0.0, 1.0) * h).ceil() as u32;
-        let x1 = x1.min(image_width);
-        let y1 = y1.min(image_height);
-        (x1 > x0 && y1 > y0).then_some(Rect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        })
-    }
-}
-
 /// Pre-capture abort reason; aborts both AX text and pixels cleanly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExcludeReason {
@@ -606,20 +566,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn normalized_rect_never_undercovers() {
-        let n = NormalizedRect {
-            x: 0.251,
-            y: 0.251,
-            width: 0.1,
-            height: 0.1,
-        };
-        let r = n.to_pixels(100, 100).unwrap();
-        assert_eq!(r.x, 25);
-        assert_eq!(r.y, 25);
-        assert_eq!(r.width, 11);
-        assert_eq!(r.height, 11);
     }
 }

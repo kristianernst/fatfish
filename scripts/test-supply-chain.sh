@@ -190,12 +190,10 @@ guard libc-af-inet 1 src/lib.rs 'const D: i32 = libc::AF_INET;'
 guard libc-af-inet6 1 src/lib.rs 'const D: i32 = libc::AF_INET6;'
 guard libc-getaddrinfo 1 src/lib.rs 'fn f() { unsafe { libc::getaddrinfo(p, p, p, p) }; }'
 guard libc-socketpair 0 src/lib.rs 'fn f() { unsafe { libc::socketpair(libc::AF_UNIX, 1, 0, p) }; }'
-# Local Unix-domain IPC allowlist: only src/journal/embed_ipc.rs and src/onboard/ipc.rs in src/, and IP/DNS stay banned there too.
+# Local Unix-domain IPC allowlist: only src/journal/embed_ipc.rs in src/, and IP/DNS stay banned there too.
 guard unix-ipc-allowed 0 src/journal/embed_ipc.rs 'use std::os::unix::net::{UnixListener, UnixStream};'
-guard unix-ipc-onboard-allowed 0 src/onboard/ipc.rs 'use std::os::unix::net::{UnixListener, UnixStream};'
 guard unix-ipc-elsewhere 1 src/lib.rs 'use std::os::unix::net::UnixStream;'
 guard unix-ipc-no-inet 1 src/journal/embed_ipc.rs 'use std::net::TcpStream;'
-guard unix-ipc-onboard-no-inet 1 src/onboard/ipc.rs 'use std::net::TcpStream;'
 guard unix-ipc-no-af-inet 1 src/journal/embed_ipc.rs 'const D: i32 = libc::AF_INET;'
 guard unix-ipc-no-af-inet6 1 src/journal/embed_ipc.rs 'const D: i32 = libc::AF_INET6;'
 guard unix-ipc-no-dns 1 src/journal/embed_ipc.rs 'fn f() { unsafe { libc::getaddrinfo(p, p, p, p) }; }'
