@@ -466,6 +466,20 @@ final class AppModel {
         await refresh()
     }
 
+    /// Closes `/onboard` and resets the window back to the timeline cleanly.
+    func closeOnboard() {
+        isShowingOnboard = false
+        onboard.close()
+    }
+
+    /// Discards the `/onboard` draft and returns to the timeline if the session closed cleanly.
+    func discardOnboard() async {
+        await onboard.discard()
+        if !onboard.isOpen {
+            isShowingOnboard = false
+        }
+    }
+
     // MARK: Capture
 
     /// Captures the front window and shows what became of it. Coalesces concurrent presses.

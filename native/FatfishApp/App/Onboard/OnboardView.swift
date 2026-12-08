@@ -30,9 +30,10 @@ struct OnboardView: View {
 private struct ConversationColumn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         VStack(alignment: .leading, spacing: 0) {
             Text("Explain a task")
@@ -66,7 +67,7 @@ private struct ConversationColumn: View {
             }
             Spacer(minLength: 16)
             if onboard.isEnded {
-                Button("Done") { onboard.close() }
+                Button("Done") { model.closeOnboard() }
                     .buttonStyle(PillButtonStyle(kind: .primary))
                     .keyboardShortcut(.defaultAction)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -117,9 +118,10 @@ private struct SidebarGroup<Rows: View>: View {
 private struct ShareRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         switch onboard.flow.capture {
         case .waiting:
@@ -166,7 +168,7 @@ private struct ShareRow: View {
     private func line(
         _ mark: ItemIcon.Mark, _ title: String, @ViewBuilder detail: () -> some View, @ViewBuilder trailing: () -> some View
     ) -> some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         return HStack(spacing: 10) {
             ItemIcon(mark: mark)
             VStack(alignment: .leading, spacing: 1) {
@@ -185,13 +187,14 @@ private struct ShareRow: View {
 private struct PromptCard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var answer = ""
     @FocusState private var typing: Bool
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         let field = RoundedRectangle(cornerRadius: Metric.rowRadius, style: .continuous)
         VStack(alignment: .leading, spacing: 10) {
@@ -253,16 +256,17 @@ private struct PromptCard: View {
 private struct Footer: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         VStack(alignment: .leading, spacing: 10) {
             if onboard.brief.hasGuesses {
                 Text("Unconfirmed guesses are left out.").font(.quiet).foregroundStyle(palette.ink3.color)
             }
             HStack(spacing: 8) {
-                IconButton(title: "Discard draft", symbol: "trash") { Task { await onboard.discard() } }
+                IconButton(title: "Discard draft", symbol: "trash") { Task { await model.discardOnboard() } }
                     .disabled(onboard.isBusy)
                 Spacer()
                 Button("Commit") { Task { await model.commitOnboard() } }
@@ -279,12 +283,13 @@ private struct Footer: View {
 /// one thing to do about it. No amber, no alarm.
 struct OnboardNoticeCard: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let notice: OnboardNotice
     var perform: (OnboardNotice.Action) -> Void = { _ in }
     var dismiss: (() -> Void)?
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let card = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: symbol)
@@ -352,6 +357,7 @@ struct OnboardNoticeCard: View {
 private struct BriefColumn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     @State var selection: BriefSentence.ID?
 
@@ -364,7 +370,7 @@ private struct BriefColumn: View {
     }
 
     private var page: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let brief = model.onboard.brief
         return VStack(alignment: .leading, spacing: 0) {
             Text(brief.title)
@@ -397,12 +403,13 @@ private struct BriefColumn: View {
 private struct BriefSection: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let section: TaskBrief.Section
     let sentences: [BriefSentence]
     @Binding var selection: BriefSentence.ID?
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         VStack(alignment: .leading, spacing: 5) {
             Text(section.rawValue)
                 .font(.dayHeader)
@@ -453,6 +460,7 @@ private struct BriefSection: View {
 private struct SentenceActions: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     let sentence: BriefSentence
     let done: () -> Void
@@ -460,7 +468,7 @@ private struct SentenceActions: View {
     @FocusState private var editing: Bool
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         let box = RoundedRectangle(cornerRadius: Metric.rowRadius, style: .continuous)
         // Concentric with the 24 pt pills it holds, 5 pt in.
@@ -473,6 +481,7 @@ private struct SentenceActions: View {
                     .lineLimit(1...5)
                     .focused($editing)
                     .onSubmit(save)
+                    .onExitCommand { draft = nil }
                     .onAppear { editing = true }
                     .padding(8)
                     .background(palette.canvas.color, in: box)

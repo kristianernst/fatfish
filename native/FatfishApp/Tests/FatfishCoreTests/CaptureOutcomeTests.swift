@@ -118,12 +118,13 @@ import Testing
             "Private Window",
             "Docs - Google Chrome (Incognito)",
             "Page [InPrivate]",
-            "Window — Private",
             "Suchen — Privates Surfen",
             "Side — Privat vindue",
         ] {
             #expect(WindowExclusion.checkWindowTitle(title) == .privateWindow, "expected private: \(title)")
         }
+        #expect(WindowExclusion.checkWindowTitle("Window — Private", bundleID: "com.apple.Safari") == .privateWindow)
+        #expect(WindowExclusion.checkWindowTitle("notes.md - Private", bundleID: "com.microsoft.VSCode") == nil)
         #expect(WindowExclusion.checkWindowTitle("New Incognito Tab - Google Chrome", bundleID: "com.google.Chrome") == .privateWindow)
         #expect(WindowExclusion.checkWindowTitle("InPrivate browsing", bundleID: "com.microsoft.edgemac") == .privateWindow)
         #expect(WindowExclusion.checkWindowTitle("Unlock Login Keychain") == .excludedApp)
