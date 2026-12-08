@@ -6,7 +6,6 @@ pub(crate) use connection::{Cell, Connection, Param, VerifiedCipher};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::OnceLock;
-use zeroize::Zeroizing;
 
 const BUILD: &str = include_str!("../native/sqlcipher-build.json");
 
@@ -22,7 +21,6 @@ pub(super) fn build_pin() -> Result<&'static Value, String> {
 pub struct CipherInfo {
     pub cipher_version: String,
     pub crypto_provider: String,
-    pub crypto_provider_version: String,
     pub sqlite_version: String,
     pub sqlite_source_id: String,
     pub compile_options: Vec<String>,
@@ -72,11 +70,10 @@ impl StorageProbe {
         // last: a failed key call must leave an unknown provider (so the pin
         // fails closed), not a failed inspection. The database is in memory and
         // discarded; nothing reaches disk.
-        let (crypto_provider, crypto_provider_version, self_check_error) = Self::provider_reads(
-            db.key(Self::random_key()?.as_slice()),
-            || db.scalar_text("PRAGMA cipher_provider"),
-            || db.scalar_text("PRAGMA cipher_provider_version"),
-        );
+        let (crypto_provider, self_check_error) =
+            Self::provider_reads(db.key(host::random_key()?.as_slice()), || {
+                db.scalar_text("PRAGMA cipher_provider")
+            });
         let source_pinned = pin["sqlite_source_id"].as_str() == Some(sqlite_source_id.as_str())
             && cipher_version.split_whitespace().next() == pin["candidate_version"].as_str();
         // Linked bytes come from the hash-gated amalgamation (build.rs), so the pin
@@ -96,7 +93,6 @@ impl StorageProbe {
         Ok(CipherInfo {
             cipher_version,
             crypto_provider,
-            crypto_provider_version,
             sqlite_version,
             sqlite_source_id,
             compile_options,
@@ -106,30 +102,22 @@ impl StorageProbe {
         })
     }
 
-    /// The self-check key call and provider reads, in order. A failure leaves the
+    /// The self-check key call and provider read, in order. A failure leaves the
     /// provider unknown (so the pin fails closed) and names the failed step: the key
-    /// call's own error code after `selfcheck_`, or a read's after `selfcheck_provider_`
-    /// or `selfcheck_provider_version_`. Only codes from a SQLite return carry its
-    /// status (`selfcheck_key_status_21`, `selfcheck_provider_sqlite_query_1`); shape
-    /// and limit failures such as `_scalar_shape`, `_unexpected_blob` or `_sql_limit`
-    /// carry none. Never key material.
+    /// call's own error code after `selfcheck_`, or the read's after `selfcheck_provider_`.
+    /// Only codes from a SQLite return carry its status (`selfcheck_key_status_21`,
+    /// `selfcheck_provider_sqlite_query_1`); shape and limit failures such as
+    /// `_scalar_shape`, `_unexpected_blob` or `_sql_limit` carry none. Never key material.
     fn provider_reads(
         keyed: Result<(), String>,
         provider: impl FnOnce() -> Result<String, String>,
-        version: impl FnOnce() -> Result<String, String>,
-    ) -> (String, String, Option<String>) {
-        let reads = keyed.map_err(|e| format!("selfcheck_{e}")).and_then(|()| {
-            let provider = provider().map_err(|e| format!("selfcheck_provider_{e}"))?;
-            let version = version().map_err(|e| format!("selfcheck_provider_version_{e}"))?;
-            Ok((provider, version))
-        });
-        match reads {
-            Ok((provider, version)) => (provider, version, None),
-            Err(code) => (String::new(), String::new(), Some(code)),
+    ) -> (String, Option<String>) {
+        let read = keyed
+            .map_err(|e| format!("selfcheck_{e}"))
+            .and_then(|()| provider().map_err(|e| format!("selfcheck_provider_{e}")));
+        match read {
+            Ok(provider) => (provider, None),
+            Err(code) => (String::new(), Some(code)),
         }
-    }
-
-    fn random_key() -> Result<Zeroizing<[u8; 32]>, String> {
-        host::random_key()
     }
 }

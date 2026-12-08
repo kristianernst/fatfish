@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::host::random_key;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs::{DirBuilder, OpenOptions};
@@ -62,7 +63,7 @@ impl Drop for Fixture {
 fn parameter_binding_preserves_types_and_never_interprets_values() {
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
+    let key = random_key().unwrap();
     let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
     let text = "synthetic '); DROP TABLE bindings;--\0 λ 🐟";
     let blob = b"\0\xFFsynthetic\0";
@@ -112,7 +113,7 @@ fn parameter_binding_preserves_types_and_never_interprets_values() {
 fn connection_accepts_capture_caps_and_bounds_results() {
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
+    let key = random_key().unwrap();
     let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
     let text = "a".repeat(MAX_TEXT_BYTES);
     let blob = vec![0x56; MAX_BLOB_BYTES];
@@ -147,8 +148,8 @@ fn connection_accepts_capture_caps_and_bounds_results() {
 fn wrong_and_missing_keys_never_change_or_create_a_store() {
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
-    let wrong = StorageProbe::random_key().unwrap();
+    let key = random_key().unwrap();
+    let wrong = random_key().unwrap();
     let path = fixture.path();
     let db = cipher.open(&path, key.as_slice(), false).unwrap();
     db.execute("CREATE TABLE canary(body TEXT)", &[]).unwrap();
@@ -197,7 +198,7 @@ fn wrong_and_missing_keys_never_change_or_create_a_store() {
 fn full_wal_and_memory_temporary_work_hold_at_runtime() {
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
+    let key = random_key().unwrap();
     let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
     for (pragma, expected) in [
         ("temp_store", 2),
@@ -350,7 +351,7 @@ fn linked_compile_options_are_exact() {
 fn linked_has_no_load_extension_and_no_attach() {
     let cipher = VerifiedCipher::linked().unwrap();
     let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
+    let key = random_key().unwrap();
     let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
     assert!(db.query("SELECT load_extension('x')", &[]).is_err());
     assert!(
@@ -363,7 +364,7 @@ fn linked_has_no_load_extension_and_no_attach() {
 fn a_symlinked_parent_opens_but_a_symlinked_store_is_refused() {
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
+    let key = random_key().unwrap();
     drop(cipher.open(&fixture.path(), key.as_slice(), false).unwrap());
     // SQLITE_OPEN_NOFOLLOW refuses a symlink in any component (sqlite_open_14),
     // so `open` goes through the canonical directory (macOS /var -> /private/var).
@@ -386,7 +387,7 @@ fn a_symlinked_parent_opens_but_a_symlinked_store_is_refused() {
 fn snapshot_opens_follow_a_symlinked_parent_but_not_a_symlinked_store() {
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
+    let key = random_key().unwrap();
     drop(cipher.open(&fixture.path(), key.as_slice(), false).unwrap());
     // Every keyed open goes through the canonical directory, not only `open`.
     let parent = fixture.0.join("parent");
@@ -413,7 +414,7 @@ fn snapshot_opens_follow_a_symlinked_parent_but_not_a_symlinked_store() {
 fn open_snapshot_sees_wal_through_symlinked_parent_and_refuses_symlinked_wal() {
     let cipher = VerifiedCipher::test_fixture().unwrap();
     let fixture = Fixture::new();
-    let key = StorageProbe::random_key().unwrap();
+    let key = random_key().unwrap();
     {
         let db = cipher.open(&fixture.path(), key.as_slice(), false).unwrap();
         db.execute("CREATE TABLE snap(v TEXT)", &[]).unwrap();
@@ -462,36 +463,22 @@ fn self_check_names_a_failed_key_or_provider_read() {
     db.key(&[7u8; 32]).unwrap();
     let failing = || db.scalar_text("SELECT provider FROM selfcheck_missing_table");
     let provider = || db.scalar_text("PRAGMA cipher_provider");
-    let version = || db.scalar_text("PRAGMA cipher_provider_version");
     let unreached = || -> Result<String, String> { panic!("read after a failed step") };
-    // Real SQLite error (SQLITE_ERROR, 1) from each provider read.
+    // Real SQLite error (SQLITE_ERROR, 1) from the provider read.
     assert_eq!(
-        StorageProbe::provider_reads(Ok(()), failing, unreached),
+        StorageProbe::provider_reads(Ok(()), failing),
         (
-            String::new(),
             String::new(),
             Some("selfcheck_provider_sqlite_query_1".into())
         )
     );
+    // A failed key call stops before the provider read.
     assert_eq!(
-        StorageProbe::provider_reads(Ok(()), provider, failing),
-        (
-            String::new(),
-            String::new(),
-            Some("selfcheck_provider_version_sqlite_query_1".into())
-        )
+        StorageProbe::provider_reads(Err("key_status_21".into()), unreached),
+        (String::new(), Some("selfcheck_key_status_21".into()))
     );
-    // A failed key call stops before any provider read.
-    assert_eq!(
-        StorageProbe::provider_reads(Err("key_status_21".into()), unreached, unreached),
-        (
-            String::new(),
-            String::new(),
-            Some("selfcheck_key_status_21".into())
-        )
-    );
-    let (name, number, error) = StorageProbe::provider_reads(Ok(()), provider, version);
-    assert!(!name.is_empty() && !number.is_empty() && error.is_none());
+    let (name, error) = StorageProbe::provider_reads(Ok(()), provider);
+    assert!(!name.is_empty() && error.is_none());
 }
 
 #[test]
@@ -499,7 +486,6 @@ fn linked_pinned_reports_the_self_check_code() {
     let blocked = |self_check_error: Option<&str>| CipherInfo {
         cipher_version: String::new(),
         crypto_provider: String::new(),
-        crypto_provider_version: String::new(),
         sqlite_version: String::new(),
         sqlite_source_id: String::new(),
         compile_options: Vec::new(),
