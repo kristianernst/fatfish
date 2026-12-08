@@ -198,26 +198,6 @@ pub fn stop_session(
     Ok(Some(state))
 }
 
-/// Sets pause/auto-pause state for an active session (e.g. out-of-scope app focus or user pause).
-pub fn set_paused(
-    onboard_root: &Path,
-    paused: bool,
-    reason: Option<String>,
-    now_ms: Option<i64>,
-) -> Result<Option<BoundedSessionState>, String> {
-    let Some(mut state) = load_state(onboard_root)? else {
-        return Ok(None);
-    };
-    let now = now_ms.unwrap_or_else(now_wall_ms);
-    if !state.active || now >= state.expires_at_ms {
-        return Ok(Some(state));
-    }
-    state.paused = paused;
-    state.auto_paused_reason = if paused { reason } else { None };
-    save_state(onboard_root, &state)?;
-    Ok(Some(state))
-}
-
 /// Checks current bounded session status, automatically enforcing the hard expiry timer.
 pub fn status_session(
     onboard_root: &Path,
@@ -254,7 +234,7 @@ pub fn status_session(
     };
     Ok(SessionStatusView {
         active: state.active,
-        paused: state.paused,
+        paused: false,
         expired,
         session_id: Some(state.session_id),
         duration_secs: state.duration_secs,

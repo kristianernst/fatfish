@@ -30,8 +30,8 @@ use super::hot::{
 use super::record::PipeRecorder;
 use super::segment::{group_utterances, segment_timeline};
 use super::session::{
-    MAX_SESSION_DURATION_SECS, app_allowed, parse_duration_secs, set_paused, start_session,
-    status_session, stop_session,
+    MAX_SESSION_DURATION_SECS, app_allowed, parse_duration_secs, start_session, status_session,
+    stop_session,
 };
 use super::{base64_encode, encode_stripped_png, is_keystroke_event};
 use crate::clock::ManualClock;
@@ -934,14 +934,14 @@ fn bounded_session_cap_and_expiry() {
     assert!(!app_allowed(&st, "Messages", 15_000));
     assert!(start_session(&root, 600, vec![], Some(20_000)).is_err()); // Already active.
 
-    let paused = set_paused(&root, true, Some("out_of_scope".into()), Some(25_000))
-        .unwrap()
-        .unwrap();
-    assert!(!app_allowed(&paused, "Cursor", 25_000));
+    let active_view = status_session(&root, Some(25_000)).unwrap();
+    assert!(active_view.active);
+    assert!(!active_view.paused);
 
     // Auto-expiry after duration elapses.
     let expired_view = status_session(&root, Some(10_000 + 1800 * 1000)).unwrap();
     assert!(!expired_view.active);
+    assert!(!expired_view.paused);
     assert!(expired_view.expired);
     assert_eq!(expired_view.remaining_secs, 0);
 
