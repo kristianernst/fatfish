@@ -3556,3 +3556,153 @@ fn rpc_serves_jsonl_over_stdio_and_never_holds_lock() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+/// Warm `fatfish rpc` keeps a read-only reader open across reads while never holding `writer.lock`:
+/// external CLI writes, external `forget --all`, and `rpc` writes are all observed immediately with
+/// zero stale reads.
+#[test]
+fn rpc_warm_reader_observes_external_cli_and_rpc_writes_immediately() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let home = Home::new("rpc-warm-freshness");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    assert_eq!(home.run(&["source", "enable", "notes"], "", false).code, 0);
+
+    let mut cmd = home.command();
+    cmd.arg("--home")
+        .arg(home.0.join("h"))
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut call = |req: &str| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad json {line:?}: {e}"))
+    };
+
+    // Prime the warm reader with consecutive reads (cache populated and reused).
+    assert_eq!(call(r#"{"id":1,"cmd":"status"}"#)["ok"], true);
+    assert_eq!(
+        call(r#"{"id":2,"cmd":"recent","limit":10}"#)["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        call(r#"{"id":3,"cmd":"search","terms":"alpha"}"#)["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // External CLI write with --wait 0 while rpc stays warm and idle.
+    let ext1 = home.run(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--text",
+            "alpha external cli canary",
+            "--wait",
+            "0",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(ext1.code, 0, "external CLI write blocked: {ext1:?}");
+    let ext1_id = ext1.json()[0]["id"].as_str().unwrap().to_owned();
+
+    // Warm rpc must observe external CLI write immediately on search, recent, and show.
+    let srch1 = call(r#"{"id":4,"cmd":"search","terms":"alpha"}"#);
+    assert_eq!(srch1["ok"], true, "{srch1}");
+    assert_eq!(srch1["result"].as_array().unwrap().len(), 1);
+    assert_eq!(srch1["result"][0]["id"], ext1_id);
+
+    let rec1 = call(r#"{"id":5,"cmd":"recent","limit":10}"#);
+    assert_eq!(rec1["result"].as_array().unwrap().len(), 1);
+
+    // Write via rpc itself -> must invalidate warm reader and observe immediately.
+    let noted = call(r#"{"id":6,"cmd":"note","text":"beta rpc bridge canary","ref":"warm-b"}"#);
+    assert_eq!(noted["ok"], true, "{noted}");
+    assert_eq!(noted["result"]["status"], "ok");
+    let rpc_id = noted["result"]["id"].as_str().unwrap().to_owned();
+
+    let srch2 = call(r#"{"id":7,"cmd":"search","terms":"beta"}"#);
+    assert_eq!(srch2["result"].as_array().unwrap().len(), 1);
+    assert_eq!(srch2["result"][0]["id"], rpc_id);
+    assert_eq!(
+        call(r#"{"id":8,"cmd":"recent","limit":10}"#)["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Second external CLI write after rpc re-warmed.
+    let ext2 = home.run(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--text",
+            "gamma second external canary",
+            "--wait",
+            "0",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(ext2.code, 0, "second external CLI write blocked: {ext2:?}");
+    let srch3 = call(r#"{"id":9,"cmd":"search","terms":"gamma"}"#);
+    assert_eq!(srch3["result"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        call(r#"{"id":10,"cmd":"recent","limit":10}"#)["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // External `forget --all` must succeed without blocking, truncate WAL to 0 bytes, and be
+    // observed immediately by the warm rpc reader (including rebuilt FTS5 table).
+    let forgot = home.run(&["forget", "--all", "--yes", "--wait", "0"], "", false);
+    assert_eq!(forgot.code, 0, "external forget blocked: {forgot:?}");
+    let wal_len = fs::metadata(home.0.join("h/agents/journal.db-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert_eq!(wal_len, 0, "WAL must be truncated after external forget");
+
+    assert_eq!(
+        call(r#"{"id":11,"cmd":"recent","limit":10}"#)["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        call(r#"{"id":12,"cmd":"search","terms":"alpha"}"#)["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Subsequent rpc write + search still work cleanly after external forget.
+    let post = call(r#"{"id":13,"cmd":"note","text":"delta post forget canary"}"#);
+    assert_eq!(post["result"]["status"], "ok");
+    let srch4 = call(r#"{"id":14,"cmd":"search","terms":"delta"}"#);
+    assert_eq!(srch4["result"].as_array().unwrap().len(), 1);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

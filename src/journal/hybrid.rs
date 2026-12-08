@@ -33,13 +33,13 @@ const RECENCY_WEIGHT: f64 = 0.0002;
 const RECENCY_HALF_LIFE_DAYS: f64 = 7.0;
 /// Small-corpus raw cosine fallback threshold when `n_eff < CALIBRATION_MIN_N`
 /// (high enough to sit well above Gemma 300M's ~0.72 anisotropic cone).
-const SMALL_CORPUS_MIN_COSINE: f32 = 0.85;
+pub(super) const SMALL_CORPUS_MIN_COSINE: f32 = 0.85;
 /// Minimum distinct workspace vectors before corpus-cone centering + EV gate activate.
-const CALIBRATION_MIN_N: usize = 8;
+pub(super) const CALIBRATION_MIN_N: usize = 8;
 /// Extreme-value top-1 false-positive budget (`no-answer clean_rate >= 0.96`).
-const EV_ALPHA: f64 = 0.02;
+pub(super) const EV_ALPHA: f64 = 0.02;
 /// Minimum centered cosine required even if MAD collapses.
-const CENTERED_MIN_COSINE: f32 = 0.15;
+pub(super) const CENTERED_MIN_COSINE: f32 = 0.15;
 /// Floor for raw-cosine robust scale to guard against zero-MAD synthetic / duplicate corpora.
 const ROBUST_SCALE_FLOOR: f32 = 0.025;
 /// Minimum mean residual norm around the corpus centroid for centering to be active.
@@ -135,16 +135,58 @@ impl QuantizedVec {
         out
     }
 
-    /// Auto-vectorizable `i8 x i8 -> i32` dot product, scaled once at the end.
+    /// Auto-vectorizable 8-way unrolled `i8 x i8 -> i32` dot product, scaled once at the end.
     /// Max `|acc| = 256 * 127 * 127 = 4,129,024 << i32::MAX` (cannot overflow).
     #[inline]
     pub fn dot(&self, other: &Self) -> f32 {
-        let mut acc: i32 = 0;
-        for i in 0..DIM {
-            acc += i32::from(self.q[i]) * i32::from(other.q[i]);
-        }
-        (acc as f32) * (self.scale * other.scale)
+        (dot_i8(&self.q, &other.q) as f32) * (self.scale * other.scale)
     }
+}
+
+/// 8-way unrolled `i8 x i8 -> i32` dot product over `DIM = 256` lanes using `as_chunks::<128>()`
+/// (eight independent 16-lane accumulators). Breaks loop-carried `i32` dependencies and preserves
+/// contiguous 16-byte SIMD groups so LLVM auto-vectorizes cleanly to straight-line ARM64 NEON
+/// `sdot` (16 `sdot` across 8 independent vector accumulators) and x86_64 AVX2 while remaining
+/// bit-for-bit identical to scalar summation.
+#[inline]
+pub(crate) fn dot_i8(a: &[i8; DIM], b: &[i8; DIM]) -> i32 {
+    let (a_chunks, _) = a.as_chunks::<128>();
+    let (b_chunks, _) = b.as_chunks::<128>();
+    let mut s0: i32 = 0;
+    let mut s1: i32 = 0;
+    let mut s2: i32 = 0;
+    let mut s3: i32 = 0;
+    let mut s4: i32 = 0;
+    let mut s5: i32 = 0;
+    let mut s6: i32 = 0;
+    let mut s7: i32 = 0;
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..16 {
+            s0 += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+        for i in 16..32 {
+            s1 += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+        for i in 32..48 {
+            s2 += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+        for i in 48..64 {
+            s3 += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+        for i in 64..80 {
+            s4 += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+        for i in 80..96 {
+            s5 += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+        for i in 96..112 {
+            s6 += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+        for i in 112..128 {
+            s7 += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+    }
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
 }
 
 /// Deterministic unit vector. Tests do not need the model file.
@@ -254,14 +296,228 @@ pub(super) enum CacheShape {
     Full,
 }
 
-struct VecRow {
-    id: String,
-    payload_id: String,
-    sequence: i64,
-    wall: String,
-    feeder: String,
-    raw: QuantizedVec,
-    centered: QuantizedVec,
+const WALL_NS_UNPARSED: i64 = i64::MIN;
+
+#[inline]
+fn feeder_bit(feeder: Feeder) -> u8 {
+    match feeder {
+        Feeder::Git => 1 << 0,
+        Feeder::Note => 1 << 1,
+        Feeder::Window => 1 << 2,
+        Feeder::Shell => 1 << 3,
+        Feeder::Transcript => 1 << 4,
+        Feeder::Codex => 1 << 5,
+        Feeder::Cursor => 1 << 6,
+    }
+}
+
+fn feeder_tag(name: &str) -> u8 {
+    Feeder::parse(name).map_or(0, feeder_bit)
+}
+
+fn parse_wall_ns_compact(wall: &str) -> i64 {
+    schema::wall_ns(wall)
+        .ok()
+        .and_then(|ns| i64::try_from(ns).ok())
+        .filter(|&ns| ns != WALL_NS_UNPARSED)
+        .unwrap_or(WALL_NS_UNPARSED)
+}
+
+/// Partial top-K selection: partitions the top `cap` items in O(N) via introselect
+/// (`select_nth_unstable_by`) and sorts only those `<= cap` winners.
+pub(super) fn partial_top_k<T>(
+    items: &mut Vec<T>,
+    cap: usize,
+    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+) {
+    if cap == 0 {
+        items.clear();
+        return;
+    }
+    if items.len() > cap {
+        items.select_nth_unstable_by(cap - 1, &mut cmp);
+        items.truncate(cap);
+    }
+    items.sort_by(cmp);
+}
+
+/// Cold per-row metadata touched only for winning candidates (never during full-corpus scans).
+pub(super) struct VecMeta {
+    pub(super) id: String,
+    pub(super) sequence: i64,
+    pub(super) wall: String,
+}
+
+/// Struct-of-Arrays vector cache: contiguous 256-byte `raw_q` / `centered_q` arrays, compact
+/// scale and filter side arrays, and cold `VecMeta` kept out of the hot dot-product loop.
+pub(super) struct SoaVectors {
+    pub(super) raw_q: Vec<i8>,
+    pub(super) raw_scales: Vec<f32>,
+    pub(super) centered_q: Vec<i8>,
+    pub(super) centered_scales: Vec<f32>,
+    /// `1` when row `i` starts a new distinct `payload_id`, `0` for duplicate refs.
+    pub(super) is_new_payload: Vec<u8>,
+    /// Compact `Feeder` bitmask tag per row (populated for `CacheShape::Full`).
+    pub(super) feeder_tags: Vec<u8>,
+    /// Compact UTC nanoseconds per row (populated for `CacheShape::Full`; `WALL_NS_UNPARSED`
+    /// falls back to string comparison on `meta[i].wall`).
+    pub(super) wall_ns: Vec<i64>,
+    pub(super) meta: Vec<VecMeta>,
+}
+
+impl SoaVectors {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.raw_scales.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.raw_scales.is_empty()
+    }
+
+    /// Scans `self` against `query` using the exact corpus-cone centering + query-local MAD
+    /// extreme-value gate and returns winning `(row_index, score)` pairs.
+    pub(super) fn score_candidates(
+        &self,
+        mean: &[f32; DIM],
+        centered_active: bool,
+        n_eff: usize,
+        query: &[f32],
+        filter: &Filter,
+        since: &str,
+    ) -> Vec<(usize, f32)> {
+        let n = self.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let Ok(q_raw) = QuantizedVec::quantize(query) else {
+            return Vec::new();
+        };
+        let has_since = !since.is_empty();
+        let since_ns = if has_since {
+            parse_wall_ns_compact(since)
+        } else {
+            WALL_NS_UNPARSED
+        };
+        let has_feeders = !filter.feeders.is_empty();
+        let feeder_mask = filter.feeders.iter().fold(0u8, |m, &f| m | feeder_bit(f));
+        let unfiltered = !has_since && !has_feeders;
+
+        let matches_filter = |i: usize| -> bool {
+            if has_feeders {
+                let tag = self.feeder_tags.get(i).copied().unwrap_or(0);
+                if (tag & feeder_mask) == 0 {
+                    return false;
+                }
+            }
+            if has_since {
+                let row_ns = self.wall_ns.get(i).copied().unwrap_or(WALL_NS_UNPARSED);
+                if since_ns != WALL_NS_UNPARSED && row_ns != WALL_NS_UNPARSED {
+                    if row_ns < since_ns {
+                        return false;
+                    }
+                } else if self.meta[i].wall.as_str() < since {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let (raw_chunks, _) = self.raw_q.as_chunks::<DIM>();
+        let q_scale = q_raw.scale;
+        let mut admitted: Vec<(usize, f32)> = Vec::new();
+
+        if !centered_active || n_eff < CALIBRATION_MIN_N {
+            for (i, (chunk, &scale)) in raw_chunks.iter().zip(&self.raw_scales).enumerate() {
+                if !unfiltered && !matches_filter(i) {
+                    continue;
+                }
+                let score = (dot_i8(chunk, &q_raw.q) as f32) * (scale * q_scale);
+                if score >= SMALL_CORPUS_MIN_COSINE {
+                    admitted.push((i, score));
+                }
+            }
+            return admitted;
+        }
+
+        let mut all_raw = vec![0.0f32; n];
+        let mut max_raw = f32::NEG_INFINITY;
+        if unfiltered {
+            for ((dst, chunk), &scale) in all_raw
+                .iter_mut()
+                .zip(raw_chunks.iter())
+                .zip(&self.raw_scales)
+            {
+                let raw = (dot_i8(chunk, &q_raw.q) as f32) * (scale * q_scale);
+                *dst = raw;
+                if raw > max_raw {
+                    max_raw = raw;
+                }
+            }
+        } else {
+            for (i, ((dst, chunk), &scale)) in all_raw
+                .iter_mut()
+                .zip(raw_chunks.iter())
+                .zip(&self.raw_scales)
+                .enumerate()
+            {
+                let raw = (dot_i8(chunk, &q_raw.q) as f32) * (scale * q_scale);
+                *dst = raw;
+                if raw > max_raw && matches_filter(i) {
+                    max_raw = raw;
+                }
+            }
+        }
+
+        let mut dist_raw = if n == n_eff {
+            all_raw.clone()
+        } else {
+            let mut dist = Vec::with_capacity(n_eff);
+            for (&raw, &is_new) in all_raw.iter().zip(&self.is_new_payload) {
+                if is_new != 0 {
+                    dist.push(raw);
+                }
+            }
+            dist
+        };
+        if !max_raw.is_finite() || dist_raw.is_empty() {
+            return Vec::new();
+        }
+
+        // Gate admission on query-local raw cosine z-scores: invariant to any
+        // anisotropic cone offset without creating spurious `-mean` alignment
+        // between unrelated out-of-cluster queries and notes on clustered corpora.
+        let (raw_med, raw_scale) = robust_location_scale(&mut dist_raw);
+        let z_top = extreme_value_z_top(n_eff, EV_ALPHA);
+        let z_max = f64::from(max_raw - raw_med) / f64::from(raw_scale);
+        if !z_max.is_finite() || z_max < z_top {
+            return Vec::new();
+        }
+        let z_cut = relative_z_cut(z_top, z_max);
+        let raw_cut = raw_med + (z_cut as f32) * raw_scale;
+        let q_ctr = center_and_quantize(query, mean);
+        let (ctr_chunks, _) = self.centered_q.as_chunks::<DIM>();
+
+        for (i, &raw) in all_raw.iter().enumerate() {
+            if raw >= raw_cut && (unfiltered || matches_filter(i)) {
+                // Rank admitted candidates by centered cosine to suppress hub distractors.
+                let rank_score = match q_ctr.as_ref() {
+                    Some(qc) => {
+                        let ctr = (dot_i8(&ctr_chunks[i], &qc.q) as f32)
+                            * (self.centered_scales[i] * qc.scale);
+                        if ctr < CENTERED_MIN_COSINE {
+                            continue;
+                        }
+                        ctr
+                    }
+                    None => raw,
+                };
+                admitted.push((i, rank_score));
+            }
+        }
+        admitted
+    }
 }
 
 struct Cache {
@@ -272,12 +528,12 @@ struct Cache {
     mean: [f32; DIM],
     centered_active: bool,
     n_eff: usize,
-    rows: Vec<VecRow>,
+    vectors: SoaVectors,
 }
 
 #[derive(Default)]
 pub(super) struct Embed {
-    encoder: Option<Arc<dyn Encoder>>,
+    pub(super) encoder: Option<Arc<dyn Encoder>>,
     generation: u64,
     cache: Option<Cache>,
     /// Installed model, loaded on the first query that has vectors to rank.
@@ -522,14 +778,13 @@ impl Journal {
         }
         let mut ranked: Vec<(String, Fused)> = scores.into_iter().collect();
         // Smooth score primary; ties break by wall_start_utc DESC, then device_sequence DESC, then id ASC.
-        ranked.sort_by(|a, b| {
+        partial_top_k(&mut ranked, cap, |a, b| {
             b.1.score
                 .total_cmp(&a.1.score)
                 .then_with(|| b.1.wall.cmp(&a.1.wall))
                 .then_with(|| b.1.sequence.cmp(&a.1.sequence))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        ranked.truncate(cap);
         Ok(Some(ranked.into_iter().map(|(id, _)| id).collect()))
     }
 
@@ -601,122 +856,55 @@ impl Journal {
         self.ensure_cache(workspace, model, shape)?;
         let embed = self.embed.borrow();
         let cache = embed.cache.as_ref().ok_or("embedding_cache")?;
-        if cache.rows.is_empty() {
+        if cache.vectors.is_empty() || cap == 0 {
             return Ok(Vec::new());
         }
 
         let has_meta = cache.shape == CacheShape::Full;
-        let matches_filter = |row: &VecRow| -> bool {
-            if !since.is_empty() && row.wall.as_str() < since {
-                return false;
-            }
-            if !filter.feeders.is_empty()
-                && !filter
-                    .feeders
-                    .iter()
-                    .any(|feeder| feeder.id() == row.feeder)
-            {
-                return false;
-            }
-            true
-        };
-
-        let mut scored_full: Vec<(String, String, i64, f32)> = Vec::new();
-        let mut scored_lean: Vec<(String, f32)> = Vec::new();
-        if !cache.centered_active || cache.n_eff < CALIBRATION_MIN_N {
-            let Ok(q_raw) = QuantizedVec::quantize(query) else {
-                return Ok(Vec::new());
-            };
-            for row in &cache.rows {
-                if !matches_filter(row) {
-                    continue;
-                }
-                let score = row.raw.dot(&q_raw);
-                if score >= SMALL_CORPUS_MIN_COSINE {
-                    if has_meta {
-                        scored_full.push((row.id.clone(), row.wall.clone(), row.sequence, score));
-                    } else {
-                        scored_lean.push((row.id.clone(), score));
-                    }
-                }
-            }
-        } else {
-            let Ok(q_raw) = QuantizedVec::quantize(query) else {
-                return Ok(Vec::new());
-            };
-            let mut all_raw = Vec::with_capacity(cache.rows.len());
-            let mut dist_raw = Vec::with_capacity(cache.n_eff);
-            let mut max_raw = f32::NEG_INFINITY;
-            let mut prev_payload: Option<&str> = None;
-
-            for row in &cache.rows {
-                let raw = row.raw.dot(&q_raw);
-                all_raw.push(raw);
-                if matches_filter(row) && raw > max_raw {
-                    max_raw = raw;
-                }
-                if prev_payload != Some(row.payload_id.as_str()) {
-                    dist_raw.push(raw);
-                    prev_payload = Some(row.payload_id.as_str());
-                }
-            }
-            if !max_raw.is_finite() || dist_raw.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            // Gate admission on query-local raw cosine z-scores: invariant to any
-            // anisotropic cone offset without creating spurious `-mean` alignment
-            // between unrelated out-of-cluster queries and notes on clustered corpora.
-            let (raw_med, raw_scale) = robust_location_scale(&mut dist_raw);
-            let z_top = extreme_value_z_top(cache.n_eff, EV_ALPHA);
-            let z_max = f64::from(max_raw - raw_med) / f64::from(raw_scale);
-            if !z_max.is_finite() || z_max < z_top {
-                return Ok(Vec::new());
-            }
-            let z_cut = relative_z_cut(z_top, z_max);
-            let raw_cut = raw_med + (z_cut as f32) * raw_scale;
-            let q_ctr = center_and_quantize(query, &cache.mean);
-
-            for (row, raw) in cache.rows.iter().zip(all_raw.into_iter()) {
-                if raw >= raw_cut && matches_filter(row) {
-                    // Rank admitted candidates by centered cosine to suppress hub distractors.
-                    let rank_score = match q_ctr.as_ref() {
-                        Some(qc) => {
-                            let ctr = row.centered.dot(qc);
-                            if ctr < CENTERED_MIN_COSINE {
-                                continue;
-                            }
-                            ctr
-                        }
-                        None => raw,
-                    };
-                    if has_meta {
-                        scored_full.push((
-                            row.id.clone(),
-                            row.wall.clone(),
-                            row.sequence,
-                            rank_score,
-                        ));
-                    } else {
-                        scored_lean.push((row.id.clone(), rank_score));
-                    }
-                }
-            }
+        let mut admitted = cache.vectors.score_candidates(
+            &cache.mean,
+            cache.centered_active,
+            cache.n_eff,
+            query,
+            filter,
+            since,
+        );
+        if admitted.is_empty() {
+            return Ok(Vec::new());
         }
+
+        if has_meta {
+            let meta = &cache.vectors.meta;
+            partial_top_k(&mut admitted, cap, |a, b| {
+                let ma = &meta[a.0];
+                let mb = &meta[b.0];
+                b.1.total_cmp(&a.1)
+                    .then_with(|| mb.wall.cmp(&ma.wall))
+                    .then_with(|| mb.sequence.cmp(&ma.sequence))
+                    .then_with(|| ma.id.cmp(&mb.id))
+            });
+            return Ok(admitted
+                .into_iter()
+                .map(|(i, score)| {
+                    let m = &meta[i];
+                    (m.id.clone(), m.wall.clone(), m.sequence, score)
+                })
+                .collect());
+        }
+
+        let scored_lean: Vec<(String, f32)> = admitted
+            .into_iter()
+            .map(|(i, score)| (cache.vectors.meta[i].id.clone(), score))
+            .collect();
         drop(embed);
 
-        let mut scored = if has_meta {
-            scored_full
-        } else {
-            self.attach_candidate_meta(workspace, now, scored_lean)?
-        };
-        scored.sort_by(|a, b| {
+        let mut scored = self.attach_candidate_meta(workspace, now, scored_lean)?;
+        partial_top_k(&mut scored, cap, |a, b| {
             b.3.total_cmp(&a.3)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        scored.truncate(cap);
         Ok(scored)
     }
 
@@ -788,7 +976,16 @@ impl Journal {
         shape: CacheShape,
     ) -> Result<Cache, String> {
         let now = canonical(&self.now())?;
-        let mut raw_rows: Vec<(String, String, i64, String, String, QuantizedVec)> = Vec::new();
+        let mut raw_q: Vec<i8> = Vec::new();
+        let mut raw_scales: Vec<f32> = Vec::new();
+        let mut is_new_payload: Vec<u8> = Vec::new();
+        let mut feeder_tags: Vec<u8> = Vec::new();
+        let mut wall_ns: Vec<i64> = Vec::new();
+        let mut meta: Vec<VecMeta> = Vec::new();
+        let mut sum = [0.0f64; DIM];
+        let mut n_eff = 0usize;
+        let mut prev_payload: Option<String> = None;
+
         let mut after_payload = String::new();
         let mut after_obs = String::new();
         let sql = match shape {
@@ -814,7 +1011,7 @@ impl Journal {
                 let obs_id = text(&row[1])?.to_owned();
                 after_payload.clone_from(&payload_id);
                 after_obs.clone_from(&obs_id);
-                match shape {
+                let (sequence, wall, feeder, raw) = match shape {
                     CacheShape::Lean => {
                         let Cell::Blob(bytes) = &row[2] else {
                             continue;
@@ -822,7 +1019,7 @@ impl Journal {
                         let Some(raw) = QuantizedVec::from_bytes(bytes) else {
                             continue;
                         };
-                        raw_rows.push((obs_id, payload_id, 0, String::new(), String::new(), raw));
+                        (0, String::new(), None, raw)
                     }
                     CacheShape::Full => {
                         let Cell::Blob(bytes) = &row[5] else {
@@ -831,16 +1028,35 @@ impl Journal {
                         let Some(raw) = QuantizedVec::from_bytes(bytes) else {
                             continue;
                         };
-                        raw_rows.push((
-                            obs_id,
-                            payload_id,
+                        (
                             integer(row[2].clone())?,
                             text(&row[3])?.to_owned(),
-                            text(&row[4])?.to_owned(),
+                            Some(text(&row[4])?),
                             raw,
-                        ));
+                        )
                     }
+                };
+                let is_new = prev_payload.as_deref() != Some(payload_id.as_str());
+                if is_new {
+                    let deq = raw.dequantize();
+                    for (acc, &v) in sum.iter_mut().zip(deq.iter()) {
+                        *acc += f64::from(v);
+                    }
+                    n_eff += 1;
+                    prev_payload = Some(payload_id);
                 }
+                raw_q.extend_from_slice(&raw.q);
+                raw_scales.push(raw.scale);
+                is_new_payload.push(u8::from(is_new));
+                if let Some(feeder) = feeder {
+                    feeder_tags.push(feeder_tag(feeder));
+                    wall_ns.push(parse_wall_ns_compact(&wall));
+                }
+                meta.push(VecMeta {
+                    id: obs_id,
+                    sequence,
+                    wall,
+                });
             }
             if batch.len() < 500 {
                 break;
@@ -848,19 +1064,6 @@ impl Journal {
         }
 
         // Compute per-workspace centroid over unique payload vectors.
-        let mut sum = [0.0f64; DIM];
-        let mut n_eff = 0usize;
-        let mut prev_payload: Option<&str> = None;
-        for row in &raw_rows {
-            if prev_payload != Some(row.1.as_str()) {
-                let deq = row.5.dequantize();
-                for (acc, &v) in sum.iter_mut().zip(deq.iter()) {
-                    *acc += f64::from(v);
-                }
-                n_eff += 1;
-                prev_payload = Some(row.1.as_str());
-            }
-        }
         let mut mean = [0.0f32; DIM];
         if n_eff > 0 {
             let inv = 1.0 / (n_eff as f64);
@@ -871,44 +1074,36 @@ impl Journal {
 
         let mut spread_sum = 0.0f64;
         let mut spread_count = 0usize;
-        let mut prev_payload: Option<String> = None;
-        let mut rows = Vec::with_capacity(raw_rows.len());
-        for (id, payload_id, sequence, wall, feeder, raw) in raw_rows {
-            let deq = raw.dequantize();
+        let mut centered_q = Vec::with_capacity(raw_q.len());
+        let mut centered_scales = Vec::with_capacity(raw_scales.len());
+        let (raw_chunks, _) = raw_q.as_chunks::<DIM>();
+        for ((chunk, &scale), &is_new) in raw_chunks.iter().zip(&raw_scales).zip(&is_new_payload) {
             let mut diff = [0.0f32; DIM];
             let mut norm_sq = 0.0f32;
             for i in 0..DIM {
-                let d = deq[i] - mean[i];
+                let d = f32::from(chunk[i]) * scale - mean[i];
                 diff[i] = d;
                 norm_sq += d * d;
             }
             let norm = norm_sq.sqrt();
-            if prev_payload.as_deref() != Some(payload_id.as_str()) {
+            if is_new != 0 {
                 spread_sum += f64::from(norm);
                 spread_count += 1;
-                prev_payload = Some(payload_id.clone());
             }
             let centered = if norm > 1e-5 {
                 let inv = 1.0 / norm;
                 for d in &mut diff {
                     *d *= inv;
                 }
-                QuantizedVec::quantize(&diff).unwrap_or(raw)
+                QuantizedVec::quantize(&diff).unwrap_or(QuantizedVec { scale, q: *chunk })
             } else {
                 QuantizedVec {
                     scale: 0.0,
                     q: [0i8; DIM],
                 }
             };
-            rows.push(VecRow {
-                id,
-                payload_id,
-                sequence,
-                wall,
-                feeder,
-                raw,
-                centered,
-            });
+            centered_q.extend_from_slice(&centered.q);
+            centered_scales.push(centered.scale);
         }
         let mean_spread = if spread_count > 0 {
             (spread_sum / spread_count as f64) as f32
@@ -925,7 +1120,16 @@ impl Journal {
             mean,
             centered_active,
             n_eff,
-            rows,
+            vectors: SoaVectors {
+                raw_q,
+                raw_scales,
+                centered_q,
+                centered_scales,
+                is_new_payload,
+                feeder_tags,
+                wall_ns,
+                meta,
+            },
         })
     }
 
@@ -939,7 +1143,7 @@ impl Journal {
     }
 }
 
-fn center_and_quantize(query: &[f32], mean: &[f32; DIM]) -> Option<QuantizedVec> {
+pub(super) fn center_and_quantize(query: &[f32], mean: &[f32; DIM]) -> Option<QuantizedVec> {
     if query.len() != DIM {
         return None;
     }
@@ -964,14 +1168,16 @@ fn center_and_quantize(query: &[f32], mean: &[f32; DIM]) -> Option<QuantizedVec>
 /// Computes `(median, robust_sigma)` in O(N) via introselect (`select_nth_unstable_by`)
 /// using Gaussian-consistent MAD (`1.4826 * MAD`, 50% breakdown point so topic clusters
 /// occupying up to a quarter of a small corpus cannot inflate scale like an upper quartile).
-fn robust_location_scale(scores: &mut [f32]) -> (f32, f32) {
+pub(super) fn robust_location_scale(scores: &mut [f32]) -> (f32, f32) {
     let n = scores.len();
     let mid = n / 2;
     let (_, med_ref, _) = scores.select_nth_unstable_by(mid, f32::total_cmp);
     let median = *med_ref;
 
-    let mut devs: Vec<f32> = scores.iter().map(|&s| (s - median).abs()).collect();
-    let (_, mad_ref, _) = devs.select_nth_unstable_by(mid, f32::total_cmp);
+    for s in scores.iter_mut() {
+        *s = (*s - median).abs();
+    }
+    let (_, mad_ref, _) = scores.select_nth_unstable_by(mid, f32::total_cmp);
     let sigma_mad = 1.4826 * *mad_ref;
     let scale = sigma_mad.max(ROBUST_SCALE_FLOOR);
     (median, scale)
@@ -997,7 +1203,7 @@ pub fn backfill_installed_at(
 }
 
 #[cfg(any(feature = "embed-ort", test))]
-trait EncoderHandle {
+pub(super) trait EncoderHandle {
     fn as_encoder(&self) -> &dyn Encoder;
 }
 
@@ -1019,6 +1225,7 @@ impl EncoderHandle for Arc<dyn Encoder> {
 /// lock-wait backoff and workspace checks without a redundant open/drop round trip).
 pub(crate) fn backfill_installed_with<Err: From<String>>(
     model: &Path,
+    wait: std::time::Duration,
     open: impl FnMut() -> Result<Journal, Err>,
 ) -> Result<u64, Err> {
     #[cfg(feature = "embed-ort")]
@@ -1028,11 +1235,11 @@ pub(crate) fn backfill_installed_with<Err: From<String>>(
             EmbedLock::Busy => return Ok(0),
             EmbedLock::Unavailable => None,
         };
-        backfill_batches(MODEL_ID, open, || load_installed_encoder(model))
+        backfill_batches(MODEL_ID, wait, open, || load_installed_encoder(model))
     }
     #[cfg(not(feature = "embed-ort"))]
     {
-        let _ = model;
+        let _ = (model, wait);
         let mut open = open;
         drop(open()?);
         Ok(0)
@@ -1048,7 +1255,7 @@ fn backfill_installed_clocked(
     #[cfg(feature = "embed-ort")]
     {
         let cipher = VerifiedCipher::linked()?;
-        backfill_installed_with(model, || {
+        backfill_installed_with(model, std::time::Duration::ZERO, || {
             let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
             Journal::open_clocked(&cipher, directory, key, false, open_clock, None)
         })
@@ -1123,6 +1330,7 @@ pub(crate) fn backfill_with(
 ) -> Result<u64, String> {
     backfill_batches(
         encoder.model_id(),
+        std::time::Duration::ZERO,
         || {
             let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
             Journal::open_clocked(cipher, directory, key, false, open_clock, None)
@@ -1132,20 +1340,23 @@ pub(crate) fn backfill_with(
 }
 
 #[cfg(any(feature = "embed-ort", test))]
-fn backfill_batches<E: EncoderHandle, Err: From<String>>(
+pub(super) fn backfill_batches<E: EncoderHandle, Err: From<String>>(
     model_id: &str,
+    wait: std::time::Duration,
     mut open: impl FnMut() -> Result<Journal, Err>,
     load_encoder: impl FnOnce() -> Result<E, String>,
 ) -> Result<u64, Err> {
-    let (mut batch, mut after_rowid) = {
-        let journal = open()?;
-        journal
-            .missing_batch_after(model_id, 0)
-            .map_err(Err::from)?
-    };
+    let mut journal = open()?;
+    let (mut dev, mut ino, mut dv, mut sv) = journal.db_state_stamp().map_err(Err::from)?;
+    let (mut batch, mut after_rowid) = journal
+        .missing_batch_after(model_id, 0)
+        .map_err(Err::from)?;
     if batch.is_empty() {
         return Ok(0);
     }
+    // Keep SQLCipher open across batches while releasing writer.lock whenever the encoder runs,
+    // so concurrent writers never stall behind inference and per-batch write locks stay short.
+    journal.release_writer_lock();
     let encoder = load_encoder().map_err(Err::from)?;
     let encoder = encoder.as_encoder();
     let enc_model_id = encoder.model_id();
@@ -1156,14 +1367,24 @@ fn backfill_batches<E: EncoderHandle, Err: From<String>>(
         if vecs.len() != batch.len() {
             return Err(Err::from("embedding_batch_mismatch".into()));
         }
-        let journal = open()?;
+        journal
+            .acquire_writer_lock_waiting(wait)
+            .map_err(Err::from)?;
+        let same_db = journal
+            .sync_writer_after_unlock(dev, ino, &mut dv, &mut sv)
+            .map_err(Err::from)?;
+        if !same_db {
+            drop(journal);
+            journal = open()?;
+            (dev, ino, dv, sv) = journal.db_state_stamp().map_err(Err::from)?;
+        }
         stored += journal
             .store_embeddings_batch(&batch, enc_model_id, &vecs)
             .map_err(Err::from)?;
         let (next_batch, next_rowid) = journal
             .missing_batch_after(enc_model_id, after_rowid)
             .map_err(Err::from)?;
-        drop(journal);
+        journal.release_writer_lock();
         batch = next_batch;
         after_rowid = next_rowid;
     }

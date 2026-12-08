@@ -29,7 +29,7 @@ use views::{cleanup_forgotten_onboard_views, exclude_from_backup, surface_one_ho
 
 use std::fs::{self, DirBuilder};
 use std::io::Write;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -1150,6 +1150,267 @@ impl Reader {
     }
 }
 
+/// Hourly refresh cadence matching `evict::EXPIRY_CADENCE_SECS`, so a long-lived `rpc`
+/// reader periodically re-runs physical expiry and drops any expired vectors from RAM.
+const PERSISTENT_EXPIRY_REFRESH_NS: u64 = 3_600_000_000_000;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct KeyIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nsec: i64,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+struct CachedReader {
+    reader: Reader,
+    key_id: KeyIdentity,
+    journal_dir_id: FileIdentity,
+    db_path: PathBuf,
+    db_id: FileIdentity,
+    data_version: i64,
+    schema_version: i64,
+    checked_wall_ns: u64,
+}
+
+/// Persistent read-only `Reader` cache for `fatfish rpc`: keeps SQLCipher, the
+/// prepared-statement LRU, and the in-memory vector cache warm across read commands
+/// while never holding `writer.lock` across idle waits.
+#[derive(Default)]
+pub struct ReaderCache {
+    cached: Option<CachedReader>,
+    #[cfg(test)]
+    opens: u64,
+    #[cfg(test)]
+    reuses: u64,
+    #[cfg(test)]
+    external_reloads: u64,
+}
+
+impl ReaderCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops the cached connection immediately, finalizing every prepared statement and
+    /// releasing SQLCipher state. Called on every write command, storage/I/O error, and shutdown.
+    pub fn invalidate(&mut self) {
+        self.cached = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (bool, u64, u64, u64) {
+        (
+            self.cached.is_some(),
+            self.opens,
+            self.reuses,
+            self.external_reloads,
+        )
+    }
+
+    /// Runs `f` against a warm read-only `Reader`, checking file/key identity and
+    /// `PRAGMA data_version` before reuse. Acquires a shared `writer.lock` only for the
+    /// duration of `f` and drops it before returning.
+    pub fn with_reader<T>(
+        &mut self,
+        paths: &Paths,
+        clock: Rc<dyn WallClock>,
+        wait: Duration,
+        f: impl FnOnce(&Reader) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if wait > MAX_WAIT {
+            return Err(Error::of("usage"));
+        }
+        let now_ns = clock.wall_ns();
+        let still_valid = self.cached.as_ref().is_some_and(|c| {
+            key_identity(paths) == Some(c.key_id)
+                && dir_identity(&paths.journal) == Some(c.journal_dir_id)
+                && regular_file_identity(&c.db_path) == Some(c.db_id)
+                && now_ns >= c.checked_wall_ns
+                && now_ns - c.checked_wall_ns < PERSISTENT_EXPIRY_REFRESH_NS
+        });
+        if !still_valid {
+            self.cached = None;
+        }
+
+        if self.cached.is_some() {
+            let lock_res = {
+                let c = self.cached.as_ref().expect("checked");
+                lock_shared_waiting(c.reader.journal(), wait)
+            };
+            let _guard = match lock_res {
+                Ok(guard) => guard,
+                Err(err) => {
+                    self.cached = None;
+                    return Err(err);
+                }
+            };
+            let sync_res = {
+                let c = self.cached.as_mut().expect("checked");
+                c.reader
+                    .journal()
+                    .sync_external_changes(&mut c.data_version, &mut c.schema_version)
+            };
+            match sync_res {
+                Ok(changed) => {
+                    #[cfg(test)]
+                    {
+                        self.reuses += 1;
+                        if changed {
+                            self.external_reloads += 1;
+                        }
+                    }
+                    let c = self.cached.as_ref().expect("checked");
+                    if changed && !c.reader.journal().has_encoder() {
+                        journal::attach_installed_model(c.reader.journal(), &paths.key);
+                    }
+                    let res = f(&c.reader);
+                    drop(_guard);
+                    if res.as_ref().is_err_and(should_invalidate_on_error) {
+                        self.cached = None;
+                    }
+                    return res;
+                }
+                Err(_) => {
+                    drop(_guard);
+                    self.cached = None;
+                }
+            }
+        }
+
+        let key = read_key(paths)?;
+        let key_id = key_identity(paths);
+        let journal_dir_id = dir_identity(&paths.journal);
+        match waiting(paths, &key, wait, false, || {
+            Journal::open_persistent_read_with_views(
+                &paths.journal,
+                key.as_ref(),
+                Box::new(clock.clone()),
+                Some(paths.views.clone()),
+            )
+        }) {
+            Ok((journal, _guard, data_version, schema_version)) => {
+                if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
+                    return Err(Error::of("workspace_mismatch"));
+                }
+                journal::attach_installed_model(&journal, &paths.key);
+                #[cfg(test)]
+                {
+                    self.opens += 1;
+                }
+                let db_path = journal.directory().join("journal.db");
+                let db_id = regular_file_identity(&db_path);
+                let reader = Reader(journal);
+                let res = f(&reader);
+                drop(_guard);
+                if res.as_ref().is_err_and(should_invalidate_on_error) {
+                    return res;
+                }
+                if let (Some(key_id), Some(journal_dir_id), Some(db_id)) =
+                    (key_id, journal_dir_id, db_id)
+                {
+                    self.cached = Some(CachedReader {
+                        reader,
+                        key_id,
+                        journal_dir_id,
+                        db_path,
+                        db_id,
+                        data_version,
+                        schema_version,
+                        checked_wall_ns: now_ns,
+                    });
+                }
+                res
+            }
+            Err(err) if is_readonly_shm_open_error(&err) => {
+                let reader = Reader::open(paths, clock, wait)?;
+                f(&reader)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn should_invalidate_on_error(err: &Error) -> bool {
+    !matches!(err.code, "not_found" | "usage" | "budget_invalid")
+}
+
+fn is_readonly_shm_open_error(err: &Error) -> bool {
+    err.code == "journal_read_only" || err.detail.as_deref() == Some("sqlite_query_14")
+}
+
+fn key_identity(paths: &Paths) -> Option<KeyIdentity> {
+    let meta = fs::symlink_metadata(&paths.key).ok()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.uid() != euid
+        || meta.len() != 32
+        || meta.mode() & 0o077 != 0
+    {
+        return None;
+    }
+    key_dir_private(paths).ok()?;
+    Some(KeyIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_secs: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+    })
+}
+
+fn dir_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    Some(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn regular_file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn lock_shared_waiting(
+    journal: &Journal,
+    wait: Duration,
+) -> Result<journal::SharedLockGuard, Error> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match journal.lock_shared() {
+            Err(code)
+                if code == "journal_writer_already_open" && start.elapsed() + delay <= wait =>
+            {
+                let mut jitter = [0u8];
+                let _ = fill_random(&mut jitter);
+                std::thread::sleep(delay + delay * u32::from(jitter[0]) / 512);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            result => return result.map_err(Error::from),
+        }
+    }
+}
+
 impl Engine {
     /// Encode live text that has no vector yet. The journal lock is dropped
     /// while the encoder runs, and each write checks the payload is still live.
@@ -1159,7 +1420,7 @@ impl Engine {
         }
         let key = read_key(paths)?;
         let mut validated_workspace = false;
-        journal::backfill_installed_with(&journal::model_dir(&paths.key), || {
+        journal::backfill_installed_with(&journal::model_dir(&paths.key), wait, || {
             let journal = open_waiting(paths, &key, &clock, wait)?;
             if !validated_workspace {
                 if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {

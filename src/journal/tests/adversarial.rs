@@ -167,7 +167,7 @@ fn drop_releases_writer_lock_despite_inherited_fd() {
     let fixture = Fixture::new();
     let journal = fixture.create();
     // Drop path only; a forked child holds this copy of the lock fd until its exec.
-    let inherited = journal._lock.0.try_clone().unwrap();
+    let inherited = journal._lock.as_ref().unwrap().0.try_clone().unwrap();
     drop(journal);
     let _ = fixture.reopen();
     drop(inherited);

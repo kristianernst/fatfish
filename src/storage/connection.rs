@@ -3,7 +3,8 @@ use super::BUILD;
 use super::{CipherInfo, StorageProbe, build_pin};
 #[cfg(test)]
 use serde_json::Value;
-use std::ffi::{CStr, CString, c_int, c_void};
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_int, c_uint, c_void};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -12,6 +13,8 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+const STMT_CACHE_CAP: usize = 64;
+const SQLITE_PREPARE_PERSISTENT: c_uint = 0x01;
 const SQLITE_OPEN_READONLY: c_int = 1;
 const SQLITE_OPEN_READWRITE: c_int = 2;
 const SQLITE_OPEN_URI: c_int = 0x40;
@@ -22,7 +25,7 @@ use openssl_sys as _;
 
 /// Symbols from the statically linked SQLCipher (build.rs). Signatures match sqlite3.h.
 mod linked {
-    use std::ffi::{c_char, c_int, c_void};
+    use std::ffi::{c_char, c_int, c_uint, c_void};
     type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
     unsafe extern "C" {
         pub(super) fn sqlite3_initialize() -> c_int;
@@ -32,16 +35,21 @@ mod linked {
             flags: c_int,
             vfs: *const c_char,
         ) -> c_int;
-        pub(super) fn sqlite3_close(db: *mut c_void) -> c_int;
-        pub(super) fn sqlite3_prepare_v2(
+        pub(super) fn sqlite3_close_v2(db: *mut c_void) -> c_int;
+        pub(super) fn sqlite3_prepare_v3(
             db: *mut c_void,
             sql: *const c_char,
             n: c_int,
+            prep_flags: c_uint,
             stmt: *mut *mut c_void,
             tail: *mut *const c_char,
         ) -> c_int;
         pub(super) fn sqlite3_step(stmt: *mut c_void) -> c_int;
+        pub(super) fn sqlite3_reset(stmt: *mut c_void) -> c_int;
+        pub(super) fn sqlite3_clear_bindings(stmt: *mut c_void) -> c_int;
         pub(super) fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
+        #[cfg(test)]
+        pub(super) fn sqlite3_next_stmt(db: *mut c_void, stmt: *mut c_void) -> *mut c_void;
         pub(super) fn sqlite3_column_count(stmt: *mut c_void) -> c_int;
         pub(super) fn sqlite3_column_type(stmt: *mut c_void, i: c_int) -> c_int;
         pub(super) fn sqlite3_column_text(stmt: *mut c_void, i: c_int) -> *const u8;
@@ -109,8 +117,151 @@ impl Zeroize for Cell {
     }
 }
 
+struct CachedStmt {
+    hash: u64,
+    sql: String,
+    handle: *mut c_void,
+}
+
+/// Bounded LRU prepared-statement cache (MRU at the back, LRU at index 0).
+struct StmtCache {
+    entries: Vec<CachedStmt>,
+    #[cfg(test)]
+    prepared: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    evictions: u64,
+    #[cfg(test)]
+    finalized: u64,
+}
+
+impl StmtCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            #[cfg(test)]
+            prepared: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            evictions: 0,
+            #[cfg(test)]
+            finalized: 0,
+        }
+    }
+
+    fn take(&mut self, sql: &str, hash: u64) -> Option<CachedStmt> {
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .rposition(|e| e.hash == hash && e.sql == sql)
+        {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return Some(self.entries.remove(idx));
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        None
+    }
+
+    fn put(&mut self, entry: CachedStmt) {
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .rposition(|e| e.hash == entry.hash && e.sql == entry.sql)
+        {
+            let dup = self.entries.remove(idx);
+            self.finalize_handle(dup.handle);
+        }
+        while self.entries.len() >= STMT_CACHE_CAP {
+            let evicted = self.entries.remove(0);
+            #[cfg(test)]
+            {
+                self.evictions += 1;
+            }
+            self.finalize_handle(evicted.handle);
+        }
+        self.entries.push(entry);
+    }
+
+    fn clear(&mut self) {
+        let handles: Vec<*mut c_void> = self.entries.drain(..).map(|e| e.handle).collect();
+        for handle in handles {
+            self.finalize_handle(handle);
+        }
+    }
+
+    fn finalize_handle(&mut self, handle: *mut c_void) {
+        if !handle.is_null() {
+            #[cfg(test)]
+            {
+                self.finalized += 1;
+            }
+            // SAFETY: `handle` is an owned live statement whose bindings were cleared before caching.
+            unsafe { linked::sqlite3_finalize(handle) };
+        }
+    }
+}
+
+fn hash_sql(sql: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in sql.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn leading_keyword(sql: &str) -> &str {
+    let trimmed = sql.trim_start();
+    let end = trimmed.bytes().take_while(u8::is_ascii_alphabetic).count();
+    &trimmed[..end]
+}
+
+fn is_cacheable_sql(sql: &str) -> bool {
+    let kw = leading_keyword(sql);
+    if kw.eq_ignore_ascii_case("SELECT")
+        || kw.eq_ignore_ascii_case("WITH")
+        || kw.eq_ignore_ascii_case("INSERT")
+        || kw.eq_ignore_ascii_case("UPDATE")
+        || kw.eq_ignore_ascii_case("DELETE")
+        || kw.eq_ignore_ascii_case("REPLACE")
+        || kw.eq_ignore_ascii_case("BEGIN")
+        || kw.eq_ignore_ascii_case("COMMIT")
+        || kw.eq_ignore_ascii_case("END")
+        || kw.eq_ignore_ascii_case("ROLLBACK")
+        || kw.eq_ignore_ascii_case("SAVEPOINT")
+        || kw.eq_ignore_ascii_case("RELEASE")
+    {
+        return true;
+    }
+    let trimmed = sql.trim();
+    trimmed.eq_ignore_ascii_case("PRAGMA data_version")
+        || trimmed.eq_ignore_ascii_case("PRAGMA schema_version")
+}
+
+fn invalidates_stmt_cache(sql: &str) -> bool {
+    let kw = leading_keyword(sql);
+    kw.eq_ignore_ascii_case("CREATE")
+        || kw.eq_ignore_ascii_case("DROP")
+        || kw.eq_ignore_ascii_case("ALTER")
+        || kw.eq_ignore_ascii_case("ANALYZE")
+        || kw.eq_ignore_ascii_case("VACUUM")
+}
+
 pub(crate) struct Connection {
     handle: *mut c_void,
+    cache: RefCell<StmtCache>,
 }
 
 /// SQLCipher uses `x'<64 hex>'` as the raw AES key directly (no PBKDF2 stretching).
@@ -172,7 +323,10 @@ impl Connection {
         if handle.is_null() {
             return Err(format!("sqlite_open_{}", status & 255));
         }
-        let connection = Self { handle };
+        let connection = Self {
+            handle,
+            cache: RefCell::new(StmtCache::new()),
+        };
         if status != 0 {
             return Err(format!("sqlite_open_{}", status & 255));
         }
@@ -214,19 +368,129 @@ impl Connection {
         Ok(())
     }
 
+    /// Finalizes and evicts every cached prepared statement on this connection.
+    pub(crate) fn clear_statement_cache(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stmt_cache_stats(&self) -> (usize, u64, u64, u64, u64) {
+        let cache = self.cache.borrow();
+        (
+            cache.entries.len(),
+            cache.hits,
+            cache.misses,
+            cache.evictions,
+            cache.finalized,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_sqlite_stmt(&self) -> bool {
+        // SAFETY: `self.handle` is a live connection; null cursor returns the first open stmt.
+        !unsafe { linked::sqlite3_next_stmt(self.handle, std::ptr::null_mut()) }.is_null()
+    }
+
     fn prepare<'a>(&'a self, sql: &str, params: &'a [Param<'a>]) -> Result<Statement<'a>, String> {
         if sql.len() > MAX_TEXT_BYTES {
             return Err("sql_limit".into());
         }
-        let sql = CString::new(sql).map_err(|_| "invalid_sql")?;
+        if invalidates_stmt_cache(sql) {
+            self.clear_statement_cache();
+        }
+        let cacheable = is_cacheable_sql(sql);
+        let statement = if cacheable {
+            let hash = hash_sql(sql);
+            if let Some(cached) = self.cache.borrow_mut().take(sql, hash) {
+                Statement {
+                    conn: self,
+                    handle: cached.handle,
+                    cache_key: Some((cached.hash, cached.sql)),
+                    reusable: false,
+                    _params: params,
+                }
+            } else {
+                self.prepare_fresh(sql, params, Some(hash))?
+            }
+        } else {
+            self.prepare_fresh(sql, params, None)?
+        };
+        // SAFETY: the prepared statement is live.
+        if unsafe { linked::sqlite3_bind_parameter_count(statement.handle) } as usize
+            != params.len()
+        {
+            return Err("parameter_count".into());
+        }
+        for (offset, param) in params.iter().enumerate() {
+            let index = offset as c_int + 1;
+            // SAFETY: each index exists. SQLITE_STATIC (None) is safe because
+            // Statement borrows params until after sqlite3_reset + sqlite3_clear_bindings in Drop.
+            let status = unsafe {
+                match param {
+                    Param::Text(text) if text.len() <= MAX_TEXT_BYTES => linked::sqlite3_bind_text(
+                        statement.handle,
+                        index,
+                        text.as_ptr().cast(),
+                        text.len() as c_int,
+                        None,
+                    ),
+                    Param::Blob(bytes) if bytes.len() <= MAX_BLOB_BYTES => {
+                        linked::sqlite3_bind_blob(
+                            statement.handle,
+                            index,
+                            bytes.as_ptr().cast(),
+                            bytes.len() as c_int,
+                            None,
+                        )
+                    }
+                    Param::Integer(value) => {
+                        linked::sqlite3_bind_int64(statement.handle, index, *value)
+                    }
+                    Param::Null => linked::sqlite3_bind_null(statement.handle, index),
+                    _ => return Err("parameter_limit".into()),
+                }
+            };
+            if status != 0 {
+                return Err(format!("sqlite_bind_{}", status & 255));
+            }
+        }
+        Ok(statement)
+    }
+
+    fn prepare_fresh<'a>(
+        &'a self,
+        sql: &str,
+        params: &'a [Param<'a>],
+        cache_hash: Option<u64>,
+    ) -> Result<Statement<'a>, String> {
+        let c_sql = CString::new(sql).map_err(|_| "invalid_sql")?;
         let mut handle = std::ptr::null_mut();
         let mut tail = std::ptr::null();
+        let flags = if cache_hash.is_some() {
+            SQLITE_PREPARE_PERSISTENT
+        } else {
+            0
+        };
         // SAFETY: live connection, valid SQL string and initialized out pointers.
         let status = unsafe {
-            linked::sqlite3_prepare_v2(self.handle, sql.as_ptr(), -1, &mut handle, &mut tail)
+            linked::sqlite3_prepare_v3(
+                self.handle,
+                c_sql.as_ptr(),
+                -1,
+                flags,
+                &mut handle,
+                &mut tail,
+            )
         };
+        #[cfg(test)]
+        if !handle.is_null() {
+            self.cache.borrow_mut().prepared += 1;
+        }
         let statement = Statement {
+            conn: self,
             handle,
+            cache_key: cache_hash.map(|hash| (hash, sql.to_owned())),
+            reusable: false,
             _params: params,
         };
         if status != 0 || handle.is_null() {
@@ -237,41 +501,6 @@ impl Connection {
             let remaining = unsafe { CStr::from_ptr(tail) }.to_bytes();
             if !remaining.iter().all(u8::is_ascii_whitespace) {
                 return Err("multiple_sql_statements".into());
-            }
-        }
-        // SAFETY: the prepared statement is live.
-        if unsafe { linked::sqlite3_bind_parameter_count(handle) } as usize != params.len() {
-            return Err("parameter_count".into());
-        }
-        for (offset, param) in params.iter().enumerate() {
-            let index = offset as c_int + 1;
-            // SAFETY: each index exists. SQLITE_STATIC (None) is safe because
-            // Statement borrows params until after sqlite3_finalize in Drop.
-            let status = unsafe {
-                match param {
-                    Param::Text(text) if text.len() <= MAX_TEXT_BYTES => linked::sqlite3_bind_text(
-                        handle,
-                        index,
-                        text.as_ptr().cast(),
-                        text.len() as c_int,
-                        None,
-                    ),
-                    Param::Blob(bytes) if bytes.len() <= MAX_BLOB_BYTES => {
-                        linked::sqlite3_bind_blob(
-                            handle,
-                            index,
-                            bytes.as_ptr().cast(),
-                            bytes.len() as c_int,
-                            None,
-                        )
-                    }
-                    Param::Integer(value) => linked::sqlite3_bind_int64(handle, index, *value),
-                    Param::Null => linked::sqlite3_bind_null(handle, index),
-                    _ => return Err("parameter_limit".into()),
-                }
-            };
-            if status != 0 {
-                return Err(format!("sqlite_bind_{}", status & 255));
             }
         }
         Ok(statement)
@@ -288,13 +517,16 @@ impl Connection {
     }
 
     pub(crate) fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Vec<Cell>>, String> {
-        let statement = self.prepare(sql, params)?;
+        let mut statement = self.prepare(sql, params)?;
         let mut rows = Zeroizing::new(Vec::new());
         let mut total_bytes = 0;
         loop {
             // SAFETY: initialized statement stays live until Drop.
             match unsafe { linked::sqlite3_step(statement.handle) } {
-                101 => return Ok(std::mem::take(&mut *rows)),
+                101 => {
+                    statement.reusable = true;
+                    return Ok(std::mem::take(&mut *rows));
+                }
                 100 => {
                     if rows.len() >= 1000 {
                         return Err("row_limit".into());
@@ -427,20 +659,59 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // SAFETY: all statements finalized before this connection drops.
-        unsafe { linked::sqlite3_close(self.handle) };
+        let cache = self.cache.get_mut();
+        cache.clear();
+        #[cfg(test)]
+        {
+            assert!(cache.entries.is_empty());
+            assert_eq!(
+                cache.prepared, cache.finalized,
+                "prepared/finalized statement count mismatch before close"
+            );
+        }
+        // SAFETY: all cached statements were finalized above before closing.
+        unsafe { linked::sqlite3_close_v2(self.handle) };
     }
 }
 
 struct Statement<'a> {
+    conn: &'a Connection,
     handle: *mut c_void,
+    cache_key: Option<(u64, String)>,
+    reusable: bool,
     _params: &'a [Param<'a>],
 }
 
 impl Drop for Statement<'_> {
     fn drop(&mut self) {
-        // SAFETY: live statement or NULL (permitted); bound params remain live.
+        if self.handle.is_null() {
+            return;
+        }
+        // SAFETY: live statement on `self.conn` with `_params` still borrowed; reset and clear
+        // bindings release every `SQLITE_STATIC` borrow before returning to cache or finalizing.
+        let reset_rc = unsafe { linked::sqlite3_reset(self.handle) };
+        // SAFETY: live reset statement; clears all host parameter bindings.
+        let clear_rc = unsafe { linked::sqlite3_clear_bindings(self.handle) };
+        if self.reusable
+            && reset_rc == 0
+            && clear_rc == 0
+            && !std::thread::panicking()
+            && let Some((hash, sql)) = self.cache_key.take()
+            && let Ok(mut cache) = self.conn.cache.try_borrow_mut()
+        {
+            cache.put(CachedStmt {
+                hash,
+                sql,
+                handle: self.handle,
+            });
+            return;
+        }
+        // SAFETY: live statement not returned to cache; finalize immediately.
         unsafe { linked::sqlite3_finalize(self.handle) };
+        #[cfg(test)]
+        if let Ok(mut cache) = self.conn.cache.try_borrow_mut() {
+            cache.finalized += 1;
+        }
     }
 }
 
