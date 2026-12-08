@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     CLICK_CROP_EDGE, contains_secret_anywhere, crop_rgba_centered, encode_stripped_png,
@@ -22,6 +22,13 @@ const CLOCK_TILE: usize = 7;
 pub struct FrameSignature {
     pub tiled_dhash: [u64; DHASH_TILES],
     pub luma_means: [u8; LUMA_CELLS],
+}
+
+impl Zeroize for FrameSignature {
+    fn zeroize(&mut self) {
+        self.tiled_dhash.zeroize();
+        self.luma_means.zeroize();
+    }
 }
 
 impl FrameSignature {
@@ -448,6 +455,16 @@ pub struct RingFrame {
     pub sig: FrameSignature,
 }
 
+impl Drop for RingFrame {
+    fn drop(&mut self) {
+        self.app.zeroize();
+        self.bundle.zeroize();
+        self.window_title.zeroize();
+        self.url.zeroize();
+        self.sig.zeroize();
+    }
+}
+
 /// 2-slot `Zeroizing` pre-click ring buffer + clamped `512x512` click crop extractor.
 #[derive(Default)]
 pub struct PreClickRing {
@@ -530,6 +547,16 @@ pub(crate) struct PngRingFrame {
     pub sig: FrameSignature,
 }
 
+impl Drop for PngRingFrame {
+    fn drop(&mut self) {
+        self.app.zeroize();
+        self.bundle.zeroize();
+        self.window_title.zeroize();
+        self.url.zeroize();
+        self.sig.zeroize();
+    }
+}
+
 /// 2-slot `Zeroizing` pre-click ring holding compressed PNG bytes (decoded only on click).
 #[derive(Default)]
 pub(crate) struct PngPreClickRing {
@@ -586,6 +613,18 @@ pub struct PendingFrame {
     pub user_pinned: bool,
 }
 
+impl Drop for PendingFrame {
+    fn drop(&mut self) {
+        self.trigger.zeroize();
+        self.app.zeroize();
+        self.bundle.zeroize();
+        self.window_title.zeroize();
+        self.url.zeroize();
+        self.dirty_rect_json.zeroize();
+        self.signature.zeroize();
+    }
+}
+
 /// Candidate interaction event held in the 2.5 s RAM holdback.
 pub struct PendingEvent {
     pub ts_ms: i64,
@@ -597,6 +636,16 @@ pub struct PendingEvent {
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub detail_json: Zeroizing<String>,
+}
+
+impl Drop for PendingEvent {
+    fn drop(&mut self) {
+        self.kind.zeroize();
+        self.app.zeroize();
+        self.bundle.zeroize();
+        self.window_title.zeroize();
+        self.url.zeroize();
+    }
 }
 
 /// Candidate transcript word held in the 2.5 s RAM holdback.

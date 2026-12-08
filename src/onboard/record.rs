@@ -1,8 +1,10 @@
 //! Long-lived pipe recorder (`fatfish onboard record`): single SQLCipher writer consuming
 //! newline-delimited JSON messages from stdin (capped at 16 MiB/line in `Zeroizing` memory).
 
+use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -20,7 +22,19 @@ use super::{
 };
 
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum byte length for short metadata text fields (`window_title`, `url`, `app`, `bundle`,
+/// `trigger`, `kind`, `word`). Keeps assembled cold notes well under the 32 KiB `Line::new` cap
+/// and the 512 KiB SQLite bind limit.
+pub const MAX_META_FIELD_BYTES: usize = 4 * 1024;
+/// Maximum byte length for structured detail fields (`ax_diff`, `dirty_rect`, `detail`).
+pub const MAX_DETAIL_FIELD_BYTES: usize = 16 * 1024;
 const UTTERANCE_GAP_MS: i64 = 1_200;
+/// Sliding-window bounds for continuous-speech secret screening (`O(1)` per word).
+const MAX_ROLLING_WORDS: usize = 24;
+const MAX_ROLLING_BYTES: usize = 512;
+const MAX_ROLLING_WINDOW_MS: i64 = 15_000;
+/// Bounded retries on transient SQLite busy (`sqlite_query_5` / `sqlite_query_6`).
+const MAX_BUSY_RETRIES: usize = 6;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RecordStats {
@@ -32,6 +46,9 @@ pub struct RecordStats {
     pub words_accepted: usize,
     pub keystroke_rejects: usize,
     pub secret_drops: usize,
+    pub oversize_drops: usize,
+    pub write_errors: usize,
+    pub busy_retries: usize,
     pub taint_events: usize,
     pub paused_drops: usize,
     pub stopped: bool,
@@ -69,6 +86,7 @@ struct FrameMsg {
 
 impl Drop for FrameMsg {
     fn drop(&mut self) {
+        self.trigger.zeroize();
         self.app.zeroize();
         self.bundle.zeroize();
         self.window_title.zeroize();
@@ -100,6 +118,7 @@ struct EventMsg {
 
 impl Drop for EventMsg {
     fn drop(&mut self) {
+        self.kind.zeroize();
         self.app.zeroize();
         self.bundle.zeroize();
         self.window_title.zeroize();
@@ -173,14 +192,27 @@ fn default_taint_window() -> i64 {
     DEFAULT_HOLDBACK_MS
 }
 
+struct RollingWord {
+    start_ms: i64,
+    word: Zeroizing<String>,
+}
+
+fn is_busy_error(err: &str) -> bool {
+    matches!(err, "sqlite_query_5" | "sqlite_query_6")
+}
+
 pub struct PipeRecorder<'a> {
     store: &'a HotStore,
     session_root: Option<PathBuf>,
     detector: VisualDetector,
     ring: PngPreClickRing,
     holdback: HoldbackBuffer,
+    retry_batch: Vec<PendingItem>,
+    busy_attempts: usize,
     paused: bool,
     last_ts_ms: i64,
+    rolling_words: VecDeque<RollingWord>,
+    rolling_text_bytes: usize,
     rolling_utterance_start_ms: i64,
     rolling_utterance_end_ms: i64,
     rolling_utterance_text: Zeroizing<String>,
@@ -196,13 +228,59 @@ impl<'a> PipeRecorder<'a> {
             detector: VisualDetector::default(),
             ring: PngPreClickRing::new(),
             holdback: HoldbackBuffer::new(holdback_ms),
+            retry_batch: Vec::new(),
+            busy_attempts: 0,
             paused: false,
             last_ts_ms: 0,
+            rolling_words: VecDeque::with_capacity(MAX_ROLLING_WORDS + 1),
+            rolling_text_bytes: 0,
             rolling_utterance_start_ms: 0,
             rolling_utterance_end_ms: 0,
             rolling_utterance_text: Zeroizing::new(String::new()),
             rolling_utterance_compact: Zeroizing::new(String::new()),
             stats: RecordStats::default(),
+        }
+    }
+
+    fn clear_rolling_utterance(&mut self) {
+        self.rolling_words.clear();
+        self.rolling_text_bytes = 0;
+        self.rolling_utterance_text.zeroize();
+        self.rolling_utterance_compact.zeroize();
+    }
+
+    fn rebuild_rolling_buffers(&mut self) {
+        self.rolling_utterance_text.zeroize();
+        self.rolling_utterance_compact.zeroize();
+        for (i, rw) in self.rolling_words.iter().enumerate() {
+            if i > 0 {
+                self.rolling_utterance_text.push(' ');
+            }
+            self.rolling_utterance_text.push_str(&rw.word);
+            self.rolling_utterance_compact.push_str(rw.word.trim());
+        }
+        self.rolling_utterance_start_ms = self.rolling_words.front().map_or(0, |w| w.start_ms);
+    }
+
+    fn purge_retry_batch(&mut self, t0_ms: i64, t1_ms: i64) {
+        self.retry_batch.retain(|item| {
+            let (s, e) = item.span_ms();
+            e < t0_ms || s > t1_ms
+        });
+    }
+
+    fn retry_busy<T>(&mut self, mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        let mut attempt = 0usize;
+        loop {
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(e) if is_busy_error(&e) && attempt < MAX_BUSY_RETRIES => {
+                    attempt += 1;
+                    self.stats.busy_retries += 1;
+                    std::thread::sleep(Duration::from_millis(20 * attempt as u64));
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -240,33 +318,71 @@ impl<'a> PipeRecorder<'a> {
     pub fn run_stream<R: BufRead>(&mut self, mut reader: R) -> Result<RecordStats, String> {
         if self.session_root.is_some() {
             let _ = self.load_active_session()?;
-            let _ = self.store.update_status("active");
+            let _ = self.retry_busy(|| self.store.update_status("active"));
         }
         let mut line = Zeroizing::new(Vec::new());
+        let mut fatal_err: Option<String> = None;
         loop {
-            line.clear();
-            match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)? {
-                LineRead::Eof => break,
-                LineRead::Oversize => {
+            line.zeroize();
+            match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+                Ok(LineRead::Eof) => break,
+                Ok(LineRead::Oversize) => {
                     self.stats.lines_read += 1;
                     self.stats.malformed_lines += 1;
                     continue;
                 }
-                LineRead::Ok => {
+                Ok(LineRead::Ok) => {
                     self.stats.lines_read += 1;
                     if line.iter().all(u8::is_ascii_whitespace) {
                         continue;
                     }
-                    let stop = self.process_line(&line)?;
-                    if stop {
-                        break;
+                    match self.process_line(&line) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => {
+                            fatal_err = Some(e);
+                            break;
+                        }
                     }
+                }
+                Err(e) => {
+                    fatal_err = Some(e);
+                    break;
                 }
             }
         }
+        line.zeroize();
+        self.clear_rolling_utterance();
+
+        if let Some(err) = fatal_err {
+            // Never exit with committable data in hand: best-effort drain & set session status.
+            let remaining = self.holdback.drain_all();
+            let _ = self.commit_items(remaining, true);
+            if !self.stats.stopped {
+                let stop_ts = self.last_ts_ms.max(now_wall_ms());
+                if self.retry_busy(|| self.store.set_stopped(stop_ts)).is_err() {
+                    let _ = self.retry_busy(|| self.store.update_status("error"));
+                }
+            }
+            self.stats.keystroke_rejects += self.holdback.keystroke_rejects;
+            self.stats.secret_drops += self.holdback.secret_drops;
+            return Err(err);
+        }
+
         if !self.stats.stopped {
             let remaining = self.holdback.drain_all();
-            self.commit_items(remaining)?;
+            if let Err(err) = self.commit_items(remaining, true) {
+                let stop_ts = self.last_ts_ms.max(now_wall_ms());
+                if self.retry_busy(|| self.store.set_stopped(stop_ts)).is_err() {
+                    let _ = self.retry_busy(|| self.store.update_status("error"));
+                }
+                self.stats.keystroke_rejects += self.holdback.keystroke_rejects;
+                self.stats.secret_drops += self.holdback.secret_drops;
+                return Err(err);
+            }
+            let stop_ts = self.last_ts_ms.max(now_wall_ms());
+            let _ = self.retry_busy(|| self.store.set_stopped(stop_ts));
+            let _ = segment::segment_and_align(self.store);
         }
         self.stats.keystroke_rejects += self.holdback.keystroke_rejects;
         self.stats.secret_drops += self.holdback.secret_drops;
@@ -293,19 +409,19 @@ impl<'a> PipeRecorder<'a> {
 
     fn handle_pause(&mut self) -> Result<(), String> {
         self.paused = true;
-        self.store.update_status("paused")
+        self.retry_busy(|| self.store.update_status("paused"))
     }
 
     fn handle_resume(&mut self) -> Result<(), String> {
         self.paused = false;
-        self.store.update_status("active")
+        self.retry_busy(|| self.store.update_status("active"))
     }
 
     fn handle_stop(&mut self, ts_ms: Option<i64>) -> Result<bool, String> {
         let remaining = self.holdback.drain_all();
-        self.commit_items(remaining)?;
+        self.commit_items(remaining, true)?;
         let stop_ts = ts_ms.unwrap_or_else(|| self.last_ts_ms.max(now_wall_ms()));
-        self.store.set_stopped(stop_ts)?;
+        self.retry_busy(|| self.store.set_stopped(stop_ts))?;
         let _ = segment::segment_and_align(self.store);
         self.stats.stopped = true;
         Ok(true)
@@ -316,17 +432,19 @@ impl<'a> PipeRecorder<'a> {
         let out = self
             .holdback
             .taint(taint.ts_ms, taint.window_ms, &taint.reason);
+        self.purge_retry_batch(out.t0_ms, out.t1_ms);
         self.ring.purge_range(out.t0_ms, out.t1_ms);
-        self.store.taint_range(out.t0_ms, out.t1_ms)
+        self.retry_busy(|| self.store.taint_range(out.t0_ms, out.t1_ms))
     }
 
     fn handle_pin(&mut self, ts_ms: Option<i64>, frame_seq: Option<i64>) -> Result<(), String> {
         if let Some(seq) = frame_seq {
-            let _ = self.store.pin_frame(seq)?;
+            let _ = self.retry_busy(|| self.store.pin_frame(seq))?;
         } else if let Some(ts) = ts_ms
             && !self.holdback.pin_near(ts)
+            && !pin_near_batch(&mut self.retry_batch, ts)
         {
-            let _ = self.store.pin_nearest_frame(ts)?;
+            let _ = self.retry_busy(|| self.store.pin_nearest_frame(ts))?;
         }
         Ok(())
     }
@@ -337,12 +455,27 @@ impl<'a> PipeRecorder<'a> {
             self.stats.paused_drops += 1;
             return Ok(());
         }
+        if msg.trigger.len() > MAX_META_FIELD_BYTES
+            || msg.app.len() > MAX_META_FIELD_BYTES
+            || msg.bundle.len() > MAX_META_FIELD_BYTES
+            || msg.window_title.len() > MAX_META_FIELD_BYTES
+            || msg.url.len() > MAX_META_FIELD_BYTES
+            || msg.ax_diff.len() > MAX_DETAIL_FIELD_BYTES
+        {
+            self.stats.oversize_drops += 1;
+            return Ok(());
+        }
+        let mut dirty_raw = Zeroizing::new(
+            msg.dirty_rect
+                .take()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        if dirty_raw.len() > MAX_DETAIL_FIELD_BYTES {
+            self.stats.oversize_drops += 1;
+            return Ok(());
+        }
         self.last_ts_ms = self.last_ts_ms.max(ts_ms);
-        let dirty_raw = msg
-            .dirty_rect
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
         if contains_secret_anywhere(&[
             &msg.window_title,
             &msg.url,
@@ -370,7 +503,6 @@ impl<'a> PipeRecorder<'a> {
         let window_title = std::mem::take(&mut msg.window_title);
         let url = std::mem::take(&mut msg.url);
         let ax_diff = std::mem::take(&mut msg.ax_diff);
-        let dirty_rect = msg.dirty_rect.take();
         let sig = compute_signature(&rgba, w, h);
         let is_click_trigger = matches!(
             trigger.as_str(),
@@ -418,8 +550,8 @@ impl<'a> PipeRecorder<'a> {
         }
 
         let crop_png = extract_crop(&rgba, w, h, msg.cursor_x, msg.cursor_y);
-        let dirty_rect_json = if let Some(v) = dirty_rect {
-            v.to_string()
+        let dirty_rect_json = if !dirty_raw.is_empty() {
+            std::mem::take(&mut *dirty_raw)
         } else if let super::detector::DetectDecision::Keep {
             dirty_rect: Some(rect),
             ..
@@ -512,6 +644,10 @@ impl<'a> PipeRecorder<'a> {
     }
 
     fn handle_event(&mut self, mut msg: EventMsg) -> Result<(), String> {
+        if msg.kind.len() > MAX_META_FIELD_BYTES {
+            self.stats.oversize_drops += 1;
+            return Ok(());
+        }
         if is_keystroke_event(&msg.kind) {
             self.stats.keystroke_rejects += 1;
             return Ok(());
@@ -520,12 +656,25 @@ impl<'a> PipeRecorder<'a> {
             self.stats.paused_drops += 1;
             return Ok(());
         }
+        if msg.app.len() > MAX_META_FIELD_BYTES
+            || msg.bundle.len() > MAX_META_FIELD_BYTES
+            || msg.window_title.len() > MAX_META_FIELD_BYTES
+            || msg.url.len() > MAX_META_FIELD_BYTES
+        {
+            self.stats.oversize_drops += 1;
+            return Ok(());
+        }
+        let detail_json = Zeroizing::new(
+            msg.detail
+                .take()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "{}".to_owned()),
+        );
+        if detail_json.len() > MAX_DETAIL_FIELD_BYTES {
+            self.stats.oversize_drops += 1;
+            return Ok(());
+        }
         self.last_ts_ms = self.last_ts_ms.max(msg.ts_ms);
-        let detail_json = msg
-            .detail
-            .take()
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "{}".to_owned());
         let _ = self.holdback.push_event(PendingEvent {
             ts_ms: msg.ts_ms,
             kind: std::mem::take(&mut msg.kind),
@@ -535,7 +684,7 @@ impl<'a> PipeRecorder<'a> {
             url: std::mem::take(&mut msg.url),
             x: msg.x,
             y: msg.y,
-            detail_json: Zeroizing::new(detail_json),
+            detail_json,
         });
         self.flush_ready(msg.ts_ms)
     }
@@ -545,34 +694,72 @@ impl<'a> PipeRecorder<'a> {
             self.stats.paused_drops += 1;
             return Ok(());
         }
+        if msg.word.len() > MAX_META_FIELD_BYTES {
+            self.stats.oversize_drops += 1;
+            return Ok(());
+        }
         self.last_ts_ms = self.last_ts_ms.max(msg.end_ms);
-        if self.rolling_utterance_text.is_empty()
+        if self.rolling_words.is_empty()
             || msg.start_ms.saturating_sub(self.rolling_utterance_end_ms) >= UTTERANCE_GAP_MS
         {
-            self.rolling_utterance_text.clear();
-            self.rolling_utterance_compact.clear();
+            self.clear_rolling_utterance();
             self.rolling_utterance_start_ms = msg.start_ms;
-        } else {
-            self.rolling_utterance_text.push(' ');
         }
-        self.rolling_utterance_text.push_str(&msg.word);
-        self.rolling_utterance_compact.push_str(msg.word.trim());
+        let trimmed = msg.word.trim();
+        let entry_bytes = msg.word.len().saturating_add(1);
+        self.rolling_words.push_back(RollingWord {
+            start_ms: msg.start_ms,
+            word: Zeroizing::new(msg.word.clone()),
+        });
+        self.rolling_text_bytes = self.rolling_text_bytes.saturating_add(entry_bytes);
+        let mut evicted = false;
+        while self.rolling_words.len() > 1 {
+            let too_many = self.rolling_words.len() > MAX_ROLLING_WORDS;
+            let too_big = self.rolling_text_bytes > MAX_ROLLING_BYTES;
+            let too_old = self
+                .rolling_words
+                .front()
+                .is_some_and(|w| msg.end_ms.saturating_sub(w.start_ms) > MAX_ROLLING_WINDOW_MS);
+            if !too_many && !too_big && !too_old {
+                break;
+            }
+            if let Some(old) = self.rolling_words.pop_front() {
+                let old_bytes = old.word.len().saturating_add(1);
+                self.rolling_text_bytes = self.rolling_text_bytes.saturating_sub(old_bytes);
+                evicted = true;
+            }
+        }
+        if evicted {
+            self.rebuild_rolling_buffers();
+        } else {
+            if !self.rolling_utterance_text.is_empty() {
+                self.rolling_utterance_text.push(' ');
+            }
+            self.rolling_utterance_text.push_str(&msg.word);
+            self.rolling_utterance_compact.push_str(trimmed);
+            if self.rolling_words.len() == 1 {
+                self.rolling_utterance_start_ms = msg.start_ms;
+            }
+        }
         self.rolling_utterance_end_ms = msg.end_ms;
 
-        // Screen individual word, space-joined utterance, and whitespace-collapsed window
-        // so secrets tokenized across adjacent ASR words are still caught.
+        // Screen individual word, bounded space-joined sliding window, and whitespace-collapsed
+        // window so secrets tokenized across adjacent ASR words are caught in O(1) time per word.
         if contains_secret_anywhere(&[
             &msg.word,
             &self.rolling_utterance_text,
             &self.rolling_utterance_compact,
         ]) {
             self.stats.secret_drops += 1;
-            let win = msg.end_ms.saturating_sub(self.rolling_utterance_start_ms);
+            let win = msg
+                .end_ms
+                .saturating_sub(self.rolling_utterance_start_ms)
+                .min(MAX_ROLLING_WINDOW_MS);
             let out = self.holdback.taint(msg.end_ms, win, "transcript_secret");
+            self.purge_retry_batch(out.t0_ms, out.t1_ms);
             self.ring.purge_range(out.t0_ms, out.t1_ms);
-            self.store.taint_range(out.t0_ms, out.t1_ms)?;
-            self.rolling_utterance_text.clear();
-            self.rolling_utterance_compact.clear();
+            self.retry_busy(|| self.store.taint_range(out.t0_ms, out.t1_ms))?;
+            self.clear_rolling_utterance();
             return Ok(());
         }
 
@@ -589,76 +776,125 @@ impl<'a> PipeRecorder<'a> {
 
     fn flush_ready(&mut self, now_ms: i64) -> Result<(), String> {
         let ready = self.holdback.drain_ready(now_ms);
-        if !ready.is_empty() {
-            self.commit_items(ready)?;
+        if !ready.is_empty() || !self.retry_batch.is_empty() {
+            self.commit_items(ready, false)?;
         }
         Ok(())
     }
 
-    fn commit_items(&mut self, items: Vec<PendingItem>) -> Result<(), String> {
-        if items.is_empty() {
+    fn commit_items(&mut self, items: Vec<PendingItem>, force_drain: bool) -> Result<(), String> {
+        let mut batch = std::mem::take(&mut self.retry_batch);
+        batch.extend(items);
+        if batch.is_empty() {
             return Ok(());
         }
-        let mut frames = 0usize;
-        let mut events = 0usize;
-        let mut words = 0usize;
-        self.store.write_batch(|| {
-            for item in items {
-                match item {
-                    PendingItem::Frame(f) => {
-                        self.store.insert_frame(&HotFrameInsert {
-                            ts_ms: f.ts_ms,
-                            trigger: &f.trigger,
-                            app: &f.app,
-                            bundle: &f.bundle,
-                            window_title: &f.window_title,
-                            url: &f.url,
-                            cursor_x: f.cursor_x,
-                            cursor_y: f.cursor_y,
-                            dirty_rect_json: &f.dirty_rect_json,
-                            width: f.width,
-                            height: f.height,
-                            png_bytes: &f.png_bytes,
-                            crop_png_bytes: f.crop_png_bytes.as_deref().map(Vec::as_slice),
-                            signature: &f.signature,
-                            ax_diff: &f.ax_diff,
-                            user_pinned: f.user_pinned,
-                        })?;
-                        frames += 1;
-                    }
-                    PendingItem::Event(e) => {
-                        self.store.insert_event(&HotEventInsert {
-                            ts_ms: e.ts_ms,
-                            kind: &e.kind,
-                            app: &e.app,
-                            bundle: &e.bundle,
-                            window_title: &e.window_title,
-                            url: &e.url,
-                            x: e.x,
-                            y: e.y,
-                            detail_json: &e.detail_json,
-                        })?;
-                        events += 1;
-                    }
-                    PendingItem::Word(w) => {
-                        self.store.insert_transcript_word(
-                            w.start_ms,
-                            w.end_ms,
-                            &w.word,
-                            w.confidence_bp,
-                            w.pass,
-                        )?;
-                        words += 1;
+        loop {
+            let mut frames = 0usize;
+            let mut events = 0usize;
+            let mut words = 0usize;
+            let mut item_errors = 0usize;
+            let res = self.store.write_batch(|| {
+                for item in &batch {
+                    let step = self.store.with_item_savepoint(|| match item {
+                        PendingItem::Frame(f) => self
+                            .store
+                            .insert_frame(&HotFrameInsert {
+                                ts_ms: f.ts_ms,
+                                trigger: &f.trigger,
+                                app: &f.app,
+                                bundle: &f.bundle,
+                                window_title: &f.window_title,
+                                url: &f.url,
+                                cursor_x: f.cursor_x,
+                                cursor_y: f.cursor_y,
+                                dirty_rect_json: &f.dirty_rect_json,
+                                width: f.width,
+                                height: f.height,
+                                png_bytes: &f.png_bytes,
+                                crop_png_bytes: f.crop_png_bytes.as_deref().map(Vec::as_slice),
+                                signature: &f.signature,
+                                ax_diff: &f.ax_diff,
+                                user_pinned: f.user_pinned,
+                            })
+                            .map(|_| ()),
+                        PendingItem::Event(e) => self
+                            .store
+                            .insert_event(&HotEventInsert {
+                                ts_ms: e.ts_ms,
+                                kind: &e.kind,
+                                app: &e.app,
+                                bundle: &e.bundle,
+                                window_title: &e.window_title,
+                                url: &e.url,
+                                x: e.x,
+                                y: e.y,
+                                detail_json: &e.detail_json,
+                            })
+                            .map(|_| ()),
+                        PendingItem::Word(w) => self
+                            .store
+                            .insert_transcript_word(
+                                w.start_ms,
+                                w.end_ms,
+                                &w.word,
+                                w.confidence_bp,
+                                w.pass,
+                            )
+                            .map(|_| ()),
+                    });
+                    match step {
+                        Ok(()) => match item {
+                            PendingItem::Frame(_) => frames += 1,
+                            PendingItem::Event(_) => events += 1,
+                            PendingItem::Word(_) => words += 1,
+                        },
+                        Err(e) if is_busy_error(&e) => return Err(e),
+                        Err(_) => item_errors += 1,
                     }
                 }
+                Ok(())
+            });
+            match res {
+                Ok(()) => {
+                    self.busy_attempts = 0;
+                    self.stats.frames_accepted += frames;
+                    self.stats.events_accepted += events;
+                    self.stats.words_accepted += words;
+                    self.stats.write_errors += item_errors;
+                    return Ok(());
+                }
+                Err(e) if is_busy_error(&e) && self.busy_attempts < MAX_BUSY_RETRIES => {
+                    self.busy_attempts += 1;
+                    self.stats.busy_retries += 1;
+                    if !force_drain {
+                        self.retry_batch = batch;
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(20 * self.busy_attempts as u64));
+                }
+                Err(e) => {
+                    return Err(e);
+                }
             }
-            Ok(())
-        })?;
-        self.stats.frames_accepted += frames;
-        self.stats.events_accepted += events;
-        self.stats.words_accepted += words;
-        Ok(())
+        }
     }
+}
+
+fn pin_near_batch(batch: &mut [PendingItem], ts_ms: i64) -> bool {
+    let best = batch
+        .iter_mut()
+        .filter_map(|item| match item {
+            PendingItem::Frame(f) => Some(f),
+            _ => None,
+        })
+        .min_by_key(|f| f.ts_ms.abs_diff(ts_ms));
+    if let Some(frame) = best
+        && frame.ts_ms.abs_diff(ts_ms) <= 2_500
+    {
+        frame.user_pinned = true;
+        return true;
+    }
+    false
 }
 
 fn extract_crop(
@@ -736,7 +972,7 @@ fn read_bounded_line<R: BufRead>(
             out.extend_from_slice(buf);
         } else {
             oversize = true;
-            out.clear();
+            out.zeroize();
         }
         reader.consume(n);
     }
@@ -946,6 +1182,172 @@ mod tests {
         let crop_bytes = store.frame_png(before.seq, true).unwrap().unwrap();
         let (cw, ch, _) = decode_png_rgba(&crop_bytes).unwrap();
         assert_eq!((cw, ch), (512, 480));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn poison_oversized_fields_dropped_and_valid_items_preserved() {
+        let (root, store) = temp_store("poison");
+        let big_title = "a".repeat(600 * 1024);
+        let big_ax = "x".repeat(20 * 1024);
+        let png = make_png(64, 48, 9, png::Compression::Fast, false);
+        let b64 = base64_encode(&png);
+        let lines = [
+            serde_json::json!({"type":"event","ts_ms":1000,"kind":"click","app":"Editor","window_title":"main.rs"}).to_string(),
+            serde_json::json!({"type":"event","ts_ms":2000,"kind":"focus","app":"Editor","window_title":big_title}).to_string(),
+            serde_json::json!({"type":"frame","ts_ms":2500,"app":"Editor","window_title":"ok.rs","ax_diff":big_ax,"png_b64":b64,"force_keep":true}).to_string(),
+            serde_json::json!({"type":"event","ts_ms":3000,"kind":"click","app":"Editor","window_title":"lib.rs"}).to_string(),
+            serde_json::json!({"type":"event","ts_ms":20000,"kind":"click","app":"Editor","window_title":"late.rs"}).to_string(),
+            serde_json::json!({"type":"event","ts_ms":21000,"kind":"click","app":"Editor","window_title":"later.rs"}).to_string(),
+            serde_json::json!({"type":"stop","ts_ms":40000}).to_string(),
+        ]
+        .join("\n");
+
+        let mut rec = PipeRecorder::new(&store, 2_500);
+        let stats = rec.run_stream(Cursor::new(lines.as_bytes())).unwrap();
+        assert_eq!(stats.oversize_drops, 2);
+        assert_eq!(stats.events_accepted, 4);
+        assert!(stats.stopped);
+        assert_eq!(store.events(0).unwrap().len(), 4);
+        assert_eq!(store.frames(None, 0).unwrap().len(), 0);
+        assert_eq!(store.meta().unwrap().status, "stopped");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_batch_item_savepoint_isolates_failing_row() {
+        let (root, store) = temp_store("savepoint");
+        let big = "z".repeat(600 * 1024);
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        store
+            .write_batch(|| {
+                let items = [
+                    ("click", "good-1", "{}"),
+                    ("click", "bad-param", big.as_str()),
+                    ("keydown", "bad-key", "{}"),
+                    ("click", "good-2", "{}"),
+                ];
+                for (i, (kind, title, detail)) in items.iter().enumerate() {
+                    let res = store.with_item_savepoint(|| {
+                        store
+                            .insert_event(&HotEventInsert {
+                                ts_ms: 1000 + i as i64 * 100,
+                                kind,
+                                app: "Editor",
+                                bundle: "com.example.editor",
+                                window_title: title,
+                                url: "",
+                                x: None,
+                                y: None,
+                                detail_json: detail,
+                            })
+                            .map(|_| ())
+                    });
+                    if res.is_ok() {
+                        ok_count += 1;
+                    } else {
+                        err_count += 1;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ok_count, 2);
+        assert_eq!(err_count, 2);
+        let events = store.events(0).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].window_title, "good-1");
+        assert_eq!(events[1].window_title, "good-2");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn continuous_speech_sliding_window_is_linear_and_bounds_taint() {
+        let (root, store) = temp_store("speech-linear");
+        let mut lines = String::new();
+        // 1,500 continuous words 200ms apart (5 minutes of uninterrupted speech), then a secret.
+        for i in 0..1500i64 {
+            let s = 1_000 + i * 200;
+            let e = s + 150;
+            lines.push_str(&format!(
+                "{{\"type\":\"transcript_word\",\"start_ms\":{s},\"end_ms\":{e},\"word\":\"word{i}\"}}\n"
+            ));
+        }
+        let sec_s = 1_000 + 1500 * 200;
+        lines.push_str(&format!(
+            "{{\"type\":\"transcript_word\",\"start_ms\":{sec_s},\"end_ms\":{},\"word\":\"sk-\"}}\n",
+            sec_s + 100
+        ));
+        lines.push_str(&format!(
+            "{{\"type\":\"transcript_word\",\"start_ms\":{},\"end_ms\":{},\"word\":\"ant1234567890abcdefghijklmnop\"}}\n",
+            sec_s + 150,
+            sec_s + 300
+        ));
+
+        let t0 = std::time::Instant::now();
+        let mut rec = PipeRecorder::new(&store, 0);
+        let stats = rec.run_stream(Cursor::new(lines.as_bytes())).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(stats.secret_drops, 1);
+        // Must NOT wipe the entire 5-minute session — earlier words well before the 15s window survive.
+        let stored = store.transcript_words(0).unwrap();
+        assert!(
+            stored.len() > 1_300,
+            "expected earlier speech outside the 15s window to survive, got {}",
+            stored.len()
+        );
+        // Bare EOF without explicit `stop` still marks hot store cleanly stopped.
+        assert_eq!(store.meta().unwrap().status, "stopped");
+        // Must stay fast (linear, not quadratic).
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "continuous speech scan took {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transient_sqlite_busy_retries_and_preserves_batch() {
+        let (root, store) = temp_store("busy-retry");
+        let key = [0x5Au8; 32];
+        let uuid = store.session_uuid().to_owned();
+        // Force immediate SQLITE_BUSY on contention so our retry_batch path is exercised.
+        store.set_busy_timeout_ms(0).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let blocker_root = root.clone();
+        let releaser = std::thread::spawn(move || {
+            let blocker = HotStore::open(&blocker_root, &key, &uuid, false).unwrap();
+            blocker.exec_raw_sql("BEGIN IMMEDIATE").unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = blocker.exec_raw_sql("COMMIT");
+        });
+        rx.recv().unwrap();
+
+        let lines = [
+            serde_json::json!({"type":"event","ts_ms":1000,"kind":"click","app":"Editor","window_title":"first.rs"}).to_string(),
+            serde_json::json!({"type":"event","ts_ms":5000,"kind":"click","app":"Editor","window_title":"second.rs"}).to_string(),
+            serde_json::json!({"type":"stop","ts_ms":9000}).to_string(),
+        ]
+        .join("\n");
+
+        let mut rec = PipeRecorder::new(&store, 1_000);
+        let stats = rec.run_stream(Cursor::new(lines.as_bytes())).unwrap();
+        releaser.join().unwrap();
+
+        assert!(
+            stats.busy_retries >= 1,
+            "expected at least one transient busy retry, got {}",
+            stats.busy_retries
+        );
+        assert_eq!(stats.events_accepted, 2);
+        assert!(stats.stopped);
+        assert_eq!(store.events(0).unwrap().len(), 2);
+        assert_eq!(store.meta().unwrap().status, "stopped");
 
         let _ = fs::remove_dir_all(&root);
     }

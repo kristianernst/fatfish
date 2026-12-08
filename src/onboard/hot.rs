@@ -561,6 +561,26 @@ impl HotStore {
         self.with_write_txn(f)
     }
 
+    /// Runs a single batch item inside a SQLite `SAVEPOINT` so a failing row rolls back only
+    /// itself while preserving the enclosing `write_batch` transaction for the remaining items.
+    pub(crate) fn with_item_savepoint<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.db.execute("SAVEPOINT hot_batch_item", &[])?;
+        match f() {
+            Ok(v) => {
+                self.db.execute("RELEASE SAVEPOINT hot_batch_item", &[])?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.db.execute("ROLLBACK TO SAVEPOINT hot_batch_item", &[]);
+                let _ = self.db.execute("RELEASE SAVEPOINT hot_batch_item", &[]);
+                Err(e)
+            }
+        }
+    }
+
     fn with_read_txn<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         if !self.db.is_autocommit() {
             return f();
@@ -1119,6 +1139,17 @@ impl HotStore {
     pub fn checkpoint(&self) -> Result<(), String> {
         let _ = self.db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_busy_timeout_ms(&self, ms: i64) -> Result<(), String> {
+        let _ = self.db.query(&format!("PRAGMA busy_timeout={ms}"), &[])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_raw_sql(&self, sql: &str) -> Result<(), String> {
+        self.db.execute(sql, &[])
     }
 }
 
