@@ -19,7 +19,7 @@ pub use ingest::{Ingested, Issue, Line, Reject, looks_secret};
 pub use keyfile::read_key_bytes;
 use keyfile::{KeyPublish, key_dir_private, read_key, reap_stale_key_temps, write_key};
 pub use lens::Window;
-pub use moments::{Moment, group_moments, group_moments_with_images};
+pub use moments::{Moment, group_moments_with_images};
 pub use status::{Continuity, Gap, Health, Source, State};
 pub(crate) use views::exclude_from_backup_path;
 pub use views::{BACKUP_EXCLUDE_VALUE, BACKUP_EXCLUDE_XATTR};
@@ -452,8 +452,12 @@ impl Engine {
                 batch = true;
             }
             let stored = match line {
-                Ingested::Item(line) => self.store(&line),
-                Ingested::Gap(feeder) => self.record_feeder_gap(feeder),
+                Ingested::Item(line) => self.store_admitted(&line),
+                Ingested::Gap(feeder) => self
+                    .journal
+                    .record_feeder_gap(feeder)
+                    .map(|()| Status::Gap)
+                    .map_err(Error::from),
             };
             match stored {
                 Ok(status) => statuses.push(status),
@@ -522,22 +526,14 @@ impl Engine {
                 field: Some(("captured", issue)),
             }));
         }
-        let sub_id = match line.item.reference() {
-            Some(r) => {
-                let id = self.journal.ref_submission_id(line.feeder, r);
-                // Re-sending a ref must never replace its pending first copy.
-                if self.journal.is_pending(&id) {
-                    return Ok(Status::Dup(None));
-                }
-                if let Some(stored) = self.journal.observation_for(&workspace, &src, &id)? {
-                    return Ok(Status::Dup(Some(stored)));
-                }
-                id
-            }
-            None => {
-                let raw = random_uuid().map_err(|_| Error::of("internal"))?;
-                SubmissionId::parse(&raw).map_err(|_| Error::of("internal"))?
-            }
+        let sub_id = match self.resolve_submission_id(
+            &workspace,
+            &src,
+            line.feeder,
+            line.item.reference(),
+        )? {
+            Ok(id) => id,
+            Err(dup) => return Ok(dup),
         };
         let mono_start = self.monotonic.monotonic_ns();
         let mono_end = mono_start.saturating_add(1);
@@ -578,12 +574,32 @@ impl Engine {
         }
     }
 
-    fn record_feeder_gap(&mut self, feeder: Feeder) -> Result<Status, Error> {
-        if let Some(hold) = self.admit(feeder)? {
-            return Ok(Status::Refused { feeder, hold });
+    fn resolve_submission_id(
+        &self,
+        workspace: &WorkspaceId,
+        src: &SourceId,
+        feeder: Feeder,
+        reference: Option<&str>,
+    ) -> Result<Result<SubmissionId, Status>, Error> {
+        match reference {
+            Some(r) => {
+                let id = self.journal.ref_submission_id(feeder, r);
+                // Re-sending a ref must never replace its pending first copy.
+                if self.journal.is_pending(&id) {
+                    return Ok(Err(Status::Dup(None)));
+                }
+                if let Some(stored) = self.journal.observation_for(workspace, src, &id)? {
+                    return Ok(Err(Status::Dup(Some(stored))));
+                }
+                Ok(Ok(id))
+            }
+            None => {
+                let raw = random_uuid().map_err(|_| Error::of("internal"))?;
+                SubmissionId::parse(&raw)
+                    .map(Ok)
+                    .map_err(|_| Error::of("internal"))
+            }
         }
-        self.journal.record_feeder_gap(feeder)?;
-        Ok(Status::Gap)
     }
 
     /// Sets one source. Already being in that state writes nothing.
@@ -680,21 +696,14 @@ impl Engine {
             });
         }
         let (workspace, src) = (agents(), source(Feeder::Window));
-        let sub_id = match appshot.reference.as_deref() {
-            Some(r) => {
-                let id = self.journal.ref_submission_id(Feeder::Window, r);
-                if self.journal.is_pending(&id) {
-                    return Ok(AppshotStore::Status(Status::Dup(None)));
-                }
-                if let Some(stored) = self.journal.observation_for(&workspace, &src, &id)? {
-                    return Ok(AppshotStore::Status(Status::Dup(Some(stored))));
-                }
-                id
-            }
-            None => {
-                let raw = random_uuid().map_err(|_| Error::of("internal"))?;
-                SubmissionId::parse(&raw).map_err(|_| Error::of("internal"))?
-            }
+        let sub_id = match self.resolve_submission_id(
+            &workspace,
+            &src,
+            Feeder::Window,
+            appshot.reference.as_deref(),
+        )? {
+            Ok(id) => id,
+            Err(dup) => return Ok(AppshotStore::Status(dup)),
         };
 
         let mono_start = self.monotonic.monotonic_ns();
@@ -1249,7 +1258,7 @@ fn open_waiting(
     })
 }
 
-/// Retries a busy journal with jittered backoff, 5 ms doubling to 800 ms,
+/// Retries a busy journal with jittered backoff, 5 ms doubling to 50 ms,
 /// until `wait` runs out. With `retry_missing` a not-yet-created journal is
 /// retried the same way; without it, it is refused at once. A newer journal
 /// also reports its format, read under a shared lock.
@@ -1272,7 +1281,7 @@ fn waiting<T>(
                 let mut jitter = [0u8];
                 let _ = fill_random(&mut jitter);
                 std::thread::sleep(delay + delay * u32::from(jitter[0]) / 512);
-                delay = (delay * 2).min(Duration::from_millis(800));
+                delay = (delay * 2).min(Duration::from_millis(50));
             }
             Err(code) if code == "journal_schema_version_blocked" => {
                 let stored = journal::stored_format(&paths.journal, key);
@@ -1314,7 +1323,9 @@ fn second(at: &str) -> Option<String> {
 /// none when its text has expired.
 fn fields(record: &Record) -> Option<context::Item<'_>> {
     let envelope = &record.envelope;
-    let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone()).ok()?;
+    let feeder = envelope["source"]["agent"]["feeder"]
+        .as_str()
+        .and_then(Feeder::parse)?;
     let reference = envelope["item"]["ref"].as_str();
     let locator = envelope["item"]["locator"].as_str();
     let id = envelope["observation_id"].as_str()?;
@@ -1339,10 +1350,12 @@ fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
     let envelope = &record.envelope;
     let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
     let at = text(&envelope["time"]["wall_start"]).and_then(|at| second(&at));
-    let feeder = serde_json::from_value(envelope["source"]["agent"]["feeder"].clone());
+    let feeder = envelope["source"]["agent"]["feeder"]
+        .as_str()
+        .and_then(Feeder::parse);
     let body = record.text.as_ref().map_or("", |t| t.as_str());
     match (text(&envelope["observation_id"]), feeder, at) {
-        (Some(id), Ok(feeder), Some(at)) => Ok(Hit {
+        (Some(id), Some(feeder), Some(at)) => Ok(Hit {
             id,
             feeder,
             reference: text(&envelope["item"]["ref"]),

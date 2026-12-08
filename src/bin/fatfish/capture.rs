@@ -127,6 +127,7 @@ impl Cli {
         };
         match open()?.store_appshot(&prep, false)? {
             AppshotStore::Paired(id) => {
+                self.note_stored(1);
                 if self.json {
                     emit(Ordered(&[
                         ("v", json!(1)),
@@ -198,6 +199,7 @@ impl Cli {
             Err(reject) => Status::Rejected(reject),
         };
         if let (false, Status::Ok(_), Some(line)) = (self.json, &status, spoken) {
+            self.note_stored(1);
             say(&line)?;
             return Ok(0);
         }
