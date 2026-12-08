@@ -2,6 +2,20 @@
 
 High-level notes for shipped releases.
 
+## v0.2.4 (2026-12-09)
+
+- **Preserve macOS permissions across updates & instant permission refresh (`fatfish.app`, `install-bin.sh`):**
+  - `scripts/install-bin.sh` now detects your existing `fatfish.app`'s local code-signing identity (e.g. `"fatfish"` or `Apple Development`) and re-signs ad-hoc release bundles with that exact identity and preserved XML entitlements before swapping them in — so macOS TCC keeps Accessibility, Screen Recording, and Microphone permissions across updates instead of silently rejecting the new binary (never touching Developer ID signed releases, and rolling back cleanly if signing fails).
+  - `fatfish.app` now reads live macOS permissions synchronously at launch and refreshes immediately on app activation (`applicationDidBecomeActive`) and system wake, plus shows a clear Reset hint in Settings → Permissions when running an ad-hoc build with missing capture permissions.
+- **Linear-inspired divider-free UI & full-width responsive scroll panes (`fatfish.app`):**
+  - Removed vertical and horizontal dividing lines (`RowDivider`, pane hairlines) and the white `SelectionBar` strip across Timeline, Reading Column, Settings, First-Run Setup, and `/onboard`, replacing them with calm whitespace rhythm, tonal surface contrast, quieter metadata typography, and aligned SF Symbol icons (enforced mechanically by `noDividerLinesInSwiftUIViews`).
+  - Fixed floating mid-window scrollbars and narrow fixed-width content caps: `ReadingColumn`, `/onboard` `BriefColumn`, `TimelineColumn`, and `SettingsSheetView` scroll views now expand cleanly edge-to-edge across wide monitors (`1440×900` `NSScrollView` width verified in QA).
+- **Search, storage & EmbeddingGemma speedups (`src/storage`, `src/journal`, `src/bin/fatfish/rpc.rs`):**
+  - **Prepared-statement LRU & persistent `rpc` cache:** Added a 64-entry bounded prepared-statement LRU inside SQLCipher `Connection`, a persistent `PRAGMA data_version`-checked read-only `ReaderCache` in `fatfish rpc` (cutting warm 8k-DB `search` **3.54×** `13.14 → 3.71 ms`, `recent` **2.99×** `1.09 → 0.36 ms`, `show` **4.34×** `0.87 → 0.20 ms`, and `status` **7.06×** `0.76 → 0.11 ms` while never holding `writer.lock` idle), and single-open `backfill_batches`.
+  - **SoA SIMD vector scan:** Replaced AoS `VecRow` with contiguous `SoaVectors`, an 8-way ARM64 NEON `sdot`-friendly `dot_i8`, and `select_nth_unstable_by` partial top-K (`30k` 256-d filtered scan **2.20×** faster, `540.9 → 246.0 µs`) while preserving exact norm-preserving `int8` scale calibration, corpus-cone centering, and MAD extreme-value gating.
+  - **Zero-overhead lexical typo expansion & smarter hybrid routing:** Added `src/journal/typo.rs` (128-bit character-multiset signatures + bounded Damerau-Levenshtein on 0-hit FTS5 queries), lifting `search-eval` `typo` from `0.00` to **`1.00 / 1.00 / 1.00`** and overall lexical recall/MRR from `0.53` to **`0.74`** (`0.76` at `p50 = 1.02 ms` on v2 with 2k distractors) with `no-answer` untouched at `1.00 / 1.00`.
+  - **Faster EmbeddingGemma & hardened `embed --worker`:** Upgraded ORT `intra_threads` (`1 → 1..=4`), added length-sorted batching and `title:` prompt support in `gemma.rs`, split IPC timeouts (`500 ms` interactive queries + 60 s circuit breaker + query-over-document priority), confined macOS workers under `/usr/bin/sandbox-exec` (`(deny default) (deny network*)`), and hardened `verify_model_pins` / `verify_runtime_pin` with `O_NOFOLLOW` + `fstat` ownership/mode checks.
+
 ## v0.2.3 (2026-12-08)
 
 - **Customizable shortcuts, automatic feeder sync & real Window `Pictures` (`fatfish.app`):**
