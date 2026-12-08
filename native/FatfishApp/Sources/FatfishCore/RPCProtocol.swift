@@ -23,6 +23,7 @@ public enum RPCRequest: Hashable, Sendable {
     case recent(RPCQuery)
     case search(terms: String, RPCQuery)
     case show(id: String)
+    case showMany(ids: [String])
     case note(text: String)
     /// The front window's accessibility tree, as `fatfish capture` reads it on stdin.
     case capture(window: Data)
@@ -43,6 +44,7 @@ public enum RPCRequest: Hashable, Sendable {
             let cmd: String
             let feeders: [String]?
             let id: Int
+            let ids: [String]?
             let itemId: String?
             let limit: Int?
             let snippetBytes: Int?
@@ -51,7 +53,7 @@ public enum RPCRequest: Hashable, Sendable {
             let window: String?
 
             enum CodingKeys: String, CodingKey {
-                case cmd, feeders, id
+                case cmd, feeders, id, ids
                 case itemId = "item_id"
                 case limit
                 case snippetBytes = "snippet_bytes"
@@ -60,22 +62,24 @@ public enum RPCRequest: Hashable, Sendable {
         }
         let payload: Payload = switch self {
         case .status:
-            Payload(cmd: "status", feeders: nil, id: id, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
+            Payload(cmd: "status", feeders: nil, id: id, ids: nil, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
         case .recent(let query):
             Payload(
-                cmd: "recent", feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue), id: id, itemId: nil,
+                cmd: "recent", feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue), id: id, ids: nil, itemId: nil,
                 limit: query.limit, snippetBytes: query.snippetBytes, terms: nil, text: nil, window: nil)
         case .search(let terms, let query):
             Payload(
-                cmd: "search", feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue), id: id, itemId: nil,
+                cmd: "search", feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue), id: id, ids: nil, itemId: nil,
                 limit: query.limit, snippetBytes: query.snippetBytes, terms: Self.words(terms).joined(separator: " "), text: nil, window: nil)
         case .show(let itemID):
-            Payload(cmd: "show", feeders: nil, id: id, itemId: itemID, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
+            Payload(cmd: "show", feeders: nil, id: id, ids: nil, itemId: itemID, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
+        case .showMany(let itemIDs):
+            Payload(cmd: "show", feeders: nil, id: id, ids: itemIDs, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
         case .note(let text):
-            Payload(cmd: "note", feeders: nil, id: id, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: text, window: nil)
+            Payload(cmd: "note", feeders: nil, id: id, ids: nil, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: text, window: nil)
         case .capture(let window):
             Payload(
-                cmd: "capture", feeders: nil, id: id, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil,
+                cmd: "capture", feeders: nil, id: id, ids: nil, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil,
                 window: String(decoding: window, as: UTF8.self))
         }
         let encoder = JSONEncoder()
@@ -289,6 +293,22 @@ struct ShownItem: Decodable {
     let imagePath: String?
 }
 
+/// One element returned by `rpc` `{"cmd":"show","ids":[...]}`.
+struct ShownHit: Decodable {
+    let id: String
+    let feeder: String
+    let ref: String?
+    let locator: String?
+    let at: String
+    let text: String
+    let image: Bool?
+
+    var hit: Hit {
+        let truncated = String(text.prefix(2000))
+        return Hit(id: id, feeder: feeder, ref: ref, locator: locator, at: at, snippet: truncated, image: image)
+    }
+}
+
 /// `note` and `capture`: `{"status":"ok","id":"…"}`, `{"status":"dup"}` or
 /// `{"status":"rejected","code":"secret_detected"}`.
 struct StoreReply: Decodable {
@@ -302,6 +322,7 @@ struct StoreReply: Decodable {
 struct Done: Decodable {
     let ok: Bool
     let forgotten: Int?
+    let forgottenGaps: Int?
 }
 
 /// `init`: `{"v":1,"ok":true,"key_path":...,"journal_path":...}` or `{"v":1,"ok":true,"status":"already_initialized"}`.

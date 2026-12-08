@@ -162,4 +162,42 @@ import Testing
         // Non-browser with blank title stays open.
         #expect(ShareGate(app: Self.design, windowTitle: "", secureFieldFocused: false) == .open)
     }
+
+    @Test func windowExclusionMatchesVersionedManagersLocalesAndBrowserScoping() {
+        // Versioned password managers and wallets matched by prefix / exact name.
+        for name in ["1Password 8", "1Password 7", "KeePassXC 2.7", "KeePass", "ProtonPass", "Strongbox", "MacPass"] {
+            #expect(WindowExclusion.isExcludedApp(bundleID: nil, appName: name), "\(name) should be excluded")
+        }
+        // Additional browsers recognized for browser-scoped private checks.
+        for bundle in [
+            "com.apple.SafariTechnologyPreview",
+            "org.mozilla.firefoxdeveloperedition",
+            "com.duckduckgo.macos.browser",
+            "net.mullvad.mullvadbrowser",
+        ] {
+            #expect(WindowExclusion.isBrowserBundle(bundle), "\(bundle) should be recognized as browser")
+        }
+        // Localized private browsing markers across Spanish, Italian, Portuguese, and Dutch.
+        for title in [
+            "Navegación privada — Firefox",
+            "Ventana privada",
+            "Navigazione privata",
+            "Navegação privada",
+            "Janela anônima — Chrome",
+            "Navegação anônima",
+            "Privénavigatie",
+            "Privévenster",
+        ] {
+            #expect(WindowExclusion.checkWindowTitle(title, bundleID: "org.mozilla.firefox") == .privateWindow, "\(title)")
+        }
+        // Ambiguous "- Private" / "(private)" / "New private" do NOT false-positive on non-browsers.
+        #expect(WindowExclusion.checkWindowTitle("notes.md - Private", bundleID: "com.microsoft.VSCode", appName: "Code") == nil)
+        #expect(WindowExclusion.checkWindowTitle("repo (private)", bundleID: "com.apple.Terminal", appName: "Terminal") == nil)
+        #expect(WindowExclusion.checkWindowTitle("New private branch", bundleID: "com.apple.Notes", appName: "Notes") == nil)
+        // Same markers DO block on browsers.
+        #expect(WindowExclusion.checkWindowTitle("Docs - Private", bundleID: "com.apple.Safari", appName: "Safari") == .privateWindow)
+        #expect(WindowExclusion.checkWindowTitle("Docs (Private)", bundleID: "com.brave.browser", appName: "Brave") == .privateWindow)
+        #expect(WindowExclusion.checkWindowTitle("Private", bundleID: "com.apple.Safari", appName: "Safari") == .privateWindow)
+        #expect(WindowExclusion.checkWindowTitle("New Private Window", bundleID: "com.apple.Safari", appName: "Safari") == .privateWindow)
+    }
 }

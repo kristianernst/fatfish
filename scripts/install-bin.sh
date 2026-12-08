@@ -32,8 +32,9 @@ mkdir -p "$bindir"
 # Mach-O changed under it. The EXIT trap removes the temp file on any failure;
 # the INT/TERM trap makes dash run it on an interrupt too.
 keep="$bindir/fatfish left unchanged"
+app_new=""
 tmp="$(mktemp "$bindir/.fatfish.XXXXXX")"
-trap 'rm -f "$tmp"' EXIT
+trap 'rm -f "$tmp"; [ -n "$app_new" ] && rm -rf "$app_new"' EXIT
 trap 'exit 130' INT TERM
 cp "$built" "$tmp" || die "copy failed; $keep"
 chmod 755 "$tmp" || die "copy failed; $keep"
@@ -80,21 +81,44 @@ if [ -n "$walker" ]; then
   echo "Installed $bindir/fatfish-walker"
 fi
 
-# A macOS release carries the window app. Copy it beside the old one, then
-# swap, so a failed copy leaves the old app in place.
+# A macOS release carries the window app. Copy it beside the old one, move the
+# existing bundle to a sibling .old backup, swap the new bundle in, and roll back
+# on failure so no crash/error leaves the user without fatfish.app.
 if [ -d "$dir/fatfish.app" ]; then
   apps="${FATFISH_APP_DIR:-$HOME/Applications}"
   mkdir -p "$apps"
-  rm -rf "$apps/.fatfish.app.new"
-  cp -R "$dir/fatfish.app" "$apps/.fatfish.app.new" || die "copy failed; $apps/fatfish.app left unchanged"
-  rm -rf "$apps/fatfish.app"
-  mv "$apps/.fatfish.app.new" "$apps/fatfish.app"
-  # Register real app bundles with LaunchServices so Spotlight, Launchpad, and the Dock icon refresh right away.
-  if [ -x "$apps/fatfish.app/Contents/MacOS/fatfish" ]; then
-    lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-    [ -x "$lsreg" ] && "$lsreg" -f "$apps/fatfish.app" >/dev/null 2>&1 || true
+  app_dest="$apps/fatfish.app"
+  app_new="$apps/.fatfish.app.new"
+  app_old="$apps/.fatfish.app.old"
+  rm -rf "$app_new" "$app_old"
+  if ! cp -R "$dir/fatfish.app" "$app_new"; then
+    rm -rf "$app_new"
+    app_new=""
+    die "copy failed; $app_dest left unchanged"
   fi
-  echo "Installed $apps/fatfish.app"
+  if [ -e "$app_dest" ]; then
+    if ! mv "$app_dest" "$app_old"; then
+      rm -rf "$app_new"
+      app_new=""
+      die "could not stage backup; $app_dest left unchanged"
+    fi
+  fi
+  if ! mv "$app_new" "$app_dest"; then
+    if [ -e "$app_old" ]; then
+      mv "$app_old" "$app_dest" 2>/dev/null || true
+    fi
+    rm -rf "$app_new"
+    app_new=""
+    die "could not replace $app_dest; restored previous version"
+  fi
+  app_new=""
+  rm -rf "$app_old"
+  # Register real app bundles with LaunchServices so Spotlight, Launchpad, and the Dock icon refresh right away.
+  if [ -x "$app_dest/Contents/MacOS/fatfish" ]; then
+    lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    [ -x "$lsreg" ] && "$lsreg" -f "$app_dest" >/dev/null 2>&1 || true
+  fi
+  echo "Installed $app_dest"
 fi
 
 # A first install says what comes next. Only the key file's presence is checked,

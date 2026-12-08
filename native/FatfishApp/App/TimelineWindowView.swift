@@ -16,8 +16,6 @@ struct TimelineWindowView: View {
                 minHeight: Metric.minWindow.height,
                 idealHeight: Metric.window.height)
             .toolbar { toolbar }
-            .searchable(text: $model.query, placement: .toolbar, prompt: "Search")
-            .searchFocused($searchFocused)
             .sheet(item: $model.sheet) { sheet in
                 Group {
                     switch sheet {
@@ -28,7 +26,11 @@ struct TimelineWindowView: View {
                 // Every sheet stands on Liquid Glass: vibrancy under a calm veil, solid when reduced.
                 .presentationBackground { WindowBackdrop(surface: .sheet) }
             }
-            .onChange(of: model.searchRequests) { searchFocused = true }
+            .onChange(of: model.searchRequests) {
+                if !model.showsFirstRunSetup && !(model.isShowingOnboard && model.onboard.isOpen) {
+                    searchFocused = true
+                }
+            }
             .task(id: [model.query, model.scope.rawValue]) {
                 // Typing settles before fatfish is asked; status stays on its own refresh loop.
                 if !model.query.isEmpty { try? await Task.sleep(for: .milliseconds(180)) }
@@ -40,8 +42,10 @@ struct TimelineWindowView: View {
             }
     }
 
-    /// First-run setup or `/onboard` takes the timeline's place when active.
+    /// First-run setup or `/onboard` takes the timeline's place when active. `.searchable` is scoped
+    /// strictly to the timeline so Setup and Onboard do not present an unrelated toolbar search box.
     private var content: some View {
+        @Bindable var model = model
         let showsSetup = model.showsFirstRunSetup
         let showsOnboard = !showsSetup && model.isShowingOnboard && model.onboard.isOpen
         return ZStack {
@@ -50,7 +54,10 @@ struct TimelineWindowView: View {
             } else if showsOnboard {
                 OnboardView().transition(.opacity)
             } else {
-                TimelineContent(searchActive: searchFocused).transition(.opacity)
+                TimelineContent(searchActive: searchFocused)
+                    .searchable(text: $model.query, placement: .toolbar, prompt: "Search")
+                    .searchFocused($searchFocused)
+                    .transition(.opacity)
             }
         }
         .animation(Motion.reduced, value: showsSetup)
@@ -193,6 +200,18 @@ struct TimelineContent: View {
     }
 
     private func press(_ press: KeyPress) -> KeyPress.Result {
+        // Trap navigation keys while InspectOverlay is open so arrows/j/k/Tab/Return cannot act
+        // on the background timeline; allow Command shortcuts (e.g. ⌘C) through for text selection.
+        if model.inspected != nil {
+            if press.modifiers.contains(.command) { return .ignored }
+            switch press.key {
+            case .escape, .space:
+                model.inspect(nil)
+                return .handled
+            default:
+                return .handled
+            }
+        }
         switch press.key {
         case .upArrow, "k": step(-1)
         case .downArrow, "j": step(1)
@@ -245,6 +264,9 @@ private struct TimelineColumn: View {
     var body: some View {
         VStack(spacing: 0) {
             if searchActive || model.isFiltered { ScopeBar() }
+            if let error = model.timelineError, !model.sections.isEmpty {
+                TimelineErrorBanner(error: error)
+            }
             if isSnapshot {
                 rows.fixedSize(horizontal: false, vertical: true).frame(minHeight: 0, maxHeight: .infinity, alignment: .top).clipped()
             } else {
@@ -414,6 +436,8 @@ private struct EmptyTimeline: View {
             retry.padding(.top, 2)
         } else if case .failure(.journalUnavailable) = model.status {
             retry.padding(.top, 4)
+        } else if model.timelineError != nil {
+            retry.padding(.top, 4)
         } else if case .success(let health) = model.status, !model.isFiltered {
             if health.sources.contains(where: \.isOn) {
                 Button("New note") { model.sheet = .note }
@@ -449,11 +473,15 @@ private struct EmptyTimeline: View {
 
     private var title: String {
         if case .failure(let error) = model.status { return error.sentence }
+        if let error = model.timelineError { return error.sentence }
         return model.isFiltered ? "No matches" : "Nothing yet"
     }
 
     private var detail: String? {
-        switch model.status {
+        if let error = model.timelineError {
+            return error == .journalUnavailable ? "Check the folder and key permissions." : nil
+        }
+        return switch model.status {
         case .failure(.notInstalled): "Install the fatfish CLI:"
         case .failure(.journalUnavailable): "Check the folder and key permissions."
         case .failure: nil
@@ -461,6 +489,38 @@ private struct EmptyTimeline: View {
         case .success(let health) where health.sources.contains(where: \.isOn): "Press ⌃⌥⌘F to capture a window."
         default: "Every source is off until you turn it on."
         }
+    }
+}
+
+/// Inline banner surfaced at the top of the timeline column whenever a refresh/search error occurs
+/// while existing rows are on screen, so failures are never hidden silently.
+private struct TimelineErrorBanner: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let error: FatfishError
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle")
+                .font(.control)
+                .foregroundStyle(palette.ink2.color)
+                .accessibilityHidden(true)
+            Text(error.sentence)
+                .font(.quiet)
+                .foregroundStyle(palette.ink.color)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button("Retry") { Task { await model.refresh() } }
+                .buttonStyle(PillButtonStyle(compact: true))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(palette.quietFill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+        .padding(.horizontal, Metric.gutter)
+        .padding(.top, 8)
+        .accessibilityElement(children: .contain)
     }
 }
 

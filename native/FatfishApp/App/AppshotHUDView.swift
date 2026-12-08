@@ -7,6 +7,7 @@ import SwiftUI
 /// flicked or clicked. While the pointer rests on it, or VoiceOver is on, it stays.
 struct AppshotHUDView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isSnapshot) private var isSnapshot
     let preview: AppshotPreview
@@ -19,7 +20,7 @@ struct AppshotHUDView: View {
     @State private var gone = false
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let shown = (arrived || isSnapshot) && !gone
         GlassEffectContainer {
             HStack(spacing: 8) {
@@ -111,10 +112,11 @@ struct AppshotHUDView: View {
 /// edge of its own inside the glass.
 private struct HUDButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let ink = AppPalette.of(scheme).ink.color
+        let ink = AppPalette.of(scheme, contrast: contrast).ink.color
         configuration.label
             .font(.hudAction)
             .foregroundStyle(ink)

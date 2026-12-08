@@ -145,6 +145,42 @@ private enum Sources {
         #expect(!capture.isOpen)
     }
 
+    @Test func gateCloseAndReopenMidEncodeInvalidatesCaptureEpoch() {
+        let capture = OnboardScreenCapture(onFrame: { _ in }, onEnd: {})
+        #expect(capture.beginCaptureGateEpoch() == nil)
+        capture.isOpen = true
+        guard let epoch = capture.beginCaptureGateEpoch() else {
+            Issue.record("expected capture epoch while gate is open")
+            return
+        }
+        #expect(capture.isCaptureGateEpochStillOpen(epoch))
+        // Gate closes and reopens before encode finishes: epoch must no longer match.
+        capture.isOpen = false
+        #expect(!capture.isCaptureGateEpochStillOpen(epoch))
+        capture.isOpen = true
+        #expect(!capture.isCaptureGateEpochStillOpen(epoch))
+        #expect(capture.beginCaptureGateEpoch() != epoch)
+    }
+
+    @Test func axWindowsAttributeReadFailureFailsClosedConservatively() {
+        let design = AppIdentity(name: "Design", bundleID: "example.design")
+        let safari = AppIdentity(name: "Safari", bundleID: "com.apple.Safari")
+        #expect(OnboardInteractionMonitor.checkWindowsAttribute(nil, app: design) == .blocked(.secureField, app: "Design"))
+        #expect(OnboardInteractionMonitor.checkWindowsAttribute(nil, app: safari) == .blocked(.privateWindow, app: "Safari"))
+        #expect(OnboardInteractionMonitor.checkWindowsAttribute([], app: design) == .open)
+    }
+
+    @Test func onboardCaptureGateStaysFailClosedAndSetsManualAccessibility() {
+        let captureModel = Sources.file("App/Onboard/OnboardModel+Capture.swift")
+        #expect(!captureModel.contains("monitor?.isCaptureAllowed ?? true"))
+        #expect(captureModel.contains("monitor?.isCaptureAllowed ?? false"))
+        #expect(captureModel.contains("tsMs: captured.tsMs"))
+
+        let monitor = Sources.file("Sources/FatfishOnboard/OnboardInteractionMonitor.swift")
+        #expect(monitor.contains("AXManualAccessibility"))
+        #expect(monitor.contains("checkWindowsAttribute(nil"))
+    }
+
     @Test func browserWindowTitleChecksFailClosedOnMissingBlankPrivateAndAuthTitles() {
         let safari = "com.apple.Safari"
         #expect(OnboardInteractionMonitor.isBlockedBrowserTitle(nil, bundleID: safari))

@@ -25,6 +25,7 @@ if [ -d "$deps_dir" ] && [ "$(ls -f "$deps_dir" 2>/dev/null | wc -l)" -gt 20000 
 fi
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
 # Default-parallel. crash_child raises NOFILE and CLOEXECs inherited fds;
 # do not serialize the suite to hide a child-exit flake.
 cargo test --locked --workspace

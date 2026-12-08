@@ -224,7 +224,24 @@ struct InspectOverlay: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if item.hasImage { AppshotFrame(item: item, picture: model.inspectedPicture ?? model.pictures[item.id]) }
-                        Text(model.inspectedText ?? item.body)
+                        if let error = model.inspectedError {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.circle")
+                                    .foregroundStyle(palette.ink2.color)
+                                    .accessibilityHidden(true)
+                                Text(error)
+                                    .font(.control)
+                                    .foregroundStyle(palette.ink.color)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                Button("Retry") { model.inspect(item) }
+                                    .buttonStyle(PillButtonStyle(compact: true))
+                            }
+                            .padding(10)
+                            .background(palette.quietFill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+                        }
+                        let displayText = model.inspectedText ?? (item.body.isEmpty ? item.title : item.body)
+                        Text(displayText)
                             .font(item.kind == .code ? .readingCode : .readingBody)
                             .lineSpacing(Metric.bodyLineSpacing)
                             .foregroundStyle(palette.ink2.color)

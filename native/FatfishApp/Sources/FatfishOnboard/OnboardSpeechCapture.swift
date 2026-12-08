@@ -170,10 +170,19 @@ public final class OnboardSpeechCapture {
     }
 
     /// Holds the microphone while capture is paused or blocked, without ending the transcription.
+    /// Surfaces unpause failures via `onEnd` instead of leaving the UI stuck in listening state.
     public func setPaused(_ paused: Bool) {
         isPaused = paused
         guard feed != nil else { return }
-        if paused { engine.pause() } else { try? engine.start() }
+        if paused {
+            engine.pause()
+        } else {
+            do {
+                try engine.start()
+            } catch {
+                failed(generation: startGeneration)
+            }
+        }
     }
 
     public func stop() {

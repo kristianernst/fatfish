@@ -166,13 +166,13 @@ public enum ShareGate: Hashable, Sendable {
         } else if WindowExclusion.isExcludedApp(bundleID: app.bundleID, appName: app.name) {
             self = .blocked(.excludedApp, app: app.name)
         } else if let title = trimmedTitle, !title.isEmpty {
-            switch WindowExclusion.checkWindowTitle(title, bundleID: app.bundleID) {
+            switch WindowExclusion.checkWindowTitle(title, bundleID: app.bundleID, appName: app.name) {
             case .privateWindow: self = .blocked(.privateWindow, app: app.name)
             case .excludedApp: self = .blocked(.excludedApp, app: app.name)
             case nil: self = .open
             }
         } else {
-            self = WindowExclusion.isBrowserBundle(app.bundleID) ? .blocked(.privateWindow, app: app.name) : .open
+            self = WindowExclusion.isBrowser(bundleID: app.bundleID, appName: app.name) ? .blocked(.privateWindow, app: app.name) : .open
         }
     }
 

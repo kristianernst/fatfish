@@ -38,7 +38,10 @@ public enum WindowExclusion {
         "ledger-live",
         "io.trezor.suite",
         "trezor-suite",
+        "com.strongboxsafe.strongbox",
+        "com.mstarke.macpass",
         "org.fatfish.app",
+        "sh.fatfish.inspector",
     ]
 
     private static let bundlePrefixes: [String] = [
@@ -62,7 +65,14 @@ public enum WindowExclusion {
         "com.apple.authenticationservices",
         "com.apple.coreauthui",
         "com.apple.systempreferences.security",
-        "com.apple.security.",
+        "com.apple.security",
+        "org.torproject.torbrowser",
+        "com.ledger",
+        "io.trezor",
+        "com.strongboxsafe",
+        "com.mstarke.macpass",
+        "pinentry",
+        "polkit",
     ]
 
     private static let excludedBundleSegments: Set<String> = [
@@ -80,6 +90,8 @@ public enum WindowExclusion {
         "lastpass",
         "enpass",
         "protonpass",
+        "strongbox",
+        "macpass",
         "ledger",
         "trezor",
         "coinbase",
@@ -98,29 +110,38 @@ public enum WindowExclusion {
         "askpass",
     ]
 
-    private static let excludedAppNames: Set<String> = [
+    private static let excludedAppNames: [String] = [
         "passwords",
         "keychain access",
         "1password",
         "bitwarden",
         "keepassxc",
+        "keepass",
+        "keepass2",
+        "keepassx",
         "proton pass",
+        "protonpass",
         "enpass",
         "dashlane",
         "lastpass",
         "nordpass",
+        "strongbox",
+        "macpass",
         "tor browser",
         "wallet",
         "ledger live",
         "trezor suite",
+        "pinentry",
     ]
 
     private static let browserBundleMarkers: [String] = [
         "com.apple.safari",
+        "com.apple.safaritechnologypreview",
         "com.google.chrome",
         "org.chromium.chromium",
         "com.brave.browser",
         "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
         "com.microsoft.edgemac",
         "company.thebrowser.browser",
         "com.kagi.kagimacos",
@@ -128,26 +149,58 @@ public enum WindowExclusion {
         "com.operasoftware.opera",
         "app.zen-browser.zen",
         "org.mozilla.nightly",
+        "com.duckduckgo.macos.browser",
+        "net.mullvad.mullvadbrowser",
+        "io.gitlab.librewolf-community",
+    ]
+
+    private static let browserAppNames: Set<String> = [
+        "google chrome",
+        "chrome",
+        "chromium",
+        "firefox",
+        "mozilla firefox",
+        "firefox developer edition",
+        "brave",
+        "brave browser",
+        "safari",
+        "safari technology preview",
+        "microsoft edge",
+        "edge",
+        "vivaldi",
+        "opera",
+        "arc",
+        "zen",
+        "zen browser",
+        "orion",
+        "duckduckgo",
+        "mullvad browser",
+        "librewolf",
     ]
 
     private static let excludedAuthTitles: [String] = [
         "unlock login keychain",
+        "unlock login keyring",
         "unlock keychain",
         "unlock your vault",
         "sign in with passkey",
         "wants to make changes",
         "wants to use your confidential information",
+        "touch id or enter password",
         "touch id",
+        "enter your password to allow",
         "enter your password",
+        "enter password to unlock",
         "enter passphrase",
         "authentication required",
     ]
 
+    /// Unambiguous private-browsing window markers matched across any app.
+    /// Ambiguous suffixes such as `"- private"` or `"(private)"` are scoped to browsers below.
     private static let privateWindowMarkers: [String] = [
         "private browsing",
         "private window",
         "private tab",
-        "new private",
         "new incognito",
         "(incognito)",
         "[incognito]",
@@ -157,20 +210,23 @@ public enum WindowExclusion {
         "[inprivate]",
         "— inprivate",
         "- inprivate",
-        "(private)",
-        "[private]",
-        "— private",
-        "- private",
         "navigation privée",
+        "navegación privada",
+        "ventana privada",
         "privates surfen",
         "privates fenster",
         "modo incógnito",
         "navigazione in incognito",
+        "navigazione privata",
+        "navegação privada",
+        "janela anônima",
+        "navegação anônima",
+        "privénavigatie",
+        "privévenster",
         "privat browsing",
         "privat vindue",
         "privat fönster",
         "privat surfning",
-        "tor window",
     ]
 
     /// True if `bundleID` or `appName` belongs to a default-deny password manager,
@@ -194,7 +250,11 @@ public enum WindowExclusion {
             }
         }
         let lowerApp = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if excludedAppNames.contains(lowerApp) { return true }
+        if !lowerApp.isEmpty,
+            excludedAppNames.contains(where: { lowerApp == $0 || lowerApp.hasPrefix($0 + " ") })
+        {
+            return true
+        }
         return false
     }
 
@@ -205,20 +265,33 @@ public enum WindowExclusion {
         return browserBundleMarkers.contains { lower == $0 || lower.hasPrefix($0 + ".") }
     }
 
-    /// Classifies a window title (with optional browser `bundleID` scoping) before walking child AX nodes.
-    public static func checkWindowTitle(_ title: String, bundleID: String? = nil) -> Reason? {
+    public static func isBrowser(bundleID: String?, appName: String = "") -> Bool {
+        if isBrowserBundle(bundleID) { return true }
+        let lowerApp = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !lowerApp.isEmpty && browserAppNames.contains(lowerApp)
+    }
+
+    /// Classifies a window title (with optional browser `bundleID`/`appName` scoping) before walking child AX nodes.
+    public static func checkWindowTitle(_ title: String, bundleID: String? = nil, appName: String = "") -> Reason? {
         let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return nil }
         if privateWindowMarkers.contains(where: { lower.contains($0) }) {
             return .privateWindow
         }
-        if isBrowserBundle(bundleID) {
+        if isBrowser(bundleID: bundleID, appName: appName) {
             if lower.contains("incognito")
                 || lower.contains("incógnito")
                 || lower.contains("inkognito")
                 || lower.contains("inprivate")
+                || lower.contains("new private")
+                || lower.contains("tor window")
+                || lower.contains("(private)")
+                || lower.contains("[private]")
                 || lower.hasSuffix(" - private")
                 || lower.hasSuffix(" — private")
+                || lower.contains(" - private ")
+                || lower.contains(" — private ")
+                || lower == "private"
             {
                 return .privateWindow
             }

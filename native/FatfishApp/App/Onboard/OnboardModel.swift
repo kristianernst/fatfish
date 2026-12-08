@@ -71,6 +71,10 @@ final class OnboardModel {
     /// The apps the person shared. Nothing is said about any other app, not even its name.
     @ObservationIgnored var sharedBundles: Set<String> = []
     @ObservationIgnored var sharesWhole = false
+    /// Most recent wall-clock ms at which the share gate became pending or blocked.
+    @ObservationIgnored var lastGateClosedAtMs: Int64 = 0
+    /// True once `confirm` requested a human terminal (`tty_required`) so polling can detect completion.
+    @ObservationIgnored var awaitingTerminalConfirm = false
 
     init(synthetic backend: SyntheticOnboardBackend) {
         isSynthetic = true
@@ -115,6 +119,8 @@ final class OnboardModel {
         isStartingShare = false
         isStartingMic = false
         isSendingFrame = false
+        lastGateClosedAtMs = 0
+        awaitingTerminalConfirm = false
         initialGuess = nil
         self.recentWork = recentWork
         brief = TaskBrief(title: "Task brief")
@@ -175,6 +181,8 @@ final class OnboardModel {
         isStartingShare = false
         isStartingMic = false
         isSendingFrame = false
+        lastGateClosedAtMs = 0
+        awaitingTerminalConfirm = false
         initialGuess = nil
         flow = OnboardFlow()
         brief = TaskBrief(title: "")
@@ -245,7 +253,9 @@ final class OnboardModel {
                 brief.delete(id)
                 notice = .secretDetected
             } catch {
-                // The session's own failure is already on screen. The words stay in the draft.
+                guard isActive(generation) else { return }
+                // Surface non-secret `say` failures while keeping the person's typed sentence in the draft.
+                notice = OnboardNotice(error: error, command: "fatfish onboard start")
             }
         }
     }
@@ -300,24 +310,31 @@ final class OnboardModel {
 
     // MARK: Committing
 
-    /// ⌘↩: stops capture, drains pending wire messages (e.g. taints/pins), saves the confirmed
-    /// brief and asks fatfish to commit it. True when it is in the journal.
+    /// ⌘↩: saves the confirmed brief and asks fatfish to commit it. Checks terminal confirmation
+    /// before irreversibly stopping capture so a `tty_required` refusal never strands the draft or
+    /// wedges capture in `.stopped`. True when it is in the journal.
     func commit() async -> Bool {
         guard brief.canCommit, !isBusy else { return false }
         isBusy = true
         defer { isBusy = false }
         let generation = sessionGeneration
         guard let slug = await session(generation: generation) else { return false }
-        await finishRecording()
-        guard isActive(generation) else { return false }
         do {
             _ = try await client.brief(brief.markdown(anchors: sessionAnchors), slug: slug)
             _ = try await client.confirm(slug: slug)
         } catch {
             guard isActive(generation) else { return false }
+            if case .refused(code: "tty_required") = error {
+                // Pause active capture reversibly while the user confirms in Terminal, and poll
+                // so external completion clears `hasDraft` and unblocks quit.
+                if flow.isCaptureActive { togglePause() }
+                awaitingTerminalConfirm = true
+                ensurePollTask(generation: generation)
+            }
             notice = OnboardNotice(error: error, command: "fatfish onboard confirm --slug \(slug)")
             return false
         }
+        await finishRecording()
         guard isActive(generation) else { return true }
         close()
         return true
@@ -345,5 +362,16 @@ final class OnboardModel {
             isEnded = true
             notice = OnboardNotice(error: error, command: "fatfish onboard discard --slug \(slug)")
         }
+    }
+
+    /// Clears the in-app draft and marks the session ended once an external terminal `confirm` or
+    /// `discard` has completed so quit (`⌘Q`) is no longer blocked.
+    func markFinishedFromTerminal() {
+        awaitingTerminalConfirm = false
+        brief = TaskBrief(title: "")
+        thumbnails = [:]
+        prompts = []
+        isEnded = true
+        notice = .failed("Finished in terminal")
     }
 }
