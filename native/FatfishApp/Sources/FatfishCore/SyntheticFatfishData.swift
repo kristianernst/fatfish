@@ -106,7 +106,12 @@ public actor SyntheticBackend: FatfishBackend {
         case "status": .success(status())
         case "recent": .success(list(feeders: feeders).map(\.object))
         case "search": .success(list(feeders: feeders, terms: (request["terms"] as? String ?? "").split(separator: " ").map(String.init)).map(\.object))
-        case "show": show(request["item_id"] as? String).map { $0 }
+        case "show":
+            if let ids = request["ids"] as? [String] {
+                .success(showMany(ids))
+            } else {
+                show(request["item_id"] as? String).map { $0 }
+            }
         case "note": store("note", locator: nil, text: request["text"] as? String ?? "").map { $0 }
         case "capture": capture(Data((request["window"] as? String ?? "").utf8)).map { $0 }
         default: .failure(Refusal(code: "usage"))
@@ -188,6 +193,16 @@ public actor SyntheticBackend: FatfishBackend {
         var object = hit.object
         object["text"] = object.removeValue(forKey: "snippet")
         return .success(object)
+    }
+
+    private func showMany(_ ids: [String]) -> [[String: Any]] {
+        let byID = Dictionary(hits.map { ($0.id, $0) }) { first, _ in first }
+        return ids.compactMap { id in
+            guard let hit = byID[id] else { return nil }
+            var object = hit.object
+            object["text"] = object.removeValue(forKey: "snippet")
+            return object
+        }
     }
 
     /// Stores like `ingest`: a source that is off or paused stores nothing, and neither does a secret.

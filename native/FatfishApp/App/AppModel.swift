@@ -91,7 +91,7 @@ final class AppModel {
         case idle
         case previewed(ForgetPreview)
         case confirming(ForgetPreview)
-        case done(Int)
+        case done(ForgetResult)
     }
 
     let clock: AppClock
@@ -115,9 +115,13 @@ final class AppModel {
     var sheet: Sheet?
     var settingsTab = SettingsTab.sources
     private(set) var status: Result<JournalStatus, FatfishError>?
+    private(set) var timelineError: FatfishError?
     private(set) var permissions = PermissionStatus(accessibility: false, screenRecording: false)
+    private(set) var captureHotkeyRegistered = true
+    private(set) var onboardHotkeyRegistered = true
     private(set) var inspected: MomentItem?
     private(set) var inspectedText: String?
+    private(set) var inspectedError: String?
     private(set) var inspectedPicture: NSImage?
     private(set) var hud: AppshotPreview?
     private(set) var forget = Forget.idle
@@ -168,6 +172,7 @@ final class AppModel {
     @ObservationIgnored private var isWindowOpen = false
     @ObservationIgnored private var isCapturing = false
     @ObservationIgnored private var isOpeningOnboard = false
+    @ObservationIgnored private var isCheckingForUpdates = false
 
     init(options: LaunchOptions, updater: ReleaseUpdater = ReleaseUpdater()) {
         isSynthetic = options.synthetic
@@ -233,12 +238,22 @@ final class AppModel {
     /// Opens Settings directly onto the requested tab. When the journal isn't initialized yet,
     /// keeps Permissions and Updates reachable instead of silently ignoring menu actions.
     func openSettings(_ tab: SettingsTab = .sources) {
+        notice = nil
         if isNotInitialized && (tab == .sources || tab == .data) {
             settingsTab = .updates
         } else {
             settingsTab = tab
         }
         sheet = .settings
+    }
+
+    func clearNotice() {
+        notice = nil
+    }
+
+    func recordHotkeyRegistration(captureRegistered: Bool, onboardRegistered: Bool) {
+        captureHotkeyRegistered = captureRegistered
+        onboardHotkeyRegistered = onboardRegistered
     }
 
     /// Which Settings tab fixes the current toolbar attention banner.
@@ -261,6 +276,7 @@ final class AppModel {
     /// Synthetic-only QA helpers for rendering empty-timeline and update-available states.
     func setSyntheticEmptyTimeline() {
         guard isSynthetic else { return }
+        timelineError = nil
         sections = []
         selection = nil
         itemSelection = nil
@@ -317,13 +333,15 @@ final class AppModel {
         do {
             let fetched = try await (words.isEmpty ? client.moments(in: activeScope) : client.search(activeQuery, in: activeScope))
             guard !Task.isCancelled, generation == refreshGeneration, query == activeQuery, scope == activeScope else { return }
+            timelineError = nil
             sections = MomentDaySection.sections(of: fetched, calendar: clock.calendar)
         } catch .busy {
             // Another fatfish is writing: keep the current timeline until the next refresh.
             return
         } catch {
             guard !Task.isCancelled, generation == refreshGeneration, query == activeQuery, scope == activeScope else { return }
-            sections = []
+            timelineError = error
+            return
         }
         if selected == nil { selection = sections.first?.moments.first?.id }
         if !isSynthetic {
@@ -374,6 +392,7 @@ final class AppModel {
     func windowClosed() {
         isWindowOpen = false
         refreshGeneration += 1
+        timelineError = nil
         selection = nil
         itemSelection = nil
         sections = []
@@ -419,14 +438,20 @@ final class AppModel {
         inspectTask = nil
         inspected = item
         inspectedText = nil
+        inspectedError = nil
         inspectedPicture = nil
         guard let item else { return }
         let itemID = item.id
         let wantsImage = item.hasImage && !isSynthetic
         inspectTask = Task {
-            let text = try? await client.text(of: itemID)
-            guard !Task.isCancelled, inspected?.id == itemID else { return }
-            inspectedText = text
+            do throws(FatfishError) {
+                let text = try await client.text(of: itemID)
+                guard !Task.isCancelled, inspected?.id == itemID else { return }
+                inspectedText = text
+            } catch {
+                guard !Task.isCancelled, inspected?.id == itemID else { return }
+                inspectedError = error.sentence
+            }
             if wantsImage, let url = await client.image(of: itemID) {
                 let full = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 2048)
                 guard !Task.isCancelled, inspected?.id == itemID else { return }
@@ -645,12 +670,15 @@ final class AppModel {
     }
 
     /// Checks GitHub Releases (`HEAD .../releases/latest`) for a newer stable tag.
+    /// Serializes overlapping manual and automatic checks and retains any known `ReleaseUpdate` on failure.
     func checkForUpdates(manual: Bool = true) async {
-        guard !updateState.isBusy else { return }
+        guard !isCheckingForUpdates, !updateState.isBusy else { return }
         if isSynthetic {
             updateState = .upToDate(checkedAt: clock.now())
             return
         }
+        isCheckingForUpdates = true
+        defer { isCheckingForUpdates = false }
         let previous = updateState
         if manual {
             updateState = .checking
@@ -666,7 +694,7 @@ final class AppModel {
             }
         } catch {
             if manual {
-                updateState = .failed(error.sentence)
+                updateState = .failed(error.sentence, available: previous.availableUpdate)
             } else {
                 updateState = previous
             }
@@ -675,9 +703,9 @@ final class AppModel {
 
     /// Downloads the verified release tarball, checks SHA-256, runs `install.sh` atomically, and relaunches.
     func installAvailableUpdate() {
-        guard !isSynthetic, case .available(let update) = updateState else { return }
+        guard !isSynthetic, !updateState.isBusy, let update = updateState.availableUpdate else { return }
         guard onboard.mayQuit() else {
-            updateState = .failed("Finish or cancel your /onboard draft before updating.")
+            updateState = .failed("Finish or cancel your /onboard draft before updating.", available: update)
             return
         }
         updateActionTask?.cancel()
@@ -700,9 +728,11 @@ final class AppModel {
                 RelaunchHelper.dismissModalSheets(in: NSApp.windows)
                 NSApp.terminate(nil)
             } catch let error as ReleaseUpdateError {
-                self.updateState = .failed(error.sentence)
+                self.updateState = .failed(error.sentence, available: update)
             } catch {
-                self.updateState = .failed("Update installed, but automatic relaunch failed. Reopen fatfish manually.")
+                self.updateState = .failed(
+                    "Update installed, but automatic relaunch failed. Reopen fatfish manually.",
+                    available: update)
             }
         }
     }
@@ -747,6 +777,7 @@ final class AppModel {
     func finishSetup() {
         setupStep = nil
         setupError = nil
+        notice = nil
         Task { await refresh() }
     }
 
@@ -780,8 +811,16 @@ final class AppModel {
 
     func forgetEverything() async {
         guard case .confirming = forget, forgetConfirmArmed else { return }
-        cancelForget()
-        await change { forget = .done(try await client.forget(.everything)) }
+        forgetArmTask?.cancel()
+        forgetArmTask = nil
+        forgetConfirmArmed = false
+        await change {
+            let result = try await client.forgetDetailed(.everything)
+            forget = .done(result)
+        }
+        if case .confirming = forget {
+            forgetConfirmArmed = true
+        }
     }
 
     /// Runs one change to fatfish's settings, keeps what it said when it refused, and reads status again.

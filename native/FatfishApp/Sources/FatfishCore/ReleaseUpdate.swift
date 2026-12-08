@@ -148,7 +148,7 @@ public enum UpdateCheckState: Equatable, Sendable {
     case upToDate(checkedAt: Date)
     case available(ReleaseUpdate)
     case installing(ReleaseUpdate, stage: UpdateInstallStage)
-    case failed(String)
+    case failed(String, available: ReleaseUpdate? = nil)
 
     public var isBusy: Bool {
         switch self {
@@ -160,6 +160,7 @@ public enum UpdateCheckState: Equatable, Sendable {
     public var availableUpdate: ReleaseUpdate? {
         switch self {
         case .available(let update), .installing(let update, _): update
+        case .failed(_, let update): update
         default: nil
         }
     }

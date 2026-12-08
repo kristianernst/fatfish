@@ -287,4 +287,52 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         await #expect(throws: FatfishError.usage) { _ = try await client.forget(.item("-bad")) }
         #expect(await client.image(of: "--flag") == nil)
     }
+
+    @Test func forgetDetailedDecodesForgottenGaps() async throws {
+        actor GapForgetBackend: FatfishBackend {
+            func rpc(_ line: Data, id: Int) -> Data { Data() }
+            func run(_ arguments: [String], stdin: Data?) -> Data {
+                Data(#"{"v":1,"ok":true,"forgotten":0,"forgotten_gaps":3}"#.utf8 + [0x0A])
+            }
+        }
+        let client = FatfishClient(backend: GapForgetBackend())
+        let result = try await client.forgetDetailed(.everything)
+        #expect(result == ForgetResult(items: 0, gaps: 3))
+    }
+
+    @Test func momentsHydratesOlderItemIDsViaBatchShow() async throws {
+        actor PagedMomentsBackend: FatfishBackend {
+            private(set) var requestedShowIDs: [[String]] = []
+            func rpc(_ line: Data, id: Int) -> Data {
+                let text = String(decoding: line, as: UTF8.self)
+                if text.contains(#""cmd":"recent""#) {
+                    return Data(
+                        #"{"id":\#(id),"ok":true,"result":[{"v":1,"id":"new1","feeder":"note","ref":null,"locator":null,"at":"2026-12-07T14:21:00Z","snippet":"Recent note"}]}"#
+                            .utf8)
+                }
+                if text.contains(#""cmd":"show""#),
+                    let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                    let ids = obj["ids"] as? [String]
+                {
+                    requestedShowIDs.append(ids)
+                    return Data(
+                        #"{"id":\#(id),"ok":true,"result":[{"v":1,"id":"old51","feeder":"window","ref":null,"locator":"Editor","at":"2026-12-06T11:00:00Z","text":"Older item\nRecovered body"}]}"#
+                            .utf8)
+                }
+                return Data(#"{"id":\#(id),"ok":false,"code":"usage","retryable":false}"#.utf8)
+            }
+            func run(_ arguments: [String], stdin: Data?) -> Data {
+                Data(
+                    #"{"schema_version":1,"moments":[{"id":"m-new","day":"Today","display_time":"14:21","started_at":"2026-12-07T14:21:00Z","ended_at":"2026-12-07T14:21:00Z","title":"Recent note","apps":[],"item_ids":["new1"],"has_image":false},{"id":"m-old","day":"Yesterday","display_time":"Yesterday 11:00","started_at":"2026-12-06T11:00:00Z","ended_at":"2026-12-06T11:00:00Z","title":"Older work","apps":["Editor"],"item_ids":["old51"],"has_image":false}]}"#
+                        .utf8 + [0x0A])
+            }
+        }
+        let backend = PagedMomentsBackend()
+        let client = FatfishClient(backend: backend)
+        let moments = try await client.moments()
+        #expect(moments.map(\.id) == ["m-new", "m-old"])
+        #expect(moments[1].items.map(\.id) == ["old51"])
+        #expect(moments[1].items.first?.title == "Older item")
+        #expect(await backend.requestedShowIDs == [["old51"]])
+    }
 }

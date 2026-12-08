@@ -68,6 +68,17 @@ public struct ForgetPreview: Hashable, Sendable {
     }
 }
 
+/// `fatfish forget`: counts of items and coverage gaps deleted.
+public struct ForgetResult: Hashable, Sendable {
+    public let items: Int
+    public let gaps: Int
+
+    public init(items: Int, gaps: Int = 0) {
+        self.items = items
+        self.gaps = gaps
+    }
+}
+
 /// Microphone permission state, read passively via `AVCaptureDevice.authorizationStatus`.
 public enum MicrophoneAccess: String, Hashable, Sendable {
     /// Never asked yet: an explicit click can show macOS's native 1-click Allow dialog.

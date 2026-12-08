@@ -42,7 +42,10 @@ struct FatfishApp: App {
                 CommandGroup(after: .textEditing) {
                     Button("Search") {
                         delegate.showTimeline()
-                        delegate.model.focusSearch()
+                        if !delegate.model.showsFirstRunSetup {
+                            delegate.model.isShowingOnboard = false
+                            delegate.model.focusSearch()
+                        }
                     }.keyboardShortcut("k")
                 }
                 CommandMenu("Capture") {
@@ -108,8 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             checkForUpdates: { [weak self] in self?.openUpdates() },
             quit: { [weak self] in self?.quitApp() }
         )
-        GlobalHotkey.register(.capture) { [model] in Task { await model.capture() } }
-        GlobalHotkey.register(.onboard) { [weak self] in self?.explainTask() }
+        let captureRegistered = GlobalHotkey.register(.capture) { [model] in Task { await model.capture() } }
+        let onboardRegistered = GlobalHotkey.register(.onboard) { [weak self] in self?.explainTask() }
+        model.recordHotkeyRegistration(captureRegistered: captureRegistered, onboardRegistered: onboardRegistered)
         model.start()
         follow()
         if !LaunchOptions.current.background {

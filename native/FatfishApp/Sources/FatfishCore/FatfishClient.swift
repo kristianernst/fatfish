@@ -57,14 +57,38 @@ public actor FatfishClient {
         try await run(["init"], as: InitReply.self).result
     }
 
-    /// The newest moments, newest first.
+    /// The newest moments, newest first. Hydrates any older item IDs clustered by `recent --moments`
+    /// beyond the first 50 `recent` hits via batch `rpc show` so older moments are not silently dropped.
     public func moments(in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
-        let items = try await items(.recent(RPCQuery(feeders: scope.feeders)))
-        guard !items.isEmpty else { return [] }
-        let args = ["recent", "--limit", "\(min(items.count, 50))", "--snippet-bytes", "120"]
+        var allItems = try await items(.recent(RPCQuery(feeders: scope.feeders)))
+        guard !allItems.isEmpty else { return [] }
+        let args = ["recent", "--limit", "\(min(allItems.count, 50))", "--snippet-bytes", "120"]
             + scope.feeders.flatMap { ["--feeder", $0.rawValue] }
             + ["--moments"]
-        return try await run(args, as: MomentsReply.self).moments(of: items)
+        let reply = try await run(args, as: MomentsReply.self)
+        let knownIDs = Set(allItems.map(\.id))
+        var missingIDs: [String] = []
+        var queuedMissing: Set<String> = []
+        for entry in reply.moments {
+            for itemID in entry.itemIds where !knownIDs.contains(itemID) && queuedMissing.insert(itemID).inserted {
+                missingIDs.append(itemID)
+                if missingIDs.count >= 200 { break }
+            }
+            if missingIDs.count >= 200 { break }
+        }
+        if !missingIDs.isEmpty {
+            for start in stride(from: 0, to: missingIDs.count, by: 100) {
+                let batch = Array(missingIDs[start..<min(start + 100, missingIDs.count)])
+                if let fetched = try? await send(.showMany(ids: batch), as: [ShownHit].self) {
+                    for shown in fetched {
+                        if let item = try? MomentItem(hit: shown.hit) {
+                            allItems.append(item)
+                        }
+                    }
+                }
+            }
+        }
+        return try reply.moments(of: allItems)
     }
 
     /// The moments that hold what matches every word of `terms`.
@@ -112,11 +136,18 @@ public actor FatfishClient {
         return try await run(["forget"] + selector.arguments + ["--dry-run"], as: ForgetPreviewReply.self).preview
     }
 
+    /// Deletes for good, returning both forgotten item and coverage-gap counts.
+    @discardableResult
+    public func forgetDetailed(_ selector: ForgetSelector) async throws(FatfishError) -> ForgetResult {
+        if case .item(let id) = selector, !Self.isValidID(id) { throw .usage }
+        let done = try await run(["forget"] + selector.arguments + (selector == .everything ? ["--yes"] : []), as: Done.self)
+        return ForgetResult(items: done.forgotten ?? 0, gaps: done.forgottenGaps ?? 0)
+    }
+
     /// Deletes for good, and says how many items went.
     @discardableResult
     public func forget(_ selector: ForgetSelector) async throws(FatfishError) -> Int {
-        if case .item(let id) = selector, !Self.isValidID(id) { throw .usage }
-        return try await run(["forget"] + selector.arguments + (selector == .everything ? ["--yes"] : []), as: Done.self).forgotten ?? 0
+        try await forgetDetailed(selector).items
     }
 
     private static func isValidID(_ id: String) -> Bool {
