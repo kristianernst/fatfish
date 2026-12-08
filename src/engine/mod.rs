@@ -414,6 +414,7 @@ impl Engine {
             return Err(Error::of("batch_too_large"));
         }
         let (mut statuses, mut failed, mut batch) = (Vec::new(), None, false);
+        let mut consent: Option<consent::Book> = None;
         for (index, raw) in lines.into_iter().enumerate() {
             let line_no = index + 1;
             let line = match Line::parse(raw) {
@@ -427,21 +428,13 @@ impl Engine {
                 Ingested::Item(line) => line.feeder,
                 Ingested::Gap(feeder) => *feeder,
             };
-            let hold = match self.admit(feeder) {
-                Ok(hold) => hold,
-                Err(error) => {
-                    // Admit is a consent read. Once a batch is open, a later admit
-                    // failure must not drop neighbours' statuses.
-                    if !self.journal.batch_open() {
-                        failed.get_or_insert(error);
-                        break;
-                    }
-                    ingest_diag(line_no, &error);
-                    statuses.push(Status::Rejected(Reject::from("source_state_unreadable")));
-                    continue;
-                }
+            // One consent read covers the batch: Engine holds the exclusive writer lock
+            // and ingest never mutates source_consent.
+            let book = match &consent {
+                Some(book) => book,
+                None => consent.insert(self.book()?),
             };
-            if let Some(hold) = hold {
+            if let Some(hold) = book.hold(feeder) {
                 statuses.push(Status::Refused { feeder, hold });
                 continue;
             }
@@ -669,7 +662,8 @@ impl Engine {
         appshot: &PreparedAppshot,
         fallback_text: bool,
     ) -> Result<AppshotStore, Error> {
-        if let Some(hold) = self.admit(Feeder::Window)? {
+        let book = self.book()?;
+        if let Some(hold) = book.hold(Feeder::Window) {
             return Ok(AppshotStore::Status(Status::Refused {
                 feeder: Feeder::Window,
                 hold,
@@ -684,13 +678,13 @@ impl Engine {
             Ok(line) => line,
             Err(reject) => return Ok(AppshotStore::Status(Status::Rejected(reject))),
         };
-        if !self.window_images_enabled()? {
+        if !book.window_images_allowed() {
             if !fallback_text {
                 return Ok(AppshotStore::Status(Status::Rejected(Reject::from(
                     "window_images_disabled",
                 ))));
             }
-            return Ok(match self.store(&line)? {
+            return Ok(match self.store_admitted(&line)? {
                 Status::Ok(id) => AppshotStore::TextOnlyFallback(id),
                 other => AppshotStore::Status(other),
             });
@@ -1140,14 +1134,17 @@ impl Engine {
             return Err(Error::of("usage"));
         }
         let key = read_key(paths)?;
-        drop(open_waiting(paths, &key, &clock, wait)?);
-        journal::backfill_installed_at(
-            &paths.journal,
-            key.as_ref(),
-            &journal::model_dir(&paths.key),
-            clock,
-        )
-        .map_err(Error::from)
+        let mut validated_workspace = false;
+        journal::backfill_installed_with(&journal::model_dir(&paths.key), || {
+            let journal = open_waiting(paths, &key, &clock, wait)?;
+            if !validated_workspace {
+                if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {
+                    return Err(Error::of("workspace_mismatch"));
+                }
+                validated_workspace = true;
+            }
+            Ok(journal)
+        })
     }
 }
 

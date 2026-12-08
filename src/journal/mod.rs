@@ -19,6 +19,7 @@ pub use embed_ipc::{
     DEFAULT_IDLE_SECS, embed_worker_ready, run_worker as run_embed_worker,
     worker_command as embed_worker_command,
 };
+pub(crate) use hybrid::backfill_installed_with;
 pub use hybrid::{
     Encoder, MODEL_ID, QuantizedVec, backfill_installed_at, extreme_value_z_top, relative_z_cut,
 };

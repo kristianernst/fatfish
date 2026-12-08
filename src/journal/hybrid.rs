@@ -1015,6 +1015,30 @@ impl EncoderHandle for Arc<dyn Encoder> {
     }
 }
 
+/// Encodes missing text payloads using a caller-supplied journal opener (preserving
+/// lock-wait backoff and workspace checks without a redundant open/drop round trip).
+pub(crate) fn backfill_installed_with<Err: From<String>>(
+    model: &Path,
+    open: impl FnMut() -> Result<Journal, Err>,
+) -> Result<u64, Err> {
+    #[cfg(feature = "embed-ort")]
+    {
+        let _running = match embed_lock(model) {
+            EmbedLock::Acquired(file) => Some(file),
+            EmbedLock::Busy => return Ok(0),
+            EmbedLock::Unavailable => None,
+        };
+        backfill_batches(MODEL_ID, open, || load_installed_encoder(model))
+    }
+    #[cfg(not(feature = "embed-ort"))]
+    {
+        let _ = model;
+        let mut open = open;
+        drop(open()?);
+        Ok(0)
+    }
+}
+
 fn backfill_installed_clocked(
     directory: &Path,
     key: &[u8],
@@ -1023,12 +1047,10 @@ fn backfill_installed_clocked(
 ) -> Result<u64, String> {
     #[cfg(feature = "embed-ort")]
     {
-        let Some(_running) = embed_lock(model) else {
-            return Ok(0);
-        };
         let cipher = VerifiedCipher::linked()?;
-        backfill_batches(&cipher, directory, key, MODEL_ID, clock, || {
-            load_installed_encoder(model)
+        backfill_installed_with(model, || {
+            let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
+            Journal::open_clocked(&cipher, directory, key, false, open_clock, None)
         })
     }
     #[cfg(not(feature = "embed-ort"))]
@@ -1038,21 +1060,39 @@ fn backfill_installed_clocked(
     }
 }
 
+#[cfg(feature = "embed-ort")]
+enum EmbedLock {
+    Acquired(fs::File),
+    Busy,
+    Unavailable,
+}
+
 /// One backfill at a time: the flock on `models/embed.lock` is released
 /// when the returned file closes, or the process exits.
 #[cfg(feature = "embed-ort")]
-fn embed_lock(model: &Path) -> Option<fs::File> {
-    let lock = OpenOptions::new()
+fn embed_lock(model: &Path) -> EmbedLock {
+    let Some(parent) = model.parent() else {
+        return EmbedLock::Unavailable;
+    };
+    let Ok(lock) = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(model.parent()?.join("embed.lock"))
-        .ok()?;
+        .open(parent.join("embed.lock"))
+    else {
+        return EmbedLock::Unavailable;
+    };
     // SAFETY: a valid open fd; the lock lives as long as the file.
-    (unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(lock)
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        EmbedLock::Acquired(lock)
+    } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+        EmbedLock::Busy
+    } else {
+        EmbedLock::Unavailable
+    }
 }
 
 #[cfg(test)]
@@ -1081,44 +1121,48 @@ pub(crate) fn backfill_with(
     encoder: &dyn Encoder,
     clock: Option<&Rc<dyn WallClock>>,
 ) -> Result<u64, String> {
-    backfill_batches(cipher, directory, key, encoder.model_id(), clock, || {
-        Ok(encoder)
-    })
+    backfill_batches(
+        encoder.model_id(),
+        || {
+            let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
+            Journal::open_clocked(cipher, directory, key, false, open_clock, None)
+        },
+        || Ok(encoder),
+    )
 }
 
 #[cfg(any(feature = "embed-ort", test))]
-fn backfill_batches<E: EncoderHandle>(
-    cipher: &VerifiedCipher,
-    directory: &Path,
-    key: &[u8],
+fn backfill_batches<E: EncoderHandle, Err: From<String>>(
     model_id: &str,
-    clock: Option<&Rc<dyn WallClock>>,
+    mut open: impl FnMut() -> Result<Journal, Err>,
     load_encoder: impl FnOnce() -> Result<E, String>,
-) -> Result<u64, String> {
-    let open = || {
-        let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
-        Journal::open_clocked(cipher, directory, key, false, open_clock, None)
-    };
+) -> Result<u64, Err> {
     let (mut batch, mut after_rowid) = {
         let journal = open()?;
-        journal.missing_batch_after(model_id, 0)?
+        journal
+            .missing_batch_after(model_id, 0)
+            .map_err(Err::from)?
     };
     if batch.is_empty() {
         return Ok(0);
     }
-    let encoder = load_encoder()?;
+    let encoder = load_encoder().map_err(Err::from)?;
     let encoder = encoder.as_encoder();
     let enc_model_id = encoder.model_id();
     let mut stored = 0u64;
     while !batch.is_empty() {
         let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
-        let vecs = encoder.embed_documents(&refs)?;
+        let vecs = encoder.embed_documents(&refs).map_err(Err::from)?;
         if vecs.len() != batch.len() {
-            return Err("embedding_batch_mismatch".into());
+            return Err(Err::from("embedding_batch_mismatch".into()));
         }
         let journal = open()?;
-        stored += journal.store_embeddings_batch(&batch, enc_model_id, &vecs)?;
-        let (next_batch, next_rowid) = journal.missing_batch_after(enc_model_id, after_rowid)?;
+        stored += journal
+            .store_embeddings_batch(&batch, enc_model_id, &vecs)
+            .map_err(Err::from)?;
+        let (next_batch, next_rowid) = journal
+            .missing_batch_after(enc_model_id, after_rowid)
+            .map_err(Err::from)?;
         drop(journal);
         batch = next_batch;
         after_rowid = next_rowid;
