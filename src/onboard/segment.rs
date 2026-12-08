@@ -897,12 +897,18 @@ mod tests {
             mk_frame(1, 1_000, "visual"),
             mk_frame(2, 1_000 + ten_days_ms, "visual"),
         ];
-        let t0 = std::time::Instant::now();
-        let res_10d = segment_timeline(&frames_10d, &BTreeMap::new(), &[], &[]);
-        let elapsed_10d = t0.elapsed();
+        // Best of 5 runs avoids single-slice OS preemption flakes under parallel `cargo test`
+        // while still failing loudly if O((dt/60s)^2) gap expansion ever regresses (~700 ms debug).
+        let mut best_10d = std::time::Duration::MAX;
+        let mut res_10d = segment_timeline(&frames_10d, &BTreeMap::new(), &[], &[]);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            res_10d = segment_timeline(&frames_10d, &BTreeMap::new(), &[], &[]);
+            best_10d = best_10d.min(t0.elapsed());
+        }
         assert!(
-            elapsed_10d < std::time::Duration::from_millis(5),
-            "10-day timestamp jump took {elapsed_10d:?} (expected < 5 ms)"
+            best_10d < std::time::Duration::from_millis(5),
+            "10-day timestamp jump best-of-5 took {best_10d:?} (expected < 5 ms)"
         );
         assert_eq!(res_10d.scenes.len(), 2);
         assert_eq!(res_10d.frame_to_scene.get(&1), Some(&1));
@@ -914,12 +920,16 @@ mod tests {
             mk_frame(1, 0, "visual"),
             mk_frame(2, 1_796_000_000_000, "click"),
         ];
-        let t1 = std::time::Instant::now();
-        let res_epoch = segment_timeline(&frames_epoch, &BTreeMap::new(), &[], &[]);
-        let elapsed_epoch = t1.elapsed();
+        let mut best_epoch = std::time::Duration::MAX;
+        let mut res_epoch = segment_timeline(&frames_epoch, &BTreeMap::new(), &[], &[]);
+        for _ in 0..5 {
+            let t1 = std::time::Instant::now();
+            res_epoch = segment_timeline(&frames_epoch, &BTreeMap::new(), &[], &[]);
+            best_epoch = best_epoch.min(t1.elapsed());
+        }
         assert!(
-            elapsed_epoch < std::time::Duration::from_millis(5),
-            "epoch timestamp jump took {elapsed_epoch:?} (expected < 5 ms)"
+            best_epoch < std::time::Duration::from_millis(5),
+            "epoch timestamp jump best-of-5 took {best_epoch:?} (expected < 5 ms)"
         );
         assert_eq!(res_epoch.scenes.len(), 2);
         assert_eq!(res_epoch.frame_to_scene.get(&1), Some(&1));
@@ -934,9 +944,18 @@ mod tests {
             confidence: 0.9,
             pass: 1,
         };
-        let t2 = std::time::Instant::now();
-        let res_word = segment_timeline(&frames_10d, &BTreeMap::new(), &[], &[bad_word]);
-        assert!(t2.elapsed() < std::time::Duration::from_millis(5));
+        let mut best_word = std::time::Duration::MAX;
+        let mut res_word =
+            segment_timeline(&frames_10d, &BTreeMap::new(), &[], &[bad_word.clone()]);
+        for _ in 0..5 {
+            let t2 = std::time::Instant::now();
+            res_word = segment_timeline(&frames_10d, &BTreeMap::new(), &[], &[bad_word.clone()]);
+            best_word = best_word.min(t2.elapsed());
+        }
+        assert!(
+            best_word < std::time::Duration::from_millis(5),
+            "10-day word span best-of-5 took {best_word:?} (expected < 5 ms)"
+        );
         assert!(res_word.scenes.len() <= 2);
     }
 
