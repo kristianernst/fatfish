@@ -98,13 +98,6 @@ const HOT_SCHEMA: &[&str] = &[
         confidence INTEGER NOT NULL,
         pass INTEGER NOT NULL DEFAULT 1
     ) STRICT",
-    "CREATE TABLE hot_audio_chunks (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        start_ms INTEGER NOT NULL,
-        end_ms INTEGER NOT NULL,
-        sample_rate INTEGER NOT NULL,
-        pcm_i16_le BLOB NOT NULL
-    ) STRICT",
     "CREATE TABLE hot_scenes (
         scene_id INTEGER PRIMARY KEY,
         start_ms INTEGER NOT NULL,
@@ -706,25 +699,6 @@ impl HotStore {
         })
     }
 
-    pub fn insert_audio_chunk(
-        &self,
-        start_ms: i64,
-        end_ms: i64,
-        sample_rate: i64,
-        pcm_i16_le: &[u8],
-    ) -> Result<i64, String> {
-        cell_int(&self.db.scalar(
-            "INSERT INTO hot_audio_chunks(start_ms,end_ms,sample_rate,pcm_i16_le) \
-             VALUES(?1,?2,?3,?4) RETURNING seq",
-            &[
-                Param::Integer(start_ms),
-                Param::Integer(end_ms),
-                Param::Integer(sample_rate),
-                Param::Blob(pcm_i16_le),
-            ],
-        )?)
-    }
-
     pub fn insert_note(
         &self,
         scene_id: i64,
@@ -776,10 +750,6 @@ impl HotStore {
             )?;
             self.db.execute(
                 "DELETE FROM hot_transcript_words WHERE end_ms>=?1 AND start_ms<=?2",
-                &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
-            )?;
-            self.db.execute(
-                "DELETE FROM hot_audio_chunks WHERE end_ms>=?1 AND start_ms<=?2",
                 &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
             )?;
             self.db.execute(
@@ -1136,14 +1106,6 @@ impl HotStore {
             },
         )?;
         Ok(out)
-    }
-
-    pub fn audio_chunk_count(&self) -> Result<i64, String> {
-        cell_int(
-            &self
-                .db
-                .scalar("SELECT count(*) FROM hot_audio_chunks", &[])?,
-        )
     }
 
     pub fn total_untainted_frames(&self) -> Result<i64, String> {
