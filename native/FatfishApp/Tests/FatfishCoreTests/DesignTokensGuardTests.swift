@@ -199,4 +199,52 @@ struct DesignTokensGuardTests {
         }
         #expect(violations.isEmpty, "Nested-border guard violations:\n\(violations.joined(separator: "\n"))")
     }
+
+    @Test("Divider-free layout: no RowDivider, SwiftUI Divider(), or structural hairline divider bars")
+    func noDividerLinesInSwiftUIViews() throws {
+        // Native NSMenu separator inside CommandMenu("Capture") is a system menu divider.
+        let allowMenuDivider: Set<String> = [
+            "native/FatfishApp/App/FatfishApp.swift",
+        ]
+        // MiniWindow draws miniature mockups of third-party apps (Design tool, Browser, Code editor).
+        let allowThirdPartyMockups: Set<String> = [
+            "native/FatfishApp/App/MiniWindow.swift",
+        ]
+        let rowDividerPattern = #"\bRowDivider\b"#
+        let swiftUIDividerPattern = #"\bDivider\s*\("#
+        let hairlineFramePattern =
+            #"\.frame\s*\([^)]*\b(?:width|height)\s*:\s*(?:Metric\.hairline\b|hairline\b|0\.5\b|1(?:\.0)?\b)"#
+        let rectDividerPattern =
+            #"\bRectangle\s*\(\s*\)(?:\s*\.[a-zA-Z0-9_]+\([^)]*\))*\s*\.frame\s*\(\s*(?:width|height)\s*:[^,)]*\)"#
+        let lineColorFramePattern = #"\.line\.color\s*\.\s*frame\s*\("#
+
+        let files = try Self.swiftFiles(under: "native/FatfishApp/App")
+        var violations: [String] = []
+
+        for (rel, text) in files where !allowThirdPartyMockups.contains(rel) {
+            var codeLines: [String] = []
+            for (idx, rawLine) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                let code = Self.stripLineComment(String(rawLine))
+                codeLines.append(code)
+                let trimmed = code.trimmingCharacters(in: .whitespaces)
+                if try Self.matches(rowDividerPattern, in: code) {
+                    violations.append("\(rel):\(idx + 1): disallowed RowDivider: \(trimmed)")
+                }
+                if !allowMenuDivider.contains(rel), try Self.matches(swiftUIDividerPattern, in: code) {
+                    violations.append("\(rel):\(idx + 1): disallowed SwiftUI Divider(): \(trimmed)")
+                }
+                if try Self.matches(hairlineFramePattern, in: code) {
+                    violations.append("\(rel):\(idx + 1): disallowed hairline divider frame: \(trimmed)")
+                }
+            }
+            let strippedFile = codeLines.joined(separator: "\n")
+            if try Self.matches(rectDividerPattern, in: strippedFile) {
+                violations.append("\(rel): disallowed single-axis Rectangle divider")
+            }
+            if try Self.matches(lineColorFramePattern, in: strippedFile) {
+                violations.append("\(rel): disallowed palette.line.color divider frame")
+            }
+        }
+        #expect(violations.isEmpty, "Divider-free layout guard violations:\n\(violations.joined(separator: "\n"))")
+    }
 }
