@@ -2,6 +2,21 @@
 
 High-level notes for shipped releases.
 
+## v0.2.3 (2026-12-08)
+
+- **Customizable shortcuts, automatic feeder sync & real Window `Pictures` (`fatfish.app`):**
+  - **Capture front window** now defaults to pressing **Left ⌥ + Right ⌥ simultaneously** (strictly `.flagsChanged`-only globally — zero global keystroke monitoring), and both **Capture front window** and **Explain a task** (`/onboard`, default `⌃⌥⌘O`) are customizable in Settings → **Shortcuts** with live menu updates.
+  - Enabled file-backed feeders (`Shell`, `Claude Code`, `Codex`, `Cursor`) now sync automatically in the background on launch, every 120 s, on source toggle-on, on wake, and on Refresh (`⌘R`), with an opt-in **Install global Git hook** control for `Git`.
+  - Enabling `Pictures` now captures real front-window PNGs via `ScreenCaptureKit` (stripped via `StrippedPNGEncoder`) and surfaces `"image": true` on `Hit` end-to-end.
+- **Performance breakthroughs across Rust core, `/onboard`, and macOS app:**
+  - **Journal & bulk operations:** Fixed 1,000-row query-cap failures in expiry, forget, gaps, and image-ring eviction; cut 1-line ingest at 30k notes **~60×** (`78–84 ms → 1.2–1.4 ms`), 30k ranked search **~1.9×** (`305–334 ms → 165–169 ms`), bulk expiry stalls at 10k rows **~67×** (`24.29 s → 0.36 s`), and `forget --all` at 30k rows **~47×** (`115.15 s → 2.44 s`) while eliminating 15 s RPC deadline livelocks and hourly-throttling physical expiry.
+  - **Context, feeders & embedder:** Bounded single-pass `context` snippet collapse (`37.4 ms → 16.3 ms`), released `writer.lock` during transcript walks/parsing (dropping concurrent reader lock contention from `86.5% → 2.1%`), auto-started the detached keyless `embed --worker` on demand, and switched to single-open `Engine::backfill`.
+  - **`/onboard`, appshots & Linux walker:** Moved hot frame PNGs into `hot_frame_px` (v2), enabled zero-reencode PNG pass-through, cut 4,000-frame keyframe selection **~82×** (`3,070 ms → 37.51 ms`), upgraded ring eviction to $O(N \log N)$, added 8-way concurrent AT-SPI walker discovery with a wall-clock deadline, and removed **−3,412 net LOC** of unwired dead code.
+  - **macOS app & cold-init:** Eliminated the 19-minute `sqlcipher_cold_init` stall (`~19 min → 6.0 s`, full `check.sh` `~21 min → <2 min`), replaced `FatfishTransport` exit polling (`17.8 ms → 3.9 ms`) and head-of-line blocking, added a persistent `BoundedLRU` picture/icon cache, shrank `/onboard` edge glow to four 20 pt perimeter strips (~94% fewer shaded fragments), and stripped `fatfish.app` symbols (`6.76 MB → 2.76 MB`, `-59.1%`, dSYM preserved).
+- **Security, privacy & crash-safety hardening:**
+  - Enforced 15-minute plaintext `/onboard` view TTL sweeping across CLI commands, unlinked decrypted child image views on `forget --id <brief>`, confined `SecureImageLoader` to the canonical views directory before `unlink`, and hardened `ReleaseUpdater` (streaming downloads, pre-extraction `tar` + recursive `lstat` inspection, async pipe draining, atomic `.fatfish.app.old` swap) and helper executable ownership/mode verification.
+  - Tightened `looks_secret` across core/lens/feeders (catching 13/13 token classes and embedded NULs), restricted Linux `DBUS_SESSION_BUS_ADDRESS` to Unix transports, gated `feed-shell` pre-consent, added `-c core.fsmonitor=false` to git calls, hardened `/onboard` `PipeRecorder` (oversize drops, per-item `SAVEPOINT`, linear speech scan) and `taint_range` completeness, eliminated `rpc` zombie children and `embed_ipc` busy-spins, and made `init` and model installation atomic.
+
 ## v0.2.2 (2026-12-08)
 
 - **Calm macOS 26 Liquid Glass UI refactor (`fatfish.app`):** Replaced stark dark backgrounds with calm **Soft-Graphite** dark and **Pure White** light palettes backed by real behind-window vibrancy (`WindowBackdrop`), non-opaque window hosting, subtle glass navigation chrome, and automatic solid fallbacks for Reduce Transparency and Increase Contrast.
