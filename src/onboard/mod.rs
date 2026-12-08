@@ -4,14 +4,12 @@
 //! - Deterministic 1D-DP scene segmentation & deictic alignment (`segment`)
 //! - Leskovec–Krause 2-pass CELF submodular compaction & atomic cold commit (`compact`)
 //! - Bounded explicit capture sessions (`session`)
-//! - Zero-network `0600` UDS turn bridge (`ipc`)
 
 pub mod brief;
 pub mod celf;
 pub mod compact;
 pub mod detector;
 pub mod hot;
-pub mod ipc;
 pub mod record;
 pub mod segment;
 pub mod session;

@@ -27,7 +27,6 @@ use super::hot::{
     HOLD_24H_MS, HotEventInsert, HotFrameInsert, HotFrameRow, HotMeta, HotStore, HotWordRow,
     ORPHAN_TTL_MS, export_view_png, onboard_root, shred_hot_session, sweep_expired_sessions,
 };
-use super::ipc::{bind_turn_listener, send_turn, serve_turns};
 use super::record::PipeRecorder;
 use super::segment::{group_utterances, segment_timeline};
 use super::session::{
@@ -911,8 +910,8 @@ fn pre_click_ring_and_clamped_512_crop() {
 }
 
 #[test]
-fn bounded_session_cap_expiry_and_uds_ipc_bridge() {
-    let home = ScratchHome::new("session-ipc");
+fn bounded_session_cap_and_expiry() {
+    let home = ScratchHome::new("session-cap");
     let root = onboard_root(&home.paths).unwrap();
 
     // Hard 2h cap enforced.
@@ -950,51 +949,6 @@ fn bounded_session_cap_expiry_and_uds_ipc_bridge() {
     let _ = start_session(&root, 600, vec![], Some(2_000_000)).unwrap();
     let stopped = stop_session(&root, Some(2_010_000)).unwrap().unwrap();
     assert!(!stopped.active);
-
-    // Zero-network 0600 UDS turn bridge with peer UID check.
-    let key = random_key().unwrap();
-    let uuid = random_uuid().unwrap();
-    let store = HotStore::create(
-        &root,
-        &key,
-        &HotMeta {
-            session_uuid: uuid.clone(),
-            slug: "ipc-test".to_owned(),
-            mode: "interview".to_owned(),
-            status: "active".to_owned(),
-            created_at_ms: 1_000,
-            hold_until_ms: None,
-            repo_root: "/tmp/repo".to_owned(),
-            initial_guess_json: "{}".to_owned(),
-            draft_brief_md: String::new(),
-            stopped_at_ms: None,
-        },
-    )
-    .unwrap();
-    let (listener, sock_path) = bind_turn_listener(&root, &uuid).unwrap();
-    let sock_mode = fs::symlink_metadata(&sock_path).unwrap().mode() & 0o777;
-    assert_eq!(sock_mode, 0o600, "UDS socket must be mode 0600");
-
-    let root_bg = root.clone();
-    let uuid_bg = uuid.clone();
-    let sender = std::thread::spawn(move || {
-        // Secret must be rejected client-side before touching socket.
-        assert!(send_turn(&root_bg, &uuid_bg, "agent", "use sk-ant-secret123456").is_err());
-        send_turn(
-            &root_bg,
-            &uuid_bg,
-            "agent",
-            "Should we keep format 5 untouched?",
-        )
-        .unwrap()
-    });
-    let received = serve_turns(&listener, &sock_path, &store, 1, Duration::from_secs(5)).unwrap();
-    let resp = sender.join().unwrap();
-    assert!(resp.ok);
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].text, "Should we keep format 5 untouched?");
-    assert_eq!(store.turns(0).unwrap().len(), 1);
-    assert!(!sock_path.exists(), "Socket cleaned up after serve_turns");
 }
 
 #[test]
