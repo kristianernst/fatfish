@@ -572,29 +572,36 @@ impl Journal {
 
         if matches!(scope, Forget::Item { .. }) {
             let mut forgotten_ids = Vec::new();
-            if self.views_dir.is_some() {
-                let cursor_param = values.len() + 1;
-                let sql = format!(
-                    "SELECT observation_id FROM observations WHERE ({predicate}) AND observation_id>?{cursor_param} ORDER BY observation_id LIMIT 1000"
-                );
-                let mut last = String::new();
-                loop {
-                    let mut page_params = params.clone();
-                    page_params.push(Param::Text(&last));
-                    let rows = self.db.query(&sql, &page_params)?;
-                    let count = rows.len();
-                    forgotten_ids.reserve(count);
-                    for row in rows {
-                        let id = text(&row[0])?.to_owned();
-                        last.clone_from(&id);
-                        forgotten_ids.push(id);
-                    }
-                    if count < QUERY_PAGE {
-                        break;
+            transaction(&self.db, || {
+                // Collect the target item AND all linked child observations before DELETE cascades
+                // `sessions` / `session_links` / `session_frames`, so decrypted child view files
+                // on disk are unlinked alongside the brief.
+                if self.views_dir.is_some() {
+                    let sql = "SELECT id FROM (\
+                        SELECT observation_id AS id FROM observations WHERE workspace_id=?1 AND observation_id=?2 \
+                        UNION \
+                        SELECT l.item_id AS id FROM session_links l JOIN sessions s USING(session_id) \
+                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL \
+                        UNION \
+                        SELECT f.item_id AS id FROM session_frames f JOIN sessions s USING(session_id) \
+                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND f.item_id IS NOT NULL\
+                    ) WHERE id>?3 ORDER BY id LIMIT 1000";
+                    let mut last = String::new();
+                    loop {
+                        let page_params = [params[0], params[1], Param::Text(&last)];
+                        let rows = self.db.query(sql, &page_params)?;
+                        let page_len = rows.len();
+                        forgotten_ids.reserve(page_len);
+                        for row in rows {
+                            let id = text(&row[0])?.to_owned();
+                            last.clone_from(&id);
+                            forgotten_ids.push(id);
+                        }
+                        if page_len < QUERY_PAGE {
+                            break;
+                        }
                     }
                 }
-            }
-            transaction(&self.db, || {
                 // Deleting an onboard Task Brief must also forget all linked child scene/frame observations.
                 self.db.execute(
                     "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)",

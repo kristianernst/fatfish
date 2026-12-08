@@ -436,3 +436,73 @@ fn forget_source_interrupted_mid_way_keeps_committed_chunks() {
     assert_eq!(count(&j, "text_search"), 0);
     assert_eq!(fs::read_dir(&views.0).unwrap().count(), 0);
 }
+
+#[test]
+fn forget_brief_item_unlinks_linked_child_image_views() {
+    let f = Fixture::new();
+    let views = crate::storage::host::TempDir(
+        f.directory
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-brief-views-{}", random_id().unwrap())),
+    );
+    fs::create_dir_all(&views.0).unwrap();
+
+    let mut j = f.create_with_views(views.0.clone());
+    let brief_sub = submitted(&j, "task brief root", "personal", DATE, false);
+    register(&mut j, &brief_sub);
+    let (brief_id, _) = commit(&mut j, brief_sub);
+    let sub1 = submitted(&j, "child frame 1", "personal", DATE, false);
+    let (child_webp, _) = commit(&mut j, sub1);
+    let sub2 = submitted(&j, "child frame 2", "personal", DATE, false);
+    let (child_png, _) = commit(&mut j, sub2);
+    let sub3 = submitted(&j, "unrelated note", "personal", DATE, false);
+    let (unrelated, _) = commit(&mut j, sub3);
+
+    j.db.execute(
+        "INSERT INTO sessions(session_id,workspace_id,slug,status,mode,brief_item_id,created_at,updated_at,committed_at) \
+         VALUES('sess-brief-1','personal','slug-1','committed','walkthrough',?1,?2,?2,?2)",
+        &[Param::Text(&brief_id), Param::Text(DATE)],
+    )
+    .unwrap();
+    for child in [&child_webp, &child_png] {
+        j.db.execute(
+            "INSERT INTO session_links(session_id,item_id,anchor,relation,caption,created_at) \
+             VALUES('sess-brief-1',?1,NULL,'evidence','frame',?2)",
+            &[Param::Text(child), Param::Text(DATE)],
+        )
+        .unwrap();
+    }
+
+    let brief_view = views.0.join(format!("{brief_id}.webp"));
+    let child_webp_view = views.0.join(format!("{child_webp}.webp"));
+    let child_png_view = views.0.join(format!("{child_png}.png"));
+    let unrelated_view = views.0.join(format!("{unrelated}.webp"));
+    for path in [
+        &brief_view,
+        &child_webp_view,
+        &child_png_view,
+        &unrelated_view,
+    ] {
+        fs::write(path, b"synthetic-decrypted-view").unwrap();
+    }
+
+    let forgot = j
+        .forget(&Forget::Item {
+            workspace: workspace(),
+            observation_id: brief_id.clone(),
+        })
+        .unwrap();
+    assert_eq!(forgot, 3);
+    assert_eq!(count(&j, "observations"), 1);
+    assert!(!brief_view.exists(), "brief view must be unlinked");
+    assert!(
+        !child_webp_view.exists(),
+        "linked child .webp view must be unlinked on forget --id <brief>"
+    );
+    assert!(
+        !child_png_view.exists(),
+        "linked child .png view must be unlinked on forget --id <brief>"
+    );
+    assert!(unrelated_view.exists(), "unrelated view must remain intact");
+}
