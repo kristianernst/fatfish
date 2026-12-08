@@ -26,6 +26,80 @@ pub struct Gemma {
     session: Mutex<Session>,
 }
 
+fn intra_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2)
+}
+
+/// Formats an EmbeddingGemma document prompt (`title: {title} | text: {text}`),
+/// sanitizing control characters, whitespace, and delimiter pipes from `title`
+/// and falling back to `title: none | text: {text}` when absent or empty.
+pub fn format_document_prompt(title: Option<&str>, text: &str) -> String {
+    match title.and_then(sanitize_title) {
+        Some(clean) => format!("title: {clean} | text: {text}"),
+        None => format!("title: none | text: {text}"),
+    }
+}
+
+fn sanitize_title(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() || ch == '|' {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Sorts indices by input length before chunking by `max_batch` so short notes
+/// are not padded to the length of long documents, then scatters results back
+/// into the original caller order.
+fn batch_sorted_by_length<T, F>(
+    texts: &[&str],
+    max_batch: usize,
+    mut run_chunk: F,
+) -> Result<Vec<T>, String>
+where
+    F: FnMut(&[&str]) -> Result<Vec<T>, String>,
+{
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if texts.len() <= max_batch {
+        return run_chunk(texts);
+    }
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|&idx| texts[idx].len());
+    let mut out: Vec<Option<T>> = (0..texts.len()).map(|_| None).collect();
+    let mut chunk_texts: Vec<&str> = Vec::with_capacity(max_batch);
+    for chunk_indices in order.chunks(max_batch) {
+        chunk_texts.clear();
+        for &idx in chunk_indices {
+            chunk_texts.push(texts[idx]);
+        }
+        let vecs = run_chunk(&chunk_texts)?;
+        if vecs.len() != chunk_indices.len() {
+            return Err("embedding output length mismatch".into());
+        }
+        for (&idx, vec) in chunk_indices.iter().zip(vecs.into_iter()) {
+            out[idx] = Some(vec);
+        }
+    }
+    out.into_iter()
+        .map(|slot| slot.ok_or_else(|| "embedding output is empty".into()))
+        .collect()
+}
+
 /// Loads EmbeddingGemma 2 from `dir` using an already pin-verified ONNX Runtime library `lib`.
 pub fn load(dir: &Path, lib: &Path) -> Result<Gemma, String> {
     verify_model_pins(dir)?;
@@ -41,7 +115,7 @@ pub fn load(dir: &Path, lib: &Path) -> Result<Gemma, String> {
         .map_err(|err| err.to_string())?;
     let session = Session::builder()
         .map_err(|err| err.to_string())?
-        .with_intra_threads(1)
+        .with_intra_threads(intra_threads())
         .map_err(|err| err.to_string())?
         .commit_from_file(dir.join("onnx/model_quantized.onnx"))
         .map_err(|err| err.to_string())?;
@@ -96,8 +170,7 @@ impl Encoder for Gemma {
     }
 
     fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
-        let mut out = self.embed_batch(&[format!("title: none | text: {text}")])?;
-        out.pop().ok_or_else(|| "embedding output is empty".into())
+        self.embed_document_titled(None, text)
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
@@ -106,19 +179,26 @@ impl Encoder for Gemma {
     }
 
     fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
-        let mut out = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(MAX_BATCH) {
+        batch_sorted_by_length(texts, MAX_BATCH, |chunk| {
             let formatted: Vec<String> = chunk
                 .iter()
-                .map(|t| format!("title: none | text: {t}"))
+                .map(|t| format_document_prompt(None, t))
                 .collect();
-            out.extend(self.embed_batch(&formatted)?);
-        }
-        Ok(out)
+            self.embed_batch(&formatted)
+        })
     }
 }
 
 impl Gemma {
+    /// Encodes a single document with an optional sanitized title prompt.
+    pub fn embed_document_titled(
+        &self,
+        title: Option<&str>,
+        text: &str,
+    ) -> Result<Vec<f32>, String> {
+        let mut out = self.embed_batch(&[format_document_prompt(title, text)])?;
+        out.pop().ok_or_else(|| "embedding output is empty".into())
+    }
     /// Batched `[B, seq]` (`B = 1..=16`) ONNX inference with right-padding and attention mask.
     pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let batch = texts.len();
@@ -232,5 +312,69 @@ mod tests {
         });
         assert_eq!(third, Ok(()));
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn intra_threads_is_clamped_between_one_and_four() {
+        let threads = intra_threads();
+        assert!((1..=4).contains(&threads), "threads={threads}");
+    }
+
+    #[test]
+    fn format_document_prompt_sanitizes_title_and_falls_back_to_none() {
+        assert_eq!(
+            format_document_prompt(None, "rotate token"),
+            "title: none | text: rotate token"
+        );
+        assert_eq!(
+            format_document_prompt(Some(""), "rotate token"),
+            "title: none | text: rotate token"
+        );
+        assert_eq!(
+            format_document_prompt(Some("  \t\n | \r "), "rotate token"),
+            "title: none | text: rotate token"
+        );
+        assert_eq!(
+            format_document_prompt(Some("  OAuth\nRefresh | Notes\t"), "rotate token"),
+            "title: OAuth Refresh Notes | text: rotate token"
+        );
+    }
+
+    #[test]
+    fn batch_sorted_by_length_groups_similar_lengths_and_scatters_in_original_order() {
+        let long_a = "x".repeat(400);
+        let long_b = "y".repeat(380);
+        let med = "m".repeat(80);
+        let inputs: Vec<&str> = vec![
+            long_a.as_str(),
+            "a1",
+            med.as_str(),
+            "a2",
+            long_b.as_str(),
+            "a3",
+            "a4",
+        ];
+        let mut seen_batches: Vec<Vec<usize>> = Vec::new();
+        let out = batch_sorted_by_length(&inputs, 3, |chunk| {
+            seen_batches.push(chunk.iter().map(|s| s.len()).collect());
+            Ok(chunk.iter().map(|s| (*s).to_owned()).collect())
+        })
+        .unwrap();
+
+        // Output order matches input order verbatim.
+        assert_eq!(
+            out,
+            inputs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+        );
+        // Chunks are grouped in ascending length order (short notes never padded to long_a).
+        assert_eq!(
+            seen_batches,
+            vec![vec![2, 2, 2], vec![2, 80, 380], vec![400]]
+        );
+        assert!(
+            batch_sorted_by_length::<String, _>(&[], 16, |_| Ok(vec![]))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

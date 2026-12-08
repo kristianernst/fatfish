@@ -1,3 +1,6 @@
+#[path = "typo.rs"]
+mod typo;
+
 use super::compact::{self, stored};
 use super::evict::{collect_orphans, unlink_views};
 use super::*;
@@ -75,7 +78,10 @@ impl Journal {
         let Some(fts) = keyword_query(query, " AND ")? else {
             return Ok(Vec::new());
         };
-        if let Some(ids) = self.try_fuse(workspace, &fts, query, filter, &now, limit as usize)? {
+        if !should_skip_semantic_query(query)
+            && let Some(ids) =
+                self.try_fuse(workspace, &fts, query, filter, &now, limit as usize)?
+        {
             return self.records_for(workspace, &ids);
         }
         let (since, feeders) = filter_params(filter)?;
@@ -91,7 +97,27 @@ impl Journal {
             ],
             limit,
         )?;
-        self.read_records(workspace, &rows, &now)
+        if !rows.is_empty() {
+            return self.read_records(workspace, &rows, &now);
+        }
+        if let Some(expanded) =
+            typo::expand_fts_query(&self.db, workspace.as_str(), query, " AND ")?
+        {
+            let rows = self.ranked(
+                SEARCH_SQL,
+                &[
+                    Param::Text(&expanded),
+                    Param::Text(workspace.as_str()),
+                    Param::Text(&now),
+                    Param::Text(&since),
+                    Param::Text(&feeders),
+                    Param::Integer(limit),
+                ],
+                limit,
+            )?;
+            return self.read_records(workspace, &rows, &now);
+        }
+        Ok(Vec::new())
     }
 
     /// A `ranked_match!` query for `limit` rows: scores matching FTS rows once into a
@@ -238,14 +264,16 @@ impl Journal {
             let Some(fts) = keyword_query(terms, " OR ")? else {
                 return Ok((Vec::new(), false));
             };
-            if let Some(ids) = self.try_fuse(
-                workspace,
-                &fts,
-                terms,
-                filter,
-                &now,
-                (CONTEXT_ROWS + 1) as usize,
-            )? {
+            if !should_skip_semantic_query(terms)
+                && let Some(ids) = self.try_fuse(
+                    workspace,
+                    &fts,
+                    terms,
+                    filter,
+                    &now,
+                    (CONTEXT_ROWS + 1) as usize,
+                )?
+            {
                 let more = ids.len() > CONTEXT_ROWS as usize;
                 let ids = &ids[..ids.len().min(CONTEXT_ROWS as usize)];
                 return Ok((self.records_for(workspace, ids)?, more));
@@ -256,7 +284,7 @@ impl Journal {
                 let Some(expr) = keyword_query(terms, " OR ")? else {
                     return Ok((Vec::new(), false));
                 };
-                std::mem::take(&mut *self.ranked(
+                let mut rows = std::mem::take(&mut *self.ranked(
                     CONTEXT_SQL,
                     &[
                         Param::Text(&expr),
@@ -266,7 +294,24 @@ impl Journal {
                         Param::Text(&feeders),
                     ],
                     CONTEXT_ROWS + 1,
-                )?)
+                )?);
+                if rows.is_empty()
+                    && let Some(expanded) =
+                        typo::expand_fts_query(&self.db, workspace.as_str(), terms, " OR ")?
+                {
+                    rows = std::mem::take(&mut *self.ranked(
+                        CONTEXT_SQL,
+                        &[
+                            Param::Text(&expanded),
+                            Param::Text(workspace.as_str()),
+                            Param::Text(&now),
+                            Param::Text(&since),
+                            Param::Text(&feeders),
+                        ],
+                        CONTEXT_ROWS + 1,
+                    )?);
+                }
+                rows
             }
             None => self.db.query(
                 RECENT_SQL,
@@ -909,6 +954,59 @@ fn read_limit(limit: usize) -> Result<i64, String> {
     }
 }
 
+/// Returns `true` when `query` carries no natural-language semantic signal
+/// (pure punctuation, hex SHAs / digests, or UUIDs) so semantic embedding and
+/// vector fusion can be skipped in favor of exact FTS5 lookup.
+pub(crate) fn should_skip_semantic_query(query: &str) -> bool {
+    let mut saw_token = false;
+    for token in query.split_whitespace() {
+        if !token.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        saw_token = true;
+        if !(is_hex_sha_token(token) || is_uuid_token(token)) {
+            return false;
+        }
+    }
+    let _ = saw_token;
+    true
+}
+
+fn is_hex_sha_token(token: &str) -> bool {
+    let (has_prefix, rest) = match token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        Some(rest) => (true, rest),
+        None => (false, token),
+    };
+    if rest.is_empty() || rest.len() > 128 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if has_prefix {
+        return rest.len() >= 4;
+    }
+    let has_digit = rest.bytes().any(|b| b.is_ascii_digit());
+    (rest.len() >= 7 && has_digit) || rest.len() >= 8
+}
+
+fn is_uuid_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 /// `join` is `" AND "` for search and `" OR "` for context.
 /// `None` when every token is punctuation: there is nothing to match.
 pub(super) fn keyword_query(query: &str, join: &str) -> Result<Option<Zeroizing<String>>, String> {
@@ -920,12 +1018,16 @@ pub(super) fn keyword_query(query: &str, join: &str) -> Result<Option<Zeroizing<
     {
         return Err("inspector_query_invalid".into());
     }
-    // Quoted phrase plus a prefix star. Doubled quotes keep operators inert.
+    let kept: Vec<&str> = terms
+        .into_iter()
+        .filter(|term| term.chars().any(char::is_alphanumeric))
+        .collect();
+    // Quoted terms with a trailing-only prefix star for `AND` queries (so completed
+    // non-trailing words do exact posting-list seeks without wide prefix merges).
+    // Doubled quotes keep FTS5 operators inert.
+    let trailing_only = join == " AND ";
     let mut expression = Zeroizing::new(String::new());
-    for term in terms {
-        if !term.chars().any(char::is_alphanumeric) {
-            continue;
-        }
+    for (idx, term) in kept.iter().enumerate() {
         if !expression.is_empty() {
             expression.push_str(join);
         }
@@ -937,7 +1039,9 @@ pub(super) fn keyword_query(query: &str, join: &str) -> Result<Option<Zeroizing<
             }
         }
         expression.push('"');
-        expression.push('*');
+        if !trailing_only || idx + 1 == kept.len() {
+            expression.push('*');
+        }
     }
     Ok((!expression.is_empty()).then_some(expression))
 }
@@ -980,4 +1084,83 @@ fn forget_predicate(scope: &Forget) -> Result<(&'static str, Vec<String>), Strin
         ),
         Forget::All => ("1", vec![]),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_skip_semantic_query_skips_hex_shas_uuids_and_punctuation_only() {
+        // Pure punctuation / empty
+        for q in ["", "   ", "...", "!!! ---", "() \" *"] {
+            assert!(should_skip_semantic_query(q), "expected skip for {q:?}");
+        }
+        // Hex SHAs / digests
+        for q in [
+            "2d9fdf0",
+            "2d9fdf0aaef4304a00195bc39869312c378afa7d",
+            "8640c653acadf665cce6331646f60b5b74a4690746f2c4a2d8f688a0570a0c0c",
+            "0xdeadbeef",
+            "0X1a2b",
+            "deadbeef",
+            "2d9fdf0 94708a3",
+        ] {
+            assert!(should_skip_semantic_query(q), "expected skip for {q:?}");
+        }
+        // UUIDs
+        for q in [
+            "550e8400-e29b-41d4-a716-446655440000",
+            "00000000-0000-4000-8000-000000000001",
+            "550E8400-E29B-41D4-A716-446655440000",
+        ] {
+            assert!(should_skip_semantic_query(q), "expected skip for {q:?}");
+        }
+        // Natural-language words (including short hex-letter English words) must NOT skip
+        for q in [
+            "cafe",
+            "feed",
+            "facade",
+            "defaced",
+            "oauth token refresh",
+            "commit 2d9fdf0 oauth",
+            "sqlite index",
+            "550e8400-e29b-41d4-a716-44665544000", // truncated UUID, not valid
+            "550e8400-e29b-41d4-a716-44665544000g", // non-hex char
+        ] {
+            assert!(
+                !should_skip_semantic_query(q),
+                "must NOT skip semantic for {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyword_query_uses_trailing_prefix_for_and_and_per_term_for_or() {
+        assert_eq!(
+            keyword_query("sqlit", " AND ").unwrap().unwrap().as_str(),
+            "\"sqlit\"*"
+        );
+        assert_eq!(
+            keyword_query("hello sqlit", " AND ")
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "\"hello\" AND \"sqlit\"*"
+        );
+        assert_eq!(
+            keyword_query("sqlite index", " AND ")
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "\"sqlite\" AND \"index\"*"
+        );
+        assert_eq!(
+            keyword_query("alpha beta", " OR ")
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "\"alpha\"* OR \"beta\"*"
+        );
+    }
 }

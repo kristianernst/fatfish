@@ -3,7 +3,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -75,17 +75,57 @@ pub fn model_installed(dir: &Path) -> bool {
     MODEL_FILES.iter().all(|(name, _)| dir.join(name).is_file())
 }
 
-/// Verifies SHA-256 of every pinned model file once at startup.
+/// Verifies that `dir` is a real directory (not a symlink), owned by the
+/// current effective UID or root, and not world-writable.
+fn verify_dir_secure(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|_| "pin_dir_missing".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("pin_dir_invalid".to_owned());
+    }
+    // SAFETY: geteuid has no preconditions and always succeeds.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid && meta.uid() != 0 {
+        return Err("pin_dir_owner".to_owned());
+    }
+    if (meta.mode() & 0o002) != 0 {
+        return Err("pin_dir_world_writable".to_owned());
+    }
+    Ok(())
+}
+
+/// Verifies SHA-256 of every pinned model file once at startup, rejecting
+/// symlinks, non-regular files, unexpected owners, and world-writable paths.
 pub fn verify_model_pins(dir: &Path) -> Result<(), String> {
+    verify_dir_secure(dir)
+        .map_err(|_| "model directory failed security verification".to_owned())?;
     for (name, pin) in MODEL_FILES {
         let path = dir.join(name);
-        if !file_matches_pin(&path, pin) {
+        if let Some(parent) = path.parent()
+            && parent != dir
+        {
+            verify_dir_secure(parent).map_err(|_| {
+                format!("model file {name} parent directory failed security verification")
+            })?;
+        }
+        if verify_file_pin(&path, pin).is_err() {
             return Err(format!(
                 "model file {name} does not match the pinned sha256"
             ));
         }
     }
     Ok(())
+}
+
+/// Verifies the ONNX Runtime shared library at `path` against its pinned SHA-256
+/// using `O_NOFOLLOW`, regular-file `fstat`, owner, and non-world-writable checks.
+pub fn verify_runtime_pin(path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "runtime path is invalid".to_owned())?;
+    let pin = runtime_pin(name).ok_or_else(|| format!("runtime file {name} has no pin"))?;
+    verify_file_pin(path, pin)
+        .map_err(|_| format!("runtime file {name} does not match the pinned sha256"))
 }
 
 pub fn runtime_file() -> &'static str {
@@ -109,18 +149,16 @@ pub fn runtime_dir(key_file: &Path) -> PathBuf {
 pub fn runtime_library(model_dir: &Path) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("FATFISH_ORT_LIB") {
         let path = PathBuf::from(path);
-        let name = path.file_name().and_then(|name| name.to_str())?;
-        let pin = runtime_pin(name)?;
-        return file_matches_pin(&path, pin).then_some(path);
+        return verify_runtime_pin(&path).is_ok().then_some(path);
     }
     let name = runtime_file();
-    let pin = runtime_pin(name)?;
-    let installed = model_dir
+    let rt_dir = model_dir
         .parent()
         .unwrap_or(Path::new("."))
-        .join("onnxruntime")
-        .join(name);
-    file_matches_pin(&installed, pin).then_some(installed)
+        .join("onnxruntime");
+    verify_dir_secure(&rt_dir).ok()?;
+    let installed = rt_dir.join(name);
+    verify_runtime_pin(&installed).is_ok().then_some(installed)
 }
 
 pub fn embedding_runtime(model_dir: &Path) -> bool {
@@ -319,8 +357,14 @@ pub fn attach_installed_model(journal: &Journal, key_file: &Path) {
 
 #[cfg(feature = "embed-ort")]
 pub fn load_installed_encoder(dir: &Path) -> Result<Arc<dyn Encoder>, String> {
+    if super::embed_ipc::circuit_is_open(dir) {
+        return Err("embed_ipc_circuit_open".into());
+    }
     if let Some(client) = super::embed_ipc::connect_or_start_for_model(dir) {
         return Ok(Arc::new(client));
+    }
+    if super::embed_ipc::circuit_is_open(dir) {
+        return Err("embed_ipc_circuit_open".into());
     }
     load_gemma(dir).map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)
 }
@@ -349,22 +393,49 @@ fn runtime_pin(name: &str) -> Option<&'static str> {
 /// 1 MiB streaming buffer so verifying the ~346 MiB model does not allocate its full size.
 const HASH_CHUNK_BYTES: usize = 1024 * 1024;
 
-pub(super) fn file_matches_pin(path: &Path, pin: &str) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
+/// Opens `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`),
+/// `fstat`s the exact open file descriptor to confirm it is a regular file owned by
+/// the current effective UID or root and not world-writable, then streams SHA-256
+/// directly from that same descriptor (TOCTOU-free).
+fn verify_file_pin(path: &Path, pin: &str) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "pin_open_failed".to_owned())?;
+    let meta = file.metadata().map_err(|_| "pin_stat_failed".to_owned())?;
+    if !meta.is_file() {
+        return Err("pin_not_regular_file".to_owned());
+    }
+    // SAFETY: geteuid has no preconditions and always succeeds.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid && meta.uid() != 0 {
+        return Err("pin_owner_mismatch".to_owned());
+    }
+    if (meta.mode() & 0o002) != 0 {
+        return Err("pin_world_writable".to_owned());
+    }
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_CHUNK_BYTES];
     loop {
-        let Ok(n) = file.read(&mut buf) else {
-            return false;
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err("pin_read_failed".to_owned()),
         };
-        if n == 0 {
-            break;
-        }
         hasher.update(&buf[..n]);
     }
-    hex(&hasher.finalize()) == pin
+    if hex(&hasher.finalize()) == pin {
+        Ok(())
+    } else {
+        Err("pin_hash_mismatch".to_owned())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn file_matches_pin(path: &Path, pin: &str) -> bool {
+    verify_file_pin(path, pin).is_ok()
 }
 
 /// Missing dirs are made 0700: these live under the key's folder, and an install before
@@ -462,6 +533,82 @@ mod tests {
         std::os::unix::fs::symlink(&victim, dest.join("tok.json")).unwrap();
         assert!(install_pinned(&dest, &src, &files).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"preserve-me");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pin_verification_rejects_symlinks_world_writable_and_non_regular_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "fatfish-pin-hardening-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let secure_dir = root.join("model");
+        fs::create_dir_all(&secure_dir).unwrap();
+        fs::set_permissions(&secure_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let payload = b"pinned-artifact-bytes";
+        let pin = hex(&Sha256::digest(payload));
+        let real_file = secure_dir.join("artifact.bin");
+        fs::write(&real_file, payload).unwrap();
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_file_pin(&real_file, &pin).is_ok());
+
+        // Symlink to a matching file is refused via O_NOFOLLOW.
+        let link = secure_dir.join("link.bin");
+        std::os::unix::fs::symlink(&real_file, &link).unwrap();
+        assert!(verify_file_pin(&link, &pin).is_err());
+
+        // World-writable file is refused even when SHA-256 matches.
+        let ww = secure_dir.join("world-writable.bin");
+        fs::write(&ww, payload).unwrap();
+        fs::set_permissions(&ww, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(verify_file_pin(&ww, &pin), Err("pin_world_writable".into()));
+
+        // Non-regular file (directory and FIFO) is refused without hanging.
+        assert_eq!(
+            verify_file_pin(&secure_dir, &pin),
+            Err("pin_not_regular_file".into())
+        );
+        let fifo = secure_dir.join("pipe.bin");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path for mkfifo inside our test temp dir.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            verify_file_pin(&fifo, &pin),
+            Err("pin_not_regular_file".into())
+        );
+
+        // World-writable or symlinked model/runtime directory is refused.
+        let ww_dir = root.join("ww-dir");
+        fs::create_dir_all(&ww_dir).unwrap();
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            verify_dir_secure(&ww_dir),
+            Err("pin_dir_world_writable".into())
+        );
+        assert!(verify_model_pins(&ww_dir).is_err());
+
+        let link_dir = root.join("link-dir");
+        std::os::unix::fs::symlink(&secure_dir, &link_dir).unwrap();
+        assert_eq!(verify_dir_secure(&link_dir), Err("pin_dir_invalid".into()));
+        assert!(verify_model_pins(&link_dir).is_err());
+
+        // verify_runtime_pin rejects unknown filename, symlink, and bad hash.
+        assert!(verify_runtime_pin(&real_file).is_err());
+        let rt_path = secure_dir.join(runtime_file());
+        fs::write(&rt_path, b"not-the-pinned-ort").unwrap();
+        fs::set_permissions(&rt_path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_runtime_pin(&rt_path).is_err());
+        let rt_link = root.join(runtime_file());
+        std::os::unix::fs::symlink(&rt_path, &rt_link).unwrap();
+        assert!(verify_runtime_pin(&rt_link).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
