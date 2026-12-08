@@ -1,5 +1,13 @@
 use super::*;
 
+fn payload_bytes(submission: &JournalSubmission) -> u64 {
+    submission
+        .payloads
+        .iter()
+        .map(|p| p.bytes.len() as u64)
+        .sum()
+}
+
 fn leave_metadata_room(journal: &mut Journal) {
     assert!(journal.checkpoint().unwrap());
     let padding = File::create(journal.directory.join("quota.padding")).unwrap();
@@ -26,7 +34,7 @@ fn quota_preserves_later_observations_of_existing_payloads() {
             .unwrap();
         let repeat = submitted(&journal, &marker, "personal", &later, paired);
         leave_metadata_room(&mut journal);
-        assert!(!journal.payload_budget(repeat.byte_len() as u64).unwrap());
+        assert!(!journal.payload_budget(payload_bytes(&repeat)).unwrap());
 
         let (later_id, later_sequence) = commit(&mut journal, repeat);
         assert_ne!(first_id, later_id);
@@ -78,15 +86,7 @@ fn quota_still_charges_changed_content_projection_and_workspace() {
             next.metadata["representations"][0]["projection_version"] = json!("native-ax/2");
         }
         leave_metadata_room(&mut journal);
-        let id = next.id.clone();
-        assert!(matches!(
-            journal.accept(next, &allow),
-            Acceptance::Accepted(_)
-        ));
-        assert_eq!(
-            journal.commit_accepted(&id, &allow),
-            Some(Outcome::WriteFailed)
-        );
+        assert_eq!(journal.store(next), Outcome::WriteFailed);
         assert_eq!(count(&journal, "observations"), 1);
         assert_eq!(count(&journal, "payloads"), 1);
         assert_eq!(count(&journal, "text_search"), 1);
@@ -154,7 +154,7 @@ fn quota_suppresses_expired_image_before_reusing_live_text() {
         .unwrap();
     leave_metadata_room(&mut journal);
     let repeat = submitted(&journal, CANARY, "personal", &date, true);
-    assert!(!journal.payload_budget(repeat.byte_len() as u64).unwrap());
+    assert!(!journal.payload_budget(payload_bytes(&repeat)).unwrap());
     let (id, sequence) = commit(&mut journal, repeat);
     assert_eq!(sequence, 2);
     assert_eq!(count(&journal, "payloads"), 1);
@@ -170,7 +170,7 @@ fn quota_suppresses_expired_image_before_reusing_live_text() {
 
 #[test]
 fn quota_rechecks_payload_reuse_after_expiry() {
-    for expire_before_accept in [false, true] {
+    for explicit_expire in [false, true] {
         let fixture = Fixture::new();
         let mut journal = fixture.create();
         let marker = CANARY.repeat(4096);
@@ -178,15 +178,7 @@ fn quota_rechecks_payload_reuse_after_expiry() {
         let first = submitted(&journal, &marker, "personal", &date, true);
         register(&mut journal, &first);
         commit(&mut journal, first);
-        let repeat = submitted(&journal, &marker, "personal", &date, true);
-        let id = repeat.id.clone();
         leave_metadata_room(&mut journal);
-        if !expire_before_accept {
-            assert!(matches!(
-                journal.accept(repeat, &allow),
-                Acceptance::Accepted(_)
-            ));
-        }
         journal
             .db
             .execute(
@@ -194,24 +186,11 @@ fn quota_rechecks_payload_reuse_after_expiry() {
                 &[],
             )
             .unwrap();
-        if expire_before_accept {
+        if explicit_expire {
             journal.expire(&date).unwrap();
-            let repeat = submitted(&journal, &marker, "personal", &date, true);
-            let id = repeat.id.clone();
-            assert!(matches!(
-                journal.accept(repeat, &allow),
-                Acceptance::Accepted(_)
-            ));
-            assert_eq!(
-                journal.commit_accepted(&id, &allow),
-                Some(Outcome::WriteFailed)
-            );
-        } else {
-            assert_eq!(
-                journal.commit_accepted(&id, &allow),
-                Some(Outcome::WriteFailed)
-            );
         }
+        let repeat = submitted(&journal, &marker, "personal", &date, true);
+        assert_eq!(journal.store(repeat), Outcome::WriteFailed);
         assert_eq!(count(&journal, "payloads"), 0);
         assert_eq!(count(&journal, "text_search"), 0);
         assert_eq!(count(&journal, "observations"), 1);
@@ -246,7 +225,7 @@ fn forget_reclaims_main_database_pages_for_quota() {
     let next = submitted(&journal, &format!("{marker}next"), "personal", DATE, false);
     let incoming = next.payloads[0].bytes.len() as u64;
     assert!(!journal.payload_budget(incoming).unwrap());
-    assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 5);
+    assert_eq!(journal.forget(&Forget::All).unwrap(), 5);
     assert!(journal.checkpoint().unwrap());
     let after = fs::metadata(fixture.directory.join("journal.db"))
         .unwrap()
@@ -304,14 +283,9 @@ fn text_quota_pressure_checkpoints_wal_below_ceiling() {
         )
         .unwrap();
     assert!(!journal.payload_budget(incoming).unwrap());
-    let id = submission.id.clone();
     assert!(matches!(
-        journal.accept(submission, &allow),
-        Acceptance::Accepted(_)
-    ));
-    assert!(matches!(
-        journal.commit_accepted(&id, &allow),
-        Some(Outcome::Committed { .. })
+        journal.store(submission),
+        Outcome::Committed { .. }
     ));
     assert_eq!(count(&journal, "payloads"), 2);
 }
@@ -348,9 +322,7 @@ fn external_reader_cannot_force_capture_past_the_wal_ceiling() {
     let before = fs::metadata(&wal).unwrap().len();
     assert!(before < wal_ceiling());
     let s = submitted(&j, CANARY, "personal", DATE, false);
-    let id = s.id.clone();
-    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
-    assert_eq!(j.commit_accepted(&id, &allow), Some(Outcome::WriteFailed));
+    assert_eq!(j.store(s), Outcome::WriteFailed);
     assert_eq!(fs::metadata(&wal).unwrap().len(), before);
     assert_eq!(count(&j, "observations"), 1);
     reader.execute("ROLLBACK", &[]).unwrap();
@@ -409,15 +381,9 @@ fn quota_pressure_reclaims_expiry_and_wal_before_suppressing_images() {
         padding
             .set_len(STORE_QUOTA - directory_bytes(&f.directory).unwrap() - budget)
             .unwrap();
-        assert!(!j.payload_budget(s.byte_len() as u64).unwrap());
-        let id = s.id.clone();
-        assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
-        assert_eq!(j.pending[&id].payloads.len(), 2);
-        assert_eq!(count(&j, "payloads"), if expired { 0 } else { 1 });
-        assert!(matches!(
-            j.commit_accepted(&id, &allow),
-            Some(Outcome::Committed { .. })
-        ));
+        assert!(!j.payload_budget(payload_bytes(&s)).unwrap());
+        assert!(matches!(j.store(s), Outcome::Committed { .. }));
+        assert_eq!(count(&j, "payloads"), if expired { 2 } else { 3 });
         let rows = j.timeline(&workspace(), 10).unwrap();
         assert!(rows[0].text.is_some());
         assert_eq!(rows[0].image_availability, "retained");

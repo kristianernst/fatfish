@@ -251,13 +251,10 @@ fn format_6_supports_webp_dhash_and_sessions_cascade() {
         &[Param::Text(&obs_id), Param::Text(NOW)],
     )
     .unwrap();
-    j.forget(
-        &Forget::Item {
-            workspace: workspace(),
-            observation_id: obs_id,
-        },
-        || Ok(()),
-    )
+    j.forget(&Forget::Item {
+        workspace: workspace(),
+        observation_id: obs_id,
+    })
     .unwrap();
     assert_eq!(
         j.db.scalar(

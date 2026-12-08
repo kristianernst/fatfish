@@ -121,13 +121,10 @@ fn forget_deletes_vectors_before_the_next_query() {
     journal.set_encoder(Arc::new(FakeEncoder));
     assert_eq!(count(&journal, "embedding"), 2);
     journal
-        .forget(
-            &Forget::Item {
-                workspace: workspace(),
-                observation_id: gone.clone(),
-            },
-            || Ok(()),
-        )
+        .forget(&Forget::Item {
+            workspace: workspace(),
+            observation_id: gone.clone(),
+        })
         .unwrap();
     assert_eq!(
         integer(
@@ -166,7 +163,7 @@ fn backfill_does_not_restore_a_forgotten_payload() {
             None,
         )
         .unwrap();
-        open.forget(&Forget::All, || Ok(())).unwrap();
+        open.forget(&Forget::All).unwrap();
         Ok(super::super::hybrid::fake_vec(text))
     });
     let stored = backfill(&f.directory, f.key.as_ref(), &encoder).unwrap();

@@ -1,7 +1,6 @@
 use super::hybrid::{FakeEncoder, FnEncoder, backfill, backfill_at, backfill_installed};
 use super::*;
 use crate::ids::{BootId, RetentionClass};
-use std::cell::Cell as Counter;
 use std::process::Command;
 
 fn close_inherited(cmd: &mut Command) {
@@ -91,12 +90,7 @@ const CANARY: &str = "journalcanaryeightyseven";
 const DATE: &str = "2026-09-15T08:00:00.000000000Z";
 
 thread_local! {
-    static QUEUE_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static WAL_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn queue_byte_cap() -> usize {
-    QUEUE_CAP.with(|cap| cap.get().unwrap_or(QUEUE_BYTES))
 }
 
 pub(super) fn wal_byte_cap() -> u64 {
@@ -105,21 +99,12 @@ pub(super) fn wal_byte_cap() -> u64 {
 
 /// Restores the production cap when dropped, including on panic.
 pub(super) struct TestCap {
-    queue: Option<usize>,
     wal: Option<u64>,
 }
 
 impl TestCap {
-    pub(super) fn queue(bytes: usize) -> Self {
-        Self {
-            queue: QUEUE_CAP.with(|cap| cap.replace(Some(bytes))),
-            wal: WAL_CAP.with(|cap| cap.get()),
-        }
-    }
-
     pub(super) fn wal(bytes: u64) -> Self {
         Self {
-            queue: QUEUE_CAP.with(|cap| cap.get()),
             wal: WAL_CAP.with(|cap| cap.replace(Some(bytes))),
         }
     }
@@ -127,9 +112,7 @@ impl TestCap {
 
 impl Drop for TestCap {
     fn drop(&mut self) {
-        let queue = self.queue;
         let wal = self.wal;
-        QUEUE_CAP.with(|cap| cap.set(queue));
         WAL_CAP.with(|cap| cap.set(wal));
     }
 }
@@ -276,9 +259,6 @@ impl Drop for Fixture {
 fn workspace() -> WorkspaceId {
     WorkspaceId::parse("personal").unwrap()
 }
-fn allow(_: &SourceId) -> Result<(), GapReason> {
-    Ok(())
-}
 
 fn submitted(
     journal: &Journal,
@@ -373,9 +353,7 @@ fn register(journal: &mut Journal, s: &JournalSubmission) {
         .unwrap();
 }
 fn commit(journal: &mut Journal, s: JournalSubmission) -> (String, u64) {
-    let id = s.id.clone();
-    assert!(matches!(journal.accept(s, &allow), Acceptance::Accepted(_)));
-    match journal.commit_accepted(&id, &allow).unwrap() {
+    match journal.store(s) {
         Outcome::Committed {
             observation_id,
             device_sequence,
@@ -610,54 +588,20 @@ fn wrong_missing_key_and_second_writer_never_reset_the_store() {
 }
 
 #[test]
-fn final_epoch_recheck_rolls_back_every_row_and_sequence() {
-    let f = Fixture::new();
-    let mut j = f.create();
-    let s = submitted(&j, CANARY, "personal", DATE, false);
-    register(&mut j, &s);
-    let id = s.id.clone();
-    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
-    let calls = Counter::new(0);
-    let live = |_: &SourceId| {
-        calls.set(calls.get() + 1);
-        if calls.get() == 2 {
-            Err(GapReason::SourceChanged)
-        } else {
-            Ok(())
-        }
-    };
-    assert_eq!(
-        j.commit_accepted(&id, &live),
-        Some(Outcome::RevokedInFlight(GapReason::SourceChanged))
-    );
-    assert_eq!(calls.get(), 2);
-    assert_eq!(count(&j, "observations"), 0);
-    assert_eq!(count(&j, "payloads"), 0);
-    assert_eq!(count(&j, "text_search"), 0);
-    assert!(j.commit_accepted(&id, &allow).is_none());
-    let s = submitted(&j, CANARY, "personal", DATE, false);
-    assert_eq!(commit(&mut j, s).1, 1);
-}
-
-#[test]
 fn transaction_faults_are_atomic_and_retry_is_idempotent() {
     let f = Fixture::new();
     let mut j = f.create();
     for point in ["capacity", "after_payloads", "before_commit"] {
         let s = submitted(&j, CANARY, "personal", DATE, false);
         register(&mut j, &s);
-        let id = s.id.clone();
-        assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
         j.fault = Some(Fault {
             point,
             crash: false,
         });
-        assert_eq!(j.commit_accepted(&id, &allow), Some(Outcome::WriteFailed));
+        assert_eq!(j.store(s), Outcome::WriteFailed);
         assert_eq!(count(&j, "observations"), 0);
         assert_eq!(count(&j, "payloads"), 0);
         assert_eq!(count(&j, "text_search"), 0);
-        assert_eq!(j.in_flight_bytes(), 0);
-        assert!(j.commit_accepted(&id, &allow).is_none());
     }
     let s = submitted(&j, CANARY, "personal", DATE, false);
     let id = s.id.clone();
@@ -665,17 +609,14 @@ fn transaction_faults_are_atomic_and_retry_is_idempotent() {
     let mut retry = submitted(&j, CANARY, "personal", DATE, false);
     retry.id = id.clone();
     retry.metadata["adapter"]["submission_id"] = json!(id.as_str());
-    assert_eq!(
-        j.accept(retry, &allow),
-        Acceptance::Terminal(Outcome::Superseded { observation_id })
-    );
+    assert_eq!(j.store(retry), Outcome::Superseded { observation_id });
     assert_eq!(count(&j, "observations"), 1);
     assert_eq!(count(&j, "payloads"), 1);
     j.fault = Some(Fault {
         point: "capacity",
         crash: false,
     });
-    assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
+    assert_eq!(j.forget(&Forget::All).unwrap(), 1);
 }
 
 #[test]
@@ -708,10 +649,7 @@ fn partial_modalities_keep_valid_evidence_without_a_gap() {
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
     s.payloads[0].bytes = Zeroizing::new(vec![b'a'; 512 * 1024 + 1]);
-    assert_eq!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SizeLimit))
-    );
+    assert_eq!(j.store(s), Outcome::Rejected(GapReason::SizeLimit));
     assert_eq!(count(&j, "observations"), 2);
     assert_eq!(count(&j, "coverage_gaps"), 1);
     let mut s = submitted(&j, "short", "personal", DATE, false);
@@ -720,35 +658,9 @@ fn partial_modalities_keep_valid_evidence_without_a_gap() {
         "a".repeat(300_000)
     ).into_bytes());
     s.payloads[0].keyed_digest = j.digest(&s.workspace, &s.payloads[0]);
-    assert_eq!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SizeLimit))
-    );
+    assert_eq!(j.store(s), Outcome::Rejected(GapReason::SizeLimit));
     assert_eq!(count(&j, "payloads"), 2);
     assert_eq!(count(&j, "observations"), 2);
-}
-
-#[test]
-fn queue_counts_metadata_and_payload_descriptors() {
-    assert_eq!(QUEUE_BYTES, 32 * 1024 * 1024);
-    let _cap = TestCap::queue(8 * 1024);
-    let f = Fixture::new();
-    let mut j = f.create();
-    let mut s = submitted(&j, CANARY, "personal", DATE, false);
-    register(&mut j, &s);
-    let version = format!("{}/1", "a".repeat(8 * 1024));
-    s.metadata["representations"][0]["projection_version"] = json!(version.clone());
-    s.payloads[0].projection_version = version;
-    s.payloads[0].keyed_digest = j.digest(&s.workspace, &s.payloads[0]);
-    assert_eq!(schema::validate_submitted(&s.metadata), Ok(()));
-    assert!(s.byte_len() > queue_bytes());
-    assert!(s.payloads[0].bytes.len() < 1024);
-    assert_eq!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::QueueFull))
-    );
-    assert_eq!(count(&j, "payloads"), 0);
-    assert_eq!(j.in_flight_bytes(), 0);
 }
 
 #[test]
@@ -824,14 +736,8 @@ fn intake_read_failures_are_retryable_storage_failures() {
             )
             .unwrap();
         }
-        assert_eq!(
-            j.accept(s, &allow),
-            Acceptance::Terminal(Outcome::WriteFailed)
-        );
+        assert_eq!(j.store(s), Outcome::WriteFailed);
         assert_eq!(j.write_failed_count(), 1);
-        assert_eq!(j.pending.len(), 0);
-        assert_eq!(j.in_flight_bytes(), 0);
-        assert!(j.commit_accepted(&id, &allow).is_none());
         if fault != "json" {
             j.db.execute(
                 &format!("ALTER TABLE unavailable_table RENAME TO {fault}"),
@@ -863,20 +769,13 @@ fn missing_or_mismatched_scope_stays_a_source_rejection() {
     let f = Fixture::new();
     let mut j = f.create();
     let s = submitted(&j, CANARY, "personal", DATE, false);
-    assert_eq!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SourceChanged))
-    );
+    assert_eq!(j.store(s), Outcome::Rejected(GapReason::SourceChanged));
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     register(&mut j, &s);
     s.metadata["source"]["approved_label"] = json!("different-approved-source");
     j.next_gap_flush = Instant::now();
-    assert_eq!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(GapReason::SourceChanged))
-    );
+    assert_eq!(j.store(s), Outcome::Rejected(GapReason::SourceChanged));
     assert_eq!(j.write_failed_count(), 0);
-    assert_eq!(j.in_flight_bytes(), 0);
     assert_eq!(count(&j, "observations"), 0);
     assert_eq!(count(&j, "coverage_gaps"), 2);
 }
@@ -901,35 +800,20 @@ fn writer_fields_scope_and_clock_mismatches_are_rejected() {
         } else {
             s.metadata["representations"][0][field] = json!(random_id().unwrap());
         }
-        assert!(matches!(
-            j.accept(s, &allow),
-            Acceptance::Terminal(Outcome::RejectedBeforeAccept(_))
-        ));
+        assert!(matches!(j.store(s), Outcome::Rejected(_)));
     }
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     s.metadata["digest_scheme_version"] = json!(1);
-    assert!(matches!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(_))
-    ));
+    assert!(matches!(j.store(s), Outcome::Rejected(_)));
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     s.monotonic_start_ns += 1;
-    assert!(matches!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(_))
-    ));
+    assert!(matches!(j.store(s), Outcome::Rejected(_)));
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     s.payloads[0].keyed_digest[0] ^= 1;
-    assert!(matches!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(_))
-    ));
+    assert!(matches!(j.store(s), Outcome::Rejected(_)));
     let mut s = submitted(&j, CANARY, "personal", DATE, false);
     s.metadata["source"]["approved_label"] = json!("forbidden-canary");
-    assert!(matches!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(_))
-    ));
+    assert!(matches!(j.store(s), Outcome::Rejected(_)));
     assert_eq!(count(&j, "observations"), 0);
     assert_eq!(count(&j, "payloads"), 0);
     scan_encrypted(&f.directory, b"forbidden-canary");
@@ -1001,31 +885,6 @@ fn wall_clock_rollback_orders_recent_by_captured_time() {
     assert!(rows[0].envelope["time"]["wall_start"] == DATE);
     assert!(rows[1].envelope["device_sequence"] == "2");
     assert!(rows[1].envelope["time"]["wall_start"] == "2026-09-14T08:00:00Z");
-}
-
-#[test]
-fn queued_revocation_cannot_be_reaccepted_under_the_same_id() {
-    let f = Fixture::new();
-    let mut j = f.create();
-    let s = submitted(&j, CANARY, "personal", DATE, false);
-    register(&mut j, &s);
-    let id = s.id.clone();
-    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
-    let outcomes = j.revoke_pending(GapReason::Paused, |_| true);
-    j.outcomes.extend(outcomes);
-    let mut retry = submitted(&j, CANARY, "personal", DATE, false);
-    retry.id = id.clone();
-    retry.metadata["adapter"]["submission_id"] = json!(id.as_str());
-    assert!(matches!(
-        j.accept(retry, &allow),
-        Acceptance::Terminal(Outcome::RejectedBeforeAccept(_))
-    ));
-    assert_eq!(j.in_flight_bytes(), 0);
-    assert_eq!(
-        j.commit_accepted(&id, &allow),
-        Some(Outcome::RevokedInFlight(GapReason::Paused))
-    );
-    assert!(j.commit_accepted(&id, &allow).is_none());
 }
 
 /// Equal bm25 and equal device sequence: observation id, ascending, for search and context.

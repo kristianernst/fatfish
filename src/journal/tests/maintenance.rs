@@ -21,7 +21,7 @@ fn reopen_retries_committed_cleanup_without_new_expiry() {
     reader
         .query("SELECT observation_id FROM observations", &[])
         .unwrap();
-    assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);
+    assert_eq!(journal.forget(&Forget::All).unwrap(), 1);
     assert!(cleanup_pending(&journal));
     drop(journal);
 
@@ -86,7 +86,7 @@ fn scoped_submissions(journal: &Journal) -> Vec<JournalSubmission> {
 }
 
 #[test]
-fn forget_cancels_only_the_same_scope_as_committed_history() {
+fn forget_deletes_only_the_matching_scope() {
     for (scope, selected) in [
         (
             Forget::Period {
@@ -119,43 +119,20 @@ fn forget_cancels_only_the_same_scope_as_committed_history() {
             for submission in seeds {
                 commit(&mut journal, submission);
             }
-            let mut ids = Vec::new();
-            for submission in scoped_submissions(&journal) {
-                ids.push(submission.id.clone());
-                assert!(matches!(
-                    journal.accept(submission, &allow),
-                    Acceptance::Accepted(_)
-                ));
-            }
             let selected_count = selected.iter().filter(|selected| **selected).count() as u64;
             assert_eq!(journal.preview_forget(&scope).unwrap(), selected_count);
             if fail_delete {
                 journal.db.execute("CREATE TRIGGER forget_fault BEFORE DELETE ON observations BEGIN SELECT RAISE(ABORT,'synthetic_forget_failure'); END", &[]).unwrap();
             }
-            let invalidated = Counter::new(false);
-            let result = journal.forget(&scope, || {
-                invalidated.set(true);
-                Ok(())
-            });
-            assert!(invalidated.get());
+            let result = journal.forget(&scope);
             if fail_delete {
                 assert!(result.is_err());
             } else {
                 assert_eq!(result.unwrap(), selected_count);
             }
-            for (id, selected) in ids.iter().zip(selected) {
-                let outcome = journal.commit_accepted(id, &allow).unwrap();
-                if selected {
-                    assert_eq!(outcome, Outcome::RevokedInFlight(GapReason::SourceChanged));
-                } else {
-                    assert!(matches!(outcome, Outcome::Committed { .. }));
-                }
-                assert!(journal.commit_accepted(id, &allow).is_none());
-            }
             assert_eq!(
                 count(&journal, "observations"),
                 (if fail_delete { 6 } else { 6 - selected_count }) as i64
-                    + (6 - selected_count) as i64
             );
         }
     }
@@ -172,13 +149,10 @@ fn sqlite_full_rolls_back_and_leaves_control_and_deletion_available() {
     j.db.execute(&format!("PRAGMA max_page_count={}", pages + 1), &[])
         .unwrap();
     let s = submitted(&j, &"boundword ".repeat(20_000), "personal", DATE, false);
-    let id = s.id.clone();
-    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
-    assert_eq!(j.commit_accepted(&id, &allow), Some(Outcome::WriteFailed));
+    assert_eq!(j.store(s), Outcome::WriteFailed);
     assert_eq!(count(&j, "observations"), 1);
     assert_eq!(count(&j, "payloads"), 1);
-    assert_eq!(j.in_flight_bytes(), 0);
-    assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
+    assert_eq!(j.forget(&Forget::All).unwrap(), 1);
 }
 #[test]
 fn startup_expiry_failure_keeps_recovery_and_forget_available() {
@@ -205,14 +179,11 @@ fn startup_expiry_failure_keeps_recovery_and_forget_available() {
     assert!(search(&j, &workspace(), CANARY, 10).unwrap().is_empty());
     assert!(j.timeline(&workspace(), 10).unwrap()[0].text.is_none());
     let s = submitted(&j, CANARY, "personal", DATE, false);
-    assert_eq!(
-        j.accept(s, &allow),
-        Acceptance::Terminal(Outcome::WriteFailed)
-    );
+    assert_eq!(j.store(s), Outcome::WriteFailed);
     assert!(j.expire(&j.now()).is_err());
 
     j.db.execute("DROP TRIGGER expiry_fault", &[]).unwrap();
-    assert_eq!(j.forget(&Forget::All, || Ok(())).unwrap(), 1);
+    assert_eq!(j.forget(&Forget::All).unwrap(), 1);
     assert_eq!(count(&j, "payloads"), 0);
     assert!(cleanup_pending(&j));
     j.expire(&j.now()).unwrap();

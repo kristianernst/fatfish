@@ -57,10 +57,7 @@ fn ingest(journal: &mut Journal, feeder: Feeder, id: Option<SubmissionId>, item:
             2,
         )
         .unwrap();
-    let outcome = match journal.accept(submission, &allow) {
-        Acceptance::Accepted(id) => journal.commit_accepted(&id, &allow).unwrap(),
-        Acceptance::Terminal(outcome) => outcome,
-    };
+    let outcome = journal.store(submission);
     matches!(
         outcome,
         Outcome::Committed { .. } | Outcome::Superseded { .. }
@@ -162,7 +159,7 @@ fn a_ref_dedupes_and_its_item_is_display_only() {
         workspace: agents(),
         observation_id,
     };
-    assert_eq!(journal.forget(&item, || Ok(())), Ok(1));
+    assert_eq!(journal.forget(&item), Ok(1));
     let rows = journal.timeline(&agents(), 10).unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].envelope.get("item").is_none());

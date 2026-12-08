@@ -211,56 +211,16 @@ fn rejected_reopen_does_not_probe_when_lock_file_unreadable() {
 }
 
 #[test]
-fn pause_inside_commit_rolls_back_every_row() {
-    let fixture = Fixture::new();
-    let mut journal = fixture.create();
-    let submission = submitted(&journal, CANARY, "personal", DATE, false);
-    register(&mut journal, &submission);
-    let id = submission.id.clone();
-    assert!(matches!(
-        journal.accept(submission, &allow),
-        Acceptance::Accepted(_)
-    ));
-    let calls = Counter::new(0);
-    let live = |_: &SourceId| {
-        calls.set(calls.get() + 1);
-        if calls.get() == 2 {
-            Err(GapReason::Paused)
-        } else {
-            Ok(())
-        }
-    };
-    assert_eq!(
-        journal.commit_accepted(&id, &live),
-        Some(Outcome::RevokedInFlight(GapReason::Paused))
-    );
-    assert_eq!(calls.get(), 2);
-    assert_eq!(count(&journal, "observations"), 0);
-    assert_eq!(count(&journal, "payloads"), 0);
-    assert_eq!(count(&journal, "text_search"), 0);
-    assert!(journal.commit_accepted(&id, &allow).is_none());
-    scan_encrypted(&fixture.directory, CANARY.as_bytes());
-}
-
-#[test]
 fn index_and_delete_faults_are_explicit_and_atomic() {
     let fixture = Fixture::new();
     let mut journal = fixture.create();
     let submission = submitted(&journal, CANARY, "personal", DATE, false);
     register(&mut journal, &submission);
-    let id = submission.id.clone();
-    assert!(matches!(
-        journal.accept(submission, &allow),
-        Acceptance::Accepted(_)
-    ));
     journal.fault = Some(Fault {
         point: "index",
         crash: false,
     });
-    assert_eq!(
-        journal.commit_accepted(&id, &allow),
-        Some(Outcome::WriteFailed)
-    );
+    assert_eq!(journal.store(submission), Outcome::WriteFailed);
     assert_eq!(count(&journal, "observations"), 0);
     assert_eq!(count(&journal, "payloads"), 0);
     assert_eq!(count(&journal, "text_search"), 0);
@@ -271,10 +231,10 @@ fn index_and_delete_faults_are_explicit_and_atomic() {
         point: "delete",
         crash: false,
     });
-    assert!(journal.forget(&Forget::All, || Ok(())).is_err());
+    assert!(journal.forget(&Forget::All).is_err());
     assert_eq!(count(&journal, "observations"), 1);
     assert_eq!(search(&journal, &workspace(), CANARY, 10).unwrap().len(), 1);
-    assert_eq!(journal.forget(&Forget::All, || Ok(())).unwrap(), 1);
+    assert_eq!(journal.forget(&Forget::All).unwrap(), 1);
     assert!(
         search(&journal, &workspace(), CANARY, 10)
             .unwrap()

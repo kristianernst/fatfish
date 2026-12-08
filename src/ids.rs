@@ -171,7 +171,6 @@ pub enum GapReason {
     PermissionMissing,
     AdapterUnavailable,
     Timeout,
-    QueueFull,
     StorageBlocked,
     SizeLimit,
     SamplingGap,

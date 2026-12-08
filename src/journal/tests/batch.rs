@@ -60,13 +60,11 @@ fn a_failed_item_rolls_back_alone_and_the_batch_commits() {
     assert_eq!(commit(&mut j, s).1, 1);
     // The latest fault point: every row of this item is written, then it fails.
     let failed = submitted(&j, "batchbeta", "personal", &now_utc(), false);
-    let id = failed.id.clone();
-    assert!(matches!(j.accept(failed, &allow), Acceptance::Accepted(_)));
     j.fault = Some(Fault {
         point: "before_commit",
         crash: false,
     });
-    assert_eq!(j.commit_accepted(&id, &allow), Some(Outcome::WriteFailed));
+    assert_eq!(j.store(failed), Outcome::WriteFailed);
     let s = submitted(&j, "batchgamma", "personal", &now_utc(), false);
     assert_eq!(commit(&mut j, s).1, 2, "the failed item left no gap");
     j.commit_batch().unwrap();
@@ -93,9 +91,7 @@ fn a_savepoint_never_opens_its_own_transaction() {
     j.db.execute("ROLLBACK", &[]).unwrap();
     assert!(!j.batch_open());
     let s = submitted(&j, "batchlosttwo", "personal", &now_utc(), false);
-    let id = s.id.clone();
-    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
-    assert_eq!(j.commit_accepted(&id, &allow), Some(Outcome::WriteFailed));
+    assert_eq!(j.store(s), Outcome::WriteFailed);
     assert!(j.commit_batch().is_err());
     drop(j);
     assert_clean(&f.reopen(), 0);

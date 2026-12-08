@@ -114,7 +114,7 @@ fn deletion_oracle(disable_secure_delete: bool) -> (usize, usize) {
         start_utc: "2026-09-15T07:59:59Z".into(),
         end_utc: "2026-09-15T08:00:01Z".into(),
     };
-    assert_eq!(journal.forget(&scope, || Ok(())).unwrap(), 1);
+    assert_eq!(journal.forget(&scope).unwrap(), 1);
     assert!(journal.checkpoint().unwrap());
     drop(journal);
     let journal = fixture.reopen();
@@ -179,7 +179,7 @@ fn retention_expires_links_then_shared_payloads_and_metadata() {
     assert_eq!(count(&j, "text_search"), 0);
 }
 #[test]
-fn forget_is_scoped_and_cancels_pending_work_before_deletion() {
+fn forget_is_scoped_and_leaves_other_history_intact() {
     let f = Fixture::new();
     let mut j = f.create();
     let s = submitted(&j, CANARY, "personal", DATE, false);
@@ -188,40 +188,20 @@ fn forget_is_scoped_and_cancels_pending_work_before_deletion() {
     commit(&mut j, s);
     let s = submitted(&j, CANARY, "personal", "2026-09-16T08:00:00Z", false);
     commit(&mut j, s);
-    let s = submitted(&j, CANARY, "personal", DATE, false);
-    let id = s.id.clone();
-    assert!(matches!(j.accept(s, &allow), Acceptance::Accepted(_)));
     let scope = Forget::Period {
         workspace: workspace(),
         start_utc: "2026-09-15T09:59:59+02:00".into(),
         end_utc: "2026-09-15T10:00:01+02:00".into(),
     };
     assert_eq!(j.preview_forget(&scope).unwrap(), 1);
-    let invalidated = Counter::new(false);
-    assert_eq!(
-        j.forget(&scope, || {
-            invalidated.set(true);
-            Ok(())
-        })
-        .unwrap(),
-        1
-    );
-    assert!(invalidated.get());
-    assert_eq!(
-        j.commit_accepted(&id, &allow),
-        Some(Outcome::RevokedInFlight(GapReason::SourceChanged))
-    );
-    assert!(j.commit_accepted(&id, &allow).is_none());
+    assert_eq!(j.forget(&scope).unwrap(), 1);
     assert_eq!(count(&j, "payloads"), 1);
     assert_eq!(search(&j, &workspace(), CANARY, 10).unwrap().len(), 1);
     assert_eq!(
-        j.forget(
-            &Forget::Source {
-                workspace: workspace(),
-                source
-            },
-            || Ok(())
-        )
+        j.forget(&Forget::Source {
+            workspace: workspace(),
+            source
+        })
         .unwrap(),
         1
     );
@@ -287,13 +267,10 @@ fn forget_by_source_pages_past_1000_items_and_unlinks_views() {
     }
 
     let (items, gaps) = j
-        .forget_counted(
-            &Forget::Source {
-                workspace: workspace(),
-                source,
-            },
-            || Ok(()),
-        )
+        .forget_counted(&Forget::Source {
+            workspace: workspace(),
+            source,
+        })
         .unwrap();
     assert_eq!((items, gaps), (1001, 0));
     assert_eq!(count(&j, "observations"), 0);

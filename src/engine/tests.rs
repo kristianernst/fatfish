@@ -172,7 +172,7 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
             &agents(),
             &source(Feeder::Git),
             Feeder::Git,
-            id.clone(),
+            id,
             "firstcopy",
             &item,
             now,
@@ -182,13 +182,10 @@ fn a_ref_still_in_flight_is_a_dup_and_keeps_its_first_copy() {
         )
         .unwrap();
     assert!(matches!(
-        engine.journal.accept(submission, &allow),
-        Acceptance::Accepted(ref a) if *a == id
+        engine.journal.store(submission),
+        Outcome::Committed { .. }
     ));
     let line = item_line(br#"{"v":1,"feeder":"git","text":"second","ref":"abc"}"#);
-    assert_eq!(engine.store(&line).unwrap(), Status::Dup(None));
-    let done = engine.journal.commit_accepted(&id, &allow);
-    assert!(matches!(done, Some(Outcome::Committed { .. })));
     assert!(matches!(engine.store(&line).unwrap(), Status::Dup(Some(_))));
     let hits = engine.recent(&Query::default()).unwrap();
     assert_eq!(

@@ -25,13 +25,11 @@ impl Journal {
     pub(crate) fn validate_submission(
         &self,
         submission: &mut JournalSubmission,
-        live: Live<'_>,
     ) -> Result<(), GapReason> {
         let invalid = GapReason::PolicyExcluded;
         if self.maintenance_failed {
             return Err(GapReason::StorageBlocked);
         }
-        live(&submission.source)?;
         schema::validate_submitted(&submission.metadata).map_err(|_| invalid)?;
         let m = &submission.metadata;
         if m["adapter"]["submission_id"] != submission.id.as_str()
