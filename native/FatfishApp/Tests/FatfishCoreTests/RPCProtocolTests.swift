@@ -197,6 +197,12 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         let line = Self.healthy.replacingOccurrences(of: #""id":"note""#, with: #""id":"voice""#)
         #expect(try Self.status(line).sources.map(\.feeder) == [.git])
     }
+
+    @Test func globalGitHookStatusDecodesFromStatusLine() throws {
+        #expect(!(try Self.status(Self.healthy).globalGitHookInstalled))
+        let withHook = Self.healthy.dropLast() + #","global_git_hook":"installed"}"#
+        #expect(try Self.status(String(withHook)).globalGitHookInstalled)
+    }
 }
 
 /// The `recent --moments --json` line (src/engine/moments.rs).

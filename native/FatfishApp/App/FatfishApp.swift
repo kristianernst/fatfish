@@ -61,6 +61,10 @@ struct FatfishApp: App {
                     ) {
                         delegate.explainTask()
                     }
+                    Divider()
+                    Button("Refresh") {
+                        Task { await delegate.model.manualRefresh() }
+                    }.keyboardShortcut("r")
                 }
             }
     }
@@ -135,7 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [model] _ in
-            Task { @MainActor in await model.checkForUpdatesIfStale() }
+            Task { @MainActor in
+                await model.checkForUpdatesIfStale()
+                await model.syncEnabledFeeders(force: false)
+            }
         }
 
         // The fish silhouette from the bundle, drawn in the menu bar's own colour.

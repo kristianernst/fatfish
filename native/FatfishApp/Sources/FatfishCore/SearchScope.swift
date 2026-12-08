@@ -43,6 +43,21 @@ public enum Feeder: String, CaseIterable, Hashable, Sendable {
         case .git, .shell, .transcript, .codex, .cursor: .code
         }
     }
+
+    /// One-shot CLI command for file-backed feeders that sync from local history/transcripts,
+    /// or `nil` for event-driven sources (`git`, `note`, `window`).
+    public var feedCommand: String? {
+        switch self {
+        case .shell: "feed-shell"
+        case .transcript: "feed-transcripts"
+        case .codex: "feed-codex"
+        case .cursor: "feed-cursor"
+        case .git, .note, .window: nil
+        }
+    }
+
+    /// File-backed feeders eligible for consent-gated background sync while the app is open.
+    public static let syncableFeeders: [Feeder] = [.shell, .transcript, .codex, .cursor]
 }
 
 /// What an item is, as the timeline tells them apart.

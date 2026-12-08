@@ -560,14 +560,26 @@ struct SourceRow: View {
     let source: SourceStatus
 
     var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let hotkeyWarning = source.feeder == .window && !model.captureHotkeyRegistered
             ? "Shortcut \(model.captureShortcut.displayLabel) is already used by another app."
             : nil
         let help = source.feeder == .window
             ? "The text of the front window, when you press \(model.captureShortcut.displayLabel)"
             : source.feeder.summary
+        let showGitHookPrompt = source.feeder == .git && source.isOn && !model.isGlobalGitHookInstalled
         SettingRow(name: source.feeder.label, detail: hotkeyWarning, help: help) {
-            Text(state).font(.quiet).foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color).monospacedDigit()
+            if showGitHookPrompt {
+                Text("Hook off").font(.quiet).foregroundStyle(palette.ink3.color)
+                Button(model.isInstallingGitHook ? "Installing…" : "Install hook") {
+                    Task { await model.installGitGlobalHook() }
+                }
+                .buttonStyle(PillButtonStyle(compact: true))
+                .disabled(model.isInstallingGitHook)
+                .help("Install git's global post-commit hook so commits sync automatically")
+            } else {
+                Text(state).font(.quiet).foregroundStyle(palette.ink3.color).monospacedDigit()
+            }
             Toggle(source.feeder.label, isOn: Binding(get: { source.isOn }, set: { on in Task { await model.setSource(source.feeder, on: on) } }))
                 .toggleStyle(SwitchToggleStyle())
         }

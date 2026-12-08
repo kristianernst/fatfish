@@ -456,7 +456,7 @@ private struct EmptyTimeline: View {
     }
 
     private var retry: some View {
-        Button { Task { await model.refresh() } } label: { Label("Retry", systemImage: "arrow.clockwise") }
+        Button { Task { await model.manualRefresh() } } label: { Label("Retry", systemImage: "arrow.clockwise") }
             .buttonStyle(PillButtonStyle())
     }
 
@@ -513,7 +513,7 @@ private struct TimelineErrorBanner: View {
                 .foregroundStyle(palette.ink.color)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            Button("Retry") { Task { await model.refresh() } }
+            Button("Retry") { Task { await model.manualRefresh() } }
                 .buttonStyle(PillButtonStyle(compact: true))
         }
         .padding(.horizontal, 10)

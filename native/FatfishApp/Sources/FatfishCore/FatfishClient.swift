@@ -130,6 +130,61 @@ public actor FatfishClient {
         _ = try await run(["source", on ? "enable" : "disable", Feeder.window.cliName, "--images"], as: Done.self)
     }
 
+    /// Runs the one-shot CLI feeder (`feed-shell`, `feed-transcripts`, `feed-codex`, `feed-cursor`).
+    /// Callers must check consent (`status.source(feeder).isOn`) before calling.
+    public func syncFeeder(_ feeder: Feeder) async throws(FatfishError) -> FeedSyncResult {
+        guard let command = feeder.feedCommand else { throw .usage }
+        let stdout = try await backend.run([command, "--json"], stdin: nil)
+        return try RPCCodec.feedSyncResult(stdout: stdout)
+    }
+
+    /// Syncs ONLY the file-backed feeders whose consent state in `status` is ON (never `.off` or
+    /// `.paused`). Skips `.busy` or consent refusals cleanly and returns total newly stored items.
+    public func syncEnabledFeeders(
+        using status: JournalStatus,
+        feeders: [Feeder] = Feeder.syncableFeeders
+    ) async -> Int {
+        var totalStored = 0
+        for feeder in feeders {
+            guard !Task.isCancelled else { break }
+            guard feeder.feedCommand != nil, status.source(feeder).isOn else { continue }
+            do {
+                let result = try await syncFeeder(feeder)
+                totalStored += result.stored
+            } catch {
+                // Skip .busy, consent refusals, or transient errors without aborting remaining feeders.
+                continue
+            }
+        }
+        return totalStored
+    }
+
+    /// Reads whether fatfish's opt-in global git post-commit hook is installed (`feed-git hook status --global`).
+    public func gitGlobalHookStatus() async throws(FatfishError) -> GitHookState {
+        let stdout = try await backend.run(["feed-git", "hook", "status", "--global", "--json"], stdin: nil)
+        guard let state = try RPCCodec.gitHookState(stdout: stdout) else { throw .unreadable }
+        return state
+    }
+
+    /// Installs fatfish's global git post-commit hook on explicit user request (`feed-git hook install --global`).
+    /// Returns `.foreign` without overwriting when git's `core.hooksPath` is already set elsewhere.
+    public func installGitGlobalHook() async throws(FatfishError) -> GitHookState {
+        let stdout = try await backend.run(["feed-git", "hook", "install", "--global", "--json"], stdin: nil)
+        if let state = try RPCCodec.gitHookState(stdout: stdout) {
+            return state
+        }
+        let current = try await gitGlobalHookStatus()
+        if current == .foreign { return .foreign }
+        throw .refused(code: "git_hook_failed")
+    }
+
+    /// Removes fatfish's global git post-commit hook on explicit user request (`feed-git hook uninstall --global`).
+    public func uninstallGitGlobalHook() async throws(FatfishError) -> GitHookState {
+        let stdout = try await backend.run(["feed-git", "hook", "uninstall", "--global", "--json"], stdin: nil)
+        guard let state = try RPCCodec.gitHookState(stdout: stdout) else { throw .unreadable }
+        return state
+    }
+
     /// What `forget` would delete, deleting nothing.
     public func forgetPreview(_ selector: ForgetSelector) async throws(FatfishError) -> ForgetPreview {
         if case .item(let id) = selector, !Self.isValidID(id) { throw .usage }

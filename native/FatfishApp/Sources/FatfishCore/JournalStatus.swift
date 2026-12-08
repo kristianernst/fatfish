@@ -38,17 +38,47 @@ public struct JournalStatus: Hashable, Sendable {
     public let continuity: Continuity
     /// The sources the person has turned on, off or paused. One never configured is left out.
     public let sources: [SourceStatus]
+    /// True while `fatfish feed-git hook install --global` is active in git's global `core.hooksPath`.
+    public let globalGitHookInstalled: Bool
 
-    public init(captureEnabled: Bool, continuity: Continuity, sources: [SourceStatus]) {
+    public init(
+        captureEnabled: Bool,
+        continuity: Continuity,
+        sources: [SourceStatus],
+        globalGitHookInstalled: Bool = false
+    ) {
         self.captureEnabled = captureEnabled
         self.continuity = continuity
         self.sources = sources
+        self.globalGitHookInstalled = globalGitHookInstalled
     }
 
     /// Off for a source the person never configured.
     public func source(_ feeder: Feeder) -> SourceStatus {
         sources.first { $0.feeder == feeder } ?? SourceStatus(feeder: feeder, state: .off)
     }
+}
+
+/// Summary of one `fatfish feed-* --json` run.
+public struct FeedSyncResult: Hashable, Sendable {
+    public let stored: Int
+    public let duplicates: Int
+    public let rejected: Int
+    public let gaps: Int
+
+    public init(stored: Int = 0, duplicates: Int = 0, rejected: Int = 0, gaps: Int = 0) {
+        self.stored = stored
+        self.duplicates = duplicates
+        self.rejected = rejected
+        self.gaps = gaps
+    }
+}
+
+/// State of fatfish's opt-in global git post-commit hook (`fatfish feed-git hook status --global`).
+public enum GitHookState: String, Hashable, Sendable {
+    case installed
+    case absent
+    case foreign
 }
 
 /// `fatfish forget --dry-run`: what would go.

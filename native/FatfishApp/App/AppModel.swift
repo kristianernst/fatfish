@@ -146,6 +146,7 @@ final class AppModel {
         }
     }
     private(set) var isInitializing = false
+    private(set) var isInstallingGitHook = false
     private(set) var setupError: String?
     /// Bumped to ask the window to put the cursor in its search field.
     private(set) var searchRequests = 0
@@ -164,8 +165,12 @@ final class AppModel {
         }
     }
 
+    private static let feederSyncInterval: Duration = .seconds(120)
+    private static let manualFeederSyncCooldown: Duration = .seconds(10)
+
     @ObservationIgnored private var hotkeyRegistrar: ((ShortcutBinding, ShortcutBinding) -> (capture: Bool, onboard: Bool))?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
+    @ObservationIgnored private var feederSyncTask: Task<Void, Never>?
     @ObservationIgnored private var updatePollTask: Task<Void, Never>?
     @ObservationIgnored private var updateActionTask: Task<Void, Never>?
     @ObservationIgnored private var inspectTask: Task<Void, Never>?
@@ -177,6 +182,9 @@ final class AppModel {
     @ObservationIgnored private var isCapturing = false
     @ObservationIgnored private var isOpeningOnboard = false
     @ObservationIgnored private var isCheckingForUpdates = false
+    @ObservationIgnored private var isSyncingFeeders = false
+    @ObservationIgnored private var pendingSyncFeeders: [Feeder] = []
+    @ObservationIgnored private var lastFeederSyncAt: ContinuousClock.Instant?
 
     init(options: LaunchOptions, updater: ReleaseUpdater = ReleaseUpdater()) {
         isSynthetic = options.synthetic
@@ -378,9 +386,15 @@ final class AppModel {
         (try? status?.get())?.source(feeder) ?? SourceStatus(feeder: feeder, state: .off)
     }
 
+    var isGlobalGitHookInstalled: Bool {
+        (try? status?.get())?.globalGitHookInstalled ?? false
+    }
+
     /// Bounded synchronous cleanup on app exit.
     func shutdown() {
         statusTask?.cancel()
+        feederSyncTask?.cancel()
+        feederSyncTask = nil
         updatePollTask?.cancel()
         updateActionTask?.cancel()
         inspectTask?.cancel()
@@ -455,18 +469,77 @@ final class AppModel {
         }
     }
 
+    /// Explicit user refresh (`⌘R` or Retry): refreshes status/timeline and runs a throttled,
+    /// consent-gated sync of enabled file-backed feeders.
+    func manualRefresh() async {
+        await refresh()
+        guard !Task.isCancelled else { return }
+        await syncEnabledFeeders(force: false)
+    }
+
+    /// Coalesced, non-overlapping background sync of enabled file-backed feeders (`shell`,
+    /// `transcript`, `codex`, `cursor`). Strictly checks consent (`status.source(feeder).isOn`)
+    /// before running any feeder; never runs disabled or paused sources.
+    func syncEnabledFeeders(feeders: [Feeder] = Feeder.syncableFeeders, force: Bool = false) async {
+        guard !isSynthetic, !isNotInitialized else { return }
+        guard case .success = status else { return }
+        if !force, let last = lastFeederSyncAt, ContinuousClock.now - last < Self.manualFeederSyncCooldown {
+            return
+        }
+        if isSyncingFeeders {
+            if force {
+                for feeder in feeders where !pendingSyncFeeders.contains(feeder) {
+                    pendingSyncFeeders.append(feeder)
+                }
+            }
+            return
+        }
+        isSyncingFeeders = true
+        defer { isSyncingFeeders = false }
+
+        var batch = feeders
+        var totalStored = 0
+        while !batch.isEmpty, !Task.isCancelled {
+            guard case .success(let health) = status else { break }
+            lastFeederSyncAt = .now
+            totalStored += await client.syncEnabledFeeders(using: health, feeders: batch)
+            guard !pendingSyncFeeders.isEmpty else { break }
+            batch = pendingSyncFeeders
+            pendingSyncFeeders.removeAll()
+        }
+        guard totalStored > 0, !Task.isCancelled else { return }
+        await refreshStatus()
+        guard !Task.isCancelled else { return }
+        if isWindowOpen {
+            await refreshTimeline()
+        }
+    }
+
     func windowOpened() {
         isWindowOpen = true
     }
 
-    /// Keeps status fresh for the fish while the app runs, window or no window. The timeline is
-    /// read only while the window shows it.
+    /// Keeps status fresh for the fish while the app runs, window or no window, and periodically
+    /// syncs enabled file-backed feeders in the background. The timeline is read only while open.
     func start() {
         statusTask?.cancel()
         statusTask = Task {
             while !Task.isCancelled {
                 await refreshStatus()
                 try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        feederSyncTask?.cancel()
+        if !isSynthetic {
+            feederSyncTask = Task { [weak self] in
+                while let self, !Task.isCancelled {
+                    if self.status != nil { break }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                while let self, !Task.isCancelled {
+                    await self.syncEnabledFeeders(force: true)
+                    try? await Task.sleep(for: Self.feederSyncInterval)
+                }
             }
         }
         if !isSynthetic && automaticUpdateChecksEnabled {
@@ -661,6 +734,27 @@ final class AppModel {
     /// Consent is the person's: this runs only from their own toggle.
     func setSource(_ feeder: Feeder, on: Bool) async {
         await change { try await client.setSource(feeder, on ? .enable : .disable) }
+        if on, feeder.feedCommand != nil, !isSynthetic {
+            await syncEnabledFeeders(feeders: [feeder], force: true)
+        }
+    }
+
+    /// Opt-in global git post-commit hook installation, invoked ONLY on explicit user click.
+    func installGitGlobalHook() async {
+        guard !isSynthetic, !isInstallingGitHook else { return }
+        isInstallingGitHook = true
+        defer { isInstallingGitHook = false }
+        do {
+            let state = try await client.installGitGlobalHook()
+            if state == .foreign {
+                notice = "Git's global core.hooksPath is already set elsewhere. Left it in place."
+            } else {
+                notice = nil
+            }
+        } catch {
+            notice = error.sentence
+        }
+        await refresh()
     }
 
     func setWindowImages(_ on: Bool) async {

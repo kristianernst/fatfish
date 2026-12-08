@@ -119,6 +119,71 @@ public enum RPCCodec {
         return result
     }
 
+    /// Parses zero or more JSONL report lines from `fatfish feed-* --json`.
+    /// Empty stdout (no items found or no history/transcript directory yet) yields zero counts.
+    /// A protocol refusal (`{"v":1,"ok":false,"code":"…"}`) throws the typed `FatfishError`.
+    public static func feedSyncResult(stdout: Data) throws(FatfishError) -> FeedSyncResult {
+        let lines = stdout.split(separator: 0x0A).filter { line in
+            !line.allSatisfy { $0 == 0x20 || $0 == 0x0D || $0 == 0x09 }
+        }
+        guard !lines.isEmpty else { return FeedSyncResult() }
+        let dec = decoder()
+        var stored = 0
+        var duplicates = 0
+        var rejected = 0
+        var gaps = 0
+        for line in lines {
+            if let refusal = try? dec.decode(Refusal.self, from: line), !refusal.ok {
+                throw FatfishError(code: refusal.code, retryable: refusal.retryable ?? false)
+            }
+            guard let report = try? dec.decode(FeedReportLine.self, from: line) else {
+                throw .unreadable
+            }
+            switch report.status {
+            case "ok":
+                stored += 1
+            case "dup":
+                duplicates += 1
+            case "gap":
+                gaps += 1
+            case "rejected":
+                if report.code == "source_disabled", stored == 0, duplicates == 0 {
+                    throw .sourceOff
+                }
+                if report.code == "source_paused", stored == 0, duplicates == 0 {
+                    throw .sourcePaused
+                }
+                rejected += 1
+            default:
+                throw .unreadable
+            }
+        }
+        return FeedSyncResult(stored: stored, duplicates: duplicates, rejected: rejected, gaps: gaps)
+    }
+
+    /// Parses plain-text or JSON refusal output from `fatfish feed-git hook status|install|uninstall --global`.
+    /// Returns `nil` when stdout is empty (e.g. `install` left a foreign `core.hooksPath` in place).
+    public static func gitHookState(stdout: Data) throws(FatfishError) -> GitHookState? {
+        guard let first = stdout.split(separator: 0x0A).first(where: { !$0.allSatisfy { $0 == 0x20 || $0 == 0x0D || $0 == 0x09 } }) else {
+            return nil
+        }
+        if let refusal = try? decoder().decode(Refusal.self, from: first), !refusal.ok {
+            throw FatfishError(code: refusal.code, retryable: refusal.retryable ?? false)
+        }
+        let word = String(decoding: first, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        switch word {
+        case "installed": return .installed
+        case "absent", "removed": return .absent
+        case "foreign": return .foreign
+        default: throw .unreadable
+        }
+    }
+
+    private struct FeedReportLine: Decodable {
+        let status: String
+        let code: String?
+    }
+
     private struct Reply<R: Decodable>: Decodable {
         let ok: Bool
         let result: R?
@@ -269,6 +334,7 @@ struct StatusReply: Decodable {
     let continuity: String?
     let gap: Gap?
     let sources: [Source]
+    let globalGitHook: String?
 
     /// A source or a state this app doesn't know, from a newer fatfish, is left out.
     var status: JournalStatus {
@@ -283,7 +349,11 @@ struct StatusReply: Decodable {
                 feeder: feeder, state: state, lastActiveAt: source.lastEventAt.flatMap(Timestamp.date),
                 imagesEnabled: source.imagesEnabled ?? false)
         }
-        return JournalStatus(captureEnabled: captureEnabled, continuity: continuity, sources: sources)
+        return JournalStatus(
+            captureEnabled: captureEnabled,
+            continuity: continuity,
+            sources: sources,
+            globalGitHookInstalled: globalGitHook == "installed")
     }
 }
 
