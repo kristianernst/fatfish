@@ -1,16 +1,17 @@
 //! `fatfish embed`: runtime/model installation, keyless embed worker, and background backfill.
 
 use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Engine, Error};
 use fatfish::journal::RUNTIME_TELEMETRY_OFF;
+use serde_json::json;
 
-use super::{Cli, Fail, say};
+use super::{Cli, Fail, Ordered, emit, error_json, say};
 
 /// The background `embed --backfill`. It sets ORT_DISABLE_TELEMETRY itself
 /// too, so the child that loads ONNX Runtime has it from its first
@@ -25,34 +26,56 @@ fn backfill_command(exe: &Path, home: Option<&Path>) -> Command {
     child
 }
 
-fn spawn_detached(mut cmd: Command) {
-    if let Ok(mut child) = cmd
-        .stdin(Stdio::null())
+fn spawn_null_group(mut cmd: Command) -> Option<Child> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-    {
-        let _ = std::thread::Builder::new()
-            .name("ff-reap-embed".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
+        .ok()
 }
 
 impl Cli {
+    fn embed_fail(&self, code: &str, message: &str) -> Result<u8, Fail> {
+        eprintln!("{message}");
+        if self.json {
+            say(&error_json(code, false, None))?;
+        }
+        Ok(2)
+    }
+
+    fn embed_ready_exe(&self) -> Option<(PathBuf, PathBuf)> {
+        let paths = self.paths.as_ref()?;
+        let model = fatfish::journal::model_dir(&paths.key);
+        let runtime =
+            fatfish::journal::runtime_dir(&paths.key).join(fatfish::journal::runtime_file());
+        let has_runtime = runtime.is_file()
+            || std::env::var_os("FATFISH_ORT_LIB").is_some_and(|p| Path::new(&p).is_file());
+        if !fatfish::journal::model_installed(&model) || !has_runtime {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        Some((exe, model))
+    }
+
     pub(super) fn embed(&self, wait: Duration) -> Result<u8, Fail> {
         let paths = self.paths.as_ref().expect("resolved");
         let dest = fatfish::journal::model_dir(&paths.key);
         if let Some(source) = self.args.one("--install-runtime") {
             let runtime = fatfish::journal::runtime_dir(&paths.key);
             match fatfish::journal::install_runtime(&runtime, Path::new(source)) {
-                Ok(()) => say("Runtime installed.\n")?,
-                Err(message) => {
-                    eprintln!("{message}");
-                    return Ok(2);
+                Ok(()) => {
+                    if self.args.json {
+                        emit(Ordered(&[
+                            ("v", json!(1)),
+                            ("ok", json!(true)),
+                            ("runtime_installed", json!(true)),
+                        ]))?;
+                    } else {
+                        say("Runtime installed.")?;
+                    }
                 }
+                Err(message) => return self.embed_fail("runtime_install_failed", &message),
             }
             if self.args.one("--install-model").is_none() {
                 return Ok(0);
@@ -61,13 +84,18 @@ impl Cli {
         if let Some(source) = self.args.one("--install-model") {
             return match fatfish::journal::install_model(&dest, Path::new(source)) {
                 Ok(()) => {
-                    say("Model installed.\n")?;
+                    if self.args.json {
+                        emit(Ordered(&[
+                            ("v", json!(1)),
+                            ("ok", json!(true)),
+                            ("model_installed", json!(true)),
+                        ]))?;
+                    } else {
+                        say("Model installed.")?;
+                    }
                     Ok(0)
                 }
-                Err(message) => {
-                    eprintln!("{message}");
-                    Ok(2)
-                }
+                Err(message) => self.embed_fail("model_install_failed", &message),
             };
         }
         if self.args.has("--idle-secs") && !self.args.has("--worker") {
@@ -90,12 +118,13 @@ impl Cli {
                 )?
                 .unwrap_or(fatfish::journal::DEFAULT_IDLE_SECS);
             if !fatfish::journal::model_installed(&dest) {
-                eprintln!("embedding model is not installed");
-                return Ok(2);
+                return self.embed_fail("embed_model_missing", "embedding model is not installed");
             }
             if !fatfish::journal::embedding_runtime(&dest) {
-                eprintln!("embedding runtime is not installed");
-                return Ok(2);
+                return self.embed_fail(
+                    "embed_runtime_missing",
+                    "embedding runtime is not installed",
+                );
             }
             // Keyless privilege separation: never open agents.key or journal.db.
             let base_dir = paths
@@ -106,50 +135,73 @@ impl Cli {
                 if message == "embed_worker_already_running" {
                     return Ok(0);
                 }
-                eprintln!("{message}");
-                return Ok(2);
+                return self.embed_fail("embed_worker_failed", &message);
             }
             return Ok(0);
         }
         if !fatfish::journal::model_installed(&dest) {
             eprintln!("embedding model is not installed; using bm25 only");
+            if self.args.json {
+                emit(Ordered(&[
+                    ("v", json!(1)),
+                    ("ok", json!(true)),
+                    ("embedded", json!(0)),
+                    ("reason", json!("model_not_installed")),
+                ]))?;
+            }
             return Ok(0);
         }
         if !fatfish::journal::embedding_runtime(&dest) {
             eprintln!("embedding runtime is not installed; using bm25 only");
+            if self.args.json {
+                emit(Ordered(&[
+                    ("v", json!(1)),
+                    ("ok", json!(true)),
+                    ("embedded", json!(0)),
+                    ("reason", json!("runtime_not_installed")),
+                ]))?;
+            }
             return Ok(0);
         }
         let clock = Rc::new(MonotonicClock::default());
         let stored = Engine::backfill(paths, clock, wait)?;
-        say(&format!("Embedded {stored} items.\n"))?;
+        if self.args.json {
+            emit(Ordered(&[
+                ("v", json!(1)),
+                ("ok", json!(true)),
+                ("embedded", json!(stored)),
+            ]))?;
+        } else {
+            say(&format!("Embedded {stored} items."))?;
+        }
         Ok(0)
     }
 
-    /// With a model and runtime installed, ensures the detached keyless
-    /// `embed --worker` is running and starts a detached `embed --backfill`
-    /// to encode what was just stored without blocking the command.
+    /// Spawns the detached keyless `embed --worker` when model+runtime are present and no
+    /// worker is currently serving. Returns the child so long-lived callers (`rpc`) can reap it.
+    pub(super) fn spawn_worker_if_needed(&self) -> Option<Child> {
+        let (exe, model) = self.embed_ready_exe()?;
+        if fatfish::journal::embed_worker_ready(&model) {
+            return None;
+        }
+        spawn_null_group(fatfish::journal::embed_worker_command(
+            &exe,
+            self.args.home.as_deref(),
+        ))
+    }
+
+    /// Spawns one detached `embed --backfill` pass when model+runtime are present.
+    /// Returns the child so long-lived callers (`rpc`) can coalesce and reap it.
+    pub(super) fn spawn_backfill(&self) -> Option<Child> {
+        let (exe, _) = self.embed_ready_exe()?;
+        spawn_null_group(backfill_command(&exe, self.args.home.as_deref()))
+    }
+
+    /// For short-lived one-shot CLI write commands: ensures the keyless worker is running
+    /// and starts one detached `embed --backfill` pass before the CLI exits.
     pub(super) fn embed_later(&self) {
-        let Some(paths) = &self.paths else {
-            return;
-        };
-        let model = fatfish::journal::model_dir(&paths.key);
-        let runtime =
-            fatfish::journal::runtime_dir(&paths.key).join(fatfish::journal::runtime_file());
-        let has_runtime = runtime.is_file()
-            || std::env::var_os("FATFISH_ORT_LIB").is_some_and(|p| Path::new(&p).is_file());
-        if !fatfish::journal::model_installed(&model) || !has_runtime {
-            return;
-        }
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        if !fatfish::journal::embed_worker_ready(&model) {
-            spawn_detached(fatfish::journal::embed_worker_command(
-                &exe,
-                self.args.home.as_deref(),
-            ));
-        }
-        spawn_detached(backfill_command(&exe, self.args.home.as_deref()));
+        let _ = self.spawn_worker_if_needed();
+        let _ = self.spawn_backfill();
     }
 }
 
@@ -194,5 +246,17 @@ mod tests {
             assert_eq!(&args[..2], ["embed", "--worker"]);
             assert_eq!(args.len(), if home.is_some() { 4 } else { 2 });
         }
+    }
+
+    #[test]
+    fn embed_messages_have_no_trailing_newline_before_say() {
+        let src = include_str!("embed.rs");
+        // Split needle so this test literal does not match itself.
+        let needle = concat!("say(", "\"", "Runtime installed.", "\\", "n");
+        assert!(!src.contains(needle));
+        let needle2 = concat!("say(", "\"", "Model installed.", "\\", "n");
+        assert!(!src.contains(needle2));
+        let needle3 = concat!("Embedded {stored} items.", "\\", "n");
+        assert!(!src.contains(needle3));
     }
 }
