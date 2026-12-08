@@ -6,10 +6,10 @@ use std::time::{Duration, SystemTime};
 
 use fatfish::engine::looks_secret;
 use fatfish::ids::Feeder;
-use serde_json::{Value, json};
+use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-use super::{DAYS, FeedGate, MAX_TEXT, clean, cut, home, rfc3339};
+use super::{DAYS, MAX_TEXT, SkipCounts, clean, cut, home, ingest_line, rfc3339};
 use crate::{Cli, Fail};
 
 /// Known Codex rollout outer `type` values. Anything else is an unknown shape.
@@ -43,54 +43,6 @@ const CODEX_INJECTED: &[&str] = &[
 ];
 
 const CODEX_USER_BEGIN: &str = "## My request for Codex:";
-
-#[derive(Default, Debug, PartialEq)]
-struct CodexSkip {
-    unknown_outer: usize,
-    unknown_payload: usize,
-    unknown_role: usize,
-    unknown_shape: usize,
-    bad_timestamp: usize,
-}
-
-impl CodexSkip {
-    fn total(&self) -> usize {
-        self.unknown_outer
-            + self.unknown_payload
-            + self.unknown_role
-            + self.unknown_shape
-            + self.bad_timestamp
-    }
-
-    fn report(&self) {
-        let n = self.total();
-        if n == 0 {
-            return;
-        }
-        let s = if n == 1 { "" } else { "s" };
-        let label = if self.bad_timestamp == n {
-            "bad timestamp"
-        } else {
-            "unknown shape"
-        };
-        eprintln!("skipped {n} line{s} ({label})");
-        let parts = [
-            ("unknown outer type", self.unknown_outer),
-            ("unknown payload type", self.unknown_payload),
-            ("unknown role", self.unknown_role),
-            ("unknown shape", self.unknown_shape),
-            ("bad timestamp", self.bad_timestamp),
-        ];
-        let detail: Vec<String> = parts
-            .into_iter()
-            .filter(|(_, c)| *c > 0)
-            .map(|(name, c)| format!("{c} {name}"))
-            .collect();
-        if detail.len() > 1 {
-            eprintln!("  ({})", detail.join(", "));
-        }
-    }
-}
 
 fn injected_context(text: &str) -> bool {
     let text = text.trim_start();
@@ -190,9 +142,9 @@ fn codex_lines(
     thread_id: &str,
     locator: &str,
     now: OffsetDateTime,
-) -> (Vec<String>, usize, CodexSkip) {
+) -> (Vec<String>, usize, SkipCounts) {
     let since = now - time::Duration::days(DAYS);
-    let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CodexSkip::default());
+    let (mut lines, mut secret, mut skip) = (Vec::new(), 0, SkipCounts::default());
     let mut prompt_n: u64 = 0;
     for raw in bytes.split(|b| *b == b'\n') {
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
@@ -250,12 +202,15 @@ fn codex_lines(
             secret += 1;
             continue;
         }
-        let reference = cut(&format!("{thread_id}:{prompt_n}"), 200).to_owned();
-        lines.push(
-            json!({"v": 1, "feeder": "codex", "text": text, "ref": reference,
-                "locator": locator, "captured": rfc3339(at.to_offset(UtcOffset::UTC))})
-            .to_string(),
-        );
+        let raw_ref = format!("{thread_id}:{prompt_n}");
+        let captured = rfc3339(at.to_offset(UtcOffset::UTC));
+        lines.push(ingest_line(
+            "codex",
+            &text,
+            cut(&raw_ref, 200),
+            locator,
+            Some(&captured),
+        ));
     }
     (lines, secret, skip)
 }
@@ -349,58 +304,44 @@ fn codex_files(root: &Path) -> Vec<PathBuf> {
 
 impl Cli {
     pub(crate) fn feed_codex(&self, wait: Duration) -> Result<u8, Fail> {
-        match self.args.words.as_slice() {
-            [] | [_] => {}
-            _ => {
-                return Err(Fail::Usage(
-                    "feed-codex takes at most one folder. See fatfish feed-codex --help".into(),
-                ));
-            }
-        };
-        if let FeedGate::Done(code) = self.open_admitted_feed(Feeder::Codex, wait)? {
-            return Ok(code);
-        }
-        let root = match self.args.words.as_slice() {
-            [] => codex_sessions_dir(),
-            [dir] => {
-                let path = PathBuf::from(dir);
-                // Accept CODEX_HOME or its sessions/ folder.
-                if path.join("sessions").is_dir() {
-                    Some(path.join("sessions"))
-                } else {
-                    Some(path)
+        self.feed_dir(
+            Feeder::Codex,
+            "feed-codex",
+            "No Codex sessions found. Pass the folder, for example ~/.codex/sessions",
+            wait,
+            |arg| match arg {
+                None => codex_sessions_dir(),
+                Some(dir) => {
+                    let path = PathBuf::from(dir);
+                    // Accept CODEX_HOME or its sessions/ folder.
+                    Some(if path.join("sessions").is_dir() {
+                        path.join("sessions")
+                    } else {
+                        path
+                    })
                 }
-            }
-            _ => unreachable!(),
-        };
-        let Some(root) = root.filter(|root| root.is_dir()) else {
-            eprintln!("No Codex sessions found. Pass the folder, for example ~/.codex/sessions");
-            return Ok(1);
-        };
-        let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CodexSkip::default());
-        let now = OffsetDateTime::now_utc();
-        for file in codex_files(&root) {
-            let Ok(bytes) = fs::read(&file) else {
-                continue;
-            };
-            let Some((thread_id, is_sub, locator)) = codex_meta(&bytes) else {
-                skip.unknown_shape += 1;
-                continue;
-            };
-            if is_sub {
-                continue;
-            }
-            let (more, skipped, more_skip) = codex_lines(&bytes, &thread_id, &locator, now);
-            lines.extend(more);
-            secret += skipped;
-            skip.unknown_outer += more_skip.unknown_outer;
-            skip.unknown_payload += more_skip.unknown_payload;
-            skip.unknown_role += more_skip.unknown_role;
-            skip.unknown_shape += more_skip.unknown_shape;
-            skip.bad_timestamp += more_skip.bad_timestamp;
-        }
-        skip.report();
-        self.feed(&lines, secret, "prompt", wait)
+            },
+            |root, now| {
+                let (mut lines, mut secret, mut skip) = (Vec::new(), 0, SkipCounts::default());
+                for file in codex_files(root) {
+                    let Ok(bytes) = fs::read(&file) else {
+                        continue;
+                    };
+                    let Some((thread_id, is_sub, locator)) = codex_meta(&bytes) else {
+                        skip.unknown_shape += 1;
+                        continue;
+                    };
+                    if is_sub {
+                        continue;
+                    }
+                    let (more, skipped, more_skip) = codex_lines(&bytes, &thread_id, &locator, now);
+                    lines.extend(more);
+                    secret += skipped;
+                    skip.add(more_skip);
+                }
+                (lines, secret, skip)
+            },
+        )
     }
 }
 

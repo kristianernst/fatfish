@@ -5,11 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fatfish::engine::looks_secret;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
-use super::{DAYS, MAX_TEXT, clean, home, rfc3339};
+use super::{DAYS, MAX_TEXT, clean, home, ingest_line, rfc3339};
 use crate::{Cli, Fail};
 
 /// A history without times keeps only its newest commands.
@@ -161,12 +160,13 @@ fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<String>
         }
         let stamp = at.map(rfc3339);
         let reference = short_hash(&[stamp.as_deref().unwrap_or(""), &text]);
-        let mut line = json!({"v": 1, "feeder": "shell", "text": text, "ref": reference,
-            "locator": locator});
-        if let Some(stamp) = stamp {
-            line["captured"] = json!(stamp);
-        }
-        lines.push(line.to_string());
+        lines.push(ingest_line(
+            "shell",
+            &text,
+            &reference,
+            locator,
+            stamp.as_deref(),
+        ));
     }
     (lines, secret)
 }

@@ -9,13 +9,14 @@ mod codex;
 mod cursor;
 mod shell;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Engine, Status};
 use fatfish::ids::Feeder;
+use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{Cli, Fail};
@@ -51,6 +52,99 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+fn ingest_line(
+    feeder: &str,
+    text: &str,
+    reference: &str,
+    locator: &str,
+    captured: Option<&str>,
+) -> String {
+    #[derive(Serialize)]
+    struct IngestLine<'a> {
+        v: u8,
+        feeder: &'a str,
+        text: &'a str,
+        #[serde(rename = "ref")]
+        reference: &'a str,
+        locator: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        captured: Option<&'a str>,
+    }
+    serde_json::to_string(&IngestLine {
+        v: 1,
+        feeder,
+        text,
+        reference,
+        locator,
+        captured,
+    })
+    .unwrap_or_default()
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct SkipCounts {
+    unknown_outer: usize,
+    unknown_payload: usize,
+    unknown_role: usize,
+    unknown_shape: usize,
+    bad_timestamp: usize,
+    /// Birth older than the 30-day window: whole session (no parsed times), or
+    /// the leading untagged run before the first harness tag.
+    old_session: usize,
+}
+
+impl SkipCounts {
+    fn total(&self) -> usize {
+        self.unknown_outer
+            + self.unknown_payload
+            + self.unknown_role
+            + self.unknown_shape
+            + self.bad_timestamp
+            + self.old_session
+    }
+
+    fn add(&mut self, other: Self) {
+        self.unknown_outer += other.unknown_outer;
+        self.unknown_payload += other.unknown_payload;
+        self.unknown_role += other.unknown_role;
+        self.unknown_shape += other.unknown_shape;
+        self.bad_timestamp += other.bad_timestamp;
+        self.old_session += other.old_session;
+    }
+
+    fn report(&self) {
+        let n = self.total();
+        if n == 0 {
+            return;
+        }
+        let s = if n == 1 { "" } else { "s" };
+        let label = if self.old_session == n {
+            "old session"
+        } else if self.bad_timestamp == n {
+            "bad timestamp"
+        } else {
+            "unknown shape"
+        };
+        eprintln!("skipped {n} line{s} ({label})");
+        let parts = [
+            ("unknown outer type", self.unknown_outer),
+            ("unknown payload type", self.unknown_payload),
+            ("unknown role", self.unknown_role),
+            ("unknown shape", self.unknown_shape),
+            ("bad timestamp", self.bad_timestamp),
+            ("old session", self.old_session),
+        ];
+        let detail: Vec<String> = parts
+            .into_iter()
+            .filter(|(_, c)| *c > 0)
+            .map(|(name, c)| format!("{c} {name}"))
+            .collect();
+        if detail.len() > 1 {
+            eprintln!("  ({})", detail.join(", "));
+        }
+    }
+}
+
 enum FeedGate {
     Ready,
     Done(u8),
@@ -73,6 +167,39 @@ impl Cli {
             ));
         }
         Ok(FeedGate::Ready)
+    }
+
+    /// Common driver for directory-based transcript feeders: argument-count check,
+    /// consent gate (lock released before disk walk), root resolution, collection,
+    /// skip summary and chunked ingest.
+    fn feed_dir(
+        &self,
+        feeder: Feeder,
+        command: &str,
+        not_found: &str,
+        wait: Duration,
+        resolve_root: impl FnOnce(Option<&str>) -> Option<PathBuf>,
+        collect: impl FnOnce(&Path, OffsetDateTime) -> (Vec<String>, usize, SkipCounts),
+    ) -> Result<u8, Fail> {
+        let arg = match self.args.words.as_slice() {
+            [] => None,
+            [dir] => Some(dir.as_str()),
+            _ => {
+                return Err(Fail::Usage(format!(
+                    "{command} takes at most one folder. See fatfish {command} --help"
+                )));
+            }
+        };
+        if let FeedGate::Done(code) = self.open_admitted_feed(feeder, wait)? {
+            return Ok(code);
+        }
+        let Some(root) = resolve_root(arg).filter(|root| root.is_dir()) else {
+            eprintln!("{not_found}");
+            return Ok(1);
+        };
+        let (lines, secret, skip) = collect(&root, OffsetDateTime::now_utc());
+        skip.report();
+        self.feed(&lines, secret, "prompt", wait)
     }
 
     /// Chunks of 100 through one engine. Exit 1 when a line was rejected; an
