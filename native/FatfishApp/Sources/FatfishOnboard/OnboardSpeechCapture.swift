@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import FatfishCore
+import os
 import Speech
 
 /// The microphone, turned into words on this Mac. Two passes: the fast guess while the person is
@@ -290,13 +291,17 @@ private final class Feed: @unchecked Sendable {
         case .analyzer(let continuation, let converter, let format):
             let capacity = AVAudioFrameCount((Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate).rounded(.up)) + 1
             guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
-            var given = false
+            let given = OSAllocatedUnfairLock(initialState: false)
             var error: NSError?
             converter.convert(to: converted, error: &error) { _, status in
                 // One buffer in per call: the converter keeps its own tail between calls.
-                status.pointee = given ? .noDataNow : .haveData
-                defer { given = true }
-                return given ? nil : buffer
+                let alreadyGiven = given.withLock { state -> Bool in
+                    let previous = state
+                    state = true
+                    return previous
+                }
+                status.pointee = alreadyGiven ? .noDataNow : .haveData
+                return alreadyGiven ? nil : buffer
             }
             if error == nil, converted.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: converted)) }
         }

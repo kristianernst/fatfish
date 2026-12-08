@@ -1663,3 +1663,212 @@ fn deictic_single_word_demotion_and_budget_cap_end_to_end() {
     assert_eq!(plan.selected_seqs.len(), 16);
     assert_ne!(plan.winning_pass, "mandatory_only");
 }
+
+#[test]
+fn sweep_respects_creation_grace_and_never_shreds_on_transient_or_key_errors() {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let home = ScratchHome::new("sweep-safe");
+    let key = random_key().unwrap();
+    let wrong_key = random_key().unwrap();
+    let root = onboard_root(&home.paths).unwrap();
+    let t0 = 1_700_000_000_000i64;
+
+    // 1. Fresh valid session created via staged atomic create.
+    let valid_uuid = random_uuid().unwrap();
+    let store = HotStore::create(
+        &root,
+        &key,
+        &HotMeta {
+            session_uuid: valid_uuid.clone(),
+            slug: "held-valid".to_owned(),
+            mode: "walkthrough".to_owned(),
+            status: "committed".to_owned(),
+            created_at_ms: t0,
+            hold_until_ms: Some(t0 + HOLD_24H_MS),
+            repo_root: "/tmp/r".to_owned(),
+            initial_guess_json: "{}".to_owned(),
+            draft_brief_md: String::new(),
+            stopped_at_ms: None,
+        },
+    )
+    .unwrap();
+    drop(store);
+
+    // 2. Simulate an in-flight/fresh incomplete UUID directory without salt.bin (< 60s grace).
+    let fresh_incomplete = random_uuid().unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .create(root.join(&fresh_incomplete))
+        .unwrap();
+
+    // Sweep MUST NOT shred the brand-new incomplete dir inside the 60s grace window.
+    assert_eq!(sweep_expired_sessions(&root, &key, t0 + 1_000).unwrap(), 0);
+    assert!(
+        root.join(&fresh_incomplete).exists(),
+        "brand-new incomplete dir within grace window must not be shredded"
+    );
+
+    // Sweep with wrong key (SQLITE_NOTADB) MUST NOT shred a valid session even if dir mtime is old.
+    assert_eq!(
+        sweep_expired_sessions(&root, &wrong_key, t0 + ORPHAN_TTL_MS * 2).unwrap(),
+        0
+    );
+    assert!(
+        root.join(&valid_uuid).exists(),
+        "transient or wrong-key open failure must never shred a valid session"
+    );
+}
+
+#[test]
+fn session_stop_recovers_corrupt_state_status_is_readonly_and_cap_is_monotonic() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = ScratchHome::new("sess-recover");
+    let root = onboard_root(&home.paths).unwrap();
+
+    // 1. Start session, then mark directory read-only and verify expired status_session succeeds.
+    let _s = start_session(&root, 600, vec![], Some(10_000)).unwrap();
+    let state_file = root.join("session-state.json");
+    fs::set_permissions(&state_file, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    let expired_view = status_session(&root, Some(10_000 + 601 * 1000)).unwrap();
+    assert!(!expired_view.active);
+    assert!(expired_view.expired);
+    assert_eq!(expired_view.remaining_secs, 0);
+    // Restore perms for cleanup and next assertions.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&state_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 2. Wall-clock rollback never inflates remaining_secs past duration_secs, and monotonic
+    // expiry ends the session even if wall clock jumped backward.
+    let mut state = start_session(&root, 600, vec![], Some(700_000)).unwrap();
+    state.started_mono_ms = Some(100_000);
+    assert_eq!(
+        super::session::session_remaining_ms(&state, 1_000, Some(100_000)),
+        600_000,
+        "backward wall clock jump must clamp remaining time to duration_secs"
+    );
+    assert_eq!(
+        super::session::session_remaining_ms(&state, 1_000, Some(100_000 + 600_000)),
+        0,
+        "monotonic expiry must end session even when wall clock moved backward"
+    );
+
+    // 3. Corrupt session-state.json is cleanly removed by stop_session so start_session recovers.
+    fs::write(&state_file, b"{corrupt json").unwrap();
+    assert_eq!(
+        super::session::load_state(&root).unwrap_err(),
+        "session_state_corrupt"
+    );
+    assert!(stop_session(&root, Some(710_000)).unwrap().is_none());
+    assert!(!state_file.exists());
+    let recovered = start_session(&root, 300, vec![], Some(720_000)).unwrap();
+    assert!(recovered.active);
+}
+
+#[test]
+fn recorder_and_compactor_enforce_window_exclusions_and_detector_purge() {
+    let home = ScratchHome::new("excl-purge");
+    let clock = Rc::new(ManualClock::new(1_791_446_400_000_000_000));
+    Engine::init(&home.paths, clock.clone(), Duration::ZERO).unwrap();
+    let mut engine = Engine::open(&home.paths, clock, Duration::ZERO).unwrap();
+    engine.set_source(Feeder::Note, Ask::Enable).unwrap();
+    let key = crate::engine::read_key_bytes(&home.paths).unwrap();
+    let root = onboard_root(&home.paths).unwrap();
+
+    // VisualDetector::purge_range clears tainted signature so next identical frame is treated fresh.
+    let (rgba1, png1) = make_small_png(64, 48, 33);
+    let sig1 = compute_signature(&rgba1, 64, 48);
+    let mut det = VisualDetector::new(true);
+    assert!(
+        det.evaluate(1_000, sig1.clone(), 64, 48, 0.0, false)
+            .should_keep()
+    );
+    assert!(
+        !det.evaluate(1_500, sig1.clone(), 64, 48, 0.0, false)
+            .should_keep()
+    );
+    det.purge_range(500, 2_000);
+    assert!(
+        det.evaluate(3_000, sig1.clone(), 64, 48, 0.0, false)
+            .should_keep(),
+        "after purge_range, VisualDetector must hold no tainted last_kept reference"
+    );
+
+    // PipeRecorder drops excluded password manager frames & events via check_window_exclusion_with_app.
+    let uuid = random_uuid().unwrap();
+    let store = HotStore::create(
+        &root,
+        &key,
+        &HotMeta {
+            session_uuid: uuid.clone(),
+            slug: "excl-rec".to_owned(),
+            mode: "walkthrough".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_000,
+            hold_until_ms: None,
+            repo_root: "/tmp/r".to_owned(),
+            initial_guess_json: "{}".to_owned(),
+            draft_brief_md: String::new(),
+            stopped_at_ms: None,
+        },
+    )
+    .unwrap();
+    let b1 = base64_encode(&png1);
+    let stream = [
+        json!({"type":"frame","ts_ms":1000,"app":"1Password","bundle":"com.1password.1password","window_title":"Vault","png_b64":b1,"force_keep":true}),
+        json!({"type":"event","ts_ms":1100,"kind":"click","app":"Safari","bundle":"com.apple.Safari","window_title":"Bank — Private Browsing"}),
+        json!({"type":"frame","ts_ms":2000,"app":"Cursor","bundle":"com.todesktop.230313mzl4w4u92","window_title":"main.rs","png_b64":b1,"force_keep":true}),
+        json!({"type":"stop","ts_ms":3000}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let mut rec = PipeRecorder::new(&store, 0);
+    let stats = rec.run_stream(Cursor::new(stream.as_bytes())).unwrap();
+    assert_eq!(stats.secret_drops, 2);
+    assert_eq!(store.frames(None, 0).unwrap().len(), 1);
+    assert!(store.events(0).unwrap().is_empty());
+
+    // Compactor refuses excluded window frame if injected directly into hot.db.
+    let brief = "\
+## Goal
+Test compactor exclusion enforcement.
+## Why
+Defense in depth.
+## Decisions
+Enforce Layer 1 exclusion during prepare_keyframes.
+## Constraints
+None.
+## Open questions
+None.
+## Anchors
+- repo:excl
+";
+    store.set_draft_brief(brief).unwrap();
+    store
+        .insert_frame(&HotFrameInsert {
+            ts_ms: 4_000,
+            trigger: "click",
+            app: "1Password",
+            bundle: "com.1password.1password",
+            window_title: "Vault",
+            url: "",
+            cursor_x: None,
+            cursor_y: None,
+            dirty_rect_json: "{}",
+            width: 64,
+            height: 48,
+            png_bytes: &png1,
+            crop_png_bytes: None,
+            signature: &sig1,
+            ax_diff: "",
+            user_pinned: true,
+        })
+        .unwrap();
+    let err = commit_to_journal(&mut engine, &root, store, CommitOptions::default()).unwrap_err();
+    assert_eq!(err, "excluded_window_refused");
+}

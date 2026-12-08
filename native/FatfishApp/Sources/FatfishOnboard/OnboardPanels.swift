@@ -37,6 +37,12 @@ public final class OnboardHUDPanel: NSPanel {
     public override var canBecomeKey: Bool { true }
     public override var canBecomeMain: Bool { false }
 
+    /// Respect explicit placement inside the caller's target display `area` (including secondary
+    /// displays and headless test frames) instead of letting AppKit clamp to `NSScreen.main`.
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     /// Shows `content` in a clear box of `size`, its top right corner `inset` in from `area`'s.
     public func show(_ content: some View, size: NSSize, in area: NSRect, inset: CGFloat) {
         contentView = FirstClickHostingView(rootView: content)

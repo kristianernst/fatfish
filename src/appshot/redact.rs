@@ -49,7 +49,7 @@ const EXCLUDED_EXACT_BUNDLES: &[&str] = &[
     "com.apple.passbook",
     "com.apple.wallet",
     "org.torproject.torbrowser",
-    "sh.fatfish.inspector",
+    "org.fatfish.app",
     "torbrowser",
     "tor-browser",
     "tor browser",
@@ -115,6 +115,8 @@ const EXCLUDED_BUNDLE_PREFIXES: &[&str] = &[
 ];
 
 const EXCLUDED_APP_NAMES: &[&str] = &[
+    "passwords",
+    "wallet",
     "1password",
     "bitwarden",
     "keepassxc",

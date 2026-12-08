@@ -31,6 +31,14 @@ const FRAME_COLS: &str = "seq,ts_ms,trigger,app,bundle,window_title,url,cursor_x
     dirty_rect_json,width,height,png_len,has_crop,ax_diff,tainted,user_pinned,agent_cited,\
     deictic_score,scene_id";
 
+/// Read-only compatibility projection for legacy v1 hot stores that keep `png_bytes` and
+/// `crop_png_bytes` inline on `hot_frames` without `hot_frame_px`.
+const FRAME_COLS_V1: &str = "seq,ts_ms,trigger,app,bundle,window_title,url,cursor_x,cursor_y,\
+    dirty_rect_json,width,height,\
+    CASE WHEN tainted=0 THEN length(png_bytes) ELSE 0 END,\
+    CASE WHEN tainted=0 AND crop_png_bytes IS NOT NULL THEN 1 ELSE 0 END,\
+    ax_diff,tainted,user_pinned,agent_cited,deictic_score,scene_id";
+
 const HOT_SCHEMA: &[&str] = &[
     "CREATE TABLE meta (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -129,6 +137,8 @@ const HOT_SCHEMA: &[&str] = &[
     "CREATE INDEX hot_words_by_start ON hot_transcript_words(start_ms)",
     "CREATE INDEX hot_words_by_poll ON hot_transcript_words(poll_seq)",
     "CREATE INDEX hot_turns_by_poll ON hot_turns(poll_seq)",
+    "CREATE INDEX hot_turns_by_ts ON hot_turns(ts_ms)",
+    "CREATE INDEX hot_notes_by_created ON hot_notes(created_at_ms)",
 ];
 
 /// Sibling `fatfish-onboard` root directory, ALWAYS outside `fatfish/` and `fatfish/agents/`.
@@ -302,9 +312,18 @@ pub struct HotStore {
     db: Connection,
     session_dir: PathBuf,
     session_uuid: String,
+    v1_schema: bool,
 }
 
 impl HotStore {
+    fn frame_cols(&self) -> &'static str {
+        if self.v1_schema {
+            FRAME_COLS_V1
+        } else {
+            FRAME_COLS
+        }
+    }
+
     pub fn session_uuid(&self) -> &str {
         &self.session_uuid
     }
@@ -317,7 +336,9 @@ impl HotStore {
         self.session_dir.join("hot.db")
     }
 
-    /// Creates a new encrypted sibling `hot.db` with a fresh 32-byte CSPRNG `salt.bin` (`0600`).
+    /// Creates a new encrypted sibling `hot.db` with a fresh 32-byte CSPRNG `salt.bin` (`0600`),
+    /// staged inside a hidden `.creating-*` directory and atomically renamed into `<uuid>` so
+    /// concurrent sweeps never observe a half-created session directory.
     pub fn create(
         onboard_root: &Path,
         agents_key: &[u8; 32],
@@ -328,78 +349,121 @@ impl HotStore {
         let root = ensure_private_dir(onboard_root)?;
         crate::engine::exclude_from_backup_path(&root);
         let session_dir = root.join(&meta.session_uuid);
+        if fs::symlink_metadata(&session_dir).is_ok() {
+            return Err("hot_session_dir_exists".into());
+        }
+
+        let mut stage_nonce = [0u8; 8];
+        fill_random(&mut stage_nonce)?;
+        let stage_dir = root.join(format!(
+            ".creating-{}-{}-{}",
+            &meta.session_uuid,
+            std::process::id(),
+            u64::from_ne_bytes(stage_nonce)
+        ));
         DirBuilder::new()
             .mode(0o700)
-            .create(&session_dir)
-            .map_err(|_| "hot_session_dir_exists")?;
-        verify_private_dir(&session_dir)?;
-        crate::engine::exclude_from_backup_path(&session_dir);
+            .create(&stage_dir)
+            .map_err(|_| "hot_session_dir_create_failed")?;
 
-        let mut salt = Zeroizing::new([0u8; 32]);
-        fill_random(salt.as_mut_slice())?;
-        let salt_path = session_dir.join("salt.bin");
-        {
-            let mut f = OpenOptions::new()
+        let staged = (|| -> Result<Zeroizing<[u8; 32]>, String> {
+            verify_private_dir(&stage_dir)?;
+            crate::engine::exclude_from_backup_path(&stage_dir);
+
+            let mut salt = Zeroizing::new([0u8; 32]);
+            fill_random(salt.as_mut_slice())?;
+            let salt_path = stage_dir.join("salt.bin");
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&salt_path)
+                    .map_err(|_| "salt_create_failed")?;
+                f.write_all(salt.as_slice())
+                    .and_then(|()| f.sync_all())
+                    .map_err(|_| "salt_write_failed")?;
+            }
+            let stage_db_path = stage_dir.join("hot.db");
+            OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&salt_path)
-                .map_err(|_| "salt_create_failed")?;
-            f.write_all(salt.as_slice())
-                .and_then(|()| f.sync_all())
-                .map_err(|_| "salt_write_failed")?;
+                .open(&stage_db_path)
+                .map_err(|_| "hot_db_reserve_failed")?;
+
+            let cipher = VerifiedCipher::linked()?;
+            let dek = derive_hot_dek(agents_key, &meta.session_uuid, &salt);
+            drop(salt);
+            let db = cipher.open_hot(&stage_db_path, dek.as_ref(), false)?;
+            with_write_txn_conn(&db, || {
+                for stmt in HOT_SCHEMA {
+                    db.execute(stmt, &[])?;
+                }
+                let hold = meta.hold_until_ms.map_or(Param::Null, Param::Integer);
+                let stopped = meta.stopped_at_ms.map_or(Param::Null, Param::Integer);
+                db.execute(
+                    "INSERT INTO meta(singleton,session_uuid,slug,mode,status,created_at_ms,hold_until_ms,repo_root,initial_guess_json,draft_brief_md,stopped_at_ms) \
+                     VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    &[
+                        Param::Text(&meta.session_uuid),
+                        Param::Text(&meta.slug),
+                        Param::Text(&meta.mode),
+                        Param::Text(&meta.status),
+                        Param::Integer(meta.created_at_ms),
+                        hold,
+                        Param::Text(&meta.repo_root),
+                        Param::Text(&meta.initial_guess_json),
+                        Param::Text(&meta.draft_brief_md),
+                        stopped,
+                    ],
+                )
+            })?;
+            let _ = db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[]);
+            drop(db);
+            Ok(dek)
+        })();
+
+        let dek = match staged {
+            Ok(dek) => dek,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
+        };
+
+        if let Err(err) = fs::rename(&stage_dir, &session_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    || fs::symlink_metadata(&session_dir).is_ok()
+                {
+                    "hot_session_dir_exists".into()
+                } else {
+                    "hot_session_dir_create_failed".into()
+                },
+            );
         }
-        let db_path = session_dir.join("hot.db");
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&db_path)
-            .map_err(|_| "hot_db_reserve_failed")?;
+        let _ = fs::File::open(&root).and_then(|d| d.sync_all());
 
         let cipher = VerifiedCipher::linked()?;
-        let db = {
-            let dek = derive_hot_dek(agents_key, &meta.session_uuid, &salt);
-            cipher.open_hot(&db_path, dek.as_ref(), false)?
-            // `dek` drops and zeroizes immediately here.
-        };
-        drop(salt);
+        let db_path = session_dir.join("hot.db");
+        let db = cipher.open_hot(&db_path, dek.as_ref(), false)?;
+        drop(dek);
 
-        let store = Self {
+        Ok(Self {
             db,
             session_dir,
             session_uuid: meta.session_uuid.clone(),
-        };
-        store.with_write_txn(|| {
-            for stmt in HOT_SCHEMA {
-                store.db.execute(stmt, &[])?;
-            }
-            let hold = meta.hold_until_ms.map_or(Param::Null, Param::Integer);
-            let stopped = meta.stopped_at_ms.map_or(Param::Null, Param::Integer);
-            store.db.execute(
-                "INSERT INTO meta(singleton,session_uuid,slug,mode,status,created_at_ms,hold_until_ms,repo_root,initial_guess_json,draft_brief_md,stopped_at_ms) \
-                 VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                &[
-                    Param::Text(&meta.session_uuid),
-                    Param::Text(&meta.slug),
-                    Param::Text(&meta.mode),
-                    Param::Text(&meta.status),
-                    Param::Integer(meta.created_at_ms),
-                    hold,
-                    Param::Text(&meta.repo_root),
-                    Param::Text(&meta.initial_guess_json),
-                    Param::Text(&meta.draft_brief_md),
-                    stopped,
-                ],
-            )
-        })?;
-        Ok(store)
+            v1_schema: false,
+        })
     }
 
     /// Opens an existing encrypted sibling `hot.db`, verifying directory ownership, `0700` modes,
-    /// non-symlink invariants, and `0600` salt/db files.
+    /// non-symlink invariants, and `0600` salt/db files. Read-only opens never migrate or mutate
+    /// disk; legacy v1 stores are read cleanly via read-only compatibility queries.
     pub fn open(
         onboard_root: &Path,
         agents_key: &[u8; 32],
@@ -431,17 +495,23 @@ impl HotStore {
         let cipher = VerifiedCipher::linked()?;
         let dek = derive_hot_dek(agents_key, session_uuid, &salt);
         drop(salt);
-        let mut db = cipher.open_hot(&db_path, dek.as_ref(), readonly)?;
-        if !has_hot_frame_px(&db)? {
-            if readonly {
-                drop(db);
-                let rw = cipher.open_hot(&db_path, dek.as_ref(), false)?;
-                migrate_v1_to_v2(&rw)?;
-                drop(rw);
-                db = cipher.open_hot(&db_path, dek.as_ref(), true)?;
-            } else {
-                migrate_v1_to_v2(&db)?;
+        let mut attempt = 0u32;
+        let db = loop {
+            match cipher.open_hot(&db_path, dek.as_ref(), readonly) {
+                Ok(conn) => break conn,
+                Err(e)
+                    if matches!(e.as_str(), "sqlite_query_5" | "sqlite_query_6") && attempt < 4 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempt)));
+                }
+                Err(e) => return Err(e),
             }
+        };
+        let mut v1_schema = !has_hot_frame_px(&db)?;
+        if v1_schema && !readonly {
+            migrate_v1_to_v2(&db)?;
+            v1_schema = false;
         }
         drop(dek);
 
@@ -449,6 +519,7 @@ impl HotStore {
             db,
             session_dir,
             session_uuid: session_uuid.to_owned(),
+            v1_schema,
         })
     }
 
@@ -543,6 +614,34 @@ impl HotStore {
             .execute("UPDATE meta SET hold_until_ms=?1 WHERE singleton=1", &[p])
     }
 
+    /// Atomically sets `status='committed'` and `hold_until_ms=?1` in a single write transaction
+    /// so a concurrent sweep can never observe `committed` with `hold_until_ms IS NULL`.
+    pub fn mark_committed_with_hold(&self, hold_until_ms: i64) -> Result<(), String> {
+        self.with_write_txn(|| {
+            self.db.execute(
+                "UPDATE meta SET status='committed', hold_until_ms=?1 WHERE singleton=1",
+                &[Param::Integer(hold_until_ms)],
+            )
+        })
+    }
+
+    /// Atomically transitions to `ready_for_confirm` and optionally records `hold_until_ms`.
+    pub fn mark_ready_for_confirm(&self, hold_until_ms: Option<i64>) -> Result<(), String> {
+        self.with_write_txn(|| {
+            if let Some(until) = hold_until_ms {
+                self.db.execute(
+                    "UPDATE meta SET status='ready_for_confirm', hold_until_ms=?1 WHERE singleton=1",
+                    &[Param::Integer(until)],
+                )
+            } else {
+                self.db.execute(
+                    "UPDATE meta SET status='ready_for_confirm' WHERE singleton=1",
+                    &[],
+                )
+            }
+        })
+    }
+
     pub fn set_draft_brief(&self, brief_md: &str) -> Result<(), String> {
         self.db.execute(
             "UPDATE meta SET draft_brief_md=?1 WHERE singleton=1",
@@ -559,6 +658,26 @@ impl HotStore {
         f: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         self.with_write_txn(f)
+    }
+
+    /// Runs a single batch item inside a SQLite `SAVEPOINT` so a failing row rolls back only
+    /// itself while preserving the enclosing `write_batch` transaction for the remaining items.
+    pub(crate) fn with_item_savepoint<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.db.execute("SAVEPOINT hot_batch_item", &[])?;
+        match f() {
+            Ok(v) => {
+                self.db.execute("RELEASE SAVEPOINT hot_batch_item", &[])?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.db.execute("ROLLBACK TO SAVEPOINT hot_batch_item", &[]);
+                let _ = self.db.execute("RELEASE SAVEPOINT hot_batch_item", &[]);
+                Err(e)
+            }
+        }
     }
 
     fn with_read_txn<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -731,8 +850,38 @@ impl HotStore {
     }
 
     /// Retroactively marks any already-committed rows in `[t0_ms, t1_ms]` tainted and scrubs
-    /// sensitive blobs/text in-place (`secure_delete=ON` overwrites freed pages).
+    /// sensitive blobs/thumbnails/metadata/notes/scenes in-place (`secure_delete=ON` overwrites
+    /// freed pages), truncates the WAL, and unlinks any previously exported view PNGs.
     pub fn taint_range(&self, t0_ms: i64, t1_ms: i64) -> Result<(), String> {
+        let views_session = self
+            .session_dir
+            .parent()
+            .map(|root| root.join("views").join(&self.session_uuid))
+            .filter(|dir| dir.is_dir());
+        let tainted_seqs = if views_session.is_some() {
+            self.page_by_key(
+                0,
+                |cursor| {
+                    self.db.query(
+                        "SELECT seq FROM hot_frames WHERE ts_ms>=?1 AND ts_ms<=?2 AND seq>?3 \
+                         ORDER BY seq ASC LIMIT 500",
+                        &[
+                            Param::Integer(t0_ms),
+                            Param::Integer(t1_ms),
+                            Param::Integer(cursor),
+                        ],
+                    )
+                },
+                |r| {
+                    let seq = cell_int(&r[0])?;
+                    Ok((seq, seq))
+                },
+            )?
+            .0
+        } else {
+            Vec::new()
+        };
+
         self.with_write_txn(|| {
             self.db.execute(
                 "DELETE FROM hot_frame_px WHERE seq IN \
@@ -740,7 +889,11 @@ impl HotStore {
                 &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
             )?;
             self.db.execute(
-                "UPDATE hot_frames SET tainted=1, png_len=0, has_crop=0, ax_diff='', window_title='', url='' \
+                "UPDATE hot_frames \
+                 SET tainted=1, png_len=0, has_crop=0, trigger='', app='', bundle='', \
+                     window_title='', url='', cursor_x=NULL, cursor_y=NULL, \
+                     dirty_rect_json='{}', ax_diff='', user_pinned=0, agent_cited=0, \
+                     deictic_score=0, tiled_dhash=zeroblob(512), luma_means=zeroblob(4608) \
                  WHERE ts_ms>=?1 AND ts_ms<=?2",
                 &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
             )?;
@@ -755,8 +908,26 @@ impl HotStore {
             self.db.execute(
                 "DELETE FROM hot_turns WHERE ts_ms>=?1 AND ts_ms<=?2",
                 &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
+            )?;
+            self.db.execute(
+                "DELETE FROM hot_notes WHERE created_at_ms>=?1 AND created_at_ms<=?2",
+                &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
+            )?;
+            self.db.execute(
+                "DELETE FROM hot_scenes WHERE end_ms>=?1 AND start_ms<=?2",
+                &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
             )
-        })
+        })?;
+        if self.db.is_autocommit() {
+            let _ = self.checkpoint();
+        }
+        if let Some(dir) = views_session {
+            for seq in tainted_seqs {
+                let _ = fs::remove_file(dir.join(format!("f-{seq:04}.png")));
+                let _ = fs::remove_file(dir.join(format!("f-{seq:04}.crop.png")));
+            }
+        }
+        Ok(())
     }
 
     pub fn pin_frame(&self, seq: i64) -> Result<bool, String> {
@@ -775,14 +946,29 @@ impl HotStore {
     }
 
     pub fn pin_nearest_frame(&self, ts_ms: i64) -> Result<Option<i64>, String> {
-        let rows = self.db.query(
-            "SELECT seq FROM hot_frames WHERE tainted=0 ORDER BY abs(ts_ms - ?1) ASC, seq ASC LIMIT 1",
+        let before = self.db.query(
+            "SELECT seq,ts_ms FROM hot_frames WHERE tainted=0 AND ts_ms<=?1 \
+             ORDER BY ts_ms DESC, seq ASC LIMIT 1",
             &[Param::Integer(ts_ms)],
         )?;
-        let Some(row) = rows.first() else {
+        let after = self.db.query(
+            "SELECT seq,ts_ms FROM hot_frames WHERE tainted=0 AND ts_ms>=?1 \
+             ORDER BY ts_ms ASC, seq ASC LIMIT 1",
+            &[Param::Integer(ts_ms)],
+        )?;
+        let parse_pair = |rows: &[Vec<Cell>]| -> Result<Option<(i64, i64)>, String> {
+            match rows.first() {
+                Some(r) => Ok(Some((cell_int(&r[0])?, cell_int(&r[1])?))),
+                None => Ok(None),
+            }
+        };
+        let best = [parse_pair(&before)?, parse_pair(&after)?]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(seq, t)| (t.abs_diff(ts_ms), seq));
+        let Some((seq, _)) = best else {
             return Ok(None);
         };
-        let seq = cell_int(&row[0])?;
         self.pin_frame(seq)?;
         Ok(Some(seq))
     }
@@ -864,13 +1050,14 @@ impl HotStore {
         scene_id: Option<i64>,
         after_seq: i64,
     ) -> Result<Vec<HotFrameRow>, String> {
+        let cols = self.frame_cols();
         let sql = match scene_id {
             Some(_) => format!(
-                "SELECT {FRAME_COLS} FROM hot_frames \
+                "SELECT {cols} FROM hot_frames \
                  WHERE tainted=0 AND scene_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT 500"
             ),
             None => format!(
-                "SELECT {FRAME_COLS} FROM hot_frames \
+                "SELECT {cols} FROM hot_frames \
                  WHERE tainted=0 AND seq>?1 ORDER BY seq ASC LIMIT 500"
             ),
         };
@@ -918,14 +1105,21 @@ impl HotStore {
     }
 
     pub fn frame_by_seq(&self, seq: i64) -> Result<Option<HotFrameRow>, String> {
-        let sql = format!("SELECT {FRAME_COLS} FROM hot_frames WHERE seq=?1 AND tainted=0");
+        let cols = self.frame_cols();
+        let sql = format!("SELECT {cols} FROM hot_frames WHERE seq=?1 AND tainted=0");
         let rows = self.db.query(&sql, &[Param::Integer(seq)])?;
         rows.first().map(|r| parse_frame_row(r)).transpose()
     }
 
     /// Reads encrypted PNG bytes (or crop PNG bytes if `crop == true`) into `Zeroizing`.
     pub fn frame_png(&self, seq: i64, crop: bool) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-        let sql = if crop {
+        let sql = if self.v1_schema {
+            if crop {
+                "SELECT crop_png_bytes FROM hot_frames WHERE seq=?1 AND tainted=0"
+            } else {
+                "SELECT png_bytes FROM hot_frames WHERE seq=?1 AND tainted=0"
+            }
+        } else if crop {
             "SELECT p.crop_png_bytes FROM hot_frame_px p \
              JOIN hot_frames f ON f.seq=p.seq WHERE p.seq=?1 AND f.tainted=0"
         } else {
@@ -981,8 +1175,9 @@ impl HotStore {
     }
 
     fn poll_since_inner(&self, after_poll_seq: i64) -> Result<PollDelta, String> {
+        let cols = self.frame_cols();
         let frame_sql = format!(
-            "SELECT {FRAME_COLS},poll_seq FROM hot_frames \
+            "SELECT {cols},poll_seq FROM hot_frames \
              WHERE tainted=0 AND poll_seq>?1 ORDER BY poll_seq ASC LIMIT 500"
         );
         let (frames, f_latest) = self.page_by_key(
@@ -1119,6 +1314,17 @@ impl HotStore {
     pub fn checkpoint(&self) -> Result<(), String> {
         let _ = self.db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_busy_timeout_ms(&self, ms: i64) -> Result<(), String> {
+        let _ = self.db.query(&format!("PRAGMA busy_timeout={ms}"), &[])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_raw_sql(&self, sql: &str) -> Result<(), String> {
+        self.db.execute(sql, &[])
     }
 }
 
@@ -1492,15 +1698,23 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_schema_on_readonly_and_readwrite_open() {
+    fn reads_v1_schema_readonly_without_mutating_and_migrates_on_readwrite() {
+        use std::os::unix::fs::PermissionsExt;
+
         let root = temp_root("migrate");
         let key = [0x11u8; 32];
 
-        // Case 1: read-only open triggers one-time rw migration then reopens read-only.
+        // Case 1: read-only open reads v1 cleanly via compatibility queries without migrating or
+        // reopening read-write (works even when hot.db is chmod 0400).
         let uuid_ro = "11111111-1111-4111-8111-111111111111";
         build_v1_store(&root, &key, uuid_ro, "v1-ro");
+        let ro_db_path = root.join(uuid_ro).join("hot.db");
+        fs::set_permissions(&ro_db_path, fs::Permissions::from_mode(0o400)).unwrap();
         let store_ro = HotStore::open(&root, &key, uuid_ro, true).unwrap();
-        assert!(has_hot_frame_px(&store_ro.db).unwrap());
+        assert!(
+            !has_hot_frame_px(&store_ro.db).unwrap(),
+            "readonly open must NOT mutate v1 hot.db into v2"
+        );
         let frames = store_ro.frames(None, 0).unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].png_len, b"v1-png-one".len());
@@ -1523,6 +1737,10 @@ mod tests {
                 .map(Vec::as_slice),
             Some(&b"v1-crop-one"[..])
         );
+        let (polled_frames, _, _, _, cursor) = store_ro.poll_since(0).unwrap();
+        assert_eq!(polled_frames.len(), 2);
+        assert!(cursor >= 2);
+        assert!(store_ro.frame_by_seq(frames[0].seq).unwrap().is_some());
         assert_eq!(
             store_ro
                 .frame_png(frames[1].seq, false)
@@ -1532,23 +1750,25 @@ mod tests {
             Some(&b"v1-png-two-longer"[..])
         );
         assert!(store_ro.frame_png(frames[1].seq, true).unwrap().is_none());
-        // Tainted frame 3 must not appear in hot_frame_px or frame_png.
+        // Tainted frame 3 must not appear in frame_png.
         assert!(store_ro.frame_png(3, false).unwrap().is_none());
-        assert_eq!(
-            store_ro
-                .db
-                .scalar("SELECT count(*) FROM hot_frame_px", &[])
-                .unwrap(),
-            Cell::Integer(2)
-        );
-        // Must still be read-only after reopening.
+        // Must remain strictly read-only.
         assert!(store_ro.update_status("stopped").is_err());
+        drop(store_ro);
+        fs::set_permissions(&ro_db_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         // Case 2: read-write open migrates directly and supports subsequent writes.
         let uuid_rw = "22222222-2222-4222-8222-222222222222";
         let sig = build_v1_store(&root, &key, uuid_rw, "v1-rw");
         let store_rw = HotStore::open(&root, &key, uuid_rw, false).unwrap();
         assert!(has_hot_frame_px(&store_rw.db).unwrap());
+        assert_eq!(
+            store_rw
+                .db
+                .scalar("SELECT count(*) FROM hot_frame_px", &[])
+                .unwrap(),
+            Cell::Integer(2)
+        );
         let seq4 = store_rw
             .insert_frame(&HotFrameInsert {
                 ts_ms: 4000,
@@ -1690,6 +1910,124 @@ mod tests {
             Cell::Integer(0)
         );
         assert!(store.frame_png(1, false).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn taint_range_zeroes_signatures_blanks_metadata_deletes_notes_and_truncates_wal() {
+        let root = temp_root("taint-complete");
+        let key = [0x66u8; 32];
+        let uuid = "77777777-7777-4777-8777-777777777777";
+        let store = HotStore::create(&root, &key, &sample_meta(uuid, "taint-full", 1000)).unwrap();
+
+        let mut rgba = vec![0xA5u8; 64 * 64 * 4];
+        for (i, b) in rgba.iter_mut().enumerate() {
+            *b = ((i * 37) & 0xff) as u8;
+        }
+        let sig = compute_signature(&rgba, 64, 64);
+        assert!(sig.luma_means.iter().any(|&b| b != 0));
+        assert!(sig.tiled_dhash.iter().any(|&h| h != 0));
+
+        let seq1 = store
+            .insert_frame(&HotFrameInsert {
+                ts_ms: 5_000,
+                trigger: "click",
+                app: "SecretsApp",
+                bundle: "com.example.secrets",
+                window_title: "Vault",
+                url: "https://vault.example",
+                cursor_x: Some(42),
+                cursor_y: Some(84),
+                dirty_rect_json: r#"{"x":1,"y":2,"width":10,"height":10}"#,
+                width: 64,
+                height: 64,
+                png_bytes: b"secret-png-bytes",
+                crop_png_bytes: Some(b"secret-crop-bytes"),
+                signature: &sig,
+                ax_diff: "password field",
+                user_pinned: true,
+            })
+            .unwrap();
+        let _seq2 = store
+            .insert_frame(&HotFrameInsert {
+                ts_ms: 20_000,
+                trigger: "visual",
+                app: "Editor",
+                bundle: "com.example.editor",
+                window_title: "clean.rs",
+                url: "",
+                cursor_x: Some(10),
+                cursor_y: Some(20),
+                dirty_rect_json: "{}",
+                width: 64,
+                height: 64,
+                png_bytes: b"clean-png-bytes",
+                crop_png_bytes: None,
+                signature: &sig,
+                ax_diff: "clean",
+                user_pinned: false,
+            })
+            .unwrap();
+        store.insert_note(1, 5_100, "tainted note").unwrap();
+        store.insert_note(1, 20_100, "clean note").unwrap();
+
+        let exported_view =
+            export_view_png(&root, uuid, &format!("f-{seq1:04}.png"), b"png").unwrap();
+        assert!(exported_view.exists());
+
+        store.taint_range(4_500, 5_500).unwrap();
+
+        // Pixel row deleted and view PNG unlinked.
+        assert!(store.frame_png(seq1, false).unwrap().is_none());
+        assert!(!exported_view.exists());
+
+        // Metadata blanked, cursor nulled, and both tiled_dhash & luma_means zeroed.
+        let rows = store
+            .db
+            .query(
+                "SELECT tainted,trigger,app,bundle,window_title,url,cursor_x,cursor_y,\
+                        dirty_rect_json,ax_diff,user_pinned,tiled_dhash,luma_means \
+                 FROM hot_frames WHERE seq=?1",
+                &[Param::Integer(seq1)],
+            )
+            .unwrap();
+        let r = &rows[0];
+        assert_eq!(r[0], Cell::Integer(1));
+        assert_eq!(r[1], Cell::Text(String::new()));
+        assert_eq!(r[2], Cell::Text(String::new()));
+        assert_eq!(r[3], Cell::Text(String::new()));
+        assert_eq!(r[4], Cell::Text(String::new()));
+        assert_eq!(r[5], Cell::Text(String::new()));
+        assert_eq!(r[6], Cell::Null);
+        assert_eq!(r[7], Cell::Null);
+        assert_eq!(r[8], Cell::Text("{}".to_owned()));
+        assert_eq!(r[9], Cell::Text(String::new()));
+        assert_eq!(r[10], Cell::Integer(0));
+        let Cell::Blob(dhash) = &r[11] else {
+            panic!("expected dhash blob");
+        };
+        let Cell::Blob(luma) = &r[12] else {
+            panic!("expected luma blob");
+        };
+        assert_eq!(dhash.len(), DHASH_BYTES);
+        assert_eq!(luma.len(), LUMA_CELLS);
+        assert!(
+            dhash.iter().all(|&b| b == 0),
+            "tiled_dhash must be all zeros"
+        );
+        assert!(luma.iter().all(|&b| b == 0), "luma_means must be all zeros");
+
+        // Notes inside tainted range are deleted; outside notes survive.
+        let notes = store.notes(None).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text, "clean note");
+
+        // WAL was truncated on taint.
+        let wal_len = fs::metadata(store.session_dir().join("hot.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_len, 0, "hot.db-wal must be truncated after taint_range");
 
         let _ = fs::remove_dir_all(&root);
     }

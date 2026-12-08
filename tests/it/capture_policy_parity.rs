@@ -50,8 +50,12 @@ fn core_window_exclusion_covers_password_managers_auth_prompts_and_private_windo
         ("com.roboform.desktop", "RoboForm", "Vault"),
         ("com.apple.CoreAuthUI", "CoreAuthUI", "Prompt"),
         ("io.trezor.suite", "Trezor Suite", "Wallet"),
+        ("org.fatfish.app", "fatfish", "Timeline"),
         // App-name-only check when bundle_id is empty or generic.
         ("", "1Password", "Main"),
+        ("", "Passwords", "All Passwords"),
+        ("", "Wallet", "Cards"),
+        ("org.unknown.Wrapper", "1Password 8", "Vault"),
         ("org.unknown.Wrapper", "Keychain Access", "Login"),
         ("org.unknown.Wrapper", "Ledger Live 2.8", "Portfolio"),
     ];
