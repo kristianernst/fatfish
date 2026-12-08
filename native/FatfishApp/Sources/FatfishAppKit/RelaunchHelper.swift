@@ -24,25 +24,32 @@ public enum RelaunchHelper {
     }
 
     /// Spawns a detached shell helper that waits for `waitForPID` to exit (up to 15 s) and then
-    /// opens `appURL` via `/usr/bin/open -n`. Arguments are passed positionally (`$1`, `$2`), never
-    /// interpolated into shell syntax.
+    /// opens `appURL` via `/usr/bin/open -n --`. Arguments are passed positionally (`$1`, `$2`),
+    /// never interpolated into shell syntax, and the helper runs with a minimal sanitized environment.
     public static func spawnRelaunchAfterExit(
         appURL: URL,
         waitForPID: Int32 = ProcessInfo.processInfo.processIdentifier
     ) throws {
+        guard appURL.isFileURL,
+            appURL.pathExtension.lowercased() == "app",
+            !appURL.path.contains("\0")
+        else {
+            throw CocoaError(.fileNoSuchFile)
+        }
         let script = """
         pid="$1"
         app="$2"
         i=0
-        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
-          sleep 0.1
+        while /bin/kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
+          /bin/sleep 0.1
           i=$((i + 1))
         done
-        /usr/bin/open -n "$app"
+        /usr/bin/open -n -- "$app"
         """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", script, "fatfish-relaunch", String(waitForPID), appURL.path]
+        process.environment = ["PATH": "/usr/bin:/bin"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
