@@ -1154,3 +1154,588 @@ fn journal_search_and_backfill_reuse_live_worker_without_reloading() {
     handle.join().unwrap();
     let _ = fs::remove_dir_all(&base);
 }
+
+fn scalar_dot_i8(a: &[i8; 256], b: &[i8; 256]) -> i32 {
+    let mut acc: i32 = 0;
+    for i in 0..256 {
+        acc += i32::from(a[i]) * i32::from(b[i]);
+    }
+    acc
+}
+
+#[inline]
+fn scalar_qvec_dot(a: &QuantizedVec, b: &QuantizedVec) -> f32 {
+    (scalar_dot_i8(&a.q, &b.q) as f32) * (a.scale * b.scale)
+}
+
+#[test]
+fn dot_i8_8way_matches_scalar_bit_for_bit() {
+    let extremes: [([i8; 256], [i8; 256]); 5] = [
+        ([0; 256], [0; 256]),
+        ([127; 256], [127; 256]),
+        ([-127; 256], [127; 256]),
+        ([-128; 256], [-128; 256]),
+        (
+            std::array::from_fn(|i| if i % 2 == 0 { 127 } else { -128 }),
+            std::array::from_fn(|i| if i % 3 == 0 { -127 } else { 64 }),
+        ),
+    ];
+    for (a, b) in extremes {
+        assert_eq!(
+            super::super::hybrid::dot_i8(&a, &b),
+            scalar_dot_i8(&a, &b),
+            "8-way dot_i8 diverged on extreme input"
+        );
+    }
+
+    let mut seed: u64 = 0xD071_8A5C_F00D_CAFE;
+    let mut next_i8 = || -> i8 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 56) as i8
+    };
+    for _ in 0..2000 {
+        let a: [i8; 256] = std::array::from_fn(|_| next_i8());
+        let b: [i8; 256] = std::array::from_fn(|_| next_i8());
+        let fast = super::super::hybrid::dot_i8(&a, &b);
+        let slow = scalar_dot_i8(&a, &b);
+        assert_eq!(fast, slow);
+
+        let qa = QuantizedVec {
+            scale: 0.0078125,
+            q: a,
+        };
+        let qb = QuantizedVec {
+            scale: 0.0051234,
+            q: b,
+        };
+        assert_eq!(qa.dot(&qb).to_bits(), scalar_qvec_dot(&qa, &qb).to_bits());
+    }
+}
+
+struct AosRow {
+    id: String,
+    payload_id: String,
+    sequence: i64,
+    wall: String,
+    feeder: String,
+    raw: QuantizedVec,
+    centered: QuantizedVec,
+}
+
+struct SyntheticCorpus {
+    aos: Vec<AosRow>,
+    soa: super::super::hybrid::SoaVectors,
+    mean: [f32; 256],
+    n_eff: usize,
+    target_query: Vec<f32>,
+}
+
+fn build_synthetic_corpus(n: usize, with_dups: bool) -> SyntheticCorpus {
+    use super::super::hybrid::{SoaVectors, VecMeta};
+
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut next_f32 = || -> f32 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5
+    };
+    let make_cone_unit =
+        |next: &mut dyn FnMut() -> f32, target_boost: Option<&[f32]>| -> Vec<f32> {
+            let mut v = vec![0.0f32; 256];
+            v[0] = 3.6;
+            for (idx, x) in v.iter_mut().enumerate().skip(1) {
+                let base = next();
+                *x = match target_boost {
+                    Some(t) => t[idx] * 0.85 + base * 0.15,
+                    None => base,
+                };
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+
+    let target_query = make_cone_unit(&mut next_f32, None);
+    let feeders = ["note", "git", "window", "shell"];
+    let mut raw_vecs: Vec<QuantizedVec> = Vec::with_capacity(n);
+    let mut payload_ids: Vec<String> = Vec::with_capacity(n);
+    let mut walls = Vec::with_capacity(n);
+    let mut feeder_names = Vec::with_capacity(n);
+    for i in 0..n {
+        if with_dups && i > 0 && i % 11 == 0 {
+            raw_vecs.push(raw_vecs[i - 1]);
+            payload_ids.push(payload_ids[i - 1].clone());
+        } else {
+            // Plant ~1.5% semantic matches to exercise both EV gating and top-K selection.
+            let boost = if i % 67 == 5 {
+                Some(target_query.as_slice())
+            } else {
+                None
+            };
+            let v = make_cone_unit(&mut next_f32, boost);
+            raw_vecs.push(QuantizedVec::quantize(&v).unwrap());
+            payload_ids.push(format!("p-{i:06}"));
+        }
+        let day = 1 + (i % 28);
+        let hour = i % 24;
+        let sec = i % 60;
+        walls.push(format!("2026-09-{day:02}T{hour:02}:00:{sec:02}.000000000Z"));
+        feeder_names.push(feeders[i % feeders.len()].to_owned());
+    }
+
+    // Compute exact centroid over distinct payloads.
+    let mut sum = [0.0f64; 256];
+    let mut n_eff = 0usize;
+    let mut prev: Option<&str> = None;
+    for (raw, pid) in raw_vecs.iter().zip(payload_ids.iter()) {
+        if prev != Some(pid.as_str()) {
+            let deq = raw.dequantize();
+            for (acc, &v) in sum.iter_mut().zip(deq.iter()) {
+                *acc += f64::from(v);
+            }
+            n_eff += 1;
+            prev = Some(pid.as_str());
+        }
+    }
+    let mut mean = [0.0f32; 256];
+    let inv = 1.0 / (n_eff as f64);
+    for (dst, &s) in mean.iter_mut().zip(sum.iter()) {
+        *dst = (s * inv) as f32;
+    }
+
+    let mut aos = Vec::with_capacity(n);
+    let mut raw_q = Vec::with_capacity(n * 256);
+    let mut raw_scales = Vec::with_capacity(n);
+    let mut centered_q = Vec::with_capacity(n * 256);
+    let mut centered_scales = Vec::with_capacity(n);
+    let mut is_new_payload = Vec::with_capacity(n);
+    let mut feeder_tags = Vec::with_capacity(n);
+    let mut wall_ns = Vec::with_capacity(n);
+    let mut meta = Vec::with_capacity(n);
+    let mut prev_pid: Option<&str> = None;
+
+    for i in 0..n {
+        let raw = raw_vecs[i];
+        let deq = raw.dequantize();
+        let mut diff = [0.0f32; 256];
+        let mut norm_sq = 0.0f32;
+        for j in 0..256 {
+            let d = deq[j] - mean[j];
+            diff[j] = d;
+            norm_sq += d * d;
+        }
+        let norm = norm_sq.sqrt();
+        let centered = if norm > 1e-5 {
+            let inv_n = 1.0 / norm;
+            for d in &mut diff {
+                *d *= inv_n;
+            }
+            QuantizedVec::quantize(&diff).unwrap_or(raw)
+        } else {
+            QuantizedVec {
+                scale: 0.0,
+                q: [0i8; 256],
+            }
+        };
+        let is_new = prev_pid != Some(payload_ids[i].as_str());
+        prev_pid = Some(payload_ids[i].as_str());
+        let id = format!("obs-{i:06}");
+        let seq = (i % 50) as i64;
+
+        raw_q.extend_from_slice(&raw.q);
+        raw_scales.push(raw.scale);
+        centered_q.extend_from_slice(&centered.q);
+        centered_scales.push(centered.scale);
+        is_new_payload.push(u8::from(is_new));
+        let tag = match Feeder::parse(&feeder_names[i]).unwrap() {
+            Feeder::Git => 1 << 0,
+            Feeder::Note => 1 << 1,
+            Feeder::Window => 1 << 2,
+            Feeder::Shell => 1 << 3,
+            Feeder::Transcript => 1 << 4,
+            Feeder::Codex => 1 << 5,
+            Feeder::Cursor => 1 << 6,
+        };
+        feeder_tags.push(tag);
+        wall_ns.push(schema::wall_ns(&walls[i]).unwrap() as i64);
+        meta.push(VecMeta {
+            id: id.clone(),
+            sequence: seq,
+            wall: walls[i].clone(),
+        });
+        aos.push(AosRow {
+            id,
+            payload_id: payload_ids[i].clone(),
+            sequence: seq,
+            wall: walls[i].clone(),
+            feeder: feeder_names[i].clone(),
+            raw,
+            centered,
+        });
+    }
+
+    let soa = SoaVectors {
+        raw_q,
+        raw_scales,
+        centered_q,
+        centered_scales,
+        is_new_payload,
+        feeder_tags,
+        wall_ns,
+        meta,
+    };
+    SyntheticCorpus {
+        aos,
+        soa,
+        mean,
+        n_eff,
+        target_query,
+    }
+}
+
+fn rank_aos_reference(
+    corpus: &SyntheticCorpus,
+    centered_active: bool,
+    query: &[f32],
+    filter: &Filter,
+    since: &str,
+    cap: usize,
+) -> Vec<(String, String, i64, u32)> {
+    use super::super::hybrid::{
+        CALIBRATION_MIN_N, CENTERED_MIN_COSINE, EV_ALPHA, SMALL_CORPUS_MIN_COSINE,
+        center_and_quantize, robust_location_scale,
+    };
+    let rows = &corpus.aos;
+    let mean = &corpus.mean;
+    let n_eff = corpus.n_eff;
+    if rows.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let matches_filter = |row: &AosRow| -> bool {
+        if !since.is_empty() && row.wall.as_str() < since {
+            return false;
+        }
+        if !filter.feeders.is_empty() && !filter.feeders.iter().any(|f| f.id() == row.feeder) {
+            return false;
+        }
+        true
+    };
+    let Ok(q_raw) = QuantizedVec::quantize(query) else {
+        return Vec::new();
+    };
+    let mut scored: Vec<(String, String, i64, f32)> = Vec::new();
+    if !centered_active || n_eff < CALIBRATION_MIN_N {
+        for row in rows {
+            if !matches_filter(row) {
+                continue;
+            }
+            let s = scalar_qvec_dot(&row.raw, &q_raw);
+            if s >= SMALL_CORPUS_MIN_COSINE {
+                scored.push((row.id.clone(), row.wall.clone(), row.sequence, s));
+            }
+        }
+    } else {
+        let mut all_raw = Vec::with_capacity(rows.len());
+        let mut dist_raw = Vec::with_capacity(n_eff);
+        let mut max_raw = f32::NEG_INFINITY;
+        let mut prev_payload: Option<&str> = None;
+        for row in rows {
+            let raw = scalar_qvec_dot(&row.raw, &q_raw);
+            all_raw.push(raw);
+            if matches_filter(row) && raw > max_raw {
+                max_raw = raw;
+            }
+            if prev_payload != Some(row.payload_id.as_str()) {
+                dist_raw.push(raw);
+                prev_payload = Some(row.payload_id.as_str());
+            }
+        }
+        if !max_raw.is_finite() || dist_raw.is_empty() {
+            return Vec::new();
+        }
+        let (raw_med, raw_scale) = robust_location_scale(&mut dist_raw);
+        let z_top = extreme_value_z_top(n_eff, EV_ALPHA);
+        let z_max = f64::from(max_raw - raw_med) / f64::from(raw_scale);
+        if !z_max.is_finite() || z_max < z_top {
+            return Vec::new();
+        }
+        let z_cut = relative_z_cut(z_top, z_max);
+        let raw_cut = raw_med + (z_cut as f32) * raw_scale;
+        let q_ctr = center_and_quantize(query, mean);
+        for (row, raw) in rows.iter().zip(all_raw.into_iter()) {
+            if raw >= raw_cut && matches_filter(row) {
+                let rank_score = match q_ctr.as_ref() {
+                    Some(qc) => {
+                        let ctr = scalar_qvec_dot(&row.centered, qc);
+                        if ctr < CENTERED_MIN_COSINE {
+                            continue;
+                        }
+                        ctr
+                    }
+                    None => raw,
+                };
+                scored.push((row.id.clone(), row.wall.clone(), row.sequence, rank_score));
+            }
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.3.total_cmp(&a.3)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    scored.truncate(cap);
+    scored
+        .into_iter()
+        .map(|(id, wall, seq, s)| (id, wall, seq, s.to_bits()))
+        .collect()
+}
+
+fn rank_soa_candidate(
+    corpus: &SyntheticCorpus,
+    centered_active: bool,
+    query: &[f32],
+    filter: &Filter,
+    since: &str,
+    cap: usize,
+) -> Vec<(String, String, i64, u32)> {
+    let soa = &corpus.soa;
+    if soa.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let mut admitted = soa.score_candidates(
+        &corpus.mean,
+        centered_active,
+        corpus.n_eff,
+        query,
+        filter,
+        since,
+    );
+    if admitted.is_empty() {
+        return Vec::new();
+    }
+    let meta = &soa.meta;
+    super::super::hybrid::partial_top_k(&mut admitted, cap, |a, b| {
+        let ma = &meta[a.0];
+        let mb = &meta[b.0];
+        b.1.total_cmp(&a.1)
+            .then_with(|| mb.wall.cmp(&ma.wall))
+            .then_with(|| mb.sequence.cmp(&ma.sequence))
+            .then_with(|| ma.id.cmp(&mb.id))
+    });
+    admitted
+        .into_iter()
+        .map(|(i, s)| {
+            let m = &meta[i];
+            (m.id.clone(), m.wall.clone(), m.sequence, s.to_bits())
+        })
+        .collect()
+}
+
+#[test]
+fn soa_vectors_and_partial_top_k_match_aos_scalar_ranking_and_ev_gate() {
+    let corpus = build_synthetic_corpus(400, true);
+    let noise_query = {
+        let mut s: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let mut v = vec![0.0f32; 256];
+        v[0] = 3.6;
+        for x in &mut v[1..] {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *x = ((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+        v
+    };
+
+    struct Case<'a> {
+        label: &'a str,
+        query: &'a [f32],
+        filter: Filter,
+        since: &'a str,
+        centered_active: bool,
+        cap: usize,
+    }
+
+    let cases = [
+        Case {
+            label: "unfiltered match top-5",
+            query: &corpus.target_query,
+            filter: Filter::default(),
+            since: "",
+            centered_active: true,
+            cap: 5,
+        },
+        Case {
+            label: "unfiltered match top-1",
+            query: &corpus.target_query,
+            filter: Filter::default(),
+            since: "",
+            centered_active: true,
+            cap: 1,
+        },
+        Case {
+            label: "unfiltered match cap-0",
+            query: &corpus.target_query,
+            filter: Filter::default(),
+            since: "",
+            centered_active: true,
+            cap: 0,
+        },
+        Case {
+            label: "no-answer EV reject",
+            query: &noise_query,
+            filter: Filter::default(),
+            since: "",
+            centered_active: true,
+            cap: 10,
+        },
+        Case {
+            label: "feeder+since filtered",
+            query: &corpus.target_query,
+            filter: Filter {
+                since: None,
+                feeders: vec![Feeder::Note, Feeder::Window],
+            },
+            since: "2026-09-10T00:00:00.000000000Z",
+            centered_active: true,
+            cap: 10,
+        },
+        Case {
+            label: "small-corpus fallback",
+            query: &corpus.target_query,
+            filter: Filter::default(),
+            since: "",
+            centered_active: false,
+            cap: 10,
+        },
+        Case {
+            label: "small-corpus filtered",
+            query: &corpus.target_query,
+            filter: Filter {
+                since: None,
+                feeders: vec![Feeder::Git],
+            },
+            since: "2026-09-05T00:00:00.000000000Z",
+            centered_active: false,
+            cap: 4,
+        },
+    ];
+
+    for c in &cases {
+        let expected = rank_aos_reference(
+            &corpus,
+            c.centered_active,
+            c.query,
+            &c.filter,
+            c.since,
+            c.cap,
+        );
+        let actual = rank_soa_candidate(
+            &corpus,
+            c.centered_active,
+            c.query,
+            &c.filter,
+            c.since,
+            c.cap,
+        );
+        assert_eq!(
+            actual, expected,
+            "SoA diverged from AoS scalar on {}",
+            c.label
+        );
+        if c.label == "unfiltered match top-5" {
+            assert_eq!(actual.len(), 5, "semantic matches must clear EV gate");
+        }
+        if c.label == "no-answer EV reject" {
+            assert!(
+                actual.is_empty(),
+                "unrelated query must be rejected by EV gate"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_vector_scan_aos_vs_soa() {
+    use std::hint::black_box;
+
+    for &n in &[10_000usize, 30_000usize] {
+        let corpus = build_synthetic_corpus(n, false);
+        let query = &corpus.target_query;
+        let filter_none = Filter::default();
+        let filter_sub = Filter {
+            since: None,
+            feeders: vec![Feeder::Note, Feeder::Git],
+        };
+        let since_sub = "2026-09-10T00:00:00.000000000Z";
+        let cap = 20usize;
+
+        // Verify exact bit-for-bit parity before timing.
+        assert_eq!(
+            rank_aos_reference(&corpus, true, query, &filter_none, "", cap),
+            rank_soa_candidate(&corpus, true, query, &filter_none, "", cap)
+        );
+        assert_eq!(
+            rank_aos_reference(&corpus, true, query, &filter_sub, since_sub, cap),
+            rank_soa_candidate(&corpus, true, query, &filter_sub, since_sub, cap)
+        );
+
+        let iters = if n == 10_000 { 100 } else { 40 };
+        for (mode, filter, since) in [
+            ("unfiltered", &filter_none, ""),
+            ("filtered", &filter_sub, since_sub),
+        ] {
+            for _ in 0..5 {
+                black_box(rank_aos_reference(&corpus, true, query, filter, since, cap));
+                black_box(rank_soa_candidate(&corpus, true, query, filter, since, cap));
+            }
+            let mut aos_us = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let r = rank_aos_reference(
+                    black_box(&corpus),
+                    true,
+                    black_box(query),
+                    filter,
+                    since,
+                    cap,
+                );
+                aos_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                black_box(r);
+            }
+            let mut soa_us = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let r = rank_soa_candidate(
+                    black_box(&corpus),
+                    true,
+                    black_box(query),
+                    filter,
+                    since,
+                    cap,
+                );
+                soa_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                black_box(r);
+            }
+            aos_us.sort_by(f64::total_cmp);
+            soa_us.sort_by(f64::total_cmp);
+            let aos_med = aos_us[iters / 2];
+            let soa_med = soa_us[iters / 2];
+            eprintln!(
+                "[BENCH vector_scan n={n} {mode}] AoS scalar median={aos_med:.1} us | SoA 8-way+select median={soa_med:.1} us | speedup={:.2}x",
+                aos_med / soa_med
+            );
+        }
+    }
+}
