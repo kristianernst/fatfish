@@ -17,7 +17,9 @@ pub use consent::{Ask, Consent, Hold, Set};
 pub(crate) use ingest::Item;
 pub use ingest::{Ingested, Issue, Line, Reject, looks_secret};
 pub use keyfile::read_key_bytes;
-use keyfile::{KeyPublish, key_dir_private, read_key, reap_stale_key_temps, write_key};
+use keyfile::{
+    KeyPublish, key_dir_private, read_key, reap_stale_init_dirs, reap_stale_key_temps, write_key,
+};
 pub use lens::Window;
 pub use moments::{Moment, group_moments_with_images};
 pub use status::{Continuity, Gap, Health, Source, State};
@@ -58,13 +60,15 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 const INGEST: &str = "secret_detected text_too_large unknown_field invalid_json \
     unsupported_version unknown_feeder empty_text field_too_long field_invalid batch_too_large \
     not_found source_disabled source_paused appshot_excluded_app appshot_private_window \
-    window_images_disabled invalid_image image_not_found view_exists view_unsafe";
+    window_images_disabled invalid_image image_not_found view_exists view_unsafe \
+    storage_quota_exceeded";
 /// Exit 2: carry on without fatfish, do not retry. The journal's own
 /// refusals (`journal::exit_code`) are all here, so none reads as `internal`.
 const BLOCKED: &str = "not_initialized key_missing key_permissions_too_open key_invalid \
-    wrong_key journal_schema_version_blocked \
+    key_unreadable wrong_key journal_schema_version_blocked \
     sqlcipher_build_not_verified workspace_mismatch internal journal_missing \
-    journal_snapshot_unavailable journal_gap_feeder_unknown";
+    journal_snapshot_unavailable journal_gap_feeder_unknown \
+    storage_full journal_read_only journal_corrupt journal_io_error";
 /// Exit 3 and 64.
 const OTHER: &str = "journal_writer_already_open usage budget_invalid";
 
@@ -95,6 +99,11 @@ impl Error {
     pub fn of(code: &str) -> Self {
         let code = match code {
             "sqlite_query_26" => "wrong_key",
+            "sqlite_query_13" | "journal_storage_reserve" => "storage_full",
+            "sqlite_query_8" => "journal_read_only",
+            "sqlite_query_11" => "journal_corrupt",
+            "sqlite_query_10" => "journal_io_error",
+            "sqlite_query_5" | "journal_wal_reader_blocked" => "journal_writer_already_open",
             "journal_missing_no_reset" => "journal_missing",
             "inspector_query_invalid" | "inspector_limit_invalid" => "usage",
             code => codes(INGEST)
@@ -302,7 +311,10 @@ pub struct Engine {
 }
 
 fn storage_write_error(journal: &mut Journal) -> Error {
-    Error::with_detail("internal", journal.take_last_storage_error())
+    match journal.take_last_storage_error() {
+        Some(cause) => Error::from(cause),
+        None => Error::of("internal"),
+    }
 }
 
 /// Content-free mid-batch failure note: kind + line number, never line text.
@@ -339,19 +351,55 @@ impl Engine {
         if let Some(dir) = paths.key.parent() {
             reap_stale_key_temps(dir);
         }
-        // A racer published its key first: that is `AlreadyInitialized`, not a
-        // failure, and its journal may still be appearing (waited out below).
-        if write_key(&paths.key, &key)? == KeyPublish::LostRace {
-            return already_initialized(paths, clock, wait);
-        }
-        exclude_from_backup(&paths.key);
-        drop(Journal::open_at_with_views(
-            &paths.journal,
+        let journal_parent = paths
+            .journal
+            .parent()
+            .ok_or_else(|| Error::of("internal"))?;
+        reap_stale_init_dirs(journal_parent);
+
+        // Initialize the encrypted journal in a private staging dir using the in-memory key
+        // BEFORE publishing `agents.key`: if SCHEMA fails (e.g. ENOSPC/EACCES), staging is
+        // removed and `--home` is left unbricked, while `paths.journal/journal.db` still never
+        // appears before `agents.key`.
+        let mut nonce = [0u8; 8];
+        fill_random(&mut nonce).map_err(|_| Error::of("internal"))?;
+        let staging = journal_parent.join(format!(
+            ".agents.init.{}.{:016x}",
+            std::process::id(),
+            u64::from_ne_bytes(nonce)
+        ));
+        match Journal::open_at_with_views(
+            &staging,
             key.as_ref(),
             true,
             Box::new(clock.clone()),
             Some(paths.views.clone()),
-        )?);
+        ) {
+            Ok(journal) => drop(journal),
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(Error::from(err));
+            }
+        }
+
+        // A racer published its key first: discard our staging dir and wait out its rename.
+        match write_key(&paths.key, &key) {
+            Ok(KeyPublish::Published) => {}
+            Ok(KeyPublish::LostRace) => {
+                let _ = fs::remove_dir_all(&staging);
+                return already_initialized(paths, clock, wait);
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(err);
+            }
+        }
+        exclude_from_backup(&paths.key);
+        if let Err(err) = fs::rename(&staging, &paths.journal) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(Error::with_detail("internal", Some(err.to_string())));
+        }
+        let _ = fs::File::open(journal_parent).and_then(|d| d.sync_all());
         drop(Self::open(paths, clock, wait)?);
         Ok(Init::Created)
     }
@@ -955,10 +1003,7 @@ pub trait Reads {
         now: OffsetDateTime,
         offset: &dyn Fn(i64) -> time::UtcOffset,
     ) -> Result<Vec<Moment>, Error> {
-        if !(1..=100).contains(&query.limit) {
-            return Err(Error::of("usage"));
-        }
-        let filter = filter(self.journal(), query)?;
+        let filter = filter_with_max_limit(self.journal(), query, 100)?;
         let fetch_limit = query.limit.saturating_mul(8).clamp(80, 400);
         let records = self
             .journal()
@@ -1126,7 +1171,15 @@ impl Engine {
 }
 
 fn filter(journal: &Journal, query: &Query) -> Result<Filter, Error> {
-    if !(1..=50).contains(&query.limit) || !(40..=2000).contains(&query.snippet_bytes) {
+    filter_with_max_limit(journal, query, 50)
+}
+
+fn filter_with_max_limit(
+    journal: &Journal,
+    query: &Query,
+    max_limit: usize,
+) -> Result<Filter, Error> {
+    if !(1..=max_limit).contains(&query.limit) || !(40..=2000).contains(&query.snippet_bytes) {
         return Err(Error::of("usage"));
     }
     let since = query
@@ -1140,7 +1193,8 @@ fn filter(journal: &Journal, query: &Query) -> Result<Filter, Error> {
     })
 }
 
-/// `2h`, `1d` or an RFC 3339 time, by the engine's clock.
+/// `2h`, `1d` or an RFC 3339 time, canonicalized to UTC (`YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ`)
+/// so lexicographical comparisons in SQL and `views.rs` always agree.
 fn since(journal: &Journal, spec: &str) -> Result<String, Error> {
     let count = |n: &str, unit: u64| n.parse::<u64>().ok()?.checked_mul(unit);
     let ns = match spec.split_at_checked(spec.len().saturating_sub(1)) {
@@ -1152,7 +1206,7 @@ fn since(journal: &Journal, spec: &str) -> Result<String, Error> {
         Some(ns) => journal.wall_now_ns().checked_sub(ns).map(wall_utc),
         None => OffsetDateTime::parse(spec, &Rfc3339)
             .ok()
-            .map(|_| spec.to_owned()),
+            .map(journal::format_utc),
     }
     .ok_or_else(|| Error::of("usage"))
 }

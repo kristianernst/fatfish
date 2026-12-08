@@ -134,10 +134,41 @@ fn ensure_private_views_dir(views_dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Verifies an already-materialized default-cache view file is a regular owner-only file
+/// (never a symlink) with byte-identical contents before reusing it.
+fn verify_reusable_cache_view(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(dest).map_err(|_| Error::of("view_unsafe"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(Error::of("view_unsafe"));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid || meta.mode() & 0o077 != 0 {
+        return Err(Error::of("view_unsafe"));
+    }
+    let mut existing = Vec::new();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dest)
+        .map_err(|_| Error::of("view_unsafe"))?;
+    file.read_to_end(&mut existing)
+        .map_err(|_| Error::of("view_unsafe"))?;
+    if existing == bytes {
+        exclude_from_backup(dest);
+        return Ok(());
+    }
+    Err(Error::of("view_exists"))
+}
+
 /// Writes an image view file atomically (`0600` + `O_NOFOLLOW | O_EXCL` temp + `hard_link`),
 /// refusing symlinks and never clobbering existing files blindly. Sets the Time Machine
 /// exclusion xattr on macOS before publish.
-fn write_view_atomically(dest: &Path, bytes: &[u8], explicit_out: bool) -> Result<(), Error> {
+pub(super) fn write_view_atomically(
+    dest: &Path,
+    bytes: &[u8],
+    explicit_out: bool,
+) -> Result<(), Error> {
     let dir = dest.parent().ok_or_else(|| Error::of("usage"))?;
     let dir_ok = if explicit_out {
         fs::metadata(dir).is_ok_and(|m| m.is_dir())
@@ -155,25 +186,7 @@ fn write_view_atomically(dest: &Path, bytes: &[u8], explicit_out: bool) -> Resul
             if explicit_out {
                 return Err(Error::of("view_exists"));
             }
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let euid = unsafe { libc::geteuid() };
-            if meta.uid() != euid || meta.mode() & 0o077 != 0 {
-                return Err(Error::of("view_unsafe"));
-            }
-            // Default cache path: reuse only when byte-identical; never clobber divergent data.
-            let mut existing = Vec::new();
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(dest)
-                .map_err(|_| Error::of("view_unsafe"))?;
-            file.read_to_end(&mut existing)
-                .map_err(|_| Error::of("view_unsafe"))?;
-            if existing == bytes {
-                exclude_from_backup(dest);
-                return Ok(());
-            }
-            return Err(Error::of("view_exists"));
+            return verify_reusable_cache_view(dest, bytes);
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(_) => return Err(Error::of("view_unsafe")),
@@ -201,7 +214,12 @@ fn write_view_atomically(dest: &Path, bytes: &[u8], explicit_out: bool) -> Resul
     let _ = fs::remove_file(&tmp);
     match written {
         Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(Error::of("view_exists")),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            if !explicit_out {
+                return verify_reusable_cache_view(dest, bytes);
+            }
+            return Err(Error::of("view_exists"));
+        }
         Err(_) => return Err(Error::of("internal")),
     }
     exclude_from_backup(dest);

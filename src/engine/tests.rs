@@ -974,7 +974,7 @@ fn reads_filter_and_refuse_out_of_range_values() {
 fn every_code_has_its_exit_and_anything_else_is_internal() {
     assert_eq!(
         [INGEST, BLOCKED, OTHER].map(|list| codes(list).count()),
-        [20, 12, 3]
+        [21, 17, 3]
     );
     let exits = codes(INGEST)
         .map(|c| (c, 1))
@@ -995,6 +995,13 @@ fn every_code_has_its_exit_and_anything_else_is_internal() {
     }
     for (internal, code) in [
         ("sqlite_query_26", "wrong_key"),
+        ("sqlite_query_13", "storage_full"),
+        ("journal_storage_reserve", "storage_full"),
+        ("sqlite_query_8", "journal_read_only"),
+        ("sqlite_query_11", "journal_corrupt"),
+        ("sqlite_query_10", "journal_io_error"),
+        ("sqlite_query_5", "journal_writer_already_open"),
+        ("journal_wal_reader_blocked", "journal_writer_already_open"),
         ("journal_missing_no_reset", "journal_missing"),
         ("inspector_query_invalid", "usage"),
         ("journal_scope_mismatch", "internal"),
@@ -1802,4 +1809,157 @@ fn captured_that_is_not_a_real_utc_time_is_refused() {
     };
     assert_eq!(results, [time(), time(), time(), time()]);
     assert!(engine.recent(&Query::default()).unwrap().is_empty());
+}
+
+/// Failed `init` before journal creation completes must never publish `agents.key` or
+/// brick `--home`: once the underlying error clears, retrying `init` succeeds cleanly,
+/// and stale `.agents.init.<dead_pid>.*` staging directories are reaped.
+#[test]
+fn failed_init_does_not_brick_home_and_reaps_stale_staging_dirs() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = TempDir(
+        std::env::temp_dir().join(format!("fatfish-partial-init-{}", random_uuid().unwrap())),
+    );
+    let key_dir = root.0.join("cfg");
+    let data_dir = root.0.join("data");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&key_dir)
+        .unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&data_dir)
+        .unwrap();
+    let paths = Paths {
+        key: key_dir.join("agents.key"),
+        journal: data_dir.join("agents"),
+        views: root.0.join("views"),
+    };
+    let clock: Rc<dyn WallClock> = Rc::new(ManualClock::new(OCT_1));
+
+    // Plant a stale staging dir from a dead pid to confirm reaping too.
+    let stale_stage = data_dir.join(format!(".agents.init.{}.0000000000000001", dead_pid()));
+    DirBuilder::new().mode(0o700).create(&stale_stage).unwrap();
+
+    // Make journal parent read-only so staging journal creation fails.
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let err = Engine::init(&paths, clock.clone(), Duration::ZERO);
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        err.is_err(),
+        "init must fail when journal parent is read-only"
+    );
+    assert!(
+        !paths.key.exists(),
+        "failed init must NOT write agents.key before SCHEMA succeeds"
+    );
+    assert!(
+        !paths.journal.exists(),
+        "failed init must NOT publish partial agents/ directory"
+    );
+
+    // Retry after fixing permissions succeeds cleanly and reaps stale staging dir.
+    let created = Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
+    assert!(matches!(created, Init::Created));
+    assert!(
+        !stale_stage.exists(),
+        "stale init staging dir must be reaped"
+    );
+    assert!(Engine::open(&paths, clock, Duration::ZERO).is_ok());
+}
+
+/// `chmod 000 agents.key` (EACCES) reports `key_unreadable`, not `key_invalid`.
+#[test]
+fn unreadable_keyfile_reports_key_unreadable_not_key_invalid() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let home = Home::new();
+    drop(home.init());
+    fs::set_permissions(&home.paths.key, fs::Permissions::from_mode(0o000)).unwrap();
+    let err_code = code(home.open());
+    fs::set_permissions(&home.paths.key, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(err_code, "key_unreadable");
+    assert!(home.open().is_ok());
+}
+
+/// Concurrent default-cache view materializations racing on `hard_link` reuse the identical
+/// cache file instead of returning spurious `view_exists`, while explicit `--out` still refuses.
+#[test]
+fn concurrent_default_cache_view_writes_succeed_without_view_exists() {
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("fatfish-view-race-{}", random_uuid().unwrap())));
+    DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+    let payload: std::sync::Arc<[u8]> =
+        std::sync::Arc::from(b"RIFF....WEBPVP8 synthetic-image-bytes".as_slice());
+
+    for round in 0..8usize {
+        let dest = std::sync::Arc::new(dir.0.join(format!("item-{round}.webp")));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dest = dest.clone();
+            let payload = payload.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                views::write_view_atomically(&dest, &payload, false)
+            }));
+        }
+        for h in handles {
+            assert!(
+                h.join().unwrap().is_ok(),
+                "concurrent default-cache materialization must not fail with view_exists"
+            );
+        }
+        // Explicit `--out` still refuses overwriting an existing file.
+        assert_eq!(
+            code(views::write_view_atomically(&dest, &payload, true)),
+            "view_exists"
+        );
+        // Divergent bytes at default cache path still fail closed.
+        assert_eq!(
+            code(views::write_view_atomically(
+                &dest,
+                b"different-bytes",
+                false
+            )),
+            "view_exists"
+        );
+    }
+}
+
+/// SQLITE_FULL during write surfaces `storage_full` instead of collapsing to `internal`.
+#[test]
+fn sqlite_full_surfaces_storage_full_instead_of_internal() {
+    let home = Home::new();
+    let mut engine = home.init();
+    let pages: i64 = match engine
+        .journal
+        .db()
+        .scalar("PRAGMA page_count", &[])
+        .unwrap()
+    {
+        Cell::Integer(n) => n,
+        other => panic!("unexpected page_count {other:?}"),
+    };
+    engine
+        .journal
+        .db()
+        .execute(&format!("PRAGMA max_page_count={}", pages + 1), &[])
+        .unwrap();
+    let big = format!(
+        r#"{{"v":1,"feeder":"note","text":"{}"}}"#,
+        "storagefullcanary ".repeat(1800)
+    );
+    let line = item_line(big.as_bytes());
+    let err = engine.store(&line).unwrap_err();
+    assert_eq!(err.code, "storage_full");
+    assert_eq!(err.exit_code(), 2);
 }

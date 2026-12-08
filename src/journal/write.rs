@@ -22,9 +22,9 @@ impl Journal {
         match result {
             Ok(value) => match self.db.execute(commit, &[]) {
                 Ok(()) => Ok(value),
-                Err(_) => {
+                Err(error) => {
                     self.rollback_item();
-                    Err(CommitError::Storage)
+                    Err(CommitError::StorageCause(error))
                 }
             },
             Err(error) => {
