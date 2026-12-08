@@ -820,7 +820,11 @@ fn ingest_rejects_lines_by_code_and_stores_no_secret() {
     let secrets = [
         "-----BEGIN RSA PRIVATE KEY-----".to_owned(),
         "ghp_x".into(),
+        "ghu_x".into(),
+        "ghr_x".into(),
         "github_pat_x".into(),
+        format!("Bearer {}", long(20)),
+        format!("bearer {}", long(20)),
         format!("sk-{}", long(20)),
         "sk-ant-x".into(),
         format!("AKIA{}", "A".repeat(16)),
