@@ -12,6 +12,8 @@ final class MediaCache {
 
     /// Downsampled thumbnails of recently visited moments' windows.
     private(set) var pictures: [MomentItem.ID: NSImage] = [:]
+    /// Items whose image lookup returned none (prevents stuck placeholders in mixed moments).
+    private(set) var missingPictures: Set<MomentItem.ID> = []
     /// Rasterized 36x36 app icons.
     private(set) var icons: [String: NSImage] = [:]
 
@@ -26,6 +28,7 @@ final class MediaCache {
         pictureGeneration += 1
         pictureCache.removeAll()
         pictures = [:]
+        missingPictures = []
         pictureLoading = []
     }
 
@@ -40,7 +43,7 @@ final class MediaCache {
     /// Lazily loads a single visible card's downsampled thumbnail off MainActor, unlinking the
     /// materialized view file immediately after `fstat` and maintaining a bounded LRU cache.
     func ensurePicture(for item: MomentItem, fetchURL: () async -> URL?) async {
-        if pictureCache.touch(item.id) != nil {
+        if pictureCache.touch(item.id) != nil || missingPictures.contains(item.id) {
             return
         }
         guard !pictureLoading.contains(item.id) else { return }
@@ -52,13 +55,20 @@ final class MediaCache {
             }
         }
 
-        guard let url = await fetchURL() else { return }
+        guard let url = await fetchURL() else {
+            if generation == pictureGeneration {
+                missingPictures.insert(item.id)
+            }
+            return
+        }
         // Always unlink & decode off MainActor so no materialized view file is left behind.
         let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 960)
         guard generation == pictureGeneration else { return }
         if let decoded {
             pictureCache.insert(decoded, for: item.id)
             pictures = pictureCache.storage
+        } else {
+            missingPictures.insert(item.id)
         }
     }
 

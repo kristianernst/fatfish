@@ -484,17 +484,57 @@ struct RealFatfishTests {
         let empty = Data(#"{"v":1,"app":"TextEdit","nodes":[]}"#.utf8)
         #expect(await client.capture(window: empty, app: "TextEdit") == .emptyWindow)
 
+        // End-to-end real window Pictures capture -> `fatfish capture --image --json` -> `moments()` -> `show --image`.
+        try await client.setWindowImages(true)
+        #expect(try await client.status().source(.window).imagesEnabled)
+        let bitmapCtx = try #require(CGContext(
+            data: nil, width: 160, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        bitmapCtx.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1))
+        bitmapCtx.fill(CGRect(x: 0, y: 0, width: 160, height: 100))
+        let syntheticCGImage = try #require(bitmapCtx.makeImage())
+        let encodedPNG = try #require(StrippedPNGEncoder.png(syntheticCGImage))
+        let imagePayload = WindowCaptureBridge.makeImagePayload(
+            pngData: encodedPNG.data,
+            width: encodedPNG.width,
+            height: encodedPNG.height,
+            originalWidth: 320,
+            originalHeight: 200,
+            pixelsPerUnit: 2.0)
+        let picturedWindow = try #require(WindowCaptureBridge.encodePayload(
+            app: AppIdentity(name: "TextEdit", bundleID: "com.apple.TextEdit"),
+            windowTitle: "Screenshot note",
+            nodes: [
+                WindowCaptureBridge.CapturedNode(depth: 0, role: "AXWindow", title: "Screenshot note"),
+                WindowCaptureBridge.CapturedNode(depth: 1, role: "AXTextArea", value: "Captured with real pixels"),
+            ],
+            image: imagePayload))
+        guard case .saved(let picturedShot?, "TextEdit", true) = await client.captureWithImage(window: picturedWindow, app: "TextEdit") else {
+            Issue.record("the window with picture was not stored")
+            return
+        }
+        let materializedURL = try #require(await client.image(of: picturedShot))
+        let loadedThumbnail = SecureImageLoader.loadAndUnlinkThumbnailSync(
+            atPath: materializedURL.path,
+            viewsDirectory: home.appending(path: "cache/views"),
+            maxPixelSize: 960)
+        #expect(loadedThumbnail != nil)
+        #expect(!FileManager.default.fileExists(atPath: materializedURL.path))
+
         let listed = try await client.moments()
         let allItems = listed.flatMap(\.items)
-        #expect(allItems.count == 2)
-        #expect(Set(allItems.map(\.id)) == Set([shot, note]))
+        #expect(allItems.count == 3)
+        #expect(Set(allItems.map(\.id)) == Set([shot, picturedShot, note]))
         let firstMoment = try #require(listed.first)
         // Server grouping scores the note title higher than the window title.
-        #expect(["Release notes", "Swapped the sleep for a clock"].contains(firstMoment.title))
+        #expect(["Release notes", "Screenshot note", "Swapped the sleep for a clock"].contains(firstMoment.title))
         let shotItem = try #require(allItems.first { $0.id == shot })
+        let picturedItem = try #require(allItems.first { $0.id == picturedShot })
         let noteItem = try #require(allItems.first { $0.id == note })
         #expect(shotItem.app.name == "TextEdit")
         #expect(shotItem.kind == .appshot)
+        #expect(picturedItem.hasImage)
         #expect(noteItem.title == "Swapped the sleep for a clock")
         #expect(noteItem.body == "Next: watch CI")
 
@@ -505,12 +545,16 @@ struct RealFatfishTests {
         #expect(status.source(.note).state == .paused)
         #expect(status.source(.window).isOn)
         #expect(status.source(.git).state == .off)
-        #expect(FishState(status: .success(status), permissions: PermissionStatus(accessibility: true, screenRecording: false)) == .live)
+        #expect(FishState(status: .success(status), permissions: PermissionStatus(accessibility: true, screenRecording: true)) == .live)
+        try await client.setWindowImages(false)
+        let textOnlyStatus = try await client.status()
+        #expect(!textOnlyStatus.source(.window).imagesEnabled)
+        #expect(FishState(status: .success(textOnlyStatus), permissions: PermissionStatus(accessibility: true, screenRecording: false)) == .live)
 
-        #expect(try await client.forgetPreview(.everything).items == 2)
+        #expect(try await client.forgetPreview(.everything).items == 3)
         #expect(try await client.forget(.item(shot)) == 1)
         await #expect(throws: FatfishError.notFound) { try await client.text(of: shot) }
-        #expect(try await client.forget(.everything) == 1)
+        #expect(try await client.forget(.everything) == 2)
         #expect(try await client.moments().isEmpty)
         // One `rpc` child serves the whole test.
         #expect(fake.spawns.filter { $0 == "rpc" }.count == 1)

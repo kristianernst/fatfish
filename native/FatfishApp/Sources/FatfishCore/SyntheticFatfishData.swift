@@ -67,7 +67,8 @@ public enum SyntheticFatfishData {
             SourceStatus(feeder: .shell, state: .paused, lastActiveAt: at(6, "18:02")),
             SourceStatus(feeder: .transcript, state: .idle, lastActiveAt: at(5, "15:10")),
             SourceStatus(feeder: .codex, state: .off),
-        ])
+        ],
+        globalGitHookInstalled: true)
 
     public static let forgetPreview = ForgetPreview(items: hits.count, firstAt: at(5, "15:02"), lastAt: at(7, "14:28"))
 
@@ -93,9 +94,12 @@ public enum SyntheticFatfishData {
 public actor SyntheticBackend: FatfishBackend {
     private var hits = SyntheticFatfishData.hits
     private var sources = SyntheticFatfishData.status.sources
+    private var globalGitHookState: GitHookState = .installed
     private var stored = 0
 
-    public init() {}
+    public init(globalGitHookState: GitHookState = .installed) {
+        self.globalGitHookState = globalGitHookState
+    }
 
     public func rpc(_ line: Data, id: Int) -> Data {
         guard let request = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
@@ -132,10 +136,22 @@ public actor SyntheticBackend: FatfishBackend {
         case "show" where options.has("--image"):
             // The made-up journal keeps no pictures. The app draws a stand-in for one.
             return Self.refusal("image_not_found")
+        case "capture" where options.has("--image"):
+            return Self.reply(captureWithImage(stdin ?? Data()))
         case "source":
             return Self.reply(source(options))
         case "forget":
             return Self.reply(forget(options))
+        case "feed-shell":
+            return syncFeeder(.shell)
+        case "feed-transcripts":
+            return syncFeeder(.transcript)
+        case "feed-codex":
+            return syncFeeder(.codex)
+        case "feed-cursor":
+            return syncFeeder(.cursor)
+        case "feed-git":
+            return feedGit(options)
         default:
             return Self.refusal("usage")
         }
@@ -146,19 +162,23 @@ public actor SyntheticBackend: FatfishBackend {
     }
 
     private func status() -> [String: Any] {
-        [
+        var object: [String: Any] = [
             "v": 1, "generated_at": SyntheticFatfishData.now.formatted(.iso8601), "stored_on": "this_device", "encrypted": true,
             "capture_enabled": sources.contains(where: \.isOn), "continuity": "healthy", "continuous_since": NSNull(),
             "gap": NSNull(),
             "sources": sources.map { source -> [String: Any] in
-                var object: [String: Any] = [
+                var entry: [String: Any] = [
                     "id": source.feeder.rawValue, "label": source.feeder.label, "state": source.state.rawValue, "detail": NSNull(),
                     "last_event_at": source.lastActiveAt.map { $0.formatted(.iso8601) } ?? NSNull(), "failed_at": NSNull(),
                 ]
-                if source.imagesEnabled { object["images_enabled"] = true }
-                return object
+                if source.imagesEnabled { entry["images_enabled"] = true }
+                return entry
             },
         ]
+        if globalGitHookState == .installed {
+            object["global_git_hook"] = "installed"
+        }
+        return object
     }
 
     private func list(feeders: [String], terms: [String] = []) -> [Hit] {
@@ -231,6 +251,19 @@ public actor SyntheticBackend: FatfishBackend {
         return store("window", locator: app, text: text, image: sources.first { $0.feeder == .window }?.imagesEnabled ?? false)
     }
 
+    private func captureWithImage(_ payload: Data) -> Result<[String: Any], Refusal> {
+        guard let tree = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+            let app = tree["app"] as? String,
+            let nodes = tree["nodes"] as? [[String: Any]],
+            let image = tree["image"] as? [String: Any],
+            let mime = image["mime_type"] as? String,
+            let b64 = image["data_base64"] as? String,
+            !mime.isEmpty, !b64.isEmpty
+        else { return .success(["status": "rejected", "code": "invalid_image"]) }
+        let text = nodes.flatMap { [$0["title"] as? String, $0["value"] as? String] }.compactMap { $0 }.joined(separator: "\n")
+        return store("window", locator: app, text: text, image: sources.first { $0.feeder == .window }?.imagesEnabled ?? false)
+    }
+
     private func source(_ options: Options) -> Result<[String: Any], Refusal> {
         guard options.words.count == 2, let action = SourceAction(rawValue: options.words[0]),
             let feeder = Feeder.allCases.first(where: { $0.cliName == options.words[1] })
@@ -254,6 +287,46 @@ public actor SyntheticBackend: FatfishBackend {
         sources.append(SourceStatus(feeder: feeder, state: state, lastActiveAt: old.lastActiveAt, imagesEnabled: images))
         sources.sort { Feeder.allCases.firstIndex(of: $0.feeder)! < Feeder.allCases.firstIndex(of: $1.feeder)! }
         return .success(["v": 1, "ok": true, "source": feeder.cliName, "state": state == .off || state == .paused ? state.rawValue : "enabled"])
+    }
+
+    private func syncFeeder(_ feeder: Feeder) -> Data {
+        let state = sources.first { $0.feeder == feeder }?.state ?? .off
+        switch state {
+        case .off:
+            return Self.line(["v": 1, "line": 1, "status": "rejected", "code": "source_disabled"])
+        case .paused:
+            return Self.line(["v": 1, "line": 1, "status": "rejected", "code": "source_paused"])
+        case .live, .idle, .enabled, .failed:
+            return Data()
+        }
+    }
+
+    private func feedGit(_ options: Options) -> Data {
+        guard options.has("--global"), options.words.count == 2, options.words[0] == "hook" else {
+            return Self.refusal("usage")
+        }
+        switch options.words[1] {
+        case "status":
+            return Data("\(globalGitHookState.rawValue)\n".utf8)
+        case "install":
+            if globalGitHookState == .foreign {
+                return Data()
+            }
+            globalGitHookState = .installed
+            return Data("installed\n".utf8)
+        case "uninstall":
+            switch globalGitHookState {
+            case .absent:
+                return Data("absent\n".utf8)
+            case .foreign:
+                return Data("foreign\n".utf8)
+            case .installed:
+                globalGitHookState = .absent
+                return Data("removed\n".utf8)
+            }
+        default:
+            return Self.refusal("usage")
+        }
     }
 
     private func forget(_ options: Options) -> Result<[String: Any], Refusal> {

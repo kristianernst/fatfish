@@ -1,45 +1,175 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
+import Darwin
 import FatfishCore
+import Foundation
+import ScreenCaptureKit
 
-/// The front window, read through Accessibility and stored with `fatfish capture`. Which text to
-/// keep is the CLI's call (engine::Window). This enforces Layer-1 exclusions and window consent
-/// BEFORE touching Accessibility, never reads a secure field's metadata/value/children, caps total
-/// collected bytes and walk wall-clock time, and uses typed `JSONEncoder` (never `try!`).
+/// The front window, read through Accessibility (and optionally ScreenCaptureKit when `Pictures`
+/// is enabled and Screen Recording is allowed) and stored with `fatfish capture`.
+///
+/// Enforces Layer-1 exclusions and window consent BEFORE touching Accessibility or ScreenCaptureKit,
+/// fails closed (capturing NEITHER text NOR pixels) whenever any secure text field is present or
+/// focused or a window/app is excluded, caps total collected bytes and walk wall-clock time, strips
+/// image metadata, zeroizes transient image/JSON buffers, and uses typed `JSONEncoder` (never `try!`).
 public enum WindowCaptureBridge {
     public static let maxAxNodes = 20_000
     /// The most of one value that is sent: the end of a long text, where a terminal's news is.
     static let maxValueCharacters = 1_000_000
     /// Total collected UTF-8 text budget per walk (safely below `fatfish`'s 8 MiB `MAX_INPUT_BYTES`).
     static let maxTotalTextBytes = 4 * 1024 * 1024
+    /// Maximum JSON payload sent to `fatfish capture --image --json` (matches Rust `MAX_IMAGE_INPUT_BYTES`).
+    static let maxImageInputBytes = 16 * 1024 * 1024
     /// Overall wall-clock deadline for one AX tree walk.
     static let maxWalkDuration: Duration = .seconds(5)
 
     enum Refusal: Error {
-        case noWindow, secureFieldFocused, excludedApp, privateWindow, tooLarge, serializationFailed
+        case noWindow, secureFieldFocused, secureFieldPresent, excludedApp, privateWindow, tooLarge, serializationFailed
     }
 
-    private struct CapturedNode: Encodable {
-        let depth: Int
-        let role: String?
-        let subrole: String?
-        let title: String?
-        let description: String?
-        let value: String?
-        let url: String?
-        let selected: Bool?
-        let focused: Bool?
+    package struct CapturedNode: Encodable, Sendable {
+        package let depth: Int
+        package let role: String?
+        package let subrole: String?
+        package let title: String?
+        package let description: String?
+        package let value: String?
+        package let url: String?
+        package let selected: Bool?
+        package let focused: Bool?
+
+        package init(
+            depth: Int,
+            role: String? = nil,
+            subrole: String? = nil,
+            title: String? = nil,
+            description: String? = nil,
+            value: String? = nil,
+            url: String? = nil,
+            selected: Bool? = nil,
+            focused: Bool? = nil
+        ) {
+            self.depth = depth
+            self.role = role
+            self.subrole = subrole
+            self.title = title
+            self.description = description
+            self.value = value
+            self.url = url
+            self.selected = selected
+            self.focused = focused
+        }
     }
 
-    private struct CapturedWindow: Encodable {
+    package struct CaptureRectPayload: Encodable, Equatable, Sendable {
+        package let x: UInt32
+        package let y: UInt32
+        package let width: UInt32
+        package let height: UInt32
+
+        package init(x: UInt32, y: UInt32, width: UInt32, height: UInt32) {
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+        }
+    }
+
+    /// Wire shape matching Rust `CaptureImageJson` in `src/appshot/mod.rs`.
+    package struct CaptureImagePayload: Encodable, Equatable, Sendable {
+        package let mimeType: String
+        package let dataBase64: String
+        package let width: UInt32
+        package let height: UInt32
+        package let originalWidth: UInt32
+        package let originalHeight: UInt32
+        package let pixelsPerUnit: Double
+        package let secureRects: [CaptureRectPayload]
+        package let opaqueMasksInStoredPixels: [CaptureRectPayload]
+
+        enum CodingKeys: String, CodingKey {
+            case mimeType = "mime_type"
+            case dataBase64 = "data_base64"
+            case width, height
+            case originalWidth = "original_width"
+            case originalHeight = "original_height"
+            case pixelsPerUnit = "pixels_per_unit"
+            case secureRects = "secure_rects"
+            case opaqueMasksInStoredPixels = "opaque_masks_in_stored_pixels"
+        }
+
+        package init(
+            mimeType: String,
+            dataBase64: String,
+            width: UInt32,
+            height: UInt32,
+            originalWidth: UInt32,
+            originalHeight: UInt32,
+            pixelsPerUnit: Double,
+            secureRects: [CaptureRectPayload] = [],
+            opaqueMasksInStoredPixels: [CaptureRectPayload] = []
+        ) {
+            self.mimeType = mimeType
+            self.dataBase64 = dataBase64
+            self.width = width
+            self.height = height
+            self.originalWidth = originalWidth
+            self.originalHeight = originalHeight
+            self.pixelsPerUnit = pixelsPerUnit
+            self.secureRects = secureRects
+            self.opaqueMasksInStoredPixels = opaqueMasksInStoredPixels
+        }
+    }
+
+    private struct CapturedWindowPayload: Encodable {
         let v: Int
         let app: String
         let bundle: String
+        let windowTitle: String?
+        let nodes: [CapturedNode]
+        let image: CaptureImagePayload?
+
+        enum CodingKeys: String, CodingKey {
+            case v, app, bundle
+            case windowTitle = "window_title"
+            case nodes, image
+        }
+    }
+
+    private struct WalkResult: Sendable {
+        let title: String
+        let frame: CGRect?
         let nodes: [CapturedNode]
     }
 
+    private struct CapturedBitmap: Sendable {
+        let pngData: Data
+        let width: Int
+        let height: Int
+        let originalWidth: Int
+        let originalHeight: Int
+        let pixelsPerUnit: Double
+    }
+
+    private enum ScreenshotOutcome: Sendable {
+        case captured(CapturedBitmap)
+        case unavailable
+        case refused(Refusal)
+    }
+
+    package struct WindowCandidate: Sendable {
+        package let frame: CGRect
+        package let title: String?
+
+        package init(frame: CGRect, title: String?) {
+            self.frame = frame
+            self.title = title
+        }
+    }
+
     /// Captures the window in front and says what became of it. Consent and Layer-1 exclusions are
-    /// checked BEFORE touching Accessibility, and permission is read without prompting.
+    /// checked BEFORE touching Accessibility or ScreenCaptureKit, and permissions are read without prompting.
     @MainActor
     public static func captureFrontWindow(into client: FatfishClient, now: Date = .now) async -> AppshotPreview {
         let front = NSWorkspace.shared.frontmostApplication.flatMap { $0.processIdentifier == getpid() ? nil : $0 }
@@ -47,17 +177,19 @@ public enum WindowCaptureBridge {
         func preview(_ title: String, _ outcome: CaptureOutcome) -> AppshotPreview {
             AppshotPreview(id: UUID().uuidString, app: app, windowTitle: title, capturedAt: now, outcome: outcome)
         }
-        // Layer-1 bundle denylist: never touch AXUIElement or mutate AXManualAccessibility on excluded apps.
+        // Layer-1 bundle denylist: never touch AXUIElement, AXManualAccessibility, or ScreenCaptureKit on excluded apps.
         if front != nil, WindowExclusion.isExcludedApp(bundleID: app.bundleID, appName: app.name) {
             return preview("", .excludedApp(name: app.name))
         }
-        // Consent gate: never walk Accessibility when window capture is off or paused.
+        // Consent gate: never walk Accessibility or ScreenCaptureKit when window capture is off or paused.
+        let imagesEnabled: Bool
         do {
             let status = try await client.status()
-            switch status.source(.window).state {
+            let windowStatus = status.source(.window)
+            switch windowStatus.state {
             case .off: return preview("", .captureOff)
             case .paused: return preview("", .capturePaused)
-            default: break
+            default: imagesEnabled = windowStatus.imagesEnabled
             }
         } catch {
             return preview("", CaptureOutcome(error: error))
@@ -67,26 +199,266 @@ public enum WindowCaptureBridge {
             return preview("", .failed("Bring the window you want to capture to the front"))
         }
         // Accessibility calls block on the other app, so they stay off the main actor and the shared pool.
-        let read: Result<(title: String, tree: Data), Refusal> = await withCheckedContinuation { continuation in
+        let walked: Result<WalkResult, Refusal> = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: Result { () throws(Refusal) in try tree(pid: pid, app: app) })
+                continuation.resume(returning: Result { () throws(Refusal) in try walkWindow(pid: pid, app: app) })
             }
         }
-        switch read {
-        case .success(let window): return preview(window.title, await client.capture(window: window.tree, app: app.name))
-        case .failure(.noWindow): return preview("", .failed("There's no window in front to capture"))
-        case .failure(.secureFieldFocused): return preview("", .failed("Not captured while a password field is focused"))
-        case .failure(.excludedApp): return preview("", .excludedApp(name: app.name))
-        case .failure(.privateWindow): return preview("", .failed("Private windows are never captured"))
-        case .failure(.tooLarge): return preview("", .failed("This window is too large to capture"))
-        case .failure(.serializationFailed): return preview("", .failed("This couldn't be saved"))
+        let window: WalkResult
+        switch walked {
+        case .success(let result): window = result
+        case .failure(let refusal): return preview("", outcome(for: refusal, appName: app.name))
         }
+
+        // Capture pixels ONLY when Pictures consent is ON and Screen Recording is already granted
+        // (and after Layer-1 exclusions + secure-field checks passed).
+        if imagesEnabled && CGPreflightScreenCaptureAccess() {
+            let screenshot = await captureWindowBitmap(
+                pid: pid,
+                app: app,
+                targetFrame: window.frame,
+                targetTitle: window.title
+            )
+            switch screenshot {
+            case .refused(let refusal):
+                // Fail closed: privacy refusal during screenshot capture drops BOTH text and pixels.
+                return preview("", outcome(for: refusal, appName: app.name))
+            case .captured(let bitmap):
+                // Post-capture secure-field re-check closes any narrow race while pixels were grabbed.
+                let secureNow = await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        continuation.resume(returning: isSecureFieldFocused(pid: pid))
+                    }
+                }
+                if secureNow {
+                    var stale = bitmap.pngData
+                    scrubData(&stale)
+                    return preview("", outcome(for: .secureFieldFocused, appName: app.name))
+                }
+                if var imagePayloadData = encodePayloadWithBitmap(app: app, windowTitle: window.title, nodes: window.nodes, bitmap: bitmap),
+                    imagePayloadData.count <= maxImageInputBytes
+                {
+                    defer { scrubData(&imagePayloadData) }
+                    let stored = await client.captureWithImage(window: imagePayloadData, app: app.name)
+                    return preview(window.title, stored)
+                }
+            case .unavailable:
+                // Transient ScreenCaptureKit unavailability falls back gracefully to text-only capture.
+                break
+            }
+        }
+
+        guard var textOnly = encodePayload(app: app, windowTitle: nil, nodes: window.nodes, image: nil) else {
+            return preview("", .failed("This couldn't be saved"))
+        }
+        defer { scrubData(&textOnly) }
+        return preview(window.title, await client.capture(window: textOnly, app: app.name))
+    }
+
+    private static func outcome(for refusal: Refusal, appName: String) -> CaptureOutcome {
+        switch refusal {
+        case .noWindow: .failed("There's no window in front to capture")
+        case .secureFieldFocused: .failed("Not captured while a password field is focused")
+        case .secureFieldPresent: .failed("Not captured: this window contains a password field")
+        case .excludedApp: .excludedApp(name: appName)
+        case .privateWindow: .failed("Private windows are never captured")
+        case .tooLarge: .failed("This window is too large to capture")
+        case .serializationFailed: .failed("This couldn't be saved")
+        }
+    }
+
+    /// Selects the front window matching `targetFrame` and/or `targetTitle` among on-screen
+    /// layer-0 windows for a single PID (ordered front-to-back).
+    package static func selectWindowIndex(
+        candidates: [WindowCandidate],
+        targetFrame: CGRect?,
+        targetTitle: String
+    ) -> Int? {
+        guard !candidates.isEmpty else { return nil }
+        let cleanTarget = targetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func framesMatch(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+            abs(a.minX - b.minX) <= tolerance
+                && abs(a.minY - b.minY) <= tolerance
+                && abs(a.width - b.width) <= tolerance
+                && abs(a.height - b.height) <= tolerance
+        }
+
+        func titleMatches(_ candidateTitle: String?) -> Bool {
+            guard !cleanTarget.isEmpty,
+                let raw = candidateTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            else { return false }
+            return raw == cleanTarget
+        }
+
+        if let targetFrame {
+            if let exact = candidates.firstIndex(where: { framesMatch($0.frame, targetFrame, tolerance: 4) && titleMatches($0.title) }) {
+                return exact
+            }
+            if let byFrame = candidates.firstIndex(where: { framesMatch($0.frame, targetFrame, tolerance: 8) }) {
+                return byFrame
+            }
+        }
+        if !cleanTarget.isEmpty, let byTitle = candidates.firstIndex(where: { titleMatches($0.title) }) {
+            return byTitle
+        }
+        return 0
+    }
+
+    /// Encodes a `CaptureJson` payload matching `src/appshot/mod.rs` and `engine::Window`.
+    package static func encodePayload(
+        app: AppIdentity,
+        windowTitle: String?,
+        nodes: [CapturedNode],
+        image: CaptureImagePayload?
+    ) -> Data? {
+        let title = windowTitle.flatMap { raw -> String? in
+            let cleaned = sanitizeText(raw)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        let payload = CapturedWindowPayload(
+            v: 1,
+            app: sanitizeText(app.name),
+            bundle: sanitizeText(app.bundleID ?? ""),
+            windowTitle: title,
+            nodes: nodes,
+            image: image
+        )
+        return autoreleasepool {
+            try? JSONEncoder().encode(payload)
+        }
+    }
+
+    /// Builds a `CaptureImagePayload` from stripped PNG bytes, scrubbing intermediate base64 buffers.
+    package static func makeImagePayload(
+        pngData: Data,
+        width: Int,
+        height: Int,
+        originalWidth: Int,
+        originalHeight: Int,
+        pixelsPerUnit: Double
+    ) -> CaptureImagePayload {
+        var b64Data = pngData.base64EncodedData()
+        defer { scrubData(&b64Data) }
+        let safeScale = (pixelsPerUnit.isFinite && pixelsPerUnit > 0 && pixelsPerUnit <= 16) ? pixelsPerUnit : 1.0
+        let safeWidth = UInt32(max(1, width))
+        let safeHeight = UInt32(max(1, height))
+        let safeOrigWidth = UInt32(max(originalWidth, width, 1))
+        let safeOrigHeight = UInt32(max(originalHeight, height, 1))
+        return CaptureImagePayload(
+            mimeType: "image/png",
+            dataBase64: String(decoding: b64Data, as: UTF8.self),
+            width: safeWidth,
+            height: safeHeight,
+            originalWidth: safeOrigWidth,
+            originalHeight: safeOrigHeight,
+            pixelsPerUnit: safeScale,
+            secureRects: [],
+            opaqueMasksInStoredPixels: []
+        )
+    }
+
+    private static func encodePayloadWithBitmap(
+        app: AppIdentity,
+        windowTitle: String,
+        nodes: [CapturedNode],
+        bitmap: CapturedBitmap
+    ) -> Data? {
+        var pngData = bitmap.pngData
+        defer { scrubData(&pngData) }
+        let image = makeImagePayload(
+            pngData: pngData,
+            width: bitmap.width,
+            height: bitmap.height,
+            originalWidth: bitmap.originalWidth,
+            originalHeight: bitmap.originalHeight,
+            pixelsPerUnit: bitmap.pixelsPerUnit
+        )
+        return encodePayload(app: app, windowTitle: windowTitle, nodes: nodes, image: image)
+    }
+
+    /// Captures only the single matched front window via an inclusion `SCContentFilter` and encodes
+    /// it as a metadata-free sRGB PNG (`<= 1568 px` long edge, `<= 4 MiB`).
+    private static func captureWindowBitmap(
+        pid: pid_t,
+        app: AppIdentity,
+        targetFrame: CGRect?,
+        targetTitle: String
+    ) async -> ScreenshotOutcome {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            let windows = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 }
+            let candidates = windows.map { WindowCandidate(frame: $0.frame, title: $0.title) }
+            guard let index = selectWindowIndex(candidates: candidates, targetFrame: targetFrame, targetTitle: targetTitle) else {
+                return .unavailable
+            }
+            let matched = windows[index]
+
+            // Defense-in-depth Layer-1 check against the live SCWindow's owning app and title.
+            let ownerBundle = matched.owningApplication?.bundleIdentifier ?? app.bundleID
+            let ownerName = matched.owningApplication?.applicationName ?? app.name
+            if WindowExclusion.isExcludedApp(bundleID: ownerBundle, appName: ownerName) {
+                return .refused(.excludedApp)
+            }
+            if let scTitle = matched.title,
+                let reason = WindowExclusion.checkWindowTitle(scTitle, bundleID: ownerBundle, appName: ownerName)
+            {
+                return .refused(reason == .privateWindow ? .privateWindow : .excludedApp)
+            }
+
+            let filter = SCContentFilter(desktopIndependentWindow: matched)
+            let scale = Double(filter.pointPixelScale)
+            let safeScale = (scale.isFinite && scale > 0 && scale <= 16) ? scale : 1.0
+            let rect = filter.contentRect
+            guard rect.width > 0, rect.height > 0 else { return .unavailable }
+            let originalWidth = max(1, Int((rect.width * safeScale).rounded()))
+            let originalHeight = max(1, Int((rect.height * safeScale).rounded()))
+            let fitted = StrippedPNGEncoder.fittedSize(width: originalWidth, height: originalHeight)
+
+            let configuration = SCStreamConfiguration()
+            configuration.width = fitted.width
+            configuration.height = fitted.height
+            configuration.scalesToFit = true
+            configuration.showsCursor = false
+            configuration.capturesAudio = false
+
+            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            guard let encoded = StrippedPNGEncoder.png(cgImage) else { return .unavailable }
+            return .captured(CapturedBitmap(
+                pngData: encoded.data,
+                width: encoded.width,
+                height: encoded.height,
+                originalWidth: originalWidth,
+                originalHeight: originalHeight,
+                pixelsPerUnit: safeScale
+            ))
+        } catch {
+            return .unavailable
+        }
+    }
+
+    private static func isSecureFieldFocused(pid: pid_t) -> Bool {
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.5)
+        guard let focused = AXHelper.element(AXHelper.attribute(application, kAXFocusedUIElementAttribute)) else {
+            return false
+        }
+        return AXHelper.isSecure(focused)
     }
 
     /// The focused window of `pid` as `fatfish capture` reads it: `{"v":1,"app":…,"bundle":…,"nodes":[…]}`,
     /// the nodes in document order and flat, each with its depth, which keeps a deep page under
     /// JSON's nesting limits.
     static func tree(pid: pid_t, app: AppIdentity) throws(Refusal) -> (title: String, tree: Data) {
+        let walked = try walkWindow(pid: pid, app: app)
+        guard let data = encodePayload(app: app, windowTitle: nil, nodes: walked.nodes, image: nil) else {
+            throw .serializationFailed
+        }
+        return (walked.title, data)
+    }
+
+    private static func walkWindow(pid: pid_t, app: AppIdentity) throws(Refusal) -> WalkResult {
         if WindowExclusion.isExcludedApp(bundleID: app.bundleID, appName: app.name) {
             throw .excludedApp
         }
@@ -106,12 +478,14 @@ public enum WindowCaptureBridge {
 
         // Check window title for private/incognito browsing or OS auth prompts BEFORE walking children.
         let windowTitle = sanitizeText(AXHelper.attribute(window, kAXTitleAttribute) as? String ?? "")
-        if let reason = WindowExclusion.checkWindowTitle(windowTitle, bundleID: app.bundleID) {
+        if let reason = WindowExclusion.checkWindowTitle(windowTitle, bundleID: app.bundleID, appName: app.name) {
             switch reason {
             case .privateWindow: throw .privateWindow
             case .excludedApp: throw .excludedApp
             }
         }
+
+        let windowFrame = axWindowFrame(window)
 
         // One round trip per node for everything but the value, which is asked for only once the
         // node is known not to be a secure field.
@@ -130,17 +504,12 @@ public enum WindowCaptureBridge {
             let values = read == .success ? raw as? [AnyObject] : nil
             let isFocused = focused.map { CFEqual($0, node) } == true
             if let values, values.count == 7 {
+                // Fail closed on any secure text field anywhere in the window: capture NEITHER text NOR pixels.
+                if AXHelper.isSecure(role: values[0], subrole: values[1]) {
+                    throw isFocused ? .secureFieldFocused : .secureFieldPresent
+                }
                 let role = (values[0] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
                 let subrole = (values[1] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
-                if AXHelper.isSecure(role: values[0], subrole: values[1]) {
-                    // Fail closed on secure nodes: skip title, description, value, url, and all children.
-                    nodes.append(CapturedNode(
-                        depth: depth, role: role, subrole: subrole,
-                        title: nil, description: nil, value: nil, url: nil, selected: nil,
-                        focused: isFocused ? true : nil
-                    ))
-                    continue
-                }
                 let title = (values[2] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
                 let desc = (values[3] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
                 let value: String? = (AXHelper.attribute(node, kAXValueAttribute) as? String).flatMap { rawValue in
@@ -169,20 +538,34 @@ public enum WindowCaptureBridge {
                 ))
             }
         }
-        let payload = CapturedWindow(
-            v: 1,
-            app: sanitizeText(app.name),
-            bundle: sanitizeText(app.bundleID ?? ""),
-            nodes: nodes
-        )
-        let data: Data? = autoreleasepool {
-            try? JSONEncoder().encode(payload)
-        }
-        guard let data else { throw .serializationFailed }
-        return (windowTitle, data)
+        return WalkResult(title: windowTitle, frame: windowFrame, nodes: nodes)
+    }
+
+    private static func axWindowFrame(_ window: AXUIElement) -> CGRect? {
+        guard let posObj = AXHelper.attribute(window, kAXPositionAttribute),
+            CFGetTypeID(posObj) == AXValueGetTypeID(),
+            let sizeObj = AXHelper.attribute(window, kAXSizeAttribute),
+            CFGetTypeID(sizeObj) == AXValueGetTypeID()
+        else { return nil }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        let posVal = unsafeDowncast(posObj, to: AXValue.self)
+        let sizeVal = unsafeDowncast(sizeObj, to: AXValue.self)
+        guard AXValueGetValue(posVal, .cgPoint, &origin),
+            AXValueGetValue(sizeVal, .cgSize, &size),
+            size.width > 0, size.height > 0
+        else { return nil }
+        return CGRect(origin: origin, size: size)
     }
 
     private static func sanitizeText(_ text: String) -> String {
         String(decoding: text.utf8, as: UTF8.self)
+    }
+
+    private static func scrubData(_ data: inout Data) {
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress, raw.count > 0 else { return }
+            _ = Darwin.memset_s(base, raw.count, 0, raw.count)
+        }
     }
 }

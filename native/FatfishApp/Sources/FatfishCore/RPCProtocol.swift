@@ -119,6 +119,71 @@ public enum RPCCodec {
         return result
     }
 
+    /// Parses zero or more JSONL report lines from `fatfish feed-* --json`.
+    /// Empty stdout (no items found or no history/transcript directory yet) yields zero counts.
+    /// A protocol refusal (`{"v":1,"ok":false,"code":"…"}`) throws the typed `FatfishError`.
+    public static func feedSyncResult(stdout: Data) throws(FatfishError) -> FeedSyncResult {
+        let lines = stdout.split(separator: 0x0A).filter { line in
+            !line.allSatisfy { $0 == 0x20 || $0 == 0x0D || $0 == 0x09 }
+        }
+        guard !lines.isEmpty else { return FeedSyncResult() }
+        let dec = decoder()
+        var stored = 0
+        var duplicates = 0
+        var rejected = 0
+        var gaps = 0
+        for line in lines {
+            if let refusal = try? dec.decode(Refusal.self, from: line), !refusal.ok {
+                throw FatfishError(code: refusal.code, retryable: refusal.retryable ?? false)
+            }
+            guard let report = try? dec.decode(FeedReportLine.self, from: line) else {
+                throw .unreadable
+            }
+            switch report.status {
+            case "ok":
+                stored += 1
+            case "dup":
+                duplicates += 1
+            case "gap":
+                gaps += 1
+            case "rejected":
+                if report.code == "source_disabled", stored == 0, duplicates == 0 {
+                    throw .sourceOff
+                }
+                if report.code == "source_paused", stored == 0, duplicates == 0 {
+                    throw .sourcePaused
+                }
+                rejected += 1
+            default:
+                throw .unreadable
+            }
+        }
+        return FeedSyncResult(stored: stored, duplicates: duplicates, rejected: rejected, gaps: gaps)
+    }
+
+    /// Parses plain-text or JSON refusal output from `fatfish feed-git hook status|install|uninstall --global`.
+    /// Returns `nil` when stdout is empty (e.g. `install` left a foreign `core.hooksPath` in place).
+    public static func gitHookState(stdout: Data) throws(FatfishError) -> GitHookState? {
+        guard let first = stdout.split(separator: 0x0A).first(where: { !$0.allSatisfy { $0 == 0x20 || $0 == 0x0D || $0 == 0x09 } }) else {
+            return nil
+        }
+        if let refusal = try? decoder().decode(Refusal.self, from: first), !refusal.ok {
+            throw FatfishError(code: refusal.code, retryable: refusal.retryable ?? false)
+        }
+        let word = String(decoding: first, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        switch word {
+        case "installed": return .installed
+        case "absent", "removed": return .absent
+        case "foreign": return .foreign
+        default: throw .unreadable
+        }
+    }
+
+    private struct FeedReportLine: Decodable {
+        let status: String
+        let code: String?
+    }
+
     private struct Reply<R: Decodable>: Decodable {
         let ok: Bool
         let result: R?
@@ -166,8 +231,8 @@ enum Timestamp {
     }
 }
 
-/// One stored item in `recent`, `search` and `recent --moments`. `image` is present and true
-/// only for a window stored with its picture.
+/// One stored item in `recent`, `search` and `recent --moments`. `image` or `has_image` is present
+/// and true for a window stored with its picture.
 struct Hit: Decodable, Hashable, Sendable {
     var id: String
     var feeder: String
@@ -176,6 +241,11 @@ struct Hit: Decodable, Hashable, Sendable {
     var at: String
     var snippet: String
     var image: Bool?
+    var hasImage: Bool?
+
+    var resolvedHasImage: Bool {
+        (image ?? false) || (hasImage ?? false)
+    }
 }
 
 extension MomentItem {
@@ -190,7 +260,7 @@ extension MomentItem {
             id: hit.id, kind: kind, app: AppIdentity(name: app), place: kind == .appshot ? nil : hit.locator,
             title: lines.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? app,
             body: lines.count > 1 ? lines[1].trimmingCharacters(in: .whitespacesAndNewlines) : "",
-            capturedAt: capturedAt, hasImage: hit.image ?? false)
+            capturedAt: capturedAt, hasImage: hit.resolvedHasImage)
     }
 }
 
@@ -237,14 +307,25 @@ struct MomentsReply: Decodable {
 
     /// The moments, holding the items `recent` listed. An id `recent` did not list (stored between
     /// the two reads) is left out until the next refresh, and so is a moment left with none.
+    /// When `entry.hasImage` is true and no item carried per-hit `image` / `has_image` yet, marks
+    /// window items in the moment as having an image so thumbnails load immediately.
     func moments(of items: [MomentItem]) throws(FatfishError) -> [Moment] {
         guard schemaVersion == 1 else { throw .unreadable }
         let byID = Dictionary(items.map { ($0.id, $0) }) { first, _ in first }
         return moments.compactMap { entry in
-            Moment(
+            var mapped = entry.itemIds.compactMap { byID[$0] }
+            if entry.hasImage, !mapped.contains(where: \.hasImage) {
+                mapped = mapped.map { item in
+                    guard item.kind == .appshot else { return item }
+                    return MomentItem(
+                        id: item.id, kind: item.kind, app: item.app, place: item.place,
+                        title: item.title, body: item.body, capturedAt: item.capturedAt, hasImage: true)
+                }
+            }
+            return Moment(
                 id: entry.id,
                 title: entry.title,
-                items: entry.itemIds.compactMap { byID[$0] },
+                items: mapped,
                 startedAt: Timestamp.date(entry.startedAt)
             )
         }
@@ -269,6 +350,7 @@ struct StatusReply: Decodable {
     let continuity: String?
     let gap: Gap?
     let sources: [Source]
+    let globalGitHook: String?
 
     /// A source or a state this app doesn't know, from a newer fatfish, is left out.
     var status: JournalStatus {
@@ -283,7 +365,11 @@ struct StatusReply: Decodable {
                 feeder: feeder, state: state, lastActiveAt: source.lastEventAt.flatMap(Timestamp.date),
                 imagesEnabled: source.imagesEnabled ?? false)
         }
-        return JournalStatus(captureEnabled: captureEnabled, continuity: continuity, sources: sources)
+        return JournalStatus(
+            captureEnabled: captureEnabled,
+            continuity: continuity,
+            sources: sources,
+            globalGitHookInstalled: globalGitHook == "installed")
     }
 }
 
@@ -302,10 +388,11 @@ struct ShownHit: Decodable {
     let at: String
     let text: String
     let image: Bool?
+    let hasImage: Bool?
 
     var hit: Hit {
         let truncated = String(text.prefix(2000))
-        return Hit(id: id, feeder: feeder, ref: ref, locator: locator, at: at, snippet: truncated, image: image)
+        return Hit(id: id, feeder: feeder, ref: ref, locator: locator, at: at, snippet: truncated, image: image, hasImage: hasImage)
     }
 }
 

@@ -128,6 +128,16 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(Timestamp.date("yesterday") == nil)
     }
 
+    @Test func hitDecodesBothImageAndHasImageFields() throws {
+        let withImage = #"{"v":1,"id":"a1","feeder":"window","ref":null,"locator":"Design","at":"2026-12-07T14:21:00Z","snippet":"Title","image":true}"#
+        let withHasImage = #"{"v":1,"id":"a2","feeder":"window","ref":null,"locator":"Design","at":"2026-12-07T14:21:00Z","snippet":"Title","has_image":true}"#
+        let hits = try RPCCodec.result([Hit].self, rpcReply: Data(#"{"id":1,"ok":true,"result":[\#(withImage),\#(withHasImage)]}"#.utf8))
+        let items = try hits.map { try MomentItem(hit: $0) }
+        #expect(items.count == 2)
+        #expect(items[0].hasImage)
+        #expect(items[1].hasImage)
+    }
+
     @Test func anItemWithNoReadableTimeIsNotShown() {
         let hit = Hit(id: "a", feeder: "note", at: "soon", snippet: "x")
         #expect(throws: FatfishError.unreadable) { try MomentItem(hit: hit) }
@@ -197,6 +207,12 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         let line = Self.healthy.replacingOccurrences(of: #""id":"note""#, with: #""id":"voice""#)
         #expect(try Self.status(line).sources.map(\.feeder) == [.git])
     }
+
+    @Test func globalGitHookStatusDecodesFromStatusLine() throws {
+        #expect(!(try Self.status(Self.healthy).globalGitHookInstalled))
+        let withHook = Self.healthy.dropLast() + #","global_git_hook":"installed"}"#
+        #expect(try Self.status(String(withHook)).globalGitHookInstalled)
+    }
 }
 
 /// The `recent --moments --json` line (src/engine/moments.rs).
@@ -230,6 +246,20 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(onlyB.first?.startedAt == Timestamp.date("2026-12-07T14:21:00Z"))
         // A moment of nothing `recent` listed is not shown.
         #expect(try Self.reply(Self.line).moments(of: []).isEmpty)
+    }
+
+    @Test func momentsPropagateEntryHasImageToWindowItemsWhenHitsOmitImageField() throws {
+        let lineWithImage = Self.line.replacingOccurrences(of: #""has_image":false"#, with: #""has_image":true"#)
+        let plainHits = [
+            Hit(id: "a", feeder: "window", locator: "Design", at: "2026-12-07T14:21:00Z", snippet: "Checkout redesign"),
+            Hit(id: "b", feeder: "git", ref: "9c41e07", locator: "checkout-web", at: "2026-12-07T14:28:00Z", snippet: "Keep Apple Pay above the card form"),
+        ].map { try! MomentItem(hit: $0) }
+
+        let moment = try #require(try Self.reply(lineWithImage).moments(of: plainHits).first)
+        let windowItem = try #require(moment.items.first { $0.id == "a" })
+        let gitItem = try #require(moment.items.first { $0.id == "b" })
+        #expect(windowItem.hasImage)
+        #expect(!gitItem.hasImage)
     }
 
     @Test func aNewerSchemaIsNotGuessedAt() throws {

@@ -201,6 +201,7 @@ mod tests {
             locator: locator.map(str::to_owned),
             at: at.into(),
             snippet: snippet.into(),
+            image: None,
         }
     }
 

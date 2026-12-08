@@ -79,6 +79,7 @@ final class AppModel {
 
     enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case sources = "Sources"
+        case shortcuts = "Shortcuts"
         case permissions = "Permissions"
         case updates = "Updates"
         case data = "Data"
@@ -117,6 +118,8 @@ final class AppModel {
     private(set) var status: Result<JournalStatus, FatfishError>?
     private(set) var timelineError: FatfishError?
     private(set) var permissions = PermissionStatus(accessibility: false, screenRecording: false)
+    private(set) var captureShortcut: ShortcutBinding = .defaultCapture
+    private(set) var onboardShortcut: ShortcutBinding = .defaultOnboard
     private(set) var captureHotkeyRegistered = true
     private(set) var onboardHotkeyRegistered = true
     private(set) var inspected: MomentItem?
@@ -143,6 +146,7 @@ final class AppModel {
         }
     }
     private(set) var isInitializing = false
+    private(set) var isInstallingGitHook = false
     private(set) var setupError: String?
     /// Bumped to ask the window to put the cursor in its search field.
     private(set) var searchRequests = 0
@@ -161,7 +165,12 @@ final class AppModel {
         }
     }
 
+    private static let feederSyncInterval: Duration = .seconds(120)
+    private static let manualFeederSyncCooldown: Duration = .seconds(10)
+
+    @ObservationIgnored private var hotkeyRegistrar: ((ShortcutBinding, ShortcutBinding) -> (capture: Bool, onboard: Bool))?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
+    @ObservationIgnored private var feederSyncTask: Task<Void, Never>?
     @ObservationIgnored private var updatePollTask: Task<Void, Never>?
     @ObservationIgnored private var updateActionTask: Task<Void, Never>?
     @ObservationIgnored private var inspectTask: Task<Void, Never>?
@@ -173,6 +182,9 @@ final class AppModel {
     @ObservationIgnored private var isCapturing = false
     @ObservationIgnored private var isOpeningOnboard = false
     @ObservationIgnored private var isCheckingForUpdates = false
+    @ObservationIgnored private var isSyncingFeeders = false
+    @ObservationIgnored private var pendingSyncFeeders: [Feeder] = []
+    @ObservationIgnored private var lastFeederSyncAt: ContinuousClock.Instant?
 
     init(options: LaunchOptions, updater: ReleaseUpdater = ReleaseUpdater()) {
         isSynthetic = options.synthetic
@@ -192,6 +204,9 @@ final class AppModel {
             onboard = OnboardModel(transport: live)
             setupStep = SetupProgressStore.load()
             automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
+            let savedShortcuts = ShortcutPreferencesStore.loadPair()
+            captureShortcut = savedShortcuts.capture
+            onboardShortcut = savedShortcuts.onboard
         }
     }
 
@@ -256,6 +271,85 @@ final class AppModel {
         onboardHotkeyRegistered = onboardRegistered
     }
 
+    /// Connects the live global hotkey registrar from `AppDelegate` and registers current bindings.
+    /// Never called in synthetic/snapshot/QA mode.
+    func installHotkeyRegistrar(_ registrar: @escaping (ShortcutBinding, ShortcutBinding) -> (capture: Bool, onboard: Bool)) {
+        hotkeyRegistrar = registrar
+        reregisterHotkeys()
+    }
+
+    func reregisterHotkeys() {
+        guard let hotkeyRegistrar else { return }
+        let result = hotkeyRegistrar(captureShortcut, onboardShortcut)
+        recordHotkeyRegistration(captureRegistered: result.capture, onboardRegistered: result.onboard)
+    }
+
+    /// Temporarily suspends active global shortcuts while the Settings recorder is capturing input.
+    func setShortcutRecording(_ active: Bool) {
+        guard !isSynthetic else { return }
+        GlobalHotkey.setSuspended(active)
+    }
+
+    func shortcut(for action: GlobalHotkey.Shortcut) -> ShortcutBinding {
+        switch action {
+        case .capture: captureShortcut
+        case .onboard: onboardShortcut
+        }
+    }
+
+    func isHotkeyRegistered(for action: GlobalHotkey.Shortcut) -> Bool {
+        switch action {
+        case .capture: captureHotkeyRegistered
+        case .onboard: onboardHotkeyRegistered
+        }
+    }
+
+    /// Updates one customizable shortcut, preventing duplicate collisions and persisting to
+    /// `UserDefaults` only outside synthetic/snapshot/QA mode. Returns an error sentence on refusal.
+    @discardableResult
+    func updateShortcut(_ binding: ShortcutBinding, for action: GlobalHotkey.Shortcut) -> String? {
+        guard binding.isValid else {
+            return "Include ⌘, ⌥, or ⌃ — or press Left ⌥ + Right ⌥."
+        }
+        let otherAction: GlobalHotkey.Shortcut = action == .capture ? .onboard : .capture
+        if shortcut(for: otherAction) == binding {
+            return action == .capture
+                ? "Already used by Explain a task."
+                : "Already used by Capture front window."
+        }
+        switch action {
+        case .capture:
+            captureShortcut = binding
+            if !isSynthetic { ShortcutPreferencesStore.saveCapture(binding) }
+        case .onboard:
+            onboardShortcut = binding
+            if !isSynthetic { ShortcutPreferencesStore.saveOnboard(binding) }
+        }
+        reregisterHotkeys()
+        return nil
+    }
+
+    func resetShortcut(for action: GlobalHotkey.Shortcut) {
+        let fallback = action.defaultBinding
+        let otherAction: GlobalHotkey.Shortcut = action == .capture ? .onboard : .capture
+        // If the other action currently holds our default, restore both cleanly so there is no collision.
+        if shortcut(for: otherAction) == fallback {
+            captureShortcut = .defaultCapture
+            onboardShortcut = .defaultOnboard
+            if !isSynthetic {
+                ShortcutPreferencesStore.saveCapture(.defaultCapture)
+                ShortcutPreferencesStore.saveOnboard(.defaultOnboard)
+            }
+            reregisterHotkeys()
+            return
+        }
+        _ = updateShortcut(fallback, for: action)
+    }
+
+    var needsShortcutAttention: Bool {
+        !captureHotkeyRegistered || !onboardHotkeyRegistered
+    }
+
     /// Which Settings tab fixes the current toolbar attention banner.
     var attentionSettingsTab: SettingsTab {
         guard case .success(let health) = status else { return .sources }
@@ -292,9 +386,15 @@ final class AppModel {
         (try? status?.get())?.source(feeder) ?? SourceStatus(feeder: feeder, state: .off)
     }
 
+    var isGlobalGitHookInstalled: Bool {
+        (try? status?.get())?.globalGitHookInstalled ?? false
+    }
+
     /// Bounded synchronous cleanup on app exit.
     func shutdown() {
         statusTask?.cancel()
+        feederSyncTask?.cancel()
+        feederSyncTask = nil
         updatePollTask?.cancel()
         updateActionTask?.cancel()
         inspectTask?.cancel()
@@ -369,18 +469,77 @@ final class AppModel {
         }
     }
 
+    /// Explicit user refresh (`⌘R` or Retry): refreshes status/timeline and runs a throttled,
+    /// consent-gated sync of enabled file-backed feeders.
+    func manualRefresh() async {
+        await refresh()
+        guard !Task.isCancelled else { return }
+        await syncEnabledFeeders(force: false)
+    }
+
+    /// Coalesced, non-overlapping background sync of enabled file-backed feeders (`shell`,
+    /// `transcript`, `codex`, `cursor`). Strictly checks consent (`status.source(feeder).isOn`)
+    /// before running any feeder; never runs disabled or paused sources.
+    func syncEnabledFeeders(feeders: [Feeder] = Feeder.syncableFeeders, force: Bool = false) async {
+        guard !isSynthetic, !isNotInitialized else { return }
+        guard case .success = status else { return }
+        if !force, let last = lastFeederSyncAt, ContinuousClock.now - last < Self.manualFeederSyncCooldown {
+            return
+        }
+        if isSyncingFeeders {
+            if force {
+                for feeder in feeders where !pendingSyncFeeders.contains(feeder) {
+                    pendingSyncFeeders.append(feeder)
+                }
+            }
+            return
+        }
+        isSyncingFeeders = true
+        defer { isSyncingFeeders = false }
+
+        var batch = feeders
+        var totalStored = 0
+        while !batch.isEmpty, !Task.isCancelled {
+            guard case .success(let health) = status else { break }
+            lastFeederSyncAt = .now
+            totalStored += await client.syncEnabledFeeders(using: health, feeders: batch)
+            guard !pendingSyncFeeders.isEmpty else { break }
+            batch = pendingSyncFeeders
+            pendingSyncFeeders.removeAll()
+        }
+        guard totalStored > 0, !Task.isCancelled else { return }
+        await refreshStatus()
+        guard !Task.isCancelled else { return }
+        if isWindowOpen {
+            await refreshTimeline()
+        }
+    }
+
     func windowOpened() {
         isWindowOpen = true
     }
 
-    /// Keeps status fresh for the fish while the app runs, window or no window. The timeline is
-    /// read only while the window shows it.
+    /// Keeps status fresh for the fish while the app runs, window or no window, and periodically
+    /// syncs enabled file-backed feeders in the background. The timeline is read only while open.
     func start() {
         statusTask?.cancel()
         statusTask = Task {
             while !Task.isCancelled {
                 await refreshStatus()
                 try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        feederSyncTask?.cancel()
+        if !isSynthetic {
+            feederSyncTask = Task { [weak self] in
+                while let self, !Task.isCancelled {
+                    if self.status != nil { break }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                while let self, !Task.isCancelled {
+                    await self.syncEnabledFeeders(force: true)
+                    try? await Task.sleep(for: Self.feederSyncInterval)
+                }
             }
         }
         if !isSynthetic && automaticUpdateChecksEnabled {
@@ -575,6 +734,27 @@ final class AppModel {
     /// Consent is the person's: this runs only from their own toggle.
     func setSource(_ feeder: Feeder, on: Bool) async {
         await change { try await client.setSource(feeder, on ? .enable : .disable) }
+        if on, feeder.feedCommand != nil, !isSynthetic {
+            await syncEnabledFeeders(feeders: [feeder], force: true)
+        }
+    }
+
+    /// Opt-in global git post-commit hook installation, invoked ONLY on explicit user click.
+    func installGitGlobalHook() async {
+        guard !isSynthetic, !isInstallingGitHook else { return }
+        isInstallingGitHook = true
+        defer { isInstallingGitHook = false }
+        do {
+            let state = try await client.installGitGlobalHook()
+            if state == .foreign {
+                notice = "Git's global core.hooksPath is already set elsewhere. Left it in place."
+            } else {
+                notice = nil
+            }
+        } catch {
+            notice = error.sentence
+        }
+        await refresh()
     }
 
     func setWindowImages(_ on: Bool) async {

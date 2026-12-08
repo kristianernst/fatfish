@@ -85,7 +85,7 @@ struct TimelineWindowView: View {
                 Button("Timeline", systemImage: "text.bubble.fill") { model.isShowingOnboard = false }.help("Back to the timeline")
             } else {
                 Button("Explain a task", systemImage: "text.bubble") { Task { await model.explainTask() } }
-                    .help("Explain a task (⌃⌥⌘O)")
+                    .help("Explain a task (\(model.onboardShortcut.displayLabel))")
                     .disabled(model.isNotInitialized)
             }
         }
@@ -456,7 +456,7 @@ private struct EmptyTimeline: View {
     }
 
     private var retry: some View {
-        Button { Task { await model.refresh() } } label: { Label("Retry", systemImage: "arrow.clockwise") }
+        Button { Task { await model.manualRefresh() } } label: { Label("Retry", systemImage: "arrow.clockwise") }
             .buttonStyle(PillButtonStyle())
     }
 
@@ -486,7 +486,8 @@ private struct EmptyTimeline: View {
         case .failure(.journalUnavailable): "Check the folder and key permissions."
         case .failure: nil
         case .success where model.isFiltered: nil
-        case .success(let health) where health.sources.contains(where: \.isOn): "Press ⌃⌥⌘F to capture a window."
+        case .success(let health) where health.sources.contains(where: \.isOn):
+            "Press \(model.captureShortcut.displayLabel) to capture a window."
         default: "Every source is off until you turn it on."
         }
     }
@@ -512,7 +513,7 @@ private struct TimelineErrorBanner: View {
                 .foregroundStyle(palette.ink.color)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            Button("Retry") { Task { await model.refresh() } }
+            Button("Retry") { Task { await model.manualRefresh() } }
                 .buttonStyle(PillButtonStyle(compact: true))
         }
         .padding(.horizontal, 10)

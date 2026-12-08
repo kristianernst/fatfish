@@ -15,8 +15,24 @@ public final class StatusBarController: NSObject {
     private let quit: () -> Void
     private let note = NSMenuItem()
     let menu: NSMenu
+    let captureItem: NSMenuItem
+    let onboardItem: NSMenuItem
     let settingsItem: NSMenuItem
     let updateItem: NSMenuItem
+
+    public var captureShortcut: ShortcutBinding = .defaultCapture {
+        didSet {
+            guard captureShortcut != oldValue else { return }
+            renderShortcuts()
+        }
+    }
+
+    public var onboardShortcut: ShortcutBinding = .defaultOnboard {
+        didSet {
+            guard onboardShortcut != oldValue else { return }
+            renderShortcuts()
+        }
+    }
 
     public var state = FishState.idle {
         didSet {
@@ -72,18 +88,18 @@ public final class StatusBarController: NSObject {
         self.checkForUpdates = checkForUpdates
         self.quit = quit
         self.menu = NSMenu()
+        self.captureItem = NSMenuItem(title: "Capture front window", action: #selector(captureWindow), keyEquivalent: "")
+        self.onboardItem = NSMenuItem(title: "Explain a task…", action: #selector(explainTask), keyEquivalent: "")
         self.settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsAction), keyEquivalent: ",")
         self.updateItem = NSMenuItem(title: "Check for updates…", action: #selector(checkUpdates), keyEquivalent: "")
         super.init()
         note.isEnabled = false
         menu.addItem(note)
         menu.addItem(withTitle: "Open fatfish", action: #selector(openApp), keyEquivalent: "").target = self
-        let shot = menu.addItem(withTitle: "Capture front window", action: #selector(captureWindow), keyEquivalent: "f")
-        shot.keyEquivalentModifierMask = [.control, .option, .command]
-        shot.target = self
-        let explain = menu.addItem(withTitle: "Explain a task…", action: #selector(explainTask), keyEquivalent: "o")
-        explain.keyEquivalentModifierMask = [.control, .option, .command]
-        explain.target = self
+        captureItem.target = self
+        menu.addItem(captureItem)
+        onboardItem.target = self
+        menu.addItem(onboardItem)
         menu.addItem(.separator())
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -94,6 +110,7 @@ public final class StatusBarController: NSObject {
         quitItem.target = self
         item?.menu = menu
         render()
+        renderShortcuts()
         renderUpdateItem()
     }
 
@@ -111,6 +128,30 @@ public final class StatusBarController: NSObject {
             note.isHidden = false
         } else {
             note.isHidden = true
+        }
+    }
+
+    private func renderShortcuts() {
+        Self.applyShortcut(captureShortcut, baseTitle: "Capture front window", to: captureItem)
+        Self.applyShortcut(onboardShortcut, baseTitle: "Explain a task…", to: onboardItem)
+    }
+
+    private static func applyShortcut(_ binding: ShortcutBinding, baseTitle: String, to item: NSMenuItem) {
+        switch binding {
+        case .bothOptions:
+            item.title = "\(baseTitle) (\(binding.displayLabel))"
+            item.keyEquivalent = ""
+            item.keyEquivalentModifierMask = []
+        case .keyCombo:
+            if let key = binding.menuKeyEquivalent {
+                item.title = baseTitle
+                item.keyEquivalent = key
+                item.keyEquivalentModifierMask = binding.nsModifierFlags
+            } else {
+                item.title = "\(baseTitle) (\(binding.displayLabel))"
+                item.keyEquivalent = ""
+                item.keyEquivalentModifierMask = []
+            }
         }
     }
 
