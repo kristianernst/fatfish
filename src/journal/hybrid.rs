@@ -5,7 +5,7 @@
 //! robust z-scores against a size-aware extreme-value gate, and fuses bm25 and
 //! dense ranks with smooth RRF plus a gentle recency tie-breaker.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[cfg(feature = "embed-ort")]
 use std::fs::{self, OpenOptions};
 #[cfg(feature = "embed-ort")]
@@ -13,8 +13,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
 
 use zeroize::Zeroizing;
 
@@ -246,16 +244,6 @@ pub fn relative_z_cut(z_top: f64, z_max: f64) -> f64 {
     (0.65 * z_max).max(floor).min(z_max)
 }
 
-struct EmbedJob {
-    payload_id: String,
-    text: Zeroizing<String>,
-}
-
-struct EmbedDone {
-    payload_id: String,
-    vec: Vec<f32>,
-}
-
 type MissingBatch = Vec<(String, Zeroizing<String>)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,9 +276,6 @@ struct Cache {
 #[derive(Default)]
 pub(super) struct Embed {
     encoder: Option<Arc<dyn Encoder>>,
-    tx: Option<Sender<EmbedJob>>,
-    rx: Option<Receiver<EmbedDone>>,
-    inflight: BTreeSet<String>,
     generation: u64,
     cache: Option<Cache>,
     /// Installed model, loaded on the first query that has vectors to rank.
@@ -318,9 +303,6 @@ const META_CHUNK: usize = 500;
 impl Journal {
     pub fn set_encoder(&self, encoder: Arc<dyn Encoder>) {
         let mut embed = self.embed.borrow_mut();
-        embed.tx = None;
-        embed.rx = None;
-        embed.inflight.clear();
         embed.encoder = Some(encoder);
         embed.generation = embed.generation.wrapping_add(1);
         embed.cache = None;
@@ -362,12 +344,6 @@ impl Journal {
         self.embed.borrow().encoder.is_some()
     }
 
-    /// Encode finished jobs. Commit does not wait on this.
-    pub fn poll_embeddings(&self) {
-        self.drain_embeddings();
-        self.enqueue_missing();
-    }
-
     #[cfg(test)]
     pub(super) fn cache_shape(&self) -> Option<CacheShape> {
         self.embed.borrow().cache.as_ref().map(|c| c.shape)
@@ -379,116 +355,7 @@ impl Journal {
         embed.cache = None;
     }
 
-    pub(super) fn enqueue_missing(&self) {
-        let encoder = self.embed.borrow().encoder.clone();
-        let Some(encoder) = encoder else {
-            return;
-        };
-        let Ok(now) = canonical(&self.now()) else {
-            return;
-        };
-        let Ok(rows) = self.db.query(
-            MISSING_SQL,
-            &[
-                Param::Text(encoder.model_id()),
-                Param::Text(&now),
-                Param::Integer(BATCH),
-                Param::Integer(0),
-            ],
-        ) else {
-            return;
-        };
-        for row in rows {
-            let Ok(id) = text(&row[1]).map(str::to_owned) else {
-                continue;
-            };
-            let Cell::Blob(data) = &row[2] else {
-                continue;
-            };
-            let Ok(body) = schema::text_body_trusted(data) else {
-                continue;
-            };
-            if self.embed.borrow().inflight.contains(&id) {
-                continue;
-            }
-            self.ensure_worker(&encoder);
-            let mut embed = self.embed.borrow_mut();
-            let Some(tx) = embed.tx.as_ref() else {
-                return;
-            };
-            if tx
-                .send(EmbedJob {
-                    payload_id: id.clone(),
-                    text: body,
-                })
-                .is_err()
-            {
-                return;
-            }
-            embed.inflight.insert(id);
-        }
-    }
-
-    fn ensure_worker(&self, encoder: &Arc<dyn Encoder>) {
-        if self.embed.borrow().tx.is_some() {
-            return;
-        }
-        let (job_tx, job_rx) = mpsc::channel::<EmbedJob>();
-        let (done_tx, done_rx) = mpsc::channel();
-        let encoder = Arc::clone(encoder);
-        let spawned = thread::Builder::new()
-            .name("fatfish-embed".into())
-            .spawn(move || {
-                while let Ok(job) = job_rx.recv() {
-                    let Ok(vec) = encoder.embed_document(&job.text) else {
-                        continue;
-                    };
-                    if done_tx
-                        .send(EmbedDone {
-                            payload_id: job.payload_id,
-                            vec,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .is_ok();
-        if !spawned {
-            return;
-        }
-        let mut embed = self.embed.borrow_mut();
-        embed.tx = Some(job_tx);
-        embed.rx = Some(done_rx);
-    }
-
-    pub(super) fn drain_embeddings(&self) {
-        let dones = {
-            let embed = self.embed.borrow();
-            let Some(rx) = embed.rx.as_ref() else {
-                return;
-            };
-            let mut dones = Vec::new();
-            while let Ok(done) = rx.try_recv() {
-                dones.push(done);
-            }
-            dones
-        };
-        for done in dones {
-            self.embed.borrow_mut().inflight.remove(&done.payload_id);
-            let model = self
-                .embed
-                .borrow()
-                .encoder
-                .as_ref()
-                .map(|encoder| encoder.model_id().to_owned());
-            if let Some(model) = model {
-                let _ = self.insert_if_live(&done.payload_id, &model, &done.vec);
-            }
-        }
-    }
-
+    #[cfg(test)]
     pub(super) fn insert_if_live(
         &self,
         payload_id: &str,

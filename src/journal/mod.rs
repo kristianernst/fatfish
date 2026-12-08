@@ -785,16 +785,11 @@ impl Journal {
             .any(|p| p.modality == Modality::Image);
         // `submission` owns zeroizing buffers, including failed/dropped modalities.
         drop(submission);
-        if matches!(outcome, Outcome::Committed { .. }) {
+        if matches!(outcome, Outcome::Committed { .. }) && has_image {
             if self.batch {
-                if has_image {
-                    self.batch_stored_image = true;
-                }
+                self.batch_stored_image = true;
             } else {
-                if has_image {
-                    let _ = self.evict_image_ring(self.image_ring_cap);
-                }
-                self.enqueue_missing();
+                let _ = self.evict_image_ring(self.image_ring_cap);
             }
         }
         Some(outcome)

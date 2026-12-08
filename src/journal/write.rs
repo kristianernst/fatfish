@@ -73,11 +73,8 @@ impl Journal {
             .and_then(|()| self.db.execute("COMMIT", &[]));
         if result.is_err() {
             let _ = self.db.execute("ROLLBACK", &[]);
-        } else {
-            if stored_image {
-                let _ = self.evict_image_ring(self.image_ring_cap);
-            }
-            self.enqueue_missing();
+        } else if stored_image {
+            let _ = self.evict_image_ring(self.image_ring_cap);
         }
         self.flush_gaps();
         result

@@ -137,7 +137,6 @@ impl Journal {
         filter: &Filter,
         limit: usize,
     ) -> Result<Vec<Record>, String> {
-        self.drain_embeddings();
         let limit = read_limit(limit)?;
         let now = canonical(&self.now())?;
         // Quoted prefix form. RRF's bm25 side uses this, not the raw text.
@@ -301,7 +300,6 @@ impl Journal {
         terms: Option<&str>,
         filter: &Filter,
     ) -> Result<(Vec<Record>, bool), String> {
-        self.drain_embeddings();
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
         if let Some(terms) = terms {

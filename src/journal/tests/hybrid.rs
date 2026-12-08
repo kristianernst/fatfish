@@ -1,6 +1,5 @@
 use super::*;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn payload_of(journal: &Journal, observation: &str) -> String {
@@ -43,7 +42,6 @@ fn note(journal: &mut Journal, text: &str) -> String {
 
 struct Gate {
     go: Mutex<bool>,
-    cv: Condvar,
 }
 
 impl Encoder for Gate {
@@ -51,10 +49,10 @@ impl Encoder for Gate {
         MODEL_ID
     }
     fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
-        let mut go = self.go.lock().unwrap();
-        while !*go {
-            go = self.cv.wait(go).unwrap();
-        }
+        assert!(
+            *self.go.lock().unwrap(),
+            "commit invoked encoder while gated"
+        );
         Ok(super::super::hybrid::fake_vec(text))
     }
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
@@ -188,7 +186,6 @@ fn backfill_is_idempotent() {
 fn commit_does_not_wait_for_the_encoder() {
     let gate = Arc::new(Gate {
         go: Mutex::new(false),
-        cv: Condvar::new(),
     });
     let f = Fixture::new();
     let mut journal = f.create();
@@ -202,13 +199,8 @@ fn commit_does_not_wait_for_the_encoder() {
     );
     assert_eq!(count(&journal, "embedding"), 0);
     *gate.go.lock().unwrap() = true;
-    gate.cv.notify_all();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while count(&journal, "embedding") == 0 {
-        journal.poll_embeddings();
-        assert!(Instant::now() < deadline, "embedding did not land");
-        thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(journal.backfill_with_encoder(gate.as_ref()).unwrap(), 1);
+    assert_eq!(count(&journal, "embedding"), 1);
 }
 
 #[test]
@@ -233,12 +225,7 @@ fn fake_search_timing() {
     for n in 0..8 {
         note(&mut journal, &format!("alpha item {n}"));
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while count(&journal, "embedding") < 8 {
-        journal.poll_embeddings();
-        assert!(Instant::now() < deadline, "embeddings did not land");
-        thread::sleep(Duration::from_millis(5));
-    }
+    assert_eq!(journal.backfill_with_encoder(&FakeEncoder).unwrap(), 8);
     let started = Instant::now();
     let hits = journal.search(&workspace(), "alpha", 10).unwrap();
     eprintln!(
