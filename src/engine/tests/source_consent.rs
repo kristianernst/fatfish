@@ -211,3 +211,59 @@ fn a_bad_consent_row_fails_closed() {
     let line = br#"{"v":1,"feeder":"note","text":"nope"}"#;
     assert_eq!(engine.ingest(line).unwrap_err().code, "internal");
 }
+
+/// Disabling or pausing a source clears its old coverage gap from global `Continuity::Gap`
+/// and `open_gap()` (context exit 4); re-enabling the source surfaces it again until a new
+/// item closes it.
+#[test]
+fn disabled_or_paused_source_does_not_keep_global_continuity_in_gap() {
+    let home = Home::at(unix_ns("2026-10-08T08:00:00Z"));
+    let mut engine = home.init();
+    assert!(matches!(
+        engine
+            .ingest(br#"{"v":1,"feeder":"note","text":"steady note"}"#)
+            .unwrap()[..],
+        [Status::Ok(_)]
+    ));
+    home.set("2026-10-08T08:05:00Z");
+    assert_eq!(
+        engine
+            .ingest(br#"{"v":1,"feeder":"git","gap":true}"#)
+            .unwrap(),
+        [Status::Gap]
+    );
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Gap(Gap {
+            feeder: Some(Feeder::Git),
+            ..
+        })
+    ));
+    assert!(engine.open_gap().unwrap().is_some());
+
+    // Pausing git clears global Gap and context open_gap.
+    engine.set_source(Feeder::Git, Ask::Pause).unwrap();
+    let paused_health = engine.status().unwrap();
+    assert!(matches!(
+        paused_health.continuity,
+        Continuity::Healthy { .. }
+    ));
+    assert!(engine.open_gap().unwrap().is_none());
+
+    // Disabling git also keeps global continuity Healthy and open_gap empty.
+    engine.set_source(Feeder::Git, Ask::Disable).unwrap();
+    let off_health = engine.status().unwrap();
+    assert!(matches!(off_health.continuity, Continuity::Healthy { .. }));
+    assert!(engine.open_gap().unwrap().is_none());
+
+    // Re-enabling git surfaces the unclosed gap again.
+    engine.set_source(Feeder::Git, Ask::Enable).unwrap();
+    assert!(matches!(
+        engine.status().unwrap().continuity,
+        Continuity::Gap(Gap {
+            feeder: Some(Feeder::Git),
+            ..
+        })
+    ));
+    assert!(engine.open_gap().unwrap().is_some());
+}

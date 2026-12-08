@@ -93,6 +93,55 @@ pub(super) fn reap_stale_key_temps(dir: &Path) {
     }
 }
 
+/// Removes `.agents.init.<pid>.<nonce>` staging directories left behind by a killed `init`
+/// whose creating pid is no longer alive. Never touches live pids, symlinks, or foreign dirs.
+pub(super) fn reap_stale_init_dirs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let mut removed = false;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(is_stale_init_dir) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.uid() != euid
+            || meta.mode() & 0o077 != 0
+        {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed = true;
+        }
+    }
+    if removed && let Ok(dir_file) = fs::File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
+}
+
+fn is_stale_init_dir(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".agents.init.") else {
+        return false;
+    };
+    let Some((pid, nonce)) = rest.split_once('.') else {
+        return false;
+    };
+    if nonce.contains('.') || u64::from_str_radix(nonce, 16).is_err() {
+        return false;
+    }
+    let Ok(pid) = pid.parse::<libc::pid_t>() else {
+        return false;
+    };
+    pid > 0 && pid != libc::pid_t::try_from(std::process::id()).unwrap_or(-1) && !pid_alive(pid)
+}
+
 /// Whether a `.agents.key.<pid>.<nonce>` temp name's pid is gone.
 fn is_stale_key_temp(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(".agents.key.") else {
@@ -140,6 +189,9 @@ pub(super) fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
                 "not_initialized"
             }));
         }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return Err(Error::of("key_unreadable"));
+        }
         Err(_) => return Err(Error::of("key_invalid")),
     };
     let meta = file.metadata().map_err(|_| Error::of("key_invalid"))?;
@@ -167,7 +219,13 @@ pub(super) fn read_key(paths: &Paths) -> Result<Zeroizing<[u8; 32]>, Error> {
 /// Nothing is chmodded: `key_permissions_too_open`, and the CLI names the folder and fix.
 pub(super) fn key_dir_private(paths: &Paths) -> Result<(), Error> {
     let dir = paths.key.parent().ok_or_else(|| Error::of("key_invalid"))?;
-    let meta = fs::metadata(dir).map_err(|_| Error::of("key_invalid"))?;
+    let meta = fs::metadata(dir).map_err(|e| {
+        if e.kind() == ErrorKind::PermissionDenied {
+            Error::of("key_unreadable")
+        } else {
+            Error::of("key_invalid")
+        }
+    })?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
         return Err(Error::of("key_permissions_too_open"));

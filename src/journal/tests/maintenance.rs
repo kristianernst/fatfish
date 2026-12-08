@@ -209,7 +209,8 @@ fn eqp_details(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<String
 fn evict_statements_use_covering_indexes_and_keyed_deletes() {
     use super::super::evict::{
         DELETE_ORPHAN_EMBEDDINGS_SQL, DELETE_ORPHAN_FTS_SQL, DELETE_ORPHAN_PAYLOADS_SQL,
-        EXPIRED_IDS_SQL, ORPHAN_PAYLOADS_SQL, RING_ROWS_SQL, RING_SIZE_SQL,
+        EXPIRED_OBS_BATCH_SQL, EXPIRED_REFS_BATCH_SQL, EXPIRED_SESSION_FRAMES_SQL,
+        ORPHAN_PAYLOADS_SQL, RING_ROWS_SQL, RING_SIZE_SQL,
     };
 
     let f = Fixture::new();
@@ -264,18 +265,44 @@ fn evict_statements_use_covering_indexes_and_keyed_deletes() {
         "RING_ROWS_SQL must drive from observation_payloads: {ring_rows:?}"
     );
 
-    let expired_ids = eqp_details(&j, EXPIRED_IDS_SQL, &[Param::Text(DATE), Param::Text("")]);
-    assert!(
-        expired_ids
-            .iter()
-            .any(|d| d.contains("payload_refs_by_expiry")),
-        "EXPIRED_IDS_SQL must use payload_refs_by_expiry: {expired_ids:?}"
+    let expired_obs = eqp_details(
+        &j,
+        EXPIRED_OBS_BATCH_SQL,
+        &[Param::Text(DATE), Param::Integer(200)],
     );
     assert!(
-        expired_ids
+        expired_obs
             .iter()
             .any(|d| d.contains("observations_by_expiry")),
-        "EXPIRED_IDS_SQL must use observations_by_expiry: {expired_ids:?}"
+        "EXPIRED_OBS_BATCH_SQL must use observations_by_expiry: {expired_obs:?}"
+    );
+    assert!(
+        expired_obs.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "EXPIRED_OBS_BATCH_SQL must not sort: {expired_obs:?}"
+    );
+
+    let expired_refs = eqp_details(
+        &j,
+        EXPIRED_REFS_BATCH_SQL,
+        &[Param::Text(DATE), Param::Integer(200)],
+    );
+    assert!(
+        expired_refs
+            .iter()
+            .any(|d| d.contains("payload_refs_by_expiry")),
+        "EXPIRED_REFS_BATCH_SQL must use payload_refs_by_expiry: {expired_refs:?}"
+    );
+    assert!(
+        expired_refs.iter().all(|d| !d.contains("TEMP B-TREE")),
+        "EXPIRED_REFS_BATCH_SQL must not sort: {expired_refs:?}"
+    );
+
+    let expired_frames = eqp_details(&j, EXPIRED_SESSION_FRAMES_SQL, &[Param::Text(DATE)]);
+    assert!(
+        expired_frames
+            .iter()
+            .any(|d| d.contains("USING COVERING INDEX session_frames_by_created")),
+        "EXPIRED_SESSION_FRAMES_SQL must use session_frames_by_created without scanning png_bytes: {expired_frames:?}"
     );
 
     let orphans = eqp_details(&j, ORPHAN_PAYLOADS_SQL, &[]);
@@ -545,4 +572,153 @@ fn hourly_expiry_throttles_physical_deletion_while_reads_hide_due_rows_immediate
     // Forced expire purges it immediately.
     writer.expire(&wall_utc(clock.wall_ns())).unwrap();
     assert_eq!(count(&writer, "observations"), 0);
+}
+
+#[test]
+fn due_backlog_of_5000_rows_drains_across_opens_while_reads_hide_due_rows() {
+    use super::super::evict::{EXPIRE_CHUNK_LIMIT, LAST_EXPIRY_KEY};
+    use crate::clock::ManualClock;
+    use std::rc::Rc;
+
+    const DAY_NS: u64 = 86_400 * 1_000_000_000;
+    let base_ns: u64 = 1_790_812_800_000_000_000; // 2026-10-01T00:00:00Z
+    let clock = Rc::new(ManualClock::new(base_ns));
+    let f = Fixture::new();
+
+    let mut j = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        true,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+    let old_at = wall_utc(base_ns);
+    let first = submitted(&j, "backlogtoken0", "personal", &old_at, false);
+    register(&mut j, &first);
+    j.begin_batch(8 * 1024 * 1024).unwrap();
+    commit(&mut j, first);
+    for i in 1..5000usize {
+        let s = submitted(&j, &format!("backlogtoken{i}"), "personal", &old_at, false);
+        commit(&mut j, s);
+    }
+    // One live observation captured 5 days later so it stays visible throughout.
+    let live_at = wall_utc(base_ns + 5 * DAY_NS);
+    let live = submitted(&j, "survivingliveanchor", "personal", &live_at, false);
+    commit(&mut j, live);
+    j.commit_batch().unwrap();
+    assert_eq!(count(&j, "observations"), 5001);
+    drop(j);
+
+    // Advance 31 days: all 5,000 old rows are due, the 1 live row still has 4 days left.
+    clock.advance(31 * DAY_NS);
+
+    let expected_opens = 5000usize.div_ceil(EXPIRE_CHUNK_LIMIT);
+    let mut prev_obs = 5001i64;
+    for step in 1..=expected_opens {
+        // Alternate reader opens and writer opens to verify both paths bound expiry cleanly.
+        let j = if step % 2 == 1 {
+            Journal::open_read_with_views(
+                &f.directory,
+                f.key.as_ref(),
+                Box::new(clock.clone()),
+                None,
+            )
+            .unwrap()
+        } else {
+            Journal::open_at_with_views(
+                &f.directory,
+                f.key.as_ref(),
+                false,
+                Box::new(clock.clone()),
+                None,
+            )
+            .unwrap()
+        };
+        let remaining = count(&j, "observations");
+        let deleted = prev_obs - remaining;
+        assert!(
+            deleted > 0 && deleted <= EXPIRE_CHUNK_LIMIT as i64,
+            "step {step}: expected 1..={EXPIRE_CHUNK_LIMIT} deleted, got {deleted} (prev={prev_obs}, rem={remaining})"
+        );
+        // Reads NEVER expose due rows, even while thousands remain physically unpurged.
+        let timeline = j.timeline(&workspace(), 10).unwrap();
+        assert_eq!(timeline.len(), 1, "step {step}: only live row visible");
+        assert_eq!(
+            timeline[0].text.as_deref().map(String::as_str),
+            Some("survivingliveanchor"),
+            "step {step}"
+        );
+        assert!(
+            search(&j, &workspace(), "backlogtoken0", 10)
+                .unwrap()
+                .is_empty(),
+            "step {step}: due row must stay hidden from search"
+        );
+        let stamped =
+            j.db.scalar(
+                "SELECT value FROM schema_meta WHERE key=?1",
+                &[Param::Text(LAST_EXPIRY_KEY)],
+            )
+            .unwrap();
+        if remaining > 1 {
+            assert_eq!(
+                stamped,
+                Cell::Null,
+                "step {step}: must not stamp last_expiry_at while due rows remain"
+            );
+            assert!(
+                cleanup_pending(&j),
+                "step {step}: cleanup_pending must stay set while backlog remains"
+            );
+        } else {
+            assert!(
+                matches!(stamped, Cell::Text(_)),
+                "final step {step}: must stamp last_expiry_at once backlog is empty"
+            );
+        }
+        prev_obs = remaining;
+    }
+    assert_eq!(prev_obs, 1);
+}
+
+#[test]
+fn existing_format_6_journal_gains_secondary_indexes_without_format_bump() {
+    let f = Fixture::new();
+    let j = f.create();
+    for idx in [
+        "embedding_by_payload",
+        "sessions_by_brief",
+        "session_frames_by_item",
+        "session_frames_by_created",
+    ] {
+        j.db.execute(&format!("DROP INDEX {idx}"), &[]).unwrap();
+    }
+    drop(j);
+
+    let j = f.reopen();
+    assert_eq!(
+        j.db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[],
+        )
+        .unwrap(),
+        Cell::Text("6".into())
+    );
+    for idx in [
+        "embedding_by_payload",
+        "sessions_by_brief",
+        "session_frames_by_item",
+        "session_frames_by_created",
+    ] {
+        assert_eq!(
+            j.db.scalar(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                &[Param::Text(idx)],
+            )
+            .unwrap(),
+            Cell::Integer(1),
+            "missing restored index {idx}"
+        );
+    }
 }

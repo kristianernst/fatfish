@@ -3,6 +3,7 @@
 //! while never holding `writer.lock` across idle waits), and flushes one JSON reply line on stdout.
 
 use std::io::{ErrorKind, Read, Write};
+use std::process::Child;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -145,14 +146,79 @@ impl<R: Read> LineReader<R> {
     }
 }
 
+/// Coalesces background `embed --backfill` (and on-demand `embed --worker`) children in
+/// long-lived `fatfish rpc` and reaps every exited child via `try_wait()` (and `wait()` on
+/// shutdown for backfill) so zero zombie (`Z`) processes ever accumulate.
+#[derive(Default)]
+struct BackgroundEmbed {
+    worker: Option<Child>,
+    backfill: Option<Child>,
+    pending: bool,
+}
+
+impl BackgroundEmbed {
+    fn reap(&mut self, cli: &Cli) {
+        reap_slot(&mut self.worker);
+        if reap_slot(&mut self.backfill) && self.pending {
+            self.pending = false;
+            self.start(cli);
+        }
+    }
+
+    fn schedule(&mut self, cli: &Cli) {
+        reap_slot(&mut self.worker);
+        reap_slot(&mut self.backfill);
+        if self.backfill.is_some() {
+            self.pending = true;
+            return;
+        }
+        self.pending = false;
+        self.start(cli);
+    }
+
+    fn start(&mut self, cli: &Cli) {
+        if self.worker.is_none() {
+            self.worker = cli.spawn_worker_if_needed();
+        }
+        self.backfill = cli.spawn_backfill();
+    }
+
+    fn shutdown(&mut self) {
+        // Reap an already-exited worker without blocking shutdown on a live 90s idle daemon.
+        reap_slot(&mut self.worker);
+        if let Some(mut child) = self.backfill.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for BackgroundEmbed {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Reaps an exited child via non-blocking `try_wait()`, returning `true` when the slot is free.
+fn reap_slot(slot: &mut Option<Child>) -> bool {
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => *slot = None,
+            Ok(None) => return false,
+        }
+    }
+    true
+}
+
 impl Cli {
     pub(super) fn rpc(&self, wait: Duration) -> Result<u8, Fail> {
         let stdin = std::io::stdin();
         let mut reader = LineReader::new(stdin.lock());
         let mut stdout = std::io::stdout().lock();
         let mut buf = Zeroizing::new(Vec::new());
+        let mut embed = BackgroundEmbed::default();
         let max_bytes = usize::try_from(MAX_INPUT_BYTES).unwrap_or(usize::MAX);
         loop {
+            embed.reap(self);
             match reader.read_line(&mut buf, max_bytes)? {
                 LineStatus::Eof => break,
                 LineStatus::TooLarge => {
@@ -162,6 +228,7 @@ impl Cli {
                 }
                 LineStatus::Line => {}
             }
+            embed.reap(self);
             let req = {
                 let parsed = match std::str::from_utf8(&buf) {
                     Ok(s) => {
@@ -189,14 +256,20 @@ impl Cli {
                 }
             };
             let id = SensitiveValue(req.0.get("id").cloned().unwrap_or(Value::Null));
-            let reply = self.dispatch_rpc(&req.0, wait);
+            let reply = self.dispatch_rpc(&req.0, wait, &mut embed);
             drop(req);
             write_reply(&mut stdout, &id.0, reply)?;
         }
+        embed.shutdown();
         Ok(0)
     }
 
-    fn dispatch_rpc(&self, req: &Value, wait: Duration) -> Result<SensitiveValue, Error> {
+    fn dispatch_rpc(
+        &self,
+        req: &Value,
+        wait: Duration,
+        embed: &mut BackgroundEmbed,
+    ) -> Result<SensitiveValue, Error> {
         let paths = self.paths.as_ref().expect("rpc paths");
         let clock = Rc::new(MonotonicClock::default());
         let cmd = req
@@ -284,7 +357,7 @@ impl Cli {
                     Err(reject) => Status::Rejected(reject),
                 };
                 if matches!(status, Status::Ok(_)) {
-                    self.embed_later();
+                    embed.schedule(self);
                 }
                 Ok(status_value(&status))
             }
@@ -307,7 +380,7 @@ impl Cli {
                     Err(reject) => Status::Rejected(reject),
                 };
                 if matches!(status, Status::Ok(_)) {
-                    self.embed_later();
+                    embed.schedule(self);
                 }
                 Ok(status_value(&status))
             }
@@ -394,11 +467,11 @@ fn write_reply(
                 ("ok", json!(true)),
                 ("result", result.take()),
             ];
-            let encoded = serde_json::to_string(&Ordered(&fields)).unwrap_or_default();
+            let encoded = serde_json::to_string(&Ordered(&fields));
             for (_, v) in &mut fields {
                 zeroize_value(v);
             }
-            encoded
+            encoded.map_err(std::io::Error::other)?
         }
         Err(error) => {
             let mut fields = [
@@ -407,11 +480,11 @@ fn write_reply(
                 ("code", json!(error.code)),
                 ("retryable", json!(error.retryable())),
             ];
-            let encoded = serde_json::to_string(&Ordered(&fields)).unwrap_or_default();
+            let encoded = serde_json::to_string(&Ordered(&fields));
             for (_, v) in &mut fields {
                 zeroize_value(v);
             }
-            encoded
+            encoded.map_err(std::io::Error::other)?
         }
     });
     writeln!(out, "{}", line.as_str())?;
@@ -451,5 +524,138 @@ mod tests {
 
         assert_eq!(reader.read_line(&mut out, 64).unwrap(), LineStatus::Eof);
         assert!(reader.buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn background_embed_coalesces_and_reaps_zero_zombies_across_repeated_write_rpcs() {
+        use std::cell::Cell;
+        use std::fs;
+        use std::time::Instant;
+
+        use fatfish::engine::{Ask, Paths};
+
+        let root = std::env::temp_dir().join(format!(
+            "fatfish-rpc-zombie-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths::under(&root).unwrap();
+        let clock = Rc::new(MonotonicClock::default());
+        Engine::init(&paths, clock.clone(), Duration::from_secs(5)).unwrap();
+        let mut engine = Engine::open(&paths, clock, Duration::from_secs(5)).unwrap();
+        engine.set_source(Feeder::Note, Ask::Enable).unwrap();
+        drop(engine);
+
+        // Plant dummy model + runtime files so `embed_ready_exe()` triggers spawning.
+        let model_dir = fatfish::journal::model_dir(&paths.key);
+        fs::create_dir_all(model_dir.join("onnx")).unwrap();
+        fs::write(model_dir.join("tokenizer.json"), b"dummy").unwrap();
+        fs::write(model_dir.join("onnx/model_quantized.onnx"), b"dummy").unwrap();
+        fs::write(model_dir.join("onnx/model_quantized.onnx_data"), b"dummy").unwrap();
+        let runtime_dir = fatfish::journal::runtime_dir(&paths.key);
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(runtime_dir.join(fatfish::journal::runtime_file()), b"dummy").unwrap();
+
+        let cli = Cli {
+            args: crate::Args {
+                home: Some(root.clone()),
+                ..crate::Args::default()
+            },
+            json: true,
+            paths: Some(paths),
+            stored: Cell::new(0),
+        };
+        let mut embed = BackgroundEmbed::default();
+        let mut spawned_pids: Vec<i32> = Vec::new();
+
+        for i in 0..20usize {
+            embed.reap(&cli);
+            let req = json!({
+                "id": i,
+                "cmd": "note",
+                "text": format!("synthetic rpc zombie regression note {i}"),
+                "ref": format!("rpc-z-{i}")
+            });
+            let reply = cli
+                .dispatch_rpc(&req, Duration::from_secs(5), &mut embed)
+                .unwrap();
+            assert_eq!(reply.0["status"], "ok");
+            if let Some(child) = embed.backfill.as_ref() {
+                let pid = child.id() as i32;
+                if !spawned_pids.contains(&pid) {
+                    spawned_pids.push(pid);
+                }
+            }
+            if let Some(child) = embed.worker.as_ref() {
+                let pid = child.id() as i32;
+                if !spawned_pids.contains(&pid) {
+                    spawned_pids.push(pid);
+                }
+            }
+            // Wait briefly on every few writes so fast-exiting children complete and get reaped
+            // across subsequent RPC iterations (rather than only at shutdown).
+            if i % 4 == 3 {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while (embed.backfill.is_some() || embed.worker.is_some())
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                    embed.reap(&cli);
+                }
+            }
+        }
+
+        // Coalescing check: while one backfill child is live, repeated schedules coalesce into
+        // `pending = true` instead of spawning concurrent children.
+        embed.shutdown();
+        let blocker = std::process::Command::new("/bin/sleep")
+            .arg("0.2")
+            .spawn()
+            .unwrap();
+        let blocker_pid = blocker.id() as i32;
+        embed.backfill = Some(blocker);
+        embed.pending = false;
+        embed.schedule(&cli);
+        embed.schedule(&cli);
+        assert!(
+            embed.pending,
+            "overlapping write must coalesce into pending"
+        );
+        assert_eq!(
+            embed.backfill.as_ref().map(Child::id),
+            Some(blocker_pid as u32),
+            "live child must not be replaced or forked alongside"
+        );
+        embed.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while embed.worker.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            embed.reap(&cli);
+        }
+
+        assert!(
+            !spawned_pids.is_empty(),
+            "test must have actually spawned background embed children"
+        );
+        for pid in spawned_pids.into_iter().chain(std::iter::once(blocker_pid)) {
+            let mut status: libc::c_int = 0;
+            // SAFETY: non-blocking waitpid probe checks no zombie remains in the process table.
+            let rc = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+            assert_eq!(
+                rc, -1,
+                "child pid {pid} was not reaped (waitpid returned {rc})"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD),
+                "expected ECHILD for reaped pid {pid}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

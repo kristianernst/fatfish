@@ -217,6 +217,9 @@ impl Journal {
             }
         };
         verify_control_state(&db)?;
+        if !create {
+            ensure_secondary_indexes(&db);
+        }
         let mut journal = Self::assemble(
             db,
             directory,
@@ -268,9 +271,22 @@ impl Journal {
             if _lock.try_exclusive() {
                 // Re-verify store invariants under LOCK_EX before opening a writer connection.
                 drop(open_verified_snapshot(&cipher, &path, key)?);
-                let _ = cipher
-                    .open(&path, key, false)
-                    .and_then(|writer| evict::expire_due(&writer, views_dir.as_deref(), &now));
+                let _ = cipher.open(&path, key, false).and_then(|writer| {
+                    evict::expire_due_chunk(
+                        &writer,
+                        views_dir.as_deref(),
+                        &now,
+                        evict::EXPIRE_CHUNK_LIMIT,
+                    )?;
+                    if fs::metadata(directory.join("journal.db-wal"))
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                        >= wal_ceiling() / 2
+                    {
+                        let _ = writer.query("PRAGMA wal_checkpoint(TRUNCATE)", &[]);
+                    }
+                    Ok(())
+                });
             }
             // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
             // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
@@ -1041,6 +1057,29 @@ fn verify_control_state(db: &Connection) -> Result<(), String> {
     match db.scalar("SELECT paused FROM control_state WHERE singleton=1", &[])? {
         Cell::Integer(0) | Cell::Integer(1) => Ok(()),
         _ => Err("journal_control_state_invalid".into()),
+    }
+}
+
+/// Ensures secondary FK and expiry indexes exist on existing Format 6 journals without
+/// bumping the schema version. No-op (zero writes) when all indexes are already present.
+fn ensure_secondary_indexes(db: &Connection) {
+    let present = db
+        .scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN (\
+             'embedding_by_payload','sessions_by_brief','session_frames_by_item','session_frames_by_created')",
+            &[],
+        )
+        .ok();
+    if present == Some(Cell::Integer(4)) {
+        return;
+    }
+    for sql in [
+        "CREATE INDEX IF NOT EXISTS embedding_by_payload ON embedding(payload_id)",
+        "CREATE INDEX IF NOT EXISTS sessions_by_brief ON sessions(brief_item_id) WHERE brief_item_id IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS session_frames_by_item ON session_frames(item_id) WHERE item_id IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS session_frames_by_created ON session_frames(created_at)",
+    ] {
+        let _ = db.execute(sql, &[]);
     }
 }
 

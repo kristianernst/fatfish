@@ -2,7 +2,7 @@
 //! telemetry guard, and encoder loading.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::Journal;
 use super::hybrid::Encoder;
+use crate::storage::host::fill_random;
 
 /// ONNX Runtime 1.31 has its own telemetry: at startup it writes a device id
 /// and a ProcessInfo event (with this program's path) to
@@ -126,6 +127,9 @@ pub fn embedding_runtime(model_dir: &Path) -> bool {
     runtime_library(model_dir).is_some()
 }
 
+/// 64 KiB streaming copy buffer so installing the ~346 MiB model never buffers whole files in RAM.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
 pub fn install_runtime(dest_dir: &Path, source: &Path) -> Result<(), String> {
     let name = source
         .file_name()
@@ -135,25 +139,29 @@ pub fn install_runtime(dest_dir: &Path, source: &Path) -> Result<(), String> {
         return Err(format!("runtime file must be named {}", runtime_file()));
     }
     let pin = runtime_pin(name).ok_or_else(|| format!("runtime file {name} has no pin"))?;
-    let bytes = fs::read(source).map_err(|_| format!("runtime file {name} is missing"))?;
-    if hex(&Sha256::digest(&bytes)) != pin {
-        return Err(format!(
-            "runtime file {name} does not match the pinned sha256"
-        ));
-    }
+    let mut src = File::open(source).map_err(|_| format!("runtime file {name} is missing"))?;
+    let created_root = shallowest_missing(dest_dir);
     private_dirs(dest_dir).map_err(|_| "runtime_install_failed".to_owned())?;
     let to = dest_dir.join(name);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o755)
-        .open(&to)
-        .map_err(|_| "runtime_install_failed".to_owned())?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| "runtime_install_failed".to_owned())?;
-    Ok(())
+    let result = (|| -> Result<(), String> {
+        let tmp = stream_stage_verified(
+            &mut src,
+            dest_dir,
+            &to,
+            0o755,
+            pin,
+            "runtime",
+            name,
+            "runtime_install_failed",
+        )?;
+        publish_staged(&tmp, &to, "runtime_install_failed")
+    })();
+    if result.is_err()
+        && let Some(root) = created_root
+    {
+        let _ = fs::remove_dir_all(root);
+    }
+    result
 }
 
 pub fn install_model(dest: &Path, source: &Path) -> Result<(), String> {
@@ -165,30 +173,142 @@ pub(crate) fn install_pinned(
     source: &Path,
     files: &[(&str, &str)],
 ) -> Result<(), String> {
-    for (name, pin) in files {
-        let bytes =
-            fs::read(source.join(name)).map_err(|_| format!("model file {name} is missing"))?;
-        if hex(&Sha256::digest(&bytes)) != *pin {
+    // Open every source file before touching `dest` so a missing file never creates dirs or temps.
+    let mut sources = Vec::with_capacity(files.len());
+    for &(name, pin) in files {
+        let file =
+            File::open(source.join(name)).map_err(|_| format!("model file {name} is missing"))?;
+        sources.push((name, pin, file));
+    }
+    let created_root = shallowest_missing(dest);
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(sources.len());
+    let result = (|| -> Result<(), String> {
+        for (name, pin, mut src) in sources {
+            let to = dest.join(name);
+            let parent = to
+                .parent()
+                .ok_or_else(|| "model_install_failed".to_owned())?;
+            private_dirs(parent).map_err(|_| "model_install_failed".to_owned())?;
+            let tmp = stream_stage_verified(
+                &mut src,
+                parent,
+                &to,
+                0o600,
+                pin,
+                "model",
+                name,
+                "model_install_failed",
+            )?;
+            staged.push((tmp, to));
+        }
+        for (tmp, to) in &staged {
+            publish_staged(tmp, to, "model_install_failed")?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for (tmp, _) in staged {
+            let _ = fs::remove_file(tmp);
+        }
+        if let Some(root) = created_root {
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+    result
+}
+
+/// Streams `src` in 64 KiB chunks into a fresh `O_NOFOLLOW | O_EXCL` temp file in `parent`
+/// while computing SHA-256 over the exact bytes written, syncs it, and checks `pin`.
+/// Cleans up the temp file on any error.
+#[allow(clippy::too_many_arguments)]
+fn stream_stage_verified(
+    src: &mut File,
+    parent: &Path,
+    dest: &Path,
+    mode: u32,
+    pin: &str,
+    kind: &str,
+    name: &str,
+    io_err: &str,
+) -> Result<PathBuf, String> {
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io_err.to_owned());
+    }
+    let mut nonce = [0u8; 8];
+    fill_random(&mut nonce).map_err(|_| io_err.to_owned())?;
+    let tmp = parent.join(format!(
+        ".fatfish-install.{}.{:016x}",
+        std::process::id(),
+        u64::from_ne_bytes(nonce)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .map_err(|_| io_err.to_owned())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let outcome = (|| -> Result<(), String> {
+        loop {
+            let n = match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(io_err.to_owned()),
+            };
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n]).map_err(|_| io_err.to_owned())?;
+        }
+        file.sync_all().map_err(|_| io_err.to_owned())?;
+        if hex(&hasher.finalize()) != pin {
             return Err(format!(
-                "model file {name} does not match the pinned sha256"
+                "{kind} file {name} does not match the pinned sha256"
             ));
         }
-        let to = dest.join(name);
-        if let Some(parent) = to.parent() {
-            private_dirs(parent).map_err(|_| "model_install_failed".to_owned())?;
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&to)
-            .map_err(|_| "model_install_failed".to_owned())?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|_| "model_install_failed".to_owned())?;
+        Ok(())
+    })();
+    if let Err(err) = outcome {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(tmp)
+}
+
+/// Atomically publishes `tmp` over `dest` via `rename(2)` (replacing the directory entry
+/// without truncating any mapped existing inode, avoiding `SIGBUS` on `libonnxruntime`) and
+/// fsyncs the parent directory.
+fn publish_staged(tmp: &Path, dest: &Path, io_err: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(tmp);
+        return Err(io_err.to_owned());
+    }
+    if fs::rename(tmp, dest).is_err() {
+        let _ = fs::remove_file(tmp);
+        return Err(io_err.to_owned());
+    }
+    if let Some(parent) = dest.parent() {
+        let _ = File::open(parent).and_then(|d| d.sync_all());
     }
     Ok(())
+}
+
+fn shallowest_missing(dir: &Path) -> Option<PathBuf> {
+    let mut missing = None;
+    let mut cur = dir;
+    while fs::symlink_metadata(cur).is_err() {
+        missing = Some(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    missing
 }
 
 /// Search and context load the installed model only when there are vectors
@@ -261,4 +381,88 @@ fn hex(bytes: &[u8]) -> String {
         out.push(NIBBLE[(byte & 0xf) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn install_pinned_streams_multi_chunk_replaces_inode_atomically_and_refuses_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "fatfish-install-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = root.join("src");
+        let dest = root.join("dest");
+        fs::create_dir_all(src.join("onnx")).unwrap();
+
+        // Span multiple 64 KiB chunks.
+        let payload_a: Vec<u8> = (0..(STREAM_CHUNK_BYTES * 3 + 137))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let payload_b = b"second-file-content".to_vec();
+        let pin_a = hex(&Sha256::digest(&payload_a));
+        let pin_b = hex(&Sha256::digest(&payload_b));
+        fs::write(src.join("onnx/weights.bin"), &payload_a).unwrap();
+        fs::write(src.join("tok.json"), &payload_b).unwrap();
+
+        let files = [
+            ("onnx/weights.bin", pin_a.as_str()),
+            ("tok.json", pin_b.as_str()),
+        ];
+        install_pinned(&dest, &src, &files).unwrap();
+        let target = dest.join("onnx/weights.bin");
+        assert_eq!(fs::read(&target).unwrap(), payload_a);
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o600);
+        let ino_first = fs::symlink_metadata(&target).unwrap().ino();
+
+        // Re-install replaces via atomic rename (new inode, never in-place truncate).
+        install_pinned(&dest, &src, &files).unwrap();
+        let ino_second = fs::symlink_metadata(&target).unwrap().ino();
+        assert_ne!(
+            ino_first, ino_second,
+            "atomic rename must allocate new inode"
+        );
+
+        // Second file hash mismatch must leave existing installed files untouched and no temp files.
+        let bad_files = [
+            ("onnx/weights.bin", pin_a.as_str()),
+            (
+                "tok.json",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ];
+        let err = install_pinned(&dest, &src, &bad_files).unwrap_err();
+        assert!(err.contains("sha256"), "{err}");
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().ino(),
+            ino_second,
+            "failed multi-file install must not publish partial replacements"
+        );
+        for dir in [&dest, &dest.join("onnx")] {
+            for entry in fs::read_dir(dir).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert!(
+                    !name.to_string_lossy().starts_with(".fatfish-install."),
+                    "stale install temp left behind: {name:?}"
+                );
+            }
+        }
+
+        // Symlink at destination is refused without clobbering its target.
+        let victim = root.join("victim");
+        fs::write(&victim, b"preserve-me").unwrap();
+        fs::remove_file(dest.join("tok.json")).unwrap();
+        std::os::unix::fs::symlink(&victim, dest.join("tok.json")).unwrap();
+        assert!(install_pinned(&dest, &src, &files).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"preserve-me");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
