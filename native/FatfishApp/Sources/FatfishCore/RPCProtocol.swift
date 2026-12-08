@@ -231,8 +231,8 @@ enum Timestamp {
     }
 }
 
-/// One stored item in `recent`, `search` and `recent --moments`. `image` is present and true
-/// only for a window stored with its picture.
+/// One stored item in `recent`, `search` and `recent --moments`. `image` or `has_image` is present
+/// and true for a window stored with its picture.
 struct Hit: Decodable, Hashable, Sendable {
     var id: String
     var feeder: String
@@ -241,6 +241,11 @@ struct Hit: Decodable, Hashable, Sendable {
     var at: String
     var snippet: String
     var image: Bool?
+    var hasImage: Bool?
+
+    var resolvedHasImage: Bool {
+        (image ?? false) || (hasImage ?? false)
+    }
 }
 
 extension MomentItem {
@@ -255,7 +260,7 @@ extension MomentItem {
             id: hit.id, kind: kind, app: AppIdentity(name: app), place: kind == .appshot ? nil : hit.locator,
             title: lines.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? app,
             body: lines.count > 1 ? lines[1].trimmingCharacters(in: .whitespacesAndNewlines) : "",
-            capturedAt: capturedAt, hasImage: hit.image ?? false)
+            capturedAt: capturedAt, hasImage: hit.resolvedHasImage)
     }
 }
 
@@ -302,14 +307,25 @@ struct MomentsReply: Decodable {
 
     /// The moments, holding the items `recent` listed. An id `recent` did not list (stored between
     /// the two reads) is left out until the next refresh, and so is a moment left with none.
+    /// When `entry.hasImage` is true and no item carried per-hit `image` / `has_image` yet, marks
+    /// window items in the moment as having an image so thumbnails load immediately.
     func moments(of items: [MomentItem]) throws(FatfishError) -> [Moment] {
         guard schemaVersion == 1 else { throw .unreadable }
         let byID = Dictionary(items.map { ($0.id, $0) }) { first, _ in first }
         return moments.compactMap { entry in
-            Moment(
+            var mapped = entry.itemIds.compactMap { byID[$0] }
+            if entry.hasImage, !mapped.contains(where: \.hasImage) {
+                mapped = mapped.map { item in
+                    guard item.kind == .appshot else { return item }
+                    return MomentItem(
+                        id: item.id, kind: item.kind, app: item.app, place: item.place,
+                        title: item.title, body: item.body, capturedAt: item.capturedAt, hasImage: true)
+                }
+            }
+            return Moment(
                 id: entry.id,
                 title: entry.title,
-                items: entry.itemIds.compactMap { byID[$0] },
+                items: mapped,
                 startedAt: Timestamp.date(entry.startedAt)
             )
         }
@@ -372,10 +388,11 @@ struct ShownHit: Decodable {
     let at: String
     let text: String
     let image: Bool?
+    let hasImage: Bool?
 
     var hit: Hit {
         let truncated = String(text.prefix(2000))
-        return Hit(id: id, feeder: feeder, ref: ref, locator: locator, at: at, snippet: truncated, image: image)
+        return Hit(id: id, feeder: feeder, ref: ref, locator: locator, at: at, snippet: truncated, image: image, hasImage: hasImage)
     }
 }
 

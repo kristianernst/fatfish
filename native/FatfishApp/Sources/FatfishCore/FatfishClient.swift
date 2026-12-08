@@ -121,6 +121,17 @@ public actor FatfishClient {
         await store(.capture(window: window), app: app)
     }
 
+    /// Stores the front window together with its screenshot via `fatfish capture --image --json`
+    /// (routed through the 4-layer appshot pipeline in `src/appshot/mod.rs`).
+    public func captureWithImage(window: Data, app: String) async -> CaptureOutcome {
+        do {
+            let stdout = try await backend.run(["capture", "--image", "--json"], stdin: window)
+            return CaptureOutcome(reply: try RPCCodec.result(StoreReply.self, stdout: stdout), app: app)
+        } catch {
+            return CaptureOutcome(error: error)
+        }
+    }
+
     public func setSource(_ feeder: Feeder, _ action: SourceAction) async throws(FatfishError) {
         _ = try await run(["source", action.rawValue, feeder.cliName], as: Done.self)
     }

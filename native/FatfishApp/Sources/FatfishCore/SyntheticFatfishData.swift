@@ -136,6 +136,8 @@ public actor SyntheticBackend: FatfishBackend {
         case "show" where options.has("--image"):
             // The made-up journal keeps no pictures. The app draws a stand-in for one.
             return Self.refusal("image_not_found")
+        case "capture" where options.has("--image"):
+            return Self.reply(captureWithImage(stdin ?? Data()))
         case "source":
             return Self.reply(source(options))
         case "forget":
@@ -245,6 +247,19 @@ public actor SyntheticBackend: FatfishBackend {
         guard let tree = (try? JSONSerialization.jsonObject(with: window)) as? [String: Any], let app = tree["app"] as? String,
             let nodes = tree["nodes"] as? [[String: Any]]
         else { return .success(["status": "rejected", "code": "invalid_json"]) }
+        let text = nodes.flatMap { [$0["title"] as? String, $0["value"] as? String] }.compactMap { $0 }.joined(separator: "\n")
+        return store("window", locator: app, text: text, image: sources.first { $0.feeder == .window }?.imagesEnabled ?? false)
+    }
+
+    private func captureWithImage(_ payload: Data) -> Result<[String: Any], Refusal> {
+        guard let tree = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+            let app = tree["app"] as? String,
+            let nodes = tree["nodes"] as? [[String: Any]],
+            let image = tree["image"] as? [String: Any],
+            let mime = image["mime_type"] as? String,
+            let b64 = image["data_base64"] as? String,
+            !mime.isEmpty, !b64.isEmpty
+        else { return .success(["status": "rejected", "code": "invalid_image"]) }
         let text = nodes.flatMap { [$0["title"] as? String, $0["value"] as? String] }.compactMap { $0 }.joined(separator: "\n")
         return store("window", locator: app, text: text, image: sources.first { $0.feeder == .window }?.imagesEnabled ?? false)
     }

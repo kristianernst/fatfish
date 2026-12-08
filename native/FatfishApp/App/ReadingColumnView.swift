@@ -98,7 +98,7 @@ private struct ItemEntry: View {
             }
             // What the item holds sits under its title, clear of the icon column.
             VStack(alignment: .leading, spacing: 8) {
-                if item.hasImage {
+                if item.hasImage && !model.media.missingPictures.contains(item.id) {
                     AppshotFrame(item: item, picture: model.pictures[item.id])
                         .frame(maxWidth: Metric.pictureWidth, alignment: .leading)
                         .padding(.vertical, 4)
@@ -223,7 +223,7 @@ struct InspectOverlay: View {
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if item.hasImage { AppshotFrame(item: item, picture: model.inspectedPicture ?? model.pictures[item.id]) }
+                        if item.hasImage && !model.media.missingPictures.contains(item.id) { AppshotFrame(item: item, picture: model.inspectedPicture ?? model.pictures[item.id]) }
                         if let error = model.inspectedError {
                             HStack(spacing: 8) {
                                 Image(systemName: "exclamationmark.circle")

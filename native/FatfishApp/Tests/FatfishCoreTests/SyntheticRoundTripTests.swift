@@ -110,8 +110,14 @@ private func tree(app: String, _ text: String...) -> Data {
         try await client.setWindowImages(true)
         #expect(try await client.status().source(.window).imagesEnabled)
         #expect(await client.capture(window: window, app: "Design") == .saved(id: "s2", app: "Design", hasImage: true))
+        let imageWindow = try JSONSerialization.data(withJSONObject: [
+            "v": 1, "app": "Design", "bundle": "example.fatfish",
+            "nodes": [["depth": 0, "value": "Checkout redesign — pictured"]],
+            "image": ["mime_type": "image/png", "data_base64": "iVBORw0KGgo=", "width": 16, "height": 12],
+        ])
+        #expect(await client.captureWithImage(window: imageWindow, app: "Design") == .saved(id: "s3", app: "Design", hasImage: true))
         try await client.setWindowImages(false)
-        #expect(await client.capture(window: window, app: "Design") == .saved(id: "s3", app: "Design", hasImage: false))
+        #expect(await client.capture(window: window, app: "Design") == .saved(id: "s4", app: "Design", hasImage: false))
         #expect(await client.capture(window: tree(app: "Design", " "), app: "Design") == .emptyWindow)
         #expect(await client.capture(window: tree(app: "Terminal", "export API_TOKEN=tk_example"), app: "Terminal") == .looksLikeSecret)
         try await client.setSource(.window, .disable)
