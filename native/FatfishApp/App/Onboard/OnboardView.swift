@@ -361,7 +361,14 @@ private struct BriefColumn: View {
 
     var body: some View {
         Group {
-            if isSnapshot { page.fixedSize(horizontal: false, vertical: true) } else { ScrollView { page } }
+            if isSnapshot {
+                page.fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    page.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
@@ -396,7 +403,7 @@ private struct BriefColumn: View {
         .padding(.horizontal, Metric.readingInset)
         .padding(.top, 26)
         .padding(.bottom, Metric.readingInset)
-        .frame(maxWidth: Metric.readingWidth + 2 * Metric.readingInset, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

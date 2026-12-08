@@ -20,7 +20,12 @@ struct ReadingColumn: View {
                 if isSnapshot {
                     page(moment).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    ScrollView { page(moment) }.id(moment.id)
+                    ScrollView {
+                        page(moment)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .id(moment.id)
                 }
             }
         }
@@ -64,7 +69,7 @@ struct ReadingColumn: View {
         .padding(.horizontal, Metric.readingInset - Metric.rowInset)
         .padding(.top, 22)
         .padding(.bottom, Metric.readingInset)
-        .frame(maxWidth: Metric.readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -150,8 +155,6 @@ private struct ItemEntry: View {
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
-        // Level with the title, however tall the entry runs.
-        .overlay(alignment: .topLeading) { SelectionBar(visible: highlighted).padding(.top, 11) }
         .contentShape(.rect)
         .onHover { rowHovered = $0 }
         .accessibilityAction(named: "Open large") { model.inspect(item) }

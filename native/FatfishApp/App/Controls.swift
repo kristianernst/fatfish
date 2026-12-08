@@ -305,23 +305,6 @@ struct StepBars: View {
     }
 }
 
-/// The 2 pt bar at a selected row's or tab's leading edge, in ink2: the selection's 3:1 edge,
-/// since the selection fill alone is too faint.
-struct SelectionBar: View {
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let visible: Bool
-
-    var body: some View {
-        Capsule()
-            .fill(AppPalette.of(scheme, contrast: contrast).ink2.color)
-            .frame(width: 2, height: 14)
-            .padding(.leading, 3)
-            .opacity(visible ? 1 : 0)
-            .accessibilityHidden(true)
-    }
-}
-
 /// Text a person can select and copy. A plate draws it plain: ImageRenderer cannot draw the
 /// selectable kind.
 struct SelectableText: ViewModifier {

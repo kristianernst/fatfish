@@ -266,8 +266,11 @@ private struct TimelineColumn: View {
                 rows.fixedSize(horizontal: false, vertical: true).frame(minHeight: 0, maxHeight: .infinity, alignment: .top).clipped()
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView { rows }
-                        .onChange(of: model.selection) { _, selection in proxy.scrollTo(selection) }
+                    ScrollView {
+                        rows.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onChange(of: model.selection) { _, selection in proxy.scrollTo(selection) }
                 }
             }
         }
@@ -339,7 +342,6 @@ private struct MomentRow: View {
         .padding(.horizontal, Metric.rowInset)
         .frame(height: Metric.rowHeight)
         .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
-        .overlay(alignment: .leading) { SelectionBar(visible: selected) }
         .contentShape(.rect)
         .onHover { hovered = $0 }
         .accessibilityElement(children: .combine)

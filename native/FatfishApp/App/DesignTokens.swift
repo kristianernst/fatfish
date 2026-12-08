@@ -82,7 +82,6 @@ enum Metric {
     static let rowInset: CGFloat = 10
     static let gutter: CGFloat = 10
     static let readingInset: CGFloat = 44
-    static let readingWidth: CGFloat = 640
     /// 13 pt body text on a ~1.5 line height.
     static let bodyLineSpacing: CGFloat = 4.5
     /// A window's picture in the reading column.

@@ -30,8 +30,11 @@ struct SettingsSheetView: View {
                     .clipped()
             } else {
                 ScrollView {
-                    activeTabContent.padding(.bottom, 4)
+                    activeTabContent
+                        .padding(.bottom, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scrollIndicators(.automatic)
                 .padding(.top, 16)
             }
