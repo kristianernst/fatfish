@@ -300,7 +300,14 @@ impl Cli {
         let brief = (command == "context")
             .then(|| self.brief(&query))
             .transpose()?;
-        self.paths = Some(resolve(self.args.home.as_deref())?);
+        let resolved = resolve(self.args.home.as_deref())?;
+        if let Ok(onboard_dir) = fatfish::onboard::hot::onboard_root(&resolved) {
+            let _ = fatfish::onboard::views::sweep_stale_views(
+                &onboard_dir,
+                fatfish::onboard::views::VIEW_TTL_SECS,
+            );
+        }
+        self.paths = Some(resolved);
         if command == "feed-git" {
             let exit = self.feed_git(wait);
             self.embed_if_stored();

@@ -451,3 +451,185 @@ None remaining after walkthrough.
     let (code, _, _) = home.run(&["onboard", "show", "auth-walkthrough", "--json"], "");
     assert_eq!(code, 1, "Forgotten onboard session must no longer exist");
 }
+
+#[test]
+fn onboard_view_ttl_sweeps_per_file_on_status_recent_and_show() {
+    use std::fs::File;
+    use std::time::{Duration, SystemTime};
+
+    let home = CliHome::new("view-ttl");
+    let (code, _, err) = home.run(&["init", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = home.run(&["source", "enable", "notes"], "");
+    assert_eq!(code, 0, "{err}");
+
+    let (code, out, err) = home.run(
+        &[
+            "onboard",
+            "start",
+            "--slug",
+            "ttl-check",
+            "--mode",
+            "walkthrough",
+            "--repo",
+            home.0.to_str().unwrap(),
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let started: Value = serde_json::from_str(out.trim()).unwrap();
+    let session_uuid = started["session_uuid"].as_str().unwrap().to_owned();
+
+    let (code, out) = home.run_in_tty(&["session", "start", "--duration", "15m", "--json"], "");
+    assert_eq!(code, 0, "{out}");
+
+    let f1 = synthetic_png_b64(10);
+    let f2 = synthetic_png_b64(20);
+    let pipe_stream = [
+        json!({"type":"frame","ts_ms":1000,"trigger":"visual","app":"Cursor","window_title":"a.rs","png_b64":f1,"force_keep":true}),
+        json!({"type":"frame","ts_ms":5000,"trigger":"click","app":"Cursor","window_title":"b.rs","cursor_x":10,"cursor_y":10,"png_b64":f2,"force_keep":true}),
+        json!({"type":"stop","ts_ms":10000}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let (code, _, err) = home.run(
+        &[
+            "onboard",
+            "record",
+            "--slug",
+            "ttl-check",
+            "--holdback-ms",
+            "0",
+            "--json",
+        ],
+        &pipe_stream,
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let brief_md = "\
+## Goal
+Verify 15m TTL enforcement for exported onboard screenshots.
+
+## Why
+Plaintext PNG views must not outlive their TTL.
+
+## Decisions
+Sweep stale views across common commands and onboard show.
+
+## Constraints
+Keep fresh views intact.
+
+## Open questions
+None.
+
+## Anchors
+- repo:ttl-check
+";
+    let (code, _, err) = home.run(
+        &[
+            "onboard",
+            "brief",
+            "--slug",
+            "ttl-check",
+            "--stdin",
+            "--json",
+        ],
+        brief_md,
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let (code, out) = home.run_in_tty(
+        &["onboard", "confirm", "--slug", "ttl-check", "--json"],
+        "yes\n",
+    );
+    assert_eq!(code, 0, "{out}");
+
+    // Text output prints the TTL alongside exported paths.
+    let (code, text_out) = home.run_in_tty(&["onboard", "show", "ttl-check", "--with-images"], "");
+    assert_eq!(code, 0, "{text_out}");
+    assert!(
+        text_out.contains("(expires in 15m)"),
+        "show --with-images must print TTL next to paths: {text_out}"
+    );
+
+    // JSON output reports view_ttl_secs and returns exported paths.
+    let (code, show_out, err) = home.run(
+        &["onboard", "show", "ttl-check", "--with-images", "--json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let shown: Value = serde_json::from_str(show_out.trim()).unwrap();
+    assert_eq!(shown["view_ttl_secs"], 900);
+    let imgs = shown["session"]["exported_images"].as_array().unwrap();
+    assert!(imgs.len() >= 2, "expected at least 2 exported images");
+    let p0 = PathBuf::from(imgs[0]["path"].as_str().unwrap());
+    let p1 = PathBuf::from(imgs[1]["path"].as_str().unwrap());
+    assert!(p0.exists() && p1.exists());
+    let session_view_dir = home
+        .0
+        .join("fatfish-onboard")
+        .join("views")
+        .join(&session_uuid);
+    assert!(session_view_dir.is_dir());
+
+    // Backdate ONLY the first file past 15m while keeping the second file (and folder) fresh.
+    let stale_time = SystemTime::now() - Duration::from_secs(20 * 60);
+    File::options()
+        .write(true)
+        .open(&p0)
+        .unwrap()
+        .set_modified(stale_time)
+        .unwrap();
+
+    // Common command (`status`) sweeps the stale file while keeping the fresh sibling.
+    let (code, _, err) = home.run(&["status", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(!p0.exists(), "stale exported PNG must be swept by `status`");
+    assert!(p1.exists(), "fresh sibling PNG must remain after `status`");
+    assert!(session_view_dir.is_dir());
+
+    // Backdate the remaining file too; `onboard show` (without --with-images) must sweep it
+    // and remove the now-empty session folder.
+    File::options()
+        .write(true)
+        .open(&p1)
+        .unwrap()
+        .set_modified(stale_time)
+        .unwrap();
+    let (code, _, err) = home.run(&["onboard", "show", "ttl-check", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !p1.exists(),
+        "stale exported PNG must be swept by `onboard show`"
+    );
+    assert!(
+        !session_view_dir.exists(),
+        "empty session view directory must be removed once all files expire"
+    );
+
+    // Re-export, backdate, and verify `recent` also sweeps stale views.
+    let (code, show_out, err) = home.run(
+        &["onboard", "show", "ttl-check", "--with-images", "--json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let shown: Value = serde_json::from_str(show_out.trim()).unwrap();
+    for img in shown["session"]["exported_images"].as_array().unwrap() {
+        let p = PathBuf::from(img["path"].as_str().unwrap());
+        File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+    }
+    let (code, _, err) = home.run(&["recent", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !session_view_dir.exists(),
+        "`recent` must sweep all stale exported PNGs and remove empty session dir"
+    );
+}

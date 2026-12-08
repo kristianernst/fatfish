@@ -248,26 +248,59 @@ pub fn sweep_stale_views(onboard_root: &Path, max_age_secs: u64) -> Result<usize
     let mut removed = 0usize;
     let now = SystemTime::now();
     let max_age = Duration::from_secs(max_age_secs);
+    let is_expired = |meta: &fs::Metadata| {
+        meta.modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= max_age)
+    };
     for entry in fs::read_dir(&views).map_err(|_| "views_dir_unreadable")? {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let expired = meta
-            .modified()
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age >= max_age);
-        if expired {
-            let ok = if meta.file_type().is_dir() {
-                fs::remove_dir_all(&path).is_ok()
-            } else {
-                fs::remove_file(&path).is_ok()
-            };
-            if ok {
-                removed += 1;
+        if meta.file_type().is_dir() {
+            if verify_private_dir(&path).is_err() {
+                continue;
             }
+            let Ok(children) = fs::read_dir(&path) else {
+                continue;
+            };
+            let mut saw_entries = false;
+            let mut removed_in_dir = 0usize;
+            let mut kept_in_dir = false;
+            for child in children {
+                let Ok(child) = child else {
+                    kept_in_dir = true;
+                    continue;
+                };
+                saw_entries = true;
+                let child_path = child.path();
+                let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+                    continue;
+                };
+                if is_expired(&child_meta) {
+                    let ok = if child_meta.file_type().is_dir() {
+                        fs::remove_dir_all(&child_path).is_ok()
+                    } else {
+                        fs::remove_file(&child_path).is_ok()
+                    };
+                    if ok {
+                        removed += 1;
+                        removed_in_dir += 1;
+                    } else {
+                        kept_in_dir = true;
+                    }
+                } else {
+                    kept_in_dir = true;
+                }
+            }
+            if !kept_in_dir && (removed_in_dir > 0 || (!saw_entries && is_expired(&meta))) {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if is_expired(&meta) && fs::remove_file(&path).is_ok() {
+            removed += 1;
         }
     }
     Ok(removed)

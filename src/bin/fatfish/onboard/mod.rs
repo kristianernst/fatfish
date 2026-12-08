@@ -12,7 +12,9 @@ use std::time::Duration;
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::Paths;
 use fatfish::onboard::compact::DEFAULT_TARGET_FRAMES;
-use fatfish::onboard::hot::{onboard_root, sweep_expired_sessions};
+use fatfish::onboard::hot::{
+    VIEW_TTL_SECS, onboard_root, sweep_expired_sessions, sweep_stale_views,
+};
 use fatfish::onboard::{now_wall_ms, validate_slug};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -240,6 +242,9 @@ fn run(args: &SubArgs) -> Result<u8, CmdFail> {
         return Ok(0);
     }
     let paths = resolve_paths(args.home.as_deref())?;
+    if let Ok(root) = onboard_root(&paths) {
+        let _ = sweep_stale_views(&root, VIEW_TTL_SECS);
+    }
     let wait = Duration::from_secs(args.wait_secs);
     match args.command.as_str() {
         "session" => session::run_session(args, &paths),
