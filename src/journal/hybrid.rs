@@ -19,14 +19,13 @@ use std::thread;
 use zeroize::Zeroizing;
 
 use super::compact::Columns;
-pub(super) use super::install::load_installed;
+#[cfg(feature = "embed-ort")]
+pub(super) use super::install::load_gemma;
 pub use super::install::{
     RUNTIME_TELEMETRY_OFF, attach_installed_model, embedding_runtime, install_model,
     install_runtime, load_installed_encoder, model_dir, model_installed, runtime_dir, runtime_file,
     runtime_telemetry_off, verify_model_pins,
 };
-#[cfg(feature = "embed-ort")]
-pub(super) use super::install::{load_gemma, load_installed_result, runtime_library};
 use super::*;
 
 pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
@@ -334,7 +333,7 @@ impl Journal {
             return Some(encoder);
         }
         let dir = self.embed.borrow_mut().model_dir.take()?;
-        let encoder = load_installed(&dir)?;
+        let encoder = load_installed_encoder(&dir).ok()?;
         self.set_encoder(Arc::clone(&encoder));
         Some(encoder)
     }
@@ -1156,7 +1155,7 @@ fn backfill_installed_clocked(
         };
         let cipher = VerifiedCipher::linked()?;
         backfill_batches(&cipher, directory, key, MODEL_ID, clock, || {
-            load_installed_result(model).map(EncoderRef::Owned)
+            load_installed_encoder(model).map(EncoderRef::Owned)
         })
     }
     #[cfg(not(feature = "embed-ort"))]

@@ -1,8 +1,8 @@
 //! Pinned EmbeddingGemma 2 model and ONNX Runtime SHA-256 verification, installation,
 //! telemetry guard, and encoder loading.
 
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -199,7 +199,10 @@ pub fn attach_installed_model(journal: &Journal, key_file: &Path) {
 
 #[cfg(feature = "embed-ort")]
 pub fn load_installed_encoder(dir: &Path) -> Result<Arc<dyn Encoder>, String> {
-    load_installed_result(dir)
+    if let Some(client) = super::embed_ipc::try_connect_for_model(dir) {
+        return Ok(Arc::new(client));
+    }
+    load_gemma(dir).map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)
 }
 
 #[cfg(not(feature = "embed-ort"))]
@@ -208,36 +211,12 @@ pub fn load_installed_encoder(_dir: &Path) -> Result<Arc<dyn Encoder>, String> {
 }
 
 #[cfg(feature = "embed-ort")]
-pub(super) fn load_installed_result(dir: &Path) -> Result<Arc<dyn Encoder>, String> {
-    if let Some(client) = super::embed_ipc::try_connect_for_model(dir) {
-        return Ok(Arc::new(client));
-    }
-    load_gemma(dir).map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)
-}
-
-pub(super) fn load_installed(dir: &Path) -> Option<Arc<dyn Encoder>> {
-    #[cfg(feature = "embed-ort")]
-    {
-        if let Some(client) = super::embed_ipc::try_connect_for_model(dir) {
-            return Some(Arc::new(client));
-        }
-        if !model_installed(dir) || runtime_library(dir).is_none() {
-            return None;
-        }
-        load_gemma(dir)
-            .ok()
-            .map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)
-    }
-    #[cfg(not(feature = "embed-ort"))]
-    {
-        let _ = dir;
-        None
-    }
-}
-
-#[cfg(feature = "embed-ort")]
 pub(super) fn load_gemma(dir: &Path) -> Result<super::gemma::Gemma, String> {
-    super::gemma::load(dir)
+    if !model_installed(dir) {
+        return Err("embedding model is not installed".into());
+    }
+    let lib = runtime_library(dir).ok_or_else(|| "onnx runtime is not installed".to_owned())?;
+    super::gemma::load(dir, &lib)
 }
 
 fn runtime_pin(name: &str) -> Option<&'static str> {
@@ -247,11 +226,25 @@ fn runtime_pin(name: &str) -> Option<&'static str> {
         .map(|(_, pin)| *pin)
 }
 
-fn file_matches_pin(path: &Path, pin: &str) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+/// 1 MiB streaming buffer so verifying the ~346 MiB model does not allocate its full size.
+const HASH_CHUNK_BYTES: usize = 1024 * 1024;
+
+pub(super) fn file_matches_pin(path: &Path, pin: &str) -> bool {
+    let Ok(mut file) = File::open(path) else {
         return false;
     };
-    hex(&Sha256::digest(&bytes)) == pin
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        let Ok(n) = file.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    hex(&hasher.finalize()) == pin
 }
 
 /// Missing dirs are made 0700: these live under the key's folder, and an install before

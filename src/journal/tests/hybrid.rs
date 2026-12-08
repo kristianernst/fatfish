@@ -288,7 +288,7 @@ fn real_model_smoke() {
     }
     #[cfg(feature = "embed-ort")]
     {
-        let encoder = super::super::gemma::load(&dir).unwrap();
+        let encoder = super::super::install::load_gemma(&dir).unwrap();
         let _ = encoder.embed_query("warmup").unwrap();
         let started = Instant::now();
         let vec = encoder.embed_query("alpha").unwrap();
@@ -979,4 +979,25 @@ fn linear_backfill_encodes_multi_batch_backlog_once_per_payload() {
     assert_eq!(backfill(&f.directory, f.key.as_ref(), &enc).unwrap(), 0);
     assert_eq!(calls.load(Ordering::Relaxed), 40);
     assert_eq!(count(&f.reopen(), "embedding"), 40);
+}
+
+#[test]
+fn file_matches_pin_streams_across_multiple_1mib_chunks() {
+    use sha2::Digest;
+
+    let path = std::env::temp_dir().join(format!("fatfish-pin-stream-{}", random_id().unwrap()));
+    let mut bytes = vec![0u8; 2 * 1024 * 1024 + 137];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(31) ^ (i >> 8)) as u8;
+    }
+    fs::write(&path, &bytes).unwrap();
+    let digest = Sha256::digest(&bytes);
+    let pin: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+    assert!(super::super::install::file_matches_pin(&path, &pin));
+    // Flip a byte in the third chunk (past 2 MiB) and confirm streaming detects it.
+    bytes[2 * 1024 * 1024 + 50] ^= 0xff;
+    fs::write(&path, &bytes).unwrap();
+    assert!(!super::super::install::file_matches_pin(&path, &pin));
+    let _ = fs::remove_file(&path);
 }
