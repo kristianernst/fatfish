@@ -650,7 +650,6 @@ Subcommands
   confirm     Commit to journal and shred (TTY only)
   discard     Crypto-shred hot session (TTY only)
   show SLUG   Show a committed brief and keyframes
-  turn        Zero-network 0600 UDS turn bridge
 ";
 
 const SESSION: &str = "\

@@ -20,11 +20,10 @@
 #     plain `//` comment-only lines; `///` and `//!` doc comments are checked).
 #
 # One exception:
-#   - src/journal/embed_ipc.rs and src/onboard/ipc.rs may use local-only Unix
-#     domain sockets (std::os::unix::net / UnixListener / UnixStream) for the
-#     keyless embedding worker and the 0600 onboard turn bridge; all IP/DNS/libc
-#     socket APIs ($net) remain hard-banned there too, and Unix sockets under
-#     src/ are banned outside those two files.
+#   - src/journal/embed_ipc.rs may use local-only Unix domain sockets
+#     (std::os::unix::net / UnixListener / UnixStream) for the keyless
+#     embedding worker; all IP/DNS/libc socket APIs ($net) remain hard-banned
+#     there too, and Unix sockets under src/ are banned outside that file.
 #
 # rg runs with --no-ignore --hidden --no-config --text: ignore files, hidden
 # paths, rg config, and embedded NUL bytes cannot hide a file (any NUL byte in
@@ -54,7 +53,6 @@ if ! command -v rg >/dev/null 2>&1; then
 fi
 
 allow_unix=src/journal/embed_ipc.rs
-allow_unix_onboard=src/onboard/ipc.rs
 fails=0
 net='\b(std::net|tokio::net|TcpStream|TcpListener|UdpSocket|ToSocketAddrs|libc::(socket|connect|sendto|getaddrinfo)|AF_INET6?)\b'
 unix_net='\b(std::os::unix::net|UnixStream|UnixListener|UnixDatagram)\b'
@@ -80,7 +78,7 @@ walk() {
   ) &
 }
 walk socket -e "$net" .
-walk unix_socket --glob '/src/**' --glob "!/$allow_unix" --glob "!/$allow_unix_onboard" -e "$unix_net" .
+walk unix_socket --glob '/src/**' --glob "!/$allow_unix" -e "$unix_net" .
 walk tool -e "$tool" .
 # include!/include_str!/include_bytes! and #[path] pull in files the other
 # scans do not see as written. One multi-line walk lists each as one
@@ -188,7 +186,7 @@ commentonly() {
 
 wait
 scan socket "socket API in Rust source"
-scan unix_socket "Unix socket API in src/ outside $allow_unix and $allow_unix_onboard"
+scan unix_socket "Unix socket API in src/ outside $allow_unix"
 scan tool "network tool in a string literal"
 commentonly bare "include_str/include_bytes not called as NAME!(..) (renamed, re-exported or passed on)"
 commentonly use "include macro renamed or re-exported in a use"

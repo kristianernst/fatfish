@@ -20,19 +20,18 @@ use super::compact::{
     validate_task_brief_v1,
 };
 use super::detector::{
-    DHASH_TILES, DetectDecision, HoldbackBuffer, PendingAudio, PendingEvent, PendingFrame,
+    DHASH_TILES, DetectDecision, HoldbackBuffer, PendingEvent, PendingFrame, PendingWord,
     PreClickRing, RingFrame, VisualDetector, compute_signature, tile_dhash_distance,
 };
 use super::hot::{
     HOLD_24H_MS, HotEventInsert, HotFrameInsert, HotFrameRow, HotMeta, HotStore, HotWordRow,
     ORPHAN_TTL_MS, export_view_png, onboard_root, shred_hot_session, sweep_expired_sessions,
 };
-use super::ipc::{bind_turn_listener, send_turn, serve_turns};
 use super::record::PipeRecorder;
 use super::segment::{group_utterances, segment_timeline};
 use super::session::{
-    MAX_SESSION_DURATION_SECS, app_allowed, parse_duration_secs, set_paused, start_session,
-    status_session, stop_session,
+    MAX_SESSION_DURATION_SECS, app_allowed, parse_duration_secs, start_session, status_session,
+    stop_session,
 };
 use super::{base64_encode, encode_stripped_png, is_keystroke_event};
 use crate::clock::ManualClock;
@@ -911,8 +910,8 @@ fn pre_click_ring_and_clamped_512_crop() {
 }
 
 #[test]
-fn bounded_session_cap_expiry_and_uds_ipc_bridge() {
-    let home = ScratchHome::new("session-ipc");
+fn bounded_session_cap_and_expiry() {
+    let home = ScratchHome::new("session-cap");
     let root = onboard_root(&home.paths).unwrap();
 
     // Hard 2h cap enforced.
@@ -935,14 +934,14 @@ fn bounded_session_cap_expiry_and_uds_ipc_bridge() {
     assert!(!app_allowed(&st, "Messages", 15_000));
     assert!(start_session(&root, 600, vec![], Some(20_000)).is_err()); // Already active.
 
-    let paused = set_paused(&root, true, Some("out_of_scope".into()), Some(25_000))
-        .unwrap()
-        .unwrap();
-    assert!(!app_allowed(&paused, "Cursor", 25_000));
+    let active_view = status_session(&root, Some(25_000)).unwrap();
+    assert!(active_view.active);
+    assert!(!active_view.paused);
 
     // Auto-expiry after duration elapses.
     let expired_view = status_session(&root, Some(10_000 + 1800 * 1000)).unwrap();
     assert!(!expired_view.active);
+    assert!(!expired_view.paused);
     assert!(expired_view.expired);
     assert_eq!(expired_view.remaining_secs, 0);
 
@@ -950,51 +949,6 @@ fn bounded_session_cap_expiry_and_uds_ipc_bridge() {
     let _ = start_session(&root, 600, vec![], Some(2_000_000)).unwrap();
     let stopped = stop_session(&root, Some(2_010_000)).unwrap().unwrap();
     assert!(!stopped.active);
-
-    // Zero-network 0600 UDS turn bridge with peer UID check.
-    let key = random_key().unwrap();
-    let uuid = random_uuid().unwrap();
-    let store = HotStore::create(
-        &root,
-        &key,
-        &HotMeta {
-            session_uuid: uuid.clone(),
-            slug: "ipc-test".to_owned(),
-            mode: "interview".to_owned(),
-            status: "active".to_owned(),
-            created_at_ms: 1_000,
-            hold_until_ms: None,
-            repo_root: "/tmp/repo".to_owned(),
-            initial_guess_json: "{}".to_owned(),
-            draft_brief_md: String::new(),
-            stopped_at_ms: None,
-        },
-    )
-    .unwrap();
-    let (listener, sock_path) = bind_turn_listener(&root, &uuid).unwrap();
-    let sock_mode = fs::symlink_metadata(&sock_path).unwrap().mode() & 0o777;
-    assert_eq!(sock_mode, 0o600, "UDS socket must be mode 0600");
-
-    let root_bg = root.clone();
-    let uuid_bg = uuid.clone();
-    let sender = std::thread::spawn(move || {
-        // Secret must be rejected client-side before touching socket.
-        assert!(send_turn(&root_bg, &uuid_bg, "agent", "use sk-ant-secret123456").is_err());
-        send_turn(
-            &root_bg,
-            &uuid_bg,
-            "agent",
-            "Should we keep format 5 untouched?",
-        )
-        .unwrap()
-    });
-    let received = serve_turns(&listener, &sock_path, &store, 1, Duration::from_secs(5)).unwrap();
-    let resp = sender.join().unwrap();
-    assert!(resp.ok);
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].text, "Should we keep format 5 untouched?");
-    assert_eq!(store.turns(0).unwrap().len(), 1);
-    assert!(!sock_path.exists(), "Socket cleaned up after serve_turns");
 }
 
 #[test]
@@ -1252,14 +1206,18 @@ fn sweep_expired_sessions_and_hold_24h_shreds_past_expiry() {
 
 #[test]
 fn onboard_security_and_boundary_regressions() {
-    // 1. P0-3: HoldbackBuffer interval overlap taint + end_ms flush delay for audio/words.
+    // 1. P0-3: HoldbackBuffer interval overlap taint + end_ms flush delay for words.
     let mut hb = HoldbackBuffer::new(2_500);
-    assert!(hb.push_audio(PendingAudio {
-        start_ms: 900,
-        end_ms: 2_900,
-        sample_rate: 16_000,
-        pcm_i16_le: Zeroizing::new(vec![1, 2, 3, 4]),
-    }));
+    assert!(
+        hb.push_word(PendingWord {
+            start_ms: 900,
+            end_ms: 2_900,
+            word: Zeroizing::new("synthetic".into()),
+            confidence_bp: 9_500,
+            pass: 1,
+        })
+        .unwrap()
+    );
     // At t=3400, start_ms+2500 == 3400, but end_ms+2500 == 5400 -> MUST stay held in RAM!
     assert!(hb.drain_ready(3_400).is_empty());
     // Taint [1000, 3000] overlaps [900, 2900] -> MUST drop from RAM!
@@ -1531,4 +1489,177 @@ fn onboard_security_and_boundary_regressions() {
         )
         .unwrap();
     assert_eq!(image_payloads, crate::storage::Cell::Integer(0));
+}
+
+#[test]
+fn deictic_single_word_demotion_and_budget_cap_end_to_end() {
+    let mut frames = Vec::new();
+    let mut sigs = BTreeMap::new();
+    let mut events = Vec::new();
+    let mut words = Vec::new();
+    let mut wseq = 1i64;
+    let mut eseq = 1i64;
+
+    // 20 scenes, 2 frames per scene:
+    // - Scenes 0..10: bare single-word cues ("this"/"that"/"here"/"der") on visual-only frames
+    //   -> must boost deictic_score without becoming mandatory.
+    // - Scenes 10..20: multi-word cues ("right here") + click/dwell-backed single-word cues
+    //   -> qualify as mandatory, capped by MAX_DEICTIC_PEAKS and target / 2 in CELF.
+    let bare_words = ["this", "that", "here", "der"];
+    for s in 0..20i64 {
+        let base_ms = s * 30_000;
+        let seq_a = s * 2 + 1;
+        let seq_b = s * 2 + 2;
+        let (rgba_a, png_a) = make_small_png(128, 80, (s * 7 + 1) as u8);
+        let (rgba_b, png_b) = make_small_png(128, 80, (s * 7 + 4) as u8);
+        sigs.insert(seq_a, compute_signature(&rgba_a, 128, 80));
+        sigs.insert(seq_b, compute_signature(&rgba_b, 128, 80));
+
+        let cue_trigger = if s >= 15 {
+            "click"
+        } else if s >= 12 {
+            "dwell"
+        } else {
+            "visual"
+        };
+        if s >= 15 {
+            events.push(super::hot::HotEventRow {
+                seq: eseq,
+                ts_ms: base_ms + 5_000,
+                kind: "click".to_owned(),
+                app: "Code".to_owned(),
+                bundle: "com.microsoft.VSCode".to_owned(),
+                window_title: format!("scene-{s}"),
+                url: String::new(),
+                x: Some(50),
+                y: Some(50),
+                detail_json: "{}".to_owned(),
+            });
+            eseq += 1;
+        }
+        frames.push(HotFrameRow {
+            seq: seq_a,
+            ts_ms: base_ms + 5_000,
+            trigger: cue_trigger.to_owned(),
+            app: format!("App{}", s % 5),
+            bundle: "com.example.app".to_owned(),
+            window_title: format!("scene-{s}-a"),
+            url: String::new(),
+            cursor_x: None,
+            cursor_y: None,
+            dirty_rect_json: "{}".to_owned(),
+            width: 128,
+            height: 80,
+            png_len: png_a.len(),
+            has_crop: false,
+            ax_diff: String::new(),
+            tainted: false,
+            user_pinned: false,
+            agent_cited: false,
+            deictic_score: 0.0,
+            scene_id: None,
+        });
+        frames.push(HotFrameRow {
+            seq: seq_b,
+            ts_ms: base_ms + 20_000,
+            trigger: "visual".to_owned(),
+            app: format!("App{}", s % 5),
+            bundle: "com.example.app".to_owned(),
+            window_title: format!("scene-{s}-b"),
+            url: String::new(),
+            cursor_x: None,
+            cursor_y: None,
+            dirty_rect_json: "{}".to_owned(),
+            width: 128,
+            height: 80,
+            png_len: png_b.len(),
+            has_crop: false,
+            ax_diff: String::new(),
+            tainted: false,
+            user_pinned: false,
+            agent_cited: false,
+            deictic_score: 0.0,
+            scene_id: None,
+        });
+
+        if s < 10 {
+            let tok = bare_words[(s as usize) % bare_words.len()];
+            words.push(HotWordRow {
+                seq: wseq,
+                start_ms: base_ms + 5_150,
+                end_ms: base_ms + 5_400,
+                word: tok.to_owned(),
+                confidence: 0.96,
+                pass: 1,
+            });
+            wseq += 1;
+        } else if s < 12 {
+            // Multi-word cue on visual-only frame -> mandatory.
+            words.push(HotWordRow {
+                seq: wseq,
+                start_ms: base_ms + 5_100,
+                end_ms: base_ms + 5_300,
+                word: "right".to_owned(),
+                confidence: 0.96,
+                pass: 1,
+            });
+            wseq += 1;
+            words.push(HotWordRow {
+                seq: wseq,
+                start_ms: base_ms + 5_350,
+                end_ms: base_ms + 5_600,
+                word: "here".to_owned(),
+                confidence: 0.96,
+                pass: 1,
+            });
+            wseq += 1;
+        } else {
+            // Single-word cue coinciding with dwell (s=12..15) or click (s=15..20) -> mandatory.
+            words.push(HotWordRow {
+                seq: wseq,
+                start_ms: base_ms + 5_150,
+                end_ms: base_ms + 5_400,
+                word: "this".to_owned(),
+                confidence: 0.96,
+                pass: 1,
+            });
+            wseq += 1;
+        }
+    }
+
+    let seg = segment_timeline(&frames, &sigs, &events, &words);
+    // Bare single-word visual frames (scenes 0..10) get score boosts, NOT mandatory peaks.
+    for s in 0..10i64 {
+        let seq_a = s * 2 + 1;
+        assert!(
+            seg.deictic.frame_scores.get(&seq_a).copied().unwrap_or(0.0) > 0.35,
+            "bare single-word cue seq {seq_a} must retain score boost"
+        );
+        assert!(
+            !seg.deictic.deictic_peaks.contains(&seq_a),
+            "bare single-word cue seq {seq_a} must not be mandatory"
+        );
+    }
+    // All 10 multi-word / click / dwell cues (scenes 10..20) enter deictic_peaks (<= MAX_DEICTIC_PEAKS=12).
+    assert_eq!(seg.deictic.deictic_peaks.len(), 10);
+
+    for f in &mut frames {
+        f.scene_id = seg.frame_to_scene.get(&f.seq).copied();
+        if let Some(&sc) = seg.deictic.frame_scores.get(&f.seq) {
+            f.deictic_score = sc;
+        }
+    }
+    let word_times: Vec<i64> = words.iter().map(|w| w.start_ms).collect();
+    // With target=16, CELF caps mandatory deictic frames at 8 (= target / 2) and never blows budget!
+    let plan = select_keyframes_celf(
+        &frames,
+        &sigs,
+        &seg.deictic.deictic_peaks,
+        &word_times,
+        16,
+        Some(3 * 1024 * 1024),
+    );
+    assert_eq!(plan.mandatory_seqs.len(), 8);
+    assert_eq!(plan.selected_seqs.len(), 16);
+    assert_ne!(plan.winning_pass, "mandatory_only");
 }
