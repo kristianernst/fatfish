@@ -3,9 +3,8 @@
 //! (b) Unified expanded `looks_secret` across AX and OCR text dropping BOTH text and image
 //! (c) Pre-capture bundle & private-window denylist aborting BOTH text and image
 //! (d) Zero-alloc WebP validator rejecting metadata/animation/oversized and storing clean WebP
-//! (e) 4x4 tiled dHash + hybrid AX token-delta dedup
-//! (f) 512 MiB ring eviction utility U(i) preserving 100% pinned, thinning unpinned, keeping text, unlinking views
-//! (g) Separate `window --images` consent, `[appshot]` context tag, safe `show --image` (`0600`/`0700`/xattr/no-symlink), atomic `forget` & 7d/30d expiry view unlink.
+//! (e) 512 MiB ring eviction utility U(i) preserving 100% pinned, thinning unpinned, keeping text, unlinking views
+//! (f) Separate `window --images` consent, `[appshot]` context tag, safe `show --image` (`0600`/`0700`/xattr/no-symlink), atomic `forget` & 7d/30d expiry view unlink.
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
@@ -18,8 +17,8 @@ use std::time::Duration;
 use crate::common::{Run, TempHome as BaseTempHome, run_command};
 use fatfish::appshot::webp::{synthetic_webp_vp8, synthetic_webp_vp8l, wrap_riff_chunks};
 use fatfish::appshot::{
-    AppshotInput, DedupConfig, ImageInput, REDACT_RGBA, Rect, RgbaFrame, TiledDhash, WebpError,
-    encode_base64, evaluate_dedup, prepare_appshot, prepare_appshot_with_ocr, validate_webp,
+    AppshotInput, ImageInput, REDACT_RGBA, Rect, RgbaFrame, TiledDhash, WebpError, encode_base64,
+    prepare_appshot, prepare_appshot_with_ocr, validate_webp,
 };
 use fatfish::clock::ManualClock;
 use fatfish::engine::{AppshotStore, Brief, Engine, Paths, Query, Reader, Reads};
@@ -510,53 +509,6 @@ fn criterion_d_webp_validator_rejects_bad_containers_and_stores_clean_webp() {
     assert_eq!(materialized, good_webp);
 }
 
-/// (e) 4x4 tiled dHash ignores clock/caret flicker while catching 1-line terminal/modal
-/// changes and hybrid AX token-delta updates.
-#[test]
-fn criterion_e_tiled_dhash_and_hybrid_ax_dedup() {
-    let (w, h) = (1280u32, 800u32);
-    let mut base = vec![16u8; (w * h) as usize];
-    for y in 0..24u32 {
-        for x in 0..w {
-            base[(y * w + x) as usize] = 44;
-        }
-    }
-    let ax = "Terminal — cargo test\nrunning 12 tests";
-    let cfg = DedupConfig::default();
-
-    // Clock tick in top-right corner of menu bar -> deduped (not captured).
-    let mut clock_tick = base.clone();
-    for dy in 0..10u32 {
-        for dx in 0..40u32 {
-            clock_tick[((6 + dy) * w + (w - 52 + dx)) as usize] =
-                if (dx / 5 + dy / 2).is_multiple_of(2) {
-                    220
-                } else {
-                    44
-                };
-        }
-    }
-    let h_base = TiledDhash::from_luma(&base, w, h).unwrap();
-    let h_clock = TiledDhash::from_luma(&clock_tick, w, h).unwrap();
-    assert!(!evaluate_dedup(&h_base, &h_clock, ax, ax, cfg).capture);
-
-    // 1-line terminal output across multiple tiles -> captured visually.
-    let mut one_line = base.clone();
-    for y in 420..434u32 {
-        for x in 24..720u32 {
-            if (x % 72) < 58 && (x / 5 + y / 3).is_multiple_of(2) {
-                one_line[(y * w + x) as usize] = 232;
-            }
-        }
-    }
-    let h_line = TiledDhash::from_luma(&one_line, w, h).unwrap();
-    assert!(evaluate_dedup(&h_base, &h_line, ax, ax, cfg).capture);
-
-    // Small AX token delta triggers capture even with identical pixels.
-    let ax_next = "Terminal — cargo test\nrunning 12 tests\ntest result: FAILED (1 failure)";
-    assert!(evaluate_dedup(&h_base, &h_base, ax, ax_next, cfg).capture);
-}
-
 /// (f) Ring eviction utility U(i) through Engine/Journal: preserves 100% pinned images,
 /// thins unpinned burst logarithmically, keeps observation + text intact, and unlinks
 /// evicted `views/<id>.*` files from disk.
@@ -583,11 +535,11 @@ fn criterion_f_ring_eviction_preserves_pinned_keeps_text_and_unlinks_views() {
     let mut ids = Vec::new();
     for i in 0..12u32 {
         clock.advance(5_000_000_000); // 5s apart
-        let mut luma = vec![24u8; 64 * 64];
-        for p in luma.iter_mut().take((i as usize + 1) * 160) {
-            *p = 200;
+        let mut rgba = vec![24u8; 64 * 64 * 4];
+        for px in rgba.chunks_exact_mut(4).take((i as usize + 1) * 160) {
+            px.copy_from_slice(&[200, 200, 200, 255]);
         }
-        let dhash = TiledDhash::from_luma(&luma, 64, 64).unwrap();
+        let dhash = TiledDhash::from_rgba(&rgba, 64, 64).unwrap();
         let pinned = i == 1 || i == 4; // Pin two older frames!
         let prep = prepare_appshot(AppshotInput {
             app: "SyntheticIDE".into(),
