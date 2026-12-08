@@ -74,7 +74,7 @@ mod ipc {
     use zeroize::Zeroizing;
 
     use super::super::hybrid::{DIM, Encoder, MODEL_ID};
-    use super::super::install::{self, RUNTIME_TELEMETRY_OFF};
+    use super::super::install;
     use super::worker_command;
 
     pub const MAX_BATCH: usize = 16;
@@ -922,7 +922,10 @@ mod ipc {
                     child.arg(exe);
                     child.args(["embed", "--worker", "--home"]).arg(base_dir);
                     child.env_clear();
-                    child.env(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1);
+                    child.env(
+                        install::RUNTIME_TELEMETRY_OFF.0,
+                        install::RUNTIME_TELEMETRY_OFF.1,
+                    );
                     child.env("LC_ALL", "C");
                     if let Some(ort_lib) = ort_lib_env {
                         child.env("FATFISH_ORT_LIB", ort_lib);
