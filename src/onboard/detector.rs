@@ -517,6 +517,61 @@ impl PreClickRing {
     }
 }
 
+/// Compressed PNG (or raw RGBA fallback) payload kept in the recorder's 2-slot pre-click ring.
+pub(crate) enum RingPixels {
+    Png(Zeroizing<Vec<u8>>),
+    Rgba(Zeroizing<Vec<u8>>),
+}
+
+/// One compressed pre-click frame kept in the recorder's 2-slot `Zeroizing` RAM ring.
+pub(crate) struct PngRingFrame {
+    pub ts_ms: i64,
+    pub width: u32,
+    pub height: u32,
+    pub app: String,
+    pub bundle: String,
+    pub window_title: String,
+    pub url: String,
+    pub pixels: RingPixels,
+    pub sig: FrameSignature,
+}
+
+/// 2-slot `Zeroizing` pre-click ring holding compressed PNG bytes (decoded only on click).
+#[derive(Default)]
+pub(crate) struct PngPreClickRing {
+    slots: VecDeque<PngRingFrame>,
+}
+
+impl PngPreClickRing {
+    pub const CAPACITY: usize = 2;
+
+    pub fn new() -> Self {
+        Self {
+            slots: VecDeque::with_capacity(Self::CAPACITY),
+        }
+    }
+
+    pub fn push(&mut self, frame: PngRingFrame) {
+        if self.slots.len() >= Self::CAPACITY {
+            self.slots.pop_front();
+        }
+        self.slots.push_back(frame);
+    }
+
+    pub fn freeze_before_click(&self, click_ts_ms: i64) -> Option<&PngRingFrame> {
+        self.slots
+            .iter()
+            .rev()
+            .find(|slot| slot.ts_ms <= click_ts_ms)
+    }
+
+    pub fn purge_range(&mut self, t0_ms: i64, t1_ms: i64) -> usize {
+        let before = self.slots.len();
+        self.slots.retain(|f| f.ts_ms < t0_ms || f.ts_ms > t1_ms);
+        before - self.slots.len()
+    }
+}
+
 /// Candidate frame held in the 2.5 s RAM holdback before committing to `hot.db`.
 pub struct PendingFrame {
     pub ts_ms: i64,

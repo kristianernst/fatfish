@@ -678,7 +678,7 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, 
     Ok((rgba, w, h))
 }
 
-fn is_stripped_png(bytes: &[u8]) -> bool {
+pub(crate) fn is_stripped_png(bytes: &[u8]) -> bool {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return false;
     }
@@ -708,28 +708,71 @@ fn is_stripped_png(bytes: &[u8]) -> bool {
 
 /// Minimal zero-dep RFC 4648 base64 decoder (ignores ASCII whitespace).
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    const TABLE: [u8; 256] = {
+        let mut t = [0xFFu8; 256];
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut i = 0;
+        while i < 64 {
+            t[alpha[i] as usize] = i as u8;
+            i += 1;
+        }
+        t
+    };
+
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut pos = 0usize;
+
+    for q in bytes.chunks_exact(4) {
+        let a = TABLE[q[0] as usize];
+        let b = TABLE[q[1] as usize];
+        let c = TABLE[q[2] as usize];
+        let d = TABLE[q[3] as usize];
+        if (a | b | c | d) & 0xC0 != 0 {
+            break;
+        }
+        out.extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]);
+        pos += 4;
+    }
+
     let mut buf = [0u8; 4];
     let mut len = 0usize;
     let mut pad = 0usize;
-    for b in input.bytes() {
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        pos += 1;
         if b.is_ascii_whitespace() {
+            if len == 0 && pad == 0 {
+                for q in bytes[pos..].chunks_exact(4) {
+                    let a = TABLE[q[0] as usize];
+                    let b1 = TABLE[q[1] as usize];
+                    let c = TABLE[q[2] as usize];
+                    let d = TABLE[q[3] as usize];
+                    if (a | b1 | c | d) & 0xC0 != 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&[
+                        (a << 2) | (b1 >> 4),
+                        (b1 << 4) | (c >> 2),
+                        (c << 6) | d,
+                    ]);
+                    pos += 4;
+                }
+            }
             continue;
         }
         if pad > 0 && b != b'=' {
             return None;
         }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                pad += 1;
-                0
+        let val = if b == b'=' {
+            pad += 1;
+            0
+        } else {
+            let v = TABLE[b as usize];
+            if v == 0xFF {
+                return None;
             }
-            _ => return None,
+            v
         };
         buf[len] = val;
         len += 1;
@@ -906,6 +949,123 @@ mod tests {
         for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"hello appshots!"] {
             let enc = encode_base64(sample);
             assert_eq!(decode_base64(&enc).as_deref(), Some(sample));
+        }
+    }
+
+    #[test]
+    fn decode_base64_matches_reference_decoder() {
+        fn reference_decode(input: &str) -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(input.len() * 3 / 4);
+            let mut buf = [0u8; 4];
+            let mut len = 0usize;
+            let mut pad = 0usize;
+            for b in input.bytes() {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if pad > 0 && b != b'=' {
+                    return None;
+                }
+                let val = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    b'=' => {
+                        pad += 1;
+                        0
+                    }
+                    _ => return None,
+                };
+                buf[len] = val;
+                len += 1;
+                if len == 4 {
+                    if pad > 2 {
+                        return None;
+                    }
+                    out.push((buf[0] << 2) | (buf[1] >> 4));
+                    if pad < 2 {
+                        out.push((buf[1] << 4) | (buf[2] >> 2));
+                    }
+                    if pad < 1 {
+                        out.push((buf[2] << 6) | buf[3]);
+                    }
+                    len = 0;
+                }
+            }
+            (len == 0).then_some(out)
+        }
+
+        // Deterministic PRNG covering all payload lengths 0..=257 (all mod-3 residues & padding).
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in 0..=257usize {
+            let raw: Vec<u8> = (0..len).map(|_| (next() >> 56) as u8).collect();
+            let enc = encode_base64(&raw);
+            assert_eq!(decode_base64(&enc), reference_decode(&enc));
+            assert_eq!(decode_base64(&enc).as_deref(), Some(raw.as_slice()));
+
+            // Line-wrapped with mixed ASCII whitespace.
+            let mut wrapped = String::new();
+            for (i, ch) in enc.chars().enumerate() {
+                if i % 16 == 0 {
+                    wrapped.push_str(" \t\r\n");
+                }
+                if i == 3 || i == enc.len().saturating_sub(1) {
+                    wrapped.push('\x0C');
+                }
+                wrapped.push(ch);
+            }
+            wrapped.push_str("\n  ");
+            assert_eq!(decode_base64(&wrapped), reference_decode(&wrapped));
+            assert_eq!(decode_base64(&wrapped).as_deref(), Some(raw.as_slice()));
+        }
+
+        // Edge cases, malformed padding, bad characters, non-ASCII, vertical tab.
+        let cases = [
+            "",
+            "   \t\r\n\x0C  ",
+            "A",
+            "AA",
+            "AAA",
+            "AAAAA",
+            "=",
+            "==",
+            "===",
+            "====",
+            "Q===",
+            "QQ==",
+            "QQ= ",
+            "QQ== ",
+            "Q\nQ\t=\r=",
+            "QR==",
+            "QRA=",
+            "QQ==QQ==",
+            "QQ======",
+            "QQ===",
+            "Q=Q=",
+            "Q==Q",
+            "=QQQ",
+            "AAAA\x0BAAAA",
+            "AAAA!AAA",
+            "AAAA_AAA",
+            "AAAA-AAA",
+            "AAAAéAAA",
+            "TWFu\nTWFu\nTWFu",
+            "TW\nFuTWFu",
+        ];
+        for case in cases {
+            assert_eq!(
+                decode_base64(case),
+                reference_decode(case),
+                "mismatch on case {case:?}"
+            );
         }
     }
 }

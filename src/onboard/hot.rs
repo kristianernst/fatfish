@@ -561,7 +561,6 @@ impl HotStore {
         with_write_txn_conn(&self.db, f)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn write_batch<T>(
         &self,
         f: impl FnOnce() -> Result<T, String>,
