@@ -188,3 +188,67 @@ fn a_killed_batch_leaves_all_of_it_or_none() {
         }
     }
 }
+
+#[test]
+fn text_only_batch_skips_ring_eviction_and_image_batch_trims_it() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    j.set_image_ring_cap(u64::MAX);
+
+    let first_img = submitted(&j, "ringimg1", "personal", DATE, true);
+    register(&mut j, &first_img);
+    let (img1_id, _) = commit(&mut j, first_img);
+
+    let mut second_img = submitted(
+        &j,
+        "ringimg2",
+        "personal",
+        "2026-09-15T08:01:00.000000000Z",
+        true,
+    );
+    second_img.payloads[1].projection_version = "window-png/2".into();
+    second_img.payloads[1].keyed_digest = j.digest(&second_img.workspace, &second_img.payloads[1]);
+    second_img.metadata["representations"][1]["projection_version"] = json!("window-png/2");
+    commit(&mut j, second_img);
+
+    let live_images = |j: &Journal| -> i64 {
+        integer(
+            j.db.scalar("SELECT count(*) FROM payloads WHERE modality='image'", &[])
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(live_images(&j), 2);
+
+    // Lower cap below the two stored images. A text-only batch must leave the over-cap ring untouched.
+    j.set_image_ring_cap(1);
+    let text_item = submitted(&j, "textonlybatch", "personal", DATE, false);
+    register(&mut j, &text_item);
+    j.begin_batch(1 << 20).unwrap();
+    commit(&mut j, text_item);
+    j.commit_batch().unwrap();
+    assert_eq!(live_images(&j), 2);
+    assert_eq!(
+        j.item(&workspace(), &img1_id)
+            .unwrap()
+            .unwrap()
+            .image_availability,
+        "retained"
+    );
+
+    // A batch that commits an image triggers ring eviction and trims down below the cap.
+    let mut third_img = submitted(
+        &j,
+        "ringimg3",
+        "personal",
+        "2026-09-15T08:02:00.000000000Z",
+        true,
+    );
+    third_img.payloads[1].projection_version = "window-png/3".into();
+    third_img.payloads[1].keyed_digest = j.digest(&third_img.workspace, &third_img.payloads[1]);
+    third_img.metadata["representations"][1]["projection_version"] = json!("window-png/3");
+    j.begin_batch(1 << 20).unwrap();
+    commit(&mut j, third_img);
+    j.commit_batch().unwrap();
+    assert_eq!(live_images(&j), 0);
+}

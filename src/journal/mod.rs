@@ -110,6 +110,8 @@ pub struct Journal {
     clock: Option<Box<dyn WallClock>>,
     /// Inside `begin_batch`..`commit_batch`: items commit as savepoints.
     batch: bool,
+    /// Whether the current open batch committed at least one image payload.
+    batch_stored_image: bool,
     /// Last SQLite/journal cause for a per-item storage failure (content-free).
     last_storage_error: Option<String>,
     #[cfg(test)]
@@ -347,6 +349,7 @@ impl Journal {
             write_failed: 0,
             clock,
             batch: false,
+            batch_stored_image: false,
             last_storage_error: None,
             #[cfg(test)]
             fault: None,
@@ -782,11 +785,17 @@ impl Journal {
             .any(|p| p.modality == Modality::Image);
         // `submission` owns zeroizing buffers, including failed/dropped modalities.
         drop(submission);
-        if !self.batch && matches!(outcome, Outcome::Committed { .. }) {
-            if has_image {
-                let _ = self.evict_image_ring(self.image_ring_cap);
+        if matches!(outcome, Outcome::Committed { .. }) {
+            if self.batch {
+                if has_image {
+                    self.batch_stored_image = true;
+                }
+            } else {
+                if has_image {
+                    let _ = self.evict_image_ring(self.image_ring_cap);
+                }
+                self.enqueue_missing();
             }
-            self.enqueue_missing();
         }
         Some(outcome)
     }

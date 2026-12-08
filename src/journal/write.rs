@@ -54,6 +54,7 @@ impl Journal {
         self.ensure_capacity(incoming)?;
         self.db.execute("BEGIN IMMEDIATE", &[])?;
         self.batch = true;
+        self.batch_stored_image = false;
         Ok(())
     }
 
@@ -66,13 +67,16 @@ impl Journal {
     /// Commits the batch. On failure none of it is stored.
     pub fn commit_batch(&mut self) -> Result<(), String> {
         self.batch = false;
+        let stored_image = std::mem::take(&mut self.batch_stored_image);
         let result = self
             .check_fault("batch_commit")
             .and_then(|()| self.db.execute("COMMIT", &[]));
         if result.is_err() {
             let _ = self.db.execute("ROLLBACK", &[]);
         } else {
-            let _ = self.evict_image_ring(self.image_ring_cap);
+            if stored_image {
+                let _ = self.evict_image_ring(self.image_ring_cap);
+            }
             self.enqueue_missing();
         }
         self.flush_gaps();
@@ -82,6 +86,7 @@ impl Journal {
     /// Rolls back an open batch transaction cleanly and resets `batch` state.
     pub(crate) fn abort_batch(&mut self) {
         self.batch = false;
+        self.batch_stored_image = false;
         let _ = self.db.execute("ROLLBACK", &[]);
     }
 
