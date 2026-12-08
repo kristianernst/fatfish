@@ -7,15 +7,16 @@ pub mod ring;
 pub mod webp;
 
 use serde::Deserialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::engine::{Reject, Window, looks_secret};
 
 pub use dhash::{DedupConfig, DedupDecision, TiledDhash, ax_token_delta, evaluate_dedup};
 pub use redact::{
     ExcludeReason, MAX_OPAQUE_MASKS, NormalizedRect, REDACT_PADDING_PX, REDACT_RGBA, Rect,
-    check_window_exclusion, contains_secret_anywhere, is_browser_bundle, is_excluded_bundle,
-    push_bounded_mask, redact_rgba_buffer,
+    check_window_exclusion, check_window_exclusion_with_app, contains_secret_anywhere, is_browser,
+    is_browser_bundle, is_excluded_app_name, is_excluded_bundle, push_bounded_mask,
+    redact_rgba_buffer,
 };
 pub use ring::{DEFAULT_IMAGE_RING_BYTES, RingEntry, retention_utility, select_evictions};
 pub use webp::{
@@ -90,6 +91,20 @@ pub struct PreparedAppshot {
     pub pinned: bool,
 }
 
+struct ProcessedImage {
+    mime_type: &'static str,
+    projection_version: &'static str,
+    image_bytes: Zeroizing<Vec<u8>>,
+    original_width: u32,
+    original_height: u32,
+    stored_width: u32,
+    stored_height: u32,
+    pixels_per_unit: f64,
+    opaque_masks: Vec<Rect>,
+    tiled_dhash: Option<TiledDhash>,
+    computed_ocr: Option<String>,
+}
+
 /// Runs the full 4-layer redaction pipeline in strict order:
 /// 1. Pre-capture bundle & private-window denylist -> aborts both AX text and pixels.
 /// 2. Solid `#080808` (`+4 px` padded, clamped) redaction onto raw pixels BEFORE OCR & encode.
@@ -104,10 +119,13 @@ pub fn prepare_appshot_with_ocr<F>(
 where
     F: FnOnce(&[u8], u32, u32) -> Option<String>,
 {
-    // Layer 1: Pre-capture bundle & private-window denylist.
-    if let Some(reason) =
-        check_window_exclusion(&input.bundle_id, &input.window_title, input.private_mode)
-    {
+    // Layer 1: Pre-capture bundle, app-name & private-window denylist.
+    if let Some(reason) = check_window_exclusion_with_app(
+        &input.bundle_id,
+        &input.app,
+        &input.window_title,
+        input.private_mode,
+    ) {
         return Err(Reject::from(reason.code()));
     }
 
@@ -120,19 +138,7 @@ where
 
     // Layer 2 & 3: Redact raw pixels first, then run OCR callback only on redacted pixels,
     // then validate/encode clean metadata-free WebP or PNG.
-    let (
-        mime_type,
-        projection_version,
-        image_bytes,
-        original_width,
-        original_height,
-        stored_width,
-        stored_height,
-        pixels_per_unit,
-        opaque_masks,
-        tiled_dhash,
-        computed_ocr,
-    ) = match input.image {
+    let processed = match input.image {
         ImageInput::RawRgba {
             mut frame,
             original_width,
@@ -146,7 +152,7 @@ where
                 redact_rgba_buffer(&mut frame.pixels, frame.width, frame.height, &secure_rects)
                     .map_err(Reject::from)?;
             let (mut scaled, sw, sh) = downscale_rgba_if_needed(
-                &frame.pixels,
+                frame.pixels,
                 frame.width,
                 frame.height,
                 MAX_STORED_LONG_EDGE,
@@ -162,19 +168,19 @@ where
             let ocr_from_pixels = ocr_on_redacted.and_then(|f| f(&scaled, sw, sh));
             let dhash = TiledDhash::from_rgba(&scaled, sw, sh).ok();
             let png = encode_stripped_png(&scaled, sw, sh).map_err(Reject::from)?;
-            (
-                "image/png",
-                APPSHOT_PNG_PROJECTION,
-                Zeroizing::new(png),
-                original_width.max(sw),
-                original_height.max(sh),
-                sw,
-                sh,
-                sanitize_scale(pixels_per_unit),
-                masks,
-                dhash,
-                ocr_from_pixels,
-            )
+            ProcessedImage {
+                mime_type: "image/png",
+                projection_version: APPSHOT_PNG_PROJECTION,
+                image_bytes: Zeroizing::new(png),
+                original_width: original_width.max(sw),
+                original_height: original_height.max(sh),
+                stored_width: sw,
+                stored_height: sh,
+                pixels_per_unit: sanitize_scale(pixels_per_unit),
+                opaque_masks: masks,
+                tiled_dhash: dhash,
+                computed_ocr: ocr_from_pixels,
+            }
         }
         ImageInput::Encoded {
             mime_type,
@@ -197,19 +203,19 @@ where
                 let orig_h = original_height.max(info.height);
                 check_original_pixels(orig_w, orig_h)?;
                 validate_masks(&opaque_masks, info.width, info.height)?;
-                (
-                    "image/webp",
-                    APPSHOT_WEBP_PROJECTION,
-                    bytes,
-                    orig_w,
-                    orig_h,
-                    info.width,
-                    info.height,
-                    sanitize_scale(pixels_per_unit),
+                ProcessedImage {
+                    mime_type: "image/webp",
+                    projection_version: APPSHOT_WEBP_PROJECTION,
+                    image_bytes: bytes,
+                    original_width: orig_w,
+                    original_height: orig_h,
+                    stored_width: info.width,
+                    stored_height: info.height,
+                    pixels_per_unit: sanitize_scale(pixels_per_unit),
                     opaque_masks,
                     tiled_dhash,
-                    None,
-                )
+                    computed_ocr: None,
+                }
             }
             "image/png" => {
                 let (mut rgba, w, h) = decode_png_rgba(&bytes)?;
@@ -230,7 +236,7 @@ where
                     }
                 }
                 let (mut scaled, sw, sh) =
-                    downscale_rgba_if_needed(&rgba, w, h, MAX_STORED_LONG_EDGE)
+                    downscale_rgba_if_needed(rgba, w, h, MAX_STORED_LONG_EDGE)
                         .map_err(Reject::from)?;
                 if (sw, sh) != (w, h) {
                     let scaled_rects = scale_rects(&masks, w, h, sw, sh);
@@ -250,26 +256,27 @@ where
                     }
                     bytes
                 };
-                (
-                    "image/png",
-                    APPSHOT_PNG_PROJECTION,
-                    reencoded,
-                    orig_w,
-                    orig_h,
-                    sw,
-                    sh,
-                    sanitize_scale(pixels_per_unit),
-                    masks,
-                    dhash,
-                    ocr_from_pixels,
-                )
+                ProcessedImage {
+                    mime_type: "image/png",
+                    projection_version: APPSHOT_PNG_PROJECTION,
+                    image_bytes: reencoded,
+                    original_width: orig_w,
+                    original_height: orig_h,
+                    stored_width: sw,
+                    stored_height: sh,
+                    pixels_per_unit: sanitize_scale(pixels_per_unit),
+                    opaque_masks: masks,
+                    tiled_dhash: dhash,
+                    computed_ocr: ocr_from_pixels,
+                }
             }
             _ => return Err(Reject::from("invalid_image")),
         },
     };
 
     // Merge AX text + visible screen OCR text.
-    let ocr_owned = computed_ocr
+    let ocr_owned = processed
+        .computed_ocr
         .map(Zeroizing::new)
         .or(input.ocr_text)
         .filter(|s| !s.trim().is_empty());
@@ -299,16 +306,16 @@ where
         locator,
         reference: input.reference,
         text: Zeroizing::new(combined),
-        mime_type,
-        projection_version,
-        image_bytes,
-        original_width,
-        original_height,
-        stored_width,
-        stored_height,
-        pixels_per_unit,
-        opaque_masks,
-        tiled_dhash,
+        mime_type: processed.mime_type,
+        projection_version: processed.projection_version,
+        image_bytes: processed.image_bytes,
+        original_width: processed.original_width,
+        original_height: processed.original_height,
+        stored_width: processed.stored_width,
+        stored_height: processed.stored_height,
+        pixels_per_unit: processed.pixels_per_unit,
+        opaque_masks: processed.opaque_masks,
+        tiled_dhash: processed.tiled_dhash,
         pinned: input.pinned,
     })
 }
@@ -382,7 +389,7 @@ pub fn parse_capture_json(raw: &[u8]) -> Result<AppshotInput, Reject> {
         window_title.clone()
     };
 
-    let img = parsed.image.ok_or_else(|| Reject::from("invalid_image"))?;
+    let mut img = parsed.image.ok_or_else(|| Reject::from("invalid_image"))?;
     let bytes = Zeroizing::new(decode_base64(&img.data_base64).ok_or("invalid_image")?);
     let pixels_per_unit = img.pixels_per_unit.unwrap_or(1.0);
     let tiled_dhash = match img.tiled_dhash_base64.as_deref() {
@@ -406,17 +413,17 @@ pub fn parse_capture_json(raw: &[u8]) -> Result<AppshotInput, Reject> {
                 original_width: img.original_width.unwrap_or(width),
                 original_height: img.original_height.unwrap_or(height),
                 pixels_per_unit,
-                secure_rects: img.secure_rects,
+                secure_rects: std::mem::take(&mut img.secure_rects),
             }
         }
         "image/webp" | "image/png" => ImageInput::Encoded {
-            mime_type: img.mime_type,
+            mime_type: std::mem::take(&mut img.mime_type),
             bytes,
             original_width: img.original_width.or(img.width).unwrap_or(0),
             original_height: img.original_height.or(img.height).unwrap_or(0),
             pixels_per_unit,
-            secure_rects: img.secure_rects,
-            opaque_masks: img.opaque_masks_in_stored_pixels,
+            secure_rects: std::mem::take(&mut img.secure_rects),
+            opaque_masks: std::mem::take(&mut img.opaque_masks_in_stored_pixels),
             tiled_dhash,
         },
         _ => return Err(Reject::from("invalid_image")),
@@ -478,6 +485,12 @@ struct CaptureImageJson {
     opaque_masks_in_stored_pixels: Vec<Rect>,
     #[serde(default)]
     tiled_dhash_base64: Option<String>,
+}
+
+impl Drop for CaptureImageJson {
+    fn drop(&mut self) {
+        self.data_base64.zeroize();
+    }
 }
 
 fn check_original_pixels(w: u32, h: u32) -> Result<(), Reject> {
@@ -643,26 +656,6 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, 
             buf.truncate(expected_rgba);
             buf
         }
-        png::ColorType::Rgb => {
-            if pixels.len() != pixel_count.checked_mul(3).ok_or("invalid_image")? {
-                return Err(Reject::from("invalid_image"));
-            }
-            let mut out = Zeroizing::new(Vec::with_capacity(expected_rgba));
-            for px in pixels.chunks_exact(3) {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            out
-        }
-        png::ColorType::Grayscale => {
-            if pixels.len() != pixel_count {
-                return Err(Reject::from("invalid_image"));
-            }
-            let mut out = Zeroizing::new(Vec::with_capacity(expected_rgba));
-            for &g in pixels {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            out
-        }
         png::ColorType::GrayscaleAlpha => {
             if pixels.len() != pixel_count.checked_mul(2).ok_or("invalid_image")? {
                 return Err(Reject::from("invalid_image"));
@@ -673,12 +666,15 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, 
             }
             out
         }
-        png::ColorType::Indexed => return Err(Reject::from("invalid_image")),
+        // EXPAND | ALPHA always promotes Rgb/Indexed -> Rgba and Grayscale -> GrayscaleAlpha.
+        png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::Indexed => {
+            return Err(Reject::from("invalid_image"));
+        }
     };
     Ok((rgba, w, h))
 }
 
-fn is_stripped_png(bytes: &[u8]) -> bool {
+pub(crate) fn is_stripped_png(bytes: &[u8]) -> bool {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return false;
     }
@@ -708,28 +704,71 @@ fn is_stripped_png(bytes: &[u8]) -> bool {
 
 /// Minimal zero-dep RFC 4648 base64 decoder (ignores ASCII whitespace).
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    const TABLE: [u8; 256] = {
+        let mut t = [0xFFu8; 256];
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut i = 0;
+        while i < 64 {
+            t[alpha[i] as usize] = i as u8;
+            i += 1;
+        }
+        t
+    };
+
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut pos = 0usize;
+
+    for q in bytes.chunks_exact(4) {
+        let a = TABLE[q[0] as usize];
+        let b = TABLE[q[1] as usize];
+        let c = TABLE[q[2] as usize];
+        let d = TABLE[q[3] as usize];
+        if (a | b | c | d) & 0xC0 != 0 {
+            break;
+        }
+        out.extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]);
+        pos += 4;
+    }
+
     let mut buf = [0u8; 4];
     let mut len = 0usize;
     let mut pad = 0usize;
-    for b in input.bytes() {
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        pos += 1;
         if b.is_ascii_whitespace() {
+            if len == 0 && pad == 0 {
+                for q in bytes[pos..].chunks_exact(4) {
+                    let a = TABLE[q[0] as usize];
+                    let b1 = TABLE[q[1] as usize];
+                    let c = TABLE[q[2] as usize];
+                    let d = TABLE[q[3] as usize];
+                    if (a | b1 | c | d) & 0xC0 != 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&[
+                        (a << 2) | (b1 >> 4),
+                        (b1 << 4) | (c >> 2),
+                        (c << 6) | d,
+                    ]);
+                    pos += 4;
+                }
+            }
             continue;
         }
         if pad > 0 && b != b'=' {
             return None;
         }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                pad += 1;
-                0
+        let val = if b == b'=' {
+            pad += 1;
+            0
+        } else {
+            let v = TABLE[b as usize];
+            if v == 0xFF {
+                return None;
             }
-            _ => return None,
+            v
         };
         buf[len] = val;
         len += 1;
@@ -907,5 +946,163 @@ mod tests {
             let enc = encode_base64(sample);
             assert_eq!(decode_base64(&enc).as_deref(), Some(sample));
         }
+    }
+
+    #[test]
+    fn decode_base64_matches_reference_decoder() {
+        fn reference_decode(input: &str) -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(input.len() * 3 / 4);
+            let mut buf = [0u8; 4];
+            let mut len = 0usize;
+            let mut pad = 0usize;
+            for b in input.bytes() {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if pad > 0 && b != b'=' {
+                    return None;
+                }
+                let val = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    b'=' => {
+                        pad += 1;
+                        0
+                    }
+                    _ => return None,
+                };
+                buf[len] = val;
+                len += 1;
+                if len == 4 {
+                    if pad > 2 {
+                        return None;
+                    }
+                    out.push((buf[0] << 2) | (buf[1] >> 4));
+                    if pad < 2 {
+                        out.push((buf[1] << 4) | (buf[2] >> 2));
+                    }
+                    if pad < 1 {
+                        out.push((buf[2] << 6) | buf[3]);
+                    }
+                    len = 0;
+                }
+            }
+            (len == 0).then_some(out)
+        }
+
+        // Deterministic PRNG covering all payload lengths 0..=257 (all mod-3 residues & padding).
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in 0..=257usize {
+            let raw: Vec<u8> = (0..len).map(|_| (next() >> 56) as u8).collect();
+            let enc = encode_base64(&raw);
+            assert_eq!(decode_base64(&enc), reference_decode(&enc));
+            assert_eq!(decode_base64(&enc).as_deref(), Some(raw.as_slice()));
+
+            // Line-wrapped with mixed ASCII whitespace.
+            let mut wrapped = String::new();
+            for (i, ch) in enc.chars().enumerate() {
+                if i % 16 == 0 {
+                    wrapped.push_str(" \t\r\n");
+                }
+                if i == 3 || i == enc.len().saturating_sub(1) {
+                    wrapped.push('\x0C');
+                }
+                wrapped.push(ch);
+            }
+            wrapped.push_str("\n  ");
+            assert_eq!(decode_base64(&wrapped), reference_decode(&wrapped));
+            assert_eq!(decode_base64(&wrapped).as_deref(), Some(raw.as_slice()));
+        }
+
+        // Edge cases, malformed padding, bad characters, non-ASCII, vertical tab.
+        let cases = [
+            "",
+            "   \t\r\n\x0C  ",
+            "A",
+            "AA",
+            "AAA",
+            "AAAAA",
+            "=",
+            "==",
+            "===",
+            "====",
+            "Q===",
+            "QQ==",
+            "QQ= ",
+            "QQ== ",
+            "Q\nQ\t=\r=",
+            "QR==",
+            "QRA=",
+            "QQ==QQ==",
+            "QQ======",
+            "QQ===",
+            "Q=Q=",
+            "Q==Q",
+            "=QQQ",
+            "AAAA\x0BAAAA",
+            "AAAA!AAA",
+            "AAAA_AAA",
+            "AAAA-AAA",
+            "AAAAéAAA",
+            "TWFu\nTWFu\nTWFu",
+            "TW\nFuTWFu",
+        ];
+        for case in cases {
+            assert_eq!(
+                decode_base64(case),
+                reference_decode(case),
+                "mismatch on case {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_png_rgba_handles_rgb_and_grayscale_via_alpha_transform() {
+        let encode_with_color = |color: png::ColorType, raw: &[u8], w: u32, h: u32| {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(color);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(raw).unwrap();
+            writer.finish().unwrap();
+            out
+        };
+
+        // 2x2 RGB PNG: EXPAND | ALPHA promotes to ColorType::Rgba.
+        let rgb_png = encode_with_color(
+            png::ColorType::Rgb,
+            &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+            2,
+            2,
+        );
+        let (rgba, w, h) = decode_png_rgba(&rgb_png).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba.as_slice(),
+            &[
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255
+            ]
+        );
+
+        // 2x2 Grayscale PNG: EXPAND | ALPHA promotes to ColorType::GrayscaleAlpha.
+        let gray_png = encode_with_color(png::ColorType::Grayscale, &[12, 84, 156, 240], 2, 2);
+        let (rgba, w, h) = decode_png_rgba(&gray_png).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba.as_slice(),
+            &[
+                12, 12, 12, 255, 84, 84, 84, 255, 156, 156, 156, 255, 240, 240, 240, 255
+            ]
+        );
     }
 }

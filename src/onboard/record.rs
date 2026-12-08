@@ -9,13 +9,14 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::detector::{
     DEFAULT_HOLDBACK_MS, HoldbackBuffer, PendingAudio, PendingEvent, PendingFrame, PendingItem,
-    PendingWord, PreClickRing, RingFrame, VisualDetector, compute_signature,
+    PendingWord, PngPreClickRing, PngRingFrame, PreClickRing, RingPixels, VisualDetector,
+    compute_signature,
 };
 use super::hot::{HotEventInsert, HotFrameInsert, HotStore};
 use super::segment;
 use super::session::{BoundedSessionState, app_allowed, load_state};
 use super::{
-    MAX_IMAGE_PIXELS, base64_decode, contains_secret_anywhere, decode_png_rgba,
+    MAX_IMAGE_PIXELS, MAX_PNG_BYTES, base64_decode, contains_secret_anywhere, decode_png_rgba,
     encode_stripped_png, is_keystroke_event, now_wall_ms,
 };
 
@@ -209,7 +210,7 @@ pub struct PipeRecorder<'a> {
     store: &'a HotStore,
     session_root: Option<PathBuf>,
     detector: VisualDetector,
-    ring: PreClickRing,
+    ring: PngPreClickRing,
     holdback: HoldbackBuffer,
     paused: bool,
     last_ts_ms: i64,
@@ -226,7 +227,7 @@ impl<'a> PipeRecorder<'a> {
             store,
             session_root: None,
             detector: VisualDetector::default(),
-            ring: PreClickRing::new(),
+            ring: PngPreClickRing::new(),
             holdback: HoldbackBuffer::new(holdback_ms),
             paused: false,
             last_ts_ms: 0,
@@ -397,7 +398,7 @@ impl<'a> PipeRecorder<'a> {
             width: w,
             height: h,
             rgba,
-            png: png_bytes,
+            raw_png,
         }) = decoded
         else {
             self.stats.malformed_lines += 1;
@@ -424,8 +425,13 @@ impl<'a> PipeRecorder<'a> {
             msg.force_keep || msg.user_pinned || is_click_trigger,
         );
         if !decision.should_keep() {
-            // Still refresh pre-click ring so an upcoming click has the freshest pixels.
-            self.ring.push(RingFrame {
+            // Still refresh pre-click ring with compressed PNG bytes so an upcoming click
+            // has the freshest frame without holding raw RGBA or re-encoding dropped frames.
+            let pixels = match raw_png {
+                Some(png) => RingPixels::Png(png),
+                None => RingPixels::Rgba(rgba),
+            };
+            self.ring.push(PngRingFrame {
                 ts_ms,
                 width: w,
                 height: h,
@@ -433,12 +439,23 @@ impl<'a> PipeRecorder<'a> {
                 bundle,
                 window_title,
                 url,
-                rgba,
+                pixels,
                 sig,
             });
             self.stats.frames_dropped_visual += 1;
             return self.flush_ready(ts_ms);
         }
+
+        let png_bytes = match raw_png {
+            Some(raw) if raw.len() <= MAX_PNG_BYTES && crate::appshot::is_stripped_png(&raw) => raw,
+            _ => {
+                let Ok(encoded) = encode_stripped_png(&rgba, w, h) else {
+                    self.stats.malformed_lines += 1;
+                    return Ok(());
+                };
+                encoded
+            }
+        };
 
         if matches!(trigger.as_str(), "click" | "after_click") {
             self.enqueue_before_click(ts_ms, msg.cursor_x, msg.cursor_y);
@@ -457,7 +474,7 @@ impl<'a> PipeRecorder<'a> {
             "{}".to_owned()
         };
 
-        self.ring.push(RingFrame {
+        self.ring.push(PngRingFrame {
             ts_ms,
             width: w,
             height: h,
@@ -465,7 +482,7 @@ impl<'a> PipeRecorder<'a> {
             bundle: bundle.clone(),
             window_title: window_title.clone(),
             url: url.clone(),
-            rgba,
+            pixels: RingPixels::Png(png_bytes.clone()),
             sig: sig.clone(),
         });
 
@@ -492,31 +509,60 @@ impl<'a> PipeRecorder<'a> {
 
     /// Pairs a click/after_click frame with a frozen pre-click frame + 512x512 crop when available.
     fn enqueue_before_click(&mut self, ts_ms: i64, cursor_x: Option<i32>, cursor_y: Option<i32>) {
-        if let Some(prev) = self.ring.freeze_before_click(ts_ms)
-            && prev.ts_ms < ts_ms
-            && ts_ms - prev.ts_ms <= 1_000
-            && let Ok(before_png) = encode_stripped_png(&prev.rgba, prev.width, prev.height)
-        {
-            let before_crop = extract_crop(&prev.rgba, prev.width, prev.height, cursor_x, cursor_y);
-            let _ = self.holdback.push_frame(PendingFrame {
-                ts_ms: prev.ts_ms,
-                trigger: "before_click".to_owned(),
-                app: prev.app.clone(),
-                bundle: prev.bundle.clone(),
-                window_title: prev.window_title.clone(),
-                url: prev.url.clone(),
-                cursor_x,
-                cursor_y,
-                dirty_rect_json: "{}".to_owned(),
-                width: prev.width,
-                height: prev.height,
-                png_bytes: before_png,
-                crop_png_bytes: before_crop,
-                signature: prev.sig.clone(),
-                ax_diff: Zeroizing::new(String::new()),
-                user_pinned: false,
-            });
+        let Some(prev) = self.ring.freeze_before_click(ts_ms) else {
+            return;
+        };
+        if prev.ts_ms >= ts_ms || ts_ms - prev.ts_ms > 1_000 {
+            return;
         }
+        let (before_png, before_crop) = match &prev.pixels {
+            RingPixels::Png(png) => {
+                let stripped_ok =
+                    png.len() <= MAX_PNG_BYTES && crate::appshot::is_stripped_png(png);
+                if stripped_ok && (cursor_x.is_none() || cursor_y.is_none()) {
+                    (png.clone(), None)
+                } else {
+                    let Ok((w, h, rgba)) = decode_png_rgba(png) else {
+                        return;
+                    };
+                    let png_bytes = if stripped_ok {
+                        png.clone()
+                    } else {
+                        let Ok(clean) = encode_stripped_png(&rgba, w, h) else {
+                            return;
+                        };
+                        clean
+                    };
+                    let crop = extract_crop(&rgba, w, h, cursor_x, cursor_y);
+                    (png_bytes, crop)
+                }
+            }
+            RingPixels::Rgba(rgba) => {
+                let Ok(png_bytes) = encode_stripped_png(rgba, prev.width, prev.height) else {
+                    return;
+                };
+                let crop = extract_crop(rgba, prev.width, prev.height, cursor_x, cursor_y);
+                (png_bytes, crop)
+            }
+        };
+        let _ = self.holdback.push_frame(PendingFrame {
+            ts_ms: prev.ts_ms,
+            trigger: "before_click".to_owned(),
+            app: prev.app.clone(),
+            bundle: prev.bundle.clone(),
+            window_title: prev.window_title.clone(),
+            url: prev.url.clone(),
+            cursor_x,
+            cursor_y,
+            dirty_rect_json: "{}".to_owned(),
+            width: prev.width,
+            height: prev.height,
+            png_bytes: before_png,
+            crop_png_bytes: before_crop,
+            signature: prev.sig.clone(),
+            ax_diff: Zeroizing::new(String::new()),
+            user_pinned: false,
+        });
     }
 
     fn handle_event(&mut self, mut msg: EventMsg) -> Result<(), String> {
@@ -627,64 +673,78 @@ impl<'a> PipeRecorder<'a> {
     }
 
     fn commit_items(&mut self, items: Vec<PendingItem>) -> Result<(), String> {
-        for item in items {
-            match item {
-                PendingItem::Frame(f) => {
-                    self.store.insert_frame(&HotFrameInsert {
-                        ts_ms: f.ts_ms,
-                        trigger: &f.trigger,
-                        app: &f.app,
-                        bundle: &f.bundle,
-                        window_title: &f.window_title,
-                        url: &f.url,
-                        cursor_x: f.cursor_x,
-                        cursor_y: f.cursor_y,
-                        dirty_rect_json: &f.dirty_rect_json,
-                        width: f.width,
-                        height: f.height,
-                        png_bytes: &f.png_bytes,
-                        crop_png_bytes: f.crop_png_bytes.as_deref().map(Vec::as_slice),
-                        signature: &f.signature,
-                        ax_diff: &f.ax_diff,
-                        user_pinned: f.user_pinned,
-                    })?;
-                    self.stats.frames_accepted += 1;
-                }
-                PendingItem::Event(e) => {
-                    self.store.insert_event(&HotEventInsert {
-                        ts_ms: e.ts_ms,
-                        kind: &e.kind,
-                        app: &e.app,
-                        bundle: &e.bundle,
-                        window_title: &e.window_title,
-                        url: &e.url,
-                        x: e.x,
-                        y: e.y,
-                        detail_json: &e.detail_json,
-                    })?;
-                    self.stats.events_accepted += 1;
-                }
-                PendingItem::Word(w) => {
-                    self.store.insert_transcript_word(
-                        w.start_ms,
-                        w.end_ms,
-                        &w.word,
-                        w.confidence_bp,
-                        w.pass,
-                    )?;
-                    self.stats.words_accepted += 1;
-                }
-                PendingItem::Audio(a) => {
-                    self.store.insert_audio_chunk(
-                        a.start_ms,
-                        a.end_ms,
-                        a.sample_rate,
-                        &a.pcm_i16_le,
-                    )?;
-                    self.stats.audio_chunks_accepted += 1;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut frames = 0usize;
+        let mut events = 0usize;
+        let mut words = 0usize;
+        let mut audio = 0usize;
+        self.store.write_batch(|| {
+            for item in items {
+                match item {
+                    PendingItem::Frame(f) => {
+                        self.store.insert_frame(&HotFrameInsert {
+                            ts_ms: f.ts_ms,
+                            trigger: &f.trigger,
+                            app: &f.app,
+                            bundle: &f.bundle,
+                            window_title: &f.window_title,
+                            url: &f.url,
+                            cursor_x: f.cursor_x,
+                            cursor_y: f.cursor_y,
+                            dirty_rect_json: &f.dirty_rect_json,
+                            width: f.width,
+                            height: f.height,
+                            png_bytes: &f.png_bytes,
+                            crop_png_bytes: f.crop_png_bytes.as_deref().map(Vec::as_slice),
+                            signature: &f.signature,
+                            ax_diff: &f.ax_diff,
+                            user_pinned: f.user_pinned,
+                        })?;
+                        frames += 1;
+                    }
+                    PendingItem::Event(e) => {
+                        self.store.insert_event(&HotEventInsert {
+                            ts_ms: e.ts_ms,
+                            kind: &e.kind,
+                            app: &e.app,
+                            bundle: &e.bundle,
+                            window_title: &e.window_title,
+                            url: &e.url,
+                            x: e.x,
+                            y: e.y,
+                            detail_json: &e.detail_json,
+                        })?;
+                        events += 1;
+                    }
+                    PendingItem::Word(w) => {
+                        self.store.insert_transcript_word(
+                            w.start_ms,
+                            w.end_ms,
+                            &w.word,
+                            w.confidence_bp,
+                            w.pass,
+                        )?;
+                        words += 1;
+                    }
+                    PendingItem::Audio(a) => {
+                        self.store.insert_audio_chunk(
+                            a.start_ms,
+                            a.end_ms,
+                            a.sample_rate,
+                            &a.pcm_i16_le,
+                        )?;
+                        audio += 1;
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
+        self.stats.frames_accepted += frames;
+        self.stats.events_accepted += events;
+        self.stats.words_accepted += words;
+        self.stats.audio_chunks_accepted += audio;
         Ok(())
     }
 }
@@ -706,7 +766,7 @@ struct DecodedFrame {
     width: u32,
     height: u32,
     rgba: Zeroizing<Vec<u8>>,
-    png: Zeroizing<Vec<u8>>,
+    raw_png: Option<Zeroizing<Vec<u8>>>,
 }
 
 fn decode_frame_payload(
@@ -718,25 +778,29 @@ fn decode_frame_payload(
     if let Some(b64) = png_b64 {
         let raw_png = base64_decode(b64)?;
         let (w, h, rgba) = decode_png_rgba(&raw_png)?;
-        // Always re-encode as stripped 8-bit PNG so no metadata chunks survive.
-        let clean_png = encode_stripped_png(&rgba, w, h)?;
         Ok(DecodedFrame {
             width: w,
             height: h,
             rgba,
-            png: clean_png,
+            raw_png: Some(raw_png),
         })
     } else if let (Some(b64), Some(w), Some(h)) = (rgba_b64, width, height) {
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err("invalid_image_dimensions".into());
         }
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("invalid_image_dimensions")?;
         let rgba = base64_decode(b64)?;
-        let clean_png = encode_stripped_png(&rgba, w, h)?;
+        if rgba.len() != expected {
+            return Err("invalid_rgba_buffer_len".into());
+        }
         Ok(DecodedFrame {
             width: w,
             height: h,
             rgba,
-            png: clean_png,
+            raw_png: None,
         })
     } else {
         Err("missing_frame_pixels".into())
@@ -790,5 +854,214 @@ fn read_bounded_line<R: BufRead>(
             out.clear();
         }
         reader.consume(n);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, DirBuilder};
+    use std::io::Cursor;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::onboard::base64_encode;
+    use crate::onboard::hot::HotMeta;
+
+    fn temp_store(tag: &str) -> (PathBuf, HotStore) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "fatfish-rec-t33-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let key = [0x5Au8; 32];
+        let store = HotStore::create(
+            &root,
+            &key,
+            &HotMeta {
+                session_uuid: "66666666-6666-4666-8666-666666666666".into(),
+                slug: "rec-test".into(),
+                mode: "synthetic".into(),
+                status: "recording".into(),
+                created_at_ms: 1_000,
+                hold_until_ms: None,
+                repo_root: "/tmp/synthetic".into(),
+                initial_guess_json: "{}".into(),
+                draft_brief_md: String::new(),
+                stopped_at_ms: None,
+            },
+        )
+        .unwrap();
+        (root, store)
+    }
+
+    fn make_png(
+        w: u32,
+        h: u32,
+        seed: u8,
+        compression: png::Compression,
+        add_text: bool,
+    ) -> Vec<u8> {
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = ((x.wrapping_mul(7) + y.wrapping_mul(13)) as u8).wrapping_add(seed);
+                rgba[off + 1] = ((x ^ y) as u8).wrapping_add(seed.wrapping_mul(3));
+                rgba[off + 2] = seed.wrapping_add((y & 0xFF) as u8);
+                rgba[off + 3] = 255;
+            }
+        }
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(compression);
+        if add_text {
+            enc.add_text_chunk("Comment".into(), "must-be-stripped-metadata".into())
+                .unwrap();
+        }
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+        writer.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn stripped_png_passthrough_text_strip_and_static_drop() {
+        let (root, store) = temp_store("passthrough");
+
+        // Build a stripped PNG with Best compression so any re-encode with Fast would differ.
+        let stripped_png = make_png(128, 96, 17, png::Compression::High, false);
+        assert!(crate::appshot::is_stripped_png(&stripped_png));
+
+        // Build a second distinct PNG carrying a tEXt metadata chunk.
+        let dirty_png = make_png(128, 96, 140, png::Compression::High, true);
+        assert!(!crate::appshot::is_stripped_png(&dirty_png));
+        assert!(dirty_png.windows(4).any(|w| w == b"tEXt"));
+
+        // Line 1: stripped PNG -> kept byte-identical.
+        // Line 2: identical stripped PNG -> dropped visually (no row added).
+        // Line 3: distinct PNG with tEXt -> kept with tEXt stripped.
+        let lines = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "frame",
+                "ts_ms": 1_000,
+                "app": "Code",
+                "bundle": "com.microsoft.VSCode",
+                "window_title": "editor",
+                "png_b64": base64_encode(&stripped_png),
+            }),
+            serde_json::json!({
+                "type": "frame",
+                "ts_ms": 1_500,
+                "app": "Code",
+                "bundle": "com.microsoft.VSCode",
+                "window_title": "editor",
+                "png_b64": base64_encode(&stripped_png),
+            }),
+            serde_json::json!({
+                "type": "frame",
+                "ts_ms": 2_000,
+                "app": "Code",
+                "bundle": "com.microsoft.VSCode",
+                "window_title": "editor2",
+                "png_b64": base64_encode(&dirty_png),
+            }),
+        );
+
+        let mut rec = PipeRecorder::new(&store, 0);
+        let stats = rec.run_stream(Cursor::new(lines.as_bytes())).unwrap();
+        assert_eq!(stats.frames_accepted, 2);
+        assert_eq!(stats.frames_dropped_visual, 1);
+
+        let frames = store.frames(None, 0).unwrap();
+        assert_eq!(frames.len(), 2);
+
+        // Frame 1 must be byte-for-byte identical to the stripped input PNG.
+        let stored_1 = store.frame_png(frames[0].seq, false).unwrap().unwrap();
+        assert_eq!(stored_1.as_slice(), stripped_png.as_slice());
+
+        // Frame 2 must have its tEXt chunk stripped while preserving decoded pixels.
+        let stored_2 = store.frame_png(frames[1].seq, false).unwrap().unwrap();
+        assert!(crate::appshot::is_stripped_png(&stored_2));
+        assert!(!stored_2.windows(4).any(|w| w == b"tEXt"));
+        assert!(!stored_2.windows(16).any(|w| w == b"must-be-stripped"));
+        assert_eq!(
+            decode_png_rgba(&stored_2).unwrap().2.as_slice(),
+            decode_png_rgba(&dirty_png).unwrap().2.as_slice()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_click_ring_holds_png_and_decodes_crop_on_click() {
+        let (root, store) = temp_store("preclick");
+        let base_png = make_png(640, 480, 10, png::Compression::High, false);
+        let click_png = make_png(640, 480, 200, png::Compression::High, false);
+        assert!(crate::appshot::is_stripped_png(&base_png));
+
+        // Frame 1 kept, Frame 2 static (dropped visually but pushed into PNG ring at ts=1500),
+        // Frame 3 click at ts=2000 freezes the ts=1500 pre-click PNG and cuts a 512x512 crop.
+        let lines = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "frame",
+                "ts_ms": 1_000,
+                "app": "Code",
+                "png_b64": base64_encode(&base_png),
+            }),
+            serde_json::json!({
+                "type": "frame",
+                "ts_ms": 1_500,
+                "app": "Code",
+                "png_b64": base64_encode(&base_png),
+            }),
+            serde_json::json!({
+                "type": "frame",
+                "ts_ms": 2_000,
+                "trigger": "click",
+                "app": "Code",
+                "cursor_x": 320,
+                "cursor_y": 240,
+                "png_b64": base64_encode(&click_png),
+            }),
+        );
+
+        let mut rec = PipeRecorder::new(&store, 0);
+        let stats = rec.run_stream(Cursor::new(lines.as_bytes())).unwrap();
+        assert_eq!(stats.frames_dropped_visual, 1);
+        assert_eq!(stats.frames_accepted, 3); // initial + before_click + click
+
+        let frames = store.frames(None, 0).unwrap();
+        let before = frames.iter().find(|f| f.trigger == "before_click").unwrap();
+        assert_eq!(before.ts_ms, 1_500);
+        assert!(before.has_crop);
+        // Reused stripped PNG byte-for-byte from the ring.
+        assert_eq!(
+            store
+                .frame_png(before.seq, false)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            base_png.as_slice()
+        );
+        // Crop decoded from the ring PNG is 512x480 (height clamped to frame height 480).
+        let crop_bytes = store.frame_png(before.seq, true).unwrap().unwrap();
+        let (cw, ch, _) = decode_png_rgba(&crop_bytes).unwrap();
+        assert_eq!((cw, ch), (512, 480));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

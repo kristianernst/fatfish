@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use zeroize::Zeroizing;
+
 /// Maximum stored long-edge pixel dimension for appshots.
 pub const MAX_STORED_LONG_EDGE: u32 = 1568;
 /// Maximum encoded WebP payload size (`1 MiB`).
@@ -300,13 +302,13 @@ pub(crate) fn encode_stripped_png_rgba(
 }
 
 /// Downscales an RGBA8 frame so its long edge is at most `max_long_edge`, preserving aspect ratio.
-/// Never upscales.
+/// Never upscales; passes the buffer through untouched when already within bounds.
 pub fn downscale_rgba_if_needed(
-    rgba: &[u8],
+    rgba: Zeroizing<Vec<u8>>,
     width: u32,
     height: u32,
     max_long_edge: u32,
-) -> Result<(Vec<u8>, u32, u32), &'static str> {
+) -> Result<(Zeroizing<Vec<u8>>, u32, u32), &'static str> {
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
@@ -316,7 +318,7 @@ pub fn downscale_rgba_if_needed(
     }
     let long_edge = width.max(height);
     if long_edge <= max_long_edge {
-        return Ok((rgba.to_vec(), width, height));
+        return Ok((rgba, width, height));
     }
     let (new_w, new_h) = if width >= height {
         let nh = ((u64::from(height) * u64::from(max_long_edge) + u64::from(width) / 2)
@@ -329,7 +331,7 @@ pub fn downscale_rgba_if_needed(
         .max(1) as u32;
         (nw, max_long_edge)
     };
-    let mut out = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
+    let mut out = Zeroizing::new(vec![0u8; (new_w as usize) * (new_h as usize) * 4]);
     for ny in 0..new_h {
         let y0 = (u64::from(ny) * u64::from(height) / u64::from(new_h)) as u32;
         let y1 = ((u64::from(ny + 1) * u64::from(height) / u64::from(new_h)) as u32)
@@ -516,11 +518,18 @@ mod tests {
     #[test]
     fn downscale_and_stripped_png_fallback_round_trip() {
         let (w, h) = (3136u32, 1960u32);
-        let rgba = vec![90u8; (w * h * 4) as usize];
-        let (scaled, sw, sh) = downscale_rgba_if_needed(&rgba, w, h, MAX_STORED_LONG_EDGE).unwrap();
+        let rgba = Zeroizing::new(vec![90u8; (w * h * 4) as usize]);
+        let (scaled, sw, sh) = downscale_rgba_if_needed(rgba, w, h, MAX_STORED_LONG_EDGE).unwrap();
         assert_eq!((sw, sh), (1568, 980));
         let png = encode_stripped_png(&scaled, sw, sh).unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(!png.windows(4).any(|w| w == b"tEXt" || w == b"iTXt"));
+
+        // When already <= max_long_edge, buffer is returned untouched without reallocating.
+        let small = Zeroizing::new(vec![42u8; 32 * 24 * 4]);
+        let orig_ptr = small.as_ptr();
+        let (same, pw, ph) = downscale_rgba_if_needed(small, 32, 24, MAX_STORED_LONG_EDGE).unwrap();
+        assert_eq!((pw, ph), (32, 24));
+        assert_eq!(same.as_ptr(), orig_ptr);
     }
 }

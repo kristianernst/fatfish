@@ -54,22 +54,12 @@ pub struct Utterance {
     pub word_indices: Vec<usize>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DeicticBinding {
-    pub utterance_index: usize,
-    pub cue: String,
-    pub cue_ts_ms: i64,
-    pub peak_frame_seq: i64,
-    pub score: f64,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct DeicticAlignment {
     /// Per frame `seq` -> peak deictic score in `[0.0, 1.0]`.
     pub frame_scores: BTreeMap<i64, f64>,
     /// Frames that are the peak frame for at least one deictic utterance (100% compaction survival).
     pub deictic_peaks: BTreeSet<i64>,
-    pub bindings: Vec<DeicticBinding>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,7 +150,7 @@ pub fn score_deictic_frames(
             .collect();
 
         // Collect all deictic cues in this utterance (bigrams prioritized over unigrams).
-        let mut cues: Vec<(i64, String, f64)> = Vec::new();
+        let mut cues: Vec<(i64, f64)> = Vec::new();
         let mut i = 0usize;
         while i < tokens.len() {
             if i + 1 < tokens.len()
@@ -168,16 +158,12 @@ pub fn score_deictic_frames(
                     .iter()
                     .any(|&(a, b)| tokens[i].1 == a && tokens[i + 1].1 == b)
             {
-                cues.push((
-                    tokens[i].0,
-                    format!("{} {}", tokens[i].1, tokens[i + 1].1),
-                    1.0,
-                ));
+                cues.push((tokens[i].0, 1.0));
                 i += 2;
                 continue;
             }
             if DEICTIC_UNIGRAMS.contains(&tokens[i].1.as_str()) {
-                cues.push((tokens[i].0, tokens[i].1.clone(), 0.90));
+                cues.push((tokens[i].0, 0.90));
             }
             i += 1;
         }
@@ -186,8 +172,8 @@ pub fn score_deictic_frames(
         }
 
         // Score candidate frames across cues in this utterance; track peak frame per utterance.
-        let mut best_for_utt: Option<(i64, f64, i64, String, i64)> = None; // (seq, score, dist, cue, cue_ts)
-        for (cue_ts, cue_text, cue_boost) in cues {
+        let mut best_for_utt: Option<(i64, f64, i64)> = None; // (seq, score, dist)
+        for (cue_ts, cue_boost) in cues {
             let win_lo = cue_ts - DEICTIC_BEFORE_MS;
             let win_hi = cue_ts + DEICTIC_AFTER_MS;
             for frame in frames {
@@ -220,28 +206,21 @@ pub fn score_deictic_frames(
                 let abs_dist = frame.ts_ms.abs_diff(cue_ts) as i64;
                 let is_better = match &best_for_utt {
                     None => true,
-                    Some((bseq, bscore, bdist, _, _)) => {
+                    Some((bseq, bscore, bdist)) => {
                         score > *bscore + 1e-9
                             || ((score - *bscore).abs() <= 1e-9
                                 && (abs_dist < *bdist || (abs_dist == *bdist && frame.seq < *bseq)))
                     }
                 };
                 if is_better {
-                    best_for_utt = Some((frame.seq, score, abs_dist, cue_text.clone(), cue_ts));
+                    best_for_utt = Some((frame.seq, score, abs_dist));
                 }
             }
         }
-        if let Some((peak_seq, score, _, cue, cue_ts)) = best_for_utt
+        if let Some((peak_seq, score, _)) = best_for_utt
             && score >= 0.35
         {
             out.deictic_peaks.insert(peak_seq);
-            out.bindings.push(DeicticBinding {
-                utterance_index: utt.index,
-                cue,
-                cue_ts_ms: cue_ts,
-                peak_frame_seq: peak_seq,
-                score,
-            });
         }
     }
     out
@@ -538,17 +517,20 @@ pub fn segment_and_align(store: &HotStore) -> Result<SegmentationResult, String>
     let events = store.events(0)?;
     let words = store.transcript_words(0)?;
     let result = segment_timeline(&frames, &sigs, &events, &words);
-    store.replace_scenes(&result.scenes)?;
-    for f in &frames {
-        let sid = result.frame_to_scene.get(&f.seq).copied();
-        let score = result
-            .deictic
-            .frame_scores
-            .get(&f.seq)
-            .copied()
-            .unwrap_or(0.0);
-        store.update_frame_scene_and_deictic(f.seq, sid, score)?;
-    }
+    let updates: Vec<(i64, Option<i64>, f64)> = frames
+        .iter()
+        .map(|f| {
+            let sid = result.frame_to_scene.get(&f.seq).copied();
+            let score = result
+                .deictic
+                .frame_scores
+                .get(&f.seq)
+                .copied()
+                .unwrap_or(0.0);
+            (f.seq, sid, score)
+        })
+        .collect();
+    store.apply_segmentation(&result.scenes, &updates)?;
     Ok(result)
 }
 

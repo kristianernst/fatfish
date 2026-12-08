@@ -332,17 +332,30 @@ pub fn looks_secret(text: &str) -> bool {
         return false;
     }
     let bytes = text.as_bytes();
-    if text.match_indices("-----BEGIN ").any(|(pos, _)| {
-        let from = pos + "-----BEGIN ".len();
-        let len = bytes[from..]
-            .iter()
-            .take_while(|b| b.is_ascii_uppercase() || **b == b' ')
-            .count();
-        text[from..from + len].contains("PRIVATE KEY")
-    }) {
-        return true;
-    }
-    for prefix in [
+    let after = |prefix: &'static str| {
+        text.match_indices(prefix)
+            .map(move |(i, _)| i + prefix.len())
+    };
+    let run = |from: usize, ok: fn(&u8) -> bool| bytes[from..].iter().take_while(|b| ok(b)).count();
+    let key = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-';
+    let b64url = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-';
+    let upper = |b: &u8| b.is_ascii_uppercase() || *b == b' ';
+
+    let is_jwt = after("eyJ").any(|i| {
+        let h = run(i, b64url);
+        if h < 7 || bytes.get(i + h) != Some(&b'.') {
+            return false;
+        }
+        let p_start = i + h + 1;
+        let p = run(p_start, b64url);
+        if p < 8 || bytes.get(p_start + p) != Some(&b'.') {
+            return false;
+        }
+        let s_start = p_start + p + 1;
+        run(s_start, b64url) >= 8
+    });
+
+    [
         "ghp_",
         "gho_",
         "ghu_",
@@ -355,91 +368,151 @@ pub fn looks_secret(text: &str) -> bool {
         "xoxa-",
         "xoxr-",
         "xoxs-",
-    ] {
-        if text.contains(prefix) {
+    ]
+    .iter()
+    .any(|prefix| text.contains(prefix))
+        || after("-----BEGIN ").any(|i| text[i..i + run(i, upper)].contains("PRIVATE KEY"))
+        || after("AKIA").any(|i| run(i, |b| b.is_ascii_uppercase() || b.is_ascii_digit()) >= 16)
+        || after("ASIA").any(|i| run(i, |b| b.is_ascii_uppercase() || b.is_ascii_digit()) >= 16)
+        || after("AIza").any(|i| run(i, key) >= 35)
+        || after("sk-").any(|i| run(i, key) >= 20)
+        || after("Bearer ").any(|i| run(i, |b| !b.is_ascii_whitespace()) >= 20)
+        || after("bearer ").any(|i| run(i, |b| !b.is_ascii_whitespace()) >= 20)
+        || is_jwt
+        || after("glpat-").any(|i| run(i, key) >= 8)
+        || after("npm_").any(|i| run(i, u8::is_ascii_alphanumeric) >= 12)
+        || after("pypi-").any(|i| run(i, key) >= 12)
+        || has_dotenv_secret(text)
+}
+
+/// Catches `.env`-style and inline `KEY=secret` assignments without flagging normal code or placeholders.
+fn has_dotenv_secret(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = strip_gutter_line_number(line.trim());
+        let trimmed = trimmed
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(trimmed, str::trim_start);
+        if dotenv_pair_is_secret(trimmed) {
             return true;
         }
+        trimmed
+            .split_whitespace()
+            .any(|tok| tok.contains('=') && dotenv_pair_is_secret(tok))
+    })
+}
+
+fn strip_gutter_line_number(line: &str) -> &str {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 6 {
+        return line;
     }
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(rest) = text.get(i..) {
-            if (rest.starts_with("AKIA") || rest.starts_with("ASIA"))
-                && rest.len() >= 20
-                && rest.as_bytes()[4..20]
-                    .iter()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            {
-                return true;
-            }
-            if rest.starts_with("AIza")
-                && rest.len() >= 39
-                && rest.as_bytes()[4..39]
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-            {
-                return true;
-            }
-            if let Some(after) = rest.strip_prefix("sk-") {
-                let run = after
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-                    .count();
-                if run >= 20 {
-                    return true;
-                }
-            }
-            if let Some(after) = rest
-                .strip_prefix("Bearer ")
-                .or_else(|| rest.strip_prefix("bearer "))
-            {
-                let run = after
-                    .bytes()
-                    .take_while(|b| !b.is_ascii_whitespace())
-                    .count();
-                if run >= 20 {
-                    return true;
-                }
-            }
+    let rest = &line[digits..];
+    if let Some(after) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('|')) {
+        let stripped = after.trim_start();
+        if !stripped.is_empty() {
+            return stripped;
         }
-        i += 1;
-    }
-    for line in text.lines() {
-        let trimmed = line
-            .trim_start()
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':' || c == '|' || c == ' ');
-        if let Some((lhs, rhs)) = trimmed.split_once('=') {
-            if rhs.starts_with('=') {
-                continue;
-            }
-            let key = lhs.trim().trim_start_matches("export ").trim();
-            let val = rhs.trim().trim_matches(|c| c == '"' || c == '\'');
-            let looks_like_code = val.contains('$')
-                || val.contains('(')
-                || val.contains('[')
-                || val.contains("::")
-                || val.contains(char::is_whitespace);
-            if !looks_like_code
-                && val.len() >= 8
-                && !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                && [
-                    "SECRET",
-                    "TOKEN",
-                    "PASSWORD",
-                    "PASSWD",
-                    "API_KEY",
-                    "PRIVATE_KEY",
-                ]
-                .iter()
-                .any(|kw| key.contains(kw))
-            {
-                return true;
-            }
+    } else if rest.starts_with(char::is_whitespace) {
+        let stripped = rest.trim_start();
+        if !stripped.is_empty() {
+            return stripped;
         }
     }
-    false
+    line
+}
+
+fn dotenv_pair_is_secret(segment: &str) -> bool {
+    let Some((lhs, rhs)) = segment.split_once('=') else {
+        return false;
+    };
+    if rhs.starts_with('=') {
+        return false;
+    }
+    let name = lhs.trim_end();
+    if name.is_empty()
+        || !name.as_bytes()[0].is_ascii_uppercase()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    if !is_secret_env_name(name) {
+        return false;
+    }
+    let rhs = rhs.trim_start();
+    let val = if let Some(rest) = rhs.strip_prefix('"') {
+        rest.split_once('"').map_or(rest, |(v, _)| v)
+    } else if let Some(rest) = rhs.strip_prefix('\'') {
+        rest.split_once('\'').map_or(rest, |(v, _)| v)
+    } else {
+        rhs.split(|c: char| c.is_whitespace() || c == '#')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([',', ';'])
+    };
+    is_secret_env_value(val)
+}
+
+fn is_secret_env_name(name: &str) -> bool {
+    if name == "KEY" {
+        return true;
+    }
+    name.split('_').any(|seg| {
+        matches!(
+            seg,
+            "SECRET"
+                | "PASSWORD"
+                | "PASSWD"
+                | "TOKEN"
+                | "APIKEY"
+                | "PASSPHRASE"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "BEARER"
+        )
+    }) || name.ends_with("_KEY")
+        && name.split('_').any(|seg| {
+            matches!(
+                seg,
+                "API" | "ACCESS" | "PRIVATE" | "SIGNING" | "MASTER" | "ENCRYPTION" | "AUTH" | "JWT"
+            )
+        })
+}
+
+fn is_secret_env_value(val: &str) -> bool {
+    if val.len() < 6 {
+        return false;
+    }
+    if val.starts_with(['$', '<', '{', '(', '['])
+        || val.contains("::")
+        || val.contains("->")
+        || val.contains('(')
+        || val.contains(')')
+        || val.contains('[')
+    {
+        return false;
+    }
+    let lower = val.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "changeme"
+            | "placeholder"
+            | "redacted"
+            | "example"
+            | "undefined"
+            | "default"
+            | "disabled"
+            | "enabled"
+    ) {
+        return false;
+    }
+    let first = val.as_bytes()[0];
+    if val.bytes().all(|b| b == first) {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

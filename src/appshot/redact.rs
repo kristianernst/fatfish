@@ -90,6 +90,36 @@ const EXCLUDED_EXACT_BUNDLES: &[&str] = &[
     "com.apple.wallet",
     "org.torproject.torbrowser",
     "sh.fatfish.inspector",
+    "torbrowser",
+    "tor-browser",
+    "tor browser",
+    "org.gnome.seahorse",
+    "org.gnome.seahorse.application",
+    "org.gnome.world.secrets",
+    "seahorse",
+    "gnome-keyring",
+    "org.gnome.keyring",
+    "gcr-prompter",
+    "polkit-gnome-authentication-agent-1",
+    "org.kde.kwalletmanager",
+    "kwalletmanager",
+    "kwallet",
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "keepass",
+    "keepass2",
+    "keepassx",
+    "proton-pass",
+    "protonpass",
+    "enpass",
+    "dashlane",
+    "lastpass",
+    "nordpass",
+    "ledger-live-desktop",
+    "ledger-live",
+    "io.trezor.suite",
+    "trezor-suite",
 ];
 
 const EXCLUDED_BUNDLE_PREFIXES: &[&str] = &[
@@ -100,15 +130,52 @@ const EXCLUDED_BUNDLE_PREFIXES: &[&str] = &[
     "com.apple.localauthentication",
     "com.apple.authkit",
     "com.apple.authenticationservices",
-    "com.apple.security.",
+    "com.apple.security",
+    "com.apple.coreauthui",
+    "com.apple.systempreferences.security",
     "com.dashlane",
     "com.lastpass",
     "com.nordpass",
     "com.protonpass",
     "me.proton.pass",
     "com.enpass",
+    "in.sinew.enpass",
+    "com.roboform",
+    "com.keepersecurity",
     "com.authy",
     "com.yubico",
+    "org.gnome.seahorse",
+    "org.gnome.world.secrets",
+    "org.torproject.torbrowser",
+    "org.kde.kwallet",
+    "com.ledger",
+    "io.trezor",
+    "pinentry",
+    "polkit",
+];
+
+const EXCLUDED_APP_NAMES: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "keepass",
+    "keepass2",
+    "keepassx",
+    "proton pass",
+    "protonpass",
+    "enpass",
+    "dashlane",
+    "lastpass",
+    "nordpass",
+    "tor browser",
+    "seahorse",
+    "gnome keyring",
+    "passwords and keys",
+    "kwalletmanager",
+    "keychain access",
+    "ledger live",
+    "trezor suite",
+    "pinentry",
 ];
 
 const BROWSER_BUNDLES: &[&str] = &[
@@ -119,7 +186,6 @@ const BROWSER_BUNDLES: &[&str] = &[
     "com.brave.browser",
     "org.mozilla.firefox",
     "org.chromium.chromium",
-    "com.kagi.kagimacOS",
     "com.kagi.kagimacos",
     "app.zen-browser.zen",
     "com.vivaldi.vivaldi",
@@ -129,8 +195,16 @@ const BROWSER_BUNDLES: &[&str] = &[
     "chromium",
     "chromium-browser",
     "firefox",
+    "firefox-esr",
     "brave-browser",
+    "brave",
     "microsoft-edge",
+    "vivaldi-stable",
+    "opera",
+    "org.gnome.epiphany",
+    "epiphany",
+    "librewolf",
+    "io.gitlab.librewolf-community",
 ];
 
 const AUTH_PROMPT_PHRASES: &[&str] = &[
@@ -139,12 +213,46 @@ const AUTH_PROMPT_PHRASES: &[&str] = &[
     "enter your password to allow",
     "unlock keychain",
     "unlock your vault",
+    "unlock login keyring",
+    "enter password to unlock",
     "sign in with passkey",
     "authentication required",
 ];
 
+const EXPLICIT_PRIVATE_MARKERS: &[&str] = &[
+    "private browsing",
+    "private window",
+    "private tab",
+    "(incognito)",
+    "(inprivate)",
+    "[inprivate]",
+    "- incognito",
+    "— incognito",
+    "- inprivate",
+    "— inprivate",
+    "- private browsing",
+    "— private browsing",
+    "navigation privée",
+    "navegación privada",
+    "ventana privada",
+    "privates surfen",
+    "privates fenster",
+    "modo incógnito",
+    "navigazione in incognito",
+    "navigazione privata",
+    "navegação privada",
+    "janela anônima",
+    "navegação anônima",
+    "privénavigatie",
+    "privévenster",
+    "privat browsing",
+    "privat vindue",
+    "privat fönster",
+    "privat surfning",
+];
+
 /// Returns true if `bundle_id` belongs to a default-deny password manager, keychain,
-/// OS security/auth prompt, or banking/wallet app.
+/// Tor Browser, OS security/auth prompt, or banking/wallet app.
 pub fn is_excluded_bundle(bundle_id: &str) -> bool {
     let lower = bundle_id.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -153,75 +261,147 @@ pub fn is_excluded_bundle(bundle_id: &str) -> bool {
     if EXCLUDED_EXACT_BUNDLES.contains(&lower.as_str()) {
         return true;
     }
-    if EXCLUDED_BUNDLE_PREFIXES
-        .iter()
-        .any(|prefix| lower == *prefix || lower.starts_with(&format!("{prefix}.")))
-    {
+    if EXCLUDED_BUNDLE_PREFIXES.iter().any(|prefix| {
+        if prefix.ends_with('.') {
+            lower.starts_with(prefix)
+        } else {
+            lower == *prefix || lower.starts_with(&format!("{prefix}."))
+        }
+    }) {
         return true;
     }
-    // Banking / wallet apps identified by a dedicated bundle segment (e.g. com.chase.bank).
-    lower.split('.').any(|seg| {
+    // Banking / wallet / auth apps identified by a dedicated bundle segment.
+    lower.split(['.', '-', '_', ' ']).any(|seg| {
         matches!(
             seg,
-            "bank" | "banking" | "1password" | "bitwarden" | "keepassxc" | "keychainaccess"
-        )
+            "bank"
+                | "banking"
+                | "1password"
+                | "bitwarden"
+                | "keepassxc"
+                | "keepass"
+                | "keepass2"
+                | "keepassx"
+                | "keychainaccess"
+                | "seahorse"
+                | "kwallet"
+                | "torbrowser"
+                | "dashlane"
+                | "lastpass"
+                | "enpass"
+                | "protonpass"
+                | "ledger"
+                | "trezor"
+                | "coinbase"
+                | "revolut"
+                | "wise"
+                | "stripe"
+                | "chase"
+                | "wellsfargo"
+                | "bankofamerica"
+                | "citibank"
+                | "schwab"
+                | "fidelity"
+                | "vanguard"
+                | "pinentry"
+                | "polkit"
+                | "askpass"
+        ) || seg.starts_with("pinentry")
+            || seg.contains("askpass")
+            || seg.starts_with("polkit")
     })
+}
+
+/// Returns true if `app_name` identifies an excluded password manager, keychain, wallet, or Tor app.
+pub fn is_excluded_app_name(app_name: &str) -> bool {
+    let lower = app_name.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    EXCLUDED_APP_NAMES
+        .iter()
+        .any(|name| lower == *name || lower.starts_with(&format!("{name} ")))
 }
 
 /// Returns true if `bundle_id` is a known web browser.
 pub fn is_browser_bundle(bundle_id: &str) -> bool {
     let lower = bundle_id.trim().to_ascii_lowercase();
-    BROWSER_BUNDLES
-        .iter()
-        .any(|b| lower == *b || lower.starts_with(&format!("{b}.")))
+    !lower.is_empty()
+        && BROWSER_BUNDLES
+            .iter()
+            .any(|b| lower == *b || lower.starts_with(&format!("{b}.")))
+}
+
+/// Returns true if `bundle_id` or `app_name` identifies a known web browser.
+pub fn is_browser(bundle_id: &str, app_name: &str) -> bool {
+    if is_browser_bundle(bundle_id) {
+        return true;
+    }
+    let app = app_name.trim().to_ascii_lowercase();
+    matches!(
+        app.as_str(),
+        "google chrome"
+            | "chrome"
+            | "chromium"
+            | "firefox"
+            | "mozilla firefox"
+            | "brave"
+            | "brave browser"
+            | "safari"
+            | "microsoft edge"
+            | "edge"
+            | "vivaldi"
+            | "opera"
+            | "arc"
+            | "zen"
+            | "zen browser"
+            | "epiphany"
+            | "web"
+            | "librewolf"
+    )
 }
 
 /// Layer 1 pre-capture gate: aborts both AX text and pixels for excluded bundles,
-/// auth/banking prompts, and private/incognito browser windows.
-pub fn check_window_exclusion(
+/// excluded app names, auth/banking prompts, and private/incognito browser windows.
+pub fn check_window_exclusion_with_app(
     bundle_id: &str,
+    app_name: &str,
     window_title: &str,
     private_mode: bool,
 ) -> Option<ExcludeReason> {
-    if is_excluded_bundle(bundle_id) {
+    if is_excluded_bundle(bundle_id) || is_excluded_app_name(app_name) {
         return Some(ExcludeReason::ExcludedApp);
     }
     let title = window_title.trim().to_lowercase();
     if AUTH_PROMPT_PHRASES.iter().any(|p| title.contains(p)) {
         return Some(ExcludeReason::ExcludedApp);
     }
-    if private_mode || is_private_browser_title(bundle_id, &title) {
+    if private_mode || is_private_browser_title(bundle_id, app_name, &title) {
         return Some(ExcludeReason::PrivateWindow);
     }
     None
 }
 
-fn is_private_browser_title(bundle_id: &str, title_lower: &str) -> bool {
+/// Layer 1 pre-capture gate (bundle + window title + private flag).
+pub fn check_window_exclusion(
+    bundle_id: &str,
+    window_title: &str,
+    private_mode: bool,
+) -> Option<ExcludeReason> {
+    check_window_exclusion_with_app(bundle_id, "", window_title, private_mode)
+}
+
+fn is_private_browser_title(bundle_id: &str, app_name: &str, title_lower: &str) -> bool {
     if title_lower.is_empty() {
         return false;
     }
-    let explicit = [
-        "private browsing",
-        "private window",
-        "private tab",
-        "(incognito)",
-        "(inprivate)",
-        "[inprivate]",
-        "- incognito",
-        "— incognito",
-        "- inprivate",
-        "— inprivate",
-        "- private browsing",
-        "— private browsing",
-        "navigation privée",
-        "navegación privada",
-        "privates surfen",
-        "modo incógnito",
-    ];
-    if explicit.iter().any(|m| title_lower.contains(m)) {
+    if EXPLICIT_PRIVATE_MARKERS
+        .iter()
+        .any(|m| title_lower.contains(m))
+    {
         return true;
     }
-    if is_browser_bundle(bundle_id) {
+    if is_browser(bundle_id, app_name) {
         return title_lower.contains("incognito")
             || title_lower.contains("incógnito")
             || title_lower.contains("inkognito")
