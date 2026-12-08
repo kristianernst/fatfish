@@ -9,8 +9,7 @@ use std::time::Duration;
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Engine, Paths};
 use fatfish::onboard::compact::{
-    CommitOptions, DEFAULT_SOFT_BYTE_BUDGET, MAX_BRIEF_BYTES, commit_to_journal,
-    select_keyframes_celf, validate_task_brief_v1,
+    CommitOptions, MAX_BRIEF_BYTES, commit_to_journal, plan_compaction, validate_task_brief_v1,
 };
 use fatfish::onboard::hot::{HotStore, shred_hot_session};
 use fatfish::onboard::now_wall_ms;
@@ -141,29 +140,9 @@ pub(super) fn finish(
     let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
     let parsed = validate_task_brief_v1(&meta.draft_brief_md)
         .map_err(|e| CmdFail::rejected("invalid_brief", e))?;
-    let seg = segment_and_align(&store).map_err(|e| CmdFail::blocked("internal", e))?;
-    let frames = store
-        .frames(None, 0)
-        .map_err(|e| CmdFail::blocked("internal", e))?;
-    let sigs = store
-        .frame_signatures()
+    let plan = plan_compaction(&store, target_frames, true)
         .map_err(|e| CmdFail::blocked("internal", e))?
-        .into_iter()
-        .collect();
-    let word_times: Vec<i64> = store
-        .transcript_words(0)
-        .map_err(|e| CmdFail::blocked("internal", e))?
-        .into_iter()
-        .map(|w| w.start_ms)
-        .collect();
-    let plan = select_keyframes_celf(
-        &frames,
-        &sigs,
-        &seg.deictic.deictic_peaks,
-        &word_times,
-        target_frames,
-        Some(DEFAULT_SOFT_BYTE_BUDGET),
-    );
+        .plan;
     store
         .update_status("ready_for_confirm")
         .map_err(|e| CmdFail::blocked("internal", e))?;

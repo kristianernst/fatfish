@@ -90,6 +90,80 @@ struct ColdCommitCounts {
     anchors_linked: usize,
 }
 
+/// Shared single-load planning output used by both `onboard finish` preview and `commit_to_journal`.
+pub struct PlannedCompaction {
+    pub seg: segment::SegmentationResult,
+    pub frames: Vec<HotFrameRow>,
+    pub plan: CompactionPlan,
+}
+
+/// Loads frames, signatures, events, and transcript words once; optionally re-runs and persists
+/// segmentation; and computes the deterministic keyframe compaction plan.
+pub fn plan_compaction(
+    store: &HotStore,
+    target_frames: usize,
+    resegment: bool,
+) -> Result<PlannedCompaction, String> {
+    let mut frames = store.frames(None, 0)?;
+    let sigs: BTreeMap<i64, FrameSignature> = store.frame_signatures()?.into_iter().collect();
+    let events = store.events(0)?;
+    let words = store.transcript_words(0)?;
+
+    let existing_scenes = if resegment {
+        Vec::new()
+    } else {
+        store.scenes()?
+    };
+    let needs_segment = resegment || (existing_scenes.is_empty() && !frames.is_empty());
+
+    let seg = if needs_segment {
+        let result = segment::segment_timeline(&frames, &sigs, &events, &words);
+        let updates: Vec<(i64, Option<i64>, f64)> = frames
+            .iter()
+            .map(|f| {
+                let sid = result.frame_to_scene.get(&f.seq).copied();
+                let score = result
+                    .deictic
+                    .frame_scores
+                    .get(&f.seq)
+                    .copied()
+                    .unwrap_or(0.0);
+                (f.seq, sid, score)
+            })
+            .collect();
+        store.apply_segmentation(&result.scenes, &updates)?;
+        for (f, &(_, sid, score)) in frames.iter_mut().zip(&updates) {
+            f.scene_id = sid;
+            f.deictic_score = ((score.clamp(0.0, 1.0) * 10_000.0).round() as i64) as f64 / 10_000.0;
+        }
+        result
+    } else {
+        let deictic = segment::score_deictic_frames(&frames, &events, &words);
+        let frame_to_scene = frames
+            .iter()
+            .filter_map(|f| f.scene_id.map(|s| (f.seq, s)))
+            .collect();
+        let utterances = segment::group_utterances(&words);
+        segment::SegmentationResult {
+            scenes: existing_scenes,
+            frame_to_scene,
+            utterances,
+            deictic,
+        }
+    };
+
+    let word_times: Vec<i64> = words.iter().map(|w| w.start_ms).collect();
+    let plan = select_keyframes_celf(
+        &frames,
+        &sigs,
+        &seg.deictic.deictic_peaks,
+        &word_times,
+        target_frames,
+        Some(DEFAULT_SOFT_BYTE_BUDGET),
+    );
+    Ok(PlannedCompaction { seg, frames, plan })
+}
+
 /// Executes deterministic compaction and commits the Task Brief, per-scene notes, surviving
 /// 1568 px keyframes, anchors, and `sessions`/`session_links` in ONE atomic `journal.db` txn,
 /// then crypto-shreds `hot.db` + `salt.bin` (`< 50 ms`) unless `opts.hold_24h` is set.
@@ -102,24 +176,12 @@ pub fn commit_to_journal(
     let meta = store.meta()?;
     validate_slug(&meta.slug)?;
 
-    let seg = ensure_segmentation(&store)?;
     let parsed_brief = validate_task_brief_v1(&meta.draft_brief_md)?;
-    let frames = store.frames(None, 0)?;
-    let sigs: BTreeMap<i64, FrameSignature> = store.frame_signatures()?.into_iter().collect();
+    let PlannedCompaction { seg, frames, plan } =
+        plan_compaction(&store, opts.target_frames, false)?;
     let notes = store.notes(None)?;
-    let words = store.transcript_words(0)?;
-    let word_times: Vec<i64> = words.iter().map(|w| w.start_ms).collect();
 
     screen_commit_inputs(&seg.scenes, &notes, &parsed_brief.anchors)?;
-
-    let plan = select_keyframes_celf(
-        &frames,
-        &sigs,
-        &seg.deictic.deictic_peaks,
-        &word_times,
-        opts.target_frames,
-        Some(DEFAULT_SOFT_BYTE_BUDGET),
-    );
 
     let repo_locator = Path::new(&meta.repo_root)
         .file_name()
@@ -203,26 +265,17 @@ pub fn commit_to_journal(
     })
 }
 
-fn ensure_segmentation(store: &HotStore) -> Result<segment::SegmentationResult, String> {
-    if store.scenes()?.is_empty() && store.total_untainted_frames()? > 0 {
-        return segment::segment_and_align(store);
+fn png_ihdr_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
     }
-    let frames = store.frames(None, 0)?;
-    let events = store.events(0)?;
-    let words = store.transcript_words(0)?;
-    let deictic = segment::score_deictic_frames(&frames, &events, &words);
-    let scenes = store.scenes()?;
-    let frame_to_scene = frames
-        .iter()
-        .filter_map(|f| f.scene_id.map(|s| (f.seq, s)))
-        .collect();
-    let utterances = segment::group_utterances(&words);
-    Ok(segment::SegmentationResult {
-        scenes,
-        frame_to_scene,
-        utterances,
-        deictic,
-    })
+    let len = u32::from_be_bytes(bytes[8..12].try_into().ok()?);
+    if len != 13 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// Screens every scene, note, and brief anchor going into cold storage (fail closed).
@@ -269,9 +322,18 @@ fn prepare_keyframes(
             return Err("secret_detected".into());
         }
         let raw_png = store.frame_png(seq, false)?.ok_or("missing_frame_png")?;
-        let (w, h, rgba) = decode_png_rgba(&raw_png)?;
-        let (nw, nh, scaled_rgba) = downscale_rgba_max_edge(&rgba, w, h, COLD_MAX_LONG_EDGE);
-        let scaled_png = encode_stripped_png(&scaled_rgba, nw, nh)?;
+        let (nw, nh, scaled_png) = if let Some((w, h)) = png_ihdr_dims(&raw_png)
+            && w.max(h) <= COLD_MAX_LONG_EDGE
+            && raw_png.len() <= super::MAX_PNG_BYTES
+            && crate::appshot::is_stripped_png(&raw_png)
+        {
+            (w, h, raw_png)
+        } else {
+            let (w, h, rgba) = decode_png_rgba(&raw_png)?;
+            let (nw, nh, scaled_rgba) = downscale_rgba_max_edge(&rgba, w, h, COLD_MAX_LONG_EDGE);
+            let scaled_png = encode_stripped_png(&scaled_rgba, nw, nh)?;
+            (nw, nh, scaled_png)
+        };
         est_bytes = est_bytes.saturating_add(scaled_png.len() as u64 + 1024);
 
         let relation = if f.user_pinned || deictic_peaks.contains(&seq) {
@@ -827,5 +889,175 @@ fn cell_opt_i64(cell: &Cell) -> Result<Option<i64>, String> {
         Cell::Integer(v) => Ok(Some(*v)),
         Cell::Null => Ok(None),
         _ => Err("onboard_column_type".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt;
+
+    use super::*;
+    use crate::onboard::detector::compute_signature;
+    use crate::onboard::hot::HotFrameInsert;
+
+    fn make_png(w: u32, h: u32, seed: u8, high: bool, add_text: bool) -> Vec<u8> {
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = ((x.wrapping_mul(5) + y.wrapping_mul(11)) as u8).wrapping_add(seed);
+                rgba[off + 1] = ((x ^ y) as u8).wrapping_add(seed);
+                rgba[off + 2] = seed.wrapping_add((x & 0xFF) as u8);
+                rgba[off + 3] = 255;
+            }
+        }
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        if high {
+            enc.set_compression(png::Compression::High);
+        }
+        if add_text {
+            enc.add_text_chunk("Software".into(), "must-strip".into())
+                .unwrap();
+        }
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+        writer.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn plan_compaction_and_prepare_keyframes_passthrough() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "fatfish-compact-t32-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let key = [0x77u8; 32];
+        let store = HotStore::create(
+            &root,
+            &key,
+            &HotMeta {
+                session_uuid: "77777777-7777-4777-8777-777777777777".into(),
+                slug: "compact-t32".into(),
+                mode: "synthetic".into(),
+                status: "stopped".into(),
+                created_at_ms: 1_000,
+                hold_until_ms: None,
+                repo_root: "/tmp/synthetic".into(),
+                initial_guess_json: "{}".into(),
+                draft_brief_md: String::new(),
+                stopped_at_ms: Some(10_000),
+            },
+        )
+        .unwrap();
+
+        let small_stripped = make_png(320, 200, 11, true, false);
+        let small_dirty = make_png(320, 200, 99, true, true);
+        let large_stripped = make_png(1600, 800, 201, false, false);
+        let sig1 = compute_signature(&vec![0x11u8; 32 * 32 * 4], 32, 32);
+        let sig2 = compute_signature(&vec![0x88u8; 32 * 32 * 4], 32, 32);
+        let sig3 = compute_signature(&vec![0xEEu8; 32 * 32 * 4], 32, 32);
+
+        let s1 = store
+            .insert_frame(&HotFrameInsert {
+                ts_ms: 1_000,
+                trigger: "click",
+                app: "Code",
+                bundle: "com.microsoft.VSCode",
+                window_title: "a.rs",
+                url: "",
+                cursor_x: None,
+                cursor_y: None,
+                dirty_rect_json: "{}",
+                width: 320,
+                height: 200,
+                png_bytes: &small_stripped,
+                crop_png_bytes: None,
+                signature: &sig1,
+                ax_diff: "",
+                user_pinned: true,
+            })
+            .unwrap();
+        let s2 = store
+            .insert_frame(&HotFrameInsert {
+                ts_ms: 2_000,
+                trigger: "visual",
+                app: "Code",
+                bundle: "com.microsoft.VSCode",
+                window_title: "b.rs",
+                url: "",
+                cursor_x: None,
+                cursor_y: None,
+                dirty_rect_json: "{}",
+                width: 320,
+                height: 200,
+                png_bytes: &small_dirty,
+                crop_png_bytes: None,
+                signature: &sig2,
+                ax_diff: "",
+                user_pinned: true,
+            })
+            .unwrap();
+        let s3 = store
+            .insert_frame(&HotFrameInsert {
+                ts_ms: 3_000,
+                trigger: "visual",
+                app: "Terminal",
+                bundle: "com.apple.Terminal",
+                window_title: "sh",
+                url: "",
+                cursor_x: None,
+                cursor_y: None,
+                dirty_rect_json: "{}",
+                width: 1600,
+                height: 800,
+                png_bytes: &large_stripped,
+                crop_png_bytes: None,
+                signature: &sig3,
+                ax_diff: "",
+                user_pinned: true,
+            })
+            .unwrap();
+
+        let p_reseg = plan_compaction(&store, 16, true).unwrap();
+        let p_cached = plan_compaction(&store, 16, false).unwrap();
+        assert_eq!(p_reseg.plan.selected_seqs, p_cached.plan.selected_seqs);
+        assert_eq!(p_reseg.plan.selected_seqs, vec![s1, s2, s3]);
+        assert!(p_reseg.frames.iter().all(|f| f.scene_id.is_some()));
+
+        let (prepared, _) = prepare_keyframes(
+            &store,
+            &p_cached.frames,
+            &p_cached.plan,
+            &p_cached.seg.deictic.deictic_peaks,
+            "compact-t32",
+            None,
+        )
+        .unwrap();
+        assert_eq!(prepared.len(), 3);
+        // s1: stripped <= COLD_MAX_LONG_EDGE passes through byte-identical.
+        assert_eq!(prepared[0].png.as_slice(), small_stripped.as_slice());
+        assert_eq!((prepared[0].width, prepared[0].height), (320, 200));
+        // s2: had tEXt metadata chunk, so must be re-encoded stripped.
+        assert!(crate::appshot::is_stripped_png(&prepared[1].png));
+        assert!(!prepared[1].png.windows(4).any(|w| w == b"tEXt"));
+        // s3: 1600 > 1568, so must be downscaled to 1568x784 and stripped.
+        assert_eq!((prepared[2].width, prepared[2].height), (1568, 784));
+        assert!(crate::appshot::is_stripped_png(&prepared[2].png));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
