@@ -2,6 +2,12 @@
 //! Password text is never read. A window with no tree, or any terminal
 //! role, is title-only. Text under a terminal role is never read.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
 use async_executor::LocalExecutor;
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::bus::{BusProxy, StatusProxy};
@@ -11,7 +17,7 @@ use atspi::proxy::hyperlink::HyperlinkProxy;
 use atspi::proxy::text::TextProxy;
 use atspi::{CoordType, Interface, ObjectRefOwned, Role, State, StateSet};
 use fatfish_walker::image::MaskRect;
-use futures_lite::future::zip;
+use futures_lite::future::{or, zip};
 use serde::Serialize;
 use zbus::Connection;
 use zbus::proxy::CacheProperties;
@@ -21,6 +27,8 @@ use crate::x11::Focus;
 
 const MAX_NODES: usize = 20_000;
 const BATCH: usize = 32;
+const DISCOVER_BATCH: usize = 8;
+const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_CHARS: i32 = 1_000_000;
 const NULL_PATH: &str = "/org/a11y/atspi/null";
 
@@ -97,8 +105,35 @@ async fn registry(session_addr: &str) -> Result<(Connection, Vec<ObjectRefOwned>
 
 pub async fn tree(session_addr: &str, focus: &Focus, with_image: bool) -> Result<Tree, String> {
     let (a11y, apps) = registry(session_addr).await?;
+    let deadline = Instant::now() + DISCOVERY_DEADLINE;
+    let Some(found) = with_deadline(deadline, discover_tree(&a11y, &apps, focus, deadline)).await
+    else {
+        return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+    };
+    match found? {
+        Some((dest, path, frame)) => {
+            Ok(read_app(&a11y, dest, path, &frame, focus, with_image).await)
+        }
+        None => Ok(title_only(focus)),
+    }
+}
+
+async fn discover_tree<'a>(
+    a11y: &Connection,
+    apps: &'a [ObjectRefOwned],
+    focus: &Focus,
+    deadline: Instant,
+) -> Result<Option<(&'a str, &'a str, Frame)>, String> {
+    let dbus = if focus.pid != 0 {
+        dbus_proxy(a11y).await
+    } else {
+        None
+    };
     let mut others = Vec::new();
-    for app in &apps {
+    for app in apps {
+        if Instant::now() >= deadline {
+            return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+        }
         let Some(dest) = app.name_as_str() else {
             continue;
         };
@@ -106,57 +141,67 @@ pub async fn tree(session_addr: &str, focus: &Focus, with_image: bool) -> Result
         if path.is_empty() || path == NULL_PATH {
             continue;
         }
-        if focus.pid == 0 || process_id(&a11y, dest).await != Some(focus.pid) {
+        if focus.pid == 0 || process_id(dbus.as_ref(), dest).await != Some(focus.pid) {
             others.push((dest, path));
             continue;
         }
         let owned = |frame: &Frame| frame.active || titled(frame, focus);
-        if let Some(frame) = find_frame(&a11y, dest, path, owned).await {
-            return Ok(read_app(&a11y, dest, path, &frame, focus, with_image).await);
+        if let Some(frame) = find_frame(a11y, dest, path, deadline, &owned).await {
+            return Ok(Some((dest, path, frame)));
+        }
+        if Instant::now() >= deadline {
+            return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
         }
     }
     // A sandboxed app's bus pid is not its window's pid. Its frame must be
     // active and carry the focused window's title, or nothing is read.
-    for (dest, path) in others {
-        let sandboxed = |frame: &Frame| frame.active && titled(frame, focus);
-        if let Some(frame) = find_frame(&a11y, dest, path, sandboxed).await {
-            return Ok(read_app(&a11y, dest, path, &frame, focus, with_image).await);
+    // Scan concurrently in bus-ordered batches and take the first match in bus order.
+    let sandboxed = |frame: &Frame| frame.active && titled(frame, focus);
+    for batch in others.chunks(DISCOVER_BATCH) {
+        if Instant::now() >= deadline {
+            return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+        }
+        let frames = scan_batch(a11y, batch, deadline, &sandboxed).await;
+        if Instant::now() >= deadline {
+            return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+        }
+        for (&(dest, path), frame) in batch.iter().zip(frames) {
+            if let Some(frame) = frame {
+                return Ok(Some((dest, path, frame)));
+            }
         }
     }
-    Ok(title_only(focus))
+    Ok(None)
 }
 
 /// Wayland has no focus API, so the one frame on the a11y bus whose state
 /// is active is the window in front. None or several: nothing is read.
 pub async fn active(session_addr: &str, with_image: bool) -> Result<(Focus, Tree), String> {
     let (a11y, apps) = registry(session_addr).await?;
-    let mut found = None;
-    for app in &apps {
-        let Some(dest) = app.name_as_str() else {
-            continue;
-        };
-        let path = app.path_as_str();
-        if path.is_empty() || path == NULL_PATH {
-            continue;
-        }
-        let Some(frame) = find_frame(&a11y, dest, path, |frame| frame.active).await else {
-            continue;
-        };
-        if found.is_some() {
-            return Err("More than one window says it is in front. Nothing was read.".into());
-        }
-        found = Some((dest, path, frame));
-    }
-    let Some((dest, path, frame)) = found else {
+    let deadline = Instant::now() + DISCOVERY_DEADLINE;
+    let candidates: Vec<(&str, &str)> = apps
+        .iter()
+        .filter_map(|app| {
+            let dest = app.name_as_str()?;
+            let path = app.path_as_str();
+            (!path.is_empty() && path != NULL_PATH).then_some((dest, path))
+        })
+        .collect();
+    let Some(found) = with_deadline(deadline, discover_active(&a11y, &candidates, deadline)).await
+    else {
         return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
     };
+    let Some((dest, path, frame)) = found? else {
+        return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+    };
+    let dbus = dbus_proxy(&a11y).await;
     let app = match proxy(&a11y, dest, path).await {
         Ok(node) => node.name().await.unwrap_or_default(),
         Err(_) => String::new(),
     };
     let focus = Focus {
         xid: 0,
-        pid: process_id(&a11y, dest).await.unwrap_or(0),
+        pid: process_id(dbus.as_ref(), dest).await.unwrap_or(0),
         title: frame.name.clone(),
         instance: String::new(),
         class: app.clone(),
@@ -165,6 +210,55 @@ pub async fn active(session_addr: &str, with_image: bool) -> Result<(Focus, Tree
     };
     let tree = read_app(&a11y, dest, path, &frame, &focus, with_image).await;
     Ok((focus, tree))
+}
+
+async fn discover_active<'a>(
+    a11y: &Connection,
+    candidates: &[(&'a str, &'a str)],
+    deadline: Instant,
+) -> Result<Option<(&'a str, &'a str, Frame)>, String> {
+    let mut found: Option<(&'a str, &'a str, Frame)> = None;
+    let is_active = |frame: &Frame| frame.active;
+    for batch in candidates.chunks(DISCOVER_BATCH) {
+        if Instant::now() >= deadline {
+            return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+        }
+        let frames = scan_batch(a11y, batch, deadline, &is_active).await;
+        if Instant::now() >= deadline {
+            return Err(fatfish_walker::NO_WINDOW_ACCESSIBILITY.into());
+        }
+        for (&(dest, path), frame) in batch.iter().zip(frames) {
+            let Some(frame) = frame else {
+                continue;
+            };
+            if found.is_some() {
+                return Err("More than one window says it is in front. Nothing was read.".into());
+            }
+            found = Some((dest, path, frame));
+        }
+    }
+    Ok(found)
+}
+
+async fn scan_batch(
+    conn: &Connection,
+    batch: &[(&str, &str)],
+    deadline: Instant,
+    accept: &(impl Fn(&Frame) -> bool),
+) -> Vec<Option<Frame>> {
+    let ex = LocalExecutor::new();
+    let tasks: Vec<_> = batch
+        .iter()
+        .map(|&(dest, path)| ex.spawn(find_frame(conn, dest, path, deadline, accept)))
+        .collect();
+    ex.run(async {
+        let mut out = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            out.push(task.await);
+        }
+        out
+    })
+    .await
 }
 
 fn titled(frame: &Frame, focus: &Focus) -> bool {
@@ -209,12 +303,16 @@ async fn proxy<'a>(
         .map_err(|e| e.to_string())
 }
 
-async fn process_id(conn: &Connection, dest: &str) -> Option<u32> {
-    let dbus = zbus::fdo::DBusProxy::builder(conn)
+async fn dbus_proxy(conn: &Connection) -> Option<zbus::fdo::DBusProxy<'static>> {
+    zbus::fdo::DBusProxy::builder(conn)
         .cache_properties(CacheProperties::No)
         .build()
         .await
-        .ok()?;
+        .ok()
+}
+
+async fn process_id(dbus: Option<&zbus::fdo::DBusProxy<'_>>, dest: &str) -> Option<u32> {
+    let dbus = dbus?;
     let name = zbus::names::BusName::try_from(dest).ok()?;
     dbus.get_connection_unix_process_id(name).await.ok()
 }
@@ -224,19 +322,31 @@ async fn find_frame(
     conn: &Connection,
     dest: &str,
     path: &str,
-    accept: impl Fn(&Frame) -> bool,
+    deadline: Instant,
+    accept: &(impl Fn(&Frame) -> bool),
 ) -> Option<Frame> {
     let mut queue = vec![(path.to_string(), 0usize)];
     let mut next = 0;
     let mut first = None;
     while next < queue.len() && next < 400 {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let (path, depth) = queue[next].clone();
         next += 1;
         let Ok(node) = proxy(conn, dest, &path).await else {
             continue;
         };
-        let role = node.get_role().await.unwrap_or(Role::Invalid);
-        let state = node.get_state().await.unwrap_or_else(|_| StateSet::empty());
+        let ((role, state), children) = if depth < 8 {
+            let ((role, state), children) =
+                zip(zip(node.get_role(), node.get_state()), node.get_children()).await;
+            ((role, state), children.ok())
+        } else {
+            let (role, state) = zip(node.get_role(), node.get_state()).await;
+            ((role, state), None)
+        };
+        let role = role.unwrap_or(Role::Invalid);
+        let state = state.unwrap_or_else(|_| StateSet::empty());
         if matches!(role, Role::Frame | Role::Window | Role::Dialog) {
             let frame = Frame {
                 path: path.clone(),
@@ -252,10 +362,7 @@ async fn find_frame(
                 }
             }
         }
-        if depth >= 8 {
-            continue;
-        }
-        let Ok(children) = node.get_children().await else {
+        let Some(children) = children else {
             continue;
         };
         for child in children {
@@ -267,6 +374,98 @@ async fn find_frame(
         }
     }
     first
+}
+
+struct DeadlineState {
+    fired: bool,
+    cancelled: bool,
+    waker: Option<Waker>,
+}
+
+struct Deadline {
+    at: Instant,
+    shared: Option<Arc<(Mutex<DeadlineState>, Condvar)>>,
+}
+
+impl Deadline {
+    fn new(at: Instant) -> Self {
+        Self { at, shared: None }
+    }
+}
+
+impl Future for Deadline {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if Instant::now() >= self.at {
+            return Poll::Ready(());
+        }
+        if let Some(shared) = &self.shared {
+            let mut guard = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.fired || Instant::now() >= self.at {
+                return Poll::Ready(());
+            }
+            guard.waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let shared = Arc::new((
+            Mutex::new(DeadlineState {
+                fired: false,
+                cancelled: false,
+                waker: Some(cx.waker().clone()),
+            }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&shared);
+        let at = self.at;
+        if std::thread::Builder::new()
+            .name("walker-deadline".into())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !guard.cancelled {
+                    let now = Instant::now();
+                    if now >= at {
+                        guard.fired = true;
+                        if let Some(waker) = guard.waker.take() {
+                            drop(guard);
+                            waker.wake();
+                        }
+                        return;
+                    }
+                    let (next, _) = cvar
+                        .wait_timeout(guard, at.saturating_duration_since(now))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = next;
+                }
+            })
+            .is_err()
+        {
+            return Poll::Ready(());
+        }
+        self.shared = Some(shared);
+        Poll::Pending
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            let (lock, cvar) = &**shared;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.cancelled = true;
+            guard.waker = None;
+            cvar.notify_one();
+        }
+    }
+}
+
+async fn with_deadline<T>(deadline: Instant, fut: impl Future<Output = T>) -> Option<T> {
+    or(async { Some(fut.await) }, async {
+        Deadline::new(deadline).await;
+        None
+    })
+    .await
 }
 
 async fn read_app(
@@ -674,5 +873,27 @@ fn title_only(focus: &Focus) -> Tree {
         password_rects: Vec::new(),
         password_mask_failed: false,
         title_only: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_deadline_returns_ready_value_before_expiry() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let out = zbus::block_on(with_deadline(deadline, async { 42u32 }));
+        assert_eq!(out, Some(42));
+    }
+
+    #[test]
+    fn with_deadline_expires_pending_future() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(50);
+        let out: Option<u32> = zbus::block_on(with_deadline(deadline, std::future::pending()));
+        assert_eq!(out, None);
+        assert!(start.elapsed() >= Duration::from_millis(45));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
