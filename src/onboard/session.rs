@@ -46,8 +46,8 @@ pub fn now_mono_ms() -> Option<i64> {
     if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
         return None;
     }
-    let sec_ms = (ts.tv_sec as i64).checked_mul(1_000)?;
-    let nsec_ms = (ts.tv_nsec as i64) / 1_000_000;
+    let sec_ms = ts.tv_sec.checked_mul(1_000)?;
+    let nsec_ms = ts.tv_nsec / 1_000_000;
     sec_ms.checked_add(nsec_ms)
 }
 
