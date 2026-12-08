@@ -6,12 +6,16 @@ import SwiftUI
 struct ReadingColumn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     let highlightsItem: Bool
     let takeKeyboard: () -> Void
 
     var body: some View {
-        Group {
+        // ZStack + Color.clear ensures ReadingColumn always claims its remaining horizontal width
+        // even when `model.selected == nil` (a bare `Group` with 0 children ignores `.frame`).
+        ZStack(alignment: .topLeading) {
+            Color.clear
             if let moment = model.selected {
                 if isSnapshot {
                     page(moment).fixedSize(horizontal: false, vertical: true)
@@ -25,7 +29,7 @@ struct ReadingColumn: View {
     }
 
     private func page(_ moment: Moment) -> some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 IconStack(items: moment.leadItems, ring: palette.canvas.color, size: Metric.headerIcon)
@@ -49,11 +53,6 @@ struct ReadingColumn: View {
                     itemList(moment, palette: palette)
                 }
             }
-            Text("Stored on this Mac, encrypted")
-                .font(.quiet)
-                .foregroundStyle(palette.ink3.color)
-                .padding(.horizontal, Metric.rowInset)
-                .padding(.top, 18)
         }
         .padding(.horizontal, Metric.readingInset - Metric.rowInset)
         .padding(.top, 26)
@@ -82,11 +81,14 @@ struct ReadingColumn: View {
 private struct ItemEntry: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: MomentItem
     let highlighted: Bool
+    @State private var pictureHovered = false
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: Metric.entryIndent - Metric.icon) {
                 ItemIcon(item: item).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3.5 }
@@ -103,9 +105,25 @@ private struct ItemEntry: View {
                         .onAppear { model.pictureAppeared(item.id) }
                         .onDisappear { model.pictureDisappeared(item.id) }
                         .task(id: item.id) { await model.ensurePicture(for: item) }
+                        .onHover { pictureHovered = $0 }
+                        .overlay(alignment: .topTrailing) {
+                            // Says the picture opens large; the frame itself is the button.
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.badge)
+                                .foregroundStyle(palette.ink.color)
+                                .frame(width: 22, height: 22)
+                                .background(palette.elevated.color.opacity(0.92), in: .circle)
+                                .padding(8)
+                                .opacity(pictureHovered ? 1 : 0)
+                                .animation(reduceMotion ? nil : Motion.quick, value: pictureHovered)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                         .onTapGesture { model.inspect(item) }
+                        .help("Open large (Space)")
                         .accessibilityAddTraits(.isButton)
                         .accessibilityLabel("Picture of \(item.title)")
+                        .accessibilityAction { model.inspect(item) }
                 }
                 if !item.body.isEmpty {
                     Text(item.body)
@@ -125,7 +143,10 @@ private struct ItemEntry: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(highlighted ? palette.selection.color : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+        // Level with the title, however tall the entry runs.
+        .overlay(alignment: .topLeading) { SelectionBar(visible: highlighted).padding(.top, 15) }
         .contentShape(.rect)
+        .accessibilityAction(named: "Open large") { model.inspect(item) }
     }
 }
 
@@ -134,11 +155,12 @@ private struct ItemEntry: View {
 struct AppshotFrame: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let item: MomentItem
     let picture: NSImage?
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let card = RoundedRectangle(cornerRadius: Metric.cardRadius, style: .continuous)
         Group {
             if let picture {
@@ -165,29 +187,41 @@ struct AppshotFrame: View {
             }
         }
         .clipShape(card)
-        .overlay { card.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+        .overlay { card.strokeBorder(palette.line.color, lineWidth: Metric.hairline(contrast: contrast)) }
         .compositingGroup()
         .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.06), radius: 8, y: 3)
         .contentShape(.rect)
     }
 }
 
-/// One item, large, with its whole text. A click outside it, Space or Esc closes it.
+/// One item, large, with its whole text, on a pane of Liquid Glass. A click outside it, Space, Esc
+/// or its close button closes it.
 struct InspectOverlay: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @AccessibilityFocusState private var titleFocused: Bool
     let item: MomentItem
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         ZStack {
-            Color.black.opacity(0.45).onTapGesture { model.inspect(nil) }
+            Color.black.opacity(0.45)
+                .onTapGesture { model.inspect(nil) }
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
                     ItemIcon(item: item)
-                    Text(item.title).font(.sheetTitle).foregroundStyle(palette.ink.color).lineLimit(1)
+                    Text(item.title)
+                        .font(.sheetTitle)
+                        .foregroundStyle(palette.ink.color)
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityFocused($titleFocused)
                     Spacer(minLength: 8)
                     Text(model.clock.time(item.capturedAt)).font(.rowTime).foregroundStyle(palette.ink3.color)
+                    IconButton(title: "Close", symbol: "xmark", shortcut: "Esc") { model.inspect(nil) }
+                        .keyboardShortcut(.cancelAction)
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -204,10 +238,13 @@ struct InspectOverlay: View {
             }
             .padding(24)
             .frame(maxWidth: 760, maxHeight: 560)
-            .background(palette.elevated.color, in: .rect(cornerRadius: Metric.cardRadius))
-            .overlay { RoundedRectangle(cornerRadius: Metric.cardRadius).strokeBorder(palette.border.color, lineWidth: 1) }
+            .glassSurface(in: .rect(cornerRadius: Metric.cardRadius, style: .continuous), style: .floored)
+            .shadow(color: .black.opacity(scheme == .dark ? 0.42 : 0.16), radius: 28, y: 10)
+            // Esc still closes it once the text has taken the keyboard.
+            .onExitCommand { model.inspect(nil) }
             .padding(32)
         }
         .accessibilityAddTraits(.isModal)
+        .onAppear { titleFocused = true }
     }
 }

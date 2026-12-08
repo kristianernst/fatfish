@@ -6,19 +6,22 @@ import SwiftUI
 /// behind it. Return shares the front window, Esc skips a question, ⌘↩ commits.
 struct OnboardView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     /// A plate opens one sentence to show what a click gives.
     var selection: BriefSentence.ID?
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         HStack(spacing: 0) {
             ConversationColumn()
                 .frame(width: Metric.timelineWidth)
-                .background(palette.surface.color)
-                .overlay(alignment: .trailing) { palette.line.color.frame(width: Metric.hairline).ignoresSafeArea() }
+                .background { WindowBackdrop(surface: .sidebar).ignoresSafeArea() }
+                .overlay(alignment: .trailing) {
+                    palette.line.color.frame(width: Metric.hairline(contrast: contrast)).ignoresSafeArea()
+                }
             BriefColumn(selection: selection)
+                .background { WindowBackdrop(surface: .canvas).ignoresSafeArea() }
         }
-        .background(palette.canvas.color)
     }
 }
 
@@ -32,17 +35,17 @@ private struct ConversationColumn: View {
         let palette = AppPalette.of(scheme)
         let onboard = model.onboard
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Explain a task").font(.sheetTitle).foregroundStyle(palette.ink.color).accessibilityAddTraits(.isHeader)
-                Text("/onboard").font(.quiet).foregroundStyle(palette.ink3.color)
-            }
-            .padding(.bottom, 20)
+            Text("Explain a task")
+                .font(.sheetTitle)
+                .foregroundStyle(palette.ink.color)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.bottom, 20)
             if !onboard.recentWork.isEmpty {
-                SidebarGroup(title: "From your recent work") {
+                SidebarGroup(title: "Recent") {
                     ForEach(Array(onboard.recentWork.enumerated()), id: \.element.id) { index, moment in
                         if index > 0 { palette.line.color.frame(height: Metric.hairline) }
                         HStack(spacing: 10) {
-                            IconStack(items: moment.leadItems, ring: palette.canvas.color)
+                            IconStack(items: moment.leadItems, ring: palette.surface.color)
                                 .frame(width: IconStack.width(Metric.icon), alignment: .leading)
                             Text(moment.title).font(.control).foregroundStyle(palette.ink.color).lineLimit(1)
                             Spacer(minLength: 0)
@@ -82,29 +85,29 @@ private struct ConversationColumn: View {
     private func shareNote(_ capture: OnboardFlow.Capture) -> String? {
         switch capture {
         case .waiting: "Nothing is captured until you share."
-        case .running, .paused: "Only what you shared, and never a keystroke."
+        case .running, .paused: "Only what you share. Never keystrokes."
         case .stopped: nil
         }
     }
 }
 
-/// A titled group of rows on the canvas, with a hairline edge: Settings' groups, set into the sidebar.
+/// A titled group of rows set straight on the sidebar: a section label, rows parted by hairlines,
+/// and no card around them.
 private struct SidebarGroup<Rows: View>: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let title: String
     var note: String?
     @ViewBuilder let rows: Rows
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
-        let card = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.dayHeader).foregroundStyle(palette.ink3.color).accessibilityAddTraits(.isHeader)
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        VStack(alignment: .leading, spacing: 4) {
+            SectionLabel(text: title, inset: 0)
             VStack(alignment: .leading, spacing: 0) { rows }
-                .padding(.horizontal, 10)
-                .background(palette.canvas.color, in: card)
-                .overlay { card.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
-            if let note { Text(note).font(.quiet).foregroundStyle(palette.ink3.color).padding(.top, 1) }
+            if let note {
+                Text(note).font(.quiet).foregroundStyle(palette.ink3.color).padding(.top, 1)
+            }
         }
     }
 }
@@ -124,17 +127,20 @@ private struct ShareRow: View {
                 line(.app(target.name), target.name) {
                     Text("The window in front")
                 } trailing: {
-                    Button("Share ↩") { Task { await onboard.shareFrontWindow() } }
+                    Button("Share") { Task { await onboard.shareFrontWindow() } }
                         .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
                         .keyboardShortcut(.defaultAction)
+                        .help("Share (↩)")
                         .accessibilityLabel("Share \(target.name)")
                 }
                 palette.line.color.frame(height: Metric.hairline)
             }
             line(.symbol("square.on.square"), "Other apps") {
-                Text("In the system picker")
+                EmptyView()
             } trailing: {
-                Button("Choose apps…") { Task { await onboard.chooseApps() } }.buttonStyle(PillButtonStyle(compact: true))
+                Button("Choose…") { Task { await onboard.chooseApps() } }
+                    .buttonStyle(PillButtonStyle(compact: true))
+                    .accessibilityLabel("Choose apps")
             }
         case .running, .paused:
             let paused = onboard.flow.capture == .paused
@@ -150,7 +156,7 @@ private struct ShareRow: View {
                     Text(paused ? "Paused" : onboard.sharing == nil ? "Listening" : "Capturing")
                 }
             } trailing: {
-                Button(paused ? "Resume" : "Pause") { onboard.togglePause() }.buttonStyle(PillButtonStyle(compact: true))
+                IconButton(title: paused ? "Resume" : "Pause", symbol: paused ? "play.fill" : "pause.fill") { onboard.togglePause() }
             }
         case .stopped:
             line(.symbol("stop"), "Capture has stopped") { EmptyView() } trailing: { EmptyView() }
@@ -211,8 +217,7 @@ private struct PromptCard: View {
                 .font(.control)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(palette.canvas.color, in: field)
-                .overlay { field.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+                .background(palette.quietFill, in: field)
                 Button {
                     Task { await onboard.toggleMic() }
                 } label: {
@@ -220,23 +225,17 @@ private struct PromptCard: View {
                         .font(.control)
                         .foregroundStyle(onboard.isMicOn ? palette.onControl.color : palette.ink.color)
                         .frame(width: Metric.controlHeight + 2, height: Metric.controlHeight + 2)
-                        .background(onboard.isMicOn ? palette.control.color : palette.panel.color, in: .circle)
-                        .overlay { Circle().strokeBorder(palette.border.color.opacity(0.6), lineWidth: Metric.hairline) }
+                        .background(onboard.isMicOn ? palette.control.color : palette.quietFill, in: .circle)
                 }
                 .buttonStyle(.plain)
                 .help(onboard.isMicOn ? "Stop listening" : "Talk instead")
                 .accessibilityLabel(onboard.isMicOn ? "Stop listening" : "Talk instead")
             }
-            HStack {
-                Text("Return answers").font(.quiet).foregroundStyle(palette.ink3.color)
-                Spacer()
-                if onboard.prompt != nil {
-                    Button("Esc skips") { onboard.skipPrompt() }
-                        .buttonStyle(.plain)
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink3.color)
+            if onboard.prompt != nil {
+                HStack {
+                    Spacer()
+                    IconButton(title: "Skip question", symbol: "forward.end", shortcut: "Esc") { onboard.skipPrompt() }
                         .keyboardShortcut(.cancelAction)
-                        .accessibilityLabel("Skip this question")
                 }
             }
         }
@@ -260,16 +259,16 @@ private struct Footer: View {
         let onboard = model.onboard
         VStack(alignment: .leading, spacing: 10) {
             if onboard.brief.hasGuesses {
-                Text("A guess you haven't confirmed is left out.").font(.quiet).foregroundStyle(palette.ink3.color)
+                Text("Unconfirmed guesses are left out.").font(.quiet).foregroundStyle(palette.ink3.color)
             }
             HStack(spacing: 8) {
-                Button("Discard") { Task { await onboard.discard() } }
-                    .buttonStyle(PillButtonStyle())
+                IconButton(title: "Discard draft", symbol: "trash") { Task { await onboard.discard() } }
                     .disabled(onboard.isBusy)
                 Spacer()
-                Button("Commit ⌘↩") { Task { await model.commitOnboard() } }
+                Button("Commit") { Task { await model.commitOnboard() } }
                     .buttonStyle(PillButtonStyle(kind: .primary))
                     .keyboardShortcut(.return, modifiers: .command)
+                    .help("Commit (⌘↩)")
                     .disabled(!onboard.brief.canCommit || onboard.isBusy)
             }
         }
@@ -309,17 +308,22 @@ struct OnboardNoticeCard: View {
             Spacer(minLength: 0)
             if let dismiss, notice != .paused {
                 Button(action: dismiss) {
-                    Image(systemName: "xmark").font(.quiet).foregroundStyle(palette.ink3.color).frame(width: 18).contentShape(.rect)
+                    Image(systemName: "xmark")
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink3.color)
+                        .frame(width: 24, height: 24)
+                        .contentShape(.rect)
+                        .accessibilityHidden(true)
                 }
                 .buttonStyle(.plain)
+                .help("Dismiss")
                 .accessibilityLabel("Dismiss")
             }
         }
         .padding(12)
         // Fills its row in a grid; the sidebar holds it to its own height.
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(palette.panel.color, in: card)
-        .overlay { card.strokeBorder(palette.border.color.opacity(0.7), lineWidth: Metric.hairline) }
+        .background(palette.quietFill, in: card)
         .accessibilityElement(children: .contain)
     }
 
@@ -367,7 +371,7 @@ private struct BriefColumn: View {
                 .font(.readingTitle)
                 .foregroundStyle(palette.ink.color)
                 .accessibilityAddTraits(.isHeader)
-            Text("A draft. Nothing is kept until you commit.")
+            Text("Draft · kept only when you commit")
                 .font(.rowTime)
                 .foregroundStyle(palette.ink3.color)
                 .padding(.top, 5)
@@ -472,7 +476,6 @@ private struct SentenceActions: View {
                     .onAppear { editing = true }
                     .padding(8)
                     .background(palette.canvas.color, in: box)
-                    .overlay { box.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
             }
             HStack(spacing: 4) {
                 if draft != nil {
@@ -482,9 +485,9 @@ private struct SentenceActions: View {
                     if sentence.state == .inferred {
                         Button("Confirm") { act { onboard.confirm(sentence.id) } }.buttonStyle(PillButtonStyle(kind: .primary, compact: true))
                     }
-                    Button("Edit") { draft = sentence.text }.buttonStyle(PillButtonStyle(compact: true))
+                    IconButton(title: "Edit", symbol: "pencil") { draft = sentence.text }
                     if sentence.state != .redacted {
-                        Button("Redact") { act { onboard.redact(sentence.id) } }.buttonStyle(PillButtonStyle(compact: true))
+                        IconButton(title: "Redact", symbol: "eye.slash") { act { onboard.redact(sentence.id) } }
                     }
                 }
                 Spacer(minLength: 8)
@@ -493,7 +496,6 @@ private struct SentenceActions: View {
         }
         .padding(5)
         .background(palette.surface.color, in: tray)
-        .overlay { tray.strokeBorder(palette.border.color.opacity(0.6), lineWidth: Metric.hairline) }
     }
 
     private func provenance(_ brief: TaskBrief) -> String {
@@ -535,35 +537,64 @@ private struct EvidenceFilmstrip: View {
 private struct EvidenceThumbnail: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let frame: EvidenceFrame
     @State private var hovered = false
+    @FocusState private var focused: Bool
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         let card = RoundedRectangle(cornerRadius: Metric.rowRadius, style: .continuous)
+        let revealed = hovered || focused
         VStack(alignment: .leading, spacing: 5) {
             picture(palette)
                 .frame(width: Metric.evidence.width, height: Metric.evidence.height)
                 .clipShape(card)
-                .overlay { card.strokeBorder(hovered ? palette.ink3.color.opacity(0.5) : palette.border.color, lineWidth: Metric.hairline) }
-                // The pin stays in the corner; the tools come in beside it on hover.
+                .overlay {
+                    card.strokeBorder(
+                        revealed ? palette.ink3.color.opacity(0.5) : palette.line.color,
+                        lineWidth: Metric.hairline(contrast: contrast))
+                }
+                // The tools are always laid out, so keyboard and VoiceOver reach them; the pointer
+                // or focus only shows them. They sit left of the pin when there is one.
                 .overlay(alignment: .topTrailing) {
                     HStack(spacing: 3) {
-                        if hovered {
-                            if !frame.isPinned { tool("pin", "Keep this frame") { onboard.pin(frame.id) } }
-                            tool("xmark", "Remove this frame") { onboard.remove(frame.id) }
-                        }
-                        if frame.isPinned { badge("pin.fill").accessibilityLabel("Pinned") }
+                        if !frame.isPinned { tool("pin", "Keep this frame") { onboard.pin(frame.id) } }
+                        tool("xmark", "Remove this frame") { onboard.remove(frame.id) }
                     }
-                    .padding(5)
+                    .opacity(revealed ? 1 : 0)
+                    .allowsHitTesting(revealed)
+                    .animation(reduceMotion ? nil : Motion.quick, value: revealed)
+                    .padding(.top, 5)
+                    .padding(.trailing, frame.isPinned ? 28 : 5)
+                }
+                .overlay(alignment: .topTrailing) {
+                    if frame.isPinned { badge("pin.fill").padding(5) }
                 }
             Text(frame.app).font(.quiet).foregroundStyle(palette.ink3.color).lineLimit(1)
         }
         .frame(width: Metric.evidence.width, alignment: .leading)
+        .contentShape(.rect)
         .onHover { hovered = $0 }
-        .accessibilityElement(children: .contain)
+        .focusable()
+        .focused($focused)
+        .onKeyPress(.delete) {
+            onboard.remove(frame.id)
+            return .handled
+        }
+        .contextMenu {
+            if !frame.isPinned { Button("Keep this frame") { onboard.pin(frame.id) } }
+            Button("Remove this frame", role: .destructive) { onboard.remove(frame.id) }
+        }
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("Keyframe, \(frame.provenance)")
+        .accessibilityValue(frame.isPinned ? "Pinned" : "")
+        .accessibilityActions {
+            if !frame.isPinned { Button("Keep this frame") { onboard.pin(frame.id) } }
+            Button("Remove this frame") { onboard.remove(frame.id) }
+        }
     }
 
     @ViewBuilder private func picture(_ palette: AppPalette) -> some View {
@@ -584,12 +615,12 @@ private struct EvidenceThumbnail: View {
     }
 
     private func badge(_ symbol: String) -> some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         return Image(systemName: symbol)
             .font(.badge)
             .foregroundStyle(palette.ink.color)
             .frame(width: 20, height: 20)
             .background(palette.elevated.color.opacity(0.92), in: .circle)
-            .overlay { Circle().strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+            .accessibilityHidden(true)
     }
 }

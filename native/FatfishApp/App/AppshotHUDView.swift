@@ -1,9 +1,10 @@
+import AppKit
 import FatfishCore
 import SwiftUI
 
 /// What a capture did, in a glass capsule floating over whatever was on screen. It says it in
 /// words, never a result code. It follows a drag, springs home when let go, and leaves when
-/// flicked or clicked.
+/// flicked or clicked. While the pointer rests on it, or VoiceOver is on, it stays.
 struct AppshotHUDView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -11,6 +12,8 @@ struct AppshotHUDView: View {
     let preview: AppshotPreview
     let perform: (AppshotAction) -> Void
     let dismiss: () -> Void
+    /// True while the capsule should outstay its linger: hovered, or read by VoiceOver.
+    var hold: (Bool) -> Void = { _ in }
     @State private var arrived = false
     @State private var drag = CGSize.zero
     @State private var gone = false
@@ -51,9 +54,17 @@ struct AppshotHUDView: View {
         .offset(drag)
         .gesture(flick)
         .onTapGesture(perform: leave)
-        .onAppear { withAnimation(reduceMotion ? Motion.reduced : Motion.settle) { arrived = true } }
+        .onHover { hovering in hold(hovering || NSWorkspace.shared.isVoiceOverEnabled) }
+        .onAppear {
+            withAnimation(reduceMotion ? Motion.reduced : Motion.settle) { arrived = true }
+            guard !isSnapshot else { return }
+            // The panel never takes focus, so VoiceOver would otherwise hear nothing.
+            AccessibilityNotification.Announcement(preview.outcome.sentence).post()
+            if NSWorkspace.shared.isVoiceOverEnabled { hold(true) }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(preview.outcome.sentence), \(preview.app.name)")
+        .accessibilityAction(.escape) { leave() }
     }
 
     @ViewBuilder private func mark(_ palette: AppPalette) -> some View {
@@ -96,10 +107,11 @@ struct AppshotHUDView: View {
     }
 }
 
-/// A word in the capsule that answers the press the moment it lands: a crisp inner capsule, its
-/// own hairline keeping it clear of whatever the glass is over.
+/// A word in the capsule that answers the press the moment it lands: a faint inner capsule, no
+/// edge of its own inside the glass.
 private struct HUDButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         let ink = AppPalette.of(scheme).ink.color
@@ -109,28 +121,68 @@ private struct HUDButtonStyle: ButtonStyle {
             .padding(.horizontal, 11)
             .frame(height: Metric.hudButtonHeight)
             .background(ink.opacity(configuration.isPressed ? 0.16 : 0.07), in: .capsule)
-            .overlay { Capsule().strokeBorder(ink.opacity(0.1), lineWidth: Metric.hairline) }
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
             .animation(Motion.press, value: configuration.isPressed)
     }
 }
 
-/// What the floating panel hosts: the capsule for the capture the model is showing, if any.
+/// Keeps a capsule up past the model's linger while it is hovered or VoiceOver is on, so whoever
+/// needs longer than a few seconds still gets to act (WCAG 2.2.1). The model owns the linger; this
+/// only holds on to the last capsule it showed.
+@MainActor @Observable
+final class HUDHold {
+    private(set) var preview: AppshotPreview?
+    @ObservationIgnored private var release: Task<Void, Never>?
+
+    func hold(_ preview: AppshotPreview) {
+        release?.cancel()
+        self.preview = preview
+    }
+
+    /// Lets a held capsule go after a fresh linger, so it doesn't vanish from under the pointer.
+    func letGo(_ id: String) {
+        guard preview?.id == id else { return }
+        release?.cancel()
+        release = Task {
+            try? await Task.sleep(for: Motion.hudLinger)
+            if !Task.isCancelled, preview?.id == id { preview = nil }
+        }
+    }
+
+    /// Dismissed, acted on, or replaced by a newer capture: it goes now.
+    func drop(unless id: String? = nil) {
+        guard preview != nil, preview?.id != id else { return }
+        release?.cancel()
+        preview = nil
+    }
+}
+
+/// What the floating panel hosts: the capsule for the capture the model is showing, or the one
+/// held past its linger.
 struct AppshotHUDHost: View {
     @Environment(AppModel.self) private var model
+    @Environment(HUDHold.self) private var held
 
     var body: some View {
         ZStack {
-            if let preview = model.hud {
+            if let preview = model.hud ?? held.preview {
                 let id = preview.id
                 AppshotHUDView(
                     preview: preview,
-                    perform: { action in Task { await model.perform(action) } },
-                    dismiss: { model.dismissHUD(id: id) }
+                    perform: { action in
+                        held.drop()
+                        Task { await model.perform(action) }
+                    },
+                    dismiss: {
+                        held.drop()
+                        model.dismissHUD(id: id)
+                    },
+                    hold: { holding in holding ? held.hold(preview) : held.letGo(id) }
                 )
                 .id(id)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: model.hud?.id) { _, id in if let id { held.drop(unless: id) } }
     }
 }

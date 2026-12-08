@@ -1,14 +1,18 @@
 import FatfishCore
 import SwiftUI
 
-/// The fatfish orb: a Metal sphere of sky and cloud (OrbShaders.metal) on clear Liquid Glass. It
-/// runs live, holds a single frame under Reduce Motion and in a plate, and blends its state over
-/// half a second when the phase changes.
+/// The fatfish orb: a Metal sphere of sky and cloud (OrbShaders.metal) on clear Liquid Glass, or
+/// on a solid disc with a quiet edge under Reduce Transparency. It runs live, holds a single frame
+/// under Reduce Motion and in a plate, and blends its state over half a second when the phase changes.
 struct DreamyOrb: View {
     /// A representative moment, for every frame that does not move.
     static let still = 7.0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.solidSurfaces) private var solidSurfaces
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     let phase: OrbPhase
     var diameter = Metric.orb
@@ -55,16 +59,7 @@ struct DreamyOrb: View {
 
     private func orb(time: Double, weights w: SIMD4<Float>) -> some View {
         let palette = OrbPalette.dreamyBlue
-        return Rectangle().fill(.white).colorEffect(
-            ShaderLibrary.skyCloud(
-                .float2(diameter, diameter), .float(time), .float4(w.x, w.y, w.z, w.w),
-                .color(palette.deep.color), .color(palette.core.color), .color(palette.glow.color), .color(palette.mist.color)))
-            .frame(width: diameter, height: diameter)
-            .overlay {
-                if phase == .paused { PauseBars(diameter: diameter) }
-            }
-            // Under the sphere the glass shows only where the shader leaves the edge clear.
-            .glassEffect(.clear.interactive(), in: .circle)
+        return sphere(time: time, weights: w, palette: palette)
             // Listening: the sky glows past the sphere, breathing. Skipped completely when idle/capturing.
             .background {
                 if w.y > 0.001 {
@@ -73,6 +68,26 @@ struct DreamyOrb: View {
                         .opacity(Double(w.y) * (0.3 + 0.25 * (0.5 + 0.5 * sin(time * 1.4))))
                 }
             }
+    }
+
+    @ViewBuilder private func sphere(time: Double, weights w: SIMD4<Float>, palette: OrbPalette) -> some View {
+        let shaded = Rectangle().fill(.white).colorEffect(
+            ShaderLibrary.skyCloud(
+                .float2(diameter, diameter), .float(time), .float4(w.x, w.y, w.z, w.w),
+                .color(palette.deep.color), .color(palette.core.color), .color(palette.glow.color), .color(palette.mist.color)))
+            .frame(width: diameter, height: diameter)
+            .overlay {
+                if phase == .paused { PauseBars(diameter: diameter) }
+            }
+        if reduceTransparency || solidSurfaces {
+            let ground = AppPalette.of(scheme, contrast: contrast)
+            shaded
+                .background(Circle().fill(ground.elevated.color))
+                .overlay { Circle().strokeBorder(ground.border.color, lineWidth: Metric.hairline(contrast: contrast)) }
+        } else {
+            // Under the sphere the glass shows only where the shader leaves the edge clear.
+            shaded.glassEffect(.clear.interactive(), in: .circle)
+        }
     }
 }
 
@@ -98,6 +113,7 @@ private struct PauseBars: View {
 /// so it cannot follow it: it is off while capture is paused or stopped, whatever the orb shows.
 struct DreamyEdgeHue: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isSnapshot) private var isSnapshot
     let isCaptureActive: Bool
@@ -108,8 +124,9 @@ struct DreamyEdgeHue: View {
             if isSnapshot {
                 field(DreamyOrb.still)
             } else {
-                // Nothing is drawn again while the edge is dark.
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || !isCaptureActive)) { context in
+                // Nothing is drawn again while the edge is dark. Under Reduce Transparency it holds
+                // still: a steady edge, not a shifting veil over the screen.
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || reduceTransparency || !isCaptureActive)) { context in
                     field(DreamyOrb.still + context.date.timeIntervalSince(start))
                 }
             }

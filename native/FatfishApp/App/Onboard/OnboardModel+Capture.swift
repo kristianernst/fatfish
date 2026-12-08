@@ -357,7 +357,7 @@ extension OnboardModel {
     private func purgeTaintedEvidence(since cutoffMs: Int64) {
         let taintedIDs = brief.evidence.filter { $0.tsMs >= cutoffMs }.map(\.id)
         guard !taintedIDs.isEmpty else { return }
-        withAnimation(Motion.unfold) {
+        withAnimation(Motion.adaptive(Motion.unfold)) {
             for id in taintedIDs { brief.remove(id) }
         }
         for id in taintedIDs { thumbnails[id] = nil }
@@ -409,7 +409,7 @@ extension OnboardModel {
         guard isKeyframe else { return }
         lastKeyframeApp = frame.app
         let evidence = EvidenceFrame(tsMs: frame.tsMs, app: frame.app, windowTitle: frame.windowTitle)
-        withAnimation(Motion.unfold) { brief.capture(evidence) }
+        withAnimation(Motion.adaptive(Motion.unfold)) { brief.capture(evidence) }
         thumbnails = thumbnails.filter { brief.frame($0.key) != nil }
         Task {
             let picture = await Self.thumbnail(of: captured.png)

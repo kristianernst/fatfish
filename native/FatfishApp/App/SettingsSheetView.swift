@@ -8,79 +8,208 @@ import SwiftUI
 struct SettingsSheetView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
+    @FocusState private var tabsFocused: Bool
+    @State private var showKeyboardFocusRing = false
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Settings").font(.sheetTitle).foregroundStyle(palette.ink.color)
-                Spacer()
-                Button("Done") { model.sheet = nil }
-                    .buttonStyle(PillButtonStyle())
+            HStack(spacing: 8) {
+                tabBar
+                Spacer(minLength: 8)
+                IconButton(title: "Close", symbol: "xmark", shortcut: "Esc") { model.sheet = nil }
                     .keyboardShortcut(.cancelAction)
             }
 
             if isSnapshot {
-                sections
+                activeTabContent
+                    .padding(.top, 16)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .clipped()
             } else {
-                ScrollView { sections }
-                    .scrollIndicators(.automatic)
+                ScrollView {
+                    activeTabContent.padding(.bottom, 4)
+                }
+                .scrollIndicators(.automatic)
+                .padding(.top, 16)
             }
+
             if let notice = model.notice {
                 Text(notice).font(.control).foregroundStyle(palette.ink2.color).padding(.top, 10)
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 20)
-        .frame(
-            minWidth: Metric.sheet.width,
-            maxWidth: Metric.sheet.width,
-            minHeight: Metric.sheet.height,
-            maxHeight: isSnapshot ? nil : Metric.sheet.height,
-            alignment: .top)
-        .background(palette.canvas.color)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
+        .frame(width: Metric.sheet.width, height: Metric.sheet.height, alignment: .top)
+        .background {
+            // The live sheet gets its Liquid Glass material from presentationBackground in
+            // TimelineWindowView; drawing it here too would double-stack the veil.
+            if isSnapshot { WindowBackdrop(surface: .sheet).ignoresSafeArea() }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Settings")
+        .onAppear {
+            tabsFocused = true
+            showKeyboardFocusRing = false
+        }
         .onDisappear(perform: model.cancelForget)
-        .pollPermissions()
+        .pollPermissions(active: model.settingsTab == .permissions)
     }
 
-    @ViewBuilder private var sections: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            section("Sources") { SourcesGroup() }
-            section("Permissions") { PermissionsGroup() }
-            section("Updates") { UpdatesGroup() }
-            section("Forget") { ForgetRow() }
+    private var visibleTabs: [AppModel.SettingsTab] {
+        model.isNotInitialized ? [.permissions, .updates] : AppModel.SettingsTab.allCases
+    }
+
+    /// Icon and name per section inside a strokeless tonal pill: the selected tab gets a concentric
+    /// selection capsule, never a nested stroke. ⌘1–⌘4 jump; ← → step while the bar has focus.
+    private var tabBar: some View {
+        @Bindable var model = model
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let tabs = visibleTabs
+        return HStack(spacing: 2) {
+            ForEach(Array(tabs.enumerated()), id: \.element) { index, tab in
+                SettingsTabButton(tab: tab, index: index, meaning: dotMeaning(tab))
+            }
+        }
+        .padding(3)
+        .background(palette.surface.color, in: .capsule)
+        .focusable()
+        .focused($tabsFocused)
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) {
+            showKeyboardFocusRing = true
+            stepTab(-1)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            showKeyboardFocusRing = true
+            stepTab(1)
+            return .handled
+        }
+        .overlay {
+            // Keyboard focus ring appears when navigating the bar with arrow keys, never on mouse open.
+            if tabsFocused && showKeyboardFocusRing {
+                Capsule()
+                    .strokeBorder(palette.ink2.color, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityRepresentation {
+            Picker("Settings section", selection: $model.settingsTab) {
+                ForEach(tabs) { tab in
+                    let meaning = dotMeaning(tab)
+                    Text(meaning.isEmpty ? tab.rawValue : "\(tab.rawValue), \(meaning.lowercased())").tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
         }
     }
 
-    /// A titled group of rows, inset on the surface with a hairline edge.
-    private func section(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
-        let palette = AppPalette.of(scheme)
-        return VStack(alignment: .leading, spacing: 7) {
-            Text(title)
-                .font(.dayHeader)
-                .foregroundStyle(palette.ink3.color)
-                .padding(.leading, 14)
-                .accessibilityAddTraits(.isHeader)
-            GroupedCard(rows: rows)
+    /// What a tab's dot says, in words.
+    private func dotMeaning(_ tab: AppModel.SettingsTab) -> String {
+        if tab == .updates, model.updateState.availableUpdate != nil { return "Update available" }
+        if tab == .permissions, model.needsPermissionAttention { return "Needs your attention" }
+        return ""
+    }
+
+    private func stepTab(_ delta: Int) {
+        let tabs = visibleTabs
+        guard let index = tabs.firstIndex(of: model.settingsTab) else {
+            if let first = tabs.first { model.settingsTab = first }
+            return
         }
-        .padding(.top, 16)
+        model.settingsTab = tabs[min(max(index + delta, 0), tabs.count - 1)]
+    }
+
+    @ViewBuilder private var activeTabContent: some View {
+        switch model.settingsTab {
+        case .sources:
+            GroupedCard { SourcesGroup() }
+        case .permissions:
+            GroupedCard { PermissionsGroup() }
+        case .updates:
+            GroupedCard { UpdatesGroup() }
+        case .data:
+            GroupedCard { ForgetRow() }
+        }
     }
 }
 
-/// A grouped list card inset on the surface with a hairline border.
+/// One section in the tab bar. Hover is instant: the bar is touched often.
+private struct SettingsTabButton: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
+    let tab: AppModel.SettingsTab
+    let index: Int
+    /// The dot's meaning, or empty when there is no dot.
+    let meaning: String
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let selected = model.settingsTab == tab
+        let fill: Color = selected ? palette.selection.color : hovered ? palette.hoverFill : .clear
+        let shortcut = "\(tab.rawValue) (⌘\(index + 1))"
+        Button {
+            model.settingsTab = tab
+        } label: {
+            Label {
+                Text(tab.rawValue)
+            } icon: {
+                Image(systemName: tab.symbol)
+                    .overlay(alignment: .topTrailing) {
+                        if let dot = dotColor(palette) { StatusDot(color: dot).offset(x: 3, y: -2) }
+                    }
+            }
+            .labelStyle(.titleAndIcon)
+            .font(.compactControl)
+            .foregroundStyle(selected ? palette.ink.color : palette.ink2.color)
+            .padding(.horizontal, 11)
+            .frame(height: Metric.compactControlHeight + 2)
+            .background(fill, in: .capsule)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+        .help(meaning.isEmpty ? shortcut : "\(shortcut) · \(meaning)")
+        .accessibilityValue(meaning)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func dotColor(_ palette: AppPalette) -> RGB? {
+        if tab == .updates, model.updateState.availableUpdate != nil { return palette.live }
+        if tab == .permissions, model.needsPermissionAttention { return palette.attention }
+        return nil
+    }
+}
+
+private extension AppModel.SettingsTab {
+    var symbol: String {
+        switch self {
+        case .sources: "square.stack.3d.up"
+        case .permissions: "lock.shield"
+        case .updates: "arrow.down.circle"
+        case .data: "externaldrive"
+        }
+    }
+}
+
+/// A group of rows: one tonal step up from the ground, and no edge.
 struct GroupedCard<Rows: View>: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @ViewBuilder let rows: Rows
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
-        let group = RoundedRectangle(cornerRadius: Metric.groupRadius, style: .continuous)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         VStack(alignment: .leading, spacing: 0) { rows }
-            .padding(.horizontal, 14)
-            .background(palette.surface.color, in: group)
-            .overlay { group.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
+            .padding(.horizontal, Metric.groupInset)
+            .background(palette.surface.color, in: .rect(cornerRadius: Metric.groupRadius, style: .continuous))
     }
 }
 
@@ -100,26 +229,22 @@ struct SourcesGroup: View {
     }
 }
 
-/// All three macOS permission rows plus the drag-and-drop / reset hint when needed.
+/// The three macOS permissions fatfish can use.
 struct PermissionsGroup: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         PermissionRow(
-            name: "Accessibility", detail: "Reads the front window's text when you capture it",
+            name: "Accessibility", detail: "Window text",
             allowed: model.permissions.accessibility, permission: .accessibility)
         RowDivider()
         PermissionRow(
-            name: "Screen Recording", detail: "Window pictures and /onboard screen sharing",
+            name: "Screen Recording", detail: "Window pictures, /onboard",
             allowed: model.permissions.screenRecording, permission: .screenRecording)
         RowDivider()
         PermissionRow(
-            name: "Microphone", detail: "Turns what you say in /onboard into words, on this Mac",
+            name: "Microphone", detail: "Dictation in /onboard",
             allowed: model.permissions.microphone, permission: .microphone)
-        if !model.permissions.allCaptureAllowed {
-            RowDivider()
-            PermissionDropHintRow()
-        }
     }
 }
 
@@ -147,51 +272,63 @@ extension View {
     }
 }
 
+
 /// The hairline between two rows of a group, from where the words start.
 struct RowDivider: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     var indent: CGFloat = 0
 
     var body: some View {
-        AppPalette.of(scheme).line.color.frame(height: Metric.hairline).padding(.leading, indent)
+        AppPalette.of(scheme, contrast: contrast).line.color
+            .frame(height: Metric.hairline(contrast: contrast))
+            .padding(.leading, indent)
     }
 }
 
 /// How far a setting that belongs to the one above it is set in.
 let subIndent: CGFloat = 18
 
-/// A row of settings: what it is, a line about it, and its control at the trailing edge.
+/// A row of settings: its name, a short line only when the person must see it, and its control at
+/// the trailing edge, which never truncates. Anything more is the row's tooltip.
 struct SettingRow<Control: View>: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let name: String
-    let detail: String
+    var detail: String? = nil
+    var help: String? = nil
     var indent: CGFloat = 0
-    @ViewBuilder let control: Control
+    @ViewBuilder let control: () -> Control
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
-        HStack(spacing: 12) {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let row = HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.controlStrong).foregroundStyle(palette.ink.color)
-                Text(detail).font(.quiet).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
+                Text(name).font(.controlStrong).foregroundStyle(palette.ink.color).lineLimit(1)
+                if let detail {
+                    Text(detail).font(.quiet).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 12)
-            control
+            HStack(spacing: 8) { control() }.fixedSize()
         }
         .padding(.leading, indent)
-        .padding(.vertical, 7)
-        .frame(minHeight: 44)
+        .padding(.vertical, detail == nil ? 4 : 7)
+        .frame(minHeight: detail == nil ? Metric.settingRowHeight : 44)
+        .contentShape(.rect)
+        if let help { row.help(help) } else { row }
     }
 }
 
 struct SourceRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let source: SourceStatus
 
     var body: some View {
-        SettingRow(name: source.feeder.label, detail: source.feeder.summary) {
-            Text(state).font(.quiet).foregroundStyle(AppPalette.of(scheme).ink3.color)
+        SettingRow(name: source.feeder.label, help: source.feeder.summary) {
+            Text(state).font(.quiet).foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color).monospacedDigit()
             Toggle(source.feeder.label, isOn: Binding(get: { source.isOn }, set: { on in Task { await model.setSource(source.feeder, on: on) } }))
                 .toggleStyle(SwitchToggleStyle())
         }
@@ -214,7 +351,7 @@ struct WindowPicturesRow: View {
     let source: SourceStatus
 
     var body: some View {
-        SettingRow(name: "Window pictures", detail: "Keep a picture beside a window's text", indent: subIndent) {
+        SettingRow(name: "Pictures", help: "Keep a picture beside a window's text", indent: subIndent) {
             Toggle("Window pictures", isOn: Binding(get: { source.imagesEnabled }, set: { on in Task { await model.setWindowImages(on) } }))
                 .toggleStyle(SwitchToggleStyle())
         }
@@ -226,70 +363,64 @@ struct WindowPicturesRow: View {
 struct PermissionRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let name: String
     let detail: String
     let allowed: Bool
     let permission: PermissionProbe.Permission
 
     var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
         SettingRow(name: name, detail: detail) {
             if allowed {
                 HStack(spacing: 6) {
-                    StatusDot(color: AppPalette.of(scheme).live)
-                    Text("Allowed").font(.control).foregroundStyle(AppPalette.of(scheme).ink2.color)
+                    StatusDot(color: palette.live)
+                    Text("Allowed").font(.quiet).foregroundStyle(palette.ink3.color)
                 }
             } else if permission == .microphone, model.permissions.microphoneAccess == .notDetermined {
                 Button("Allow") { Task { await model.requestMicrophoneAccess() } }
                     .buttonStyle(PillButtonStyle())
             } else {
-                HStack(spacing: 8) {
-                    if permission.acceptsAppDrop {
-                        DraggableAppChip(permission: permission)
+                HStack(spacing: 4) {
+                    if permission.acceptsAppDrop { DraggableAppChip(permission: permission) }
+                    IconButton(title: "Open System Settings", symbol: "arrow.up.forward.app") {
+                        model.openSettings(for: permission)
                     }
-                    Button("Open Settings") { model.openSettings(for: permission) }.buttonStyle(PillButtonStyle())
+                    if permission.acceptsAppDrop { PermissionFixMenu(permission: permission) }
                 }
             }
         }
     }
 }
 
-/// Draggable `fatfish.app` pill placed inside each macOS Privacy row that accepts `.app` drops
-/// (Accessibility, Screen Recording). Dragging drops the real `.app` file URL into System Settings.
+/// The real `fatfish.app`, to drag into a macOS Privacy list that accepts `.app` drops
+/// (Accessibility, Screen Recording). Dropping it hands System Settings the app's file URL.
 struct DraggableAppChip: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     @State private var hovered = false
     let permission: PermissionProbe.Permission
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let appURL = model.draggableAppURL
         let icon = PermissionProbe.appIconImage(for: appURL)
-        let pill = RoundedRectangle(cornerRadius: Metric.pillRadius, style: .continuous)
 
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Image(nsImage: icon)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 18, height: 18)
                 .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-            Text("Drag app")
-                .font(.compactControl)
-                .foregroundStyle(palette.ink2.color)
             Image(systemName: "line.3.horizontal")
                 .font(.badge)
                 .foregroundStyle(palette.ink3.color)
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 10)
-        .frame(height: Metric.controlHeight)
-        .background(hovered ? palette.selection.color : palette.canvas.color, in: pill)
-        .overlay {
-            pill.strokeBorder(
-                palette.border.color.opacity(hovered ? 0.95 : 0.65),
-                lineWidth: Metric.hairline)
-        }
+        .padding(.horizontal, 6)
+        .frame(height: Metric.iconButton)
+        .background(hovered ? palette.hoverFill : palette.quietFill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .overlay {
             if !isSnapshot, let appURL {
                 DraggableAppBundleSurface(appURL: appURL, icon: icon) {
@@ -298,70 +429,64 @@ struct DraggableAppChip: View {
             }
         }
         .onHover { hovered = $0 }
-        .help("Drag fatfish.app and drop it into macOS System Settings")
+        .help("Drag fatfish into the list in System Settings")
         .accessibilityLabel("Drag fatfish.app into System Settings")
     }
 }
 
-/// Quiet one-line setup tip at the bottom of Permissions whenever a drop-capable permission is off.
-struct PermissionDropHintRow: View {
+/// When a permission won't take: find the app, reset its grant, or relaunch so macOS sees it.
+struct PermissionFixMenu: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isSnapshot) private var isSnapshot
+    let permission: PermissionProbe.Permission
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("Open Settings, then drag the fatfish icon into the list.")
-                    .font(.quiet)
-                    .foregroundStyle(palette.ink3.color)
-                Spacer(minLength: 8)
+        // ImageRenderer cannot draw an AppKit menu, so a plate shows its glyph.
+        if isSnapshot {
+            Image(systemName: "ellipsis")
+                .font(.control)
+                .foregroundStyle(AppPalette.of(scheme, contrast: contrast).icon.color)
+                .frame(width: Metric.iconButton, height: Metric.iconButton)
+                .accessibilityHidden(true)
+        } else {
+            Menu {
                 Button("Show in Finder") { model.revealAppInFinder() }
-                    .buttonStyle(.plain)
-                    .font(.quiet)
-                    .foregroundStyle(palette.ink2.color)
-            }
-            if !model.permissions.accessibility {
-                HStack(spacing: 8) {
-                    Text("Updated fatfish and Accessibility won't turn on?")
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink3.color)
-                    Spacer(minLength: 8)
+                switch permission {
+                case .accessibility:
                     Button("Reset Accessibility") { Task { await model.resetAccessibilityPermission() } }
-                        .buttonStyle(.plain)
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink2.color)
-                }
-            }
-            if !model.permissions.screenRecording {
-                HStack(spacing: 8) {
-                    Text("Turned on Screen Recording in System Settings?")
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink3.color)
-                    Spacer(minLength: 8)
+                case .screenRecording:
                     Button("Quit & Reopen") { model.relaunchApp() }
-                        .buttonStyle(.plain)
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink2.color)
-                    Text("·")
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink3.color)
                     Button("Reset Screen Recording") { Task { await model.resetScreenRecordingPermission() } }
-                        .buttonStyle(.plain)
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink2.color)
+                case .microphone:
+                    EmptyView()
                 }
+            } label: {
+                Image(systemName: "ellipsis")
             }
+            .menuStyle(.button)
+            .buttonStyle(IconButtonStyle())
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Troubleshoot")
+            .accessibilityLabel("Troubleshoot \(permissionName)")
         }
-        .padding(.vertical, 8)
+    }
+
+    private var permissionName: String {
+        switch permission {
+        case .accessibility: "Accessibility"
+        case .screenRecording: "Screen Recording"
+        case .microphone: "Microphone"
+        }
     }
 }
 
-/// Opt-in release update checks against GitHub Releases (default OFF for zero-network fresh installs)
-/// plus manual check and 1-click SHA-256 verified Update & Relaunch.
+/// Opt-in release checks against GitHub Releases (off by default, so a fresh install makes no
+/// network call), a manual check, and a one-click verified update.
 struct UpdatesGroup: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         @Bindable var model = model
@@ -369,11 +494,8 @@ struct UpdatesGroup: View {
             updateControl
         }
         RowDivider()
-        SettingRow(
-            name: "Check automatically",
-            detail: "Check GitHub Releases on startup and once a day (off by default)"
-        ) {
-            Toggle("Check automatically", isOn: $model.automaticUpdateChecksEnabled)
+        SettingRow(name: "Check daily", help: "Checks GitHub Releases at launch and once a day") {
+            Toggle("Check daily", isOn: $model.automaticUpdateChecksEnabled)
                 .toggleStyle(SwitchToggleStyle())
         }
     }
@@ -381,22 +503,22 @@ struct UpdatesGroup: View {
     private var title: String {
         switch model.updateState {
         case .available(let update), .installing(let update, _):
-            "fatfish \(update.version) available"
+            "\(update.version) available"
         default:
-            "Version \(model.appVersionString)"
+            "fatfish \(model.appVersionString)"
         }
     }
 
-    private var detail: String {
+    private var detail: String? {
         switch model.updateState {
         case .idle:
-            "Checks GitHub Releases only when you ask or turn automatic checks on"
+            nil
         case .checking:
-            "Checking GitHub Releases…"
+            "Checking…"
         case .upToDate(let checkedAt):
-            model.isSynthetic ? "Up to date" : "Up to date · checked \(model.clock.ago(checkedAt))"
-        case .available(let update):
-            "Version \(update.version) is ready. Downloads from GitHub Releases and verifies SHA-256."
+            model.isSynthetic ? "Up to date" : "Up to date · \(model.clock.ago(checkedAt))"
+        case .available:
+            "Verified download from GitHub"
         case .installing(_, let stage):
             stage.label
         case .failed(let message):
@@ -405,28 +527,18 @@ struct UpdatesGroup: View {
     }
 
     @ViewBuilder private var updateControl: some View {
-        let palette = AppPalette.of(scheme)
         switch model.updateState {
         case .idle, .upToDate, .failed:
-            Button("Check now") { Task { await model.checkForUpdates(manual: true) } }
-                .buttonStyle(PillButtonStyle())
-        case .checking:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("Checking").font(.quiet).foregroundStyle(palette.ink3.color)
+            IconButton(title: "Check for updates", symbol: "arrow.clockwise") {
+                Task { await model.checkForUpdates(manual: true) }
             }
+        case .checking, .installing:
+            ProgressView().controlSize(.small)
         case .available(let update):
-            HStack(spacing: 8) {
-                Button("Release notes") { model.openReleaseNotes(for: update) }
-                    .buttonStyle(PillButtonStyle())
-                Button("Update & Relaunch") { model.installAvailableUpdate() }
-                    .buttonStyle(PillButtonStyle(kind: .primary))
-            }
-        case .installing(_, let stage):
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text(stage.label).font(.quiet).foregroundStyle(palette.ink3.color)
-            }
+            IconButton(title: "Release notes", symbol: "doc.text") { model.openReleaseNotes(for: update) }
+            Button("Update") { model.installAvailableUpdate() }
+                .buttonStyle(PillButtonStyle(kind: .primary))
+                .help("Install and relaunch")
         }
     }
 }
@@ -438,11 +550,11 @@ private struct ForgetRow: View {
     var body: some View {
         switch model.forget {
         case .idle:
-            SettingRow(name: "Forget everything", detail: "Delete all that fatfish has stored on this Mac. See what would go first.") {
+            SettingRow(name: "Forget everything", detail: "Everything on this Mac. Preview first.") {
                 Button("Preview") { Task { await model.previewForget() } }.buttonStyle(PillButtonStyle())
             }
         case .previewed(let preview):
-            SettingRow(name: Self.scopeSummary(preview) + " would be deleted", detail: detail(preview, ending: "Nothing is deleted yet.")) {
+            SettingRow(name: Self.scopeSummary(preview) + " would be deleted", detail: span(preview)?.trimmingCharacters(in: .whitespaces)) {
                 Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
                 Button("Forget…") { model.confirmForget() }
                     .id("forget-preview")
@@ -450,15 +562,16 @@ private struct ForgetRow: View {
                     .disabled(!preview.hasAnythingToForget)
             }
         case .confirming(let preview):
-            SettingRow(name: "Forget " + Self.scopeSummary(preview) + " for good?", detail: detail(preview, ending: "This can't be undone.")) {
+            SettingRow(name: "Forget " + Self.scopeSummary(preview) + " for good?", detail: (span(preview) ?? "") + "Can't be undone.") {
                 Button("Cancel", action: model.cancelForget).buttonStyle(PillButtonStyle())
                 Button("Forget for good") { Task { await model.forgetEverything() } }
                     .id("forget-confirm")
                     .buttonStyle(PillButtonStyle(kind: .danger))
                     .disabled(!model.forgetConfirmArmed)
+                    .help(model.forgetConfirmArmed ? "Deletes everything fatfish stored" : "Available in a moment")
             }
         case .done(let items):
-            SettingRow(name: Self.count(items) + " forgotten", detail: "Backups made before this still hold them, encrypted.") {
+            SettingRow(name: Self.count(items) + " forgotten", detail: "Earlier backups still hold them, encrypted.") {
                 Button("Done", action: model.cancelForget).buttonStyle(PillButtonStyle())
             }
         }
@@ -476,12 +589,9 @@ private struct ForgetRow: View {
         }
     }
 
-    private func detail(_ preview: ForgetPreview, ending: String) -> String {
-        span(preview) + ending
-    }
-
-    private func span(_ preview: ForgetPreview) -> String {
-        guard let first = preview.firstAt, let last = preview.lastAt else { return "" }
+    /// The days the preview spans, as a sentence ending in a space, or nil when it spans none.
+    private func span(_ preview: ForgetPreview) -> String? {
+        guard let first = preview.firstAt, let last = preview.lastAt else { return nil }
         let start = model.clock.day(first).lowercasedDay
         let end = model.clock.day(last).lowercasedDay
         return start == end ? "From \(start). " : "From \(start) to \(end). "

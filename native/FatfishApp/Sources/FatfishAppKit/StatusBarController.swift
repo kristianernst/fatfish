@@ -8,12 +8,14 @@ public final class StatusBarController: NSObject {
     private let item: NSStatusItem?
     private let fish: NSImage
     private let open: () -> Void
+    private let openSettings: () -> Void
     private let capture: () -> Void
     private let onboard: () -> Void
     private let checkForUpdates: () -> Void
     private let quit: () -> Void
     private let note = NSMenuItem()
     let menu: NSMenu
+    let settingsItem: NSMenuItem
     let updateItem: NSMenuItem
 
     public var state = FishState.idle {
@@ -34,6 +36,7 @@ public final class StatusBarController: NSObject {
     public convenience init(
         fish: NSImage,
         open: @escaping @MainActor () -> Void,
+        openSettings: @escaping @MainActor () -> Void = {},
         capture: @escaping @MainActor () -> Void,
         onboard: @escaping @MainActor () -> Void,
         checkForUpdates: @escaping @MainActor () -> Void = {},
@@ -43,6 +46,7 @@ public final class StatusBarController: NSObject {
             fish: fish,
             statusItem: NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength),
             open: open,
+            openSettings: openSettings,
             capture: capture,
             onboard: onboard,
             checkForUpdates: checkForUpdates,
@@ -53,6 +57,7 @@ public final class StatusBarController: NSObject {
         fish: NSImage,
         statusItem: NSStatusItem?,
         open: @escaping @MainActor () -> Void,
+        openSettings: @escaping @MainActor () -> Void = {},
         capture: @escaping @MainActor () -> Void,
         onboard: @escaping @MainActor () -> Void,
         checkForUpdates: @escaping @MainActor () -> Void = {},
@@ -61,11 +66,13 @@ public final class StatusBarController: NSObject {
         self.item = statusItem
         self.fish = fish
         self.open = open
+        self.openSettings = openSettings
         self.capture = capture
         self.onboard = onboard
         self.checkForUpdates = checkForUpdates
         self.quit = quit
         self.menu = NSMenu()
+        self.settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsAction), keyEquivalent: ",")
         self.updateItem = NSMenuItem(title: "Check for updates…", action: #selector(checkUpdates), keyEquivalent: "")
         super.init()
         note.isEnabled = false
@@ -78,6 +85,8 @@ public final class StatusBarController: NSObject {
         explain.keyEquivalentModifierMask = [.control, .option, .command]
         explain.target = self
         menu.addItem(.separator())
+        settingsItem.target = self
+        menu.addItem(settingsItem)
         updateItem.target = self
         menu.addItem(updateItem)
         menu.addItem(.separator())
@@ -92,7 +101,7 @@ public final class StatusBarController: NSObject {
         let (dot, label): ((dark: RGB, light: RGB)?, String) = switch state {
         case .idle: (nil, "fatfish: capture is off")
         case .live: ((AppPalette.dark.live, AppPalette.light.live), "fatfish: capturing")
-        case .attention(let sentence): ((AppPalette.attention, AppPalette.attention), "fatfish: \(sentence)")
+        case .attention(let sentence): ((AppPalette.attention(dark: true), AppPalette.attention(dark: false)), "fatfish: \(sentence)")
         }
         item?.button?.image = Self.image(fish: fish, dot: dot)
         item?.button?.setAccessibilityLabel(label)
@@ -137,6 +146,7 @@ public final class StatusBarController: NSObject {
     }
 
     @objc private func openApp() { open() }
+    @objc private func openSettingsAction() { openSettings() }
     @objc private func captureWindow() { capture() }
     @objc private func explainTask() { onboard() }
     @objc private func checkUpdates() { checkForUpdates() }

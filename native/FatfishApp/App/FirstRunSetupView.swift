@@ -7,22 +7,24 @@ import SwiftUI
 /// 1. Create the encrypted journal (on explicit user click — never silently at launch).
 /// 2. Grant optional macOS permissions by dragging the `fatfish.app` icon straight into System Settings.
 /// 3. Choose which sources to enable (every switch starts off).
+///
+/// One column floating on the window's ground: no card, no edge.
 struct FirstRunSetupView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
+    @AccessibilityFocusState private var titleFocused: Bool
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
         let step = model.activeSetupStep
-        let card = RoundedRectangle(cornerRadius: Metric.cardRadius, style: .continuous)
 
         ZStack {
-            palette.canvas.color.ignoresSafeArea()
+            WindowBackdrop(surface: .canvas).ignoresSafeArea()
             VStack(alignment: .leading, spacing: 0) {
+                StepBars(count: 3, current: step.index)
                 header(step: step)
-                stepIndicator(active: step)
-                    .padding(.top, 16)
+                    .padding(.top, 14)
                 Group {
                     switch step {
                     case .journal: journalStep
@@ -30,101 +32,72 @@ struct FirstRunSetupView: View {
                     case .sources: sourcesStep
                     }
                 }
-                .padding(.top, 18)
+                .padding(.top, 20)
+                Spacer(minLength: 16)
                 footer(step: step)
-                    .padding(.top, 20)
             }
-            .padding(28)
-            .frame(width: 600)
-            .background(palette.elevated.color, in: card)
-            .overlay { card.strokeBorder(palette.border.color.opacity(0.75), lineWidth: Metric.hairline) }
-            .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.08), radius: 22, y: 8)
-            .padding(32)
+            .frame(maxWidth: Metric.setupWidth, maxHeight: 468, alignment: .top)
+            .padding(.horizontal, 32)
+            .padding(.vertical, 24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .pollPermissions(active: step == .permissions)
-    }
-
-    private func header(step: SetupStep) -> some View {
-        let palette = AppPalette.of(scheme)
-        let icon = PermissionProbe.appIconImage(for: model.draggableAppURL)
-        return HStack(spacing: 14) {
-            Image(nsImage: icon)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title(for: step))
-                    .font(.readingTitle)
-                    .foregroundStyle(palette.ink.color)
-                Text(subtitle(for: step))
-                    .font(.control)
-                    .foregroundStyle(palette.ink2.color)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        .onChange(of: model.activeSetupStep) { _, step in
+            titleFocused = true
+            AccessibilityNotification.Announcement("\(title(for: step)). Step \(step.index + 1) of 3").post()
+        }
+        .onChange(of: model.setupError) { _, error in
+            if let error { AccessibilityNotification.Announcement(error).post() }
         }
     }
 
-    private func stepIndicator(active: SetupStep) -> some View {
-        let palette = AppPalette.of(scheme)
-        let labels: [(SetupStep, String)] = [
-            (.journal, "1. Journal"),
-            (.permissions, "2. Permissions"),
-            (.sources, "3. Sources"),
-        ]
-        return HStack(spacing: 8) {
-            ForEach(labels, id: \.0) { step, label in
-                let isCurrent = step == active
-                let isDone = step.index < active.index
-                HStack(spacing: 5) {
-                    if isDone {
-                        StatusDot(color: palette.live)
-                    }
-                    Text(label)
-                        .font(.compactControl)
-                        .foregroundStyle(isCurrent ? palette.ink.color : palette.ink3.color)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: Metric.compactControlHeight)
-                .background(
-                    isCurrent ? palette.selection.color : palette.surface.color,
-                    in: .rect(cornerRadius: Metric.pillRadius))
-                .overlay {
-                    RoundedRectangle(cornerRadius: Metric.pillRadius)
-                        .strokeBorder(
-                            palette.border.color.opacity(isCurrent ? 0.85 : 0.45),
-                            lineWidth: Metric.hairline)
-                }
+    private func header(step: SetupStep) -> some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let icon = PermissionProbe.appIconImage(for: model.draggableAppURL)
+        return HStack(spacing: 12) {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 36, height: 36)
+                .clipShape(RoundedRectangle(cornerRadius: Metric.iconRadius(36), style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title(for: step))
+                    .font(.sheetTitle)
+                    .foregroundStyle(palette.ink.color)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($titleFocused)
+                Text(subtitle(for: step))
+                    .font(.control)
+                    .foregroundStyle(palette.ink3.color)
+                    .lineLimit(1)
             }
-            Spacer(minLength: 0)
         }
     }
 
     private var journalStep: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         return VStack(alignment: .leading, spacing: 10) {
             GroupedCard {
                 SettingRow(
-                    name: "Encrypted key",
-                    detail: "~/.config/fatfish/agents.key — owner-only (0600), excluded from Time Machine"
+                    name: "Key", detail: "~/.config/fatfish/agents.key",
+                    help: "Owner-only (0600), excluded from Time Machine"
                 ) { EmptyView() }
                 RowDivider()
                 SettingRow(
-                    name: "Encrypted journal",
-                    detail: "~/.local/share/fatfish/agents/ — SQLCipher, stays only on this Mac"
-                ) { EmptyView() }
-                RowDivider()
-                SettingRow(
-                    name: "Capture starts off",
-                    detail: "Nothing is recorded until you explicitly turn a source on"
+                    name: "Journal", detail: "~/.local/share/fatfish/agents/",
+                    help: "SQLCipher. Stays on this Mac."
                 ) { EmptyView() }
             }
             if let error = model.setupError {
-                Text(error)
-                    .font(.control)
-                    .foregroundStyle(palette.ink2.color)
-                    .padding(.top, 4)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle").accessibilityHidden(true)
+                    Text(error).fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.control)
+                .foregroundStyle(palette.ink.color)
+                .padding(.top, 4)
+                .accessibilityElement(children: .combine)
             }
         }
     }
@@ -142,9 +115,11 @@ struct FirstRunSetupView: View {
         return Group {
             if isSnapshot {
                 content
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .clipped()
             } else {
                 ScrollView { content }
-                    .frame(maxHeight: 350)
+                    .frame(minHeight: 120, maxHeight: .infinity)
                     .scrollIndicators(.automatic)
             }
         }
@@ -155,25 +130,24 @@ struct FirstRunSetupView: View {
             switch step {
             case .journal:
                 Spacer(minLength: 0)
-                Button(model.isInitializing ? "Setting up…" : "Set up fatfish") {
+                Button(model.isInitializing ? "Creating…" : "Create journal") {
                     Task { await model.initializeJournal() }
                 }
                 .buttonStyle(PillButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
                 .disabled(model.isInitializing)
             case .permissions:
                 Spacer(minLength: 0)
-                if !model.permissions.allCaptureAllowed {
-                    Button("Skip for now") { model.setupStep = .sources }
-                        .buttonStyle(PillButtonStyle())
-                }
                 Button("Continue") { model.setupStep = .sources }
                     .buttonStyle(PillButtonStyle(kind: .primary))
+                    .keyboardShortcut(.defaultAction)
             case .sources:
-                Button("Back") { model.setupStep = .permissions }
-                    .buttonStyle(PillButtonStyle())
+                IconButton(title: "Back", symbol: "chevron.left", shortcut: "Esc") { model.setupStep = .permissions }
+                    .keyboardShortcut(.cancelAction)
                 Spacer(minLength: 0)
-                Button("Start using fatfish") { model.finishSetup() }
+                Button("Start") { model.finishSetup() }
                     .buttonStyle(PillButtonStyle(kind: .primary))
+                    .keyboardShortcut(.defaultAction)
             }
         }
     }
@@ -181,16 +155,16 @@ struct FirstRunSetupView: View {
     private func title(for step: SetupStep) -> String {
         switch step {
         case .journal: "Welcome to fatfish"
-        case .permissions: "Grant macOS permissions"
-        case .sources: "Choose what to capture"
+        case .permissions: "Permissions"
+        case .sources: "Sources"
         }
     }
 
     private func subtitle(for step: SetupStep) -> String {
         switch step {
-        case .journal: "Create your local encrypted journal on this Mac."
-        case .permissions: "Optional—needed for window capture and /onboard. Grant what you want now, or change anytime in Settings."
-        case .sources: "Every source starts off. Turn on only what you want fatfish to keep."
+        case .journal: "An encrypted journal, only on this Mac."
+        case .permissions: "Optional. Change anytime in Settings."
+        case .sources: "Turn on what fatfish may keep."
         }
     }
 }

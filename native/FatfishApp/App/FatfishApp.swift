@@ -23,10 +23,7 @@ struct FatfishApp: App {
                 }
                 CommandGroup(replacing: .appSettings) {
                     Button("Settings…") {
-                        delegate.showTimeline()
-                        if !delegate.model.isNotInitialized {
-                            delegate.model.sheet = .settings
-                        }
+                        delegate.openSettings()
                     }.keyboardShortcut(",")
                 }
                 CommandGroup(replacing: .appTermination) {
@@ -63,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBar: StatusBarController?
     private var timelineWindow: TimelineWindowController?
     private var hud: FloatingHUDPanel?
+    private let hudHold = HUDHold()
     private var edgeGlow: OnboardEdgeGlowPanel?
     private var orb: OnboardHUDPanel?
     private var screenObserver: (any NSObjectProtocol)?
@@ -74,6 +72,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let directory = LaunchOptions.current.snapshotDirectory {
             NSApp.setActivationPolicy(.prohibited)
             Task { exit(await Snapshot.write(to: directory)) }
+            return
+        }
+        if let directory = LaunchOptions.current.qaDirectory {
+            NSApp.setActivationPolicy(.prohibited)
+            Task { exit(await QACapture.run(to: directory)) }
             return
         }
         if LaunchOptions.current.background {
@@ -99,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBar = StatusBarController(
             fish: fish,
             open: { [weak self] in self?.showTimeline() },
+            openSettings: { [weak self] in self?.openSettings() },
             capture: { [model] in Task { await model.capture() } },
             onboard: { [weak self] in self?.explainTask() },
             checkForUpdates: { [weak self] in self?.openUpdates() },
@@ -159,11 +163,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    func openSettings(_ tab: AppModel.SettingsTab = .sources) {
+        showTimeline()
+        model.openSettings(tab)
+    }
+
     func openUpdates() {
         showTimeline()
-        if !model.isNotInitialized {
-            model.sheet = .settings
-        }
+        model.openSettings(.updates)
         if model.updateState.availableUpdate == nil {
             Task { await model.checkForUpdates(manual: true) }
         }
@@ -306,10 +313,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             followOnboard()
             statusBar?.state = model.fishState
             statusBar?.availableUpdate = model.updateState.availableUpdate
-            if model.hud != nil {
+            if model.hud != nil || hudHold.preview != nil {
                 if hud == nil {
                     let panel = FloatingHUDPanel()
-                    panel.show(AppshotHUDHost().environment(model), size: Metric.hudPanel)
+                    panel.show(AppshotHUDHost().environment(model).environment(hudHold), size: Metric.hudPanel)
                     hud = panel
                 }
             } else if let existing = hud {
@@ -332,12 +339,20 @@ private final class TimelineWindowController: NSWindowController, NSWindowDelega
     init(model: AppModel, onClose: @escaping () -> Void) {
         self.onClose = onClose
         let hosting = NSHostingController(rootView: TimelineWindowView().environment(model))
+        // Keep NSWindow's explicit default content size (1080x720) rather than letting SwiftUI's
+        // minSize shrink the initial window down to ~800pt.
+        hosting.sizingOptions = []
         let window = NSWindow(contentViewController: hosting)
         window.title = "fatfish"
+        window.titleVisibility = .hidden
         window.setContentSize(Metric.window)
-        window.minSize = NSSize(width: 820, height: 520)
+        window.minSize = Metric.minWindow
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.toolbarStyle = .unified
+        // Clear, so the behind-window vibrancy WindowBackdrop paints shows the desktop through.
+        // WindowBackdrop paints the solid canvas itself under Reduce Transparency or Increase Contrast.
+        window.isOpaque = false
+        window.backgroundColor = .clear
         // Swift ARC owns the window via TimelineWindowController; false prevents unbalanced autorelease.
         window.isReleasedWhenClosed = false
         window.center()

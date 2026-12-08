@@ -11,6 +11,8 @@ struct LaunchOptions {
     let synthetic: Bool
     /// `--snapshot-dir <dir>`: write the plates there and quit. A plate is always synthetic.
     let snapshotDirectory: URL?
+    /// `--qa-dir <dir>`: render real AppKit windows and sheets + assert layout invariants, then quit. Always synthetic.
+    let qaDirectory: URL?
     /// `--background`: launch in the menu bar without presenting the timeline window immediately.
     let background: Bool
 
@@ -19,7 +21,9 @@ struct LaunchOptions {
     init(arguments: [String], environment: [String: String]) {
         let flag = arguments.firstIndex(of: "--snapshot-dir")
         snapshotDirectory = flag.flatMap { $0 + 1 < arguments.count ? URL(fileURLWithPath: arguments[$0 + 1]) : nil }
-        synthetic = snapshotDirectory != nil || arguments.contains("--synthetic") || environment["FATFISH_SYNTHETIC"] == "1"
+        let qaFlag = arguments.firstIndex(of: "--qa-dir")
+        qaDirectory = qaFlag.flatMap { $0 + 1 < arguments.count ? URL(fileURLWithPath: arguments[$0 + 1]) : nil }
+        synthetic = snapshotDirectory != nil || qaDirectory != nil || arguments.contains("--synthetic") || environment["FATFISH_SYNTHETIC"] == "1"
         background = arguments.contains("--background")
     }
 }
@@ -73,6 +77,15 @@ final class AppModel {
         var id: Self { self }
     }
 
+    enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
+        case sources = "Sources"
+        case permissions = "Permissions"
+        case updates = "Updates"
+        case data = "Data"
+
+        var id: Self { self }
+    }
+
     /// Forgetting takes two yeses after the preview.
     enum Forget: Equatable {
         case idle
@@ -106,6 +119,7 @@ final class AppModel {
     var query = ""
     var scope = SearchScope.all
     var sheet: Sheet?
+    var settingsTab = SettingsTab.sources
     private(set) var status: Result<JournalStatus, FatfishError>?
     private(set) var permissions = PermissionStatus(accessibility: false, screenRecording: false)
     private(set) var inspected: MomentItem?
@@ -116,7 +130,12 @@ final class AppModel {
     /// Brief guard on entering `.confirming` so a double-click on "Forget…" cannot immediately hit "Forget for good".
     private(set) var forgetConfirmArmed = false
     /// What fatfish said when a setting could not be changed.
-    private(set) var notice: String?
+    private(set) var notice: String? {
+        didSet {
+            // It appears silently in the sheet, so VoiceOver hears it too.
+            if let notice, notice != oldValue { AccessibilityNotification.Announcement(notice).post() }
+        }
+    }
     /// Non-nil while stepping through first-time setup inside the window. Persisted across macOS's
     /// Quit & Reopen when granting Screen Recording so onboarding resumes right where it left off.
     var setupStep: SetupStep? {
@@ -216,6 +235,47 @@ final class AppModel {
     }
 
     var isFiltered: Bool { !RPCRequest.words(query).isEmpty || scope != .all }
+
+    /// Opens Settings directly onto the requested tab. When the journal isn't initialized yet,
+    /// keeps Permissions and Updates reachable instead of silently ignoring menu actions.
+    func openSettings(_ tab: SettingsTab = .sources) {
+        if isNotInitialized && (tab == .sources || tab == .data) {
+            settingsTab = .updates
+        } else {
+            settingsTab = tab
+        }
+        sheet = .settings
+    }
+
+    /// Which Settings tab fixes the current toolbar attention banner.
+    var attentionSettingsTab: SettingsTab {
+        guard case .success(let health) = status else { return .sources }
+        let window = health.source(.window)
+        if window.isOn && (!permissions.accessibility || (window.imagesEnabled && !permissions.screenRecording)) {
+            return .permissions
+        }
+        return .sources
+    }
+
+    /// True when the Settings Permissions tab deserves a quiet attention dot.
+    var needsPermissionAttention: Bool {
+        guard case .success(let health) = status else { return false }
+        let window = health.source(.window)
+        return window.isOn && (!permissions.accessibility || (window.imagesEnabled && !permissions.screenRecording))
+    }
+
+    /// Synthetic-only QA helpers for rendering empty-timeline and update-available states.
+    func setSyntheticEmptyTimeline() {
+        guard isSynthetic else { return }
+        sections = []
+        selection = nil
+        itemSelection = nil
+    }
+
+    func setSyntheticUpdateState(_ state: UpdateCheckState) {
+        guard isSynthetic else { return }
+        updateState = state
+    }
 
     /// Off for a source the person never configured, and while status is unknown.
     func source(_ feeder: Feeder) -> SourceStatus {
