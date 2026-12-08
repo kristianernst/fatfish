@@ -2,7 +2,7 @@
 
 use fatfish::engine::{Continuity, Gap, Health, Source, State};
 use fatfish::ids::Feeder;
-use serde_json::json;
+use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -66,85 +66,104 @@ pub fn text(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, lime: Option<&st
     lines
 }
 
-/// The status line, fields in contract order (serde_json's maps sort their keys).
+#[derive(Serialize)]
+struct GapJson<'a> {
+    gap_id: &'a str,
+    since: Option<String>,
+    feeder: Option<&'static str>,
+    reason: &'a str,
+}
+
+#[derive(Serialize)]
+struct SourceJson {
+    id: &'static str,
+    label: &'static str,
+    state: &'static str,
+    detail: Option<String>,
+    last_event_at: Option<String>,
+    failed_at: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    images_enabled: bool,
+}
+
+#[derive(Serialize)]
+pub struct StatusJson<'a> {
+    v: u8,
+    generated_at: Option<String>,
+    stored_on: &'static str,
+    encrypted: bool,
+    capture_enabled: bool,
+    continuity: Option<&'static str>,
+    continuous_since: Option<String>,
+    gap: Option<GapJson<'a>>,
+    sources: Vec<SourceJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    global_git_hook: Option<&'static str>,
+}
+
+/// Typed status payload with fields in contract order.
 /// `global_git_hook` is added only while `feed-git hook install --global` is in place.
-pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, global_hook: bool) -> String {
-    let at = |at: Option<&str>| json!(at.and_then(|at| iso(at, offset))).to_string();
-    let null = || "null".to_owned();
-    let (continuity, since, gap) = match &health.continuity {
-        Continuity::FirstRun => (null(), null(), null()),
-        Continuity::Healthy { since } => (json!("healthy").to_string(), at(Some(since)), null()),
+pub fn payload<'a>(
+    health: &'a Health,
+    offset: &dyn Fn(i64) -> UtcOffset,
+    global_hook: bool,
+) -> StatusJson<'a> {
+    let at = |at: Option<&str>| at.and_then(|at| iso(at, offset));
+    let (continuity, continuous_since, gap) = match &health.continuity {
+        Continuity::FirstRun => (None, None, None),
+        Continuity::Healthy { since } => (Some("healthy"), at(Some(since)), None),
         Continuity::Gap(gap) => (
-            json!("gap").to_string(),
-            null(),
-            object(&[
-                ("gap_id", json!(gap.gap_id).to_string()),
-                ("since", at(Some(&gap.since))),
-                ("feeder", json!(gap.feeder.map(Feeder::id)).to_string()),
-                ("reason", json!(gap.reason).to_string()),
-            ]),
+            Some("gap"),
+            None,
+            Some(GapJson {
+                gap_id: &gap.gap_id,
+                since: at(Some(&gap.since)),
+                feeder: gap.feeder.map(Feeder::id),
+                reason: &gap.reason,
+            }),
         ),
     };
-    let source = |id: &str,
-                  label: &str,
-                  state: &str,
-                  detail: Option<String>,
-                  last,
-                  failed,
-                  images_enabled: bool| {
-        let mut fields = vec![
-            ("id", json!(id).to_string()),
-            ("label", json!(label).to_string()),
-            ("state", json!(state).to_string()),
-            ("detail", json!(detail).to_string()),
-            ("last_event_at", at(last)),
-            ("failed_at", at(failed)),
-        ];
-        if images_enabled {
-            fields.push(("images_enabled", "true".to_owned()));
-        }
-        object(&fields)
-    };
-    let sources: Vec<String> = health
+    let sources = health
         .sources
         .iter()
         .map(|s| {
-            let (state, detail) = match s.state {
-                State::Live => ("live", detail(s)),
-                State::Idle => ("idle", detail(s)),
-                State::Failed => ("failed", detail(s)),
-                State::Enabled => ("enabled", detail(s)),
-                State::Paused => ("paused", detail(s)),
-                State::Off => ("off", detail(s)),
+            let state = match s.state {
+                State::Live => "live",
+                State::Idle => "idle",
+                State::Failed => "failed",
+                State::Enabled => "enabled",
+                State::Paused => "paused",
+                State::Off => "off",
             };
-            let (last, failed) = (s.last_event_at.as_deref(), s.failed_at.as_deref());
-            source(
-                s.feeder.id(),
-                label(s.feeder),
+            SourceJson {
+                id: s.feeder.id(),
+                label: label(s.feeder),
                 state,
-                detail,
-                last,
-                failed,
-                s.images_enabled,
-            )
+                detail: detail(s),
+                last_event_at: at(s.last_event_at.as_deref()),
+                failed_at: at(s.failed_at.as_deref()),
+                images_enabled: s.images_enabled,
+            }
         })
         .collect();
-    let captured = health.capture_enabled;
-    let mut fields = vec![
-        ("v", "1".to_owned()),
-        ("generated_at", at(Some(&health.generated_at))),
-        ("stored_on", json!("this_device").to_string()),
-        ("encrypted", "true".to_owned()),
-        ("capture_enabled", json!(captured).to_string()),
-        ("continuity", continuity),
-        ("continuous_since", since),
-        ("gap", gap),
-        ("sources", format!("[{}]", sources.join(","))),
-    ];
-    if global_hook {
-        fields.push(("global_git_hook", json!("installed").to_string()));
+    StatusJson {
+        v: 1,
+        generated_at: at(Some(&health.generated_at)),
+        stored_on: "this_device",
+        encrypted: true,
+        capture_enabled: health.capture_enabled,
+        continuity,
+        continuous_since,
+        gap,
+        sources,
+        global_git_hook: global_hook.then_some("installed"),
     }
-    object(&fields)
+}
+
+/// The status line, fields in contract order.
+/// `global_git_hook` is added only while `feed-git hook install --global` is in place.
+pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, global_hook: bool) -> String {
+    serde_json::to_string(&payload(health, offset, global_hook)).unwrap_or_default()
 }
 
 /// The rows for git's global hook, shown only while it is installed. The
@@ -167,15 +186,6 @@ pub fn global_hook(health: &Health) -> Vec<String> {
         Some(detail),
     ));
     lines
-}
-
-/// A JSON object from names and already-encoded values, in this order.
-fn object(fields: &[(&str, String)]) -> String {
-    let fields: Vec<String> = fields
-        .iter()
-        .map(|(name, value)| format!("{}:{value}", json!(name)))
-        .collect();
-    format!("{{{}}}", fields.join(","))
 }
 
 fn row(label: &str, meta: Option<(&str, Option<&str>)>, detail: Option<&str>) -> Vec<String> {
