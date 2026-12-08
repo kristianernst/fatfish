@@ -244,7 +244,7 @@ async fn scan_batch(
     conn: &Connection,
     batch: &[(&str, &str)],
     deadline: Instant,
-    accept: &(impl Fn(&Frame) -> bool),
+    accept: &impl Fn(&Frame) -> bool,
 ) -> Vec<Option<Frame>> {
     let ex = LocalExecutor::new();
     let tasks: Vec<_> = batch
@@ -323,7 +323,7 @@ async fn find_frame(
     dest: &str,
     path: &str,
     deadline: Instant,
-    accept: &(impl Fn(&Frame) -> bool),
+    accept: &impl Fn(&Frame) -> bool,
 ) -> Option<Frame> {
     let mut queue = vec![(path.to_string(), 0usize)];
     let mut next = 0;
