@@ -357,10 +357,9 @@ impl Cli {
                 ));
             }
         };
-        let mut engine = match self.open_admitted_feed(Feeder::Codex, wait)? {
-            FeedGate::Ready(engine) => engine,
-            FeedGate::Done(code) => return Ok(code),
-        };
+        if let FeedGate::Done(code) = self.open_admitted_feed(Feeder::Codex, wait)? {
+            return Ok(code);
+        }
         let root = match self.args.words.as_slice() {
             [] => codex_sessions_dir(),
             [dir] => {
@@ -401,7 +400,7 @@ impl Cli {
             skip.bad_timestamp += more_skip.bad_timestamp;
         }
         skip.report();
-        self.feed_into(&mut engine, &lines, secret, "prompt")
+        self.feed(&lines, secret, "prompt", wait)
     }
 }
 

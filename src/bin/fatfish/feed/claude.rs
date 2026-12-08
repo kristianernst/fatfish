@@ -155,10 +155,9 @@ impl Cli {
                 ));
             }
         };
-        let mut engine = match self.open_admitted_feed(Feeder::Transcript, wait)? {
-            FeedGate::Ready(engine) => engine,
-            FeedGate::Done(code) => return Ok(code),
-        };
+        if let FeedGate::Done(code) = self.open_admitted_feed(Feeder::Transcript, wait)? {
+            return Ok(code);
+        }
         let root = match self.args.words.as_slice() {
             [] => transcripts_dir(),
             [dir] => Some(PathBuf::from(dir)),
@@ -180,7 +179,7 @@ impl Cli {
             lines.extend(more);
             secret += skipped;
         }
-        self.feed_into(&mut engine, &lines, secret, "prompt")
+        self.feed(&lines, secret, "prompt", wait)
     }
 }
 

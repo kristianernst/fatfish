@@ -510,10 +510,9 @@ impl Cli {
                 ));
             }
         };
-        let mut engine = match self.open_admitted_feed(Feeder::Cursor, wait)? {
-            FeedGate::Ready(engine) => engine,
-            FeedGate::Done(code) => return Ok(code),
-        };
+        if let FeedGate::Done(code) = self.open_admitted_feed(Feeder::Cursor, wait)? {
+            return Ok(code);
+        }
         let root = match self.args.words.as_slice() {
             [] => cursor_projects_dir(),
             [dir] => {
@@ -564,7 +563,7 @@ impl Cli {
             skip.old_session += more_skip.old_session;
         }
         skip.report();
-        self.feed_into(&mut engine, &lines, secret, "prompt")
+        self.feed(&lines, secret, "prompt", wait)
     }
 }
 

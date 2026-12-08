@@ -52,24 +52,27 @@ fn home() -> Option<PathBuf> {
 }
 
 enum FeedGate {
-    Ready(Box<Engine>),
+    Ready,
     Done(u8),
 }
 
 impl Cli {
-    /// Opens the engine and checks `feeder` consent before walking any files on disk.
+    /// Opens the engine, checks `feeder` consent, and drops the engine so the
+    /// exclusive journal lock is not held while walking and parsing files on disk.
     fn open_admitted_feed(&self, feeder: Feeder, wait: Duration) -> Result<FeedGate, Fail> {
         let paths = self.paths.as_ref().expect("feed paths");
         let engine = match Engine::open(paths, Rc::new(MonotonicClock::default()), wait) {
             Ok(engine) => engine,
             Err(error) => return Ok(FeedGate::Done(self.fail(Fail::Engine(error)))),
         };
-        if let Some(hold) = engine.source_hold(feeder)? {
+        let hold = engine.source_hold(feeder)?;
+        drop(engine);
+        if let Some(hold) = hold {
             return Ok(FeedGate::Done(
                 self.report(&[Status::Refused { feeder, hold }])?,
             ));
         }
-        Ok(FeedGate::Ready(Box::new(engine)))
+        Ok(FeedGate::Ready)
     }
 
     /// Chunks of 100 through one engine. Exit 1 when a line was rejected; an
@@ -86,16 +89,6 @@ impl Cli {
             Ok(engine) => engine,
             Err(error) => return Ok(self.fail(Fail::Engine(error))),
         };
-        self.feed_into(&mut engine, lines, secret, what)
-    }
-
-    fn feed_into(
-        &self,
-        engine: &mut Engine,
-        lines: &[String],
-        secret: usize,
-        what: &str,
-    ) -> Result<u8, Fail> {
         if secret > 0 {
             let s = if secret == 1 { "" } else { "s" };
             eprintln!("Skipped {secret} {what}{s} that may hold a secret.");
