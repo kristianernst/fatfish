@@ -19,6 +19,10 @@ sh scripts/test-install.sh
 sh scripts/test-supply-chain.sh
 sh scripts/test-repro-release.sh
 sh scripts/test-search-eval.sh
+deps_dir="${CARGO_TARGET_DIR:-target}/debug/deps"
+if [ -d "$deps_dir" ] && [ "$(ls -f "$deps_dir" 2>/dev/null | wc -l)" -gt 20000 ]; then
+  echo "check: warning: $deps_dir has more than 20,000 entries; consider running 'cargo clean'" >&2
+fi
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 # Default-parallel. crash_child raises NOFILE and CLOEXECs inherited fds;
@@ -34,6 +38,18 @@ fi
 sh scripts/search-eval.sh
 if [ "$(uname -s)" = Darwin ]; then
   sh scripts/build-app.sh
+  if [ "${FATFISH_SKIP_APP_QA:-0}" = 1 ]; then
+    echo "check: skipping app QA/snapshot harness (FATFISH_SKIP_APP_QA=1)"
+  else
+    (
+      app_qa_tmp="$(mktemp -d)"
+      trap 'rm -rf "$app_qa_tmp"' EXIT
+      trap 'rm -rf "$app_qa_tmp"; exit 130' INT
+      trap 'rm -rf "$app_qa_tmp"; exit 143' TERM
+      target/native/fatfish.app/Contents/MacOS/fatfish --qa-dir "$app_qa_tmp/qa"
+      target/native/fatfish.app/Contents/MacOS/fatfish --snapshot-dir "$app_qa_tmp/plates"
+    )
+  fi
   # Native Swift tests. FATFISH_TEST_BIN exercises the app transport against
   # the fatfish built here, using a throwaway journal.
   cargo build --locked --bin fatfish
