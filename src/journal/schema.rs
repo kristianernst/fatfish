@@ -9,7 +9,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{SYNTHETIC_BOOT, SYNTHETIC_DEVICE, TEXT_PROJECTION};
 use crate::engine::Item;
-use crate::ids::{Feeder, SourceId, SubmissionId, WorkspaceId};
+use crate::ids::{Feeder, SourceId, SubmissionId, WorkspaceId, is_uuid, is_workspace_id};
 
 const TEXT_LIMIT: usize = 256 * 1024;
 const TEXT_ENCODED_LIMIT: usize = 512 * 1024;
@@ -673,23 +673,6 @@ fn valid_scale(scale: &RawSourceScale) -> bool {
     ok(scale.pixels_per_unit_x) && ok(scale.pixels_per_unit_y)
 }
 
-fn is_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
-        })
-}
-
-fn is_workspace_id(s: &str) -> bool {
-    let b = s.as_bytes();
-    (1..=64).contains(&b.len())
-        && matches!(b[0], b'a'..=b'z' | b'0'..=b'9')
-        && b.iter()
-            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
-}
-
 fn is_decimal_shape(s: &str) -> bool {
     let b = s.as_bytes();
     b == b"0"
@@ -739,7 +722,7 @@ fn interval(time: &RawTime<'_>, boot: &str) -> Result<(i64, i64), &'static str> 
     if end < start {
         return Err("invalid_monotonic_interval");
     }
-    if !time.clock_domain_id.eq_ignore_ascii_case(boot) {
+    if time.clock_domain_id != boot {
         return Err("clock_domain_mismatch");
     }
     // Wall time can go backwards. Monotonic time orders and bounds acquisition.

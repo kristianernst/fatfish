@@ -194,10 +194,13 @@ fn writer_fields_are_rejected_at_every_injection_site() {
 fn formats_patterns_required_fields_and_nested_extras_are_enforced() {
     for (pointer, invalid) in [
         ("/device_id", json!("not-a-uuid")),
+        ("/device_id", json!("00000000-0000-4000-8000-00000000000A")),
         ("/adapter/submission_id", json!("not-a-uuid")),
         ("/source/source_id", json!("not-a-uuid")),
         ("/capture_group_id", json!("not-a-uuid")),
         ("/workspace_id", json!("UPPERCASE")),
+        ("/workspace_id", json!("-leading-dash")),
+        ("/workspace_id", json!("_leading_underscore")),
         ("/time/wall_start", json!("2026-02-30T10:00:00Z")),
         ("/time/wall_end", json!("2026-09-15T10:00:00+00:00")),
         ("/time/monotonic_start_ns", json!("01")),
