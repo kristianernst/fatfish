@@ -2,6 +2,11 @@
 
 High-level notes for shipped releases.
 
+## v0.2.1 (2026-12-08)
+
+- **Opt-in release updates & 1-click Update & Relaunch (`fatfish.app`):** Fresh installs remain strictly zero-network (`Check automatically` defaults to off). You can check manually anytime from Settings → **Updates**, the menu bar (**Check for updates…**), or the app menu (**Check for Updates…**), or opt in to startup + 24-hour + wake checks via a zero-body `HEAD` redirect check against GitHub Releases. When a newer release is available, **Update & Relaunch** downloads the tarball + `.sha256` from pinned GitHub hosts, verifies SHA-256 with `CryptoKit`, updates both `~/.local/bin/fatfish` and `fatfish.app` atomically, and relaunches.
+- **Reliable Screen Recording Quit & Reopen (`fatfish.app`):** Intercepts `kAEQuitApplication`, `⌘Q`, and menu-bar Quit to cleanly dismiss open modal sheets (Settings / New note) before terminating instead of AppKit vetoing quit with an error beep, while still protecting uncommitted `/onboard` drafts. Added **Quit & Reopen** and **Reset Screen Recording** (`tccutil reset ScreenCapture`) recovery controls in Settings → **Permissions**.
+
 ## v0.2.0 (2026-12-07)
 
 - **Hardened zero-network enforcement:** Removed the legacy localhost HTTP exception from `scripts/no-network.sh` and `scripts/test-supply-chain.sh`, banning TCP/UDP/IP sockets unconditionally across all Rust sources while keeping local Unix domain sockets allowlisted strictly for `embed_ipc` and `onboard/ipc`.
