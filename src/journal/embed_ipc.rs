@@ -15,20 +15,34 @@ use super::install::RUNTIME_TELEMETRY_OFF;
 
 pub const DEFAULT_IDLE_SECS: u64 = 90;
 
-/// Builds the detached keyless `fatfish embed --worker` command with ONNX Runtime
-/// telemetry forced off and optional `--home` isolation.
+/// Builds the detached keyless `fatfish embed --worker` command with a scrubbed
+/// environment, `ORT_DISABLE_TELEMETRY=1`, `LC_ALL=C`, `current_dir("/")`, and
+/// optional `--home` isolation.
 pub fn worker_command(exe: &Path, home: Option<&Path>) -> Command {
     let mut child = Command::new(exe);
     child.args(["embed", "--worker"]);
     if let Some(home) = home {
         child.arg("--home").arg(home);
     }
+    child.env_clear();
     child.env(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1);
+    child.env("LC_ALL", "C");
+    if let Some(ort_lib) = std::env::var_os("FATFISH_ORT_LIB") {
+        child.env("FATFISH_ORT_LIB", ort_lib);
+    }
+    if home.is_none() {
+        for var in ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+            if let Some(val) = std::env::var_os(var) {
+                child.env(var, val);
+            }
+        }
+    }
+    child.current_dir("/");
     child
 }
 
 #[cfg(feature = "embed-ort")]
-pub use ipc::{connect_or_start_for_model, embed_worker_ready, run_worker};
+pub use ipc::{circuit_is_open, connect_or_start_for_model, embed_worker_ready, run_worker};
 #[cfg(all(feature = "embed-ort", test))]
 pub use ipc::{serve, socket_paths};
 
@@ -44,38 +58,124 @@ pub fn run_worker(_base_dir: &Path, _idle_secs: u64) -> Result<(), String> {
 
 #[cfg(feature = "embed-ort")]
 mod ipc {
+    use std::collections::{BTreeMap, VecDeque};
     use std::fs::{self, DirBuilder, File, OpenOptions};
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use sha2::{Digest, Sha256};
     use zeroize::Zeroizing;
 
     use super::super::hybrid::{DIM, Encoder, MODEL_ID};
-    use super::super::install;
+    use super::super::install::{self, RUNTIME_TELEMETRY_OFF};
     use super::worker_command;
 
     pub const MAX_BATCH: usize = 16;
     const MAX_ITEM_BYTES: usize = 512 * 1024;
     const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
-    const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+    const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(2);
+    const RESPONSE_WRITE_DEADLINE: Duration = Duration::from_secs(10);
+    const MAX_PENDING_REQUESTS: usize = 32;
+    pub(super) const QUERY_IO_TIMEOUT: Duration = Duration::from_millis(500);
+    pub(super) const DOCUMENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+    const BREAKER_FAILURE_THRESHOLD: u32 = 2;
+    const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
     const WORKER_START_TIMEOUT: Duration = Duration::from_secs(8);
     const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+    #[cfg(target_os = "macos")]
+    pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+    #[cfg(target_os = "macos")]
+    const UNSANDBOXED_ENV: &str = "FATFISH_EMBED_UNSANDBOXED";
     pub(super) const MAGIC: [u8; 4] = *b"FFE1";
     pub(super) const KIND_DOCUMENT: u8 = 0;
-    const KIND_QUERY: u8 = 1;
+    pub(super) const KIND_QUERY: u8 = 1;
     const KIND_PING: u8 = 2;
-    const STATUS_OK: u8 = 0;
+    pub(super) const STATUS_OK: u8 = 0;
     pub(super) const STATUS_ERR: u8 = 1;
     /// Conservative cap under macOS `sun_path` (104 bytes) and Linux (108 bytes).
     const MAX_SUN_PATH: usize = 100;
+
+    #[derive(Clone, Copy, Debug)]
+    struct BreakerEntry {
+        consecutive_failures: u32,
+        open_until: Option<Instant>,
+    }
+
+    pub(super) struct CircuitBreaker {
+        threshold: u32,
+        default_cooldown: Duration,
+        entries: Mutex<BTreeMap<PathBuf, BreakerEntry>>,
+    }
+
+    impl CircuitBreaker {
+        pub(super) fn new(threshold: u32, default_cooldown: Duration) -> Self {
+            Self {
+                threshold: threshold.max(1),
+                default_cooldown,
+                entries: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        pub(super) fn is_open(&self, key: &Path, now: Instant) -> bool {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(key)
+                .and_then(|entry| entry.open_until)
+                .is_some_and(|until| now < until)
+        }
+
+        pub(super) fn record_success(&self, key: &Path) {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(key);
+        }
+
+        pub(super) fn record_failure_with_cooldown(
+            &self,
+            key: &Path,
+            now: Instant,
+            cooldown: Duration,
+        ) {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(key.to_path_buf()).or_insert(BreakerEntry {
+                consecutive_failures: 0,
+                open_until: None,
+            });
+            let was_half_open = entry.open_until.is_some_and(|until| now >= until);
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if was_half_open || entry.consecutive_failures >= self.threshold {
+                entry.open_until = Some(now + cooldown);
+            }
+        }
+
+        pub(super) fn record_failure(&self, key: &Path, now: Instant) {
+            self.record_failure_with_cooldown(key, now, self.default_cooldown);
+        }
+    }
+
+    pub(super) fn global_breaker() -> &'static CircuitBreaker {
+        static BREAKER: OnceLock<CircuitBreaker> = OnceLock::new();
+        BREAKER.get_or_init(|| CircuitBreaker::new(BREAKER_FAILURE_THRESHOLD, BREAKER_COOLDOWN))
+    }
+
+    /// True when the in-process interactive circuit breaker for `model_dir`'s worker
+    /// socket is open, so callers degrade immediately to BM25 instead of stalling or
+    /// falling back to slow in-process ORT initialization.
+    pub fn circuit_is_open(model_dir: &Path) -> bool {
+        let Some(base) = base_from_model_dir(model_dir) else {
+            return false;
+        };
+        let Ok((_, sock_path)) = socket_paths(&base) else {
+            return false;
+        };
+        global_breaker().is_open(&sock_path, Instant::now())
+    }
 
     /// Resolves the owner-only `0700` runtime directory and socket path for a
     /// fatfish base folder (the parent of `agents.key` / `models/`).
@@ -266,6 +366,61 @@ mod ipc {
         }
     }
 
+    struct PendingRequest {
+        stream: UnixStream,
+        kind: u8,
+        texts: Vec<Zeroizing<String>>,
+    }
+
+    enum ParsedRequest {
+        Ping(UnixStream),
+        Work(PendingRequest),
+    }
+
+    fn drain_ready_connections(
+        listener: &UnixListener,
+        query_queue: &mut VecDeque<PendingRequest>,
+        doc_queue: &mut VecDeque<PendingRequest>,
+        last_active: &mut Instant,
+        accept_backoff: &mut Duration,
+    ) -> AcceptAction {
+        while query_queue.len() + doc_queue.len() < MAX_PENDING_REQUESTS {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    *accept_backoff = Duration::from_millis(10);
+                    if !verify_peer_uid(&stream) {
+                        continue;
+                    }
+                    match read_request(stream) {
+                        Ok(ParsedRequest::Ping(mut s)) => {
+                            let resp = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], STATUS_OK, 0];
+                            let _ = s.write_all(&resp);
+                            *last_active = Instant::now();
+                        }
+                        Ok(ParsedRequest::Work(req)) => {
+                            if req.kind == KIND_QUERY {
+                                query_queue.push_back(req);
+                            } else {
+                                doc_queue.push_back(req);
+                            }
+                            *last_active = Instant::now();
+                        }
+                        Err(_) => {
+                            *last_active = Instant::now();
+                        }
+                    }
+                }
+                Err(err) => match classify_accept_error(&err) {
+                    AcceptAction::Continue if err.kind() == ErrorKind::Interrupted => continue,
+                    AcceptAction::Continue => return AcceptAction::Continue,
+                    AcceptAction::Break => return AcceptAction::Break,
+                    AcceptAction::Backoff => return AcceptAction::Backoff,
+                },
+            }
+        }
+        AcceptAction::Continue
+    }
+
     fn serve_with_lock(
         sock_path: &Path,
         _lock: File,
@@ -290,59 +445,68 @@ mod ipc {
 
         let mut last_active = Instant::now();
         let mut accept_backoff = Duration::from_millis(10);
+        let mut query_queue: VecDeque<PendingRequest> = VecDeque::new();
+        let mut doc_queue: VecDeque<PendingRequest> = VecDeque::new();
+
         loop {
-            let elapsed = last_active.elapsed();
-            if elapsed >= idle_ttl {
-                break;
-            }
-            let remaining = idle_ttl - elapsed;
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: pfd points to a single valid pollfd struct for this call.
-            let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
-            if ready < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            if ready == 0 {
-                if last_active.elapsed() >= idle_ttl {
+            if query_queue.is_empty() && doc_queue.is_empty() {
+                let elapsed = last_active.elapsed();
+                if elapsed >= idle_ttl {
                     break;
                 }
-                continue;
-            }
-            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    accept_backoff = Duration::from_millis(10);
-                    if !verify_peer_uid(&stream) {
+                let remaining = idle_ttl - elapsed;
+                let timeout_ms = remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd points to a single valid pollfd struct for this call.
+                let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+                if ready < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
                         continue;
                     }
-                    let _ = handle_connection(stream, encoder.as_ref());
-                    last_active = Instant::now();
+                    break;
                 }
-                Err(err) => match classify_accept_error(&err) {
-                    AcceptAction::Continue => continue,
-                    AcceptAction::Break => break,
-                    AcceptAction::Backoff => {
-                        let Some(left) = idle_ttl.checked_sub(last_active.elapsed()) else {
-                            break;
-                        };
-                        if left.is_zero() {
-                            break;
-                        }
-                        std::thread::sleep(accept_backoff.min(left));
-                        accept_backoff = (accept_backoff * 2).min(Duration::from_millis(200));
+                if ready == 0 {
+                    if last_active.elapsed() >= idle_ttl {
+                        break;
                     }
-                },
+                    continue;
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    break;
+                }
+            }
+
+            // Always drain ready connections first so incoming PING/QUERY traffic
+            // jumps ahead of queued backfill DOCUMENT batches.
+            match drain_ready_connections(
+                &listener,
+                &mut query_queue,
+                &mut doc_queue,
+                &mut last_active,
+                &mut accept_backoff,
+            ) {
+                AcceptAction::Continue => {}
+                AcceptAction::Break => break,
+                AcceptAction::Backoff => {
+                    let Some(left) = idle_ttl.checked_sub(last_active.elapsed()) else {
+                        break;
+                    };
+                    if left.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(accept_backoff.min(left));
+                    accept_backoff = (accept_backoff * 2).min(Duration::from_millis(200));
+                }
+            }
+
+            if let Some(req) = query_queue.pop_front().or_else(|| doc_queue.pop_front()) {
+                let _ = serve_request(req, encoder.as_ref());
+                last_active = Instant::now();
             }
         }
 
@@ -373,23 +537,23 @@ mod ipc {
             match stream.read(buf) {
                 Ok(0) => return Err("embed_ipc_eof".into()),
                 Ok(n) => buf = &mut buf[n..],
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return Err("embed_ipc_read_failed".into()),
             }
         }
         Ok(())
     }
 
-    fn handle_connection(mut stream: UnixStream, encoder: &dyn Encoder) -> Result<(), String> {
-        let deadline = Instant::now() + REQUEST_DEADLINE;
+    fn read_request(mut stream: UnixStream) -> Result<ParsedRequest, String> {
+        let deadline = Instant::now() + REQUEST_READ_DEADLINE;
         stream
             .set_nonblocking(false)
             .map_err(|_| "embed_ipc_nonblock_failed")?;
         stream
-            .set_read_timeout(Some(REQUEST_DEADLINE))
+            .set_read_timeout(Some(REQUEST_READ_DEADLINE))
             .map_err(|_| "embed_ipc_timeout_failed")?;
         stream
-            .set_write_timeout(Some(REQUEST_DEADLINE))
+            .set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))
             .map_err(|_| "embed_ipc_timeout_failed")?;
 
         let mut hdr = [0u8; 6];
@@ -402,11 +566,7 @@ mod ipc {
         let kind = hdr[4];
         let count = usize::from(hdr[5]);
         if kind == KIND_PING && count == 0 {
-            let resp = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], STATUS_OK, 0];
-            stream
-                .write_all(&resp)
-                .map_err(|_| "embed_ipc_write_failed")?;
-            return Ok(());
+            return Ok(ParsedRequest::Ping(stream));
         }
         if (kind != KIND_DOCUMENT && kind != KIND_QUERY) || count == 0 || count > MAX_BATCH {
             let _ = write_error(&mut stream);
@@ -432,9 +592,17 @@ mod ipc {
             let text = Zeroizing::new(String::from_utf8(raw).map_err(|_| "embed_ipc_utf8")?);
             texts.push(text);
         }
+        Ok(ParsedRequest::Work(PendingRequest {
+            stream,
+            kind,
+            texts,
+        }))
+    }
 
-        let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-        let encoded = match kind {
+    fn serve_request(mut req: PendingRequest, encoder: &dyn Encoder) -> Result<(), String> {
+        let count = req.texts.len();
+        let refs: Vec<&str> = req.texts.iter().map(|s| s.as_str()).collect();
+        let encoded = match req.kind {
             KIND_DOCUMENT => encoder.embed_documents(&refs),
             KIND_QUERY => refs
                 .iter()
@@ -443,11 +611,11 @@ mod ipc {
             _ => Err("embed_ipc_bad_kind".into()),
         };
         let Ok(vecs) = encoded else {
-            let _ = write_error(&mut stream);
+            let _ = write_error(&mut req.stream);
             return Err("embed_ipc_encode_failed".into());
         };
         if vecs.len() != count || vecs.iter().any(|v| v.len() != DIM) {
-            let _ = write_error(&mut stream);
+            let _ = write_error(&mut req.stream);
             return Err("embed_ipc_dim_mismatch".into());
         }
 
@@ -460,7 +628,7 @@ mod ipc {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
-        stream
+        req.stream
             .write_all(&out)
             .map_err(|_| "embed_ipc_write_failed")?;
         Ok(())
@@ -470,35 +638,63 @@ mod ipc {
         stream.write_all(&[MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], STATUS_ERR, 0])
     }
 
+    fn map_io_err(err: std::io::Error, fallback: &'static str) -> String {
+        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            "embed_ipc_timeout".into()
+        } else {
+            fallback.into()
+        }
+    }
+
     /// Client talking to a live keyless `embed --worker` over its `0600` Unix socket.
     pub struct Client {
         sock_path: PathBuf,
         model_id: String,
+        query_timeout: Duration,
+        document_timeout: Duration,
+        breaker_cooldown: Duration,
     }
 
     impl Client {
         pub fn connect(sock_path: PathBuf) -> Result<Self, String> {
+            Self::connect_with_timeouts(
+                sock_path,
+                QUERY_IO_TIMEOUT,
+                DOCUMENT_IO_TIMEOUT,
+                BREAKER_COOLDOWN,
+            )
+        }
+
+        pub(super) fn connect_with_timeouts(
+            sock_path: PathBuf,
+            query_timeout: Duration,
+            document_timeout: Duration,
+            breaker_cooldown: Duration,
+        ) -> Result<Self, String> {
             let parent = sock_path.parent().ok_or("embed_ipc_socket_invalid")?;
             check_private_dir(parent)?;
             verify_socket_file(&sock_path)?;
             let client = Self {
                 sock_path,
                 model_id: MODEL_ID.to_owned(),
+                query_timeout,
+                document_timeout,
+                breaker_cooldown,
             };
             client.ping()?;
             Ok(client)
         }
 
         pub fn ping(&self) -> Result<(), String> {
-            let mut stream = self.open_stream()?;
+            let mut stream = self.open_stream(self.query_timeout)?;
             let req = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], KIND_PING, 0];
             stream
                 .write_all(&req)
-                .map_err(|_| "embed_ipc_write_failed")?;
+                .map_err(|err| map_io_err(err, "embed_ipc_write_failed"))?;
             let mut resp = [0u8; 6];
             stream
                 .read_exact(&mut resp)
-                .map_err(|_| "embed_ipc_read_failed")?;
+                .map_err(|err| map_io_err(err, "embed_ipc_read_failed"))?;
             if resp[..4] == MAGIC && resp[4] == STATUS_OK && resp[5] == 0 {
                 Ok(())
             } else {
@@ -506,7 +702,7 @@ mod ipc {
             }
         }
 
-        fn open_stream(&self) -> Result<UnixStream, String> {
+        fn open_stream(&self, timeout: Duration) -> Result<UnixStream, String> {
             let parent = self.sock_path.parent().ok_or("embed_ipc_socket_invalid")?;
             check_private_dir(parent)?;
             verify_socket_file(&self.sock_path)?;
@@ -515,7 +711,7 @@ mod ipc {
             if !verify_peer_uid(&stream) {
                 return Err("embed_ipc_peer_uid_mismatch".into());
             }
-            let timeout = Some(Duration::from_secs(30));
+            let timeout = Some(timeout);
             stream
                 .set_read_timeout(timeout)
                 .map_err(|_| "embed_ipc_timeout_failed")?;
@@ -525,13 +721,18 @@ mod ipc {
             Ok(stream)
         }
 
-        fn request_batch(&self, kind: u8, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        fn request_batch(
+            &self,
+            kind: u8,
+            texts: &[&str],
+            timeout: Duration,
+        ) -> Result<Vec<Vec<f32>>, String> {
             if texts.is_empty() {
                 return Ok(Vec::new());
             }
             let mut results = Vec::with_capacity(texts.len());
             for chunk in texts.chunks(MAX_BATCH) {
-                let mut stream = self.open_stream()?;
+                let mut stream = self.open_stream(timeout)?;
                 let mut buf = Zeroizing::new(Vec::new());
                 buf.extend_from_slice(&MAGIC);
                 buf.push(kind);
@@ -551,19 +752,19 @@ mod ipc {
                 }
                 stream
                     .write_all(&buf)
-                    .map_err(|_| "embed_ipc_write_failed")?;
+                    .map_err(|err| map_io_err(err, "embed_ipc_write_failed"))?;
 
                 let mut hdr = [0u8; 6];
                 stream
                     .read_exact(&mut hdr)
-                    .map_err(|_| "embed_ipc_read_failed")?;
+                    .map_err(|err| map_io_err(err, "embed_ipc_read_failed"))?;
                 if hdr[..4] != MAGIC || hdr[4] != STATUS_OK || usize::from(hdr[5]) != chunk.len() {
                     return Err("embed_ipc_worker_error".into());
                 }
                 let mut payload = vec![0u8; chunk.len() * DIM * 4];
                 stream
                     .read_exact(&mut payload)
-                    .map_err(|_| "embed_ipc_read_failed")?;
+                    .map_err(|err| map_io_err(err, "embed_ipc_read_failed"))?;
                 for row in payload.chunks_exact(DIM * 4) {
                     let vec: Vec<f32> = row
                         .chunks_exact(4)
@@ -582,18 +783,157 @@ mod ipc {
         }
 
         fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
-            let mut out = self.request_batch(KIND_DOCUMENT, &[text])?;
+            let mut out = self.request_batch(KIND_DOCUMENT, &[text], self.document_timeout)?;
             out.pop().ok_or_else(|| "embed_ipc_empty".into())
         }
 
         fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
-            let mut out = self.request_batch(KIND_QUERY, &[text])?;
-            out.pop().ok_or_else(|| "embed_ipc_empty".into())
+            let now = Instant::now();
+            if global_breaker().is_open(&self.sock_path, now) {
+                return Err("embed_ipc_circuit_open".into());
+            }
+            match self.request_batch(KIND_QUERY, &[text], self.query_timeout) {
+                Ok(mut out) => {
+                    global_breaker().record_success(&self.sock_path);
+                    out.pop().ok_or_else(|| "embed_ipc_empty".into())
+                }
+                Err(err) => {
+                    global_breaker().record_failure_with_cooldown(
+                        &self.sock_path,
+                        Instant::now(),
+                        self.breaker_cooldown,
+                    );
+                    Err(err)
+                }
+            }
         }
 
         fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
-            self.request_batch(KIND_DOCUMENT, texts)
+            self.request_batch(KIND_DOCUMENT, texts, self.document_timeout)
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn canonicalize_existing_or_parent(path: &Path) -> PathBuf {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return canon;
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            return canonicalize_existing_or_parent(parent).join(name);
+        }
+        path.to_path_buf()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sbpl_escape(path: &Path) -> Result<String, String> {
+        let s = path.to_str().ok_or("embed_sandbox_non_utf8_path")?;
+        if s.chars().any(char::is_control) {
+            return Err("embed_sandbox_control_char_path".into());
+        }
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            if ch == '\\' || ch == '"' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        Ok(out)
+    }
+
+    /// Builds a tight macOS Seatbelt profile for the keyless `embed --worker`:
+    /// denies default + all network*, allows strictly read/exec on the worker
+    /// binary, runtime dir, model dir, and system libs, plus read/write and
+    /// local Unix-socket IPC solely inside the private `0700` socket dir.
+    #[cfg(target_os = "macos")]
+    pub(super) fn macos_sandbox_profile(
+        exe: &Path,
+        model_dir: &Path,
+        runtime_dir: &Path,
+        extra_runtime_file: Option<&Path>,
+        run_dir: &Path,
+    ) -> Result<String, String> {
+        let exe_p = sbpl_escape(&canonicalize_existing_or_parent(exe))?;
+        let model_p = sbpl_escape(&canonicalize_existing_or_parent(model_dir))?;
+        let runtime_p = sbpl_escape(&canonicalize_existing_or_parent(runtime_dir))?;
+        let run_p = sbpl_escape(&canonicalize_existing_or_parent(run_dir))?;
+        let extra_rt = match extra_runtime_file {
+            Some(path) => format!(
+                "\n    (literal \"{}\")",
+                sbpl_escape(&canonicalize_existing_or_parent(path))?
+            ),
+            None => String::new(),
+        };
+        Ok(format!(
+            "(version 1)\n\
+             (deny default)\n\
+             (deny network*)\n\
+             (allow process-exec (literal \"{exe_p}\"))\n\
+             (allow file-read-metadata)\n\
+             (allow file-read* file-map-executable\n\
+                 (literal \"/\")\n\
+                 (literal \"{exe_p}\")\n\
+                 (subpath \"/usr/lib\")\n\
+                 (subpath \"/System/Library\")\n\
+                 (subpath \"/System/Cryptexes\")\n\
+                 (subpath \"/System/Volumes/Preboot/Cryptexes\")\n\
+                 (subpath \"/Library/Apple\")\n\
+                 (subpath \"{runtime_p}\"){extra_rt}\n\
+             )\n\
+             (allow file-read*\n\
+                 (literal \"/dev/null\")\n\
+                 (literal \"/dev/urandom\")\n\
+                 (literal \"/dev/random\")\n\
+                 (subpath \"{model_p}\")\n\
+             )\n\
+             (allow file-read* file-write*\n\
+                 (subpath \"{run_p}\")\n\
+             )\n\
+             (allow network-bind network-inbound network-outbound\n\
+                 (local unix-socket (subpath \"{run_p}\"))\n\
+             )\n\
+             (allow sysctl-read)\n"
+        ))
+    }
+
+    pub(super) fn sandboxed_worker_command(
+        exe: &Path,
+        base_dir: &Path,
+        model_dir: &Path,
+    ) -> Command {
+        #[cfg(target_os = "macos")]
+        {
+            let unsandboxed = std::env::var_os(UNSANDBOXED_ENV)
+                .is_some_and(|val| val == std::ffi::OsStr::new("1"));
+            if !unsandboxed
+                && Path::new(SANDBOX_EXEC).is_file()
+                && let Ok((run_dir, _)) = socket_paths(base_dir)
+            {
+                let runtime_dir = model_dir.parent().unwrap_or(base_dir).join("onnxruntime");
+                let ort_lib_env = std::env::var_os("FATFISH_ORT_LIB").map(PathBuf::from);
+                if let Ok(profile) = macos_sandbox_profile(
+                    exe,
+                    model_dir,
+                    &runtime_dir,
+                    ort_lib_env.as_deref(),
+                    &run_dir,
+                ) {
+                    let mut child = Command::new(SANDBOX_EXEC);
+                    child.arg("-p").arg(profile);
+                    child.arg(exe);
+                    child.args(["embed", "--worker", "--home"]).arg(base_dir);
+                    child.env_clear();
+                    child.env(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1);
+                    child.env("LC_ALL", "C");
+                    if let Some(ort_lib) = ort_lib_env {
+                        child.env("FATFISH_ORT_LIB", ort_lib);
+                    }
+                    child.current_dir("/");
+                    return child;
+                }
+            }
+        }
+        let _ = model_dir;
+        worker_command(exe, Some(base_dir))
     }
 
     pub(super) fn spawn_detached(mut cmd: Command) -> std::io::Result<Child> {
@@ -677,28 +1017,47 @@ mod ipc {
     pub fn try_connect_for_model(model_dir: &Path) -> Option<Client> {
         let base = base_from_model_dir(model_dir)?;
         let (_, sock_path) = socket_paths(&base).ok()?;
+        if global_breaker().is_open(&sock_path, Instant::now()) {
+            return None;
+        }
         if fs::symlink_metadata(&sock_path).is_err() {
             return None;
         }
-        Client::connect(sock_path).ok()
+        match Client::connect(sock_path.clone()) {
+            Ok(client) => {
+                global_breaker().record_success(&sock_path);
+                Some(client)
+            }
+            Err(err) => {
+                if err == "embed_ipc_timeout" {
+                    global_breaker().record_failure(&sock_path, Instant::now());
+                }
+                None
+            }
+        }
     }
 
     /// Connects to a live keyless `embed --worker` for `model_dir`, or starts one detached
-    /// (isolated via `--home <base_dir>`) when the model and runtime files are installed and
-    /// no worker socket answers yet.
+    /// (isolated via `--home <base_dir>` and confined with `sandbox-exec` on macOS) when
+    /// the model and runtime files are installed and no worker socket answers yet.
     ///
-    /// Returns `None` on any spawn, startup, permission, or timeout failure so callers fall
-    /// back safely to in-process loading.
+    /// Returns `None` on any spawn, startup, permission, circuit-open, or timeout failure.
     pub fn connect_or_start_for_model(model_dir: &Path) -> Option<Client> {
+        if circuit_is_open(model_dir) {
+            return None;
+        }
         if let Some(client) = try_connect_for_model(model_dir) {
             return Some(client);
+        }
+        if circuit_is_open(model_dir) {
+            return None;
         }
         if !install::model_installed(model_dir) || !runtime_file_present(model_dir) {
             return None;
         }
         let exe = std::env::current_exe().ok()?;
         connect_or_start_with(model_dir, WORKER_START_TIMEOUT, |base_dir| {
-            spawn_detached(worker_command(&exe, Some(base_dir)))
+            spawn_detached(sandboxed_worker_command(&exe, base_dir, model_dir))
         })
     }
 
@@ -707,12 +1066,31 @@ mod ipc {
         timeout: Duration,
         spawn: impl FnOnce(&Path) -> std::io::Result<Child>,
     ) -> Option<Client> {
+        if circuit_is_open(model_dir) {
+            return None;
+        }
         if let Some(client) = try_connect_for_model(model_dir) {
             return Some(client);
         }
         let base = base_from_model_dir(model_dir)?;
         let (run_dir, sock_path) = socket_paths(&base).ok()?;
         let sock_name = sock_path.file_name().and_then(|s| s.to_str())?;
+
+        // If a live worker already bound its socket and failed ping with a timeout,
+        // it is stalled behind heavy work rather than cold-starting; fail fast.
+        if worker_lock_held(&run_dir, sock_name) && fs::symlink_metadata(&sock_path).is_ok() {
+            match Client::connect(sock_path.clone()) {
+                Ok(client) => {
+                    global_breaker().record_success(&sock_path);
+                    return Some(client);
+                }
+                Err(err) if err == "embed_ipc_timeout" => {
+                    global_breaker().record_failure(&sock_path, Instant::now());
+                    return None;
+                }
+                Err(_) => {}
+            }
+        }
 
         let mut child = if worker_lock_held(&run_dir, sock_name) {
             None
@@ -1142,5 +1520,359 @@ mod tests {
             classify_accept_error(&std::io::Error::from(std::io::ErrorKind::Interrupted)),
             AcceptAction::Continue
         );
+    }
+
+    #[test]
+    fn circuit_breaker_opens_on_consecutive_failures_and_recovers_after_cooldown() {
+        let breaker = CircuitBreaker::new(2, Duration::from_secs(60));
+        let key = PathBuf::from("/tmp/ff-breaker-unit.sock");
+        let t0 = Instant::now();
+
+        assert!(!breaker.is_open(&key, t0));
+        breaker.record_failure(&key, t0);
+        assert!(
+            !breaker.is_open(&key, t0),
+            "single failure must stay below threshold"
+        );
+        breaker.record_failure(&key, t0 + Duration::from_millis(10));
+        assert!(
+            breaker.is_open(&key, t0 + Duration::from_secs(30)),
+            "second consecutive failure must open circuit for 60s"
+        );
+        assert!(
+            !breaker.is_open(&key, t0 + Duration::from_secs(61)),
+            "after 60s cooldown circuit must enter half-open"
+        );
+        // Failing the half-open probe immediately re-opens for another 60s.
+        breaker.record_failure(&key, t0 + Duration::from_secs(61));
+        assert!(breaker.is_open(&key, t0 + Duration::from_secs(90)));
+        // Succeeding resets the circuit completely.
+        breaker.record_success(&key);
+        assert!(!breaker.is_open(&key, t0 + Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn split_timeouts_and_circuit_breaker_protect_interactive_queries() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SlowEncoder {
+            slow_queries: Arc<AtomicBool>,
+        }
+        impl Encoder for SlowEncoder {
+            fn model_id(&self) -> &str {
+                crate::journal::hybrid::MODEL_ID
+            }
+            fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
+                thread::sleep(Duration::from_millis(120));
+                FakeEncoder.embed_document(text)
+            }
+            fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+                if self.slow_queries.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                FakeEncoder.embed_query(text)
+            }
+        }
+
+        let tmp = temp_dir("breaker");
+        let model_dir = tmp.0.join("models").join("embeddinggemma-2");
+        fs::create_dir_all(&model_dir).unwrap();
+        let (run_dir, sock_path) = socket_paths(&tmp.0).unwrap();
+        let slow_queries = Arc::new(AtomicBool::new(true));
+        let srv_dir = run_dir.clone();
+        let srv_sock = sock_path.clone();
+        let enc = Arc::new(SlowEncoder {
+            slow_queries: Arc::clone(&slow_queries),
+        });
+
+        let handle = thread::spawn(move || {
+            serve(&srv_dir, &srv_sock, enc, Duration::from_millis(700), false).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let Ok(c) = Client::connect_with_timeouts(
+                sock_path.clone(),
+                Duration::from_millis(60),
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+            ) {
+                break c;
+            }
+            assert!(Instant::now() < deadline, "worker did not bind");
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        // Backfill documents (120 ms > 60 ms query timeout) still succeed under document timeout.
+        let doc_vec = client.embed_documents(&["backfill doc"]).unwrap();
+        assert_eq!(doc_vec.len(), 1);
+        assert_eq!(
+            doc_vec[0],
+            FakeEncoder.embed_document("backfill doc").unwrap()
+        );
+
+        // Two consecutive interactive query timeouts trip the 60s circuit breaker.
+        assert_eq!(
+            client.embed_query("slow q1").unwrap_err(),
+            "embed_ipc_timeout"
+        );
+        assert!(!circuit_is_open(&model_dir));
+        assert_eq!(
+            client.embed_query("slow q2").unwrap_err(),
+            "embed_ipc_timeout"
+        );
+        assert!(circuit_is_open(&model_dir));
+
+        // Subsequent interactive query and load_installed_encoder fail fast (0.0 ms)
+        // without touching the socket or falling back to in-process ORT init.
+        let t0 = Instant::now();
+        assert_eq!(
+            client.embed_query("fast fail").unwrap_err(),
+            "embed_ipc_circuit_open"
+        );
+        assert_eq!(
+            crate::journal::install::load_installed_encoder(&model_dir)
+                .err()
+                .as_deref(),
+            Some("embed_ipc_circuit_open")
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "circuit-open path stalled for {:?}",
+            t0.elapsed()
+        );
+
+        global_breaker().record_success(&sock_path);
+        slow_queries.store(false, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn worker_prioritizes_interactive_queries_ahead_of_queued_backfill_documents() {
+        use std::sync::{Condvar, Mutex};
+
+        struct GatedEncoder {
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+            order: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Encoder for GatedEncoder {
+            fn model_id(&self) -> &str {
+                crate::journal::hybrid::MODEL_ID
+            }
+            fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
+                if text == "doc-hold" {
+                    let (lock, cvar) = &*self.gate;
+                    let mut state = lock.lock().unwrap();
+                    state.0 = true; // entered first doc batch
+                    cvar.notify_all();
+                    while !state.1 {
+                        state = cvar.wait(state).unwrap();
+                    }
+                    self.order.lock().unwrap().push("doc-hold");
+                } else {
+                    self.order.lock().unwrap().push("doc-queued");
+                }
+                FakeEncoder.embed_document(text)
+            }
+            fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+                self.order.lock().unwrap().push("query-queued");
+                FakeEncoder.embed_query(text)
+            }
+        }
+
+        let tmp = temp_dir("priority");
+        let run_dir = tmp.0.join("run");
+        let sock_path = run_dir.join("embed.sock");
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let srv_dir = run_dir.clone();
+        let srv_sock = sock_path.clone();
+        let enc = Arc::new(GatedEncoder {
+            gate: Arc::clone(&gate),
+            order: Arc::clone(&order),
+        });
+        let handle = thread::spawn(move || {
+            serve(&srv_dir, &srv_sock, enc, Duration::from_millis(500), false).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Client::connect(sock_path.clone()).is_err() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Start a first document batch that holds the worker inside embed_documents.
+        let sock1 = sock_path.clone();
+        let t_hold = thread::spawn(move || {
+            let c = Client::connect(sock1).unwrap();
+            c.embed_document("doc-hold").unwrap()
+        });
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while !state.0 {
+                state = cvar.wait(state).unwrap();
+            }
+        }
+
+        // Queue a backfill document first, then an interactive query while worker is busy.
+        let sock2 = sock_path.clone();
+        let sock3 = sock_path.clone();
+        let send_raw = |sock: PathBuf, kind: u8, text: &'static str| {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&MAGIC);
+            buf.push(kind);
+            buf.push(1);
+            buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            buf.extend_from_slice(text.as_bytes());
+            stream.write_all(&buf).unwrap();
+            stream
+        };
+        let mut doc_stream = send_raw(sock2, KIND_DOCUMENT, "doc-queued");
+        thread::sleep(Duration::from_millis(15));
+        let mut query_stream = send_raw(sock3, KIND_QUERY, "query-queued");
+        thread::sleep(Duration::from_millis(15));
+
+        // Release the held first batch: worker drains both connections and runs query first!
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cvar.notify_all();
+        }
+
+        let mut hdr = [0u8; 6];
+        query_stream.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[4], STATUS_OK);
+        doc_stream.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[4], STATUS_OK);
+        t_hold.join().unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["doc-hold", "query-queued", "doc-queued"]
+        );
+    }
+
+    #[test]
+    fn worker_command_scrubs_env_and_sets_root_cwd() {
+        let cmd = worker_command(Path::new("/bin/fatfish"), Some(Path::new("/tmp/ff-h")));
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.0),
+            Some(std::ffi::OsStr::new(RUNTIME_TELEMETRY_OFF.1))
+        )));
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("LC_ALL"),
+            Some(std::ffi::OsStr::new("C"))
+        )));
+        assert_eq!(QUERY_IO_TIMEOUT, Duration::from_millis(500));
+        assert_eq!(DOCUMENT_IO_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sandbox_exec_confines_worker_while_serving_unix_socket() {
+        if let Ok(base) = std::env::var("FATFISH_TEST_SANDBOX_WORKER") {
+            let base = PathBuf::from(base);
+            let model_file = base
+                .join("models")
+                .join("embeddinggemma-2")
+                .join("tokenizer.json");
+            assert_eq!(
+                fs::read_to_string(&model_file).unwrap(),
+                "{\"synthetic\":true}"
+            );
+            // Sibling key file outside model_dir/run_dir MUST be blocked by Seatbelt.
+            let secret = base.join("agents.key");
+            let err = fs::read(&secret).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "sandboxed worker must not read agents.key: {err:?}"
+            );
+            let (run_dir, sock) = socket_paths(&base).unwrap();
+            serve(
+                &run_dir,
+                &sock,
+                Arc::new(FakeEncoder),
+                Duration::from_millis(300),
+                true,
+            )
+            .unwrap();
+            unreachable!("hard_exit must terminate via _exit(0)");
+        }
+
+        if !Path::new(SANDBOX_EXEC).is_file() {
+            return;
+        }
+        let tmp = temp_dir("sandbox");
+        let model_dir = tmp.0.join("models").join("embeddinggemma-2");
+        let runtime_dir = tmp.0.join("models").join("onnxruntime");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(model_dir.join("tokenizer.json"), "{\"synthetic\":true}").unwrap();
+        fs::write(tmp.0.join("agents.key"), "SYNTHETIC_SECRET_KEY").unwrap();
+
+        let (run_dir, sock) = socket_paths(&tmp.0).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let profile =
+            macos_sandbox_profile(&exe, &model_dir, &runtime_dir, None, &run_dir).unwrap();
+        assert!(profile.contains("(version 1)"));
+        assert!(profile.contains("(deny default)"));
+        assert!(profile.contains("(deny network*)"));
+
+        // Verify sandboxed_worker_command builds the sandbox-exec invocation with clean env.
+        let prod_cmd = sandboxed_worker_command(&exe, &tmp.0, &model_dir);
+        assert_eq!(prod_cmd.get_program(), std::ffi::OsStr::new(SANDBOX_EXEC));
+        assert_eq!(prod_cmd.get_current_dir(), Some(Path::new("/")));
+
+        // Live end-to-end execution of our Rust test binary inside Seatbelt.
+        let mut child = Command::new(SANDBOX_EXEC);
+        child
+            .arg("-p")
+            .arg(&profile)
+            .arg(&exe)
+            .args([
+                "--exact",
+                "journal::embed_ipc::tests::macos_sandbox_exec_confines_worker_while_serving_unix_socket",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(RUNTIME_TELEMETRY_OFF.0, RUNTIME_TELEMETRY_OFF.1)
+            .env("LC_ALL", "C")
+            .env("FATFISH_TEST_SANDBOX_WORKER", &tmp.0)
+            .current_dir("/")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = child.spawn().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let Ok(c) = Client::connect(sock.clone()) {
+                break c;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut err = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut err);
+                }
+                panic!("sandboxed worker exited early with {status:?}: {err}");
+            }
+            assert!(Instant::now() < deadline, "sandboxed worker did not bind");
+            thread::sleep(Duration::from_millis(15));
+        };
+
+        assert_eq!(
+            client.embed_query("sandboxed-query").unwrap(),
+            FakeEncoder.embed_query("sandboxed-query").unwrap()
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert!(!sock.exists());
     }
 }
